@@ -1,0 +1,434 @@
+# EMIT IR — specification
+
+This page defines EMIT's intermediate representation: what a module holds, what every value and
+operation means, and how the IR is written as text. The reference interpreter implements this page;
+where they disagree, one of them has a bug. MIR, the target-level form, has its own page.
+
+The reasons behind the choices are in [`design.md`](design.md). Every section ends with what is
+**decided** (by the user) and what is **proposed** (written down here, waiting for a decision), and
+lists the questions still **open**.
+
+## Overview
+
+A **module** holds types, constants, globals and functions. A **function** body is a list of
+**blocks**; a block has **parameters** and a list of **operations** ending in a **terminator**. An
+operation takes values and produces zero or more values. Some operations hold **regions** — nested
+lists of blocks — which give structured control flow (`if`, `loop`, `block`).
+
+The IR is in SSA form: every value is defined exactly once, and every use is dominated by its
+definition. Values flow between blocks as block arguments, not through `phi`.
+
+```
+emit 1
+
+func @sum(%p: ptr, %n: i64) -> i64 {
+^entry:
+    %r = loop (%i = i64 0, %acc = i64 0) -> i64 {
+        %done = cmp.uge %i, %n
+        if %done { break %acc }
+        %off = mul.wrap %i, i64 8
+        %q = ptr.add.inbounds %p, %off
+        %x = load i64, %q, align 8
+        %acc2 = add.trap.s %acc, %x
+        %i2 = add.wrap %i, i64 1
+        continue %i2, %acc2
+    }
+    ret %r
+}
+```
+
+## Types
+
+| type | meaning |
+|---|---|
+| `i1` … `iN` | an integer of N bits, 1 ≤ N ≤ 2²³ − 1. It has no sign: signedness belongs to the operations that read it |
+| `f16` `bf16` `f32` `f64` `f128` | IEEE 754 binary floating point (`bf16`: bfloat16) |
+| `ptr`, `ptr(a)` | a pointer in address space `a` (default 0); its width comes from the target's data layout |
+| `<n x T>` | a fixed-length vector of `n` integers, floats or pointers |
+
+These are the **value types**: the only things an SSA value can be.
+
+Aggregates are not values. A struct or array exists only in memory, described by a **layout**:
+
+```
+layout %pair = struct { i32, f64 }
+layout %buf  = array 16 x i8
+layout %hdr  = struct packed { i8, i32 }
+```
+
+A layout names its fields' types; EMIT computes offsets, size and alignment from the target's C
+rules, unless the layout is `packed` or gives explicit offsets (`struct { i32 @0, f64 @8 } size 16
+align 8`). Layouts are what signatures use to pass a struct by value (see Calls), and what
+`layout.offset`, `layout.size` and `layout.align` fold to constants.
+
+Types and layouts are interned in the module: two equal types have one `TypeId`.
+
+**Decided:** any-width integers, with signedness on the operation. **Proposed:** the float set;
+vectors of fixed length; aggregates only as memory layouts, never as SSA values (LLVM's first-class
+aggregates — `insertvalue`, struct-typed loads — are a long-standing source of poor code and
+special cases). **Open:** scalable vectors (SVE, RVV); `f80` for x87 `long double`; whether a vector
+of `i1` is a mask type of its own.
+
+## Values
+
+A value is one of:
+
+- a **block parameter**,
+- a **result** of an operation,
+- a **constant**: an integer, float or vector literal, `null`, `poison T`, the address of a global
+  (`@name`), or a constant expression over those (`ptr.add @table, i64 16`).
+
+In the text, values are `%name`; a constant may be written inline wherever a value is expected, with
+its type: `i64 1`, `f64 0.5`, `poison i32`, `ptr null`. Constants are interned in the module, so an
+inline constant is a reference, not a new definition.
+
+**Proposed:** this list. **Open:** whether constant expressions go beyond `ptr.add` on a global (C
+static initialisers need address-plus-offset and, rarely, address differences).
+
+## Poison and freeze
+
+There is one deferred-error value, **poison**. There is no `undef`.
+
+- An operation whose result "is poison" under its own rules (an overflow marked `poison`, an
+  out-of-bounds `ptr.add.inbounds`, a too-large shift marked `poison`) produces poison.
+- Every pure operation with a poison operand produces poison, except `select` (poison only if the
+  chosen operand, or the condition, is poison) and `freeze`.
+- **`freeze %x`** returns `%x` if it is not poison, and otherwise *some fixed value of its type*.
+  Each execution of a `freeze` picks one value and every use of that result sees the same one. Two
+  `freeze`s of the same value may be merged into one (choosing the same value is an allowed outcome);
+  one may never be duplicated into two.
+- Poison in memory: a store of poison writes poison bytes; a load of a byte that is poison yields
+  poison in the bits that byte supplies (for integers, the whole value is poison).
+- Using poison where a decision is made is **undefined behaviour** (below): a branch condition, a
+  `switch` selector, an `if` condition, a load or store address, a call target, a division's divisor
+  in the `trap` mode.
+
+The interpreter tracks poison exactly, per bit-group as the rules above say, and reports undefined
+behaviour at the operation that commits it. Its `freeze` picks zero by default and a random value
+under `--freeze=random`, so a program that depends on the choice is caught.
+
+**Proposed:** all of it. **Open:** whether poison is tracked per byte in memory (as above) or per
+bit.
+
+## Undefined behaviour
+
+The IR's undefined behaviour is this list and nothing else. The interpreter detects every item.
+
+1. A load or store through a pointer whose provenance does not cover every byte accessed, or whose
+   allocation is dead.
+2. A load or store whose address is not a multiple of the alignment the operation states.
+3. Poison where a decision is made (the list in the previous section).
+4. A data race: two accesses to the same byte from different threads, at least one a write, at
+   least one non-atomic, not ordered by happens-before (the C11 model).
+5. Reaching `unreachable`.
+6. A call whose signature does not match the callee's definition.
+7. Breaking a promise the IR states: a `noalias` parameter that aliases, a `nonnull` that is null, a
+   `readonly` callee that writes, an `assume` whose condition is false.
+
+Everything else is defined: either it produces a value (possibly poison) or it **traps**. A trap
+ends the program abnormally and is observable; an optimisation may neither remove one nor introduce
+one.
+
+**Proposed:** the list, and the rule that it is exhaustive.
+
+## Operations
+
+Every operation has an opcode, its operands, its results, its **effects**, and a source location.
+Its name carries every choice that affects its meaning; nothing about an operation's semantics is
+implied by context.
+
+### Effects
+
+Each operation has an effect set drawn from:
+
+| effect | meaning |
+|---|---|
+| `traps` | may end the program (a `trap`-mode overflow, a checked division) |
+| `reads` | reads memory |
+| `writes` | writes memory |
+| `sync` | an atomic, a fence, or a `volatile` access: ordered with other threads or devices |
+| `fpenv` | reads or writes the floating-point environment (a float op in `observe` mode) |
+| `control` | transfers control (terminators, calls that may not return, `if`/`loop`/`block`) |
+
+An operation with the empty set is **pure**: it may be moved, merged, speculated or deleted when its
+result is unused. Operations with effects keep their relative order within a block — the block's
+*effect skeleton* — and pure operations are placed only by their data dependences; the textual order
+of pure operations has no meaning beyond dominance. (This is the split that e-graph optimisation,
+Cranelift-style, needs.)
+
+A call's effects are its callee's declared effects (a function attribute, below), or all of them
+when the callee is unknown.
+
+### Integer arithmetic
+
+The modes that decide what happens when the mathematical result does not fit:
+
+| mode | meaning |
+|---|---|
+| `wrap` | the result is taken modulo 2ᴺ |
+| `trap.s`, `trap.u`, `trap.su` | traps if the result overflows as signed, as unsigned, or as either |
+| `poison.s`, `poison.u`, `poison.su` | the result is poison under the same conditions |
+
+`add`, `sub`, `mul`, `neg` and `shl` take exactly one mode: `add.wrap`, `mul.trap.s`, `shl.poison.u`.
+
+| operation | meaning |
+|---|---|
+| `add.M` `sub.M` `mul.M` `neg.M` | arithmetic in mode M |
+| `add.flag.s` `add.flag.u` (and `sub`, `mul`) | two results: the wrapped value and an `i1` set on overflow |
+| `div.s.M` `div.u.M` `rem.s.M` `rem.u.M` | M is `trap` (divisor zero, or MIN / −1 signed: traps) or `poison` (the same cases give poison, so the operation is pure and may be speculated) |
+| `and` `or` `xor` `not` | bitwise |
+| `shl.M` `shr.s.M` `shr.u.M` | M is `mod` (the amount is taken modulo N), `poison` (an amount ≥ N gives poison), or, for `shl`, also an overflow mode |
+| `rotl` `rotr` | rotate; the amount is taken modulo N |
+| `clz` `ctz` `popcnt` `bswap` `bitrev` | count and permute; `bswap` needs N a multiple of 8 |
+| `min.s` `min.u` `max.s` `max.u` `abs.M` | `abs` of MIN overflows, in mode M |
+| `cmp.eq` `cmp.ne` `cmp.slt` `cmp.sle` `cmp.sgt` `cmp.sge` `cmp.ult` `cmp.ule` `cmp.ugt` `cmp.uge` | result `i1` |
+| `select %c, %a, %b` | `%c` is `i1` (or a vector of `i1` for vector operands) |
+| `ext.s T` `ext.u T` | widen to T |
+| `trunc.wrap T` `trunc.poison.s T` `trunc.poison.u T` | narrow to T; the poison forms give poison if the value does not fit |
+| `freeze` | see Poison |
+
+All of these apply elementwise to vectors; vectors add `vec.extract`, `vec.insert`, `vec.shuffle`,
+`vec.splat` and the reductions `vec.reduce.add` (and `mul`, `and`, `or`, `xor`, `min.s` …).
+
+### Floating point
+
+`fadd` `fsub` `fmul` `fdiv` `frem` `fma` `fneg` `fabs` `fsqrt` `fmin` `fmax` `fminnum` `fmaxnum`,
+`fcmp.<pred>` (the 14 IEEE predicates, ordered and unordered), and the conversions `fext`, `ftrunc`,
+`ftoi.s.M`, `ftoi.u.M` (M is `sat`, `trap` or `poison` for out-of-range and NaN inputs), `itof.s`,
+`itof.u`, and `bitcast`.
+
+Every float operation carries its **environment**:
+
+- a rounding mode: `rne` (round to nearest, ties to even), `rtz`, `rup`, `rdn`, `rna`, or `dyn`
+  (read the current mode at run time);
+- an exception mode: `ignore` (status flags are not observed) or `observe` (the operation reads and
+  writes the status flags and has the `fpenv` effect).
+
+The default is `rne ignore` and is not printed: `fadd %a, %b` is `fadd.rne.ignore %a, %b`.
+
+**Assumptions** may be added: `nnan` and `ninf` (a NaN or infinite operand or result is poison) and
+`nsz` (the sign of a zero result is unspecified). **Permissions** may be added: `reassoc`,
+`contract`, `arcp`, `afn` — these license rewrites and do not change what the interpreter computes.
+
+### Pointers and provenance
+
+A pointer value is an **address** together with a **provenance**: the allocation it may access, or
+none. Allocations are globals, stack slots, `alloca` results, and memory a function marked
+`allocates` returns.
+
+| operation | meaning |
+|---|---|
+| `ptr.add %p, %off` | address + offset (signed, any integer width), provenance kept |
+| `ptr.add.inbounds %p, %off` | the same, but poison if the result leaves the allocation (one past the end is in bounds) |
+| `ptr.addr %p` | the address as an integer of the pointer's width; provenance is dropped and *not* exposed |
+| `ptr.expose %p` | the address as an integer; the allocation becomes **exposed** |
+| `ptr.from_exposed %a` | a pointer with the address `%a` and the provenance of whichever exposed allocation makes the program defined, if any (the C `(T*)int` cast) |
+| `ptr.with_addr %p, %a` | the address `%a` with `%p`'s provenance |
+| `cmp.eq` … `cmp.uge` on pointers | compare addresses only; provenance never affects the result |
+
+`null` has no provenance. Integer arithmetic never creates provenance; only `ptr.from_exposed` and
+`ptr.with_addr` turn an integer into a usable pointer, so an optimiser can tell exactly which
+allocations an unknown pointer may reach: the exposed ones and those it was derived from. This is the
+PNVI-ae model the C committee published, and close to Rust's strict and exposed provenance.
+
+### Memory
+
+| operation | meaning |
+|---|---|
+| `load T, %p, align A` | reads `T`; effects `reads` (and `traps` only if marked `.trap`, for guarded loads) |
+| `store %v, %p, align A` | writes; effect `writes` |
+| `load.volatile`, `store.volatile` | add `sync`; never merged, removed or reordered with other `sync` operations |
+| `load.atomic O`, `store.atomic O` | O is `relaxed`, `acquire`, `release` or `seq_cst` |
+| `rmw.<op> O %p, %v` | atomic read-modify-write: `xchg add sub and or xor nand min.s min.u max.s max.u` |
+| `cmpxchg O_ok O_fail %p, %expected, %new` | two results: the old value and an `i1` success flag; `.weak` may fail spuriously |
+| `fence O` | |
+| `copy %dst, %src, %n, align A` / `copy.overlap` | `memcpy` / `memmove` |
+| `fill %dst, %byte, %n, align A` | `memset` |
+| `addr $slot` | the address of a stack slot |
+| `alloca %n, align A` | a dynamically sized stack allocation, freed when the function returns |
+
+An alignment is always written; `align 1` is the honest value when nothing better is known. Loads and
+stores may carry an **alias class** (`!class 3`): accesses with different classes do not alias. The
+front end states the classes (C's type-based rules become classes); EMIT never invents them.
+
+**Stack slots** are declared in the function header, not created by an operation:
+
+```
+func @f() -> i32 {
+    slot $tmp : %pair
+    slot $buf : 64 align 16
+^entry:
+    %p = addr $tmp
+    ...
+```
+
+### Calls
+
+```
+%r = call @f(%a, %b)
+%r = call.indirect sig %s, %fp(%a, %b)
+tail call @f(%a)                              // a terminator
+```
+
+A **signature** is written in C terms, and EMIT lowers it per target: which registers, which stack
+slots, what is split, what goes by hidden pointer.
+
+```
+sig %s = (i32, ptr, byval %pair, ...) -> sret %pair  cc c
+```
+
+- `byval L` passes a struct of layout `L`: the caller gives a pointer to it, and EMIT copies or splits
+  it as the target's C convention says.
+- `sret L` returns a struct of layout `L`: the call takes a destination pointer, `call @g(%a) into %dst`,
+  and EMIT decides whether it travels in registers or memory.
+- `...` marks a variadic function. `va.start`, `va.arg T`, `va.copy` and `va.end` are operations,
+  lowered per target.
+- `cc` names the convention: `c` (the platform's C), `fast` (EMIT's own, free to change), `cold`,
+  `preserve_all`, or a target-specific one.
+- integer parameters narrower than the convention's register say how to widen: `i8 zext`, `i16 sext`
+  — the C convention's own rule, stated once in the signature.
+
+### Control flow
+
+Terminators end every plain block:
+
+| terminator | meaning |
+|---|---|
+| `br ^b(%x, …)` | jump, passing block arguments |
+| `br.if %c, ^t(…), ^f(…)` | two-way branch on an `i1` |
+| `switch %v, ^default(…) [0: ^a(…), 7: ^b(…)]` | multi-way branch |
+| `ret %v, …` | return |
+| `tail call …` | call and return its result |
+| `trap` | trap, always |
+| `unreachable` | undefined behaviour if reached |
+
+**Structured regions** sit beside plain blocks. Each is an operation, so it may appear anywhere in a
+block's operation list, and it produces results:
+
+```
+%m = if %c -> i32 { yield %a } else { yield %b }
+
+%r = loop 'outer (%i = i64 0) -> i64 {
+    ...
+    continue %i2            // to the head of the innermost loop, or 'outer
+    ...
+    break %i                // out of the innermost loop or block, or 'outer, with its results
+}
+
+%v = block 'found -> ptr {
+    ...
+    break 'found %p
+    ...
+    yield ptr null
+}
+```
+
+- A region is a list of blocks; its first block is its entry. Inside, plain branches may jump between
+  that region's own blocks, never across a region boundary.
+- A region ends with `yield` (falls out with the operation's results), `break` and `continue` (to an
+  enclosing `loop` or `block`, named by label or the innermost one), `ret`, `trap` or `unreachable`.
+- A region sees every value that dominates its operation; values defined inside are visible outside
+  only as the operation's results.
+- `if` without results may omit `else`.
+
+A front end that has structure keeps it; one that has a CFG writes plain blocks. The `flatten` pass
+turns regions into plain blocks for targets that do not care; a `structurize` pass rebuilds regions
+from a reducible CFG for targets that need them.
+
+**Decided:** structured regions in the IR from the start. **Proposed:** the three forms, labels, and
+the rule that plain branches never cross a region boundary. **Open:** exceptions and unwinding
+(`invoke`-like calls, cleanup regions); whether `loop` gains RVSDG-style explicit state (below).
+
+## Functions, globals and attributes
+
+```
+func @name(%a: i32, %p: ptr noalias nonnull) -> i32  cc c  effects(reads, traps)  file "f.c" { … }
+decl @puts(ptr) -> i32  cc c
+global @count : i64 = i64 0, align 8
+global @msg : array 6 x i8 = "hello\00", align 1, constant
+global @tab : ptr = @msg, align 8
+```
+
+- **Linkage**: `export`, `internal` (the default), `weak`, `common`; imports are `decl`s.
+- **Function attributes**: `effects(…)` (its effect set; omitted means every effect), `noreturn`,
+  `allocates` (a returned pointer is a fresh allocation), `inline.always`, `inline.never`, `cold`,
+  `denormals(preserve | flush)`.
+- **Parameter attributes**: `noalias`, `nonnull`, `align A`, `deref N` (at least N bytes are
+  dereferenceable), `readonly`, `nocapture` — each a promise whose breach is undefined behaviour.
+
+## Source locations
+
+Every operation, block and region has a location: a file, line, column and **inlined-at scope** (the
+chain of call sites it was inlined through), or the explicit `nowhere` for code with no source
+(prologues, compiler-generated copies). There is no "missing" location, so the verifier can insist
+that every pass keeps them: an operation that comes out of a pass without one is a verifier error,
+naming the pass.
+
+In the text a location follows the operation: `%x = add.wrap %a, %b  #12:7`, with the file taken
+from the function's `file`, `#"other.h":3:1` for another file, and `#12:7 in 4` for code inlined
+through scope 4 (scopes are declared in the function header).
+
+**Proposed:** locations on every operation, and `nowhere` instead of absence. **Open:** variable
+locations (what DWARF and the debugger see for a source variable) — an operation `dbg.value %v,
+var 3` beside the values, or a side table.
+
+## Storage
+
+In memory a module is a set of arenas, and every entity is a typed index into one:
+
+| ID | arena |
+|---|---|
+| `TypeId`, `LayoutId`, `ConstId` | the module's interning tables |
+| `GlobalId`, `FuncId`, `SigId` | the module |
+| `BlockId`, `InstId`, `ValueId`, `RegionId`, `SlotId`, `LocId` | the function |
+
+An operation is a fixed-size record — opcode, flags (mode, effects, environment), a range in the
+function's operand pool, a range of results, its child regions, its location. A value records its
+definition (block parameter, operation result, or constant) and its type. Use lists are computed on
+demand into dense arrays. A function owns all of its arenas, so functions are independent: they can
+be compiled on separate threads, and a function's IR hashes to a cache key.
+
+## Text form
+
+- The first line is `emit <version>`. The IR's version is one integer, raised whenever the meaning of
+  any existing text changes; a reader refuses a version it does not know.
+- Sigils: `%value`, `^block`, `@global`, `$slot`, `'label`, `#location`. Comments are `//`.
+- An operation's result types are written where the operands do not determine them (`load`, `call`,
+  conversions, constants); elsewhere they are inferred, and the printer omits them.
+- Names are for people: the printer keeps the front end's names where it has them, and numbers the
+  rest (`%7`, `^3`). Printing then parsing gives back the same IR, entity for entity.
+
+A binary form, for caching and for handing IR between processes, carries the same version.
+
+**Open:** the binary form's layout.
+
+## The verifier
+
+The verifier checks, for a module:
+
+- every value is defined once, and every use is dominated by its definition (regions included);
+- every operation's operand and result types match its opcode's rule, and its mode suffixes are
+  complete (an `add` without a mode is an error, not a default);
+- every plain block ends with exactly one terminator, and every region with a region terminator;
+  branches stay within their region; `break` and `continue` name an enclosing region whose result
+  types match;
+- block arguments match block parameters in number and type;
+- calls match their signatures; `byval` and `sret` operands are pointers;
+- an operation's recorded effects are its opcode's (or its callee's) — a pass may not drop an effect;
+- every operation has a location or `nowhere`;
+- alignments are powers of two; integer widths are within range; layouts are well formed;
+- use lists, when present, agree with the operations.
+
+It reports every error it finds, each with the function, the operation and its location.
+
+## Open questions, collected
+
+1. Scalable vectors; an `i1`-vector mask type; `f80`.
+2. Exceptions and unwinding.
+3. Variable locations for debug information.
+4. Region-based dataflow (RVSDG): making memory and other state explicit values threaded through
+   operations and regions, instead of the effect skeleton. The effect classes above are chosen so
+   that this can be added as a stricter form without changing what any operation means.
+5. Constant expressions beyond address-plus-offset.
+6. The binary form.
+7. Poison per byte or per bit in memory.

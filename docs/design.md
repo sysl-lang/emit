@@ -25,8 +25,8 @@ This page is the design under discussion. Every section ends with what is **deci
 | An unstable C++ API and unversioned textual IR | A stable sysl API, and textual and binary IR forms that carry a version |
 | `-O0` that is still slow | Compile speed is a requirement: index-based storage, few allocations, a fast path for unoptimised code |
 
-**Decided:** none yet. **Open:** this list is the starting point for the IR spec; each row becomes a
-section of it.
+**Decided:** none yet. **Open:** this list is the starting point for the IR spec,
+[`ir.md`](ir.md), where each row has its section.
 
 ## The shape
 
