@@ -1,0 +1,208 @@
+# EMIT on AArch64 — the first target
+
+This page describes how EMIT targets 64-bit Arm: the platform it starts on, the registers, the data
+layout, the calling convention, how IR operations become instructions, the frame, and the Mach-O
+object files it writes. The machine-level form is on [`mir.md`](mir.md).
+
+Statements about the platform's convention were checked against what Apple's clang emits on this
+machine (`clang -O2 -S`, macOS 27, arm64), and say so where the check matters. Every section ends with
+what is **decided** and **proposed**; the only decision so far is the user's: AArch64 first.
+
+## Platform
+
+The first platform is **macOS on Apple silicon** (`arm64-apple-macos`): the machine EMIT is built on,
+so every test runs natively. Linux on AArch64 (`aarch64-linux-gnu`, ELF, the standard AAPCS64)
+follows with the ELF writer; the two differ only in the places this page marks **Darwin**.
+
+The baseline architecture is **Armv8.5-A**, which every Apple M-series chip implements. It includes:
+LSE atomics (`ldadd`, `swp`, `cas`), RCpc loads (`ldapr`), half-precision arithmetic (FEAT_FP16),
+`frint32x`-style rounding, and the flag-manipulation instructions. Pointer authentication (`arm64e`)
+is not used: ordinary macOS programs are `arm64`.
+
+**Decided:** AArch64 first. **Proposed:** macOS first, Armv8.5-A baseline, `arm64` not `arm64e`.
+
+## Registers
+
+| registers | class | role (Darwin AAPCS64) |
+|---|---|---|
+| `x0`–`x7` | `gpr64` / `gpr32` (`w0`–`w7`) | arguments and results |
+| `x8` | | indirect result address (`sret`) |
+| `x9`–`x15` | | scratch (caller-saved) |
+| `x16`, `x17` | | scratch the linker's stubs may clobber; EMIT uses them only between two instructions it emits together (the stack-probe call) |
+| `x18` | | **reserved by the platform — never used** (Darwin) |
+| `x19`–`x28` | | callee-saved |
+| `x29` | | frame pointer — **always maintained** (Darwin) |
+| `x30` | | link register |
+| `sp` / `xzr` | | register 31 is the stack pointer or zero by instruction |
+| `v0`–`v7` | `fpr` (`b h s d q`) | float and vector arguments and results |
+| `v8`–`v15` | | callee-saved, **low 64 bits only** |
+| `v16`–`v31` | | scratch |
+| `nzcv` | flags | not allocated (`mir.md § SSA in MIR`) |
+
+That leaves 26 general registers for allocation in a leaf function (x0–x17, x19–x28; x16/x17 only
+in leaves that call nothing through a stub) and 32 vector registers.
+
+## Data layout
+
+| C type / IR type | size, align |
+|---|---|
+| `char` | 1, 1 — **signed** (Darwin) |
+| `short`, `int`, `long`, `long long`, pointer | 2, 4, 8, 8, 8 — LP64 |
+| `float`, `double` | 4, 8 |
+| `long double` | **8, 8 — the same as `double`** (Darwin; checked: a `long double` to `double` conversion compiles to nothing). On Linux it is `f128` |
+| `_Float16`, `__bf16` | 2, 2 |
+| `i128` | 16, 16 |
+| vectors | their size, up to 16 |
+| stack | 16-byte aligned at every call |
+
+The legal value types after legalisation: `i32`, `i64` (in `gpr`), `f16`, `f32`, `f64` (in `fpr`),
+and the 64- and 128-bit vectors of those and of `i8`/`i16` (NEON). `i128` is legal for loads, stores
+and atomics (`ldp`/`stp`, `casp`) and expanded for arithmetic. `bf16` is converted through `f32`.
+`f128` is softened into calls.
+
+## The calling convention (Darwin AAPCS64)
+
+EMIT owns the lowering of `cc c` signatures (`ir.md § Calls`); on Darwin it follows Apple's variant
+of AAPCS64. Each rule below that differs from the standard AAPCS64 is marked, and each was checked
+against clang's output.
+
+- **Integers and pointers** go in `x0`–`x7` in order; **floats and vectors** in `v0`–`v7`; the two
+  sequences count independently.
+- **Narrow integers are widened by the caller** to 32 bits, as the signature's `sext`/`zext` says;
+  the callee may rely on it (**Darwin**; checked: the caller emits `sxtb`/`and #0xffff`, the callee
+  does nothing). Standard AAPCS64 leaves the upper bits unspecified.
+- **Stack arguments** are packed at their natural size and alignment, not in 8-byte slots
+  (**Darwin**; checked: a `char`, `short`, `char` land at `sp+0`, `+2`, `+4`).
+- **Variadic arguments** — everything after the `...` — go on the stack, each in an 8-byte slot,
+  never in registers (**Darwin**; checked). `va_list` is a plain pointer into that area, so `va.arg`
+  is a load and a pointer bump.
+- **A struct passed `byval`**:
+  - a **homogeneous floating aggregate** (1–4 members of one float type, or one vector type) goes in
+    consecutive `v` registers, if enough remain (checked: a struct of four `float` arrives in
+    `s0`–`s3`);
+  - otherwise, 16 bytes or fewer go in one or two `x` registers;
+  - otherwise the caller copies it to memory and passes a pointer.
+  If the registers run out, the whole struct goes to the stack; it is never split between the two.
+- **A struct returned `sret`**: an HFA in `v0`–`v3`; 16 bytes or fewer in `x0`/`x1`; otherwise the
+  caller passes the destination in `x8` (checked).
+- **Callee-saved**: `x19`–`x28`, `x29`, `x30`, and the low halves of `v8`–`v15`.
+
+`cc fast` (EMIT's own) is the same at first, and is where EMIT may later pass more in registers,
+return several values in registers, and drop the narrow-argument widening.
+
+**Proposed:** all of the above.
+
+## Selection
+
+The selection rules cover, among others:
+
+| IR | AArch64 |
+|---|---|
+| `add.wrap` and friends, with a constant | `add`/`sub` with a 12-bit immediate, shifted by 0 or 12; otherwise the constant is built in a register |
+| a constant | `movz` + up to three `movk`, or `movn`, or `orr` with a logical immediate — whichever is shortest |
+| `add`, `sub` with a shifted or extended operand | the shifted/extended register forms (`add x0, x1, w2, sxtw #3`) |
+| `mul` + `add` | `madd`, `msub`; `mul` by a power of two is a shift |
+| `add.trap.s` | `adds` + `b.vs` to a trap block (checked: clang's `__builtin_add_overflow` + trap) |
+| `add.trap.u` | `adds` + `b.cs`; `sub` uses `b.cc` |
+| `mul.trap.s` (64-bit) | `mul` + `smulh`, compare the high half with the low half's sign; 32-bit: `smull` + compare with `sxtw` |
+| `div.s.poison`, `div.u.poison` | `sdiv`, `udiv` alone — the hardware gives 0 for a zero divisor and wraps MIN / −1, both allowed outcomes of poison |
+| `div.s.trap` | a `cbz` on the divisor and a MIN / −1 check, branching to trap blocks, then `sdiv` |
+| `rem` | `sdiv`/`udiv` + `msub` |
+| `cmp.*` feeding `br.if` | `cmp` + `b.cond`, or `cbz`/`cbnz` against zero, or `tbz`/`tbnz` for one bit |
+| `cmp.*` feeding `select` | `cmp` + `csel`; `select` of 1/0 is `cset`, of x/x+1 is `csinc` |
+| `ext`, `trunc` | `sxtb`/`uxtb`/…, or free (a 32-bit write zeroes the upper half) |
+| `ftoi.s.sat`, `ftoi.u.sat` | `fcvtzs`/`fcvtzu` alone — the hardware saturates and gives 0 for NaN, exactly the `sat` mode |
+| `fma` | `fmadd`; `contract` lets `fmul`+`fadd` fuse into it |
+| float rounding modes | `frintn`/`frintz`/`frintp`/`frintm`/`frinta` for rounding operations; `dyn` reads `fpcr` |
+| `load`/`store` with `ptr.add` of a constant | the scaled 12-bit unsigned offset form, or the unscaled 9-bit `ldur`/`stur` |
+| `load`/`store` with `ptr.add` of a scaled index | the register-offset form (`ldr w0, [x1, x2, lsl #2]`) |
+| two adjacent loads/stores | `ldp`/`stp` (a post-selection peephole) |
+| `load.atomic acquire` | `ldapr` (checked); `seq_cst`: `ldar` |
+| `store.atomic release`, `seq_cst` | `stlr` |
+| `rmw.add` etc. | LSE: `ldadd`, `ldclr` (and with the complement), `ldeor`, `ldset`, `ldsmax`…, `swp`, with `a`/`l`/`al` for the ordering (checked: `seq_cst` fetch-add is `ldaddal`) |
+| `cmpxchg` | `cas` with its ordering suffix; `i128`: `casp` |
+| `fence` | `dmb ish` (`dmb ishld` for `acquire`) |
+| `switch` | a compare tree, or a bounds check and a jump table; a switch that only maps values to constants becomes a table lookup in the optimiser, before selection |
+| `trap` | `brk #1` (checked) |
+
+**Trap blocks**: every trapping check branches to a cold block at the end of the function holding
+`brk #k`, one per source location, so the debugger and the crash report point at the operation that
+trapped. `k` encodes the trap's kind (overflow, division, explicit `trap`).
+
+**Global addresses**:
+
+| what | how (checked) |
+|---|---|
+| a global defined in this object, not preemptible | `adrp x, sym@PAGE` + `add x, x, sym@PAGEOFF` |
+| a global defined elsewhere | `adrp x, sym@GOTPAGE` + `ldr x, [x, sym@GOTPAGEOFF]` |
+| a function call | `bl sym` (the linker adds a stub for an imported one) |
+| a thread-local global | `adrp x0, sym@TLVPPAGE` + `ldr x0, [x0, sym@TLVPPAGEOFF]` + `ldr x8, [x0]` + `blr x8`; the address is returned in `x0`. The call preserves every register but `x0`, `x16`, `x17`, `lr` |
+
+## The frame (Darwin)
+
+```
+        caller's frame
+        ───────────────  ← sp on entry (16-aligned)
+        x29, x30           saved pair; x29 points here
+        callee-saved pairs (x19–x28, d8–d15) as used
+        locals and spill slots
+        outgoing stack arguments (fixed area, the largest any call needs)
+        ───────────────  ← sp in the body
+```
+
+- The frame pointer is always set up (`stp x29, x30, [sp, #-16]!`, `mov x29, sp`) except in leaf
+  functions that use no stack at all; Apple's tools and profilers walk frames by it.
+- Callee-saved registers are saved in pairs with `stp`.
+- **Stack probe**: a frame larger than 4096 bytes is allocated by calling `___chkstk_darwin` with the
+  size in `x9`, through `x16`, before `sp` moves (checked: 4000 bytes is not probed, 5000 is).
+- `alloca` moves `sp` at run time, so a function with one addresses its locals from `x29`.
+- Darwin user code may use 128 bytes below `sp` (the red zone) in leaf functions.
+
+**Proposed:** the layout. **Open:** stack protectors (`___stack_chk_guard`, as clang emits under
+`-fstack-protector`) — an IR function attribute, lowered here.
+
+## Encoding
+
+Every AArch64 instruction is 32 bits. The encoder is a table of descriptors (`mir.md § The MIR data
+model`), each with a function from operands to bits; its unit tests compare every descriptor against
+the system assembler (`as`) on a sample of operands, so the table cannot drift from the hardware.
+
+Branch ranges: `b`/`bl` ±128 MiB, `b.cond`/`cbz` ±1 MiB, `tbz` ±32 KiB. Within one function, only
+`tbz` and, in a very large function, `b.cond` can need relaxing.
+
+## Mach-O
+
+EMIT writes **relocatable object files** (`MH_OBJECT`, `CPU_TYPE_ARM64`), one per module, with:
+
+- `__TEXT,__text` (code), `__TEXT,__const` (read-only data, jump tables, switch tables),
+  `__TEXT,__cstring`, `__DATA,__data`, `__DATA,__bss`, `__DATA,__thread_vars` / `__thread_data` /
+  `__thread_bss` for thread-locals;
+- symbols prefixed `_` (C's `main` is `_main`), local labels `l`-prefixed;
+- `.subsections_via_symbols` set, so the linker may drop and reorder functions;
+- relocations: `ARM64_RELOC_BRANCH26`, `PAGE21`, `PAGEOFF12`, `GOT_LOAD_PAGE21`, `GOT_LOAD_PAGEOFF12`,
+  `TLVP_LOAD_PAGE21`, `TLVP_LOAD_PAGEOFF12`, `UNSIGNED`, `SUBTRACTOR`, `POINTER_TO_GOT`, with
+  `ADDEND` where the addend does not fit in the instruction;
+- `LC_BUILD_VERSION` naming macOS and the minimum version;
+- unwind information as **compact unwind** entries (`__LD,__compact_unwind`) for frames of the
+  standard shape above, and `__eh_frame` CFI for any other.
+
+Linking is done by the platform's linker (`ld`, through `clang` as the driver, so the SDK path and
+`libSystem` are found as for C); on arm64 `ld` also signs the executable ad hoc, which macOS requires
+to run it. Checking the writer: every object EMIT writes is read back by `otool`/`objdump` in the
+tests, and linked and run.
+
+**Proposed:** the writer as described, the system linker. **Open:** an EMIT linker (`mir.md` open
+question 5); DWARF (`__DWARF` sections, then `dsymutil`), which comes with debug information.
+
+## Runtime (`emitrt`)
+
+What the AArch64 lowering calls rather than emits: `i128` and wider division and remainder, `f128`
+arithmetic and conversions, any-width multiplication beyond an inline threshold, atomics wider than
+128 bits, `copy`/`fill` beyond an inline size (the platform's `memcpy`/`memmove`/`memset`).
+
+## Open questions, collected
+
+1. Stack protectors.
+2. Shrink-wrapping (shared with `mir.md`).
+3. DWARF and `dsymutil`.
+4. Whether `cc fast` departs from the C convention, and how far.

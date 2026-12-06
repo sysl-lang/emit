@@ -47,7 +47,7 @@ front end (cmit, later sysl, …)
   integers of any width with signedness on the operation (not the type), atomics with orderings, and
   calls carrying their convention. Every operation's overflow is one of: wraps, traps, or produces
   poison — chosen per instruction, never implied.
-- **MIR**: the same function with virtual registers, then physical ones; target instructions; stack
+- **MIR** ([`mir.md`](mir.md)): the same function with virtual registers, then physical ones; target instructions; stack
   slots; register-class constraints. One representation from selection to encoding.
 - **No high-level IR to start with.** Structured control flow, aggregates and loops are a possible
   later layer above the IR (for WebAssembly or GPU targets); adding it later costs nothing the
@@ -144,6 +144,7 @@ Tools worth building, in roughly this order:
 2. The reference interpreter; cmit lowers C to the IR, and the corpus runs in the interpreter.
 3. Pass manager, dominators, liveness; `mem2reg`, constant folding, DCE, CFG simplification, SCCP,
    GVN.
-4. MIR, selection, a linear-scan allocator, encoding, Mach-O: the first native target.
+4. Legalisation, MIR, selection, the SSA-based allocator, the frame, encoding, Mach-O: the first
+   native target ([`mir.md`](mir.md), [`aarch64.md`](aarch64.md)).
 5. The second, very different target.
 6. Better allocation, scheduling, inlining, loop passes; ELF; debug information; LTO.
