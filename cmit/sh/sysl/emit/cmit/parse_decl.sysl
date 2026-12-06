@@ -1,0 +1,763 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
+import sh.sysl.parsing.{Span, error, warning}
+
+// Declarations (C99 §6.7) and function definitions (§6.9.1).
+
+// Whether a declarator must have a name, must not, or may.
+enum Naming
+    Named
+    Abstract
+    Either
+end Naming
+
+private is_storage(t: CTok) -> bool =
+    t.kind == CKind.Keyword && (t.text == "typedef" || t.text == "extern" || t.text == "static" || t.text == "auto" || t.text == "register")
+
+private is_qualifier(t: CTok) -> bool =
+    t.kind == CKind.Keyword && (t.text == "const" || t.text == "volatile" || t.text == "restrict")
+
+private is_type_keyword(t: CTok) -> bool
+    if t.kind != CKind.Keyword then return false
+
+    t.text match
+        "void" | "char" | "short" | "int" | "long" | "float" | "double" | "signed" | "unsigned" | "_Bool" |
+                "_Complex" | "_Imaginary" | "struct" | "union" | "enum" -> true
+        _ -> false
+end is_type_keyword
+
+// Whether `t` can begin the specifiers of a type name: a type keyword, a qualifier, or a typedef name.
+starts_type_name(p: *Parser, t: CTok) -> bool = is_type_keyword(t) || is_qualifier(t) || p.is_typedef(t)
+
+// Whether the token at the cursor begins a declaration. A typedef name followed by `:` is a label.
+starts_declaration(p: *Parser) -> bool
+    val t = p.peek()
+
+    if is_storage(t) || t.is("inline") || is_type_keyword(t) || is_qualifier(t) then return true
+
+    p.is_typedef(t) && !p.peek_at(1).is(":")
+end starts_declaration
+
+// The name a declarator declares, or `""` for an abstract one.
+decl_name(d: Decl) -> string = d.kind match
+    DName(name) -> name
+    DPointer(_, inner) -> decl_name(inner)
+    DArray(inner, _, _, _, _) -> decl_name(inner)
+    DFunc(inner, _, _, _) -> decl_name(inner)
+
+// Whether `d` declares its name as a function: the derivation applied to the name itself is `( … )`.
+// `(*f(void))(int)` is one — `f` is a function returning a pointer — and `(*fp)(void)` is not.
+is_function_declarator(d: Decl) -> bool = d.kind match
+    DName(_) -> false
+    DPointer(_, inner) -> is_function_declarator(inner)
+    DArray(inner, _, _, _, _) -> if inner.kind is DName(_) then false else is_function_declarator(inner)
+    DFunc(inner, _, _, _) -> if inner.kind is DName(_) then true else is_function_declarator(inner)
+
+// The parameters of the function `d` declares (`is_function_declarator(d)`): those of the `( … )`
+// applied to the name itself, not of a function type it returns a pointer to.
+function_params(d: Decl) -> Buf[Param] = d.kind match
+    DName(_) -> buf()
+    DPointer(_, inner) -> function_params(inner)
+    DArray(inner, _, _, _, _) -> function_params(inner)
+    DFunc(inner, params, _, _) -> if inner.kind is DName(_) then params else function_params(inner)
+
+// The specifiers at the cursor. `storage` says whether a storage class may be among them; `what`
+// names the construct for the message when one is not allowed.
+parse_specs(p: *Parser, storage: bool, what: string) -> Specs
+    val m = p.at
+    var st = ""
+    var inline = false
+    var storage_span = Span(0, 0)
+    var inline_span = Span(0, 0)
+    var const_span = Span(0, 0)
+    var volatile_span = Span(0, 0)
+    var is_const = false
+    var is_volatile = false
+    var is_restrict = false
+    var words: Buf[string] = buf()
+    var base: Option[BaseType] = None
+
+    loop
+        val t = p.peek()
+
+        if is_storage(t) then
+            if !storage then
+                p.fail(t.span, s"'${t.text}' cannot appear in ${what}")
+            elif st != "" then
+                p.fail(t.span, s"'${t.text}' after '${st}': a declaration has at most one storage class")
+            else
+                st = t.text
+                storage_span = t.span
+
+            p.bump()
+        elif t.is("inline") then
+            if !storage then p.fail(t.span, s"'inline' cannot appear in ${what}")
+
+            if !inline then inline_span = t.span
+
+            inline = true
+            p.bump()
+        elif t.is("const") then
+            if !is_const then const_span = t.span
+
+            is_const = true
+            p.bump()
+        elif t.is("volatile") then
+            if !is_volatile then volatile_span = t.span
+
+            is_volatile = true
+            p.bump()
+        elif t.is("restrict") then
+            is_restrict = true
+            p.bump()
+        elif t.is("struct") || t.is("union") || t.is("enum") then
+            if base.is_some() || !words.is_empty() then
+                p.fail(t.span, s"'${t.text}' after another type specifier")
+
+            base = Some(if t.is("enum") then parse_enum(p) else parse_record(p))
+        elif t.is("_Complex") || t.is("_Imaginary") then
+            p.fail(t.span, s"'${t.text}' types are not supported")
+            p.bump()
+        elif is_type_keyword(t) then
+            if base.is_some() then p.fail(t.span, s"'${t.text}' after another type specifier")
+
+            words.push(t.text)
+            p.bump()
+        elif p.is_typedef(t) && base.is_none() && words.is_empty() then
+            base = Some(TypedefName(t.text))
+            p.bump()
+        else
+            break
+
+    val span = p.since(m)
+    val b = base match
+        Some(b) -> b
+        None ->
+            if words.is_empty() then
+                p.fail(if p.at > m then span else p.here(), s"expected a type, found ${p.peek().shown()}")
+                NoType
+            else
+                canonical_type(words) match
+                    Some(w) -> Builtin(w)
+                    None ->
+                        p.fail(span, s"'${joined(words)}' is not a type")
+                        NoType
+
+    Specs(span, st, inline, is_const, is_volatile, is_restrict, b, storage_span, inline_span, const_span, volatile_span)
+end parse_specs
+
+private joined(words: Buf[string]) -> string
+    var b = str_builder()
+
+    for i in 0..<words.len()
+        if i > 0 then b.push(" ")
+
+        b.push(words[i])
+
+    b.finish()
+end joined
+
+// The canonical spelling of a list of type keywords (C99 §6.7.2), or `None` when they make no type.
+canonical_type(words: Buf[string]) -> Option[string]
+    var void_ = 0
+    var bool_ = 0
+    var char_ = 0
+    var short_ = 0
+    var int_ = 0
+    var long_ = 0
+    var float_ = 0
+    var double_ = 0
+    var signed_ = 0
+    var unsigned_ = 0
+
+    for i in 0..<words.len()
+        words[i] match
+            "void" -> void_ += 1
+            "_Bool" -> bool_ += 1
+            "char" -> char_ += 1
+            "short" -> short_ += 1
+            "int" -> int_ += 1
+            "long" -> long_ += 1
+            "float" -> float_ += 1
+            "double" -> double_ += 1
+            "signed" -> signed_ += 1
+            _ -> unsigned_ += 1
+
+    val n = int(words.len())
+    val sign = signed_ + unsigned_
+
+    if void_ == 1 && n == 1 then return Some("void")
+    if bool_ == 1 && n == 1 then return Some("_Bool")
+    if float_ == 1 && n == 1 then return Some("float")
+    if double_ == 1 && n == 1 then return Some("double")
+    if double_ == 1 && long_ == 1 && n == 2 then return Some("long double")
+
+    if char_ == 1 && sign <= 1 && n == 1 + sign then
+        return Some(if signed_ == 1 then "signed char" elif unsigned_ == 1 then "unsigned char" else "char")
+
+    if void_ + bool_ + char_ + float_ + double_ > 0 || sign > 1 || int_ > 1 || short_ > 1 || long_ > 2 then return None
+    if short_ == 1 && long_ > 0 then return None
+
+    val kind = if short_ == 1 then "short" elif long_ == 1 then "long" elif long_ == 2 then "long long" else "int"
+
+    Some(if unsigned_ == 1 then s"unsigned ${kind}" else kind)
+end canonical_type
+
+// `struct` or `union`, its tag, and its members if it is a definition.
+private parse_record(p: *Parser) -> BaseType
+    val kw = p.peek()
+    val is_union = kw.is("union")
+
+    p.bump()
+
+    var tag = ""
+
+    if p.peek().kind == CKind.Ident then
+        tag = p.peek().text
+        p.bump()
+
+    if !p.accept("{") then
+        if tag == "" then p.fail(p.here(), s"expected a tag name or '{' after '${kw.text}', found ${p.peek().shown()}")
+
+        return Record(is_union, tag, None)
+
+    var members: Buf[MemberDecl] = buf()
+
+    while !p.is("}") && !p.at_end()
+        val m = p.at
+
+        if !starts_type_name(p, p.peek()) && !is_storage(p.peek()) && !p.is("inline") then
+            p.fail(p.here(), s"expected a member declaration, found ${p.peek().shown()}")
+            skip_member(p)
+            continue
+
+        val specs = parse_specs(p, false, "a member declaration")
+        var items: Buf[MemberDeclarator] = buf()
+
+        if !p.is(";") then
+            loop
+                var d: Option[Decl] = None
+
+                if !p.is(":") then
+                    val md = parse_declarator(p, Named)
+
+                    reject_identifier_list(p, md, false)
+                    d = Some(md)
+
+                var width: Option[Expr] = None
+
+                if p.accept(":") then width = Some(constant_expression(p))
+
+                items.push(MemberDeclarator(d, width))
+
+                if !p.accept(",") then break
+
+        if !p.expect(";", "after a member declaration") then skip_member(p)
+
+        members.push(MemberDecl(p.since(m), specs, items))
+
+    if members.is_empty() then p.fail(kw.span, s"a ${kw.text} needs at least one member")
+
+    p.expect("}", s"to close the ${kw.text}")
+    Record(is_union, tag, Some(members))
+end parse_record
+
+// After a bad member: on past the next `;`, or up to the `}` that closes the body.
+private skip_member(p: *Parser)
+    while !p.at_end() && !p.is("}")
+        if p.accept(";") then break
+
+        p.bump()
+
+    p.bad = false
+end skip_member
+
+// `enum`, its tag, and its enumerators if it is a definition.
+private parse_enum(p: *Parser) -> BaseType
+    val kw = p.peek()
+
+    p.bump()
+
+    var tag = ""
+
+    if p.peek().kind == CKind.Ident then
+        tag = p.peek().text
+        p.bump()
+
+    if !p.accept("{") then
+        if tag == "" then p.fail(p.here(), s"expected a tag name or '{' after 'enum', found ${p.peek().shown()}")
+
+        return EnumType(tag, None)
+
+    var items: Buf[Enumerator] = buf()
+
+    while !p.is("}") && !p.at_end()
+        val t = p.peek()
+
+        if t.kind != CKind.Ident then
+            p.fail(t.span, s"expected an enumerator name, found ${t.shown()}")
+            break
+
+        p.bump()
+        p.declare(t.text, NameKind.Ordinary, t.span)
+
+        var value: Option[Expr] = None
+
+        if p.accept("=") then value = Some(constant_expression(p))
+
+        items.push(Enumerator(t.span.to(p.previous()), t.text, value))
+
+        if !p.accept(",") then break
+
+    if items.is_empty() then p.fail(kw.span, "an enum needs at least one enumerator")
+
+    p.expect("}", "to close the enum")
+    EnumType(tag, Some(items))
+end parse_enum
+
+private parse_quals(p: *Parser) -> Quals
+    var q = no_quals()
+
+    loop
+        if p.accept("const") then
+            q = Quals(true, q.is_volatile, q.is_restrict)
+        elif p.accept("volatile") then
+            q = Quals(q.is_const, true, q.is_restrict)
+        elif p.accept("restrict") then
+            q = Quals(q.is_const, q.is_volatile, true)
+        else
+            return q
+end parse_quals
+
+// A declarator at the cursor (C99 §6.7.5, §6.7.6).
+parse_declarator(p: *Parser, naming: Naming) -> Decl
+    val m = p.at
+
+    if p.accept("*") then
+        val q = parse_quals(p)
+        val inner = parse_declarator(p, naming)
+
+        return decl(p.since(m), DPointer(q, inner))
+
+    var base = decl(Span(p.here().start, p.here().start), DName(""))
+    val t = p.peek()
+
+    if t.kind == CKind.Ident && naming != Naming.Abstract then
+        p.bump()
+        base = decl(t.span, DName(t.text))
+    elif t.is("(") && nested_declarator(p, naming) then
+        p.bump()
+        base = parse_declarator(p, naming)
+        p.expect(")", "to close the declarator")
+    elif naming == Naming.Named then
+        p.fail(t.span, s"expected a name to declare, found ${t.shown()}")
+
+    loop
+        if p.accept("[") then
+            val open = p.previous()
+            var is_static = p.accept("static")
+            val q = parse_quals(p)
+
+            if !is_static then is_static = p.accept("static")
+
+            var size: Option[Expr] = None
+            var star: Option[Span] = None
+
+            if p.is("*") && p.peek_at(1).is("]") then
+                star = Some(open)
+                p.bump()
+            elif !p.is("]") then
+                size = Some(assignment_expression(p))
+
+            p.expect("]", "to close the array declarator")
+            base = decl(p.since(m), DArray(base, q, is_static, size, star))
+        elif p.is("(") then
+            p.bump()
+
+            val (params, variadic, prototype) = parse_params(p)
+
+            base = decl(p.since(m), DFunc(base, params, variadic, prototype))
+        else
+            break
+
+    base
+end parse_declarator
+
+// Whether the `(` at the cursor opens a parenthesised declarator rather than a parameter list.
+private nested_declarator(p: *Parser, naming: Naming) -> bool
+    val next = p.peek_at(1)
+
+    if naming == Naming.Named then return true
+
+    if next.is("*") || next.is("(") || next.is("[") then return true
+
+    naming == Naming.Either && next.kind == CKind.Ident && !p.is_typedef(next)
+end nested_declarator
+
+// A parameter list, the cursor just past its `(`: the parameters, whether it ends in `...`, and
+// whether it is a prototype at all (`()` and an identifier list are not). The list is a region of its
+// own (function prototype scope, C99 §6.2.1p4), so a parameter hides a typedef for the rest of the
+// list only; a function body declares its parameters again in its own region.
+private parse_params(p: *Parser) -> (Buf[Param], bool, bool)
+    var params: Buf[Param] = buf()
+
+    if p.accept(")") then return (params, false, false)
+
+    if p.is("void") && p.peek_at(1).is(")") then
+        p.bump()
+        p.bump()
+        return (params, false, true)
+
+    if p.peek().kind == CKind.Ident && !p.is_typedef(p.peek()) then return (identifier_list(p), false, false)
+
+    var variadic = false
+
+    p.scope.open()
+
+    loop
+        if p.is("...") then
+            if params.is_empty() then p.fail(p.here(), "'...' needs a named parameter before it")
+
+            p.bump()
+            variadic = true
+            break
+
+        val t = p.peek()
+
+        if !starts_type_name(p, t) && !is_storage(t) && !t.is("inline") then
+            // A name where a later parameter's type belongs: clang's two readings of it.
+            if t.kind == CKind.Ident && (p.peek_at(1).kind == CKind.Ident || p.peek_at(1).is("*")) then
+                p.fail(t.span, s"unknown type name '${t.text}'")
+            elif t.kind == CKind.Ident then
+                p.fail(t.span, "type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int")
+            else
+                p.fail(t.span, s"expected a parameter, found ${t.shown()}")
+
+            while !p.at_end() && !p.is(")") && !p.is(";") && !p.is("{")
+                p.bump()
+
+            break
+
+        val m = p.at
+        val specs = parse_specs(p, true, "a parameter")
+
+        if specs.storage != "" && specs.storage != "register" then
+            p.fail(specs.span, s"a parameter cannot be '${specs.storage}'")
+
+        if specs.inline then p.fail(specs.span, "a parameter cannot be 'inline'")
+
+        val d = parse_declarator(p, Naming.Either)
+
+        p.declare(decl_name(d), NameKind.Ordinary, d.span)
+        params.push(Param(p.since(m), specs, d))
+
+        if !p.accept(",") then break
+
+    p.scope.close()
+    p.expect(")", "to close the parameter list")
+    (params, variadic, true)
+end parse_params
+
+// An identifier list (§6.7.5.3p3), the cursor at its first name: each name an `int` parameter until
+// a definition's declaration list says otherwise. A name twice is clang's error.
+private identifier_list(p: *Parser) -> Buf[Param]
+    var params: Buf[Param] = buf()
+
+    loop
+        val t = p.peek()
+
+        if t.kind != CKind.Ident then
+            p.fail(t.span, "expected identifier")
+
+            while !p.at_end() && !p.is(")") && !p.is(";") && !p.is("{")
+                p.bump()
+
+            break
+
+        p.bump()
+
+        for i in 0..<params.len()
+            if decl_name(params[i].decl) == t.text then p.fail(t.span, s"redefinition of parameter '${t.text}'")
+
+        val int_specs = Specs(t.span, "", false, false, false, false, Builtin("int"), Span(0, 0), Span(0, 0), Span(0, 0),
+            Span(0, 0))
+
+        params.push(Param(t.span, int_specs, decl(t.span, DName(t.text))))
+
+        if !p.accept(",") then break
+
+    p.expect(")", "to close the parameter list")
+    params
+end identifier_list
+
+// Whether the function `d` declares (`is_function_declarator(d)`) has an identifier list.
+has_identifier_list(d: Decl) -> bool = d.kind match
+    DName(_) -> false
+    DPointer(_, inner) -> has_identifier_list(inner)
+    DArray(inner, _, _, _, _) -> has_identifier_list(inner)
+    DFunc(inner, params, _, prototype) ->
+        if inner.kind is DName(_) then !prototype && !params.is_empty() else has_identifier_list(inner)
+
+// `d` with `params` as the parameters of the function it declares.
+private with_params(d: Decl, params: Buf[Param]) -> Decl = d.kind match
+    DName(_) -> d
+    DPointer(q, inner) -> decl(d.span, DPointer(q, with_params(inner, params)))
+    DArray(inner, q, is_static, size, star) -> decl(d.span, DArray(with_params(inner, params), q, is_static, size, star))
+    DFunc(inner, ps, variadic, prototype) ->
+        if inner.kind is DName(_) then
+            decl(d.span, DFunc(inner, params, variadic, prototype))
+        else
+            decl(d.span, DFunc(with_params(inner, ps), ps, variadic, prototype))
+
+// Where the name `d` declares is written.
+private name_span(d: Decl) -> Span = d.kind match
+    DName(_) -> d.span
+    DPointer(_, inner) -> name_span(inner)
+    DArray(inner, _, _, _, _) -> name_span(inner)
+    DFunc(inner, _, _, _) -> name_span(inner)
+
+// The first name of an identifier list anywhere in `d`, its parameters' declarators included, but
+// that of the function a definition's declarator `d` declares when `own`: only a definition may have
+// one (§6.7.5.3p3).
+private stray_identifier_list(d: Decl, own: bool) -> Option[Span] = d.kind match
+    DName(_) -> None
+    DPointer(_, inner) -> stray_identifier_list(inner, own)
+    DArray(inner, _, _, _, _) -> stray_identifier_list(inner, own)
+    DFunc(inner, params, _, prototype) ->
+        if !prototype && !params.is_empty() && !(own && inner.kind is DName(_)) then return Some(params[0].span)
+
+        for i in 0..<params.len()
+            stray_identifier_list(params[i].decl, false) match
+                Some(s) -> return Some(s)
+                None -> ()
+
+        stray_identifier_list(inner, own)
+
+// The error for an identifier list in `d` where none may be.
+private reject_identifier_list(p: *Parser, d: Decl, own: bool)
+    stray_identifier_list(d, own) match
+        Some(s) -> p.fail(s, "a parameter list without types is only allowed in a function definition")
+        None -> ()
+
+// The declaration list of an old-style definition (§6.9.1p6), the cursor just past its declarator:
+// the parameters `idents` names, each with the specifiers and declarator a declaration there gives
+// it, or still an `int` where none does, which is clang's error. A declaration may name only
+// parameters, each once, with no storage class but `register` and no initializer; clang's errors.
+private declaration_list(p: *Parser, idents: Buf[Param]) -> Buf[Param]
+    var params: Buf[Param] = buf()
+    var given: Buf[bool] = buf()
+
+    for i in 0..<idents.len()
+        params.push(idents[i])
+        given.push(false)
+
+    while starts_declaration(p)
+        val m = p.at
+        val specs = parse_specs(p, true, "a declaration")
+
+        if specs.storage != "" && specs.storage != "register" then
+            p.fail(specs.storage_span, "invalid storage class specifier in function declarator")
+
+        if specs.inline then p.fail(specs.inline_span, "'inline' can only appear on functions")
+
+        if p.accept(";") then
+            p.fail(p.toks[m].span, "declaration does not declare a parameter")
+            continue
+
+        loop
+            val d = parse_declarator(p, Naming.Named)
+            val name = decl_name(d)
+            var k: usize = 0
+
+            while k < idents.len() && decl_name(idents[k].decl) != name
+                k += 1
+
+            if k == idents.len() then
+                p.fail(name_span(d), s"parameter named '${name}' is missing")
+            elif given[k] then
+                p.fail(name_span(d), s"redefinition of parameter '${name}'")
+            else
+                reject_identifier_list(p, d, false)
+                params[k] = Param(p.since(m), specs, d)
+                given[k] = true
+
+            if p.is("=") then
+                p.fail(Span(p.previous().end, p.previous().end), "expected ';' at end of declaration")
+                p.bump()
+
+                val _ = parse_initializer(p)
+
+            if !p.accept(",") then break
+
+        p.expect(";", "after the declaration")
+
+    for k in 0..<idents.len()
+        if !given[k] then
+            p.fail(idents[k].span, s"parameter '${decl_name(idents[k].decl)}' was not declared, defaults to 'int'; ISO C99 and later do not support implicit int")
+
+    params
+end declaration_list
+
+// A type name: what a cast, `sizeof` and a compound literal name (C99 §6.7.6).
+parse_type_name(p: *Parser) -> TypeName
+    val m = p.at
+    val specs = parse_specs(p, false, "a type name")
+    val d = parse_declarator(p, Naming.Abstract)
+
+    reject_identifier_list(p, d, false)
+    TypeName(p.since(m), specs, d)
+end parse_type_name
+
+// An initializer: an expression, or a brace-enclosed list (C99 §6.7.8).
+parse_initializer(p: *Parser) -> Init
+    if p.is("{") then return parse_init_list(p)
+
+    val e = assignment_expression(p)
+
+    Init(e.span, IExpr(e))
+end parse_initializer
+
+// `{ … }` at the cursor.
+parse_init_list(p: *Parser) -> Init
+    val m = p.at
+    val open = p.peek()
+
+    p.bump()
+
+    var items: Buf[InitItem] = buf()
+
+    while !p.is("}") && !p.at_end()
+        var ds: Buf[Designator] = buf()
+
+        loop
+            if p.accept(".") then
+                val t = p.peek()
+
+                if t.kind != CKind.Ident then
+                    p.fail(t.span, s"expected a member name after '.', found ${t.shown()}")
+                    break
+
+                p.bump()
+                ds.push(Field(t.text))
+            elif p.accept("[") then
+                val e = constant_expression(p)
+
+                if p.is("...") then p.fail(p.here(), "designator ranges '[a ... b]' are not supported")
+
+                p.expect("]", "to close the designator")
+                ds.push(At(e))
+            else
+                break
+
+        if !ds.is_empty() then p.expect("=", "after the designator")
+
+        items.push(InitItem(ds, parse_initializer(p)))
+
+        if !p.accept(",") then break
+
+    if items.is_empty() then p.fail(open.span, "an initializer list needs at least one item")
+
+    p.expect("}", "to close the initializer list")
+    Init(p.since(m), IList(items))
+end parse_init_list
+
+// One declaration or function definition at file scope, appended to `items`.
+external(p: *Parser, items: *Buf[External])
+    val m = p.at
+
+    if p.accept(";") then
+        p.fail(p.previous(), "a ';' at file scope declares nothing")
+        return
+
+    val specs = parse_specs(p, true, "a declaration")
+
+    if p.accept(";") then
+        items.push(ExtDecl(Declaration(p.since(m), specs, buf())))
+        return
+
+    var d = parse_declarator(p, Naming.Named)
+
+    if is_function_declarator(d) && (p.is("{") || starts_declaration(p)) then
+        // An old-style definition (§6.9.1p6): its declaration list gives the identifier list's
+        // parameters their types. Clang warns of every such definition, as C23 has none.
+        if has_identifier_list(d) then
+            d = with_params(d, declaration_list(p, function_params(d)))
+            p.report.add(warning(name_span(d), "a function definition without a prototype is deprecated in all versions of C and is not supported in C23"))
+        elif !p.is("{") then
+            p.fail(Span(p.previous().end, p.previous().end), "expected ';' after top level declarator")
+
+            // On past the body the declarations go with, as one definition.
+            while !p.at_end() && !p.is("{")
+                p.bump()
+
+            if p.is("{") then
+                val _ = parse_compound(p)
+
+            return
+
+        if !p.is("{") then
+            p.fail(p.here(), "expected function body after function declarator")
+            return
+
+        reject_identifier_list(p, d, true)
+
+        if specs.storage == "typedef" then p.fail(specs.span, "a typedef cannot have a body")
+
+        p.declare(decl_name(d), NameKind.Ordinary, d.span)
+
+        val body = parse_body(p, function_params(d))
+
+        items.push(ExtFunc(FuncDef(p.since(m), specs, d, body)))
+        return
+
+    items.push(ExtDecl(rest_of_declaration(p, m, specs, d)))
+end external
+
+// A declaration inside a block, or as the first clause of a `for`, at the cursor.
+block_declaration(p: *Parser) -> Declaration
+    val m = p.at
+    val specs = parse_specs(p, true, "a declaration")
+
+    if p.accept(";") then return Declaration(p.since(m), specs, buf())
+
+    val d = parse_declarator(p, Naming.Named)
+
+    if is_function_declarator(d) && p.is("{") then
+        p.fail(p.here(), "a function cannot be defined inside another function")
+
+        val _ = parse_compound(p)
+
+        return Declaration(p.since(m), specs, buf())
+
+    rest_of_declaration(p, m, specs, d)
+end block_declaration
+
+// The rest of a declaration whose specifiers and first declarator `first` are read.
+private rest_of_declaration(p: *Parser, m: usize, specs: Specs, first: Decl) -> Declaration
+    var items: Buf[InitDeclarator] = buf()
+    var d = first
+
+    loop
+        val name = decl_name(d)
+
+        reject_identifier_list(p, d, false)
+        p.declare(name, if specs.storage == "typedef" then NameKind.TypedefName else NameKind.Ordinary, d.span)
+
+        var init: Option[Init] = None
+
+        if p.accept("=") then
+            if specs.storage == "typedef" then p.fail(p.previous(), "a typedef cannot have an initializer")
+
+            init = Some(parse_initializer(p))
+
+        items.push(InitDeclarator(d, init))
+
+        if !p.accept(",") then break
+
+        d = parse_declarator(p, Naming.Named)
+
+    p.expect(";", "after the declaration")
+    Declaration(p.since(m), specs, items)
+end rest_of_declaration

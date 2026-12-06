@@ -1,0 +1,230 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{from_utf8_lossy, str_builder}
+import sh.sysl.parsing.{SourceSet, Span, source_of, source_set}
+
+// Where source text comes from, and where a span points once it has come.
+//
+// **A translation unit is several files**, and a diagnostic in a header has to quote the header. So
+// every file read is given a range of one offset space, starting where the previous file's ended —
+// clang's source manager, in miniature — and a `Span` anywhere in the compiler is an ordinary span
+// over that space. That space is `parsing`'s `SourceSet`, which answers which file an offset is in
+// and where in it (`where`, `locate`), and against which `Report.render_in` quotes every diagnostic
+// from its own file. `Sources` adds what is C's own: the text each file was read as, with its line
+// splices taken out.
+//
+// **Trigraphs are replaced and lines spliced here, before the lexer sees the text** (C99 translation
+// phases 1 and 2, §5.1.1.2). The nine `??x` become the characters they stand for (§5.2.1.1) — `??/`
+// is a backslash, so `??/` at the end of a line splices it — and a backslash at the end of a line
+// joins it to the next anywhere, even inside a token. The lexer reads the text that makes, and every
+// offset it makes is moved back to the original text by `original`, which is the text a diagnostic
+// quotes: a replaced trigraph is the three characters it was written as.
+//
+// **`#line` moves where the lines that follow it are presumed to be** (§6.10.4), which is what
+// `__LINE__`, `__FILE__`, a `-g` line entry and a rendered diagnostic say. The marks are the
+// `SourceSet`'s own (`mark`, `renumber`; each input has its own, so a header's `#line` ends with the
+// header), `SourceSet.presumed` answers them, and `Report.render_in` names the presumed file and line
+// while quoting the text as it is.
+
+// What the preprocessor reads `#include`d files through: a path to its text, or `None` where there is
+// no such file. A program reads the disk; a test hands over a table of in-memory files.
+trait FileReader
+    read(self, path: string) -> Option[string]
+
+// Files held in memory, by path.
+struct MemoryFiles
+    names: Buf[string]
+    texts: Buf[string]
+
+    // One more file, or a new text for one already held.
+    add(*self, name: string, text: string)
+        for i in 0..<self.names.len()
+            if self.names[i] == name then
+                self.texts[i] = text
+                return
+
+        self.names.push(name)
+        self.texts.push(text)
+    end add
+end MemoryFiles
+
+impl FileReader for MemoryFiles
+    read(self, path: string) -> Option[string]
+        val want = normal_path(path)
+
+        for i in 0..<self.names.len()
+            if normal_path(self.names[i]) == want then return Some(self.texts[i])
+
+        None
+    end read
+
+// An empty table of files.
+memory_files() -> MemoryFiles = MemoryFiles(buf(), buf())
+
+// `path` with every `./` step and every `dir/..` pair taken out, so `a/./b/../c.h` and `a/c.h` name one
+// file. A leading `..` that has nothing to cancel stays.
+normal_path(path: string) -> string
+    var parts: Buf[string] = buf()
+    val absolute = path.starts_with("/")
+    val bytes = path.bytes
+    var start = 0
+    var i = 0
+
+    loop
+        if i >= bytes.len || bytes[i] == u8('/') then
+            val part = from_utf8_lossy(bytes[start..<i])
+
+            if part == "" || part == "." then
+                ()
+            elif part == ".." && parts.len() > 0 && parts[parts.len() - 1] != ".." then
+                parts.pop()
+            else
+                parts.push(part)
+
+            if i >= bytes.len then break
+
+            start = i + 1
+
+        i += 1
+
+    var out = str_builder()
+
+    if absolute then out.push("/")
+
+    for k in 0..<parts.len()
+        if k > 0 then out.push("/")
+
+        out.push(parts[k])
+
+    out.finish()
+end normal_path
+
+// The directory part of `path`, with its trailing `/`, or `""` for a bare name.
+dir_of(path: string) -> string
+    val bytes = path.bytes
+    var i = bytes.len
+
+    while i > 0
+        if bytes[i - 1] == u8('/') then return from_utf8_lossy(bytes[0..<i])
+
+        i -= 1
+
+    ""
+end dir_of
+
+// One file of a translation unit, as the lexer reads it.
+struct SourceFile
+    // The text as written, kept alive for the `SourceSet`'s `Source` to borrow.
+    text: string
+    // The text with every trigraph replaced and every backslash-newline taken out, which is what the
+    // lexer reads.
+    spliced: string
+    // Where this file's offsets begin in the shared space.
+    base: usize
+    // For each splice taken out and each trigraph replaced, the offset in `spliced` after it and how
+    // many bytes all of them up to and including it removed.
+    splice_at: Buf[usize]
+    splice_removed: Buf[usize]
+    // The offset in `text` of every trigraph, in order.
+    trigraphs: Buf[usize]
+
+    // The offset in the written text of offset `o` of the spliced text.
+    original(self, o: usize) -> usize
+        var removed = 0
+        var i = 0
+
+        while i < self.splice_at.len() && self.splice_at[i] <= o
+            removed = self.splice_removed[i]
+            i += 1
+
+        o + removed
+    end original
+
+    // A span of the shared space over spliced offsets `start..<end`.
+    span(self, start: usize, end: usize) -> Span =
+        Span(self.base + self.original(start), self.base + self.original(end))
+end SourceFile
+
+// Every file a translation unit read, in the order it was read: the shared offset space, and beside
+// each file at the same index the text the lexer reads.
+struct Sources
+    set: SourceSet
+    files: Buf[SourceFile]
+
+    // A file added to the space; the answer is its index.
+    add(*self, name: string, text: string) -> usize
+        var spliced: Buf[u8] = buf()
+        var at: Buf[usize] = buf()
+        var removed: Buf[usize] = buf()
+        var trigraphs: Buf[usize] = buf()
+        val bytes = text.bytes
+        var kept = 0
+        var total = 0
+        var i = 0
+        var run = 0
+
+        while i < bytes.len
+            val tri = trigraph_at(bytes, i)
+            val width: usize = if tri.is_some() then 3 else 1
+            val c = tri.unwrap_or(bytes[i])
+            val newline = if c == u8('\\') then newline_at(bytes, i + width) else 0
+
+            if tri.is_none() && newline == 0 then
+                i += 1
+                continue
+
+            spliced.extend(bytes[run..<i])
+            kept += i - run
+
+            if tri.is_some() then trigraphs.push(i)
+
+            if newline > 0 then
+                total += width + newline
+            else
+                spliced.push(c)
+                kept += 1
+                total += 2
+
+            at.push(kept)
+            removed.push(total)
+            i += width + newline
+            run = i
+
+        spliced.extend(bytes[run..<bytes.len])
+
+        val i = self.set.add(source_of(name, text))
+
+        self.files.push(SourceFile(text, from_utf8_lossy(spliced.view()), self.set.base(i), at, removed, trigraphs))
+        i
+    end add
+
+    // The path file `i` was read by, which is what `__FILE__` and a diagnostic name.
+    name(self, i: usize) -> string = self.set.at(i).name
+
+    // `name:line:col` of `offset`, the name and line presumed (`SourceSet.presumed`); `?` with no files.
+    where(self, offset: usize) -> string =
+        self.set.presumed(offset) match
+            Some(p) -> s"${p}"
+            None -> "?"
+end Sources
+
+// An empty space of files.
+sources() -> Sources = Sources(source_set(), buf())
+
+// The character the trigraph at `b[i]` stands for (C99 §5.2.1.1), or `None` where none begins there.
+trigraph_at(b: []const u8, i: usize) -> Option[u8]
+    if i + 2 >= b.len || b[i] != u8('?') || b[i + 1] != u8('?') then return None
+
+    trigraph_lasts.bytes.index_of(b[i + 2]).map((k) -> trigraph_stands_for.bytes[k])
+end trigraph_at
+
+// The third characters of the nine trigraphs, and beside each what it stands for.
+private val trigraph_lasts = "=(/)'<!>-"
+private val trigraph_stands_for = "#[\\]^{|}~"
+
+// How many bytes the line end at `b[i]` takes — 1 for `\n`, 2 for `\r\n` — or 0 where none is.
+private newline_at(b: []const u8, i: usize) -> usize =
+    if i < b.len && b[i] == u8('\n') then 1
+    elif i + 1 < b.len && b[i] == u8('\r') && b[i + 1] == u8('\n') then 2
+    else 0

@@ -1,0 +1,504 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
+import sh.sysl.parsing.Span
+
+// The C types the checker gives declarations and expressions, at the widths and signedness of the
+// target description its tables hold (`target.sysl`; by default `docs/abi.md`'s: `char` 8 bits and
+// unsigned, `short` and `int` 16, `long` 32, pointers 16, every alignment 1).
+//
+// **A type is a value; a struct, union or enum is an index into the checker's tables.** A tag's type
+// is completed after it is first named (`struct s *p; struct s { … };`), and a pointer to a
+// struct may be inside the struct itself, so the type holds only which record it is and the record
+// holds the members. Two record types are the same type exactly when they are the same index.
+//
+// `float` is IEEE binary32 and `double` and `long double` are both binary64 (`Target.float_size`,
+// `double_size`, `long_double_size`), as clang has them for msp430; `long double` is still its own type.
+
+// The integer types, in rank order (C99 §6.3.1.1).
+enum IntKind
+    Bool
+    Char
+    SChar
+    UChar
+    Short
+    UShort
+    IInt
+    UInt
+    Long
+    ULong
+    LLong
+    ULLong
+
+// The C spelling of an integer type.
+int_name(k: IntKind) -> string = k match
+    Bool -> "_Bool"
+    Char -> "char"
+    SChar -> "signed char"
+    UChar -> "unsigned char"
+    Short -> "short"
+    UShort -> "unsigned short"
+    IInt -> "int"
+    UInt -> "unsigned int"
+    Long -> "long"
+    ULong -> "unsigned long"
+    LLong -> "long long"
+    ULLong -> "unsigned long long"
+
+// Its width, size and signedness are the target's (`Target.bits`, `size`, `signed`, `wrap`).
+
+// The real floating types, in rank order (C99 §6.3.1.8).
+enum FloatKind
+    Float
+    Double
+    LDouble
+
+float_name(k: FloatKind) -> string = k match
+    Float -> "float"
+    Double -> "double"
+    LDouble -> "long double"
+
+float_rank(k: FloatKind) -> int = k match
+    Float -> 1
+    Double -> 2
+    LDouble -> 3
+
+struct CType
+    kind: &TypeKind
+    q: Quals
+
+enum TypeKind
+    TVoid
+    TInt(k: IntKind)
+    TFloat(k: FloatKind)
+    TPtr(to: CType)
+    // `len` is absent for an array of unknown size, `int a[]`, and for a variable-length array, whose
+    // size is `vla`, an index into `TypeTables.dims` (§6.7.5.2p4).
+    TArray(of: CType, len: Option[u64], vla: Option[usize])
+    // `prototype` is false for `int f()`, which says nothing about the parameters.
+    TFunc(ret: CType, params: Buf[CType], variadic: bool, prototype: bool)
+    // An index into the checker's records.
+    TRecord(id: usize)
+    // An index into the checker's enums.
+    TEnum(id: usize)
+    // What an expression or declaration that already drew a diagnostic has, so it draws no more.
+    TError
+
+ctype(kind: TypeKind) -> CType = CType(kind, no_quals())
+
+t_void() -> CType = ctype(TVoid)
+t_int_of(k: IntKind) -> CType = ctype(TInt(k))
+t_int() -> CType = t_int_of(IInt)
+t_uint() -> CType = t_int_of(UInt)
+// A 16-bit word, whatever `int` is: `unsigned short`, which every target has 16 bits wide.
+t_word() -> CType = t_int_of(UShort)
+t_char() -> CType = t_int_of(Char)
+t_float_of(k: FloatKind) -> CType = ctype(TFloat(k))
+t_double() -> CType = t_float_of(Double)
+t_error() -> CType = ctype(TError)
+ptr_to(t: CType) -> CType = ctype(TPtr(t))
+
+// `t` with no qualifiers of its own.
+unqual(t: CType) -> CType = CType(t.kind, no_quals())
+
+// `t` with `q` added to its own qualifiers.
+qualified(t: CType, q: Quals) -> CType =
+    CType(t.kind, Quals(t.q.is_const || q.is_const, t.q.is_volatile || q.is_volatile, t.q.is_restrict || q.is_restrict))
+
+// Whether every qualifier of `inner` is among `outer`'s.
+quals_within(inner: Quals, outer: Quals) -> bool =
+    (!inner.is_const || outer.is_const) && (!inner.is_volatile || outer.is_volatile) && (!inner.is_restrict || outer.is_restrict)
+
+same_quals(a: Quals, b: Quals) -> bool =
+    a.is_const == b.is_const && a.is_volatile == b.is_volatile && a.is_restrict == b.is_restrict
+
+is_void(t: CType) -> bool = t.kind is TVoid
+is_error(t: CType) -> bool = t.kind is TError
+is_ptr(t: CType) -> bool = t.kind is TPtr(_)
+is_array(t: CType) -> bool = t.kind is TArray(_, _, _)
+
+// A variable-length array type: an array whose size is not an integer constant expression, or whose
+// elements are such arrays (§6.7.5.2p4).
+is_vla(t: CType) -> bool = t.kind match
+    TArray(of, _, vla) -> vla.is_some() || is_vla(of)
+    _ -> false
+
+// A variably modified type: one a variable-length array type is part of, through arrays and pointers
+// (§6.7.5p3). A function type's parameters are in a scope of their own and do not make it one.
+is_vm(t: CType) -> bool = t.kind match
+    TArray(of, _, vla) -> vla.is_some() || is_vm(of)
+    TPtr(to) -> is_vm(to)
+    _ -> false
+is_func(t: CType) -> bool = t.kind is TFunc(_, _, _, _)
+is_record(t: CType) -> bool = t.kind is TRecord(_)
+
+// Integer types and enums.
+is_integer(t: CType) -> bool = t.kind match
+    TInt(_) -> true
+    TEnum(_) -> true
+    _ -> false
+
+// `float`, `double` and `long double`.
+is_floating(t: CType) -> bool = t.kind is TFloat(_)
+
+// The floating kind of a floating type; `Double` for anything else.
+float_kind(t: CType) -> FloatKind = t.kind match
+    TFloat(k) -> k
+    _ -> Double
+
+is_arithmetic(t: CType) -> bool = is_integer(t) || is_floating(t)
+
+is_scalar(t: CType) -> bool = is_arithmetic(t) || is_ptr(t)
+
+// What a pointer points to; `void` for anything else.
+pointee(t: CType) -> CType = t.kind match
+    TPtr(to) -> to
+    _ -> t_void()
+
+// What an array holds; `t` itself for anything else.
+element(t: CType) -> CType = t.kind match
+    TArray(of, _, _) -> of
+    _ -> t
+
+// The return type of a function type.
+returns(t: CType) -> CType = t.kind match
+    TFunc(ret, _, _, _) -> ret
+    _ -> t_error()
+
+// A record's member, with where it is.
+struct Member
+    name: string
+    ty: CType
+    // The byte the member starts at; for a bit-field, the byte holding its first bit.
+    offset: u64
+    // For a bit-field: its width, and its first bit counted from the start of the record.
+    width: Option[u64]
+    bit: u64
+    span: Span
+end Member
+
+// A struct or union: its members once it is complete.
+struct Record
+    is_union: bool
+    tag: string
+    complete: bool
+    // A struct whose last member is an array of unknown size (§6.7.2.1p16).
+    flexible: bool
+    members: Buf[Member]
+    size: u64
+    span: Span
+end Record
+
+// An enum. **Its compatible integer type is `unsigned int` when no enumerator is negative and `int`
+// otherwise**, as clang chooses (C99 §6.7.2.2p4 leaves it to the implementation); the enumerators
+// themselves are `int` constants.
+struct EnumInfo
+    tag: string
+    complete: bool
+    signed: bool
+    span: Span
+end EnumInfo
+
+// The size of a variable-length array type, `of size[n]`: the expression `n`, evaluated where the
+// declarator or type name holding it is reached (§6.7.5.2p5), or none for `[*]`. One read in a
+// parameter's declarator (`param`) is evaluated on entry to the function it is a parameter of, and
+// only there.
+struct VlaDim
+    size: Option[Expr]
+    of: CType
+    param: bool
+
+// The tables a type's indices refer to, with the questions only they can answer, and the target
+// description every size, width and signedness is read from.
+struct TypeTables
+    records: Buf[&Record]
+    enums: Buf[&EnumInfo]
+    target: Target
+    dims: Buf[VlaDim]
+
+    // The integer kind an integer or enum type computes in.
+    int_kind(self, t: CType) -> IntKind = t.kind match
+        TInt(k) -> k
+        TEnum(id) -> if self.enums[id].signed then IInt else UInt
+        _ -> IInt
+
+    // The integer promotions (§6.3.1.1p2): every type of lower rank becomes `int` when `int` holds
+    // all its values — at 16-bit `int`, all but `unsigned short`, which becomes `unsigned int`;
+    // `long` and `unsigned long` stay as they are (`Target.promote`).
+    // A floating type is its own: `float` is not promoted (C99 §6.3.1.8, `FLT_EVAL_METHOD` 0).
+    promote(self, t: CType) -> CType = if is_floating(t) then unqual(t) else t_int_of(self.target.promote(self.int_kind(t)))
+
+    // The default argument promotions (§6.5.2.2p6): an integer's promotion, `double` for a `float`,
+    // any other type itself, unqualified.
+    arg_promoted(self, t: CType) -> CType
+        if t.kind is TFloat(Float) then return t_double()
+
+        if is_integer(t) then return self.promote(t)
+
+        unqual(t)
+    end arg_promoted
+
+    // The promotion of a bit-field of type `t` and `width` bits, as clang gives it (§6.3.1.1p2): one
+    // narrower than `int`, or as wide and signed, is an `int`, one as wide and unsigned an `unsigned
+    // int`, whatever its declared type; a wider one, which only a `long` may be, promotes as its type.
+    bit_field_promote(self, t: CType, width: u64) -> CType
+        val int_bits = self.target.bits(IInt)
+
+        if width < int_bits || (width == int_bits && self.target.signed(self.int_kind(t))) then
+            t_int()
+        elif width == int_bits then
+            t_uint()
+        else
+            self.promote(t)
+    end bit_field_promote
+
+    // The usual arithmetic conversions (§6.3.1.8) of the promoted operands: the higher-ranked floating
+    // type when either is floating (an integer meeting one converts to it), else `Target.common`.
+    common(self, a: CType, b: CType) -> CType
+        if is_floating(a) || is_floating(b) then
+            val ka = if is_floating(a) then float_rank(float_kind(a)) else 0
+            val kb = if is_floating(b) then float_rank(float_kind(b)) else 0
+
+            return if ka >= kb then t_float_of(float_kind(a)) else t_float_of(float_kind(b))
+
+        t_int_of(self.target.common(self.int_kind(self.promote(a)), self.int_kind(self.promote(b))))
+    end common
+
+    // The size in bytes of a complete object type; `None` for `void`, a function, an incomplete type
+    // and a variable-length array type, whose size is known only when the program runs.
+    size_of(self, t: CType) -> Option[u64] = t.kind match
+        TVoid -> None
+        TInt(k) -> Some(self.target.size(k))
+        TFloat(k) -> Some(self.target.float_size_of(k))
+        TPtr(_) -> Some(self.target.ptr_size)
+        TArray(of, len, _) -> len match
+            Some(n) -> self.size_of(of) match
+                Some(s) -> Some(n * s)
+                None -> None
+            None -> None
+        TFunc(_, _, _, _) -> None
+        TRecord(id) -> if self.records[id].complete then Some(self.records[id].size) else None
+        TEnum(id) -> if self.enums[id].complete then Some(self.target.int_size) else None
+        TError -> Some(1)
+
+    // A variable-length array type is complete (§6.7.5.2p4); an array of unknown size is not.
+    is_complete(self, t: CType) -> bool = t.kind match
+        TArray(of, len, vla) -> (len.is_some() || vla.is_some()) && self.is_complete(of)
+        _ -> self.size_of(t).is_some()
+
+    // An object type: anything but a function type.
+    is_object(self, t: CType) -> bool = !is_func(t)
+
+    // Whether `a` and `b` are compatible types (§6.2.7), qualifiers included.
+    compatible(self, a: CType, b: CType) -> bool
+        if is_error(a) || is_error(b) then return true
+
+        if !same_quals(a.q, b.q) then return false
+
+        self.compatible_unqual(a, b)
+    end compatible
+
+    // The same with the outermost qualifiers ignored.
+    compatible_unqual(self, a: CType, b: CType) -> bool
+        a.kind match
+            TError -> return true
+            TVoid -> return is_void(b)
+            TInt(k) -> return b.kind match
+                TInt(j) -> j == k
+                TEnum(_) -> self.int_kind(b) == k
+                TError -> true
+                _ -> false
+            TEnum(id) -> return b.kind match
+                TEnum(jd) -> jd == id
+                TInt(j) -> self.int_kind(a) == j
+                TError -> true
+                _ -> false
+            TFloat(k) -> return b.kind match
+                TFloat(j) -> j == k
+                TError -> true
+                _ -> false
+            TRecord(id) -> return b.kind match
+                TRecord(jd) -> jd == id
+                TError -> true
+                _ -> false
+            TPtr(x) -> return b.kind match
+                TPtr(y) -> self.compatible(x, y)
+                TError -> true
+                _ -> false
+            // A variable-length array's size is not known here: it is compatible with any (§6.7.5.2p6).
+            TArray(x, n, _) -> return b.kind match
+                TArray(y, m, _) ->
+                    if !self.compatible(x, y) then return false
+
+                    n match
+                        Some(nn) -> m match
+                            Some(mm) -> nn == mm
+                            None -> true
+                        None -> true
+                TError -> true
+                _ -> false
+            TFunc(r1, p1, v1, pr1) -> return b.kind match
+                TFunc(r2, p2, v2, pr2) -> self.compatible_funcs(r1, p1, v1, pr1, r2, p2, v2, pr2)
+                TError -> true
+                _ -> false
+    end compatible_unqual
+
+    private compatible_funcs(self, r1: CType, p1: Buf[CType], v1: bool, pr1: bool, r2: CType, p2: Buf[CType], v2: bool,
+            pr2: bool) -> bool
+        if !self.compatible(r1, r2) then return false
+
+        if pr1 && pr2 then
+            if v1 != v2 || p1.len() != p2.len() then return false
+
+            for i in 0..<p1.len()
+                if !self.compatible(unqual(p1[i]), unqual(p2[i])) then return false
+
+            return true
+
+        if !pr1 && !pr2 then return true
+
+        // One without a prototype: the prototype may not be variadic, and each parameter must be
+        // compatible with what the default argument promotions make of it (§6.7.5.3p15).
+        val ps = if pr1 then p1 else p2
+
+        if (pr1 && v1) || (pr2 && v2) then return false
+
+        for i in 0..<ps.len()
+            val p = unqual(ps[i])
+
+            if !self.compatible(p, self.arg_promoted(p)) then return false
+
+        true
+    end compatible_funcs
+
+    // The composite of two compatible types (§6.2.7p3): an array's known size, a function's
+    // prototype, kept from whichever has it.
+    composite(self, a: CType, b: CType) -> CType
+        a.kind match
+            TArray(x, n, vx) -> b.kind match
+                TArray(y, m, vy) ->
+                    val len = if n.is_some() then n else m
+                    val vla = if len.is_some() then None elif vx.is_some() then vx else vy
+
+                    return CType(TArray(self.composite(x, y), len, vla), a.q)
+                _ -> return a
+            TPtr(x) -> b.kind match
+                TPtr(y) -> return CType(TPtr(self.composite(x, y)), a.q)
+                _ -> return a
+            TFunc(r1, p1, v1, pr1) -> b.kind match
+                TFunc(r2, p2, v2, pr2) ->
+                    // Of two without a prototype, an old-style definition's parameters are kept.
+                    if !pr1 && !pr2 && p2.is_empty() then return CType(TFunc(self.composite(r1, r2), p1, v1, pr1), a.q)
+
+                    if !pr1 then return CType(TFunc(self.composite(r1, r2), p2, v2, pr2), a.q)
+                    if !pr2 then return CType(TFunc(self.composite(r1, r2), p1, v1, pr1), a.q)
+
+                    var ps: Buf[CType] = buf()
+
+                    for i in 0..<p1.len()
+                        ps.push(self.composite(p1[i], p2[i]))
+
+                    return CType(TFunc(self.composite(r1, r2), ps, v1, true), a.q)
+                _ -> return a
+            _ -> return a
+    end composite
+
+    // Whether an object of type `t` may be assigned to: not an array, complete, not `const`, and
+    // no member of it `const` at any depth (§6.3.2.1p1).
+    is_modifiable(self, t: CType) -> bool
+        if t.q.is_const || is_array(t) || is_func(t) || !self.is_complete(t) then return false
+
+        t.kind match
+            TRecord(id) ->
+                val ms = self.records[id].members
+
+                for i in 0..<ms.len()
+                    if !self.is_modifiable_member(ms[i].ty) then return false
+
+                true
+            _ -> true
+    end is_modifiable
+
+    private is_modifiable_member(self, t: CType) -> bool =
+        if is_array(t) then self.is_modifiable_member(element(t)) else self.is_modifiable(t)
+
+    // `t` as C writes it: `int`, `const char *`, `int (*)[3]`, `struct node`.
+    show(self, t: CType) -> string = self.show_around(t, "")
+
+    // `t` as a declaration of `inner`, which is a declarator already: `int (*inner)[3]`.
+    show_around(self, t: CType, inner: string) -> string
+        val q = quals_text(t.q)
+
+        t.kind match
+            TPtr(to) ->
+                val star = if q == "" then s"*${inner}" elif inner == "" then s"*${q}" else s"*${q} ${inner}"
+                val wrapped = if is_array(to) || is_func(to) then s"(${star})" else star
+
+                return self.show_around(to, wrapped)
+            TArray(of, len, vla) ->
+                val n = len match
+                    Some(v) -> s"${v}"
+                    None -> vla match
+                        Some(d) -> self.dims[d].size match
+                            Some(e) -> show_expr(e)
+                            None -> "*"
+                        None -> ""
+
+                return self.show_around(of, s"${inner}[${n}]")
+            TFunc(ret, params, variadic, prototype) ->
+                var b = str_builder()
+
+                b.push(inner)
+                b.push("(")
+
+                for i in 0..<params.len()
+                    if i > 0 then b.push(", ")
+
+                    b.push(self.show(params[i]))
+
+                if variadic then b.push(", ...")
+
+                if prototype && params.is_empty() && !variadic then b.push("void")
+
+                b.push(")")
+                return self.show_around(ret, b.finish())
+            _ -> ()
+
+        val base = self.base_name(t)
+        val head = if q == "" then base else s"${q} ${base}"
+
+        if inner == "" then head else s"${head} ${inner}"
+    end show_around
+
+    private base_name(self, t: CType) -> string = t.kind match
+        TVoid -> "void"
+        TInt(k) -> int_name(k)
+        TFloat(k) -> float_name(k)
+        TRecord(id) ->
+            val r = self.records[id]
+            val kw = if r.is_union then "union" else "struct"
+
+            if r.tag == "" then s"${kw} <anonymous>" else s"${kw} ${r.tag}"
+        TEnum(id) -> if self.enums[id].tag == "" then "enum <anonymous>" else s"enum ${self.enums[id].tag}"
+        TError -> "<error>"
+        _ -> ""
+end TypeTables
+
+private quals_text(q: Quals) -> string
+    var b = str_builder()
+
+    if q.is_const then b.push("const")
+
+    if q.is_volatile then
+        if b.len > 0 then b.push(" ")
+
+        b.push("volatile")
+
+    if q.is_restrict then
+        if b.len > 0 then b.push(" ")
+
+        b.push("restrict")
+
+    b.finish()
+end quals_text

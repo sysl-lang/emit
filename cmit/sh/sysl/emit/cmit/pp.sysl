@@ -1,0 +1,995 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.{from_utf8_lossy, str_builder}
+import sh.sysl.parsing.{Report, Span, error, full_report, is_digit, warning}
+
+// The preprocessor (C99 §6.10), on tokens.
+//
+// **Macro expansion is Prosser's algorithm**, the one the standard's wording was written to
+// describe: every token carries the set of macro names that may no longer expand it (its *hide
+// set*), an object-like expansion adds the macro's own name to every token it makes, and a
+// function-like one adds it to the intersection of the name's hide set and the closing
+// parenthesis's. That is the whole of the no-recursion rule, and it is what makes the §6.10.3.5
+// examples come out as the standard says without any special case. Expansion is a stack of tokens
+// still to read: what a macro makes is pushed back on top and read again, which is rescanning.
+//
+// **A directive is a line**, found by a `#` that is the first token of its line, and the tokens
+// between two directives are expanded as one run — so a function-like macro's arguments may span
+// lines, but never a directive.
+//
+// **A variadic macro's `...` is one more parameter**, named `__VA_ARGS__`, whose argument gathers the
+// rest of the call, commas and all; `#` and `##` treat it as any other (§6.10.3.1, §6.10.3.5's
+// example 7). **`#line` changes no token**: it records where the lines after it are presumed to be
+// (`SourceSet.mark`, `renumber`), which `__LINE__`, `__FILE__` and a rendered diagnostic answer from.
+//
+// What is refused, each with a diagnostic: an unknown directive, and an include nested deeper than
+// `include_limit`.
+
+// How deep `#include`s may nest. A header including itself with no guard reaches it, and the
+// diagnostic then names the cycle.
+val include_limit: usize = 64
+
+// The name the command line's `-D` and `-U` lines are read under.
+val command_line_file = "<command line>"
+
+// The name the target's predefined macros are read under.
+val built_in_file = "<built-in>"
+
+// One macro.
+struct Macro
+    name: string
+    function_like: bool
+    // The parameters' names; a variadic macro's last is `__VA_ARGS__`, which stands for its `...`.
+    params: Buf[string]
+    // Whether the parameter list ends in `...` (C99 §6.10.3p12).
+    variadic: bool
+    body: Buf[Token]
+    // The macro's name in its `#define`.
+    span: Span
+end Macro
+
+// One `#if` chain being read.
+struct Cond
+    // The `#if`, `#ifdef` or `#ifndef`.
+    span: Span
+    // Whether the group being read now is kept.
+    active: bool
+    // Whether the group around the whole chain is kept.
+    outer: bool
+    // Whether a group of the chain has been kept already.
+    taken: bool
+    // Whether its `#else` has been read.
+    seen_else: bool
+end Cond
+
+// What preprocessing a translation unit made: the tokens, every file read, and every diagnostic, with
+// the target it was preprocessed for, which the rest of the compiler reads.
+struct Preprocessed
+    tokens: Buf[Token]
+    sources: Sources
+    report: Report
+    target: Target
+end Preprocessed
+
+// The preprocessor's state over one translation unit.
+struct Pp
+    sources: Sources
+    report: Report
+    reader: *FileReader
+    dirs: Buf[string]
+    macros: Map[string, Macro]
+    out: Buf[Token]
+    conds: Buf[Cond]
+    // The file index of each file being read, outermost first.
+    stack: Buf[usize]
+    // The paths of the files that said `#pragma once`.
+    once: Buf[string]
+    target: Target
+
+    active(self) -> bool = self.conds.is_empty() || self.conds[self.conds.len() - 1].active
+
+    fail(*self, at: Span, message: string)
+        self.report.add(error(at, message))
+end Pp
+
+// The tokens of the file `path`, read through `reader`, preprocessed. `dirs` are the directories a
+// `<…>` include searches, and a `"…"` include after the including file's own directory. `predefined`
+// is read first as the file `<command line>` — the `#define` and `#undef` lines of `b8cc -D` and `-U`
+// — so its macros are defined before the first line of `path`, and a diagnostic in it names that file.
+// Before both come the macros `target` predefines (`Target.predefined`), read as the file `<built-in>`,
+// which `-U` may undefine. The unit is preprocessed for `target`, which goes on with the tokens.
+//
+// The files join the source set in the order they did before there were predefined macros — the
+// command line, then `path` — and `<built-in>` after them, only when `path` was read, so every span
+// is where it was.
+preprocess(reader: *FileReader, path: string, dirs: Buf[string], predefined: string = "",
+        target: Target = default_target()) -> Preprocessed
+    var p = Pp(sources(), full_report(), reader, dirs, map(), buf(), buf(), buf(), buf(), target)
+    val command_line = if predefined != "" then Some(p.sources.add(command_line_file, predefined)) else None
+    val main = reader.read(path) match
+        Some(text) -> Some(p.sources.add(path, text))
+        None -> None
+
+    // With no file to read there is nothing for them to define, and the `cannot read` stays where
+    // it was: in the command line, or in no file.
+    if main.is_some() then p.run_file(p.sources.add(built_in_file, target.predefined()))
+
+    command_line match
+        Some(fi) -> p.run_file(fi)
+        None -> ()
+
+    main match
+        Some(fi) -> p.run_file(fi)
+        None -> p.fail(Span(0, 0), s"cannot read '${path}'")
+
+    Preprocessed(p.out, p.sources, p.report, target)
+end preprocess
+
+// The same over `text`, which is the file `name` and includes nothing a reader would have to find.
+preprocess_text(name: string, text: string, target: Target = default_target()) -> Preprocessed
+    var files = memory_files()
+
+    files.add(name, text)
+    preprocess(&files, name, buf(), "", target)
+end preprocess_text
+
+impl Pp
+    // Every line of file `fi`.
+    run_file(*self, fi: usize)
+        val toks = lex(&self.sources, fi, &self.report)
+        val conds_at = self.conds.len()
+        var run: Buf[Token] = buf()
+        var i = 0
+
+        self.stack.push(fi)
+
+        while toks[i].kind != Kind.End
+            val t = toks[i]
+
+            if t.bol && (t.is_punct("#") || t.is_punct("%:")) then
+                self.emit(run)
+                run = buf()
+
+                var line: Buf[Token] = buf()
+                var j = i + 1
+
+                while !toks[j].bol
+                    line.push(toks[j])
+                    j += 1
+
+                self.directive(t, line, fi)
+                i = j
+            else
+                if self.active() then
+                    if t.is_ident(va_args) then self.fail(t.span, va_args_misplaced)
+
+                    run.push(t)
+
+                i += 1
+
+        self.emit(run)
+
+        while self.conds.len() > conds_at
+            val c = self.conds.pop().unwrap()
+
+            self.fail(c.span, "this conditional has no '#endif' before the end of its file")
+
+        self.stack.pop()
+    end run_file
+
+    // `run` expanded and appended to the output, each unterminated quote in it reported.
+    emit(*self, run: Buf[Token])
+        if run.is_empty() then return
+
+        val done = self.expand(run)
+
+        for i in 0..<done.len()
+            val t = done[i]
+
+            if t.kind == Kind.Unterminated then
+                val q = if t.text.contains("\"") then "\"" else "'"
+
+                self.fail(t.span, s"missing terminating ${q} character")
+            else
+                self.out.push(t)
+    end emit
+
+    // One directive: `hash` is its `#` and `line` the tokens after it on its line.
+    directive(*self, hash: Token, line: Buf[Token], fi: usize)
+        if line.is_empty() then return
+
+        val name = line[0]
+        val word = if name.kind == Kind.Ident then name.text else ""
+
+        word match
+            "if" | "ifdef" | "ifndef" -> self.open_cond(word, name, line)
+            "elif" -> self.elif_(name, line)
+            "else" ->
+                self.extra(name, line, 1)
+                self.else_(name)
+            "endif" ->
+                self.extra(name, line, 1)
+
+                if self.conds.is_empty() then
+                    self.fail(name.span, "'#endif' without an '#if'")
+                else
+                    self.conds.pop()
+            _ ->
+                if !self.active() then return
+
+                word match
+                    "define" -> self.define(name, line)
+                    "undef" -> self.undef(name, line)
+                    "include" -> self.include(name, line, fi)
+                    "error" -> self.fail(name.span, s"#error${join_spelling(line, 1)}")
+                    "pragma" ->
+                        if line.len() >= 2 && line[1].is_ident("once") then
+                            self.once.push(normal_path(self.sources.name(fi)))
+                    "line" -> self.line_directive(name, line, fi)
+                    _ ->
+                        val shown = if word == "" then name.text else word
+
+                        self.fail(name.span, s"unknown preprocessing directive '#${shown}'")
+    end directive
+
+    // `#line digits` or `#line digits "name"` in file `fi`, its tokens expanded first as text's are
+    // (C99 §6.10.4): the line after it is presumed to be line `digits`, from 1 to 2147483647, and of
+    // the file `name` where one is given. The digits are read as decimal even with a leading 0, which
+    // is warned of, as clang does.
+    line_directive(*self, name: Token, line: Buf[Token], fi: usize)
+        var rest: Buf[Token] = buf()
+
+        for k in 1..<line.len() do rest.push(line[k])
+
+        rest = self.expand(rest)
+
+        if rest.is_empty() || rest[0].kind != Kind.Number then
+            self.fail(if rest.is_empty() then name.span else rest[0].span, "'#line' needs a line number")
+            return
+
+        val digits = rest[0]
+        var n: u64 = 0
+
+        for c in digits.text.bytes
+            if !is_digit(c) then
+                self.fail(digits.span, s"'#line' takes a line number in decimal digits alone, not '${digits.text}'")
+                return
+
+            if n <= 2147483647 then n = n * 10 + u64(c - u8('0'))
+
+        if n == 0 || n > 2147483647 then
+            self.fail(digits.span, s"the line number of '#line' must be from 1 to 2147483647, not ${digits.text}")
+            return
+
+        if digits.text.len > 1 && digits.text.starts_with("0") then
+            self.report.add(warning(digits.span, s"'#line' reads '${digits.text}' as decimal, not octal"))
+
+        var file: Option[string] = None
+
+        if rest.len() > 1 then
+            val s = rest[1]
+
+            if s.kind != Kind.Str || s.text.starts_with("L") then
+                self.fail(s.span, s"'#line' takes the file name in a string literal, not '${s.text}'")
+                return
+
+            decode_quoted(s.text) match
+                Ok(b) -> file = Some(from_utf8_lossy(b.view()))
+                Err((m, _)) ->
+                    self.fail(s.span, m)
+                    return
+
+            if rest.len() > 2 then
+                self.fail(rest[2].span, "extra tokens after '#line'")
+                return
+
+        val src = self.sources.set.at(fi)
+        val phys = self.sources.set.locate(line[line.len() - 1].span.end).unwrap().line + 1
+        val next = if phys <= src.line_count() then src.line_span(phys).start else src.bytes.len
+
+        file match
+            Some(f) -> self.sources.set.mark(fi, next, usize(n), f)
+            None -> self.sources.set.renumber(fi, next, usize(n))
+    end line_directive
+
+    // Tokens after the `n` a directive takes are refused.
+    extra(*self, name: Token, line: Buf[Token], n: usize)
+        if line.len() > n && self.active_or_outer() then
+            self.fail(line[n].span, s"extra tokens after '#${name.text}'")
+    end extra
+
+    // Whether the chain being read is inside a kept group, which is when its own lines are checked.
+    active_or_outer(self) -> bool = self.conds.is_empty() || self.conds[self.conds.len() - 1].outer
+
+    open_cond(*self, word: string, name: Token, line: Buf[Token])
+        val outer = self.active()
+        var keep = false
+
+        if outer then
+            if word == "if" then
+                keep = self.eval_if(name, line)
+            elif line.len() < 2 || line[1].kind != Kind.Ident then
+                self.fail(if line.len() < 2 then name.span else line[1].span, s"'#${word}' needs a macro name")
+            else
+                self.extra(name, line, 2)
+                keep = self.macros.has(line[1].text) || is_builtin(line[1].text)
+
+                if word == "ifndef" then keep = !keep
+
+        self.conds.push(Cond(name.span, keep, outer, keep, false))
+    end open_cond
+
+    elif_(*self, name: Token, line: Buf[Token])
+        if self.conds.is_empty() then
+            self.fail(name.span, "'#elif' without an '#if'")
+            return
+
+        val c = self.conds.pop().unwrap()
+
+        if c.seen_else then self.fail(name.span, "'#elif' after '#else'")
+
+        var keep = false
+
+        if c.outer && !c.taken && !c.seen_else then keep = self.eval_if(name, line)
+
+        self.conds.push(Cond(c.span, keep, c.outer, c.taken || keep, c.seen_else))
+    end elif_
+
+    else_(*self, name: Token)
+        if self.conds.is_empty() then
+            self.fail(name.span, "'#else' without an '#if'")
+            return
+
+        val c = self.conds.pop().unwrap()
+
+        if c.seen_else then self.fail(name.span, "'#else' after '#else'")
+
+        self.conds.push(Cond(c.span, c.outer && !c.taken, c.outer, true, true))
+    end else_
+
+    define(*self, name: Token, line: Buf[Token])
+        if line.len() < 2 || line[1].kind != Kind.Ident then
+            self.fail(if line.len() < 2 then name.span else line[1].span, "'#define' needs a macro name")
+            return
+
+        val id = line[1]
+
+        if id.text == "defined" || is_builtin(id.text) then
+            self.fail(id.span, s"'${id.text}' cannot be defined as a macro")
+            return
+
+        if self.reserved(id.text) then
+            self.fail(id.span, s"'${id.text}' cannot be defined as a macro")
+            return
+
+        if id.text == va_args then
+            self.fail(id.span, va_args_misplaced)
+            return
+
+        var params: Buf[string] = buf()
+        var function_like = false
+        var variadic = false
+        var i = 2
+
+        if line.len() > 2 && line[2].is_punct("(") && !line[2].space then
+            function_like = true
+            i = 3
+
+            if i < line.len() && line[i].is_punct(")") then
+                i += 1
+            else
+                loop
+                    if i >= line.len() then
+                        self.fail(id.span, s"the parameter list of '${id.text}' is not closed")
+                        return
+
+                    val t = line[i]
+
+                    // `...` is the last parameter, and `__VA_ARGS__` names what it gathers.
+                    if t.is_punct("...") then
+                        if i + 1 >= line.len() || !line[i + 1].is_punct(")") then
+                            self.fail(t.span, s"'...' must end the parameter list of '${id.text}'")
+                            return
+
+                        params.push(va_args)
+                        variadic = true
+                        i += 2
+                        break
+
+                    if t.kind != Kind.Ident then
+                        self.fail(t.span, s"expected a parameter name, found '${t.text}'")
+                        return
+
+                    if t.text == va_args then
+                        self.fail(t.span, va_args_misplaced)
+                        return
+
+                    for k in 0..<params.len()
+                        if params[k] == t.text then
+                            self.fail(t.span, s"duplicate macro parameter '${t.text}'")
+                            return
+
+                    params.push(t.text)
+                    i += 1
+
+                    if i >= line.len() then
+                        self.fail(id.span, s"the parameter list of '${id.text}' is not closed")
+                        return
+
+                    if line[i].is_punct(",") then
+                        i += 1
+                    elif i < line.len() && line[i].is_punct(")") then
+                        i += 1
+                        break
+                    else
+                        val at = if i < line.len() then line[i].span else t.span
+
+                        self.fail(at, s"expected ',' or ')' in the parameter list of '${id.text}'")
+                        return
+
+        var body: Buf[Token] = buf()
+
+        for k in i..<line.len()
+            val t = line[k]
+
+            body.push(Token(t.kind, t.text, t.span, false, k > i && t.space, ""))
+
+        if !self.body_ok(id, function_like, params, variadic, body) then return
+
+        val m = Macro(id.text, function_like, params, variadic, body, id.span)
+
+        self.macros.get(id.text) match
+            Some(old) ->
+                if !same_macro(old, m) then
+                    self.report.add(error(id.span, s"'${id.text}' redefined with a different body")
+                        .with_note(s"its first definition is at ${self.sources.where(old.span.start)}"))
+            None -> ()
+
+        self.macros.put(id.text, m)
+    end define
+
+    // Whether a macro body breaks none of the rules a `#define` is held to, each break reported.
+    // `__VA_ARGS__` may appear only in the body of a variadic macro (C99 §6.10.3p5).
+    body_ok(*self, id: Token, function_like: bool, params: Buf[string], variadic: bool, body: Buf[Token]) -> bool
+        for k in 0..<body.len()
+            val t = body[k]
+
+            if t.is_ident(va_args) && !variadic then
+                self.fail(t.span, va_args_misplaced)
+                return false
+
+            if is_paste(t) && (k == 0 || k == body.len() - 1) then
+                self.fail(t.span, "'##' cannot be at either end of a macro body")
+                return false
+
+            if function_like && is_hash(t) && (k + 1 >= body.len() || param_index(params, body[k + 1]).is_none()) then
+                self.fail(t.span, "'#' is not followed by a macro parameter")
+                return false
+
+        true
+    end body_ok
+
+    undef(*self, name: Token, line: Buf[Token])
+        if line.len() < 2 || line[1].kind != Kind.Ident then
+            self.fail(if line.len() < 2 then name.span else line[1].span, "'#undef' needs a macro name")
+            return
+
+        if self.reserved(line[1].text) then
+            self.fail(line[1].span, s"'${line[1].text}' cannot be undefined")
+            return
+
+        self.extra(name, line, 2)
+        self.macros.remove(line[1].text)
+    end undef
+
+    // Whether `name` is a predefined macro of C99 §6.10.8 that the file being read may not define or
+    // undefine: only `<built-in>` and the command line's `-D` and `-U` may.
+    reserved(self, name: string) -> bool
+        if !is_standard_macro(name) || self.stack.is_empty() then return false
+
+        val file = self.sources.name(self.stack[self.stack.len() - 1])
+
+        file != built_in_file && file != command_line_file
+    end reserved
+
+    include(*self, name: Token, line: Buf[Token], fi: usize)
+        var rest: Buf[Token] = buf()
+
+        for k in 1..<line.len()
+            rest.push(line[k])
+
+        if rest.is_empty() then
+            self.fail(name.span, "'#include' expects \"file\" or <file>")
+            return
+
+        if rest[0].kind != Kind.Str && !rest[0].is_punct("<") then rest = self.expand(rest)
+
+        if rest.is_empty() then
+            self.fail(name.span, "'#include' expects \"file\" or <file>")
+            return
+
+        val first = rest[0]
+        var path = ""
+        var quoted = false
+
+        if first.kind == Kind.Str && !first.text.starts_with("L") then
+            path = from_utf8_lossy(first.text.bytes[1..<first.text.bytes.len - 1])
+            quoted = true
+
+            if rest.len() > 1 then self.fail(rest[1].span, "extra tokens after '#include'")
+        elif first.is_punct("<") then
+            var b = str_builder()
+            var closed = false
+
+            for k in 1..<rest.len()
+                if rest[k].is_punct(">") then
+                    closed = true
+
+                    if k + 1 < rest.len() then self.fail(rest[k + 1].span, "extra tokens after '#include'")
+
+                    break
+
+                if k > 1 && rest[k].space then b.push(" ")
+
+                b.push(rest[k].text)
+
+            if !closed then
+                self.fail(first.span, "this '<' has no '>' to close the file name")
+                return
+
+            path = b.finish()
+        else
+            self.fail(first.span, "'#include' expects \"file\" or <file>")
+            return
+
+        val at = name.span.to(rest[rest.len() - 1].span)
+        var tried: Buf[string] = buf()
+
+        if path.starts_with("/") then
+            tried.push(path)
+        else
+            if quoted then tried.push(normal_path(dir_of(self.sources.name(fi)) + path))
+
+            for k in 0..<self.dirs.len()
+                val d = self.dirs[k]
+
+                tried.push(normal_path(if d.ends_with("/") then d + path else d + "/" + path))
+
+        for k in 0..<tried.len()
+            self.reader.read(tried[k]) match
+                None -> ()
+                Some(text) ->
+                    self.enter(tried[k], text, at)
+                    return
+
+        self.fail(at, s"cannot find the include file '${path}'")
+    end include
+
+    // The file `path`, found, read inside the current one.
+    enter(*self, path: string, text: string, at: Span)
+        for k in 0..<self.once.len()
+            if self.once[k] == path then return
+
+        if self.stack.len() >= include_limit then
+            var d = error(at, s"#include nested more than ${include_limit} deep")
+            var chain = str_builder()
+            var from = self.stack.len()
+
+            // The cycle is the shortest one: from the nearest enclosing reading of this same file.
+            for k in 0..<self.stack.len()
+                if normal_path(self.sources.name(self.stack[k])) == path then from = k
+
+            for k in from..<self.stack.len()
+                chain.push(normal_path(self.sources.name(self.stack[k])))
+                chain.push(" -> ")
+
+            if from < self.stack.len() then
+                chain.push(path)
+                d = d.with_note(s"the includes form a cycle: ${chain.finish()}")
+
+            self.report.add(d)
+            return
+
+        self.run_file(self.sources.add(path, text))
+    end enter
+
+    // -- expansion ------------------------------------------------------------------------------
+
+    // `input` with every macro in it expanded.
+    expand(*self, input: Buf[Token]) -> Buf[Token]
+        var stack: Buf[Token] = buf()
+        var out: Buf[Token] = buf()
+        var k = input.len()
+
+        while k > 0
+            k -= 1
+            stack.push(input[k])
+
+        loop
+            val t = stack.pop() match
+                None -> break
+                Some(t) -> t
+
+            if t.kind != Kind.Ident || hidden(t.hide, t.text) then
+                out.push(t)
+                continue
+
+            if t.text == "__LINE__" then
+                val line = self.sources.set.presumed(t.span.start) match
+                    Some(p) -> p.line
+                    None -> 0
+
+                out.push(Token(Kind.Number, s"${line}", t.span, t.bol, t.space, t.hide))
+                continue
+
+            if t.text == "__FILE__" then
+                val name = self.sources.set.presumed(t.span.start) match
+                    Some(p) -> p.name
+                    None -> ""
+
+                out.push(Token(Kind.Str, write_c_string(name.bytes), t.span, t.bol, t.space, t.hide))
+                continue
+
+            if t.text == "_Pragma" && pragma_operator_follows(stack) then
+                stack.pop()
+                stack.pop()
+                stack.pop()
+                continue
+
+            val m = self.macros.get(t.text) match
+                None ->
+                    out.push(t)
+                    continue
+                Some(m) -> m
+
+            if !m.function_like then
+                push_all(&stack, self.subst(m, buf(), buf(), add_hide(t.hide, m.name), t))
+                continue
+
+            if stack.is_empty() || !top(stack, 0).is_punct("(") then
+                out.push(t)
+                continue
+
+            stack.pop()
+
+            // The arguments, each as written, up to the `)` that closes the call. A variadic macro's
+            // last gathers the rest, commas and all.
+            var args: Buf[Buf[Token]] = buf()
+            var cur: Buf[Token] = buf()
+            var depth = 0
+            var close: Option[Token] = None
+
+            loop
+                val a = stack.pop() match
+                    None -> break
+                    Some(a) -> a
+
+                if a.is_punct(")") && depth == 0 then
+                    close = Some(a)
+                    break
+
+                if a.is_punct(",") && depth == 0 && !(m.variadic && args.len() + 1 == m.params.len()) then
+                    args.push(cur)
+                    cur = buf()
+                    continue
+
+                if a.is_punct("(") then depth += 1
+                if a.is_punct(")") then depth -= 1
+
+                cur.push(a)
+
+            val rp = close match
+                None ->
+                    self.fail(t.span, s"the call of macro '${m.name}' is not closed")
+                    return out
+                Some(rp) -> rp
+
+            args.push(cur)
+
+            if m.params.is_empty() && args.len() == 1 && args[0].is_empty() then args = buf()
+
+            // C99 wants an argument for the `...` as well (§6.10.3p4); with none, as clang takes
+            // it, `__VA_ARGS__` is empty and the call is warned of.
+            if m.variadic && args.len() + 1 == m.params.len() then
+                self.report.add(warning(rp.span, s"no argument was given for the '...' of macro '${m.name}'"))
+                args.push(buf())
+
+            if args.len() != m.params.len() then
+                val given = if args.len() == 1 && args[0].is_empty() then 0 else args.len()
+                val named = if m.variadic then m.params.len() - 1 else m.params.len()
+                val takes = if m.variadic then s"at least ${named}" else s"${named}"
+
+                self.fail(t.span.to(rp.span), s"macro '${m.name}' takes ${takes} argument${plural(named)}, but ${given} ${if given == 1 then "was" else "were"} given")
+                continue
+
+            var expanded: Buf[Buf[Token]] = buf()
+
+            for i in 0..<args.len()
+                expanded.push(self.expand(args[i]))
+
+            push_all(&stack, self.subst(m, args, expanded, add_hide(intersect(t.hide, rp.hide), m.name), t))
+
+        out
+    end expand
+
+    // The body of `m` with its parameters replaced, `#` and `##` applied, every token given hide set
+    // `hs` and the place of `origin`, the name being expanded. `raw` are the arguments as written and
+    // `expanded` the same fully expanded.
+    subst(*self, m: Macro, raw: Buf[Buf[Token]], expanded: Buf[Buf[Token]], hs: string, origin: Token) -> Buf[Token]
+        var items: Buf[Token] = buf()
+        // Whether each item is a `##` of the body itself, which is the only kind that pastes.
+        var ops: Buf[bool] = buf()
+        val body = m.body
+        var i = 0
+
+        while i < body.len()
+            val t = body[i]
+
+            if m.function_like && is_hash(t) then
+                val p = param_index(m.params, body[i + 1]).unwrap()
+
+                items.push(Token(Kind.Str, stringify(raw[p]), origin.span, false, t.space, ""))
+                ops.push(false)
+                i += 2
+                continue
+
+            if is_paste(t) then
+                items.push(t)
+                ops.push(true)
+                i += 1
+                continue
+
+            param_index(m.params, t) match
+                None ->
+                    items.push(Token(t.kind, t.text, origin.span, false, t.space, ""))
+                    ops.push(false)
+                Some(p) ->
+                    val pasted = (i > 0 && is_paste(body[i - 1])) || (i + 1 < body.len() && is_paste(body[i + 1]))
+                    val arg = if pasted then raw[p] else expanded[p]
+
+                    if arg.is_empty() && pasted then
+                        // A placemarker: an empty argument beside `##`, which pastes to the other side.
+                        items.push(Token(Kind.End, "", origin.span, false, t.space, ""))
+                        ops.push(false)
+
+                    for k in 0..<arg.len()
+                        val a = arg[k]
+
+                        items.push(Token(a.kind, a.text, a.span, false, if k == 0 then t.space else a.space, a.hide))
+                        ops.push(false)
+
+            i += 1
+
+        // The pastes, left to right.
+        var glued: Buf[Token] = buf()
+        var k = 0
+
+        while k < items.len()
+            if ops[k] && !glued.is_empty() && k + 1 < items.len() then
+                val left = glued.pop().unwrap()
+                val right = items[k + 1]
+
+                glued.push(self.paste(left, right, items[k]))
+                k += 2
+            else
+                glued.push(items[k])
+                k += 1
+
+        var out: Buf[Token] = buf()
+
+        for j in 0..<glued.len()
+            val g = glued[j]
+
+            if g.kind == Kind.End then continue
+
+            val first = out.is_empty()
+
+            out.push(Token(g.kind, g.text, g.span, first && origin.bol, if first then origin.space else g.space, union_hide(g.hide, hs)))
+
+        out
+    end subst
+
+    // `left ## right`: one token re-read from the two spellings, or both unchanged if they do not make
+    // one, which is reported at the `##`.
+    paste(*self, left: Token, right: Token, op: Token) -> Token
+        if left.kind == Kind.End then return right
+        if right.kind == Kind.End then return left
+
+        val text = left.text + right.text
+        val toks = lex_text(text)
+
+        if toks.len() != 2 || toks[0].kind == Kind.Unterminated then
+            self.fail(op.span, s"pasting '${left.text}' and '${right.text}' does not give a valid preprocessing token")
+            return left
+
+        Token(toks[0].kind, text, left.span, left.bol, left.space, left.hide)
+    end paste
+
+    // -- #if ------------------------------------------------------------------------------------
+
+    // The value of the `#if` or `#elif` line `line`, whose directive name is `name`.
+    eval_if(*self, name: Token, line: Buf[Token]) -> bool
+        var pre: Buf[Token] = buf()
+        var i = 1
+
+        // `defined X` and `defined(X)` first, before anything is expanded.
+        while i < line.len()
+            val t = line[i]
+
+            if !t.is_ident("defined") then
+                pre.push(t)
+                i += 1
+                continue
+
+            val paren = i + 1 < line.len() && line[i + 1].is_punct("(")
+            val at = if paren then i + 2 else i + 1
+
+            if at >= line.len() || line[at].kind != Kind.Ident then
+                self.fail(t.span, "'defined' needs a macro name")
+                return false
+
+            if paren && (at + 1 >= line.len() || !line[at + 1].is_punct(")")) then
+                self.fail(t.span, "'defined(' needs a ')' after the macro name")
+                return false
+
+            val yes = self.macros.has(line[at].text) || is_builtin(line[at].text)
+
+            pre.push(Token(Kind.Number, if yes then "1" else "0", t.span, false, t.space, ""))
+            i = if paren then at + 2 else at + 1
+
+        if pre.is_empty() then
+            self.fail(name.span, s"'#${name.text}' has no expression")
+            return false
+
+        val toks = self.expand(pre)
+
+        eval_condition(toks, name.span, &self.report, self.target)
+    end eval_if
+end Pp
+
+// The name a variadic macro's body gives what its `...` gathered.
+private val va_args = "__VA_ARGS__"
+
+// What the use of `__VA_ARGS__` anywhere else is told.
+private val va_args_misplaced = "'__VA_ARGS__' can appear only in the body of a variadic macro"
+
+// Whether `name` is one of the macros the preprocessor itself answers.
+is_builtin(name: string) -> bool = name == "__FILE__" || name == "__LINE__"
+
+// Whether `name` is one of the predefined macros C99 §6.10.8 forbids a program to define or undefine.
+private is_standard_macro(name: string) -> bool =
+    name == "__STDC__" || name == "__STDC_VERSION__" || name == "__STDC_HOSTED__" || name == "__DATE__" ||
+        name == "__TIME__"
+
+private plural(n: usize) -> string = if n == 1 then "" else "s"
+
+// The token `n` from the top of `stack`.
+private top(stack: Buf[Token], n: usize) -> Token = stack[stack.len() - 1 - n]
+
+// Whether `( "…" )` is on top of `stack`, which makes a `_Pragma` before it the operator (C99
+// §6.10.9), dropped as `#pragma` is.
+private pragma_operator_follows(stack: Buf[Token]) -> bool =
+    stack.len() >= 3 && top(stack, 0).is_punct("(") && top(stack, 1).kind == Kind.Str && top(stack, 2).is_punct(")")
+
+// `toks` pushed onto `stack` so the first of them is read first.
+private push_all(stack: *Buf[Token], toks: Buf[Token])
+    var k = toks.len()
+
+    while k > 0
+        k -= 1
+        stack.push(toks[k])
+end push_all
+
+private is_hash(t: Token) -> bool = t.is_punct("#") || t.is_punct("%:")
+
+private is_paste(t: Token) -> bool = t.is_punct("##") || t.is_punct("%:%:")
+
+private param_index(params: Buf[string], t: Token) -> Option[usize]
+    if t.kind != Kind.Ident then return None
+
+    params.index_of(t.text)
+end param_index
+
+// Whether two definitions of one macro are the same, which is what lets a header be read twice.
+private same_macro(a: Macro, b: Macro) -> bool
+    if a.function_like != b.function_like || a.variadic != b.variadic || a.params.len() != b.params.len() ||
+            a.body.len() != b.body.len() then
+        return false
+
+    for i in 0..<a.params.len()
+        if a.params[i] != b.params[i] then return false
+
+    for i in 0..<a.body.len()
+        if a.body[i].text != b.body[i].text || (i > 0 && a.body[i].space != b.body[i].space) then return false
+
+    true
+end same_macro
+
+// -- hide sets ------------------------------------------------------------------------------------
+
+hidden(hide: string, name: string) -> bool = hide.contains(s"|${name}|")
+
+add_hide(hide: string, name: string) -> string =
+    if hidden(hide, name) then hide elif hide == "" then s"|${name}|" else s"${hide}${name}|"
+
+// The names of a hide set.
+private hide_names(hide: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    val b = hide.bytes
+    var start = 1
+    var i = 1
+
+    while i < b.len
+        if b[i] == u8('|') then
+            out.push(from_utf8_lossy(b[start..<i]))
+            start = i + 1
+
+        i += 1
+
+    out
+end hide_names
+
+union_hide(a: string, b: string) -> string
+    var out = a
+    val names = hide_names(b)
+
+    for i in 0..<names.len()
+        out = add_hide(out, names[i])
+
+    out
+end union_hide
+
+intersect(a: string, b: string) -> string
+    var out = ""
+    val names = hide_names(a)
+
+    for i in 0..<names.len()
+        if hidden(b, names[i]) then out = add_hide(out, names[i])
+
+    out
+end intersect
+
+// -- spelling -------------------------------------------------------------------------------------
+
+// `toks` from index `from` as written, one space before each — what `#error` shows.
+private join_spelling(toks: Buf[Token], from: usize) -> string
+    var b = str_builder()
+
+    for i in from..<toks.len()
+        b.push(" ")
+        b.push(toks[i].text)
+
+    b.finish()
+end join_spelling
+
+// `arg` as the string literal `#` makes of it (C99 §6.10.3.2): its spellings with one space wherever
+// there was white space, a `"` or `\` inside a literal escaped.
+stringify(arg: Buf[Token]) -> string
+    var b = str_builder()
+
+    b.push("\"")
+
+    for i in 0..<arg.len()
+        val t = arg[i]
+
+        if i > 0 && t.space then b.push(" ")
+
+        if t.kind == Kind.Str || t.kind == Kind.Char || t.kind == Kind.Unterminated then
+            val bytes = t.text.bytes
+            var run = 0
+
+            for k in 0..<bytes.len
+                if bytes[k] == u8('"') || bytes[k] == u8('\\') then
+                    b.push(from_utf8_lossy(bytes[run..<k]))
+                    b.push("\\")
+                    run = k
+
+            b.push(from_utf8_lossy(bytes[run..<bytes.len]))
+        else
+            b.push(t.text)
+
+    b.push("\"")
+    b.finish()
+end stringify

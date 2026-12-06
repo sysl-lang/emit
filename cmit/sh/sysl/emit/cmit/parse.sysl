@@ -1,0 +1,199 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.parsing.{Diagnostic, Report, ScopedKinds, Span, TokenStream, error, scoped_kinds}
+
+// C tokens to a syntax tree (C99 §6.5 to §6.9), by recursive descent, with expressions by the Pratt
+// loop of `parsing`.
+//
+// **What each ordinary identifier names is tracked as the parse goes** — the "lexer hack": whether
+// `T * x;` declares `x` or multiplies depends on whether `T` names a type at that point, and nothing
+// but the declarations already read can say. The scope is a `ScopedKinds[NameKind]`: every typedef
+// name, variable, function, parameter and enumerator is declared in it with its kind, and the
+// innermost binding answers. So `typedef int T; void f(void) { int T; T * x; }` multiplies, since the
+// inner `int T` hides the typedef until its block ends (C99 §6.2.1p4). Each block, each `for`, each
+// parameter list and each function body (with its parameters) is a region. Struct members and labels
+// are in name spaces of their own (§6.2.3) and are never declared, so they hide nothing.
+//
+// **Declaring a name as the other kind in the same region is an error** (§6.7p3): `typedef int T;
+// int T;` at file scope, or an enumerator spelled like a typedef of the same block.
+//
+// **One error per construct**: after the first, `bad` holds further reports back until the parser
+// has resynchronised at the end of a statement or a declaration, so a file with several mistakes
+// gets one message for each and not a cascade.
+
+// What an ordinary identifier in scope names: a type, or anything else (an object, a function, an
+// enumerator).
+enum NameKind
+    TypedefName
+    Ordinary
+
+// The parser's state, which is also the token stream the Pratt loop reads.
+struct Parser
+    toks: Buf[CTok]
+    at: usize
+    report: Report
+    scope: ScopedKinds[NameKind]
+    // Whether an error has been reported since the last point the parser resynchronised.
+    bad: bool
+
+    peek(self) -> CTok = self.toks[self.at]
+
+    peek_at(self, n: usize) -> CTok =
+        if self.at + n < self.toks.len() then self.toks[self.at + n] else self.toks[self.toks.len() - 1]
+
+    at_end(self) -> bool = self.peek().kind == CKind.End
+
+    here(self) -> Span = self.peek().span
+
+    // The span of the last token taken.
+    previous(self) -> Span = self.toks[if self.at == 0 then 0 else self.at - 1].span
+
+    // The span from the token at index `m` to the last one taken.
+    since(self, m: usize) -> Span =
+        if self.at > m then self.toks[m].span.to(self.previous()) else Span(self.toks[m].span.start, self.toks[m].span.start)
+
+    bump(*self)
+        if self.at + 1 < self.toks.len() then self.at += 1
+
+    is(self, p: string) -> bool = self.peek().is(p)
+
+    accept(*self, p: string) -> bool
+        if !self.is(p) then return false
+
+        self.bump()
+        true
+    end accept
+
+    fail(*self, at: Span, message: string)
+        if !self.bad then self.report.add(error(at, message))
+
+        self.bad = true
+    end fail
+
+    fail_with(*self, d: Diagnostic)
+        if !self.bad then self.report.add(d)
+
+        self.bad = true
+    end fail_with
+
+    // Take `p`, or report that it was wanted: `expected ';' after the declaration, found '}'`.
+    expect(*self, p: string, why: string) -> bool
+        if self.accept(p) then return true
+
+        self.fail(self.here(), s"expected '${p}' ${why}, found ${self.peek().shown()}")
+        false
+    end expect
+
+    // Whether `t` is an identifier naming a type here: its innermost binding is a typedef.
+    is_typedef(self, t: CTok) -> bool
+        if t.kind != CKind.Ident then return false
+
+        self.scope.lookup(t.text) match
+            Some(k) -> k == NameKind.TypedefName
+            None -> false
+    end is_typedef
+
+    // `name`, at `at`, declared as `kind` in the innermost region; nothing for an abstract
+    // declarator's `""`. The other kind already declared in the same region is an error.
+    declare(*self, name: string, kind: NameKind, at: Span)
+        if name == "" then return
+
+        self.scope.declare(name, kind) match
+            Some(was) ->
+                if was != kind then
+                    val as_what = if was == NameKind.TypedefName then "a typedef name" else "an ordinary identifier"
+
+                    self.fail(at, s"'${name}' is already declared in this scope as ${as_what}")
+            None -> ()
+    end declare
+end Parser
+
+impl TokenStream for Parser
+    type Token = CTok
+
+    look(self) -> Option[CTok] = if self.at_end() then None else Some(self.peek())
+
+    take(*self) -> Option[CTok]
+        if self.at_end() then return None
+
+        val t = self.peek()
+
+        self.at += 1
+        Some(t)
+    end take
+
+// What parsing a translation unit made: the tree, every file read, and every diagnostic from the
+// preprocessor on, with the target it was preprocessed for.
+struct Parsed
+    unit: Unit
+    sources: Sources
+    report: Report
+    target: Target
+
+    ok(self) -> bool = !self.report.has_errors()
+
+    // Every diagnostic rendered against its file.
+    rendered(self) -> string = self.report.render_in(self.sources.set)
+end Parsed
+
+// The file `path`, read through `reader` with `dirs` to search, preprocessed after the command-line
+// lines `predefined` and the macros `target` predefines (`preprocess`) and parsed.
+parse_file(reader: *FileReader, path: string, dirs: Buf[string], predefined: string = "",
+        target: Target = default_target()) -> Parsed
+    val pre = preprocess(reader, path, dirs, predefined, target)
+    var report = pre.report
+    val toks = convert(pre.tokens, &report, target)
+    val p = parse_tokens(toks, report)
+
+    Parsed(p.0, pre.sources, p.1, pre.target)
+end parse_file
+
+// The same for `text` as the file `name`, which includes nothing.
+parse_text(name: string, text: string, target: Target = default_target()) -> Parsed
+    var files = memory_files()
+
+    files.add(name, text)
+    parse_file(&files, name, buf(), "", target)
+end parse_text
+
+// The translation unit `toks` make, and `report` with the parser's diagnostics added.
+parse_tokens(toks: Buf[CTok], report: Report) -> (Unit, Report)
+    var p = Parser(toks, 0, report, scoped_kinds(), false)
+    var items: Buf[External] = buf()
+
+    while !p.at_end()
+        val start = p.at
+
+        external(&p, &items)
+
+        if p.bad then
+            sync_external(&p, start)
+            p.bad = false
+
+    (Unit(items), p.report)
+end parse_tokens
+
+// After an error at file scope: on to the end of the declaration it was in, unless that is where the
+// parser already is.
+private sync_external(p: *Parser, start: usize)
+    if p.at > start && (p.toks[p.at - 1].is(";") || p.toks[p.at - 1].is("}")) then return
+
+    var depth = 0
+
+    loop
+        if p.at_end() then return
+
+        val t = p.peek()
+
+        p.bump()
+
+        if t.is("{") then depth += 1
+
+        if t.is("}") then
+            depth -= 1
+
+            if depth <= 0 then return
+
+        if t.is(";") && depth == 0 then return
+end sync_external

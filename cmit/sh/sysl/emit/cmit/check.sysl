@@ -1,0 +1,1194 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.slices.contains
+import sh.sysl.parsing.{Report, ScopedKinds, Span, error, report, scoped_kinds, warning}
+
+// The type checker: a pass over a parsed translation unit that gives every declaration a resolved
+// type and every expression a C type (C99 §6.2 to §6.9, at Bitty8's widths), and reports what C99
+// forbids and what Bitty8 C refuses (`docs/cc.md`).
+//
+// **Ordinary identifiers and tags are two scopes of the same shape** (§6.2.3): each is a
+// `ScopedKinds` from `parsing` holding, for every name, an index into the checker's symbols or
+// tags, with one region per file, block, function body and prototype. Members and labels have name
+// spaces of their own, one per record and one per function.
+//
+// **An expression that drew a diagnostic has the type `TError`**, which every check accepts, so one
+// mistake gives one message and not one per enclosing expression.
+
+enum SymKind
+    Object
+    Function
+    Typedef
+    EnumConst
+
+enum Linkage
+    NoLinkage
+    Internal
+    External
+
+// What an ordinary identifier declares.
+struct Sym
+    name: string
+    kind: SymKind
+    ty: CType
+    // An enumerator's value.
+    value: i64
+    span: Span
+    linkage: Linkage
+    // A function with a body, or an object with an initializer.
+    defined: bool
+    // An object with static storage duration: at file scope, or `static` or `extern` in a block.
+    is_static: bool
+    is_register: bool
+    // A function some declaration of which says `inline`.
+    inline_seen: bool = false
+    // A function some file-scope declaration of which lacks `inline` or says `extern`: its definition
+    // here is an external one (§6.7.4p7).
+    external_def: bool = false
+
+    // A function with external linkage every file-scope declaration of which so far says `inline` and
+    // none `extern`: its definition is an inline definition, which provides no external definition and
+    // is emitted nowhere — a call or `&f` names the symbol another unit defines (§6.7.4p7).
+    is_inline_definition(self) -> bool =
+        self.kind == SymKind.Function && self.linkage == Linkage.External && self.inline_seen && !self.external_def
+end Sym
+
+// What a tag names: an index into the records, or into the enums.
+struct TagRef
+    is_enum: bool
+    id: usize
+
+// A `switch` being checked: its controlling type, its case values so far, whether it has a default,
+// and the identifiers of variably modified type in scope at it (`Checker.vm_scope`).
+struct SwitchCtx
+    ty: CType
+    values: Buf[i64]
+    has_default: bool
+    vms: Buf[usize]
+
+// The type of one expression, by the span it was read from, its value when it is an integer
+// constant expression (or an integer arithmetic constant, `EInfo.arith`), the symbol it names when it
+// is a name, and its value when it is a floating arithmetic constant.
+struct Typed
+    span: Span
+    ty: CType
+    value: Option[i64]
+    sym: Option[usize]
+    fval: Option[real]
+
+// The parameters of the function a declarator declares, for its body: each with the symbol it was
+// declared as in the prototype's scope, and whether its declarator holds a `[*]`.
+struct ParamInfo
+    name: string
+    ty: CType
+    span: Span
+    node: Option[&DeclKind]
+    proto: Option[usize]
+    star: bool
+
+// What a declarator declares, and the name node it was read from (none in an abstract one). `folded`
+// says an array size in it was an arithmetic constant, not an integer constant expression, and was
+// taken as its value (`derive`).
+struct Declared
+    name: string
+    ty: CType
+    span: Span
+    params: Buf[ParamInfo]
+    node: Option[&DeclKind]
+    folded: bool = false
+end Declared
+
+struct Checker
+    tables: TypeTables
+    report: Report
+    syms: Buf[&Sym]
+    names: ScopedKinds[usize]
+    tags: ScopedKinds[TagRef]
+    // Every identifier with linkage, by its symbol: a block-scope `extern` meets its file-scope self here.
+    linked: Buf[usize]
+    // Every expression's type, in the order checked: an operand before the expression holding it.
+    typed: Buf[Typed]
+    // Each expression node's entry in `typed`, by the node's identity: a macro's body gives every
+    // expression it expands to the span of the macro's name, so a span names no one expression.
+    nodes: Map[&ExprKind, usize]
+    // The symbol each object's and parameter's declarator name declared, by the name node's identity.
+    declared: Map[&DeclKind, usize]
+    // File-scope objects defined with no initializer, whose type must be complete by the end.
+    tentative: Buf[usize]
+    // The function body being checked: its return type, and the symbol of its last named parameter
+    // when it is variadic (what `va_start` must name).
+    ret: CType
+    va_last: Option[usize]
+    loops: int
+    switches: Buf[&SwitchCtx]
+    labels: Buf[string]
+    gotos: Buf[string]
+    goto_spans: Buf[Span]
+    // The variable-length array sizes (`TypeTables.dims`) each block-scope object's or typedef's own
+    // declarator reads, as the range of indices it made, by its symbol; and those of the type name of
+    // each cast and `sizeof` whose type is variably modified, with that type, by the node's identity.
+    // The generator evaluates them where the declaration or the expression is reached.
+    decl_dims: Map[usize, (usize, usize)]
+    type_names: Map[&ExprKind, (CType, usize, usize)]
+    // Each parameter of a function definition: the symbol its prototype-scope declaration had, which a
+    // size expression of a later parameter's type names, by the body's symbol for it.
+    proto_params: Map[usize, usize]
+    // The identifiers of variably modified type in scope at this point of the function body, each by
+    // a number of its own (`vm_count`), outermost first; and the same where each label and each `goto`
+    // of `labels` and `gotos` is. A jump into the scope of one is refused (§6.8.6.1p1, §6.8.4.2p2).
+    vm_scope: Buf[usize]
+    vm_count: usize
+    label_vms: Buf[Buf[usize]]
+    goto_vms: Buf[Buf[usize]]
+    // The symbol of the function whose body is being checked.
+    func: Option[usize] = None
+end Checker
+
+new_checker(target: Target) -> Checker =
+    Checker(TypeTables(buf(), buf(), target, buf()), report(), buf(), scoped_kinds(), scoped_kinds(), buf(), buf(), map(), map(), buf(), t_void(), None, 0,
+        buf(), buf(), buf(), buf(), map(), map(), map(), buf(), 0, buf(), buf())
+
+// What checking a parsed unit made: the parse, and the checker with its tables, its symbols and its
+// diagnostics.
+struct Checked
+    parsed: Parsed
+    checker: Checker
+
+    // Every diagnostic, the parser's and the checker's.
+    report(self) -> Report
+        var r = self.parsed.report
+
+        r.absorb(self.checker.report)
+        r
+    end report
+
+    ok(self) -> bool = !self.report().has_errors()
+
+    rendered(self) -> string = self.report().render_in(self.parsed.sources.set)
+
+    // What the outermost expression read from exactly `span` was given.
+    typed_at(self, span: Span) -> Option[Typed]
+        val ts = self.checker.typed
+        var i = ts.len()
+
+        while i > 0
+            i -= 1
+
+            if ts[i].span == span then return Some(ts[i])
+
+        None
+    end typed_at
+
+    // What the expression `e` itself was given.
+    typed_of(self, e: Expr) -> Option[Typed] = self.checker.nodes.get(e.kind) match
+        Some(i) -> Some(self.checker.typed[i])
+        None -> None
+
+    // The symbol `i`.
+    sym(self, i: usize) -> &Sym = self.checker.syms[i]
+
+    // The symbol the declarator `d` declares an object or a parameter as: the one its name node was
+    // bound to, which a body's names refer to.
+    sym_declared(self, d: Decl) -> Option[usize] = d.kind match
+        DName(_) -> self.checker.declared.get(d.kind)
+        DPointer(_, inner) -> self.sym_declared(inner)
+        DArray(inner, _, _, _, _) -> self.sym_declared(inner)
+        DFunc(inner, _, _, _) -> self.sym_declared(inner)
+
+    // The struct or union a file-scope tag names.
+    record(self, tag: string) -> Option[&Record] = self.checker.tags.lookup(tag) match
+        Some(t) -> if t.is_enum then None else Some(self.checker.tables.records[t.id])
+        None -> None
+
+    // The symbol a file-scope name declares.
+    lookup(self, name: string) -> Option[&Sym] = self.checker.names.lookup(name) match
+        Some(i) -> Some(self.checker.syms[i])
+        None -> None
+
+    show(self, t: CType) -> string = self.checker.tables.show(t)
+end Checked
+
+// `parsed` checked, for the target it was preprocessed for. A unit the parser reported errors in is
+// not checked: its tree has holes. Nor is one whose target the compiler refuses (`target_problem`),
+// which gets that one diagnostic, at the start of the unit's file.
+check_parsed(parsed: Parsed) -> Checked
+    var c = new_checker(parsed.target)
+
+    target_problem(parsed.target) match
+        Some(m) -> c.err(Span(0, 0), s"this target is refused: ${m}")
+        None -> if parsed.ok() then c.unit(parsed.unit)
+
+    Checked(parsed, c)
+end check_parsed
+
+check_text(name: string, text: string, target: Target = default_target()) -> Checked = check_parsed(parse_text(name, text, target))
+
+check_file(reader: *FileReader, path: string, dirs: Buf[string], predefined: string = "",
+        target: Target = default_target()) -> Checked =
+    check_parsed(parse_file(reader, path, dirs, predefined, target))
+
+impl Checker
+    err(*self, at: Span, message: string)
+        self.report.add(error(at, message))
+
+    warn(*self, at: Span, message: string)
+        self.report.add(warning(at, message))
+
+    show(self, t: CType) -> string = self.tables.show(t)
+
+    // The largest size of an object: the largest `size_t`, which spans the address space.
+    object_limit(self) -> u64 = u64(self.tables.target.max(self.tables.target.size_type))
+
+    address_bits(self) -> u64 = self.tables.target.ptr_size * 8
+
+    // -- the translation unit ---------------------------------------------------------------------
+
+    unit(*self, u: Unit)
+        for i in 0..<u.items.len()
+            u.items[i] match
+                ExtDecl(d) -> self.declaration(d, true)
+                ExtFunc(f) -> self.func_def(f)
+
+        for i in 0..<self.tentative.len()
+            val s = self.syms[self.tentative[i]]
+
+            if !s.defined && !is_array(s.ty) && !self.tables.is_complete(s.ty) then
+                self.err(s.span, s"'${s.name}' has the incomplete type '${self.show(s.ty)}'")
+    end unit
+
+    // -- specifiers -------------------------------------------------------------------------------
+
+    // The type the specifiers `s` name. `alone` says the declaration has no declarators, so
+    // `struct s;` declares the tag afresh in this scope.
+    specs_type(*self, s: Specs, alone: bool) -> CType
+        val base = s.base match
+            Builtin(words) -> self.builtin(words, s.span)
+            TypedefName(name) -> self.names.lookup(name) match
+                Some(i) -> if self.syms[i].kind == SymKind.Typedef then self.syms[i].ty else t_error()
+                None -> t_error()
+            Record(is_union, tag, members) -> self.record_type(is_union, tag, members, s.span, alone)
+            EnumType(tag, items) -> self.enum_type(tag, items, s.span, alone)
+            NoType -> t_error()
+
+        if s.is_restrict && !is_ptr(base) && !is_error(base) then
+            self.err(s.span, s"'restrict' needs a pointer type, not '${self.show(base)}'")
+
+        add_quals(base, Quals(s.is_const, s.is_volatile, s.is_restrict && is_ptr(base)))
+    end specs_type
+
+    private builtin(*self, words: string, at: Span) -> CType = words match
+        "void" -> t_void()
+        "_Bool" -> t_int_of(Bool)
+        "char" -> t_int_of(Char)
+        "signed char" -> t_int_of(SChar)
+        "unsigned char" -> t_int_of(UChar)
+        "short" -> t_int_of(Short)
+        "unsigned short" -> t_int_of(UShort)
+        "int" -> t_int()
+        "unsigned int" -> t_uint()
+        "long" -> t_int_of(Long)
+        "unsigned long" -> t_int_of(ULong)
+        "long long" -> t_int_of(LLong)
+        "unsigned long long" -> t_int_of(ULLong)
+        "float" -> t_float_of(Float)
+        "double" -> t_float_of(Double)
+        "long double" -> t_float_of(LDouble)
+        _ ->
+            self.err(at, s"'${words}' types are not supported")
+            t_error()
+
+    // -- structs and unions -----------------------------------------------------------------------
+
+    private record_type(*self, is_union: bool, tag: string, members: Option[Buf[MemberDecl]], at: Span, alone: bool) -> CType
+        val kw = if is_union then "union" else "struct"
+
+        members match
+            Some(ms) ->
+                val id = self.records_len()
+
+                if tag != "" then
+                    self.tags.declare(tag, TagRef(false, id)) match
+                        Some(was) ->
+                            self.tags.declare(tag, was)
+
+                            if was.is_enum || self.tables.records[was.id].is_union != is_union then
+                                self.err(at, s"'${tag}' is already declared in this scope as another kind of tag")
+                                return t_error()
+
+                            if self.tables.records[was.id].complete then
+                                self.err(at, s"redefinition of '${kw} ${tag}'")
+                                return t_error()
+
+                            self.define_members(was.id, ms, at)
+                            return ctype(TRecord(was.id))
+                        None -> ()
+
+                self.tables.records.push(Record(is_union, tag, false, false, buf(), 0, at))
+                self.define_members(id, ms, at)
+                ctype(TRecord(id))
+            None ->
+                if !alone then
+                    self.tags.lookup(tag) match
+                        Some(was) ->
+                            if was.is_enum || self.tables.records[was.id].is_union != is_union then
+                                self.err(at, s"'${tag}' is a tag of another kind, not a ${kw}")
+                                return t_error()
+
+                            return ctype(TRecord(was.id))
+                        None -> ()
+
+                val id = self.records_len()
+
+                self.tags.declare(tag, TagRef(false, id)) match
+                    Some(was) ->
+                        self.tags.declare(tag, was)
+
+                        if was.is_enum || self.tables.records[was.id].is_union != is_union then
+                            self.err(at, s"'${tag}' is already declared in this scope as another kind of tag")
+                            return t_error()
+
+                        return ctype(TRecord(was.id))
+                    None -> ()
+
+                self.tables.records.push(Record(is_union, tag, false, false, buf(), 0, at))
+                ctype(TRecord(id))
+    end record_type
+
+    private records_len(self) -> usize = self.tables.records.len()
+
+    // The members `ms` of the record `id`, laid out: in order with no padding, every alignment 1
+    // (`docs/abi.md`). Bit-fields take the bits after the last one, crossing bytes; a zero-width
+    // bit-field moves to the next boundary of its type's size, and a member that is not a bit-field
+    // starts at the next byte — the layout clang gives under `#pragma pack(1)`.
+    private define_members(*self, id: usize, ms: Buf[MemberDecl], at: Span)
+        val rec = self.tables.records[id]
+        var bits: u64 = 0
+        var size: u64 = 0
+        var named = 0
+        var members: Buf[Member] = buf()
+
+        for i in 0..<ms.len()
+            val md = ms[i]
+            val base = self.specs_type(md.specs, md.items.is_empty())
+
+            if md.items.is_empty() then
+                md.specs.base match
+                    Record(_, "", _) -> self.err(md.span, "an unnamed struct or union member is not C99: give it a name")
+                    // An enumeration's constants alone, as clang lets them be declared here.
+                    EnumType("", _) -> ()
+                    _ -> self.warn(md.specs.span, "declaration does not declare anything")
+
+            for j in 0..<md.items.len()
+                val item = md.items[j]
+                val dd = item.decl match
+                    Some(d) -> self.declarator(d, base, false)
+                    None -> Declared("", base, md.span, buf(), None)
+                val last = i + 1 == ms.len() && j + 1 == md.items.len()
+                var width: Option[u64] = None
+
+                for k in 0..<members.len()
+                    if dd.name != "" && members[k].name == dd.name then self.err(dd.span, s"duplicate member '${dd.name}'")
+
+                if is_func(dd.ty) then
+                    self.err(dd.span, s"member '${dd.name}' has the function type '${self.show(dd.ty)}'")
+                    continue
+
+                // Only an ordinary identifier may have a variably modified type (§6.7.5.2p2); clang's
+                // text.
+                if is_vm(dd.ty) then
+                    self.err(dd.span, "fields must have a constant size: 'variable length array in structure' extension will never be supported")
+                    continue
+
+                val flexible = !rec.is_union && last && named > 0 && dd.ty.kind is TArray(_, None, None)
+
+                if !flexible && !self.tables.is_complete(dd.ty) then
+                    self.err(dd.span, s"member '${dd.name}' has the incomplete type '${self.show(dd.ty)}'")
+                    continue
+
+                if is_record(dd.ty) then
+                    dd.ty.kind match
+                        TRecord(rid) ->
+                            if self.tables.records[rid].flexible then
+                                self.err(dd.span, s"member '${dd.name}' is a struct ending in a flexible array member")
+                        _ -> ()
+
+                item.width match
+                    Some(w) ->
+                        width = self.bit_width(dd, w)
+
+                        if width.is_none() then continue
+                    None -> ()
+
+                if dd.name != "" then named += 1
+
+                val sz = self.tables.size_of(dd.ty).unwrap_or(0)
+
+                if rec.is_union then
+                    val need = width match
+                        Some(w) -> (w + 7) / 8
+                        None -> sz
+
+                    if need > size then size = need
+
+                    members.push(Member(dd.name, dd.ty, 0, width, 0, dd.span))
+                    continue
+
+                width match
+                    Some(w) ->
+                        if w == 0 then
+                            val unit = sz * 8
+
+                            bits = (bits + unit - 1) / unit * unit
+                        else
+                            members.push(Member(dd.name, dd.ty, bits / 8, width, bits, dd.span))
+                            bits += w
+                    None ->
+                        bits = (bits + 7) / 8 * 8
+                        members.push(Member(dd.name, dd.ty, bits / 8, None, bits, dd.span))
+                        bits += sz * 8
+
+                        if flexible then rec.flexible = true
+
+        if named == 0 then self.err(at, s"a ${if rec.is_union then "union" else "struct"} needs at least one named member")
+
+        rec.members = members
+        rec.size = if rec.is_union then size else (bits + 7) / 8
+        rec.complete = true
+
+        if rec.size > self.object_limit() then self.err(at, s"the record is too large for the ${self.address_bits()}-bit address space")
+    end define_members
+
+    // The width of the bit-field `dd` from `w`, or `None` after a diagnostic.
+    private bit_width(*self, dd: Declared, w: Expr) -> Option[u64]
+        val what = if dd.name == "" then "an unnamed bit-field" else s"bit-field '${dd.name}'"
+
+        if !is_integer(dd.ty) then
+            if !is_error(dd.ty) then self.err(dd.span, s"${what} has the type '${self.show(dd.ty)}', which is not an integer type")
+
+            return None
+
+        // C99 §6.7.2.1p4 leaves every bit-field type past `_Bool`, `int` and `unsigned int` to the
+        // implementation; this one takes every integer type up to `long`.
+        if self.tables.target.bits(self.tables.int_kind(dd.ty)) > 32 then
+            self.err(dd.span, s"${what} has the type '${self.show(dd.ty)}', and a bit-field's type is at most 32 bits wide")
+            return None
+
+        val v = self.constant(w, s"the width of ${what}")
+
+        v match
+            None -> return None
+            Some(n) ->
+                val bits = self.tables.target.bits(self.tables.int_kind(dd.ty))
+
+                if n < 0 then
+                    self.err(w.span, s"the width of ${what} is negative")
+                    return None
+
+                if u64(n) > bits then
+                    self.err(w.span, s"the width of ${what} (${n}) is more than the ${bits} bits of '${self.show(dd.ty)}'")
+                    return None
+
+                if n == 0 && dd.name != "" then
+                    self.err(w.span, s"${what} has zero width")
+                    return None
+
+                Some(u64(n))
+    end bit_width
+
+    // -- enums ------------------------------------------------------------------------------------
+
+    private enum_type(*self, tag: string, items: Option[Buf[Enumerator]], at: Span, alone: bool) -> CType
+        items match
+            None ->
+                self.tags.lookup(tag) match
+                    Some(was) ->
+                        if !was.is_enum then
+                            self.err(at, s"'${tag}' is a tag of another kind, not an enum")
+                            return t_error()
+
+                        ctype(TEnum(was.id))
+                    None ->
+                        self.err(at, s"'enum ${tag}' is not declared: C has no forward declaration of an enum")
+                        t_error()
+            Some(es) ->
+                val id = self.tables.enums.len()
+
+                if tag != "" then
+                    self.tags.declare(tag, TagRef(true, id)) match
+                        Some(was) ->
+                            self.tags.declare(tag, was)
+
+                            if !was.is_enum then
+                                self.err(at, s"'${tag}' is already declared in this scope as another kind of tag")
+                            else
+                                self.err(at, s"redefinition of 'enum ${tag}'")
+
+                            return t_error()
+                        None -> ()
+
+                val info: &EnumInfo = EnumInfo(tag, false, false, at)
+
+                self.tables.enums.push(info)
+
+                var next: i64 = 0
+
+                for i in 0..<es.len()
+                    es[i].value match
+                        Some(e) ->
+                            self.constant(e, s"the value of enumerator '${es[i].name}'") match
+                                Some(v) -> next = v
+                                None -> ()
+                        None -> ()
+
+                    if next < self.tables.target.min(IInt) || next > self.tables.target.max(IInt) then
+                        self.err(es[i].span, s"the value of enumerator '${es[i].name}' (${next}) does not fit 'int'")
+                        next = 0
+
+                    if next < 0 then info.signed = true
+
+                    val s: &Sym = Sym(es[i].name, SymKind.EnumConst, t_int(), next, es[i].span, Linkage.NoLinkage, true, false, false)
+
+                    self.declare_ordinary(s)
+                    next += 1
+
+                info.complete = true
+                ctype(TEnum(id))
+    end enum_type
+
+    // -- declarators ------------------------------------------------------------------------------
+
+    // What the declarator `d` declares over the type `base`, read inside out. A parameter's array and
+    // function types are adjusted to pointers (§6.7.5.3p7–8).
+    declarator(*self, d: Decl, base: CType, is_param: bool) -> Declared
+        var out = Declared("", base, d.span, buf(), None)
+
+        self.derive(d, base, is_param, &out)
+
+        if is_param then
+            out.ty.kind match
+                TArray(of, _, _) -> out.ty = CType(TPtr(of), out.ty.q)
+                TFunc(_, _, _, _) -> out.ty = ptr_to(out.ty)
+                _ -> ()
+
+        out
+    end declarator
+
+    // A declarator's own variable-length array sizes: what `declarator` made of `d` and the range of
+    // `TypeTables.dims` it added.
+    declarator_dims(*self, d: Decl, base: CType, is_param: bool) -> (Declared, usize, usize)
+        val lo = self.tables.dims.len()
+        val dd = self.declarator(d, base, is_param)
+
+        (dd, lo, self.tables.dims.len())
+    end declarator_dims
+
+    private derive(*self, d: Decl, t: CType, is_param: bool, out: *Declared)
+        d.kind match
+            DName(name) ->
+                out.name = name
+                out.ty = t
+                out.span = d.span
+                out.node = Some(d.kind)
+            DPointer(q, inner) -> self.derive(inner, CType(TPtr(t), q), is_param, out)
+            DArray(inner, q, is_static, size, star) ->
+                val outermost_param = is_param && inner.kind is DName(_)
+
+                if (q.any() || is_static) && !outermost_param then
+                    self.err(d.span, "'static' and qualifiers inside '[ ]' are allowed only in the outermost array of a parameter")
+
+                if is_func(t) then
+                    self.err(d.span, s"an array of functions: '${self.show(t)}'")
+                    return self.derive(inner, t_error(), is_param, out)
+
+                if !self.tables.is_complete(t) then
+                    self.err(d.span, s"an array of the incomplete type '${self.show(t)}'")
+                    return self.derive(inner, t_error(), is_param, out)
+
+                var len: Option[u64] = None
+                var vla: Option[usize] = None
+
+                // `[*]`, a variable-length array of unspecified size, is for a prototype's parameters
+                // alone (§6.7.5.2p4); clang's text.
+                star match
+                    Some(at) ->
+                        if !is_param then
+                            self.err(at, "star modifier used outside of function prototype")
+                            return self.derive(inner, t_error(), is_param, out)
+
+                        if !outermost_param then
+                            vla = Some(self.tables.dims.len())
+                            self.tables.dims.push(VlaDim(None, t, true))
+                    None -> ()
+
+                size match
+                    Some(e) ->
+                        val v = self.expr(e)
+
+                        if is_error(v.ty) then return self.derive(inner, t_error(), is_param, out)
+
+                        if !is_integer(v.ty) then
+                            self.err(e.span, s"the size of an array has the type '${self.show(v.ty)}', which is not an integer type")
+                            return self.derive(inner, t_error(), is_param, out)
+
+                        // A size that is not an integer constant expression makes a variable-length
+                        // array (§6.7.5.2p4), but an arithmetic constant greater than zero is taken as
+                        // its value, as clang folds it (`folded`: warned of at file scope).
+                        val folded = v.arith && v.value.is_some() && v.value.unwrap() > 0
+
+                        if folded then out.folded = true
+
+                        (if v.arith && !folded then None else v.value) match
+                            None ->
+                                if !outermost_param then
+                                    vla = Some(self.tables.dims.len())
+                                    self.tables.dims.push(VlaDim(Some(e), t, is_param))
+                            Some(n) ->
+                                if n <= 0 then
+                                    self.err(e.span, s"the size of an array must be greater than zero, not ${n}")
+                                    return self.derive(inner, t_error(), is_param, out)
+
+                                if u64(n) * self.tables.size_of(t).unwrap_or(1) > self.object_limit() then
+                                    self.err(e.span, s"the array is too large for the ${self.address_bits()}-bit address space")
+                                    return self.derive(inner, t_error(), is_param, out)
+
+                                len = Some(u64(n))
+                    None -> ()
+
+                val arr = CType(TArray(t, len, vla), no_quals())
+
+                self.derive(inner, if outermost_param then CType(TPtr(t), q) else arr, is_param, out)
+            DFunc(inner, params, variadic, prototype) ->
+                if is_func(t) then
+                    self.err(d.span, s"a function cannot return the function type '${self.show(t)}'")
+                    return self.derive(inner, t_error(), is_param, out)
+
+                if is_array(t) then
+                    self.err(d.span, s"a function cannot return the array type '${self.show(t)}'")
+                    return self.derive(inner, t_error(), is_param, out)
+
+                var types: Buf[CType] = buf()
+                var infos: Buf[ParamInfo] = buf()
+
+                self.names.open()
+                self.tags.open()
+
+                for i in 0..<params.len()
+                    val pt = self.specs_type(params[i].specs, false)
+                    var pd = self.declarator(params[i].decl, pt, true)
+
+                    if is_void(pd.ty) then
+                        self.err(params[i].span, "a parameter cannot have the type 'void'")
+                        pd.ty = t_error()
+
+                    var proto: Option[usize] = None
+
+                    if pd.name != "" then
+                        val s: &Sym = Sym(pd.name, SymKind.Object, pd.ty, 0, pd.span, Linkage.NoLinkage, false, false,
+                            params[i].specs.storage == "register")
+
+                        proto = Some(self.declare_ordinary(s))
+
+                    // An old-style definition's parameter is passed as its promotion, and the
+                    // function's type says so (§6.9.1p7, as clang gives it).
+                    types.push(if prototype then pd.ty else self.tables.arg_promoted(pd.ty))
+                    infos.push(ParamInfo(pd.name, pd.ty, if pd.name == "" then params[i].span else pd.span, pd.node, proto,
+                        has_star(params[i].decl)))
+
+                self.tags.close()
+                self.names.close()
+
+                if inner.kind is DName(_) then out.params = infos
+
+                self.derive(inner, ctype(TFunc(t, types, variadic, prototype)), is_param, out)
+    end derive
+
+    // -- declarations -----------------------------------------------------------------------------
+
+    declaration(*self, d: Declaration, file_scope: bool)
+        val storage = d.specs.storage
+        val base = self.specs_type(d.specs, d.items.is_empty())
+
+        if file_scope && (storage == "auto" || storage == "register") then
+            self.err(d.specs.span, s"'${storage}' is not allowed at file scope")
+
+        // `inline` declaring no function: on a typedef, even of a function type, or with no declarator.
+        if d.specs.inline && (storage == "typedef" || d.items.is_empty()) then
+            self.err(d.specs.inline_span, "'inline' can only appear on functions")
+
+        if d.items.is_empty() then self.declares_no_declarator(d.specs)
+
+        for i in 0..<d.items.len()
+            val item = d.items[i]
+            val (read, lo, hi) = self.declarator_dims(item.decl, base, false)
+            var dd = read
+
+            if d.specs.inline && storage != "typedef" && !is_func(dd.ty) then
+                self.err(d.specs.span, s"'inline' on '${dd.name}', which is not a function")
+
+            if file_scope && dd.folded then
+                self.warn(dd.span, "variable length array folded to constant array as an extension")
+
+            if !is_func(dd.ty) then
+                val problem = vm_problem(dd.ty, storage, file_scope)
+
+                if problem != "" then
+                    self.err(dd.span, problem)
+                    dd.ty = t_error()
+
+            var declared: Option[usize] = None
+
+            if storage == "typedef" then
+                val s: &Sym = Sym(dd.name, SymKind.Typedef, dd.ty, 0, dd.span, Linkage.NoLinkage, true, false, false)
+                val idx = self.declare_ordinary(s)
+
+                dd.node match
+                    Some(n) -> self.declared.put(n, idx)
+                    None -> ()
+
+                declared = Some(idx)
+            elif is_func(dd.ty) then
+                self.func_decl(dd, d.specs, file_scope, false)
+
+                item.init match
+                    Some(init) -> self.err(init.span, s"the function '${dd.name}' cannot have an initializer")
+                    None -> ()
+            else
+                declared = Some(self.object_decl(dd, storage, file_scope, item.init, d.specs.storage_span,
+                    first_size(item.decl).unwrap_or(dd.span)))
+
+            // A block-scope identifier of variably modified type: the sizes its declarator reads are
+            // evaluated where it is declared, and no jump may enter its scope.
+            declared match
+                Some(idx) ->
+                    if !file_scope && is_vm(dd.ty) then
+                        self.decl_dims.put(idx, (lo, hi))
+                        self.vm_scope.push(self.vm_count)
+                        self.vm_count += 1
+                None -> ()
+    end declaration
+
+    // A declaration of specifiers `s` alone must declare a tag or an enumeration's constants
+    // (§6.7p2); a storage class or a qualifier then says nothing. clang's warnings: at the declaration,
+    // or at the word.
+    private declares_no_declarator(*self, s: Specs)
+        if s.storage == "typedef" then
+            self.warn(s.span, "typedef requires a name")
+            return
+
+        val declares = s.base match
+            Record(_, tag, _) -> tag != ""
+            EnumType(_, _) -> true
+            _ -> false
+
+        if !declares then
+            self.warn(s.span, "declaration does not declare anything")
+            return
+
+        if s.storage != "" then self.warn(s.storage_span, s"'${s.storage}' ignored on this declaration")
+
+        if s.is_const then self.warn(s.const_span, "'const' ignored on this declaration")
+
+        if s.is_volatile then self.warn(s.volatile_span, "'volatile' ignored on this declaration")
+    end declares_no_declarator
+
+    // The linkage a declaration with storage `storage` gets: `static` at file scope is internal; an
+    // `extern`, and a function with no storage class, take the linkage of a visible earlier
+    // declaration (§6.2.2p4).
+    private linkage_of(*self, name: string, storage: string, file_scope: bool, is_function: bool) -> Linkage
+        if storage == "static" then return if file_scope then Linkage.Internal else Linkage.NoLinkage
+
+        if storage == "extern" || is_function then
+            self.names.lookup(name) match
+                Some(i) ->
+                    if self.syms[i].linkage != Linkage.NoLinkage then return self.syms[i].linkage
+                None -> ()
+
+            return Linkage.External
+
+        if file_scope then Linkage.External else Linkage.NoLinkage
+    end linkage_of
+
+    // A function declared with the specifiers `specs`. Whether its definition is an inline one is
+    // known only at the end of the unit: each file-scope declaration without `inline`, or with
+    // `extern`, makes it external (§6.7.4p7), before the definition or after it.
+    private func_decl(*self, dd: Declared, specs: Specs, file_scope: bool, defined: bool) -> usize
+        val storage = specs.storage
+
+        if !file_scope && storage == "static" then
+            self.err(dd.span, s"the function '${dd.name}' is declared in a block, so it cannot be 'static'")
+
+        if specs.inline && dd.name == "main" then self.err(specs.inline_span, "'main' is not allowed to be declared inline")
+
+        val linkage = self.linkage_of(dd.name, storage, file_scope, true)
+        val ty = if defined then self.old_style_type(dd) else dd.ty
+        val s: &Sym = Sym(dd.name, SymKind.Function, ty, 0, dd.span, linkage, defined, true, false)
+        val idx = self.declare_ordinary(s)
+
+        if idx < self.syms.len() && self.syms[idx].kind == SymKind.Function then
+            if specs.inline then self.syms[idx].inline_seen = true
+
+            if file_scope && (!specs.inline || storage == "extern") then self.syms[idx].external_def = true
+
+        idx
+    end func_decl
+
+    // The type the definition `dd` gives its function. An old-style one after a prototype with as many
+    // parameters takes the prototype's type, its `...` too, where each parameter's promotion is
+    // compatible with the prototype's type or, failing that, its declared type is: clang's GNU
+    // extension, warned of in the second case, which keeps the prototype's type for the parameter.
+    // Otherwise its own, which `merge` judges.
+    private old_style_type(*self, dd: Declared) -> CType
+        val (ret, ps, prototype) = dd.ty.kind match
+            TFunc(r, p, _, pr) -> (r, p, pr)
+            _ -> return dd.ty
+
+        if prototype || dd.params.len() != ps.len() then return dd.ty
+
+        val prior = self.visible_function(dd.name) match
+            Some(i) -> self.syms[i]
+            None -> return dd.ty
+        val (ops, variadic, has_proto) = prior.ty.kind match
+            TFunc(_, p, v, pr) -> (p, v, pr)
+            _ -> return dd.ty
+
+        if !has_proto || ops.len() != ps.len() then return dd.ty
+
+        var loose: Buf[usize] = buf()
+
+        for i in 0..<ps.len()
+            val want = unqual(ops[i])
+
+            if self.tables.compatible(want, ps[i]) then continue
+
+            if !self.tables.compatible(want, unqual(dd.params[i].ty)) then return dd.ty
+
+            loose.push(i)
+
+        for i in loose
+            self.warn(dd.params[i].span,
+                s"promoted type '${self.show(ps[i])}' of K&R function parameter is not compatible with the parameter type '${self.show(unqual(ops[i]))}' declared in a previous prototype")
+
+        CType(TFunc(ret, ops, variadic, true), dd.ty.q)
+    end old_style_type
+
+    // The function `name` an earlier declaration in scope, or one with linkage in another block,
+    // declares.
+    private visible_function(self, name: string) -> Option[usize]
+        self.names.lookup(name) match
+            Some(i) -> return if self.syms[i].kind == SymKind.Function then Some(i) else None
+            None -> ()
+
+        for i in 0..<self.linked.len()
+            val o = self.syms[self.linked[i]]
+
+            if o.name == name && o.kind == SymKind.Function then return Some(self.linked[i])
+
+        None
+    end visible_function
+
+    // §6.7.5.3p15 for an old-style definition and a prototype of the same function, either first: as
+    // many parameters, no `...`, and each of the prototype's compatible with the promotion of the
+    // definition's.
+    private old_style_agrees(self, o: &Sym, s: &Sym) -> bool
+        val (def, other) = old_style_params(o.ty, o.defined) match
+            Some(ps) -> (ps, s.ty)
+            None -> old_style_params(s.ty, s.defined) match
+                Some(ps) -> (ps, o.ty)
+                None -> return true
+
+        other.kind match
+            TFunc(_, ps, variadic, prototype) ->
+                if !prototype then return true
+
+                if variadic || ps.len() != def.len() then return false
+
+                for i in 0..<ps.len()
+                    if !self.tables.compatible(unqual(ps[i]), def[i]) then return false
+
+                true
+            _ -> true
+    end old_style_agrees
+
+    // An object declared with the storage class `storage`, written at `storage_span`; a variable-length
+    // array's first size is at `size_at`. Answers its symbol.
+    private object_decl(*self, dd: Declared, storage: string, file_scope: bool, init: Option[Init], storage_span: Span,
+            size_at: Span) -> usize
+        val linkage = self.linkage_of(dd.name, storage, file_scope, false)
+        val is_static = file_scope || storage == "static" || storage == "extern"
+        val s: &Sym = Sym(dd.name, SymKind.Object, dd.ty, 0, dd.span, linkage, init.is_some(), is_static, storage == "register")
+
+        // An inline definition, so far, holding a modifiable object of static storage duration
+        // (§6.7.4p3): clang's warning, at the `static`.
+        if !file_scope && storage == "static" && !const_object(dd.ty) then
+            self.func match
+                Some(f) ->
+                    if self.syms[f].is_inline_definition() then
+                        self.warn(storage_span, "non-constant static local variable in inline function may be different in different files")
+                None -> ()
+
+        if is_void(dd.ty) then
+            self.err(dd.span, s"'${dd.name}' cannot have the type 'void'")
+            s.ty = t_error()
+
+        if !file_scope && storage == "extern" && init.is_some() then
+            self.err(dd.span, s"'${dd.name}' is 'extern' in a block, so it cannot have an initializer")
+
+        // The name is in scope from the end of its declarator, so its initializer sees it (§6.2.1p7).
+        val idx = self.declare_ordinary(s)
+
+        dd.node match
+            Some(n) -> self.declared.put(n, idx)
+            None -> ()
+
+        init match
+            Some(i) ->
+                // A variable-length array has no initializer (§6.7.8p3); clang's text and place.
+                if is_vla(s.ty) then
+                    self.err(size_at, "variable-sized object may not be initialized")
+                else
+                    val t = self.initializer(s.ty, i, is_static)
+
+                    if idx < self.syms.len() then self.syms[idx].ty = t
+            None -> ()
+
+        val final = self.syms[idx].ty
+
+        if storage != "extern" && !is_error(final) then
+            if file_scope && init.is_none() then
+                self.tentative.push(idx)
+            elif !self.tables.is_complete(final) then
+                self.err(dd.span, s"'${dd.name}' has the incomplete type '${self.show(final)}'")
+
+        idx
+    end object_decl
+
+    // `s` bound in the innermost region, or merged with the declaration it repeats; answers the index
+    // the name is bound to.
+    //
+    // **Two declarations of a name in one scope are an error unless both have linkage** (§6.7p3),
+    // in which case their types must be compatible and the name takes the composite (§6.2.7). A
+    // block-scope `extern` meets the file-scope declaration of the same name the same way.
+    declare_ordinary(*self, s: &Sym) -> usize
+        val fresh = self.syms.len()
+
+        self.names.declare(s.name, fresh) match
+            Some(old) ->
+                self.names.declare(s.name, old)
+
+                val o = self.syms[old]
+
+                if o.linkage == Linkage.NoLinkage || s.linkage == Linkage.NoLinkage || o.kind != s.kind then
+                    if o.kind == SymKind.Typedef && s.kind == SymKind.Typedef then
+                        self.err(s.span, s"redefinition of the typedef '${s.name}'")
+                    else
+                        self.err(s.span, s"'${s.name}' is already declared in this scope")
+
+                    return old
+
+                self.merge(o, s)
+                return old
+            None -> ()
+
+        if s.linkage != Linkage.NoLinkage then
+            for i in 0..<self.linked.len()
+                val o = self.syms[self.linked[i]]
+
+                if o.name == s.name then
+                    if o.kind != s.kind then
+                        self.err(s.span, s"'${s.name}' is already declared as another kind of identifier")
+                    else
+                        self.merge(o, s)
+
+                    self.names.declare(s.name, self.linked[i])
+                    return self.linked[i]
+
+        self.syms.push(s)
+
+        if s.linkage != Linkage.NoLinkage then self.linked.push(fresh)
+
+        fresh
+    end declare_ordinary
+
+    // The later declaration `s` folded into the earlier `o` of the same entity.
+    private merge(*self, o: &Sym, s: &Sym)
+        // A prototype after an old-style definition with parameters: clang's warning that C23 reads
+        // the definition otherwise, at the earlier declaration.
+        // Not for `(void)`, as clang.
+        val later_prototype = s.ty.kind match
+            TFunc(_, ps, variadic, prototype) -> prototype && (!ps.is_empty() || variadic)
+            _ -> false
+
+        old_style_params(o.ty, o.defined) match
+            Some(ps) ->
+                if !ps.is_empty() && later_prototype then
+                    self.warn(o.span, "a function declaration without a prototype is deprecated in all versions of C and is not supported in C23")
+            None -> ()
+
+        if o.linkage == Linkage.Internal && s.linkage == Linkage.External then
+            self.err(s.span, s"'${s.name}' is not 'static' here, but an earlier declaration is")
+        elif o.linkage == Linkage.External && s.linkage == Linkage.Internal then
+            self.err(s.span, s"'${s.name}' is 'static' here, but an earlier declaration is not")
+        elif !self.tables.compatible(o.ty, s.ty) || !self.old_style_agrees(o, s) then
+            self.err(s.span, s"conflicting types for '${s.name}': '${self.show(o.ty)}' and '${self.show(s.ty)}'")
+        elif o.defined && s.defined then
+            self.err(s.span, s"redefinition of '${s.name}'")
+        else
+            o.ty = self.tables.composite(o.ty, s.ty)
+            o.defined = o.defined || s.defined
+    end merge
+
+    // -- function definitions ---------------------------------------------------------------------
+
+    func_def(*self, f: FuncDef)
+        val base = self.specs_type(f.specs, false)
+        val dd = self.declarator(f.decl, base, false)
+
+        if !is_func(dd.ty) then return
+
+        val ret = returns(dd.ty)
+
+        if !is_void(ret) && !self.tables.is_complete(ret) then
+            self.err(dd.span, s"the function '${dd.name}' returns the incomplete type '${self.show(ret)}'")
+
+        self.func = Some(self.func_decl(dd, f.specs, true, true))
+        self.names.open()
+        self.tags.open()
+
+        val variadic = dd.ty.kind match
+            TFunc(_, _, v, _) -> v
+            _ -> false
+        var last: Option[usize] = None
+
+        for i in 0..<dd.params.len()
+            val p = dd.params[i]
+
+            if p.name == "" then
+                self.err(p.span, s"parameter ${i + 1} of the function '${dd.name}' has no name")
+                continue
+
+            if !self.tables.is_complete(p.ty) then
+                self.err(p.span, s"the parameter '${p.name}' has the incomplete type '${self.show(p.ty)}'")
+
+            // A definition's parameters have sizes the body can evaluate (§6.7.5.2p4); clang's text.
+            if p.star then self.err(p.span, "variable length array must be bound in function definition")
+
+            val s: &Sym = Sym(p.name, SymKind.Object, p.ty, 0, p.span, Linkage.NoLinkage, true, false, false)
+            val idx = self.declare_ordinary(s)
+
+            p.proto match
+                Some(pi) -> self.proto_params.put(idx, pi)
+                None -> ()
+
+            if i + 1 == dd.params.len() then last = Some(idx)
+
+            p.node match
+                Some(n) -> self.declared.put(n, idx)
+                None -> ()
+
+        // `__func__`, as if `static const char __func__[] = "name";` opened the body (§6.4.2.2).
+        val func_name = CType(TArray(qualified(t_char(), Quals(true, false, false)), Some(u64(dd.name.len + 1)), None), no_quals())
+        val fs: &Sym = Sym("__func__", SymKind.Object, func_name, 0, dd.span, Linkage.NoLinkage, true, true, false)
+
+        self.declare_ordinary(fs)
+        self.ret = ret
+        self.va_last = if variadic then last else None
+        self.loops = 0
+        self.switches = buf()
+        self.labels = buf()
+        self.gotos = buf()
+        self.goto_spans = buf()
+        self.vm_scope = buf()
+        self.label_vms = buf()
+        self.goto_vms = buf()
+
+        f.body.kind match
+            Compound(items) -> self.block_items(items)
+            _ -> self.statement(f.body)
+
+        for i in 0..<self.gotos.len()
+            if !contains(self.labels.view(), self.gotos[i]) then
+                self.err(self.goto_spans[i], s"the label '${self.gotos[i]}' is not defined in the function '${dd.name}'")
+                continue
+
+            // Every identifier of variably modified type in scope at the label must be in scope at the
+            // `goto` already (§6.8.6.1p1); clang's text, at the `goto`.
+            for j in 0..<self.labels.len()
+                if self.labels[j] == self.gotos[i] then
+                    if !vm_prefix(self.label_vms[j], self.goto_vms[i]) then
+                        self.err(self.goto_spans[i], "cannot jump from this goto statement to its label")
+
+                    break
+
+        self.va_last = None
+        self.func = None
+        self.tags.close()
+        self.names.close()
+    end func_def
+end Checker
+
+// The parameters of an old-style definition's type `t`, `defined` saying it is a definition's: they
+// are passed as their promotions. `()` defines one with none.
+private old_style_params(t: CType, defined: bool) -> Option[Buf[CType]] = t.kind match
+    TFunc(_, ps, _, prototype) -> if defined && !prototype then Some(ps) else None
+    _ -> None
+
+// Whether an object of type `t` is const-qualified: an array's elements are (§6.7.3p8).
+private const_object(t: CType) -> bool = t.kind match
+    TArray(of, _, _) -> const_object(of)
+    _ -> t.q.is_const
+
+// Whether the declarator `d` holds a `[*]` outside the parameters of a function it declares.
+private has_star(d: Decl) -> bool = d.kind match
+    DName(_) -> false
+    DPointer(_, inner) -> has_star(inner)
+    DArray(inner, _, _, _, star) -> star.is_some() || has_star(inner)
+    DFunc(inner, _, _, _) -> has_star(inner)
+
+// Where the first size of the array the declarator `d` declares its name as is written: the size of
+// the `[ ]` next to the name.
+private first_size(d: Decl) -> Option[Span] = d.kind match
+    DName(_) -> None
+    DPointer(_, _) -> None
+    DArray(inner, _, _, size, _) ->
+        if inner.kind is DName(_) then
+            size match
+                Some(e) -> Some(e.span)
+                None -> None
+        else
+            first_size(inner)
+    DFunc(_, _, _, _) -> None
+
+// What clang says of an identifier of the type `t` declared with `storage` (§6.7.5.2p2): only one with
+// block scope and no linkage may have a variably modified type, and only one without static storage
+// duration a variable-length array type. `""` when it may.
+private vm_problem(t: CType, storage: string, file_scope: bool) -> string
+    if !is_vm(t) then return ""
+
+    val what = if is_vla(t) then "variable length array declaration" else "variably modified type declaration"
+
+    if file_scope then return s"${what} not allowed at file scope"
+
+    if storage == "extern" then return s"${what} cannot have 'extern' linkage"
+
+    if storage == "static" && is_vla(t) then return s"${what} cannot have 'static' storage duration"
+
+    ""
+end vm_problem
+
+// Whether `inner`, the identifiers of variably modified type in scope at one place, are the first of
+// `outer`'s: whether a jump from where `outer` are in scope to there enters no such scope.
+vm_prefix(inner: Buf[usize], outer: Buf[usize]) -> bool
+    if inner.len() > outer.len() then return false
+
+    for i in 0..<inner.len()
+        if inner[i] != outer[i] then return false
+
+    true
+end vm_prefix
+
+// `t` with the qualifiers `q` added; on an array type they go to the elements (§6.7.3p8).
+add_quals(t: CType, q: Quals) -> CType = t.kind match
+    TArray(of, len, vla) -> CType(TArray(add_quals(of, q), len, vla), t.q)
+    _ -> qualified(t, q)

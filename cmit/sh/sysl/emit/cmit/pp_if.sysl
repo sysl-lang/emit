@@ -1,0 +1,295 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.parsing.{Diagnostic, Power, Report, Span, TokenStream, error, left_assoc, pratt, right_assoc, warning}
+
+// The integer constant expression of an `#if` (C99 §6.10.1), evaluated in the widest integers, as
+// the standard says: `intmax_t` and `uintmax_t`, sixty-four bits.
+//
+// By the time it gets here `defined` has been answered and every macro expanded, so an identifier
+// left over is 0. An operand that is never evaluated — the right of `0 && x`, the unchosen arm of
+// `?:` — may divide by zero without complaint, as the standard allows.
+
+// A value with its signedness: `unsigned` when a `u` suffix, an unsigned operand or a constant too
+// large for `intmax_t` made it so.
+struct PpValue
+    v: u64
+    unsigned: bool
+
+// The cursor the Pratt loop reads, holding the first error.
+struct IfCursor
+    toks: Buf[Token]
+    at: usize
+    // How many operands around the one being read are not evaluated.
+    skip: int
+    bad: bool
+    bad_at: Span
+    bad_message: string
+    // Whether plain `char` is signed, which makes a character constant from a byte of 0x80 up negative,
+    // as it is in the program.
+    char_signed: bool
+    // The bytes of `int`, which a multi-character constant is packed into.
+    int_size: u64
+    // The warnings the operands earn, reported whatever the condition's value.
+    warnings: Buf[Diagnostic]
+
+    fail(*self, at: Span, message: string)
+        if self.bad then return
+
+        self.bad = true
+        self.bad_at = at
+        self.bad_message = message
+    end fail
+
+    peek(self) -> Option[Token] = if self.at < self.toks.len() then Some(self.toks[self.at]) else None
+
+    expect(*self, p: string, why: string)
+        self.peek() match
+            Some(t) ->
+                if t.is_punct(p) then
+                    self.at += 1
+                    return
+
+                self.fail(t.span, s"expected '${p}' ${why}, found '${t.text}'")
+            None -> self.fail(self.end_span(), s"expected '${p}' ${why}")
+    end expect
+
+    end_span(self) -> Span = if self.toks.is_empty() then Span(0, 0) else self.toks[self.toks.len() - 1].span
+end IfCursor
+
+impl TokenStream for IfCursor
+    type Token = Token
+
+    look(self) -> Option[Token] = self.peek()
+
+    take(*self) -> Option[Token]
+        val t = self.peek()
+
+        if t.is_some() then self.at += 1
+
+        t
+    end take
+
+// Whether the expression `toks` is true; `at` is the directive, where an empty one is reported. An
+// error goes to `report`, and the condition is then false. A character constant's value follows the
+// target's plain `char`, and a multi-character one its `int` as well.
+eval_condition(toks: Buf[Token], at: Span, report: *Report, target: Target) -> bool
+    var c = IfCursor(toks, 0, 0, false, at, "", target.char_signed, target.int_size, buf())
+
+    if toks.is_empty() then
+        report.add(error(at, "the condition has no expression once its macros are expanded"))
+        return false
+
+    val v = pratt(&c, 0, if_operand, if_operator, if_power).unwrap_or(PpValue(0, false))
+
+    c.peek() match
+        Some(t) -> c.fail(t.span, s"expected an operator in the condition, found '${t.text}'")
+        None -> ()
+
+    for w in c.warnings do report.add(w)
+
+    if c.bad then
+        report.add(error(c.bad_at, c.bad_message))
+        return false
+
+    v.v != 0
+end eval_condition
+
+private val unary_power: u16 = 14
+
+private if_power_of(t: Token) -> Power
+    if t.kind != Kind.Punct then return left_assoc(0)
+
+    t.text match
+        "," -> left_assoc(1)
+        "?" -> right_assoc(3)
+        "||" -> left_assoc(4)
+        "&&" -> left_assoc(5)
+        "|" -> left_assoc(6)
+        "^" -> left_assoc(7)
+        "&" -> left_assoc(8)
+        "==" | "!=" -> left_assoc(9)
+        "<" | ">" | "<=" | ">=" -> left_assoc(10)
+        "<<" | ">>" -> left_assoc(11)
+        "+" | "-" -> left_assoc(12)
+        "*" | "/" | "%" -> left_assoc(13)
+        _ -> left_assoc(0)
+end if_power_of
+
+private if_power(t: Token) -> u16 = if_power_of(t).left
+
+private signed(v: u64) -> i64 = i64.wrap(v)
+
+private bits(v: i64) -> u64 = u64.wrap(v)
+
+private truth(b: bool) -> PpValue = PpValue(if b then 1 else 0, false)
+
+// An operand: a constant, a parenthesised expression, or a unary operator and its operand.
+private if_operand(t: Token, c: *IfCursor) -> PpValue
+    t.kind match
+        Number ->
+            if is_float_spelling(t.text) then
+                c.fail(t.span, s"a floating constant cannot appear in a condition: '${t.text}'")
+                return PpValue(0, false)
+
+            parse_int(t.text) match
+                Ok(n) -> PpValue(n.value, n.unsigned || n.value > 0x7FFF_FFFF_FFFF_FFFF)
+                Err(m) ->
+                    c.fail(t.span, m)
+                    PpValue(0, false)
+        Char ->
+            // A wide one is its code unit, unsigned as `wchar_t` is (clang's reading of §6.10.1p4).
+            if t.text.starts_with("L") then
+                decode_wide(t.text) match
+                    Ok(vs) ->
+                        wide_char(vs) match
+                            Ok(v) -> return PpValue(v, true)
+                            Err(m) -> c.fail(t.span, m)
+                    Err((m, _)) -> c.fail(t.span, m)
+
+                return PpValue(0, false)
+
+            decode_quoted(t.text, one_char = true) match
+                Ok(b) ->
+                    char_warning(b.len(), c.int_size) match
+                        Some(w) -> c.warnings.push(warning(t.span, w))
+                        None -> ()
+
+                    if b.is_empty() then
+                        c.fail(t.span, "a character constant cannot be empty")
+                        PpValue(0, false)
+                    elif b.len() > 1 then
+                        // clang's: the `int` the constant is, widened as plain `char` would be.
+                        val v = pack_chars(b, c.int_size)
+                        val top = u64(1) << (c.int_size * 8 - 1)
+
+                        PpValue(if c.char_signed && (v & top) != 0 then v | ~((top << 1) - 1) else v, false)
+                    elif c.char_signed && b[0] >= 0x80 then
+                        PpValue(bits(i64(b[0]) - 256), false)
+                    else
+                        PpValue(u64(b[0]), false)
+                Err((m, _)) ->
+                    c.fail(t.span, m)
+                    PpValue(0, false)
+        Ident -> PpValue(0, false)
+        Punct ->
+            t.text match
+                "(" ->
+                    val v = pratt(c, 0, if_operand, if_operator, if_power).unwrap_or(PpValue(0, false))
+
+                    c.expect(")", "to close the '('")
+                    v
+                "-" ->
+                    val v = unary(c, t)
+
+                    PpValue(0 -% v.v, v.unsigned)
+                "+" -> unary(c, t)
+                "~" ->
+                    val v = unary(c, t)
+
+                    PpValue(~v.v, v.unsigned)
+                "!" -> truth(unary(c, t).v == 0)
+                _ -> missing_operand(t, c)
+        _ -> missing_operand(t, c)
+end if_operand
+
+private unary(c: *IfCursor, t: Token) -> PpValue
+    pratt(c, unary_power, if_operand, if_operator, if_power) match
+        Some(v) -> v
+        None ->
+            c.fail(t.span, s"'${t.text}' has no operand")
+            PpValue(0, false)
+end unary
+
+private missing_operand(t: Token, c: *IfCursor) -> PpValue
+    if t.kind == Kind.Str then
+        c.fail(t.span, "a string cannot appear in a condition")
+    else
+        c.fail(t.span, s"expected a value in the condition, found '${t.text}'")
+
+    PpValue(0, false)
+end missing_operand
+
+// The right operand of `t` read at its power, or a failure where there is none.
+private right_of(c: *IfCursor, t: Token, power: u16) -> PpValue
+    pratt(c, power, if_operand, if_operator, if_power) match
+        Some(v) -> v
+        None ->
+            c.fail(t.span, s"'${t.text}' has no right operand")
+            PpValue(0, false)
+end right_of
+
+// A binary operator, the conditional, or the comma, with `left` already read.
+private if_operator(left: PpValue, t: Token, c: *IfCursor) -> PpValue
+    val power = if_power_of(t).right
+
+    if t.text == "?" then
+        val chosen = left.v != 0
+
+        if !chosen then c.skip += 1
+
+        val mid = pratt(c, 0, if_operand, if_operator, if_power).unwrap_or(PpValue(0, false))
+
+        if !chosen then c.skip -= 1
+
+        c.expect(":", "in the conditional")
+
+        if chosen then c.skip += 1
+
+        val other = right_of(c, t, power)
+
+        if chosen then c.skip -= 1
+
+        val uns = mid.unsigned || other.unsigned
+
+        return PpValue(if chosen then mid.v else other.v, uns)
+
+    if t.text == "&&" || t.text == "||" then
+        val decided = if t.text == "&&" then left.v == 0 else left.v != 0
+
+        if decided then c.skip += 1
+
+        val right = right_of(c, t, power)
+
+        if decided then c.skip -= 1
+
+        return if t.text == "&&" then truth(left.v != 0 && right.v != 0) else truth(left.v != 0 || right.v != 0)
+
+    val right = right_of(c, t, power)
+    val uns = left.unsigned || right.unsigned
+    val a = left.v
+    val b = right.v
+
+    t.text match
+        "," -> right
+        "|" -> PpValue(a | b, uns)
+        "^" -> PpValue(a ^ b, uns)
+        "&" -> PpValue(a & b, uns)
+        "==" -> truth(a == b)
+        "!=" -> truth(a != b)
+        "<" -> truth(if uns then a < b else signed(a) < signed(b))
+        ">" -> truth(if uns then a > b else signed(a) > signed(b))
+        "<=" -> truth(if uns then a <= b else signed(a) <= signed(b))
+        ">=" -> truth(if uns then a >= b else signed(a) >= signed(b))
+        "<<" -> PpValue(if b >= 64 then 0 else a << b, left.unsigned)
+        ">>" ->
+            if left.unsigned then
+                PpValue(if b >= 64 then 0 else a >> b, true)
+            else
+                PpValue(bits(signed(a) >> (if b >= 63 then u64(63) else b)), false)
+        "+" -> PpValue(a +% b, uns)
+        "-" -> PpValue(a -% b, uns)
+        "*" -> PpValue(a *% b, uns)
+        "/" | "%" ->
+            if b == 0 then
+                if c.skip == 0 then c.fail(t.span, s"division by zero in a condition")
+
+                PpValue(0, uns)
+            elif uns then
+                PpValue(if t.text == "/" then a / b else a % b, true)
+            elif signed(b) == -1 then
+                PpValue(if t.text == "/" then 0 -% a else 0, false)
+            else
+                PpValue(bits(if t.text == "/" then signed(a) / signed(b) else signed(a) % signed(b)), false)
+        _ -> right
+end if_operator

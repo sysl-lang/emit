@@ -1,0 +1,411 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{StrBuilder, str_builder}
+
+// The syntax tree written back as C.
+//
+// **Every compound expression is parenthesised**, so the printed text shows exactly how the parser
+// grouped it: `a + b * c` prints as `(a + (b * c))`. That is what makes the printer a test of the
+// parser — a precedence mistake changes the parentheses, and clang reading the printed text checks
+// it means what the source meant. A declarator gets only the parentheses C needs (a pointer inside an
+// array or function declarator), because an extra pair around a parameter's name can change what it
+// declares. The layout is fixed — four spaces, braces on the line of their statement — so printing a
+// tree, reading the result and printing again gives the same text.
+
+private indent(n: int) -> string
+    var b = str_builder()
+
+    for _ in 0..<n
+        b.push("    ")
+
+    b.finish()
+end indent
+
+// -- expressions ----------------------------------------------------------------------------------
+
+show_expr(e: Expr) -> string = e.kind match
+    Name(name) -> name
+    IntLit(text, _) -> text
+    FloatLit(text) -> text
+    CharLit(text, _) -> text
+    StrLit(bytes, wide) -> if wide then write_c_wide_string(bytes.view()) else write_c_string(bytes.view())
+    Unary(op, x) -> s"(${op}${show_expr(x)})"
+    Postfix(op, x) -> s"(${show_expr(x)}${op})"
+    Binary(op, l, r) -> if op == "," then s"(${show_expr(l)}, ${show_expr(r)})" else s"(${show_expr(l)} ${op} ${show_expr(r)})"
+    Assign(op, l, r) -> s"(${show_expr(l)} ${op} ${show_expr(r)})"
+    Cond(c, y, n) -> s"(${show_expr(c)} ? ${show_expr(y)} : ${show_expr(n)})"
+    Cast(ty, x) -> s"((${show_type_name(ty)})${show_expr(x)})"
+    SizeofExpr(x) -> s"(sizeof ${show_expr(x)})"
+    SizeofType(ty) -> s"(sizeof(${show_type_name(ty)}))"
+    Offsetof(ty, path) ->
+        var b = str_builder()
+
+        b.push(s"__builtin_offsetof(${show_type_name(ty)}, ")
+
+        for i in 0..<path.len()
+            path[i] match
+                Field(name) -> b.push(if i == 0 then name else s".${name}")
+                At(e) -> b.push(s"[${show_expr(e)}]")
+
+        b.push(")")
+        b.finish()
+    VaArg(ap, ty) -> s"__builtin_va_arg(${show_expr(ap)}, ${show_type_name(ty)})"
+    Call(f, args) ->
+        var b = str_builder()
+
+        b.push(s"(${show_expr(f)}(")
+
+        for i in 0..<args.len()
+            if i > 0 then b.push(", ")
+
+            b.push(show_expr(args[i]))
+
+        b.push("))")
+        b.finish()
+    Index(a, i) -> s"(${show_expr(a)}[${show_expr(i)}])"
+    Member(a, name, arrow) -> s"(${show_expr(a)}${if arrow then "->" else "."}${name})"
+    CompoundLit(ty, init) -> s"((${show_type_name(ty)})${show_init(init, 0)})"
+    Bad -> "<error>"
+end show_expr
+
+// -- declarations ---------------------------------------------------------------------------------
+
+show_type_name(t: TypeName) -> string
+    val d = show_decl(t.decl)
+
+    if d == "" then show_specs(t.specs, 0) else s"${show_specs(t.specs, 0)} ${d}"
+end show_type_name
+
+private show_quals(q: Quals) -> string
+    var b = str_builder()
+
+    if q.is_const then b.push("const")
+
+    if q.is_volatile then
+        if b.len > 0 then b.push(" ")
+
+        b.push("volatile")
+
+    if q.is_restrict then
+        if b.len > 0 then b.push(" ")
+
+        b.push("restrict")
+
+    b.finish()
+end show_quals
+
+show_decl(d: Decl) -> string = d.kind match
+    DName(name) -> name
+    DPointer(q, inner) ->
+        val qs = show_quals(q)
+        val rest = show_decl(inner)
+
+        if qs == "" then s"*${rest}" elif rest == "" then s"*${qs}" else s"*${qs} ${rest}"
+    DArray(inner, q, is_static, size, star) ->
+        var b = str_builder()
+
+        b.push(wrapped(inner))
+        b.push("[")
+
+        if is_static then b.push("static ")
+
+        val qs = show_quals(q)
+
+        b.push(qs)
+
+        size match
+            Some(e) ->
+                if qs != "" then b.push(" ")
+
+                b.push(show_expr(e))
+            None -> if star.is_some() then b.push(if qs != "" then " *" else "*")
+
+        b.push("]")
+        b.finish()
+    DFunc(inner, params, variadic, prototype) ->
+        var b = str_builder()
+
+        b.push(wrapped(inner))
+        b.push("(")
+
+        if prototype && params.is_empty() && !variadic then b.push("void")
+
+        // An identifier list shows its names; the definition shows their declarations.
+        for i in 0..<params.len()
+            if i > 0 then b.push(", ")
+
+            b.push(if prototype then show_param(params[i]) else decl_name(params[i].decl))
+
+        if variadic then b.push(", ...")
+
+        b.push(")")
+        b.finish()
+end show_decl
+
+// `inner` as the operand of an array or function declarator: a pointer declarator needs parentheses
+// there, or `(*p)[3]` would print as `*p[3]`.
+private wrapped(inner: Decl) -> string = if inner.kind is DPointer(_, _) then s"(${show_decl(inner)})" else show_decl(inner)
+
+private show_param(p: Param) -> string
+    val d = show_decl(p.decl)
+
+    if d == "" then show_specs(p.specs, 0) else s"${show_specs(p.specs, 0)} ${d}"
+end show_param
+
+// Specifiers, a struct or union body laid out at indentation `ind`.
+show_specs(s: Specs, ind: int) -> string
+    var b = str_builder()
+
+    val words: [5]string = [s.storage, if s.inline then "inline" else "", if s.is_const then "const" else "",
+        if s.is_volatile then "volatile" else "", if s.is_restrict then "restrict" else ""]
+
+    for i in 0..<5
+        if words[i] != "" then
+            b.push(words[i])
+            b.push(" ")
+
+    b.push(show_base(s.base, ind))
+    b.finish()
+end show_specs
+
+private show_base(t: BaseType, ind: int) -> string = t match
+    Builtin(words) -> words
+    TypedefName(name) -> name
+    NoType -> "<no type>"
+    Record(is_union, tag, members) ->
+        var b = str_builder()
+
+        b.push(if is_union then "union" else "struct")
+
+        if tag != "" then b.push(s" ${tag}")
+
+        members match
+            None -> ()
+            Some(ms) ->
+                b.push(" {\n")
+
+                for i in 0..<ms.len()
+                    b.push(indent(ind + 1))
+                    b.push(show_member(ms[i], ind + 1))
+                    b.push(";\n")
+
+                b.push(indent(ind))
+                b.push("}")
+
+        b.finish()
+    EnumType(tag, items) ->
+        var b = str_builder()
+
+        b.push("enum")
+
+        if tag != "" then b.push(s" ${tag}")
+
+        items match
+            None -> ()
+            Some(es) ->
+                b.push(" { ")
+
+                for i in 0..<es.len()
+                    if i > 0 then b.push(", ")
+
+                    b.push(es[i].name)
+
+                    es[i].value match
+                        Some(v) -> b.push(s" = ${show_expr(v)}")
+                        None -> ()
+
+                b.push(" }")
+
+        b.finish()
+end show_base
+
+private show_member(m: MemberDecl, ind: int) -> string
+    var b = str_builder()
+
+    b.push(show_specs(m.specs, ind))
+
+    for i in 0..<m.items.len()
+        b.push(if i == 0 then " " else ", ")
+
+        val item = m.items[i]
+
+        item.decl match
+            Some(d) -> b.push(show_decl(d))
+            None -> ()
+
+        item.width match
+            Some(w) -> b.push(if item.decl.is_some() then s" : ${show_expr(w)}" else s": ${show_expr(w)}")
+            None -> ()
+
+    b.finish()
+end show_member
+
+show_init(i: Init, ind: int) -> string = i.kind match
+    IExpr(e) -> show_expr(e)
+    IList(items) ->
+        var b = str_builder()
+
+        b.push("{ ")
+
+        for k in 0..<items.len()
+            if k > 0 then b.push(", ")
+
+            val item = items[k]
+
+            for j in 0..<item.designators.len()
+                item.designators[j] match
+                    Field(name) -> b.push(s".${name}")
+                    At(e) -> b.push(s"[${show_expr(e)}]")
+
+            if !item.designators.is_empty() then b.push(" = ")
+
+            b.push(show_init(item.init, ind))
+
+        b.push(" }")
+        b.finish()
+end show_init
+
+// A declaration, its `;` included, laid out at indentation `ind`.
+show_declaration(d: Declaration, ind: int) -> string
+    var b = str_builder()
+
+    b.push(show_specs(d.specs, ind))
+
+    for i in 0..<d.items.len()
+        b.push(if i == 0 then " " else ", ")
+        b.push(show_decl(d.items[i].decl))
+
+        d.items[i].init match
+            Some(init) -> b.push(s" = ${show_init(init, ind)}")
+            None -> ()
+
+    b.push(";")
+    b.finish()
+end show_declaration
+
+// -- statements -----------------------------------------------------------------------------------
+
+private line(b: *StrBuilder, ind: int, text: string)
+    b.push(indent(ind))
+    b.push(text)
+    b.push("\n")
+end line
+
+// The items of a block, each at `ind`, and the closing brace one level out.
+private block_rest(b: *StrBuilder, items: Buf[BlockItem], ind: int)
+    for i in 0..<items.len()
+        items[i] match
+            BDecl(d) -> line(b, ind, show_declaration(d, ind))
+            BStmt(s) -> stmt_into(b, s, ind, "")
+
+    line(b, ind - 1, "}")
+end block_rest
+
+// A statement controlled by `head` (`if (c)`, `else`, `while (c)`): a block opens on the head's line,
+// anything else goes on the next line one level in.
+private body_into(b: *StrBuilder, ind: int, head: string, body: Stmt)
+    body.kind match
+        Compound(items) ->
+            line(b, ind, s"${head} {")
+            block_rest(b, items, ind + 1)
+        If(_, _, _) ->
+            if head == "else" then
+                stmt_into(b, body, ind, "else ")
+            else
+                line(b, ind, head)
+                stmt_into(b, body, ind + 1, "")
+        _ ->
+            line(b, ind, head)
+            stmt_into(b, body, ind + 1, "")
+end body_into
+
+private opt_expr(e: Option[Expr]) -> string = e match
+    Some(x) -> show_expr(x)
+    None -> ""
+
+// Statement `s` at indentation `ind`, its first line beginning with `prefix`.
+private stmt_into(b: *StrBuilder, s: Stmt, ind: int, prefix: string)
+    s.kind match
+        Compound(items) ->
+            line(b, ind, s"${prefix}{")
+            block_rest(b, items, ind + 1)
+        ExprStmt(e) -> line(b, ind, s"${prefix}${opt_expr(e)};")
+        If(c, yes, no) ->
+            body_into(b, ind, s"${prefix}if (${show_expr(c)})", yes)
+
+            no match
+                Some(n) -> body_into(b, ind, "else", n)
+                None -> ()
+        Switch(v, body) -> body_into(b, ind, s"${prefix}switch (${show_expr(v)})", body)
+        While(c, body) -> body_into(b, ind, s"${prefix}while (${show_expr(c)})", body)
+        DoWhile(body, c) ->
+            body_into(b, ind, s"${prefix}do", body)
+            line(b, ind, s"while (${show_expr(c)});")
+        For(init, test, step, body) ->
+            val first = init match
+                NoInit -> ";"
+                InitExpr(e) -> s"${show_expr(e)};"
+                InitDecl(d) -> show_declaration(d, ind)
+            val t = opt_expr(test)
+            val st = opt_expr(step)
+            val head = s"${prefix}for (${first}${if t == "" then "" else " "}${t};${if st == "" then "" else " "}${st})"
+
+            body_into(b, ind, head, body)
+        Goto(label) -> line(b, ind, s"${prefix}goto ${label};")
+        Continue -> line(b, ind, s"${prefix}continue;")
+        Break -> line(b, ind, s"${prefix}break;")
+        Return(v) ->
+            v match
+                Some(e) -> line(b, ind, s"${prefix}return ${show_expr(e)};")
+                None -> line(b, ind, s"${prefix}return;")
+        Labeled(label, body) ->
+            line(b, ind, s"${prefix}${label}:")
+            stmt_into(b, body, ind, "")
+        Case(v, body) ->
+            line(b, ind, s"${prefix}case ${show_expr(v)}:")
+            stmt_into(b, body, ind, "")
+        Default(body) ->
+            line(b, ind, s"${prefix}default:")
+            stmt_into(b, body, ind, "")
+        BadStmt -> line(b, ind, s"${prefix}<error>;")
+end stmt_into
+
+// A statement as text, for a test that prints one alone.
+show_stmt(s: Stmt) -> string
+    var b = str_builder()
+
+    stmt_into(&b, s, 0, "")
+    b.finish()
+end show_stmt
+
+// The whole translation unit as C.
+show_unit(u: Unit) -> string
+    var b = str_builder()
+
+    for i in 0..<u.items.len()
+        if i > 0 then b.push("\n")
+
+        u.items[i] match
+            ExtDecl(d) -> line(&b, 0, show_declaration(d, 0))
+            ExtFunc(f) ->
+                val body = f.body.kind match
+                    Compound(items) -> items
+                    _ -> buf()
+
+                if has_identifier_list(f.decl) then
+                    val params = function_params(f.decl)
+
+                    line(&b, 0, s"${show_specs(f.specs, 0)} ${show_decl(f.decl)}")
+
+                    for k in 0..<params.len()
+                        line(&b, 0, s"${show_param(params[k])};")
+
+                    line(&b, 0, "{")
+                else
+                    line(&b, 0, s"${show_specs(f.specs, 0)} ${show_decl(f.decl)} {")
+
+                block_rest(&b, body, 1)
+
+    b.finish()
+end show_unit

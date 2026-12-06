@@ -1,0 +1,278 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{chars_of, from_utf8_lossy}
+import sh.sysl.parsing.{Report, Scanner, error, full_report, is_digit, is_ident_start, scanner, warning}
+import sh.sysl.parsing.Span
+
+// C source text to preprocessing tokens (C99 §6.4).
+//
+// **These are the preprocessor's tokens, not the parser's.** A keyword is still an identifier, a
+// number is a pp-number (`0x1p-3`, `1.2.3` and `12abc` are each one), and a literal is its spelling
+// with the quotes on. What the preprocessor needs that a parser does not is kept on every token:
+// whether it began a line (a `#` there opens a directive) and whether white space came before it
+// (which `#` stringifying and the printed output both preserve). The parser's tokens are made from
+// these once preprocessing is done, by `convert`.
+//
+// Comments become white space. A trigraph was already replaced and a line splice taken out by
+// `Sources.add`; each trigraph outside a comment is warned of here, as clang warns of it. An
+// identifier may hold universal character names and the characters of Annex D in UTF-8, and its
+// token's text is its name with every universal character name in UTF-8 (`ident_name`).
+
+// What kind of preprocessing token.
+enum Kind
+    Ident
+    // A pp-number: a digit, or `.` and a digit, then letters, digits, `_`, `.` and a sign after an
+    // exponent letter.
+    Number
+    // A character constant, quotes and any `L` included.
+    Char
+    // A string literal, quotes and any `L` included.
+    Str
+    // An operator or a punctuator, digraphs included.
+    Punct
+    // A byte that begins no token, such as `@` or `$`: the preprocessor passes it on and the parser
+    // refuses it.
+    Other
+    // A quote with no closing quote on its line. It is reported only if it is reached — a skipped
+    // `#if 0` group may hold an apostrophe.
+    Unterminated
+    // The end of the input.
+    End
+end Kind
+
+// One preprocessing token.
+struct Token
+    kind: Kind
+    // The spelling, exactly as written — but an identifier's universal character names, which are
+    // the characters they name in UTF-8.
+    text: string
+    span: Span
+    // Whether it is the first token of its line.
+    bol: bool
+    // Whether white space or a comment came before it.
+    space: bool
+    // The macros that may not expand this token, each name between `|`s: `|f|g|`. Empty for a token
+    // read from a file.
+    hide: string
+
+    is_punct(self, p: string) -> bool = self.kind == Kind.Punct && self.text == p
+
+    is_ident(self, name: string) -> bool = self.kind == Kind.Ident && self.text == name
+end Token
+
+// Every punctuator, the longer of two that share a prefix first, so the first match is the longest.
+private val puncts: []string = ["%:%:", "<<=", ">>=", "...", "->", "++", "--", "<<", ">>", "<=", ">=", "==",
+    "!=", "&&", "||", "*=", "/=", "%=", "+=", "-=", "&=", "^=", "|=", "##", "<:", ":>", "<%", "%>", "%:",
+    "[", "]", "{", "}", "(", ")", ".", "&", "*", "+", "-", "~", "!", "/", "%", "<", ">", "^", "|", "?",
+    ":", ";", "=", ",", "#"]
+
+// Every token of file `fi` of `sources`, ending in an `End` token at the end of the file. A block
+// comment that never closes is reported to `report`.
+lex(sources: *Sources, fi: usize, report: *Report) -> Buf[Token]
+    val f = sources.files[fi]
+    var comments: Buf[Span] = buf()
+    val toks = lex_with(f.spliced.bytes, f, report, &comments)
+
+    // Each trigraph `Sources.add` replaced is warned of, as clang does, but one in a comment.
+    var c = 0
+
+    for k in 0..<f.trigraphs.len()
+        val at = f.base + f.trigraphs[k]
+
+        while c < comments.len() && comments[c].end <= at
+            c += 1
+
+        if c < comments.len() && comments[c].start <= at then continue
+
+        val one: [1]u8 = [trigraph_at(f.text.bytes, f.trigraphs[k]).unwrap()]
+
+        report.add(warning(Span(at, at + 3), s"trigraph converted to '${from_utf8_lossy(one[0..<1])}' character"))
+
+    toks
+end lex
+
+// The tokens of `text`, which is no file: every span is empty and nothing is reported. The
+// preprocessor re-reads the result of `##` with it, and the tests read `clang -E`'s output with it.
+lex_text(text: string) -> Buf[Token]
+    val f = SourceFile(text, text, 0, buf(), buf(), buf())
+    var r = full_report()
+    var comments: Buf[Span] = buf()
+
+    lex_with(text.bytes, f, &r, &comments)
+end lex_text
+
+// The tokens of `bytes`, the text of `f` the lexer reads; the span of every comment is added to
+// `comments`, in order.
+private lex_with(bytes: []const u8, f: SourceFile, report: *Report, comments: *Buf[Span]) -> Buf[Token]
+    var out: Buf[Token] = buf()
+    var s = scanner(bytes)
+    var bol = true
+    var space = false
+
+    loop
+        val m = s.mark()
+        val c = s.peek() match
+            None -> break
+            Some(c) -> c
+
+        if c == u8('\n') then
+            s.bump()
+            bol = true
+            space = false
+        elif c == u8(' ') || c == u8('\t') || c == u8('\r') || c == 11 || c == 12 then
+            s.bump()
+            space = true
+        elif c == u8('/') && s.peek_at(1) == Some(u8('/')) then
+            s.skip_to_line_end()
+            comments.push(f.span(m, s.offset))
+            space = true
+        elif c == u8('/') && s.peek_at(1) == Some(u8('*')) then
+            s.skip_block_comment("/*".bytes, "*/".bytes, false) match
+                Ok(_) -> ()
+                Err(sp) ->
+                    report.add(error(f.span(sp.start, sp.start + 2), "unterminated comment: this '/*' has no '*/'"))
+                    s.reset(bytes.len)
+            comments.push(f.span(m, s.offset))
+            space = true
+        else
+            val kind = token_at(&s, c, bytes)
+            val text = if kind == Kind.Ident then ident_name(bytes[m..<s.offset], f, m, report) else from_utf8_lossy(s.text_from(m))
+
+            out.push(Token(kind, text, f.span(m, s.offset), bol, space, ""))
+            bol = false
+            space = false
+
+    out.push(Token(Kind.End, "", f.span(bytes.len, bytes.len), true, space, ""))
+    out
+end lex_with
+
+// Reads the token starting with byte `c` at the cursor, in `bytes`, and answers its kind.
+private token_at(s: *Scanner, c: u8, bytes: []const u8) -> Kind
+    if (c == u8('L')) && (s.peek_at(1) == Some(u8('\'')) || s.peek_at(1) == Some(u8('"'))) then
+        s.bump()
+        return quoted(s, s.peek().unwrap_or(0))
+
+    if ident_char(bytes, s.offset, true) > 0 then
+        loop
+            val n = ident_char(bytes, s.offset, false)
+
+            if n == 0 then break
+
+            s.skip(n)
+
+        return Kind.Ident
+
+    if is_digit(c) || (c == u8('.') && s.peek_at(1).map((d) -> is_digit(d)).unwrap_or(false)) then
+        pp_number(s, bytes)
+        return Kind.Number
+
+    if c == u8('\'') || c == u8('"') then return quoted(s, c)
+
+    for i in 0..<puncts.len
+        if s.accept_seq(puncts[i].bytes) then return Kind.Punct
+
+    s.next_char()
+    Kind.Other
+end token_at
+
+// A pp-number at the cursor (C99 §6.4.8), in `bytes`.
+private pp_number(s: *Scanner, bytes: []const u8)
+    s.bump()
+
+    loop
+        val c = s.peek() match
+            None -> return
+            Some(c) -> c
+
+        val sign = s.peek_at(1) == Some(u8('+')) || s.peek_at(1) == Some(u8('-'))
+
+        if sign && (c == u8('e') || c == u8('E') || c == u8('p') || c == u8('P')) then
+            s.skip(2)
+        elif c == u8('.') then
+            s.bump()
+        else
+            val n = ident_char(bytes, s.offset, false)
+
+            if n == 0 then return
+
+            s.skip(n)
+end pp_number
+
+// How many bytes the identifier character at `b[i]` takes (C99 §6.4.2.1), or 0 where none begins: a
+// letter, `_`, a digit but `first`, a universal character name, or a character Annex D lists, in
+// UTF-8, but one of its digits `first`. A universal character name is taken whatever it names, as far
+// as its hex digits go, and `ident_name` refuses one that may not be there.
+private ident_char(b: []const u8, i: usize, first: bool) -> usize
+    if i >= b.len then return 0
+
+    val c = b[i]
+
+    if c < 0x80 then
+        if is_ident_start(c) || (!first && is_digit(c)) then return 1
+
+        if !is_ucn_start(b, i) then return 0
+
+        return ucn_spelling(b, i).bytes.len
+
+    var cs = chars_of(b[i..<b.len])
+    val cp = u32(cs.next().unwrap())
+
+    if annex_d_letter(cp) && !(first && annex_d_digit(cp)) then cs.offset else 0
+end ident_char
+
+// The name of the identifier spelled `b`, which starts at offset `m` of `f`: each universal character
+// name in it replaced by its character in UTF-8, so `café` and `café` are one name (C99
+// §6.4.2.1p3, §6.4.3), as clang's `-E` writes them. A universal character name that is not a
+// character, or names one Annex D does not list for an identifier, or a digit at the start, is
+// reported to `report`.
+private ident_name(b: []const u8, f: SourceFile, m: usize, report: *Report) -> string
+    var out: Buf[u8] = buf()
+    var i = 0
+
+    while i < b.len
+        if !is_ucn_start(b, i) then
+            out.push(b[i])
+            i += 1
+            continue
+
+        val n = ucn_spelling(b, i).bytes.len
+        val at = f.span(m + i, m + i + n)
+
+        read_ucn(b, i, b.len) match
+            Err(why) -> report.add(error(at, why))
+            Ok((cp, _)) ->
+                if !annex_d_letter(cp) then
+                    report.add(error(at, s"'${ucn_spelling(b, i)}' names a character C99 does not allow in an identifier (Annex D)"))
+                elif i == 0 && annex_d_digit(cp) then
+                    report.add(error(at, s"an identifier cannot begin with '${ucn_spelling(b, i)}', a digit (C99 §6.4.2.1)"))
+
+                var enc: [4]u8
+
+                out.extend(enc[0..<encode_utf8(char(cp), enc[0..<4])])
+
+        i += n
+
+    from_utf8_lossy(out.view())
+end ident_name
+
+// A character constant (`quote` is `'`) or a string literal (`"`) at the cursor, which is on the
+// opening quote. It ends at the closing quote, or is `Unterminated` at the end of the line.
+private quoted(s: *Scanner, quote: u8) -> Kind
+    s.bump()
+
+    loop
+        s.peek() match
+            None -> return Kind.Unterminated
+            Some(c) ->
+                if c == u8('\n') then return Kind.Unterminated
+
+                s.bump()
+
+                if c == quote then return if quote == u8('"') then Kind.Str else Kind.Char
+
+                if c == u8('\\') then
+                    s.peek() match
+                        Some(d) -> if d != u8('\n') then s.bump()
+                        None -> ()
+end quoted
