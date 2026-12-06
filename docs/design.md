@@ -53,8 +53,38 @@ front end (cmit, later sysl, …)
   later layer above the IR (for WebAssembly or GPU targets); adding it later costs nothing the
   two-level design depends on.
 
-**Open:** whether the IR keeps structured regions optionally from the start (cheap now, valuable for
-WebAssembly later).
+**Decided (user, 2026-12-06): structured control flow is in the IR from the start.** A function body
+may hold structured regions (`if`, `loop`, `block` with exits) beside plain blocks; a front end that
+has structure keeps it, and a target that needs it (WebAssembly, GPUs) never has to re-derive it.
+LLVM IR has none: its WebAssembly back end rebuilds structure from the CFG (`CFGStackify`, plus a
+pass to fix irreducible loops) and its GPU back ends run a structurizer. Only MLIR, a separate
+framework in the LLVM project, keeps it (the `scf` dialect).
+
+**Open:** whether regions go further, to a region-based dataflow form (RVSDG, below).
+
+## Aiming at the newest code-generation ideas
+
+**Decided (user, 2026-12-06): the design must leave room for current research and, later, very
+efficient code.** Compile speed matters, but not at the cost of closing these doors:
+
+- **E-graphs / equality saturation** — the mid-end rewrites by adding equalities rather than
+  destructively, then extracts the cheapest program, so pass order stops mattering. Cranelift's
+  "aegraph" is a production version. Needs pure operations to be separable from effects in the IR.
+- **Rewrite rules as data, checked by a solver** — peephole and selection rules written once in sysl,
+  each one proved correct (as Alive2 does for LLVM after the fact, and Cranelift's rule-verification
+  work does for ISLE). `sysl prove` already speaks Why3; the rules could be its first big client.
+- **SSA-based register allocation** — the SSA interference graph is chordal, so allocation and
+  spilling decouple and coalescing is principled. Needs SSA kept all the way into MIR.
+- **RVSDG** (regionalised value-state dependence graph) — a structured, dataflow form where state
+  (memory, I/O) is an explicit value, which makes many optimisations local. A natural extension of the
+  structured-region decision above.
+- **Copy-and-patch** — a very fast baseline compiler that stitches precompiled templates, for `-O0`
+  and JIT use, beside the optimising path.
+- **Superoptimisation** (Souper, STOKE) and **learned heuristics** (MLGO's inlining and eviction
+  models) — later, as clients of the rule and cost-model interfaces.
+
+What this asks of the IR now: effects explicit on every operation, pure values separable from
+effectful ones, SSA preserved into MIR, rules and costs as data rather than code.
 
 ## Storage
 
@@ -82,10 +112,10 @@ A target is a sysl value: registers and classes, instructions with encodings and
 constraints, selection patterns, legal types, the calling conventions, data layout. Behaviour that
 cannot be described as data goes in sysl code beside it.
 
-**Open — the first target.** My recommendation is **AArch64 first**, because it is this machine's
-CPU: programs run natively, real speed can be measured, and Mach-O is needed anyway. **Bitty8 second**
-— its emulator already exists, and an 8-bit target with 16-bit pointers exposes every width assumption
-early. CRAFT-2 and RV32 follow as soon as the target-description shape is settled.
+**Decided (user, 2026-12-06): AArch64 first** — this machine's CPU, so programs run natively, speed
+can be measured, and Mach-O comes with it. **Proposed second: Bitty8** — its emulator exists, and an
+8-bit target with 16-bit pointers exposes every width assumption early. CRAFT-2 and RV32 follow once
+the target-description shape is settled.
 
 ## The repository
 
