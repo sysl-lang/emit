@@ -22,7 +22,6 @@ definition. Values flow between blocks as block arguments, not through `phi`.
 emit 1
 
 func @sum(%p: ptr, %n: i64) -> i64 {
-^entry:
     %r = loop (%i = i64 0, %acc = i64 0) -> i64 {
         %done = cmp.uge %i, %n
         if %done { break %acc }
@@ -169,7 +168,7 @@ The modes that decide what happens when the mathematical result does not fit:
 | `trap.s`, `trap.u`, `trap.su` | traps if the result overflows as signed, as unsigned, or as either |
 | `poison.s`, `poison.u`, `poison.su` | the result is poison under the same conditions |
 
-`add`, `sub`, `mul`, `neg` and `shl` take exactly one mode: `add.wrap`, `mul.trap.s`, `shl.poison.u`.
+`add`, `sub`, `mul` and `neg` take exactly one mode: `add.wrap`, `mul.trap.s`, `neg.poison.s`.
 
 | operation | meaning |
 |---|---|
@@ -177,7 +176,7 @@ The modes that decide what happens when the mathematical result does not fit:
 | `add.flag.s` `add.flag.u` (and `sub`, `mul`) | two results: the wrapped value and an `i1` set on overflow |
 | `div.s.M` `div.u.M` `rem.s.M` `rem.u.M` | M is `trap` (divisor zero, or MIN / −1 signed: traps) or `poison` (the same cases give poison, so the operation is pure and may be speculated) |
 | `and` `or` `xor` `not` | bitwise |
-| `shl.M` `shr.s.M` `shr.u.M` | M is `mod` (the amount is taken modulo N), `poison` (an amount ≥ N gives poison), or, for `shl`, also an overflow mode |
+| `shl.M` `shr.s.M` `shr.u.M` | M is `mod` (the amount is taken modulo N) or `poison` (an amount ≥ N gives poison). A shift has no overflow mode: bits shifted out are lost. A front end that must check a left shift (C's signed `<<`) writes the check, or uses `mul` by a power of two in the mode it needs |
 | `rotl` `rotr` | rotate; the amount is taken modulo N |
 | `clz` `ctz` `popcnt` `bswap` `bitrev` | count and permute; `bswap` needs N a multiple of 8 |
 | `min.s` `min.u` `max.s` `max.u` `abs.M` | `abs` of MIN overflows, in mode M |
@@ -187,8 +186,38 @@ The modes that decide what happens when the mathematical result does not fit:
 | `trunc.wrap T` `trunc.poison.s T` `trunc.poison.u T` | narrow to T; the poison forms give poison if the value does not fit |
 | `freeze` | see Poison |
 
-All of these apply elementwise to vectors; vectors add `vec.extract`, `vec.insert`, `vec.shuffle`,
-`vec.splat` and the reductions `vec.reduce.add` (and `mul`, `and`, `or`, `xor`, `min.s` …).
+All of these apply elementwise to vectors (see Vectors).
+
+### Vectors
+
+Every integer, float and pointer operation above applies to vectors of matching shape, lane by lane:
+`add.wrap %a, %b` on two `<4 x i32>` adds four pairs. A comparison of vectors gives a vector of
+`i1`; `select` takes either an `i1` (choosing whole vectors) or a vector of `i1` (choosing per lane).
+Poison is per lane: a lane that overflows in a `poison` mode is poison, and the other lanes are not.
+A `trap` mode traps if any lane overflows.
+
+| operation | meaning |
+|---|---|
+| `vec.splat <n x T>, %x` | every lane is `%x` |
+| `vec.extract %v, %i` | lane `%i` (any integer type); poison if `%i` ≥ n |
+| `vec.insert %v, %x, %i` | `%v` with lane `%i` replaced; poison if `%i` ≥ n |
+| `vec.shuffle %a, %b, [i₀, i₁, …]` | a vector of the mask's length; lane k is lane iₖ of `%a` ++ `%b` (0 ≤ iₖ < 2n), or poison where the mask says `_`. The mask is a constant |
+| `vec.reduce.R %v` | one scalar: R is `add.wrap`, `mul.wrap`, `and`, `or`, `xor`, `min.s`, `min.u`, `max.s`, `max.u` |
+| `vec.reduce.fadd.seq %acc, %v`, `vec.reduce.fmul.seq` | float reduction in lane order, starting from `%acc`; with `reassoc` the order is free |
+| `vec.reduce.fmin` `vec.reduce.fmax` | float reductions, with `fmin`'s rules for NaN |
+| `vec.load T, %p, %mask, %pass, align A` | load the lanes whose mask bit is set; other lanes are `%pass`. Only the selected lanes' bytes need be accessible |
+| `vec.store %v, %p, %mask, align A` | store the lanes whose mask bit is set |
+| `vec.gather T, %ptrs, %mask, %pass, align A` | load lane k from pointer lane k where the mask is set |
+| `vec.scatter %v, %ptrs, %mask, align A` | store lane k to pointer lane k where the mask is set; lanes write in lane order |
+| `bitcast` | between a vector and a scalar or vector of the same total width; lane 0 is the least significant |
+
+A vector of any length and element type is a valid value type; legalisation (`mir.md`) splits or
+widens what the target cannot hold in one register. A plain `load` or `store` of a vector accesses
+every lane, as one access of the whole width.
+
+**Proposed:** the list, poison per lane, fixed constant shuffle masks, ordered float reductions by
+default. **Open:** scalable vectors; whether a vector of `i1` is a distinct mask type (SVE and AVX-512
+keep masks in their own registers).
 
 ### Floating point
 
@@ -237,11 +266,8 @@ PNVI-ae model the C committee published, and close to Rust's strict and exposed 
 |---|---|
 | `load T, %p, align A` | reads `T`; effects `reads` (and `traps` only if marked `.trap`, for guarded loads) |
 | `store %v, %p, align A` | writes; effect `writes` |
-| `load.volatile`, `store.volatile` | add `sync`; never merged, removed or reordered with other `sync` operations |
-| `load.atomic O`, `store.atomic O` | O is `relaxed`, `acquire`, `release` or `seq_cst` |
-| `rmw.<op> O %p, %v` | atomic read-modify-write: `xchg add sub and or xor nand min.s min.u max.s max.u` |
-| `cmpxchg O_ok O_fail %p, %expected, %new` | two results: the old value and an `i1` success flag; `.weak` may fail spuriously |
-| `fence O` | |
+| `load.volatile`, `store.volatile` | add `sync`; never merged, split, removed or reordered with other `sync` operations, and always one access of the stated width |
+| atomics | see the next section |
 | `copy %dst, %src, %n, align A` / `copy.overlap` | `memcpy` / `memmove` |
 | `fill %dst, %byte, %n, align A` | `memset` |
 | `addr $slot` | the address of a stack slot |
@@ -261,6 +287,52 @@ func @f() -> i32 {
     %p = addr $tmp
     ...
 ```
+
+### Atomics and the memory model
+
+The memory model is C11's (C17 § 5.1.2.4, as repaired by C++20's `seq_cst` changes): every atomic
+operation has an **ordering**, and a data race between non-atomic accesses is undefined behaviour
+(item 4 of the UB list).
+
+| ordering | allowed on |
+|---|---|
+| `relaxed` | every atomic operation |
+| `acquire` | loads, read-modify-writes, `cmpxchg`, fences |
+| `release` | stores, read-modify-writes, `cmpxchg`, fences |
+| `acq_rel` | read-modify-writes, `cmpxchg`, fences |
+| `seq_cst` | every atomic operation |
+
+C's `consume` is written `acquire`, as every compiler treats it.
+
+| operation | meaning |
+|---|---|
+| `load.atomic O T, %p, align A` | an atomic load |
+| `store.atomic O %v, %p, align A` | an atomic store |
+| `rmw.OP O %p, %v, align A` | atomically replace `*p` with `*p OP %v`; the result is the old value. OP is `xchg`, `add`, `sub`, `and`, `or`, `xor`, `nand`, `min.s`, `min.u`, `max.s`, `max.u`, `fadd`, `fsub`, `fmin`, `fmax` |
+| `cmpxchg O_ok O_fail %p, %expected, %new, align A` | two results: the old value and an `i1` that is set when it equalled `%expected` and `%new` was stored. `O_fail` is no stronger than `O_ok` and is not `release` or `acq_rel`. `cmpxchg.weak` may fail spuriously |
+| `fence O` | a fence; O is not `relaxed` |
+| `fence.signal O` | orders only with a signal handler on the same thread (C's `atomic_signal_fence`): a compiler barrier, no instruction |
+
+- An atomic access is of an integer, float or pointer type, its alignment is at least its size, and
+  its size is a power of two. Wider than the target's native atomic width is legal: the target lowers
+  it to a lock-free sequence if one exists and to a call into EMIT's runtime otherwise.
+- Every atomic operation and fence has the `sync` effect, and the atomic accesses also `reads`
+  and/or `writes`. A `relaxed` load may still not be merged with another load, nor removed; it may be
+  removed only if its result is unused and its address is known valid.
+- Comparison in `cmpxchg` is bitwise (a float `-0.0` does not match `+0.0`; a NaN matches itself
+  bit for bit).
+- Mixing atomic and non-atomic accesses to the same bytes is allowed when happens-before orders
+  them (initialisation before publication is the common case). Mixing atomic accesses of different
+  sizes to overlapping bytes is undefined behaviour, a data race in the model's terms.
+
+The interpreter runs a program's threads one at a time, switching at `sync` operations, and checks
+each non-atomic access against the vector clocks happens-before gives, so a race is reported where it
+happens. It does not explore the weaker outcomes `relaxed` allows; a model checker for those is a
+separate, later tool.
+
+**Proposed:** C11's model and orderings, the operation list, float read-modify-writes, runtime calls
+for widths with no lock-free sequence. **Open:** a `syncscope` (GPU workgroups, single-thread) once a
+target needs one.
 
 ### Calls
 
@@ -324,7 +396,9 @@ block's operation list, and it produces results:
 ```
 
 - A region is a list of blocks; its first block is its entry. Inside, plain branches may jump between
-  that region's own blocks, never across a region boundary.
+  that region's own blocks, never across a region boundary, and never to an entry block. An entry
+  block's parameters are written in its owner's header (the function's parameters, a `loop`'s
+  `(%i = …)`), so the text gives it no label line; a function body is a region in the same way.
 - A region ends with `yield` (falls out with the operation's results), `break` and `continue` (to an
   enclosing `loop` or `block`, named by label or the innermost one), `ret`, `trap` or `unreachable`.
 - A region sees every value that dominates its operation; values defined inside are visible outside
@@ -349,7 +423,12 @@ global @msg : array 6 x i8 = "hello\00", align 1, constant
 global @tab : ptr = @msg, align 8
 ```
 
-- **Linkage**: `export`, `internal` (the default), `weak`, `common`; imports are `decl`s.
+- **Linkage**: `export`, `internal` (the default), `weak`, `common`; imports are `decl`s, and an
+  imported global is `global @errno_val : i32, extern`.
+- **`thread_local`** on a global gives each thread its own copy (C's `_Thread_local`). Its address,
+  `@name`, is the current thread's copy, so it is not a constant: it may appear only as an operand of
+  an operation, never in a global's initialiser or a constant expression. The target decides how it
+  is reached (on Darwin, a call through the variable's descriptor).
 - **Function attributes**: `effects(…)` (its effect set; omitted means every effect), `noreturn`,
   `allocates` (a returned pointer is a fresh allocation), `inline.always`, `inline.never`, `cold`,
   `denormals(preserve | flush)`.
@@ -432,3 +511,4 @@ It reports every error it finds, each with the function, the operation and its l
 5. Constant expressions beyond address-plus-offset.
 6. The binary form.
 7. Poison per byte or per bit in memory.
+8. A `syncscope` for atomics.
