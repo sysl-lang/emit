@@ -511,8 +511,14 @@ numbers of threads, write identical object bytes, and a test checks it.
 - An operation's result types are written where the operands do not determine them (`load`, `call`,
   conversions, constants); elsewhere they are inferred, and the printer omits them.
 - Names are for people: the printer keeps the front end's names where it has them, and numbers the
-  rest (`%7`, `^3`); two equal names become `%t`, `%t.1`. Printing then parsing gives back the same
-  IR, entity for entity.
+  rest (`%7`, `^3`); two equal names become `%t`, `%t.1`. A parsed module prints back as the same
+  text. The names the printer made up are not kept as front-end names: a name of digits alone is
+  read as unnamed, and `t.1` as `t` when `t` is already a name in the same namespace.
+- A use may come before its definition: a plain block may be printed before a block that dominates
+  it, and a value or block it names is resolved once the whole function has been read.
+- A float operation's environment is written `.<round>.<exceptions>` then its assumptions and
+  permissions; either half of the default `rne ignore` may be left out, and the printer writes both
+  halves or neither.
 - A `break` or `continue` without a label goes to the innermost enclosing region it may leave. The
   printer writes a label whenever the region has one, and numbers an unnamed region (`'0`) only when
   a jump that is not to the innermost one reaches it.
