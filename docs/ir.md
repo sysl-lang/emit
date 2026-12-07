@@ -75,7 +75,8 @@ A value is one of:
 - a **block parameter**,
 - a **result** of an operation,
 - a **constant**: an integer, float or vector literal, `null`, `poison T`, the address of a global
-  (`@name`), or a constant expression over those (`ptr.add @table, i64 16`).
+  (`@name`), or a constant expression over those (`ptr.add(@table, i64 16)`, parenthesised so it
+  reads as one operand).
 
 In the text, values are `%name`; a constant may be written inline wherever a value is expected, with
 its type: `i64 1`, `f64 0.5`, `poison i32`, `ptr null`. Constants are interned in the module, so an
@@ -348,7 +349,7 @@ target needs one.
 
 ```
 %r = call @f(%a, %b)
-%r = call.indirect sig %s, %fp(%a, %b)
+%r = call.indirect (i32, i32) -> i32, %fp(%a, %b)   // the signature is written in place
 tail call @f(%a)                              // a terminator
 ```
 
@@ -510,7 +511,12 @@ numbers of threads, write identical object bytes, and a test checks it.
 - An operation's result types are written where the operands do not determine them (`load`, `call`,
   conversions, constants); elsewhere they are inferred, and the printer omits them.
 - Names are for people: the printer keeps the front end's names where it has them, and numbers the
-  rest (`%7`, `^3`). Printing then parsing gives back the same IR, entity for entity.
+  rest (`%7`, `^3`); two equal names become `%t`, `%t.1`. Printing then parsing gives back the same
+  IR, entity for entity.
+- A `break` or `continue` without a label goes to the innermost enclosing region it may leave. The
+  printer writes a label whenever the region has one, and numbers an unnamed region (`'0`) only when
+  a jump that is not to the innermost one reaches it.
+- A location follows its operation (`#12:7`); code with no source location has no `#`.
 
 A binary form, for caching and for handing IR between processes, carries the same version.
 
