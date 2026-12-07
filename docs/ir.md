@@ -171,13 +171,28 @@ The modes that decide what happens when the mathematical result does not fit:
 | `wrap` | the result is taken modulo 2ᴺ |
 | `trap.s`, `trap.u`, `trap.su` | traps if the result overflows as signed, as unsigned, or as either |
 | `poison.s`, `poison.u`, `poison.su` | the result is poison under the same conditions |
+| `flag.s`, `flag.u`, `flag.su` | two results: the wrapped value and an `i1` (a vector of `i1` for vector operands) set under the same conditions |
 
-`add`, `sub`, `mul` and `neg` take exactly one mode: `add.wrap`, `mul.trap.s`, `neg.poison.s`.
+`add`, `sub`, `mul`, `neg` and `abs` take exactly one mode: `add.wrap`, `mul.trap.s`, `neg.poison.s`,
+`abs.flag.s`. Every one of them takes every mode, `flag` included: a mode is one idea, and a
+checked negation or absolute value needs the overflow bit as much as a checked sum does (C's
+`__builtin_sub_overflow(0, x, &r)`, Rust's `overflowing_neg`).
+
+A sign says which interpretations of the operands the mathematical result is judged under: `su`
+overflows if it overflows as signed *or* as unsigned (`mul.trap.su` traps when either product does
+not fit). With one operand two of those spellings would say nothing new, and the text form gives each
+meaning one spelling, so they are refused:
+
+- `neg` takes `s` and `u`. `neg.u` overflows for every operand but 0 (an unsigned value's negation
+  fits only when it is 0); `neg.s` only for the minimum, which is not 0, so `neg.su` would be `neg.u`
+  and is refused.
+- `abs` takes `s` alone. The absolute value of every N-bit integer, read as signed, fits in N
+  unsigned bits, so `abs.u` would never overflow (it is `abs.wrap`), and `abs.su` would be `abs.s`.
 
 | operation | meaning |
 |---|---|
 | `add.M` `sub.M` `mul.M` `neg.M` | arithmetic in mode M |
-| `add.flag.s` `add.flag.u` (and `sub`, `mul`) | two results: the wrapped value and an `i1` set on overflow |
+| `add.flag.S` `neg.flag.S` (and `sub`, `mul`, `abs`) | two results: the wrapped value and the overflow bit |
 | `div.s.M` `div.u.M` `rem.s.M` `rem.u.M` | M is `trap` (divisor zero, or MIN / −1 signed: traps) or `poison` (the same cases give poison, so the operation is pure and may be speculated) |
 | `and` `or` `xor` `not` | bitwise |
 | `shl.M` `shr.s.M` `shr.u.M` | M is `mod` (the amount is taken modulo N) or `poison` (an amount ≥ N gives poison). A shift has no overflow mode: bits shifted out are lost. A front end that must check a left shift (C's signed `<<`) writes the check, or uses `mul` by a power of two in the mode it needs |
