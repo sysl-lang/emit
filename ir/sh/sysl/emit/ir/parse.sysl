@@ -1,0 +1,1679 @@
+module sh.sysl.emit.ir
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.{from_utf8_lossy, parse_f32, parse_real, parse_ulong_base}
+import sh.sysl.parsing.{Diagnostic, Span, error, is_alpha, is_digit, is_hex_digit, point, scanner_of}
+
+// Reading the text form back (`docs/ir.md § Text form`): `parse_module` turns what `print_module`
+// writes into a module that prints as the same text.
+//
+// A name the printer made up is not kept: a value, block, label or slot named by digits alone is
+// unnamed, and `stem.k` is `stem` again when `stem` was already a name in the same namespace, so the
+// printer's numbers and suffixes come out where they came from. A use may come before its definition
+// (a plain block may be printed before a block that dominates it); such operands, and the results
+// whose types follow from them, are settled once the whole function has been read.
+
+// -- tokens ---------------------------------------------------------------------------------------
+
+private enum Tok derives Eq
+    // A name after its sigil: `%x`, `^b`, `@g`, `$s` or `'l`.
+    TkName(sigil: u8, name: string)
+    // An opcode, a type or a keyword; a word may hold dots (`add.trap.s`).
+    TkWord(text: string)
+    // A number as written: digits with an optional sign, fraction and exponent, or `0x` and hex digits.
+    TkNum(text: string)
+    TkStr(text: string)
+    // `( ) { } [ ] , : = < > #`, `->` or `...`.
+    TkPunct(text: string)
+    TkEnd
+
+private struct Token
+    tok: Tok
+    span: Span
+    // Whether it is the first token on its line.
+    first: bool
+
+private is_name_byte(c: u8) -> bool = c.is_alnum() || c == u8('_') || c == u8('.')
+
+private byte_at(text: []const u8, i: usize) -> u8 = if i < text.len then text[i] else 0
+
+private lex(text: string) -> Result[Buf[Token], Diagnostic]
+    var s = scanner_of(text)
+    var toks: Buf[Token] = buf()
+    var first = true
+
+    while !s.at_end()
+        val start = s.mark()
+        val c = byte_at(s.src, start)
+        val c1 = byte_at(s.src, start + 1)
+
+        if c == u8('\n')
+            s.bump()
+            first = true
+            continue
+
+        if c == u8(' ') || c == u8('\t') || c == u8('\r')
+            s.bump()
+            continue
+
+        if c == u8('/') && c1 == u8('/')
+            s.skip_to_line_end()
+            continue
+
+        var tok = TkEnd
+
+        if c == u8('%') || c == u8('^') || c == u8('@') || c == u8('$') || c == u8('\'')
+            s.bump()
+
+            if s.accept_while(is_name_byte) == 0 then return Err(error(s.span_from(start), "a name must follow its sigil"))
+
+            tok = TkName(c, from_utf8_lossy(s.text_from(start + 1)))
+        else if is_alpha(c) || c == u8('_')
+            s.accept_while(is_name_byte)
+            tok = TkWord(from_utf8_lossy(s.text_from(start)))
+        else if is_digit(c) || (c == u8('-') && is_digit(c1))
+            if c == u8('-') then s.bump()
+
+            if byte_at(s.src, s.at) == u8('0') && byte_at(s.src, s.at + 1) == u8('x')
+                s.skip(2)
+
+                if s.accept_while(is_hex_digit) == 0 then return Err(error(s.span_from(start), "hex digits must follow `0x`"))
+            else
+                s.accept_while(is_digit)
+
+                if byte_at(s.src, s.at) == u8('.') && is_digit(byte_at(s.src, s.at + 1))
+                    s.bump()
+                    s.accept_while(is_digit)
+
+                if byte_at(s.src, s.at) == u8('e') || byte_at(s.src, s.at) == u8('E')
+                    s.bump()
+
+                    if !s.accept(u8('+')) then s.accept(u8('-'))
+
+                    if s.accept_while(is_digit) == 0 then return Err(error(s.span_from(start), "an exponent needs digits"))
+
+            tok = TkNum(from_utf8_lossy(s.text_from(start)))
+        else if c == u8('"')
+            s.bump()
+            s.accept_until((b: u8) -> b == u8('"') || b == u8('\n'))
+
+            if !s.accept(u8('"')) then return Err(error(s.span_from(start), "the string is not closed on its line"))
+
+            tok = TkStr(from_utf8_lossy(s.src[start + 1..<s.at - 1]))
+        else if c == u8('-') && c1 == u8('>')
+            s.skip(2)
+            tok = TkPunct("->")
+        else if c == u8('.') && c1 == u8('.') && byte_at(s.src, start + 2) == u8('.')
+            s.skip(3)
+            tok = TkPunct("...")
+        else if "(){}[],:=<>#".bytes.contains(c)
+            s.bump()
+            tok = TkPunct(from_utf8_lossy(s.text_from(start)))
+        else
+            s.bump()
+
+            return Err(error(s.span_from(start), "this character has no meaning here"))
+
+        toks.push(Token(tok, s.span_from(start), first))
+        first = false
+
+    toks.push(Token(TkEnd, point(s.at), true))
+    Ok(toks)
+end lex
+
+private describe(t: Tok) -> string = t match
+    TkName(sg, name) -> s"`${from_utf8_lossy([sg])}${name}`"
+    TkWord(w) -> s"`${w}`"
+    TkNum(n) -> s"`${n}`"
+    TkStr(x) -> s"\"${x}\""
+    TkPunct(p) -> s"`${p}`"
+    TkEnd -> "the end of the text"
+
+// -- names ----------------------------------------------------------------------------------------
+
+private all_digits(s: string) -> bool
+    if s.len == 0 then return false
+
+    for c in s.bytes
+        if !is_digit(c) then return false
+
+    true
+
+// The front end's name behind printed name `name`, given the names already read in its namespace.
+private restore[V](name: string, seen: Map[string, V]) -> string
+    if all_digits(name) then return ""
+
+    var dot = name.len
+
+    while dot > 0 && name.bytes[dot - 1] != u8('.')
+        dot -= 1
+
+    if dot > 1 && dot < name.len && all_digits(name[dot..<name.len])
+        val stem = name[0..<dot - 1]
+
+        if seen.get(stem) is Some(_) then return stem
+
+    name
+end restore
+
+// -- literals -------------------------------------------------------------------------------------
+
+// Hex digits `text` (no `0x`) as the words of a `bits`-wide value, or none if it does not fit.
+private hex_words(text: string, bits: u32) -> Option[Buf[u64]]
+    val n = (usize(bits) + 63) / 64
+    var w: Buf[u64] = buf()
+
+    for _ in 0..<n
+        w.push(0)
+
+    val ds = text.bytes
+
+    for k in 0..<ds.len
+        val c = ds[ds.len - 1 - k]
+        val d: u64 = if is_digit(c) then u64(c - u8('0')) else if c >= u8('a') then u64(c - u8('a') + 10) else u64(c - u8('A') + 10)
+
+        if d != 0
+            if k / 16 >= n then return None
+
+            w[k / 16] = w[k / 16] | (d << u64(4 * (k % 16)))
+
+    val rest = bits % 64
+
+    if rest != 0 && w[n - 1] >> u64(rest) != 0 then return None
+
+    Some(w)
+end hex_words
+
+// Decimal `text`, with an optional `-`, as the words of a `bits`-wide integer, or none if it fits
+// neither as signed nor as unsigned.
+private dec_words(text: string, bits: u32) -> Option[Buf[u64]]
+    val neg = text.bytes[0] == u8('-')
+    val mag = parse_ulong_base(if neg then text[1..<text.len] else text, 10) match
+        Ok(v) -> u64(v)
+        Err(_) -> return None
+
+    if bits < 64
+        if !neg && mag >> u64(bits) != 0 then return None
+
+        if neg && mag > u64(1) << u64(bits - 1) then return None
+
+    if bits == 64 && neg && mag > u64(1) << 63 then return None
+
+    val n = (usize(bits) + 63) / 64
+    var w: Buf[u64] = buf()
+
+    if neg && mag != 0
+        w.push(~mag + 1)
+
+        for _ in 1..<n
+            w.push(~u64(0))
+
+        mask_top(w, bits)
+    else
+        w.push(mag)
+
+        for _ in 1..<n
+            w.push(0)
+
+    Some(w)
+end dec_words
+
+// -- the parser -----------------------------------------------------------------------------------
+
+// A list of operands as read: where a name was not yet defined, its slot holds `UNSET` and `later`
+// says which name, by index in `ids`.
+private struct Vals
+    ids: Buf[ValueId]
+    later: Buf[Later]
+
+private vals() -> Vals = Vals(buf(), buf())
+
+private val UNSET = ValueId(0xffffffff)
+
+// A name used before its definition: an operand at pool index `at`, or a successor at index `at`.
+private struct Later
+    at: usize
+    name: string
+    span: Span
+
+// A `switch` case written before its selector's type was known: the constant goes at pool index
+// `at`, typed as the operand at `sel`.
+private struct LaterCase
+    at: usize
+    sel: usize
+    text: string
+    span: Span
+
+// A successor as read.
+private struct Target
+    block: BlockId
+    known: bool
+    name: string
+    span: Span
+    args: Vals
+
+// A region a `break` or `continue` may name: its holder's opcode and the label printed for it.
+private struct Scope
+    region: RegionId
+    op: Op
+    label: string
+
+private struct Header
+    params: Buf[TypeId]
+    names: Buf[(string, Span)]
+    results: Buf[TypeId]
+    variadic: bool
+    cc: Conv
+    linkage: Linkage
+    effects: Effects
+    file: u32
+
+private struct Parser
+    toks: Buf[Token]
+    pos: usize
+    m: &Module
+    // Every opcode name a generic operation may have, mapped to its operation with placeholder
+    // types, alignments and environments.
+    ops: Map[string, Op]
+    globals: Map[string, GlobalId]
+    funcs: Map[string, FuncId]
+    // The function being read and what its body has named so far, by printed name.
+    f: &Function
+    cur: BlockId
+    values: Map[string, ValueId]
+    blocks: Map[string, BlockId]
+    labels: Map[string, bool]
+    slots: Map[string, SlotId]
+    // Whether each value's type is known yet.
+    settled: Buf[bool]
+    later_values: Buf[Later]
+    later_blocks: Buf[Later]
+    later_cases: Buf[LaterCase]
+    // Operations whose result types (or, for a `loop`, entry parameters' types) wait for operands.
+    pending: Buf[(InstId, Span)]
+    scopes: Buf[Scope]
+
+    // -- tokens ----------------------------------------------------------------------------------
+
+    private tok(self) -> Tok = self.toks[self.pos].tok
+    private span(self) -> Span = self.toks[self.pos].span
+
+    // The current token's text if it is a word, else "".
+    private word(self) -> string = self.tok() match
+        TkWord(w) -> w
+        _ -> ""
+
+    private punct(self) -> string = self.tok() match
+        TkPunct(p) -> p
+        _ -> ""
+
+    private sigil(self) -> u8 = self.tok() match
+        TkName(sg, _) -> sg
+        _ -> 0
+
+    // Whether the current token continues the line before it.
+    private same_line(self) -> bool = !self.toks[self.pos].first
+
+    private fail(self, want: string) -> Diagnostic = error(self.span(), s"${want} expected, found ${describe(self.tok())}")
+
+    private accept_punct(*self, p: string) -> bool
+        if self.punct() != p then return false
+
+        self.pos += 1
+        true
+
+    private expect_punct(*self, p: string) -> Result[unit, Diagnostic]
+        if !self.accept_punct(p) then return Err(self.fail(s"`${p}`"))
+
+        Ok(())
+
+    private accept_word(*self, w: string) -> bool
+        if self.word() != w then return false
+
+        self.pos += 1
+        true
+
+    private expect_word(*self, w: string) -> Result[unit, Diagnostic]
+        if !self.accept_word(w) then return Err(self.fail(s"`${w}`"))
+
+        Ok(())
+
+    // A name with sigil `sg`, and where it is.
+    private name(*self, sg: u8, what: string) -> Result[(string, Span), Diagnostic]
+        val sp = self.span()
+
+        self.tok() match
+            TkName(g, n) ->
+                if g == sg
+                    self.pos += 1
+
+                    return Ok((n, sp))
+            _ -> ()
+
+        Err(self.fail(what))
+
+    // A count or size written in decimal.
+    private number(*self, what: string) -> Result[u64, Diagnostic]
+        val sp = self.span()
+
+        self.tok() match
+            TkNum(t) ->
+                parse_ulong_base(t, 10) match
+                    Ok(v) ->
+                        self.pos += 1
+
+                        return Ok(u64(v))
+                    Err(_) -> return Err(error(sp, s"${what} must be a whole number that fits 64 bits"))
+            _ -> ()
+
+        Err(self.fail(what))
+
+    private small(*self, what: string) -> Result[u32, Diagnostic]
+        val sp = self.span()
+        val v = self.number(what)?
+
+        if v > 0xffffffff then return Err(error(sp, s"${what} must fit 32 bits"))
+
+        Ok(u32(v))
+
+    // -- types and constants ---------------------------------------------------------------------
+
+    private ty(*self) -> Result[TypeId, Diagnostic]
+        val sp = self.span()
+
+        if self.accept_punct("<")
+            val n = self.small("a lane count")?
+
+            self.expect_word("x")?
+
+            val e = self.ty()?
+
+            self.expect_punct(">")?
+
+            return Ok(self.m.ty(TVec(n, e)))
+
+        val w = self.word()
+
+        if w == "" then return Err(self.fail("a type"))
+
+        self.pos += 1
+
+        if w == "ptr"
+            if self.accept_punct("(")
+                val a = self.small("an address space")?
+
+                self.expect_punct(")")?
+
+                return Ok(self.m.ty(TPtr(a)))
+
+            return Ok(self.m.ptr())
+
+        for f in [F16, BF16, F32, F64, F128]
+            if float_name(f) == w then return Ok(self.m.float(f))
+
+        if w.bytes[0] == u8('i') && all_digits(w[1..<w.len])
+            parse_ulong_base(w[1..<w.len], 10) match
+                Ok(bits) ->
+                    if bits >= 1 && u64(bits) <= u64(MAX_INT_BITS) then return Ok(self.m.int(u32(bits)))
+                _ -> ()
+
+            return Err(error(sp, s"an integer is 1 to ${MAX_INT_BITS} bits wide"))
+
+        Err(error(sp, s"a type expected, found `${w}`"))
+    end ty
+
+    // `@name` as a global or function.
+    private symbol(*self) -> Result[Sym, Diagnostic]
+        val (n, sp) = self.name(u8('@'), "a global or function")?
+
+        self.globals.get(n) match
+            Some(g) -> return Ok(SymGlobal(g))
+            None -> ()
+
+        self.funcs.get(n) match
+            Some(f) -> Ok(SymFunc(f))
+            None -> Err(error(sp, s"no global or function is named `@${n}`"))
+
+    // Literal `text` as a constant of type `t`.
+    private literal(*self, t: TypeId, text: string, sp: Span) -> Result[ConstId, Diagnostic]
+        val hex = text.len > 2 && text.bytes[0] == u8('0') && text.bytes[1] == u8('x')
+
+        self.m.type_at(t) match
+            TInt(bits) ->
+                val ws = if hex then hex_words(text[2..<text.len], bits) else dec_words(text, bits)
+
+                ws match
+                    Some(w) -> Ok(self.m.constant(CInt(t, w)))
+                    None -> Err(error(sp, s"`${text}` does not fit an i${bits}"))
+            TFloat(f) ->
+                var w: Buf[u64] = buf()
+
+                if hex
+                    hex_words(text[2..<text.len], float_bits(f)) match
+                        Some(x) -> w = x
+                        None -> return Err(error(sp, s"`${text}` is not the bits of an ${float_name(f)}"))
+                else
+                    f match
+                        F64 ->
+                            parse_real(text) match
+                                Ok(x) -> w.push(x.bits())
+                                Err(_) -> return Err(error(sp, s"`${text}` is not a number"))
+                        F32 ->
+                            parse_f32(text) match
+                                Ok(x) -> w.push(u64(x.bits()))
+                                Err(_) -> return Err(error(sp, s"`${text}` is not a number"))
+                        _ -> return Err(error(sp, s"an ${float_name(f)} constant is written as its bits, in hex"))
+
+                Ok(self.m.constant(CFloat(t, w)))
+            _ -> Err(error(sp, s"a `${type_text(self.m, t)}` constant cannot be written as a number"))
+    end literal
+
+    // A constant: `T literal`, `ptr null`, `poison T`, `@name` or `ptr.add(@name, i64 N)`.
+    private constant(*self) -> Result[ConstId, Diagnostic]
+        if self.sigil() == u8('@') then return Ok(self.m.address(self.symbol()?, 0))
+
+        if self.accept_word("ptr.add")
+            self.expect_punct("(")?
+
+            val s = self.symbol()?
+
+            self.expect_punct(",")?
+            self.expect_word("i64")?
+
+            val sp = self.span()
+            val text = self.tok() match
+                TkNum(x) -> x
+                _ -> return Err(self.fail("an offset"))
+
+            self.pos += 1
+
+            val w = dec_words(text, 64) match
+                Some(x) -> x
+                None -> return Err(error(sp, "an offset must fit an i64"))
+
+            self.expect_punct(")")?
+
+            return Ok(self.m.address(s, i64.wrap(w[0])))
+
+        if self.accept_word("poison") then return Ok(self.m.poison(self.ty()?))
+
+        val tsp = self.span()
+        val t = self.ty()?
+
+        if self.accept_word("null")
+            if self.m.type_at(t) is TPtr(_) then return Ok(self.m.null_ptr(t))
+
+            return Err(error(tsp, "only a pointer is `null`"))
+
+        val sp = self.span()
+
+        self.tok() match
+            TkNum(text) ->
+                self.pos += 1
+                self.literal(t, text, sp)
+            _ -> Err(self.fail("a constant's value"))
+    end constant
+
+    // -- signatures and attributes ---------------------------------------------------------------
+
+    // `(params) [-> results]` and then attributes. A `func`'s parameters are named (`%p: T`), a
+    // `decl`'s and an indirect call's are types; an indirect call has no attributes but `cc`.
+    private header(*self, named: bool, attributes: bool) -> Result[Header, Diagnostic]
+        var h = Header(buf(), buf(), buf(), false, CvC, LkInternal, EFF_ALL, NO_FILE)
+
+        self.expect_punct("(")?
+
+        if !self.accept_punct(")")
+            loop
+                if self.accept_punct("...")
+                    h.variadic = true
+                    self.expect_punct(")")?
+
+                    break
+
+                if named
+                    h.names.push(self.name(u8('%'), "a parameter")?)
+                    self.expect_punct(":")?
+
+                h.params.push(self.ty()?)
+
+                if self.accept_punct(")") then break
+
+                self.expect_punct(",")?
+
+        h.results = self.results()?
+
+        loop
+            val w = self.word()
+
+            if w == "cc"
+                self.pos += 1
+
+                val sp = self.span()
+                val name = self.word()
+
+                h.cc = [CvC, CvFast, CvCold, CvPreserveAll].find((c: Conv) -> conv_name(c) == name) match
+                    Some(c) -> c
+                    None -> return Err(error(sp, "a calling convention expected: `c`, `fast`, `cold` or `preserve_all`"))
+
+                self.pos += 1
+            else if !attributes
+                break
+            else if w == "effects"
+                self.pos += 1
+                h.effects = self.effects()?
+            else if w == "file"
+                self.pos += 1
+
+                self.tok() match
+                    TkStr(x) -> h.file = self.m.file(x)
+                    _ -> return Err(self.fail("a file name"))
+
+                self.pos += 1
+            else
+                self.linkage() match
+                    Some(l) -> h.linkage = l
+                    None -> break
+
+        Ok(h)
+    end header
+
+    // A linkage word, taken if present.
+    private linkage(*self) -> Option[Linkage]
+        val w = self.word()
+
+        for l in [LkInternal, LkExport, LkWeak, LkCommon]
+            if linkage_name(l) == w
+                self.pos += 1
+
+                return Some(l)
+
+        None
+
+    // `(name, …)` after `effects`.
+    private effects(*self) -> Result[Effects, Diagnostic]
+        var e: Effects = 0
+
+        self.expect_punct("(")?
+
+        if self.accept_punct(")") then return Ok(e)
+
+        loop
+            val sp = self.span()
+            val w = self.word()
+            var bit = 7
+
+            for k in 0..<7
+                if EFFECT_NAMES[k] == w then bit = k
+
+            if bit == 7 then return Err(error(sp, s"an effect expected: ${EFFECT_NAMES[0]}, ${EFFECT_NAMES[1]}, …"))
+
+            self.pos += 1
+            e = e | (Effects(1) << u8(bit))
+
+            if self.accept_punct(")") then return Ok(e)
+
+            self.expect_punct(",")?
+    end effects
+
+    // `-> T`, `-> (T, U)`, or nothing.
+    private results(*self) -> Result[Buf[TypeId], Diagnostic]
+        var ts: Buf[TypeId] = buf()
+
+        if !self.accept_punct("->") then return Ok(ts)
+
+        if !self.accept_punct("(")
+            ts.push(self.ty()?)
+
+            return Ok(ts)
+
+        loop
+            ts.push(self.ty()?)
+
+            if self.accept_punct(")") then return Ok(ts)
+
+            self.expect_punct(",")?
+
+    // -- the module ------------------------------------------------------------------------------
+
+    // Defines `@name`, which no global or function has yet.
+    private claim(self, name: string, sp: Span) -> Result[unit, Diagnostic]
+        if self.globals.get(name) is Some(_) || self.funcs.get(name) is Some(_)
+            return Err(error(sp, s"`@${name}` is defined twice"))
+
+        Ok(())
+
+    // Skips a global's initialiser: everything up to the next `,` outside brackets.
+    private skip_constant(*self)
+        var depth = 0
+
+        loop
+            val p = self.punct()
+
+            if self.tok() == TkEnd || (depth == 0 && p == ",") then return
+
+            if p == "(" || p == "<" then depth += 1
+
+            if p == ")" || p == ">" then depth -= 1
+
+            self.pos += 1
+
+    // Skips from a `{` past its `}`.
+    private skip_body(*self) -> Result[unit, Diagnostic]
+        val open = self.span()
+        var depth = 0
+
+        loop
+            val p = self.punct()
+
+            if self.tok() == TkEnd then return Err(error(open, "this `{` is not closed"))
+
+            if p == "{" then depth += 1
+
+            if p == "}" then depth -= 1
+
+            self.pos += 1
+
+            if depth == 0 then return Ok(())
+
+    private global(*self, inits: *Buf[(GlobalId, usize)]) -> Result[unit, Diagnostic]
+        val (name, sp) = self.name(u8('@'), "the global's name")?
+
+        self.claim(name, sp)?
+        self.expect_punct(":")?
+
+        val t = self.ty()?
+        var init_at: usize = 0
+
+        if self.accept_punct("=")
+            init_at = self.pos
+            self.skip_constant()
+
+        self.expect_punct(",")?
+        self.expect_word("align")?
+
+        val align = self.small("an alignment")?
+        var constant = false
+        var external = false
+        var linkage = LkInternal
+
+        while self.accept_punct(",")
+            if self.accept_word("constant")
+                constant = true
+            else if self.accept_word("extern")
+                external = true
+            else
+                linkage = self.linkage() match
+                    Some(l) -> l
+                    None -> return Err(self.fail("`constant`, `extern` or a linkage"))
+
+        if external == (init_at != 0)
+            return Err(error(sp, if external then "an `extern` global has no initialiser" else "a global with no initialiser is `extern`"))
+
+        val g = self.m.global(Global(name, t, None, align, constant, linkage))
+
+        self.globals.put(name, g)
+
+        if init_at != 0 then inits.push((g, init_at))
+
+        Ok(())
+    end global
+
+    // A `decl` or `func` header; a `func`'s body is skipped and its start returned.
+    private function(*self, defined: bool) -> Result[(FuncId, Buf[(string, Span)], usize), Diagnostic]
+        val (name, sp) = self.name(u8('@'), "the function's name")?
+
+        self.claim(name, sp)?
+
+        val h = self.header(defined, true)?
+        val id = self.m.func(name, self.m.sig(h.params.view(), h.results.view(), h.variadic, h.cc), h.linkage)
+        val f = self.m.func_at(id)
+
+        f.effects = h.effects
+        f.file = h.file
+        self.funcs.put(name, id)
+
+        if !defined then return Ok((id, h.names, 0))
+
+        val body = self.pos
+
+        if self.punct() != "{" then return Err(self.fail("`{`"))
+
+        self.skip_body()?
+        Ok((id, h.names, body))
+    end function
+
+    module(*self) -> Result[unit, Diagnostic]
+        self.expect_word("emit")?
+
+        val vsp = self.span()
+        val v = self.number("the IR version")?
+
+        if v != u64(IR_VERSION) then return Err(error(vsp, s"this reader knows `emit ${IR_VERSION}`; the text is version ${v}"))
+
+        var inits: Buf[(GlobalId, usize)] = buf()
+        var bodies: Buf[(FuncId, Buf[(string, Span)], usize)] = buf()
+
+        while self.tok() != TkEnd
+            if self.accept_word("global")
+                self.global(&inits)?
+            else if self.accept_word("decl")
+                self.function(false)?
+            else if self.accept_word("func")
+                bodies.push(self.function(true)?)
+            else
+                return Err(self.fail("`global`, `decl` or `func`"))
+
+        for (g, at) in inits
+            self.pos = at
+
+            val sp = self.span()
+            val c = self.constant()?
+            var x = self.m.globals[g.ix()]
+            val ct = const_type(self.m.const_at(c))
+
+            if ct != x.ty
+                return Err(error(sp, s"the initialiser is an ${type_text(self.m, ct)}, the global an ${type_text(self.m, x.ty)}"))
+
+            x.init = Some(c)
+            self.m.globals[g.ix()] = x
+
+        for (id, names, at) in bodies
+            self.pos = at
+            self.body(id, names)?
+
+        Ok(())
+    end module
+
+    // -- function bodies -------------------------------------------------------------------------
+
+    // Marks every value made since the last call as known.
+    private grow(*self)
+        while self.settled.len() < self.f.values.len()
+            self.settled.push(true)
+
+    private set_type(*self, v: ValueId, t: TypeId)
+        var x = self.f.values[v.ix()]
+
+        x.ty = t
+        self.f.values[v.ix()] = x
+        self.settled[v.ix()] = true
+
+    private is_settled(self, v: ValueId) -> bool = v != UNSET && self.settled[v.ix()]
+
+    private unsettled(self, vs: Vals) -> bool
+        for v in vs.ids
+            if !self.is_settled(v) then return true
+
+        false
+
+    // Names value `v` `%name`.
+    private define(*self, name: string, sp: Span, v: ValueId) -> Result[unit, Diagnostic]
+        if self.values.get(name) is Some(_) then return Err(error(sp, s"`%${name}` is defined twice"))
+
+        self.f.name_value(v, restore(name, self.values))
+        self.values.put(name, v)
+        Ok(())
+
+    private body(*self, id: FuncId, names: Buf[(string, Span)]) -> Result[unit, Diagnostic]
+        self.f = self.m.func_at(id)
+        self.values = map()
+        self.blocks = map()
+        self.labels = map()
+        self.slots = map()
+        self.settled = buf()
+        self.later_values = buf()
+        self.later_blocks = buf()
+        self.later_cases = buf()
+        self.pending = buf()
+        self.scopes = buf()
+        self.grow()
+
+        for k in 0..<names.len()
+            val (n, sp) = names[k]
+
+            self.define(n, sp, self.f.param(u32(k)))?
+
+        self.expect_punct("{")?
+
+        while self.accept_word("slot")
+            val (n, sp) = self.name(u8('$'), "the slot's name")?
+
+            if self.slots.get(n) is Some(_) then return Err(error(sp, s"`$${n}` is defined twice"))
+
+            self.expect_punct(":")?
+
+            val size = self.number("a size")?
+
+            self.expect_word("align")?
+
+            val align = self.small("an alignment")?
+
+            self.slots.put(n, self.f.slot(restore(n, self.slots), size, align))
+
+        self.region(self.f.body())?
+        self.resolve()
+    end body
+
+    // The statements of region `r`, whose entry block exists, up to and past its `}`.
+    private region(*self, r: RegionId) -> Result[unit, Diagnostic]
+        self.cur = self.f.region_at(r).entry()
+
+        loop
+            if self.accept_punct("}") then return Ok(())
+
+            if self.tok() == TkEnd then return Err(self.fail("`}`"))
+
+            if self.sigil() == u8('^')
+                self.label_line(r)?
+            else
+                self.statement()?
+
+    // `^name:` or `^name(%p: T, …):`, starting a block of region `r`.
+    private label_line(*self, r: RegionId) -> Result[unit, Diagnostic]
+        val (n, sp) = self.name(u8('^'), "a block")?
+        var types: Buf[TypeId] = buf()
+        var params: Buf[(string, Span)] = buf()
+
+        if self.blocks.get(n) is Some(_) then return Err(error(sp, s"`^${n}` is defined twice"))
+
+        if self.accept_punct("(")
+            loop
+                params.push(self.name(u8('%'), "a parameter")?)
+                self.expect_punct(":")?
+                types.push(self.ty()?)
+
+                if self.accept_punct(")") then break
+
+                self.expect_punct(",")?
+
+        self.expect_punct(":")?
+
+        val b = self.f.block(r, types.view(), restore(n, self.blocks))
+
+        self.blocks.put(n, b)
+        self.grow()
+
+        for k in 0..<params.len()
+            val (pn, psp) = params[k]
+
+            self.define(pn, psp, self.f.block_at(b).param(u32(k)))?
+
+        self.cur = b
+        Ok(())
+    end label_line
+
+    // -- operands --------------------------------------------------------------------------------
+
+    // One operand, appended to `vs`: `%name`, or a constant written in place.
+    private operand(*self, vs: *Vals) -> Result[unit, Diagnostic]
+        if self.sigil() == u8('%')
+            val (n, sp) = self.name(u8('%'), "a value")?
+
+            self.values.get(n) match
+                Some(v) -> vs.ids.push(v)
+                None ->
+                    vs.later.push(Later(vs.ids.len(), n, sp))
+                    vs.ids.push(UNSET)
+
+            return Ok(())
+
+        val c = self.constant()?
+
+        vs.ids.push(self.f.constant(c, const_type(self.m.const_at(c))))
+        self.grow()
+        Ok(())
+
+    // Operands separated by commas, stopping before `, align`.
+    private operands(*self, vs: *Vals) -> Result[unit, Diagnostic]
+        self.operand(vs)?
+
+        while self.punct() == "," && !(self.toks[self.pos + 1].tok == TkWord("align"))
+            self.pos += 1
+            self.operand(vs)?
+
+        Ok(())
+
+    // Operands, if the line goes on: what `ret`, `yield`, `break` and `continue` pass.
+    private rest_of_line(*self) -> Result[Vals, Diagnostic]
+        var vs = vals()
+
+        if self.same_line() && self.punct() != "#" && self.punct() != "}" then self.operands(&vs)?
+
+        Ok(vs)
+
+    // `(a, b, …)`.
+    private call_args(*self, vs: *Vals) -> Result[unit, Diagnostic]
+        self.expect_punct("(")?
+
+        if self.accept_punct(")") then return Ok(())
+
+        self.operands(vs)?
+        self.expect_punct(")")
+
+    // `^name` or `^name(args)`.
+    private target(*self) -> Result[Target, Diagnostic]
+        val (n, sp) = self.name(u8('^'), "a block")?
+        var args = vals()
+
+        if self.punct() == "(" then self.call_args(&args)?
+
+        self.blocks.get(n) match
+            Some(b) -> Ok(Target(b, true, n, sp, args))
+            None -> Ok(Target(BlockId(0), false, n, sp, args))
+
+    // -- making operations -----------------------------------------------------------------------
+
+    // Records `vs`' undefined names at pool index `base` onward.
+    private anchor(*self, vs: Vals, base: usize)
+        for l in vs.later
+            self.later_values.push(Later(base + l.at, l.name, l.span))
+
+    // Operation `op` at the end of the current block.
+    private make(*self, op: Op, vs: Vals, results: []const TypeId, targets: Buf[Target], nregions: u32, label: string) -> InstId
+        var succs: Buf[(BlockId, []const ValueId)] = buf()
+
+        for t in targets
+            succs.push((t.block, t.args.ids.view()))
+
+        val succ_at = self.f.succs.len()
+        val i = self.f.inst(self.cur, op, vs.ids.view(), results, succs.view(), nregions, label, NOWHERE)
+
+        self.anchor(vs, usize(self.f.inst_at(i).args_at))
+
+        for k in 0..<targets.len()
+            val t = targets[k]
+
+            self.anchor(t.args, usize(self.f.succs[succ_at + k].args_at))
+
+            if !t.known then self.later_blocks.push(Later(succ_at + k, t.name, t.span))
+
+        self.grow()
+        i
+    end make
+
+    // An operation whose results' types follow from its operands' (`result_types`); if an operand's
+    // type is not known yet, its results wait for it.
+    private make_typed(*self, op: Op, vs: Vals, sp: Span) -> InstId
+        var ts: Buf[TypeId] = buf()
+
+        for v in vs.ids
+            ts.push(if self.is_settled(v) then self.f.type_of(v) else self.m.bool_type())
+
+        val i = self.make(op, vs, result_types(self.m, op, ts.view()).view(), buf(), 0, "")
+
+        if self.unsettled(vs)
+            val n = self.f.inst_at(i)
+
+            for k in 0..<n.nresults
+                self.settled[n.result(k).ix()] = false
+
+            self.pending.push((i, sp))
+
+        i
+
+    // Checks `op` was given as many operands as it takes.
+    private arity(self, op: Op, name: string, vs: Vals, sp: Span) -> Result[unit, Diagnostic]
+        val want = operand_count(op)
+
+        if want >= 0 && usize(want) != vs.ids.len()
+            return Err(error(sp, s"`${name}` takes ${want} operand${if want == 1 then "" else "s"}, not ${vs.ids.len()}"))
+
+        Ok(())
+
+    // -- statements ------------------------------------------------------------------------------
+
+    private statement(*self) -> Result[unit, Diagnostic]
+        val start = self.span()
+        var names: Buf[(string, Span)] = buf()
+
+        if self.sigil() == u8('%')
+            loop
+                names.push(self.name(u8('%'), "a result")?)
+
+                if !self.accept_punct(",") then break
+
+            self.expect_punct("=")?
+
+        val sp = self.span()
+        val w = self.word()
+
+        if w == "" then return Err(self.fail("an operation"))
+
+        self.pos += 1
+
+        val i = self.operation(w, sp)?
+        val n = self.f.inst_at(i)
+
+        if usize(n.nresults) != names.len()
+            return Err(error(start, s"`${w}` gives ${n.nresults} result${if n.nresults == 1 then "" else "s"}, and ${names.len()} ${if names.len() == 1 then "is" else "are"} named"))
+
+        for k in 0..<names.len()
+            val (rn, rsp) = names[k]
+
+            self.define(rn, rsp, n.result(u32(k)))?
+
+        if self.same_line() && self.accept_punct("#")
+            var x = self.f.insts[i.ix()]
+
+            x.loc = self.location()?
+            self.f.insts[i.ix()] = x
+
+        Ok(())
+    end statement
+
+    // After `#`: `line:col`, or `"file":line:col`.
+    private location(*self) -> Result[LocId, Diagnostic]
+        var file = self.f.file
+
+        self.tok() match
+            TkStr(x) ->
+                self.pos += 1
+                file = self.m.file(x)
+                self.expect_punct(":")?
+            _ -> ()
+
+        val line = self.small("a line")?
+
+        self.expect_punct(":")?
+
+        val col = self.small("a column")?
+
+        Ok(self.f.loc(file, line, col))
+
+    private operation(*self, w: string, sp: Span) -> Result[InstId, Diagnostic]
+        if w == "if" then return self.if_op()
+
+        if w == "loop" then return self.loop_op()
+
+        if w == "block" then return self.block_op()
+
+        if w == "break" || w == "continue" then return self.jump(w == "break", sp)
+
+        if w == "call"
+            val callee = self.callee()?
+            var vs = vals()
+
+            self.call_args(&vs)?
+
+            return Ok(self.make_typed(OpCall(callee), vs, sp))
+
+        if w == "tail"
+            self.expect_word("call")?
+
+            val callee = self.callee()?
+            var vs = vals()
+
+            self.call_args(&vs)?
+
+            return Ok(self.make(OpTailCall(callee), vs, [], buf(), 0, ""))
+
+        if w == "call.indirect"
+            val h = self.header(false, false)?
+            val s = self.m.sig(h.params.view(), h.results.view(), h.variadic, h.cc)
+            var vs = vals()
+
+            self.expect_punct(",")?
+            self.operand(&vs)?
+            self.call_args(&vs)?
+
+            return Ok(self.make_typed(OpCallIndirect(s), vs, sp))
+
+        if w == "br"
+            var ts: Buf[Target] = buf()
+
+            ts.push(self.target()?)
+
+            return Ok(self.make(OpBr, vals(), [], ts, 0, ""))
+
+        if w == "br.if"
+            var c = vals()
+            var ts: Buf[Target] = buf()
+
+            self.operand(&c)?
+            self.expect_punct(",")?
+            ts.push(self.target()?)
+            self.expect_punct(",")?
+            ts.push(self.target()?)
+
+            return Ok(self.make(OpBrIf, c, [], ts, 0, ""))
+
+        if w == "switch" then return self.switch_op()
+
+        if w == "ret" then return Ok(self.make(OpRet, self.rest_of_line()?, [], buf(), 0, ""))
+
+        if w == "yield" then return Ok(self.make(OpYield, self.rest_of_line()?, [], buf(), 0, ""))
+
+        if w == "trap" then return Ok(self.make(OpTrap, vals(), [], buf(), 0, ""))
+
+        if w == "unreachable" then return Ok(self.make(OpUnreachable, vals(), [], buf(), 0, ""))
+
+        self.generic(w, sp)
+    end operation
+
+    private callee(*self) -> Result[FuncId, Diagnostic]
+        val (n, sp) = self.name(u8('@'), "the function called")?
+
+        self.funcs.get(n) match
+            Some(f) -> Ok(f)
+            None -> Err(error(sp, s"no function is named `@${n}`"))
+
+    // `if %c [-> T] { … } [else { … }]`.
+    private if_op(*self) -> Result[InstId, Diagnostic]
+        var c = vals()
+
+        self.operand(&c)?
+
+        val results = self.results()?
+
+        if self.punct() != "{" then return Err(self.fail("`{`"))
+
+        val open = self.pos
+
+        self.skip_body()?
+
+        val has_else = self.word() == "else"
+
+        self.pos = open + 1
+
+        val outer = self.cur
+        val i = self.make(OpIf, c, results.view(), buf(), if has_else then 2 else 1, "")
+
+        for k in 0..<(if has_else then 2 else 1)
+            if k == 1
+                self.expect_word("else")?
+                self.expect_punct("{")?
+
+            val r = self.f.inst_at(i).region(u32(k))
+
+            self.f.block(r, [], "")
+            self.scopes.push(Scope(r, OpIf, ""))
+            self.region(r)?
+            self.scopes.pop()
+
+        self.cur = outer
+        Ok(i)
+    end if_op
+
+    // An optional `'label` after `loop` or `block`: its printed and its stored form.
+    private label(*self) -> Result[(string, string), Diagnostic]
+        if self.sigil() != u8('\'') then return Ok(("", ""))
+
+        val (n, sp) = self.name(u8('\''), "a label")?
+
+        if self.labels.get(n) is Some(_) then return Err(error(sp, s"`'${n}` is defined twice"))
+
+        val stored = restore(n, self.labels)
+
+        self.labels.put(n, true)
+        Ok((n, stored))
+
+    // `loop ['l] [(%p = v, …)] [-> T] { … }`.
+    private loop_op(*self) -> Result[InstId, Diagnostic]
+        val sp = self.span()
+        val (printed, stored) = self.label()?
+        var inits = vals()
+        var params: Buf[(string, Span)] = buf()
+
+        if self.accept_punct("(")
+            loop
+                params.push(self.name(u8('%'), "a loop variable")?)
+                self.expect_punct("=")?
+                self.operand(&inits)?
+
+                if self.accept_punct(")") then break
+
+                self.expect_punct(",")?
+
+        val results = self.results()?
+
+        self.expect_punct("{")?
+
+        val outer = self.cur
+        val i = self.make(OpLoop, inits, results.view(), buf(), 1, stored)
+        val r = self.f.inst_at(i).region(0)
+        var types: Buf[TypeId] = buf()
+
+        for v in inits.ids
+            types.push(if self.is_settled(v) then self.f.type_of(v) else self.m.bool_type())
+
+        val entry = self.f.block(r, types.view(), "")
+
+        self.grow()
+
+        for k in 0..<params.len()
+            val (pn, psp) = params[k]
+            val p = self.f.block_at(entry).param(u32(k))
+
+            self.define(pn, psp, p)?
+
+            if !self.is_settled(inits.ids[k]) then self.settled[p.ix()] = false
+
+        if self.unsettled(inits) then self.pending.push((i, sp))
+
+        self.scopes.push(Scope(r, OpLoop, printed))
+        self.region(r)?
+        self.scopes.pop()
+        self.cur = outer
+        Ok(i)
+    end loop_op
+
+    // `block ['l] [-> T] { … }`.
+    private block_op(*self) -> Result[InstId, Diagnostic]
+        val (printed, stored) = self.label()?
+        val results = self.results()?
+
+        self.expect_punct("{")?
+
+        val outer = self.cur
+        val i = self.make(OpBlock, vals(), results.view(), buf(), 1, stored)
+        val r = self.f.inst_at(i).region(0)
+
+        self.f.block(r, [], "")
+        self.scopes.push(Scope(r, OpBlock, printed))
+        self.region(r)?
+        self.scopes.pop()
+        self.cur = outer
+        Ok(i)
+
+    // `break ['l] [vals]` or `continue ['l] [vals]`: without a label, to the innermost region it may
+    // leave.
+    private jump(*self, is_break: bool, sp: Span) -> Result[InstId, Diagnostic]
+        val word = if is_break then "break" else "continue"
+        var label = ""
+        var lsp = sp
+
+        if self.same_line() && self.sigil() == u8('\'')
+            val (n, at) = self.name(u8('\''), "a label")?
+
+            label = n
+            lsp = at
+
+        var k = self.scopes.len()
+        var target: Option[RegionId] = None
+
+        while k > 0 && target is None
+            k -= 1
+
+            val s = self.scopes[k]
+            val fits = s.op == OpLoop || (is_break && s.op == OpBlock)
+
+            if fits && (label == "" || s.label == label) then target = Some(s.region)
+
+        val r = target match
+            Some(x) -> x
+            None ->
+                if label != "" then return Err(error(lsp, s"no enclosing ${if is_break then "loop or block" else "loop"} is labelled `'${label}`"))
+
+                return Err(error(sp, s"`${word}` outside any ${if is_break then "loop or block" else "loop"}"))
+
+        val vs = self.rest_of_line()?
+
+        Ok(self.make(if is_break then OpBreak(r) else OpContinue(r), vs, [], buf(), 0, ""))
+    end jump
+
+    // `switch %v, ^default [k: ^b, …]`.
+    private switch_op(*self) -> Result[InstId, Diagnostic]
+        var vs = vals()
+        var ts: Buf[Target] = buf()
+        var cases: Buf[(string, Span)] = buf()
+
+        self.operand(&vs)?
+        self.expect_punct(",")?
+        ts.push(self.target()?)
+        self.expect_punct("[")?
+
+        if !self.accept_punct("]")
+            loop
+                val csp = self.span()
+
+                self.tok() match
+                    TkNum(x) -> cases.push((x, csp))
+                    _ -> return Err(self.fail("a case's value"))
+
+                self.pos += 1
+                self.expect_punct(":")?
+                ts.push(self.target()?)
+
+                if self.accept_punct("]") then break
+
+                self.expect_punct(",")?
+
+        for _ in 0..<cases.len()
+            vs.ids.push(UNSET)
+
+        val i = self.make(OpSwitch, vs, [], ts, 0, "")
+        val at = usize(self.f.inst_at(i).args_at)
+
+        for k in 0..<cases.len()
+            val (text, csp) = cases[k]
+
+            self.later_cases.push(LaterCase(at + 1 + k, at, text, csp))
+
+        Ok(i)
+    end switch_op
+
+    // Any other operation, by its name in `ops`: the longest dotted prefix that names one, then a
+    // float environment for a float operation.
+    private generic(*self, w: string, sp: Span) -> Result[InstId, Diagnostic]
+        var cut = w.len
+        var found: Option[Op] = None
+
+        loop
+            found = self.ops.get(w[0..<cut])
+
+            if found is Some(_) || cut == 0 then break
+
+            cut -= 1
+
+            while cut > 0 && w.bytes[cut] != u8('.')
+                cut -= 1
+
+        var op = found match
+            Some(o) -> o
+            None -> return Err(error(sp, s"no operation is named `${w}`"))
+
+        val env = self.environment(w, cut, sp)?
+        var vs = vals()
+
+        op = op match
+            OpFBin(k, _) -> OpFBin(k, env)
+            OpFUn(k, _) -> OpFUn(k, env)
+            OpFma(_) -> OpFma(env)
+            OpFCmp(p, _) -> OpFCmp(p, env)
+            OpFExt(_, _) -> OpFExt(self.ty_then_comma()?, env)
+            OpFTrunc(_, _) -> OpFTrunc(self.ty_then_comma()?, env)
+            OpFToI(s, mode, _, _) -> OpFToI(s, mode, self.ty_then_comma()?, env)
+            OpIToF(s, _, _) -> OpIToF(s, self.ty_then_comma()?, env)
+            OpExt(s, _) -> OpExt(s, self.ty_then_comma()?)
+            OpTrunc(mode, _) -> OpTrunc(mode, self.ty_then_comma()?)
+            OpBitcast(_) -> OpBitcast(self.ty_then_comma()?)
+            OpPtrFromExposed(_) -> OpPtrFromExposed(self.ty_then_comma()?)
+            OpLoad(_, _, vol) ->
+                val t = self.ty_then_comma()?
+
+                self.operands(&vs)?
+                OpLoad(t, self.align()?, vol)
+            OpStore(_, vol) ->
+                self.operands(&vs)?
+                OpStore(self.align()?, vol)
+            OpAlloca(_) ->
+                self.operands(&vs)?
+                OpAlloca(self.align()?)
+            OpCopy(_, overlap) ->
+                self.operands(&vs)?
+                OpCopy(self.align()?, overlap)
+            OpFill(_) ->
+                self.operands(&vs)?
+                OpFill(self.align()?)
+            OpAddr(_) ->
+                val (n, nsp) = self.name(u8('$'), "a slot")?
+
+                self.slots.get(n) match
+                    Some(s) -> OpAddr(s)
+                    None -> return Err(error(nsp, s"no slot is named `$${n}`"))
+            o -> o
+
+        val has_operands = op match
+            OpLoad(_, _, _) -> false
+            OpStore(_, _) -> false
+            OpAlloca(_) -> false
+            OpCopy(_, _) -> false
+            OpFill(_) -> false
+            OpAddr(_) -> false
+            _ -> true
+
+        if has_operands then self.operands(&vs)?
+
+        self.arity(op, w, vs, sp)?
+
+        Ok(self.make_typed(op, vs, sp))
+    end generic
+
+    private ty_then_comma(*self) -> Result[TypeId, Diagnostic]
+        val t = self.ty()?
+
+        self.expect_punct(",")?
+        Ok(t)
+
+    // `, align A`.
+    private align(*self) -> Result[u32, Diagnostic]
+        self.expect_punct(",")?
+        self.expect_word("align")?
+        self.small("an alignment")
+
+    // The float environment in `w` after its first `cut` bytes: `.round.observe|ignore` and then
+    // assumption flags. Only a float operation may have one.
+    private environment(self, w: string, cut: usize, sp: Span) -> Result[FpEnv, Diagnostic]
+        var env = fp_default()
+
+        if cut == w.len then return Ok(env)
+
+        val base = w[0..<cut]
+
+        self.ops.get(base) match
+            Some(OpFBin(_, _)) -> ()
+            Some(OpFUn(_, _)) -> ()
+            Some(OpFma(_)) -> ()
+            Some(OpFCmp(_, _)) -> ()
+            Some(OpFExt(_, _)) -> ()
+            Some(OpFTrunc(_, _)) -> ()
+            Some(OpFToI(_, _, _, _)) -> ()
+            Some(OpIToF(_, _, _)) -> ()
+            _ -> return Err(error(sp, s"no operation is named `${w}`"))
+
+        var segs: Buf[string] = buf()
+        var from = cut + 1
+
+        for k in cut + 1..w.len
+            if k == w.len || w.bytes[k] == u8('.')
+                segs.push(w[from..<k])
+                from = k + 1
+
+        var k: usize = 0
+
+        for r in [RnNearestEven, RnTowardZero, RnUp, RnDown, RnNearestAway, RnDynamic]
+            if k < segs.len() && round_name(r) == segs[k]
+                env.round = r
+                k += 1
+
+                if k < segs.len() && (segs[k] == "observe" || segs[k] == "ignore")
+                    env.observe = segs[k] == "observe"
+                    k += 1
+                else
+                    return Err(error(sp, s"`${base}.${round_name(r)}` must say `observe` or `ignore`"))
+
+        while k < segs.len()
+            var bit = 7
+
+            for j in 0..<7
+                if FP_FLAG_NAMES[j] == segs[k] then bit = j
+
+            if bit == 7 then return Err(error(sp, s"`${segs[k]}` is not a rounding mode or a float assumption"))
+
+            env.flags = env.flags | (u8(1) << u8(bit))
+            k += 1
+
+        Ok(env)
+    end environment
+
+    // -- the end of a function -------------------------------------------------------------------
+
+    // Fills in what was used before it was defined, then the types that waited for it.
+    private resolve(*self) -> Result[unit, Diagnostic]
+        for l in self.later_values
+            self.values.get(l.name) match
+                Some(v) -> self.f.operands[l.at] = v
+                None -> return Err(error(l.span, s"no value is named `%${l.name}`"))
+
+        for l in self.later_blocks
+            self.blocks.get(l.name) match
+                Some(b) ->
+                    var s = self.f.succs[l.at]
+
+                    s.block = b
+                    self.f.succs[l.at] = s
+                None -> return Err(error(l.span, s"no block is named `^${l.name}`"))
+
+        var done: Buf[bool] = buf()
+
+        for _ in 0..<self.pending.len()
+            done.push(false)
+
+        var progress = true
+
+        while progress
+            progress = false
+
+            for k in 0..<self.pending.len()
+                if done[k] then continue
+
+                val (i, _) = self.pending[k]
+                val args = self.f.args(i)
+                var ts: Buf[TypeId] = buf()
+                var ready = true
+
+                for v in args
+                    if !self.settled[v.ix()] then ready = false
+
+                    ts.push(self.f.type_of(v))
+
+                if !ready then continue
+
+                val n = self.f.inst_at(i)
+
+                if n.op == OpLoop
+                    val entry = self.f.region_at(n.region(0)).entry()
+
+                    for j in 0..<ts.len()
+                        self.set_type(self.f.block_at(entry).param(u32(j)), ts[j])
+                else
+                    val rs = result_types(self.m, n.op, ts.view())
+
+                    for j in 0..<n.nresults
+                        self.set_type(n.result(j), rs[usize(j)])
+
+                done[k] = true
+                progress = true
+
+        for k in 0..<self.pending.len()
+            if !done[k]
+                val (_, sp) = self.pending[k]
+
+                return Err(error(sp, "the types this operation's results follow from depend on those results"))
+
+        for c in self.later_cases
+            val t = self.f.type_of(self.f.operands[c.sel])
+            val k = self.literal(t, c.text, c.span)?
+
+            self.f.operands[c.at] = self.f.constant(k, t)
+
+        Ok(())
+    end resolve
+end Parser
+
+// Every generic operation's name, mapped to the operation with placeholders where the text supplies
+// a type, alignment, slot or environment.
+private op_table() -> Map[string, Op]
+    var t: Map[string, Op] = map()
+    val any = TypeId(0)
+    val env = fp_default()
+    var modes: Buf[Ovf] = buf()
+
+    modes.push(OvWrap)
+
+    for s in [SgS, SgU, SgSU]
+        modes.push(OvTrap(s))
+        modes.push(OvPoison(s))
+        modes.push(OvFlag(s))
+
+    for mode in modes
+        for k in [ArAdd, ArSub, ArMul]
+            t.put(s"${arith_name(k)}.${ovf_name(mode)}", OpArith(k, mode))
+
+        t.put(s"neg.${ovf_name(mode)}", OpNeg(mode))
+        t.put(s"abs.${ovf_name(mode)}", OpAbs(mode))
+
+    for k in [DvDivS, DvDivU, DvRemS, DvRemU]
+        t.put(s"${div_name(k)}.trap", OpDiv(k, DmTrap))
+        t.put(s"${div_name(k)}.poison", OpDiv(k, DmPoison))
+
+    for k in [BwAnd, BwOr, BwXor]
+        t.put(bitwise_name(k), OpBit(k))
+
+    t.put("not", OpNot)
+
+    for k in [ShShl, ShShrS, ShShrU]
+        t.put(s"${shift_name(k)}.mod", OpShift(k, AmMod))
+        t.put(s"${shift_name(k)}.poison", OpShift(k, AmPoison))
+
+    for k in [CtClz, CtCtz, CtPopcnt, CtBswap, CtBitrev, CtRotl, CtRotr]
+        t.put(count_name(k), OpCount(k))
+
+    for k in [MmMinS, MmMinU, MmMaxS, MmMaxU]
+        t.put(min_max_name(k), OpMinMax(k))
+
+    for c in [CcEq, CcNe, CcSlt, CcSle, CcSgt, CcSge, CcUlt, CcUle, CcUgt, CcUge]
+        t.put(s"cmp.${cc_name(c)}", OpCmp(c))
+
+    t.put("select", OpSelect)
+    t.put("freeze", OpFreeze)
+    t.put("ext.s", OpExt(true, any))
+    t.put("ext.u", OpExt(false, any))
+
+    for mode in [TrWrap, TrPoisonS, TrPoisonU]
+        t.put(s"trunc.${trunc_name(mode)}", OpTrunc(mode, any))
+
+    for k in [FbAdd, FbSub, FbMul, FbDiv, FbRem, FbMin, FbMax, FbMinNum, FbMaxNum]
+        t.put(fbin_name(k), OpFBin(k, env))
+
+    for k in [FuNeg, FuAbs, FuSqrt]
+        t.put(fun_name(k), OpFUn(k, env))
+
+    t.put("fma", OpFma(env))
+
+    for p in [FpOeq, FpOne, FpOlt, FpOle, FpOgt, FpOge, FpOrd, FpUeq, FpUne, FpUlt, FpUle, FpUgt, FpUge, FpUno]
+        t.put(s"fcmp.${fpred_name(p)}", OpFCmp(p, env))
+
+    t.put("fext", OpFExt(any, env))
+    t.put("ftrunc", OpFTrunc(any, env))
+
+    for signed in [true, false]
+        val sg = if signed then "s" else "u"
+
+        for mode in [FiSat, FiTrap, FiPoison]
+            t.put(s"ftoi.${sg}.${ftoi_mode_name(mode)}", OpFToI(signed, mode, any, env))
+
+        t.put(s"itof.${sg}", OpIToF(signed, any, env))
+
+    t.put("bitcast", OpBitcast(any))
+    t.put("ptr.add", OpPtrAdd(false))
+    t.put("ptr.add.inbounds", OpPtrAdd(true))
+    t.put("ptr.addr", OpPtrAddr)
+    t.put("ptr.expose", OpPtrExpose)
+    t.put("ptr.from_exposed", OpPtrFromExposed(any))
+    t.put("ptr.with_addr", OpPtrWithAddr)
+    t.put("load", OpLoad(any, 0, false))
+    t.put("load.volatile", OpLoad(any, 0, true))
+    t.put("store", OpStore(0, false))
+    t.put("store.volatile", OpStore(0, true))
+    t.put("addr", OpAddr(SlotId(0)))
+    t.put("alloca", OpAlloca(0))
+    t.put("copy", OpCopy(0, false))
+    t.put("copy.overlap", OpCopy(0, true))
+    t.put("fill", OpFill(0))
+    t
+end op_table
+
+// Module text as `print_module` writes it, for a target whose pointers are `ptr_bits` wide; or the
+// first error, with where it is.
+parse_module(text: string, ptr_bits: u32) -> Result[&Module, Diagnostic]
+    val toks = lex(text)?
+    val m = new_module(ptr_bits)
+    var p = Parser(toks, 0, m, op_table(), map(), map(), new_function("", SigId(0), LkInternal, []), BlockId(0), map(), map(), map(), map(),
+        buf(), buf(), buf(), buf(), buf(), buf())
+
+    p.module()?
+    Ok(m)
+end parse_module
