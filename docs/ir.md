@@ -533,11 +533,29 @@ numbers of threads, write identical object bytes, and a test checks it.
   it, and a value or block it names is resolved once the whole function has been read.
 - A float operation's environment is written `.<round>.<exceptions>` then its assumptions and
   permissions; either half of the default `rne ignore` may be left out, and the printer writes both
-  halves or neither.
+  halves or neither. Every dot is followed by one of those words, so `fadd.` and `fadd.nnan..ninf`
+  are refused for their empty part.
 - A `break` or `continue` without a label goes to the innermost enclosing region it may leave. The
   printer writes a label whenever the region has one, and numbers an unnamed region (`'0`) only when
   a jump that is not to the innermost one reaches it.
 - A location follows its operation (`#12:7`); code with no source location has no `#`.
+- **Lines.** Each top-level item (`global`, `decl`, `func`), slot, block label and statement starts
+  its own line. The rest of a line belongs to the thing that starts it: `ret`, `yield`, `break` and
+  `continue` take their operands, a jump its label, and an operation its location only from their own
+  line, so a second statement on the line would be read as one of those (`ret %a %b = …`). Only a
+  comment and a closing `}` may follow a statement on its line. Spaces, tabs and carriage returns
+  are otherwise interchangeable, and the printer writes four spaces per depth.
+- **Decimal numbers.** No decimal number of two digits or more starts with `0` — a literal, a
+  type's width (`i8`, never `i08`), an address space (`ptr(0)`, never `ptr(00)`), a lane count, an
+  alignment, a slot's size, a switch case, a location's line and column, the version. C reads `010`
+  as eight, so a text that reads it as ten would mislead, and a canonical form needs no second
+  spelling. `0`, `-0` and `0.5` are single zeros; the digits after `0x` may have leading zeros (a
+  float's bits are written with every digit), and so may an exponent (`1e05`).
+- **Integer literals** are decimal at any width (`i128 340282366920938463463374607431768211455`) or
+  `0x` hex, and a literal of `iN` ranges from the signed minimum −2ᴺ⁻¹ to the unsigned maximum
+  2ᴺ − 1: a constant has no signedness, so `i8 255`, `i8 -1` and `i8 0xff` are one constant. The
+  printer writes decimal up to 64 bits, negative when the top bit is set (`i8 -1`), `i1` as `0` or
+  `1`, and hex above 64 bits, where decimal would be long and hard to check against the bits.
 - A `func` and a `decl` write the same attributes after the signature, each only when it is not the
   default: linkage, `effects(…)`, then `file "name"`. A declaration's file says where the front end
   saw it (a header), so a round trip keeps it as it keeps a definition's.
