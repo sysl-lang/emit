@@ -49,9 +49,8 @@ front end (cmit, later sysl, …)
   poison — chosen per instruction, never implied.
 - **MIR** ([`mir.md`](mir.md)): the same function with virtual registers, then physical ones; target instructions; stack
   slots; register-class constraints. One representation from selection to encoding.
-- **No high-level IR to start with.** Structured control flow, aggregates and loops are a possible
-  later layer above the IR (for WebAssembly or GPU targets); adding it later costs nothing the
-  two-level design depends on.
+- **No high-level IR above the IR.** Aggregates stay memory layouts; structured control flow is in
+  the IR itself (below), not in a layer of its own.
 
 **Decided (user, 2026-12-06): structured control flow is in the IR from the start.** A function body
 may hold structured regions (`if`, `loop`, `block` with exits) beside plain blocks; a front end that
@@ -141,10 +140,16 @@ Tools worth building, in roughly this order:
 ## Roadmap
 
 1. IR data model, textual form (printer and parser), verifier.
-2. The reference interpreter; cmit lowers C to the IR, and the corpus runs in the interpreter.
-3. Pass manager, dominators, liveness; `mem2reg`, constant folding, DCE, CFG simplification, SCCP,
-   GVN.
-4. Legalisation, MIR, selection, the SSA-based allocator, the frame, encoding, Mach-O: the first
-   native target ([`mir.md`](mir.md), [`aarch64.md`](aarch64.md)).
+2. **The thin slice, end to end, before any optimisation**: one small C file through cmit, the
+   verifier, the interpreter, legalisation, selection, allocation, the frame, encoding and a Mach-O
+   object, linked and run natively. It holds a loop with block arguments, a struct passed by value
+   to a function in a *separately compiled* object (clang's, and the other way round), a checked
+   integer operation, a trap with its source location, and one odd width (`i13` arithmetic, an
+   `i65` carry) so host-width assumptions show up while the code is small. Each stage is only as
+   wide as the slice needs.
+3. Widen every stage: the whole IR in the interpreter, the C corpus through cmit, the full AArch64
+   selection table and calling convention ([`mir.md`](mir.md), [`aarch64.md`](aarch64.md)).
+4. Pass manager, dominators, liveness; `mem2reg`, constant folding, DCE, CFG simplification, SCCP,
+   GVN — each checked against the interpreter (`interpreter.md § What a comparison checks`).
 5. The second, very different target.
 6. Better allocation, scheduling, inlining, loop passes; ELF; debug information; LTO.

@@ -8,11 +8,36 @@ Everything here is **proposed**.
 ## What it is for
 
 - **The specification, executable.** Where the interpreter and `ir.md` disagree, one has a bug.
-- **Testing passes.** A function is run before and after a pass on the same inputs; the results,
-  the output and the trap or UB report must agree, or the pass may only have refined a UB run.
+- **Testing passes.** A function is run before and after a pass on the same inputs, and the two
+  runs are compared by the rules below.
 - **Testing targets.** Legalised IR runs in the interpreter too (`mir.md § Legalisation`), and native
   code from the AArch64 back end is compared with it.
 - **Running C.** cmit's corpus runs here before EMIT has any back end.
+
+## What a comparison checks
+
+A pass is correct when the transformed program **refines** the source: every outcome it can have is
+an outcome the source could have had. Equality is the special case for runs with no choices in them.
+
+- **An outcome** is the observable trace — output written, calls to host functions with their
+  arguments, `volatile` accesses — followed by how the run ended: results, a trap of a given kind at
+  a given location, or undefined behaviour. A step or recursion limit is not an outcome; a run that
+  hits one is *inconclusive* and is reported as such, never as a pass or a failure.
+- **A defined, deterministic run** (no `freeze` of poison, one thread) must give exactly the same
+  outcome before and after. A trap must keep its kind and the trace before it.
+- **A source run that reaches undefined behaviour** permits any outcome from that point on; the
+  transformed run must still match the trace up to it.
+- **Choices** — a `freeze` of poison, a `ptr.from_exposed` with several candidates, a thread
+  schedule — make a set of outcomes. A seeded run is one sample of the set, and a sample of the
+  transformed program must be *allowed* by the source, not equal to the source's sample under the
+  same seed. For small cases the interpreter **enumerates** the choices (every value of an `i1`–`i8`
+  freeze, every candidate allocation) and checks set inclusion directly: merging two freezes into one
+  passes (it removes outcomes), splitting one freeze into two fails (it adds them).
+
+Two executions of one `freeze` operation choose independently; the uses of one result all see the
+same choice. So a pass may merge two `freeze` operations, or hoist a loop-invariant one out of a loop (the
+iterations then share one choice, which removes outcomes), but may never duplicate one or sink it
+into a loop.
 
 ## Values
 

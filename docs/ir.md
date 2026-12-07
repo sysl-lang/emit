@@ -148,9 +148,12 @@ Each operation has an effect set drawn from:
 | `sync` | an atomic, a fence, or a `volatile` access: ordered with other threads or devices |
 | `fpenv` | reads or writes the floating-point environment (a float op in `observe` mode) |
 | `control` | transfers control (terminators, calls that may not return, `if`/`loop`/`block`) |
+| `exposes` | changes or reads the set of exposed allocations (`ptr.expose`, `ptr.from_exposed`) |
 
 An operation with the empty set is **pure**: it may be moved, merged, speculated or deleted when its
-result is unused. Operations with effects keep their relative order within a block — the block's
+result is unused. `freeze` is pure with one restriction: it may be merged or hoisted but never
+duplicated, rematerialised, or sunk where it would run more often, because each execution makes a
+choice of its own (see Poison and freeze). Operations with effects keep their relative order within a block — the block's
 *effect skeleton* — and pure operations are placed only by their data dependences; the textual order
 of pure operations has no meaning beyond dominance. (This is the split that e-graph optimisation,
 Cranelift-style, needs.)
@@ -250,10 +253,17 @@ none. Allocations are globals, stack slots, `alloca` results, and memory a funct
 | `ptr.add %p, %off` | address + offset (signed, any integer width), provenance kept |
 | `ptr.add.inbounds %p, %off` | the same, but poison if the result leaves the allocation (one past the end is in bounds) |
 | `ptr.addr %p` | the address as an integer of the pointer's width; provenance is dropped and *not* exposed |
-| `ptr.expose %p` | the address as an integer; the allocation becomes **exposed** |
+| `ptr.expose %p` | the address as an integer; the allocation becomes **exposed**. Effect `exposes` (below) |
 | `ptr.from_exposed %a` | a pointer with the address `%a` and the provenance of whichever exposed allocation makes the program defined, if any (the C `(T*)int` cast) |
 | `ptr.with_addr %p, %a` | the address `%a` with `%p`'s provenance |
 | `cmp.eq` … `cmp.uge` on pointers | compare addresses only; provenance never affects the result |
+
+Exposure is state, not a value: deleting a `ptr.expose` because its integer result is unused would
+shrink the set a later `ptr.from_exposed` may choose from, and could turn a defined program into an
+undefined one (the address can be recovered from an integer computed independently). So both
+operations carry the `exposes` effect and keep their order with each other and with calls; a
+`ptr.expose` is deleted only when no `ptr.from_exposed` and no call that may perform one can follow
+it while the allocation lives. An exposed allocation stays exposed until it dies.
 
 `null` has no provenance. Integer arithmetic never creates provenance; only `ptr.from_exposed` and
 `ptr.with_addr` turn an integer into a usable pointer, so an optimiser can tell exactly which
@@ -283,7 +293,7 @@ front end states the classes (C's type-based rules become classes); EMIT never i
 func @f() -> i32 {
     slot $tmp : %pair
     slot $buf : 64 align 16
-^entry:
+
     %p = addr $tmp
     ...
 ```
@@ -360,6 +370,23 @@ sig %s = (i32, ptr, byval %pair, ...) -> sret %pair  cc c
 - integer parameters narrower than the convention's register say how to widen: `i8 zext`, `i16 sext`
   — the C convention's own rule, stated once in the signature.
 
+**Tail calls.** There are two kinds, and they never blur:
+
+- A `call` followed by `ret` of its results is an ordinary call. The back end *may* turn it into a
+  jump when the target's convention allows; nothing depends on it.
+- `tail call` is a **promise**: the caller's frame is gone before the callee runs, so unbounded
+  mutual recursion through tail calls runs in constant stack. The back end checks it against the
+  target's lowered description of both signatures — argument locations, stack arguments, hidden
+  result pointers, widening, callee-saved registers. If the callee's stack arguments do not fit in
+  the caller's incoming argument area, the conventions differ, or a `byval` or `sret` would need
+  storage in the frame being discarded, compilation fails with an error at the `tail call`'s
+  location naming the argument or the convention that prevents it. It is never silently compiled as
+  a call and a return.
+
+A `tail call` forwards the caller's own `sret` destination, if it has one, as the callee's. A `byval`
+argument whose source is in the caller's frame is copied into the outgoing area before the frame is
+released. `cc fast` is designed so that a `tail call` between two `fast` functions always succeeds.
+
 ### Control flow
 
 Terminators end every plain block:
@@ -370,7 +397,7 @@ Terminators end every plain block:
 | `br.if %c, ^t(…), ^f(…)` | two-way branch on an `i1` |
 | `switch %v, ^default(…) [0: ^a(…), 7: ^b(…)]` | multi-way branch |
 | `ret %v, …` | return |
-| `tail call …` | call and return its result |
+| `tail call …` | a **guaranteed** tail call: the callee replaces the caller's frame and returns to the caller's caller (below) |
 | `trap` | trap, always |
 | `unreachable` | undefined behaviour if reached |
 
@@ -465,7 +492,15 @@ An operation is a fixed-size record — opcode, flags (mode, effects, environmen
 function's operand pool, a range of results, its child regions, its location. A value records its
 definition (block parameter, operation result, or constant) and its type. Use lists are computed on
 demand into dense arrays. A function owns all of its arenas, so functions are independent: they can
-be compiled on separate threads, and a function's IR hashes to a cache key.
+be compiled on separate threads.
+
+A function's **cache key** cannot be its arenas' bytes alone: an index such as a `TypeId` means
+nothing outside the module that numbered it. The key hashes the function's operations with every
+module entity they reach replaced by that entity's *contents* (types, layouts, constants,
+signatures, the names and attributes of globals and callees), plus the target, its features and
+ABI, the options that affect code, and EMIT's own version. Output is independent of the order in
+which functions are compiled: two builds that compile them in different orders, or on different
+numbers of threads, write identical object bytes, and a test checks it.
 
 ## Text form
 

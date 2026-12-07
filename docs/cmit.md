@@ -82,10 +82,36 @@ cmit keeps C's structure where C has it:
 |---|---|
 | `if`/`else`, `?:` | `if` regions (with results for `?:`) |
 | `&&`, `\|\|` | `if` regions yielding `i1` |
-| `while`, `for`, `do … while` | a `loop` region; `continue` goes to the step and test, `break` leaves the loop |
+| `while`, `for`, `do … while` | a `loop` region holding a `block` region for the body; the canonical forms are below |
 | `switch` | a `block` region whose body is plain blocks: a `switch` terminator to one block per case, fall-through as a branch to the next, `break` as a `break` out of the region |
 | `return` | `ret` |
 | `goto`, labels | the function is lowered as **plain blocks throughout**: no regions at all |
+
+The IR's `continue` goes to the loop's head, but C's `continue` must still run a `for`'s step and a
+`do`'s test. So the C body sits in a `block` region of its own, `'body`. A C `continue` is a `break`
+out of `'body`, which reaches the step and the test; a C `break` is a `break` out of the loop:
+
+```
+for (init; test; step) body         do body while (test);        while (test) body
+
+init                                loop 'L {                    loop 'L {
+loop 'L {                               block 'body { body }         %t = test
+    %t = test                           %t = test                    if !%t { break 'L }
+    if !%t { break 'L }                 if %t { continue 'L }        block 'body { body }
+    block 'body { body }                break 'L                     continue 'L
+    step                            }                            }
+    continue 'L
+}
+```
+
+(`!%t` stands for the comparison with zero that C's test is.) A `switch` inside a loop is a `block`
+region inside `'body`: a C `break` in the switch leaves the switch's region, and a C `continue` in
+it is `break 'body`, which passes out through the switch on its way. The labels are always
+explicit, so nesting never changes which region a jump reaches. A test of each form runs the same
+trace before and after `flatten`, with the switch-in-loop case among them.
+
+Locals live in stack slots (above), so these loops carry no block arguments when cmit makes them;
+`mem2reg` adds the loop-carried values later, and its tests check them on every exit.
 
 A `goto` may jump into and out of loops, which no region may do, so a function that holds one is
 lowered as a flat control-flow graph; EMIT's `structurize` can rebuild regions from it where the
@@ -119,7 +145,11 @@ graph is reducible. Every other function keeps its regions.
 
 ## Open
 
-1. Strict aliasing: alias classes from C's effective-type rules (`ir.md § Memory`), or none (as
-   `-fno-strict-aliasing`) until EMIT's alias analysis wants them.
+1. Strict aliasing. **Proposed: cmit emits no alias classes at first** (as `-fno-strict-aliasing`).
+   Classes say two accesses *never* alias, so getting one wrong miscompiles silently, and C's
+   effective-type rules have to deal with character-type access, unions, `memcpy`'d objects and
+   aggregates first. The first alias tests are an overlapping `memmove` and a load that must see a
+   store made through a second pointer of another type. Classes come later, behind a flag, once
+   the interpreter can check them.
 2. Whether `-fcheck` also checks pointer arithmetic (`ptr.add.inbounds` → a bounds check), which
    needs allocation sizes at run time.

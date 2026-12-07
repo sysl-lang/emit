@@ -73,19 +73,48 @@ against clang's output.
   does nothing). Standard AAPCS64 leaves the upper bits unspecified.
 - **Stack arguments** are packed at their natural size and alignment, not in 8-byte slots
   (**Darwin**; checked: a `char`, `short`, `char` land at `sp+0`, `+2`, `+4`).
-- **Variadic arguments** — everything after the `...` — go on the stack, each in an 8-byte slot,
-  never in registers (**Darwin**; checked). `va_list` is a plain pointer into that area, so `va.arg`
-  is a load and a pointer bump.
+- **Variadic arguments** — everything after the `...` — go on the stack, never in registers
+  (**Darwin**; checked). Each takes a slot of at least 8 bytes, aligned to its own alignment when
+  that is more: `vf(1, 2, (__int128)3, 4)` puts `2` at offset 0, the `__int128` at 16 (not 8) and
+  `4` at 32 (checked). `va_list` is a plain pointer into that area, so `va.arg T` aligns the
+  pointer to `T`, loads, and bumps it.
 - **A struct passed `byval`**:
-  - a **homogeneous floating aggregate** (1–4 members of one float type, or one vector type) goes in
-    consecutive `v` registers, if enough remain (checked: a struct of four `float` arrives in
+  - a **homogeneous floating aggregate** (HFA: 1–4 members of one float type, or one vector type)
+    goes in consecutive `v` registers if enough remain (checked: a struct of four `float` arrives in
     `s0`–`s3`);
   - otherwise, 16 bytes or fewer go in one or two `x` registers;
   - otherwise the caller copies it to memory and passes a pointer.
-  If the registers run out, the whole struct goes to the stack; it is never split between the two.
+
+  An aggregate is never split between registers and the stack. **The classifier keeps state**, one
+  counter per register bank, and an HFA that does not fit in the `v` registers left goes to the stack
+  *and closes the `v` bank*: every later float argument goes to the stack too. Checked: after seven
+  `double`s, a two-`float` HFA lands at `[sp]` and the `double` after it at `[sp+8]`, though `v7` was
+  free. The integer bank is untouched by that: after eight `double`s, an HFA goes to `[sp]` while
+  the next `int` still goes in `w0` (checked). The same rule closes the `x` bank: after seven `long`s,
+  a 16-byte struct goes to `[sp]` and the `long` after it to `[sp+16]`, leaving `x7` unused
+  (checked).
 - **A struct returned `sret`**: an HFA in `v0`–`v3`; 16 bytes or fewer in `x0`/`x1`; otherwise the
   caller passes the destination in `x8` (checked).
 - **Callee-saved**: `x19`–`x28`, `x29`, `x30`, and the low halves of `v8`–`v15`.
+
+**Tested against clang, both directions.** The convention's test table is a set of signatures, each
+compiled as a caller by EMIT with the callee by clang, and as a callee by EMIT with the caller by
+clang, linked, and run. The callee checks every argument and returns a value derived from all of
+them. The table centres on where the classifier changes state:
+- register exhaustion in each bank: an HFA that finds too few `v` registers, the floats after it,
+  and a 16-byte aggregate that finds one `x` register left;
+- mixed aggregates (an `int` with a `float`, which is not an HFA);
+- a large result through `x8`;
+- signed and unsigned narrow arguments and returns;
+- a by-value struct passed to and from a callback;
+- variadic arguments that need padding (`__int128`, a 16-byte-aligned struct);
+- packed stack arguments of mixed sizes.
+
+**Tail calls** jump with `b` (or `br` for an indirect callee) after the epilogue has restored the
+callee-saved registers and `x29`/`x30`, and with the callee's stack arguments written into the
+caller's incoming area. That area belongs to the caller's caller, so it is the limit: a callee
+needing more stack-argument space than the caller received cannot be tail-called under `cc c`.
+`cc fast` reserves a fixed incoming area, so that every `fast`-to-`fast` tail call fits.
 
 `cc fast` (EMIT's own) is the same at first, and is where EMIT may later pass more in registers,
 return several values in registers, and drop the narrow-argument widening.

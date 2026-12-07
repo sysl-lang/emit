@@ -80,7 +80,12 @@ Selection turns legal IR into MIR on virtual registers.
   they follow the calling convention and need the whole function's context.
 
 After selection, a MIR function has no poison and no `freeze`: a register always holds some value, so
-`freeze` becomes a plain use of its operand.
+`freeze` becomes a plain use of its operand. That is sound only if **an operation in a `poison` mode
+is selected to code that cannot trap**: where the IR lets a program continue past a poison result,
+the machine must too. On AArch64 `sdiv`/`udiv` never trap, so `div.s.poison` is one instruction; on a
+target whose divide traps (x86's `idiv`), the rule for `div.*.poison` must guard the divisor. Every
+target's rule set is tested with a poison-mode divide by zero whose result is unused, and one whose
+result is frozen and printed.
 
 **Proposed:** rules as data, BURS-style cost covering per tree, proof as the target's quality
 measure. **Open:** whether selection later moves to e-graph extraction over the whole function,
@@ -120,6 +125,16 @@ implicit defs and uses (a flags register, a link register), its effects (the IR'
 registers as defs, and a **clobber mask** — the set of physical registers the convention says the
 callee may change. Moving arguments into place is ordinary copies before the call.
 
+**The convention is one classifier.** For each signature, the target computes a **boundary
+description** once: for every parameter and result, its physical registers, stack offsets, hidden
+pointer, and widening; plus the clobber set and the size of the stack argument area. Function entry,
+direct calls, indirect calls, returns and tail calls are all lowered from that one description, so
+the caller's and the callee's view of a signature cannot disagree. A `tail call` (`ir.md § Calls`)
+is checked against the caller's and callee's descriptions before any MIR is made: the callee's stack
+arguments fit in the caller's incoming area, the result locations match (an `sret` destination is
+the caller's own), and the callee-saved registers are restored before the jump. A tail call that
+fails the check is a compile error at its location.
+
 **Pseudo-instructions** every target has: `copy`, `pcopy` (a parallel copy of several registers at
 once), `spill`, `reload`, `frame.setup` / `frame.destroy` (around calls that need outgoing stack
 space beyond the fixed area), `ret`, `trap`, and `kill` (a value's last use, for liveness).
@@ -144,8 +159,28 @@ is SSA-based, in the decoupled style of Hack, Braun and others:
 4. **Leave SSA**. Each branch's block arguments become a parallel copy on the edge, sequenced with a
    scratch register only where the copies form a cycle; critical edges are split first.
 
-Precoloured operands (call arguments, results, instructions with fixed registers) enter as
-constraints on assignment, with copies inserted where a value must be in two places.
+The chordal argument holds for one unconstrained class. A real target adds constraints, and the
+allocator makes each one explicit **before** assignment, so the greedy walk never meets a demand
+it cannot satisfy:
+
+- **Pressure is counted in register units**, not values: a value occupies the units of the register
+  it needs (an `i128` in a `gpr` pair takes two; on AArch64 `w`/`x` and `b`/`h`/`s`/`d`/`q` are views
+  of one register and take one unit). At each instruction, pressure counts the units of everything
+  live plus what its defs and early-clobbers need.
+- **Precoloured operands** (call arguments and results, fixed-register instructions) and **tied
+  operands** are isolated by copies inserted at the instruction, so the constrained value is a
+  short-lived copy and the original keeps its freedom; coalescing removes the copies that turn out
+  unnecessary.
+- **Calls clobber by unit, and partially**: on Darwin `v8`–`v15` keep only their low 64 bits across a
+  call, so a 128-bit vector live across a call is clobbered like a scratch register and must be in
+  memory or a different register; the spiller sees the call's clobber mask per unit.
+- **A cyclic parallel copy with no free register** (every register in the class live) is broken
+  through a spill slot; integer cycles of two may use three `eor`s instead.
+
+The post-allocation verifier checks unit overlap (two live values never share a unit), that no
+value whose units a call clobbers is live across it, and tied and early-clobber constraints. Tests:
+a `<4 x f32>` live across a call on Darwin must not be left in `v8`; a rotation of every argument
+register at a call with every other register live must go through the stack.
 
 The flags register (NZCV on AArch64) is not allocated. Selection only emits a flags use in the same
 block as its def, with no flags-writing instruction between; the verifier checks it, and
