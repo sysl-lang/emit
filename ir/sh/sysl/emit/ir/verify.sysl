@@ -1,0 +1,768 @@
+module sh.sysl.emit.ir
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{str_builder}
+
+// The verifier (`docs/ir.md § The verifier`): every error a module holds, each naming the function,
+// the operation and its location. A module with none is one every pass may assume well formed.
+
+// One error: the function it is in ("" for the module's own tables), the operation it is about (none
+// for a block or a slot), that operation's word and location, and what is wrong.
+struct VerifyError
+    func: string
+    inst: Option[InstId]
+    op: string
+    loc: Loc
+    message: string
+
+// `@f: add #3:5: message`, `@f: message` for an error about no one operation, and `module: message`
+// for one in the module's own tables. An operation with no source location has no `#`.
+error_text(e: VerifyError) -> string
+    if e.func == "" then return s"module: ${e.message}"
+
+    if e.op == "" then return s"@${e.func}: ${e.message}"
+
+    val at = if e.loc.line == 0 && e.loc.col == 0 then "" else s" #${e.loc.line}:${e.loc.col}"
+
+    s"@${e.func}: ${e.op}${at}: ${e.message}"
+
+// Every error in `m`, in the order of its tables and then its functions; empty when `m` is well formed.
+verify_module(m: &Module) -> Buf[VerifyError]
+    var out: Buf[VerifyError] = buf()
+
+    verify_types(m, out)
+    verify_globals(m, out)
+
+    for fi in 0..<m.funcs.len()
+        val f = m.funcs[fi]
+
+        if f.is_defined()
+            var c = Checker(m, f, out, buf(), buf(), buf(), buf(), buf())
+
+            c.run()
+
+    out
+end verify_module
+
+// The errors of `m`, one `error_text` a line; "" when there are none.
+verify_text(m: &Module) -> string
+    val es = verify_module(m)
+    var b = str_builder()
+
+    for k in 0..<es.len()
+        if k > 0 then b.push("\n")
+
+        b.push(error_text(es[k]))
+
+    b.finish()
+
+// The word an operation is written with, without its modes.
+op_word(op: Op) -> string = op match
+    OpArith(k, _) -> arith_name(k)
+    OpNeg(_) -> "neg"
+    OpAbs(_) -> "abs"
+    OpDiv(k, _) -> div_name(k)
+    OpBit(k) -> bitwise_name(k)
+    OpNot -> "not"
+    OpShift(k, _) -> shift_name(k)
+    OpCount(k) -> count_name(k)
+    OpMinMax(k) -> min_max_name(k)
+    OpCmp(_) -> "cmp"
+    OpSelect -> "select"
+    OpExt(_, _) -> "ext"
+    OpTrunc(_, _) -> "trunc"
+    OpFreeze -> "freeze"
+    OpFBin(k, _) -> fbin_name(k)
+    OpFUn(k, _) -> fun_name(k)
+    OpFma(_) -> "fma"
+    OpFCmp(_, _) -> "fcmp"
+    OpFExt(_, _) -> "fext"
+    OpFTrunc(_, _) -> "ftrunc"
+    OpFToI(_, _, _, _) -> "ftoi"
+    OpIToF(_, _, _) -> "itof"
+    OpBitcast(_) -> "bitcast"
+    OpPtrAdd(_) -> "ptr.add"
+    OpPtrAddr -> "ptr.addr"
+    OpPtrExpose -> "ptr.expose"
+    OpPtrFromExposed(_) -> "ptr.from_exposed"
+    OpPtrWithAddr -> "ptr.with_addr"
+    OpLoad(_, _, _) -> "load"
+    OpStore(_, _) -> "store"
+    OpAddr(_) -> "addr"
+    OpAlloca(_) -> "alloca"
+    OpCopy(_, _) -> "copy"
+    OpFill(_) -> "fill"
+    OpCall(_) -> "call"
+    OpCallIndirect(_) -> "call.indirect"
+    OpIf -> "if"
+    OpLoop -> "loop"
+    OpBlock -> "block"
+    OpBr -> "br"
+    OpBrIf -> "br.if"
+    OpSwitch -> "switch"
+    OpRet -> "ret"
+    OpTailCall(_) -> "tail call"
+    OpTrap -> "trap"
+    OpUnreachable -> "unreachable"
+    OpYield -> "yield"
+    OpBreak(_) -> "break"
+    OpContinue(_) -> "continue"
+end op_word
+
+private is_pow2(a: u64) -> bool = a != 0 && (a & (a - 1)) == 0
+
+// `n word` or `n words`.
+private count_of(n: usize, word: string) -> string = if n == 1 then s"1 ${word}" else s"${n} ${word}s"
+
+// The first of two messages that says anything.
+private first(a: string, b: string) -> string = if a != "" then a else b
+
+private module_error(out: Buf[VerifyError], message: string)
+    out.push(VerifyError("", None, "", Loc(0, 0, 0), message))
+
+// Integer widths in range; a vector has lanes, and they are not vectors.
+private verify_types(m: &Module, out: Buf[VerifyError])
+    for k in 0..<m.types.len()
+        m.types[k] match
+            TInt(bits) -> if bits == 0 || bits > MAX_INT_BITS then module_error(out, s"`i${bits}` is not 1 to ${MAX_INT_BITS} bits wide")
+            TVec(n, e) ->
+                if n == 0 then module_error(out, "a vector has no lanes")
+
+                if m.type_at(e) is TVec(_, _) then module_error(out, "a vector's lanes are vectors")
+            _ -> ()
+
+// Alignments are powers of two, and an initialiser is of its global's type.
+private verify_globals(m: &Module, out: Buf[VerifyError])
+    for g in m.globals
+        if !is_pow2(u64(g.align)) then module_error(out, s"`@${g.name}`: alignment ${g.align} is not a power of two")
+
+        if g.init is Some(c)
+            val ct = const_type(m.const_at(c))
+
+            if ct != g.ty then module_error(out, s"`@${g.name}`: the initialiser is `${type_text(m, ct)}`, the global `${type_text(m, g.ty)}`")
+
+// The state of checking one function.
+private struct Checker
+    m: &Module
+    f: &Function
+    out: Buf[VerifyError]
+    // Where each operation sits, or none for one in no block.
+    pos: Buf[Option[(BlockId, u32)]]
+    // The region each block is listed in, or -1.
+    home: Buf[i64]
+    // Each block's immediate dominator within its region: the entry's is itself, an unreachable
+    // block's -1.
+    idom: Buf[i64]
+    // Each block's number in its region's postorder.
+    ponum: Buf[i64]
+    // Each block's predecessors within its region.
+    preds: Buf[Buf[u32]]
+
+    run(*self)
+        self.place()
+        self.dominators()
+
+        for s in self.f.slots
+            if !is_pow2(u64(s.align)) then self.fail_block(s"slot `$${s.name}`: alignment ${s.align} is not a power of two")
+
+        for r in 0..<self.f.regions.len()
+            val reg = self.f.regions[r]
+
+            if reg.blocks.is_empty()
+                reg.parent match
+                    Some(p) -> self.fail(p, s"region ${r} has no blocks")
+                    None -> ()
+
+            for b in reg.blocks
+                self.block(b)
+    end run
+
+    // -- errors ----------------------------------------------------------------------------------
+
+    private fail(*self, i: InstId, message: string)
+        val n = self.f.inst_at(i)
+        val loc = if n.loc.ix() < self.f.locs.len() then self.f.loc_at(n.loc) else Loc(0, 0, 0)
+
+        self.out.push(VerifyError(self.f.name, Some(i), op_word(n.op), loc, message))
+
+    private fail_block(*self, message: string)
+        self.out.push(VerifyError(self.f.name, None, "", Loc(0, 0, 0), message))
+
+    // -- names in messages -----------------------------------------------------------------------
+
+    private value(self, v: ValueId) -> string
+        if v.ix() >= self.f.values.len() then return s"value ${u32(v)}"
+
+        val x = self.f.value_at(v)
+
+        if x.name != "" then return s"%${x.name}"
+
+        x.def match
+            DConst(c) -> const_text(self.m, c)
+            _ -> s"value ${u32(v)}"
+
+    private block_name(self, b: BlockId) -> string
+        val name = self.f.block_at(b).name
+
+        if name != "" then s"^${name}" else s"block ${u32(b)}"
+
+    private region_name(self, r: RegionId) -> string
+        val label = self.f.region_at(r).label
+
+        if label != "" then s"'${label}" else s"region ${u32(r)}"
+
+    private ty(self, t: TypeId) -> string = s"`${type_text(self.m, t)}`"
+
+    // -- placing operations and dominators -------------------------------------------------------
+
+    // Records where each operation sits; one listed twice would define its results twice.
+    private place(*self)
+        for _ in 0..<self.f.insts.len()
+            self.pos.push(None)
+
+        for _ in 0..<self.f.blocks.len()
+            self.home.push(-1)
+            self.idom.push(-1)
+            self.ponum.push(-1)
+            self.preds.push(buf())
+
+        for r in 0..<self.f.regions.len()
+            for b in self.f.regions[r].blocks
+                if self.home[b.ix()] < 0 then self.home[b.ix()] = i64(r)
+
+                val is = self.f.block_at(b).insts
+
+                for k in 0..<is.len()
+                    val i = is[k]
+
+                    if self.pos[i.ix()] is Some(_)
+                        self.fail(i, "appears twice, so its results are defined twice")
+                    else
+                        self.pos[i.ix()] = Some((b, u32(k)))
+    end place
+
+    // The blocks of region `r` that block `b`'s terminator may go to.
+    private targets(self, b: BlockId, r: i64) -> Buf[u32]
+        var ts: Buf[u32] = buf()
+
+        self.f.last(b) match
+            Some(i) ->
+                val n = self.f.inst_at(i)
+
+                for k in 0..<n.succ_len
+                    val t = self.f.succ(i, k).block
+
+                    if t.ix() < self.f.blocks.len() && self.home[t.ix()] == r then ts.push(u32(t))
+            None -> ()
+
+        ts
+    end targets
+
+    // Each region's dominator tree over its own blocks (Cooper, Harvey and Kennedy).
+    private dominators(*self)
+        for r in 0..<self.f.regions.len()
+            val reg = self.f.regions[r]
+
+            if !reg.blocks.is_empty() then self.dominators_of(i64(r), u32(reg.entry()))
+
+    private dominators_of(*self, r: i64, entry: u32)
+        var po: Buf[u32] = buf()
+        var stack: Buf[(u32, u32)] = buf()
+
+        self.ponum[usize(entry)] = -2
+        stack.push((entry, 0))
+
+        while !stack.is_empty()
+            val top = stack.len() - 1
+            val (b, k) = stack[top]
+            val ts = self.targets(BlockId(b), r)
+
+            if usize(k) < ts.len()
+                stack[top] = (b, k + 1)
+
+                val t = ts[usize(k)]
+
+                self.preds[usize(t)].push(b)
+
+                if self.ponum[usize(t)] == -1
+                    self.ponum[usize(t)] = -2
+                    stack.push((t, 0))
+            else
+                stack.pop()
+                self.ponum[usize(b)] = i64(po.len())
+                po.push(b)
+
+        self.idom[usize(entry)] = i64(entry)
+
+        var changed = true
+
+        while changed
+            changed = false
+
+            for j in 0..<po.len()
+                val b = po[po.len() - 1 - j]
+
+                if b != entry
+                    var new = -1i64
+
+                    for p in self.preds[usize(b)]
+                        if self.idom[usize(p)] >= 0
+                            new = if new < 0 then i64(p) else self.intersect(i64(p), new)
+
+                    if self.idom[usize(b)] != new
+                        self.idom[usize(b)] = new
+                        changed = true
+    end dominators_of
+
+    private intersect(self, a: i64, b: i64) -> i64
+        var x = a
+        var y = b
+
+        while x != y
+            while self.ponum[usize(x)] < self.ponum[usize(y)]
+                x = self.idom[usize(x)]
+
+            while self.ponum[usize(y)] < self.ponum[usize(x)]
+                y = self.idom[usize(y)]
+
+        x
+
+    // Whether block `a` dominates block `b`, both of one region. Every block dominates an unreachable one.
+    private dominates(self, a: BlockId, b: BlockId) -> bool
+        if self.idom[b.ix()] < 0 then return true
+
+        if self.idom[a.ix()] < 0 then return false
+
+        var x = i64(u32(b))
+
+        loop
+            if x == i64(u32(a)) then return true
+
+            val up = self.idom[usize(x)]
+
+            if up == x then return false
+
+            x = up
+    end dominates
+
+    // Where `v` is defined: a block and the index of its operation there, -1 for a parameter.
+    private def_point(self, v: ValueId) -> Option[(BlockId, i64)] = self.f.value_at(v).def match
+        DParam(b, _) -> Some((b, -1))
+        DResult(i, _) -> self.pos[i.ix()] match
+            Some((b, k)) -> Some((b, i64(k)))
+            None -> None
+        DConst(_) -> None
+
+    // Whether `v`'s definition dominates a use by operation `k` of block `b`. A use inside a region is
+    // a use by the operation holding it, so a value defined inside a region is not seen after it.
+    private dominated(self, v: ValueId, b: BlockId, k: u32) -> bool
+        if self.f.value_at(v).def is DConst(_) then return true
+
+        val (db, dk) = self.def_point(v) match
+            Some(d) -> d
+            None -> return false
+
+        val home = self.f.block_at(db).region
+        var ub = b
+        var uk = i64(k)
+
+        loop
+            if ub == db then return dk < uk
+
+            val ur = self.f.block_at(ub).region
+
+            if ur == home then return self.dominates(db, ub)
+
+            val holder = self.f.region_at(ur).parent match
+                Some(p) -> self.pos[p.ix()]
+                None -> None
+
+            holder match
+                Some((pb, pk)) ->
+                    ub = pb
+                    uk = i64(pk)
+                None -> return false
+    end dominated
+
+    // Whether region `t` is `b`'s own or one holding it.
+    private encloses(self, t: RegionId, b: BlockId) -> bool
+        var r = self.f.block_at(b).region
+
+        loop
+            if r == t then return true
+
+            val holder = self.f.region_at(r).parent match
+                Some(p) -> self.pos[p.ix()]
+                None -> None
+
+            holder match
+                Some((pb, _)) -> r = self.f.block_at(pb).region
+                None -> return false
+
+    // -- blocks and operations -------------------------------------------------------------------
+
+    private block(*self, b: BlockId)
+        val is = self.f.block_at(b).insts
+
+        if is.is_empty() then return self.fail_block(s"${self.block_name(b)} is empty")
+
+        for k in 0..<is.len()
+            val i = is[k]
+            val term = is_terminator(self.f.inst_at(i).op)
+
+            if term && k + 1 < is.len() then self.fail(i, s"is a terminator in the middle of ${self.block_name(b)}")
+
+            if !term && k + 1 == is.len() then self.fail(i, s"ends ${self.block_name(b)} but is not a terminator")
+
+            self.inst(b, u32(k), i)
+
+    private inst(*self, b: BlockId, k: u32, i: InstId)
+        val n = self.f.inst_at(i)
+        val a = self.f.args(i)
+
+        if n.loc.ix() >= self.f.locs.len() then self.fail(i, "has no location")
+
+        // Operands, including the arguments it passes to its targets.
+        var known = true
+
+        for s in 0..<n.succ_len
+            if !self.uses(i, b, k, self.f.succ_args(self.f.succ(i, s))) then known = false
+
+        if !self.uses(i, b, k, a) then return
+
+        var ts: Buf[TypeId] = buf()
+
+        for v in a
+            ts.push(self.f.type_of(v))
+
+        val want = operand_count(n.op)
+
+        if want >= 0 && i64(n.args_len) != i64(want)
+            return self.fail(i, s"takes ${count_of(usize(want), "operand")}, not ${n.args_len}")
+
+        val rule = self.rule(n.op, ts.view())
+
+        if rule != "" then self.fail(i, rule)
+
+        if !is_structured(n.op)
+            val rs = result_types(self.m, n.op, ts.view())
+            var got: Buf[TypeId] = buf()
+
+            for r in 0..<n.nresults
+                got.push(self.f.type_of(n.result(r)))
+
+            self.agree(i, "gives", "result", got.view(), rs.view(), s"`${op_word(n.op)}`", false)
+
+        if n.succ_len > 0 && !(n.op is OpBr || n.op is OpBrIf || n.op is OpSwitch) then self.fail(i, "has targets but is not a branch")
+
+        self.specific(b, i, a, ts.view(), known)
+    end inst
+
+    // Checks each of `vs` names a value whose definition dominates its use; false if one names none.
+    private uses(*self, i: InstId, b: BlockId, k: u32, vs: []const ValueId) -> bool
+        var ok = true
+
+        for v in vs
+            if v.ix() >= self.f.values.len()
+                self.fail(i, s"uses value ${u32(v)}, which does not exist")
+                ok = false
+            else if !self.dominated(v, b, k)
+                self.fail(i, s"the definition of ${self.value(v)} does not dominate this use")
+
+        ok
+
+    // `got` against `want`, in number and type: `i` `verb`s `noun`s where `whom` wants others.
+    private agree(*self, i: InstId, verb: string, noun: string, got: []const TypeId, want: []const TypeId, whom: string, at_least: bool)
+        if got.len != want.len && !(at_least && got.len > want.len)
+            val wants = if at_least then s"at least ${want.len}" else s"${want.len}"
+
+            return self.fail(i, s"${verb} ${count_of(got.len, noun)} where ${whom} wants ${wants}")
+
+        for k in 0..<want.len
+            if got[k] != want[k] then self.fail(i, s"${noun} ${k} is ${self.ty(got[k])} where ${whom} wants ${self.ty(want[k])}")
+
+    private types_of(self, vs: []const ValueId) -> Buf[TypeId]
+        var ts: Buf[TypeId] = buf()
+
+        for v in vs
+            ts.push(self.f.type_of(v))
+
+        ts
+
+    private params_of(self, b: BlockId) -> Buf[TypeId]
+        val blk = self.f.block_at(b)
+        var ts: Buf[TypeId] = buf()
+
+        for k in 0..<blk.nparams
+            ts.push(self.f.type_of(blk.param(k)))
+
+        ts
+
+    private results_of(self, i: InstId) -> Buf[TypeId]
+        val n = self.f.inst_at(i)
+        var ts: Buf[TypeId] = buf()
+
+        for k in 0..<n.nresults
+            ts.push(self.f.type_of(n.result(k)))
+
+        ts
+
+    // What only some operations owe: calls their signatures, branches their targets, structured
+    // operations their regions, region terminators their regions, memory operations their alignment.
+    private specific(*self, b: BlockId, i: InstId, a: []const ValueId, ts: []const TypeId, known: bool)
+        val n = self.f.inst_at(i)
+
+        n.op match
+            OpCall(callee) -> self.call(i, callee, ts, false)
+            OpTailCall(callee) -> self.call(i, callee, ts, true)
+            OpCallIndirect(s) ->
+                if ts.len > 0 then self.agree(i, "passes", "argument", ts[1..<ts.len], self.m.sig_at(s).params.view(),
+                    s"`${sig_text(self.m, s)}`", self.m.sig_at(s).variadic)
+            OpIf ->
+                if n.nregions == 0 || n.nregions > 2 then self.fail(i, s"has ${count_of(usize(n.nregions), "region")}; an `if` has one or two")
+
+                if n.nresults > 0 && n.nregions == 1 then self.fail(i, "has results but no `else`")
+
+                self.no_entry_params(i)
+            OpLoop ->
+                if n.nregions != 1 then return self.fail(i, s"has ${count_of(usize(n.nregions), "region")}; a `loop` has one")
+
+                val r = self.f.region_at(n.region(0))
+
+                if !r.blocks.is_empty()
+                    self.agree(i, "passes", "initial value", ts, self.params_of(r.entry()).view(), "the loop's entry", false)
+            OpBlock ->
+                if n.nregions != 1 then self.fail(i, s"has ${count_of(usize(n.nregions), "region")}; a `block` has one")
+
+                self.no_entry_params(i)
+            OpBr -> self.branch(b, i, 1, known)
+            OpBrIf -> self.branch(b, i, 2, known)
+            OpSwitch ->
+                self.branch(b, i, n.args_len, known)
+
+                for k in 1..<a.len
+                    if !(self.f.value_at(a[k]).def is DConst(_)) then self.fail(i, s"case ${k} is not a constant")
+            OpRet -> self.agree(i, "returns", "value", ts, self.m.sig_at(self.f.sig).results.view(), "the signature", false)
+            OpYield ->
+                self.f.region_at(self.f.block_at(b).region).parent match
+                    Some(p) -> self.agree(i, "yields", "value", ts, self.results_of(p).view(), s"the `${op_word(self.f.inst_at(p).op)}`", false)
+                    None -> self.fail(i, "is outside any region")
+            OpBreak(t) ->
+                if self.target_of(b, i, t, false)
+                    val p = self.f.region_at(t).parent.unwrap()
+
+                    self.agree(i, "passes", "value", ts, self.results_of(p).view(), s"the `${op_word(self.f.inst_at(p).op)}`", false)
+            OpContinue(t) ->
+                if self.target_of(b, i, t, true)
+                    self.agree(i, "passes", "value", ts, self.params_of(self.f.region_at(t).entry()).view(), "the loop's entry", false)
+            OpLoad(_, align, _) -> self.align(i, align)
+            OpStore(align, _) -> self.align(i, align)
+            OpAlloca(align) -> self.align(i, align)
+            OpCopy(align, _) -> self.align(i, align)
+            OpFill(align) -> self.align(i, align)
+            OpAddr(s) -> if s.ix() >= self.f.slots.len() then self.fail(i, s"names slot ${u32(s)}, which does not exist")
+            _ -> ()
+    end specific
+
+    private align(*self, i: InstId, a: u32)
+        if !is_pow2(u64(a)) then self.fail(i, s"alignment ${a} is not a power of two")
+
+    // An `if`'s or `block`'s regions' entries take no parameters.
+    private no_entry_params(*self, i: InstId)
+        val n = self.f.inst_at(i)
+
+        for k in 0..<n.nregions
+            val r = self.f.region_at(n.region(k))
+
+            if !r.blocks.is_empty() && self.f.block_at(r.entry()).nparams > 0
+                self.fail(i, s"the entry of ${self.region_name(n.region(k))} takes parameters")
+
+    // A call's arguments against its callee's signature; a tail call's callee also returns the caller's results.
+    private call(*self, i: InstId, callee: FuncId, ts: []const TypeId, tail: bool)
+        if callee.ix() >= self.m.funcs.len() then return self.fail(i, s"calls function ${u32(callee)}, which does not exist")
+
+        val g = self.m.func_at(callee)
+        val s = self.m.sig_at(g.sig)
+
+        self.agree(i, "passes", "argument", ts, s.params.view(), s"`@${g.name}`", s.variadic)
+
+        if tail && s.results != self.m.sig_at(self.f.sig).results
+            self.fail(i, s"`@${g.name}` returns `${results_list(self.m, s.results)}` and the caller `${results_list(self.m, self.m.sig_at(self.f.sig).results)}`")
+
+    // A branch's `count` targets: each in its own region, none an entry, each passed its parameters.
+    private branch(*self, b: BlockId, i: InstId, count: u32, known: bool)
+        val n = self.f.inst_at(i)
+
+        if n.succ_len != count then return self.fail(i, s"has ${count_of(usize(n.succ_len), "target")}, not ${count}")
+
+        for k in 0..<n.succ_len
+            val s = self.f.succ(i, k)
+            val t = s.block
+
+            if t.ix() >= self.f.blocks.len()
+                self.fail(i, s"branches to block ${u32(t)}, which does not exist")
+            else
+                val tb = self.f.block_at(t)
+
+                if tb.region != self.f.block_at(b).region
+                    self.fail(i, s"branches to ${self.block_name(t)}, outside its region")
+                else if self.f.region_at(tb.region).entry() == t
+                    self.fail(i, s"branches to ${self.block_name(t)}, the entry of its region")
+
+                if known
+                    val got = self.types_of(self.f.succ_args(s))
+
+                    self.agree(i, "passes", "argument", got.view(), self.params_of(t).view(), self.block_name(t), false)
+    end branch
+
+    // Whether `t`, the region a `break` (or `continue`) names, encloses it and is a `loop` or `block`'s
+    // (a `loop`'s for `continue`); says why not.
+    private target_of(*self, b: BlockId, i: InstId, t: RegionId, is_continue: bool) -> bool
+        val word = if is_continue then "continue" else "break"
+
+        if t.ix() >= self.f.regions.len() || !self.encloses(t, b)
+            self.fail(i, s"names ${if t.ix() < self.f.regions.len() then self.region_name(t) else s"region ${u32(t)}"}, which does not enclose it")
+            return false
+
+        val op = self.f.region_at(t).parent match
+            Some(p) -> self.f.inst_at(p).op
+            None ->
+                self.fail(i, "names the function's body; `${word}` leaves a loop or block")
+                return false
+
+        val ok = if is_continue then op is OpLoop else op is OpLoop || op is OpBlock
+
+        if !ok
+            val wants = if is_continue then "goes to a `loop`" else "leaves a `loop` or `block`"
+
+            self.fail(i, s"names ${self.region_name(t)}, an `${op_word(op)}`'s region; `${word}` ${wants}")
+
+        ok
+    end target_of
+
+    // -- the operand rule ------------------------------------------------------------------------
+
+    private elem(self, t: TypeId) -> TypeId = self.m.type_at(t) match
+        TVec(_, e) -> e
+        _ -> t
+
+    private lanes(self, t: TypeId) -> u32 = self.m.type_at(t) match
+        TVec(n, _) -> n
+        _ -> 1
+
+    private is_int(self, t: TypeId) -> bool = self.m.type_at(self.elem(t)) is TInt(_)
+    private is_float(self, t: TypeId) -> bool = self.m.type_at(self.elem(t)) is TFloat(_)
+    private is_ptr(self, t: TypeId) -> bool = self.m.type_at(self.elem(t)) is TPtr(_)
+
+    // The width of `t` in bits.
+    private width(self, t: TypeId) -> u64 = self.m.type_at(t) match
+        TInt(n) -> u64(n)
+        TFloat(f) -> u64(float_bits(f))
+        TPtr(_) -> u64(self.m.ptr_bits)
+        TVec(n, e) -> u64(n) * self.width(e)
+
+    private need(self, ts: []const TypeId, k: usize, ok: bool, what: string) -> string =
+        if ok then "" else s"operand ${k} is ${self.ty(ts[k])}, not ${what}"
+
+    private need_int(self, ts: []const TypeId, k: usize) -> string = self.need(ts, k, self.is_int(ts[k]), "an integer")
+    private need_float(self, ts: []const TypeId, k: usize) -> string = self.need(ts, k, self.is_float(ts[k]), "a float")
+    private need_ptr(self, ts: []const TypeId, k: usize) -> string = self.need(ts, k, self.is_ptr(ts[k]), "a pointer")
+
+    private need_scalar_int(self, ts: []const TypeId, k: usize) -> string =
+        self.need(ts, k, self.m.type_at(ts[k]) is TInt(_), "an integer")
+
+    private need_scalar_ptr(self, ts: []const TypeId, k: usize) -> string =
+        self.need(ts, k, self.m.type_at(ts[k]) is TPtr(_), "a pointer")
+
+    private need_type(self, ts: []const TypeId, k: usize, want: TypeId) -> string =
+        self.need(ts, k, ts[k] == want, self.ty(want))
+
+    // Every operand after the first of the first's type.
+    private same(self, ts: []const TypeId) -> string
+        for k in 1..<ts.len
+            if ts[k] != ts[0] then return s"operand ${k} is ${self.ty(ts[k])}, not ${self.ty(ts[0])} like operand 0"
+
+        ""
+
+    private same_lanes(self, a: TypeId, b: TypeId) -> string =
+        if self.lanes(a) == self.lanes(b) then "" else s"${self.ty(a)} and ${self.ty(b)} have different lane counts"
+
+    // A conversion from `from` to `to`, which must be of the kind `is_kind` names and `wider` (or
+    // narrower) lane by lane.
+    private resize(self, from: TypeId, to: TypeId, kind_ok: bool, kind: string, wider: bool) -> string
+        if !kind_ok then return s"the target ${self.ty(to)} is not ${kind}"
+
+        val lanes = self.same_lanes(from, to)
+
+        if lanes != "" then return lanes
+
+        val a = self.width(self.elem(from))
+        val b = self.width(self.elem(to))
+
+        if wider && b <= a then return s"${self.ty(from)} to ${self.ty(to)} does not widen"
+
+        if !wider && b >= a then return s"${self.ty(from)} to ${self.ty(to)} does not narrow"
+
+        ""
+    end resize
+
+    private retype(self, from: TypeId, to: TypeId, kind_ok: bool, kind: string) -> string =
+        if kind_ok then self.same_lanes(from, to) else s"the target ${self.ty(to)} is not ${kind}"
+
+    // What is wrong with `op`'s operands, of types `ts` (as many as `operand_count` asks), or "".
+    private rule(self, op: Op, ts: []const TypeId) -> string = op match
+        OpArith(_, _) -> first(self.need_int(ts, 0), self.same(ts))
+        OpNeg(_) -> self.need_int(ts, 0)
+        OpAbs(_) -> self.need_int(ts, 0)
+        OpDiv(_, _) -> first(self.need_int(ts, 0), self.same(ts))
+        OpBit(_) -> first(self.need_int(ts, 0), self.same(ts))
+        OpNot -> self.need_int(ts, 0)
+        OpShift(_, _) -> first(self.need_int(ts, 0), self.same(ts))
+        OpCount(k) ->
+            if !self.is_int(ts[0]) then self.need_int(ts, 0)
+            else if k == CtBswap && self.width(self.elem(ts[0])) % 8 != 0 then s"`bswap` needs a multiple of 8 bits, not ${self.ty(ts[0])}"
+            else self.same(ts)
+        OpMinMax(_) -> first(self.need_int(ts, 0), self.same(ts))
+        OpCmp(_) -> first(self.need(ts, 0, self.is_int(ts[0]) || self.is_ptr(ts[0]), "an integer or pointer"), self.same(ts))
+        OpSelect -> first(self.need_type(ts, 2, ts[1]), self.need_type(ts, 0, shaped(self.m, ts[1], self.m.bool_type())))
+        OpExt(_, to) -> first(self.need_int(ts, 0), self.resize(ts[0], to, self.is_int(to), "an integer", true))
+        OpTrunc(_, to) -> first(self.need_int(ts, 0), self.resize(ts[0], to, self.is_int(to), "an integer", false))
+        OpFBin(_, _) -> first(self.need_float(ts, 0), self.same(ts))
+        OpFUn(_, _) -> self.need_float(ts, 0)
+        OpFma(_) -> first(self.need_float(ts, 0), self.same(ts))
+        OpFCmp(_, _) -> first(self.need_float(ts, 0), self.same(ts))
+        OpFExt(to, _) -> first(self.need_float(ts, 0), self.resize(ts[0], to, self.is_float(to), "a float", true))
+        OpFTrunc(to, _) -> first(self.need_float(ts, 0), self.resize(ts[0], to, self.is_float(to), "a float", false))
+        OpFToI(_, _, to, _) -> first(self.need_float(ts, 0), self.retype(ts[0], to, self.is_int(to), "an integer"))
+        OpIToF(_, to, _) -> first(self.need_int(ts, 0), self.retype(ts[0], to, self.is_float(to), "a float"))
+        OpBitcast(to) ->
+            if self.width(ts[0]) == self.width(to) then ""
+            else s"${self.ty(ts[0])} is ${self.width(ts[0])} bits and ${self.ty(to)} ${self.width(to)}"
+        OpPtrAdd(_) -> first(self.need_ptr(ts, 0), first(self.need_int(ts, 1), self.same_lanes(ts[0], ts[1])))
+        OpPtrAddr -> self.need_ptr(ts, 0)
+        OpPtrExpose -> self.need_ptr(ts, 0)
+        OpPtrFromExposed(to) -> first(self.need_int(ts, 0), self.retype(ts[0], to, self.is_ptr(to), "a pointer"))
+        OpPtrWithAddr -> first(self.need_ptr(ts, 0), first(self.need_int(ts, 1), self.same_lanes(ts[0], ts[1])))
+        OpLoad(_, _, _) -> self.need_scalar_ptr(ts, 0)
+        OpStore(_, _) -> self.need_scalar_ptr(ts, 1)
+        OpAlloca(_) -> self.need_scalar_int(ts, 0)
+        OpCopy(_, _) -> first(self.need_scalar_ptr(ts, 0), first(self.need_scalar_ptr(ts, 1), self.need_scalar_int(ts, 2)))
+        OpFill(_) -> first(self.need_scalar_ptr(ts, 0), first(self.need_type(ts, 1, self.m.int(8)), self.need_scalar_int(ts, 2)))
+        OpCallIndirect(_) -> if ts.len == 0 then "has no function pointer" else self.need_scalar_ptr(ts, 0)
+        OpIf -> self.need_type(ts, 0, self.m.bool_type())
+        OpBrIf -> self.need_type(ts, 0, self.m.bool_type())
+        OpSwitch -> if ts.len == 0 then "has no selector" else first(self.need_scalar_int(ts, 0), self.same(ts))
+        _ -> ""
+    end rule
+end Checker
+
+// `t, u` for a list of types.
+private results_list(m: &Module, ts: Buf[TypeId]) -> string
+    var b = str_builder()
+
+    for k in 0..<ts.len()
+        if k > 0 then b.push(", ")
+
+        b.push(type_text(m, ts[k]))
+
+    b.finish()
