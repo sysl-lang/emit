@@ -538,6 +538,19 @@ numbers of threads, write identical object bytes, and a test checks it.
   printer writes a label whenever the region has one, and numbers an unnamed region (`'0`) only when
   a jump that is not to the innermost one reaches it.
 - A location follows its operation (`#12:7`); code with no source location has no `#`.
+- A `func` and a `decl` write the same attributes after the signature, each only when it is not the
+  default: linkage, `effects(…)`, then `file "name"`. A declaration's file says where the front end
+  saw it (a header), so a round trip keeps it as it keeps a definition's.
+- **Float literals.** A finite `f32` or `f64` is written in decimal, as the fewest digits that read
+  back to the same bits (`0.1`, `-1.5`, `16777216`). Where it is strictly shorter, the printer writes
+  the exponent form `d.ddde<N>`: one digit before the point, the rest after it (no point when there is
+  one digit), a lowercase `e`, a `-` only for a negative exponent, and no `+` or leading zero in it.
+  So `1e3`, `1e-3`, `5e-324`, `1.7976931348623157e308`, but `100` and `0.01`, where the two tie. Without
+  an exponent the ends of a format would be hundreds of digits long, and writing them as bits instead
+  would make the most-checked constants the least readable. The reader takes any decimal spelling
+  (`1E+3`, `1000.0`, `0.1e4`) and rounds it correctly. An infinity or NaN, and every `f16`, `bf16` and
+  `f128` (which have no decimal reader), is written as its bits in hex with every digit
+  (`f32 0x7fc00000`); a finite `f32` or `f64` may be written as its bits too, and prints back in decimal.
 
 A binary form, for caching and for handing IR between processes, carries the same version.
 
