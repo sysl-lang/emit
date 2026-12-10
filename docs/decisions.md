@@ -1,0 +1,690 @@
+# EMIT — design decisions
+
+This is the log of the design decisions Claude made for EMIT under the user's delegation of
+2026-12-10: *"make decisions based on your vast knowledge of code generation, and new ideas and
+approaches and how it can be improved. the goal is a modern codegen framework that incorporates new
+and better ideas, while avoid some of the mistakes of the past, and improves on llvm at the basic
+design level. record the decisions for future review"*. It is written for the user's review.
+
+Each entry names the question, the decision, the alternatives and why they lost, and the prior art
+behind it. A deferred decision still fixes the design's **shape** wherever that shape affects
+something built earlier, and names the trigger that brings it back. The spec pages mark each one
+`**Decided (Claude, 2026-12-10, D<n>):**`. Decisions the user made are marked `Decided (user, …)` on
+the pages and are not in this log.
+
+A decision is never edited away. One that is overturned later gets a new entry that **supersedes**
+it, and the old entry stays, with a line pointing to the new one.
+
+D1–D5 were made by the director before this log was opened and are recorded here first. The rest are
+ordered by spec page (`design.md`, `ir.md`, `mir.md`, `aarch64.md`, `cmit.md`, `interpreter.md`),
+then by section.
+
+---
+
+## D1. What is a NaN result's sign and payload?
+*2026-12-10 · `ir.md` § Floating point; `interpreter.md` § What a comparison checks*
+
+**Decision:** Unspecified. Each execution of an arithmetic float operation whose result is a NaN gives
+*some* quiet NaN, sign included. Operations that only move or change the sign bit (`fneg`, `fabs`,
+`bitcast`, `select`, loads and stores) are not arithmetic: they keep a NaN's payload exactly. The
+interpreter treats an arithmetic NaN result as a choice, as it treats a `freeze` of poison: canonical
+by default, any quiet NaN under `--nan=random`, and a choice in set-inclusion comparisons.
+**Alternatives:** *Propagate the first NaN operand's payload* (x86 and AArch64 behaviour) — makes
+`fadd`, `fmul` and `fma` non-commutative, and costs RISC-V (which always gives its canonical NaN) an
+extra instruction per operation. *Always canonical* — costs x86 and AArch64 a fix-up per operation
+(AArch64 has `FPCR.DN`, but setting it is a global mode change). *LLVM's old reading*, where a NaN
+result's bits were silently assumed in folding while the LangRef said nothing — the source of
+long-running constant-folding disagreements, finally written down as "unspecified" in 2023.
+**Why:** WebAssembly made exactly this choice (non-deterministic NaN bits, with sign and payload
+preservation for the bit operations) and it is the only rule that every target can meet at zero cost
+and that keeps the algebra (commutativity, CSE of float operations) sound.
+
+## D2. What do `fmin`, `fmax`, `fminnum` and `fmaxnum` mean?
+*2026-12-10 · `ir.md` § Floating point*
+
+**Decision:** `fmin`/`fmax` are IEEE 754-2019 `minimum`/`maximum` (a NaN operand gives NaN);
+`fminnum`/`fmaxnum` are `minimumNumber`/`maximumNumber` (a NaN operand is ignored unless both are
+NaN). All four order −0 below +0, so each is commutative.
+**Alternatives:** *IEEE 754-2008 `minNum`/`maxNum`* — not associative when a signalling NaN is
+involved and unspecified on signed zeros; IEEE 754-2019 deleted them for those reasons. *C's
+`fmin`* — the 2008 semantics, with the same faults. *LLVM's history*: `llvm.minnum` was defined as
+2008 `minNum`, then `minimum`/`maximum` were added (2018), then `minimumnum` (2024), leaving three
+families with different signed-zero rules.
+**Why:** the 2019 operations are the ones with clean algebra (associative, commutative, a total order
+on zeros). AArch64's `fmin`/`fmax` are `minimum`/`maximum` exactly, and its `fminnm`/`fmaxnm` agree
+with `minimumNumber`/`maximumNumber` on every input but a signalling NaN, which the selection rule
+quiets first.
+Getting this right in the first spec avoids LLVM's decade of additions.
+
+## D3. Which operations are commutative?
+*2026-12-10 · `ir.md` § Operations*
+
+**Decision:** The set in the descriptor list is confirmed: `add` and `mul` in every overflow mode,
+`and`/`or`/`xor`, the integer `min`/`max`, `cmp.eq`/`cmp.ne`, `fadd`, `fmul`, the four float min/max
+operations, `fma` in its factors, and `fcmp` with a symmetric predicate. Mirrored comparisons are
+separate rewrite rules.
+**Alternatives:** *Treat `cmp.slt` as commutative with predicate swap* (LLVM's `swapOperands`) — it
+makes "commutative" mean "commutative after a change of opcode", which the rule engine and the solver
+would each have to special-case. *Exclude float operations* — required only if NaN payloads are
+pinned, which D1 rejects.
+**Why:** commutativity is a property the descriptor states and the rule engine uses for canonical
+operand order (Cranelift's and MLIR's `Commutative` trait). Keeping it literal ("swap the first two
+operands, same operation, same results and effects") keeps it provable.
+
+## D4. How is a level expressed in sysl?
+*2026-12-10 · `design.md` § What EMIT takes from MLIR; `mir.md` § Overview*
+
+**Decision:** A level is a **type parameter** of the shared skeleton: `Func[L]` over a level trait
+that supplies the operation type, its descriptor, the operand kinds and the verifier rules. The IR
+is `Func[Ir]`; AArch64's MIR is `Func[A64]`, and each target owns its own operation type.
+**Alternatives:** *A variant of one operation enum* holding the IR's operations and every target's
+— every match over operations sees every target's opcodes, a target cannot be added without editing
+the shared enum, and an IR function can hold an AArch64 instruction until the verifier says no. *A
+level tag checked at run time* (MLIR's dialect registry) — dispatch cost on every operation query,
+and a whole class of errors moved from compile time to the verifier.
+**Why:** the IR and each target's MIR are separated statically; code over the skeleton is
+monomorphised, so a descriptor query folds with no dispatch; and a target is a self-contained sysl
+module. This is MLIR's one-container idea without MLIR's open, dynamically typed operation storage.
+
+## D5. When do graph regions arrive?
+*2026-12-10 · `design.md` § What EMIT takes from MLIR*
+
+**Decision:** With the first e-graph work, not before.
+**Alternatives:** *Now, as an unused region kind* — an untested kind that every region walker must
+nonetheless handle, whose rules would be guessed before a client exists.
+**Why:** MLIR's graph regions were specified ahead of most uses and their dominance rules remain a
+corner few passes handle correctly. The region-kind machinery is already general (`ir.md` §
+Operations), so adding a kind later costs a descriptor entry and the verifier rule for it.
+**Revisit when:** the e-graph mid-end is started (and D7 does not add a second client).
+
+## D6. Is the "what LLVM gets wrong" table a commitment?
+*2026-12-10 · `design.md` § What LLVM gets wrong*
+
+**Decision:** Yes. Every row of the table is a design commitment, and each is realised in a section
+of `ir.md`, `mir.md` or `aarch64.md`. A change that would undo a row needs a superseding entry here.
+**Alternatives:** *A list of aspirations, decided row by row later* — leaves the spec pages without
+a fixed reference point; every row has since been specified in detail anyway.
+**Why:** the rows are the reason EMIT exists. Naming them as commitments makes the landing review's
+question ("does this change re-introduce an LLVM mistake?") answerable.
+
+## D7. Does the IR become a region-based dataflow form (RVSDG)?
+*2026-12-10 · `design.md` § The shape; `ir.md` § Control flow*
+
+**Decision:** No — not as the IR's form. The IR keeps an **effect skeleton** (effectful operations
+ordered within a block, pure operations placed by data dependence) with structured regions. Explicit
+state, where an optimisation wants it, is a **derived analysis**: a memory-dependence view (state
+edges partitioned by the effect classes and, later, alias classes) built on demand and discarded,
+never stored in the IR. `loop` does not gain explicit state operands.
+**Alternatives:** *RVSDG as the IR* (Reissmann et al., TOPLAS 2020; the `jlm` compiler) — makes
+many optimisations local, but every pass must thread state values through every region, irreducible
+control flow must be converted before entry, and construction and destruction add two passes to
+every compile. jlm's published results show the optimisation benefit but at compile times far from
+a production budget. *Memory SSA stored in the IR* (LLVM's MemorySSA is an analysis, kept beside the
+IR for good reason: stored, it must be updated by every pass).
+**Why:** Cranelift's aegraph mid-end gets the e-graph benefits from exactly this skeleton split, with
+no state threading. The effect classes were chosen so a stricter form can still be added without
+changing any operation's meaning.
+**Revisit when:** the e-graph mid-end exists and a measured optimisation (store-to-load forwarding
+across loops, loop-invariant memory motion) cannot be done with the skeleton plus the derived view.
+
+## D8. Which target comes second?
+*2026-12-10 · `design.md` § Targets*
+
+**Decision:** Bitty8, as proposed.
+**Alternatives:** *RV32 or RV64* — easy, but so close to AArch64 in shape (load/store, 32 registers,
+no flags) that it would test little the first target did not. *x86-64* — commercially important,
+but its difficulties (two-address forms, flags everywhere, variable-length encoding) are well
+understood and test the framework less than width does.
+**Why:** an 8-bit machine with 16-bit pointers and few registers exercises every place EMIT claims
+small targets are first-class (`design.md` § What LLVM gets wrong): expansion of every width,
+16-bit `int`, register pressure as the normal case, and in-order scheduling. Its emulator exists, so
+tests run.
+
+## D9. The float set, fixed vectors, and aggregates only in memory
+*2026-12-10 · `ir.md` § Types*
+
+**Decision:** Confirmed: `f16`, `bf16`, `f32`, `f64`, `f128` as value types; fixed-length vectors;
+structs and arrays only as memory layouts, never as SSA values.
+**Alternatives:** *First-class aggregates* (LLVM's `insertvalue`/`extractvalue`, struct-typed loads
+and stores) — a struct-typed load is a known source of poor code (it is split late, after the
+optimiser has given up on it), and every pass must handle aggregate values it rarely sees. Cranelift
+and Wasm both work without them. *An open set of float formats* (MLIR's `f8E4M3…` family) — adds
+types the interpreter and every target must soften before any target uses them.
+**Why:** a value is something that fits a register or a register tuple; an aggregate is memory with
+a layout. The ABI is where aggregates cross a call, and EMIT owns the ABI (`ir.md` § Calls).
+**Revisit when:** an 8-bit float format (machine-learning targets) is needed; it joins the set by a
+spec change, as `bf16` did.
+
+## D10. `f80`, and other non-IEEE-binary long doubles
+*2026-12-10 · `ir.md` § Types*
+
+**Decision:** Not now. When an x86 target arrives, `f80` joins the float set as the x87 extended
+format (64-bit significand with explicit integer bit), legal only where x87 exists and softened
+elsewhere; its layout size and alignment come from the data layout (10 bytes of value, 16 in memory
+on x86-64). PowerPC's double-double is **never** a float type: a front end that needs it uses a
+library over pairs of `f64`.
+**Alternatives:** *Add `f80` now* — no target, no test. *Model `long double` as an opaque
+target-defined type* — then constant folding and the interpreter cannot handle it. *LLVM's
+`ppc_fp128`* — not an IEEE format, so it breaks every identity the folder relies on; LLVM has carried
+special cases for it for twenty years.
+**Revisit when:** an x86 or x86-64 target is started.
+
+## D11. Scalable vectors (SVE, RVV)
+*2026-12-10 · `ir.md` § Types, § Vectors*
+
+**Decision:** Not now; the shape is fixed. A scalable vector `<vscale × n × T>` is a **separate type
+kind**, not a fixed vector with a flag. It has no static size: it may not be a layout member, a
+global, a slot's static type or an operand of `layout.size`, and a query for its static size is a
+type error rather than a "possibly scalable" quantity. Its operations are the fixed ones plus an
+explicit active vector length operand (`%evl`) beside the mask, so RVV's `vsetvl` and SVE's
+`whilelt` predicates are both lowering choices of the same IR. It reaches memory only through
+`vec.load`/`vec.store` with a length.
+**Alternatives:** *LLVM's design* — scalable vectors share `VectorType` with fixed ones and every
+size query returns a `TypeSize` that may be scalable; years of crashes and silent wrong sizes came
+from code that called `getFixedValue()` on it. The explicit-length (VP) intrinsics were added years
+later as a second vocabulary. *Only fixed vectors, with a vector-length-agnostic loop lowering in the
+target* — forfeits SVE/RVV's main benefit (one binary for every vector length).
+**Why:** making "no static size" a type distinction means the compiler, not review, finds every
+place that assumed one. Apple's cores have no SVE outside streaming mode, so nothing earlier depends
+on this.
+**Revisit when:** a target with SVE or the RISC-V V extension is started.
+
+## D12. Values, and how far constant expressions go
+*2026-12-10 · `ir.md` § Values*
+
+**Decision:** The list of values is confirmed. A constant expression is a **relocation form** and
+nothing else: `ptr.add(@g, k)` with a constant integer `k`, usable anywhere a constant is; and, in a
+global's initialiser only, an address difference `ptr.diff(@a, @b) + k` written into an integer of a
+width the object format can relocate (Mach-O `SUBTRACTOR`, ELF PC-relative forms). Arithmetic,
+comparisons, casts and division never appear in a constant expression; a front end folds them first
+or computes them in code.
+**Alternatives:** *LLVM's `ConstantExpr`* — any operation as a constant, including ones that trap
+(`udiv` by zero) or cannot be relocated; LLVM spent releases 15–19 removing most of them because
+they could not be materialised, hid undefined behaviour in constants, and complicated every pass that
+walks operands. *Only address-plus-offset* — leaves C's `&a - &b` in static data and switch tables
+of label differences (relative jump tables) inexpressible.
+**Why:** the rule is "a constant is what the object file can express", so every constant can be
+emitted, and the interpreter's constants are values, never deferred computations.
+
+## D13. Poison granularity in memory, and what uninitialised memory is
+*2026-12-10 · `ir.md` § Poison and freeze*
+
+**Decision:** Poison is tracked **per byte** in memory. Memory that has not been written —
+a fresh slot, `alloca` or allocation — holds poison bytes. A scalar load of a value that touches a
+poison byte is wholly poison; a vector load is poison per lane. Two consequences are part of the
+decision:
+- **`copy` is not a sequence of integer loads and stores.** Copying padding (poison) through an
+  `i64` would poison the defined bytes beside it, and copying a pointer through an integer would drop
+  its provenance. `copy` therefore stays an operation until selection, where MIR, which has neither
+  poison nor provenance, expands small copies into register moves.
+- **A front end freezes the storage unit before a bit-field read-modify-write** (`cmit.md` § Types),
+  so setting one field of an uninitialised struct does not poison its neighbours.
+**Alternatives:** *Per bit* — eight times the interpreter's shadow memory, and it buys nothing
+unless SSA values are per-bit poison too, which would break `add` and `mul`'s semantics. *Undef
+memory* — LLVM's `undef`, whose per-use nondeterminism was the root of the miscompiles EMIT exists to
+avoid. *A byte type* (Lopes et al., "A byte type for LLVM", 2021) — the principled fix for
+`memcpy`-as-loads in LLVM, but it adds a type every pass must respect; keeping `copy` as an
+operation until MIR gets the same soundness with no new type.
+**Why:** per-byte matches C's and Rust's abstract machines (MiniRust's per-byte initialisation,
+CompCert's per-byte `Vundef`) and the freeze-for-bit-fields rule is the one Lee et al. proposed in
+"Taming Undefined Behavior in LLVM" (PLDI 2017).
+
+## D14. The undefined-behaviour list, and what is not on it
+*2026-12-10 · `ir.md` § Undefined behaviour*
+
+**Decision:** The seven items are confirmed, and the list is exhaustive. Two things are stated as
+**not** undefined:
+- **A loop that never ends is defined**: it simply does not terminate. There is no forward-progress
+  assumption.
+- **Running out of stack** ends the program abnormally, but it is not a trap in the sense that
+  optimisations must preserve: a pass may change how much stack a program uses (inlining, spilling).
+  The interpreter's step and recursion limits make such a run inconclusive, as they do today.
+**Alternatives:** *C++'s forward-progress rule* — LLVM applied it to every language, miscompiling
+Rust's and C's infinite loops until `mustprogress` was introduced (2020) to make it opt-in. A front
+end for a language with that rule can express its intent with `assume` or `unreachable`. *Stack
+overflow as a preserved trap* — would forbid inlining.
+**Why:** a closed list is what lets the interpreter check every item and the solver prove rules.
+Each item left off is one fewer way for an optimiser to surprise a front end.
+
+## D15. The vector operations
+*2026-12-10 · `ir.md` § Vectors*
+
+**Decision:** Confirmed as listed: poison per lane, `trap` modes trapping if any lane overflows,
+constant shuffle masks, and float reductions ordered (in lane order) unless the operation carries
+`reassoc`.
+**Alternatives:** *Variable shuffle masks* — those are a different operation (a table lookup, AArch64
+`tbl`), to be added as one when needed, not a generalisation of `vec.shuffle`. *Unordered float
+reductions by default* — would make a vectoriser's output differ from the scalar loop without the
+front end's permission.
+**Why:** the same rule as for every float operation: rewrites that change results need an explicit
+permission.
+
+## D16. Is a vector of `i1` a mask type of its own?
+*2026-12-10 · `ir.md` § Vectors*
+
+**Decision:** No. `<n × i1>` is the mask; how a target holds it (SVE and AVX-512 predicate
+registers, NEON's all-ones lanes, a bitmask in a general register) is a legalisation and selection
+choice. A vector whose element width is not a multiple of 8 (`<8 × i1>`, `<4 × i3>`) has **no memory
+form**: `load` and `store` refuse it, and a program stores it by `bitcast` to an integer (lane 0 the
+least significant bit) or by widening it.
+**Alternatives:** *A distinct mask type* — doubles the bitwise and select operations and forces every
+pass to convert between the two, to encode in the IR what is a register-class fact. *LLVM's rule*,
+where storing `<8 x i1>` packs bits in some back ends and bytes in others — a long-lived source of
+cross-target miscompiles.
+**Why:** the IR says what a value is; the target decides where it lives. Removing the ambiguous
+memory form costs nothing that `bitcast` does not already express.
+
+## D17. The memory model and the atomic operations
+*2026-12-10 · `ir.md` § Atomics and the memory model*
+
+**Decision:** Confirmed: C11's model with C++20's `seq_cst` repair (RC11, Lahav et al., PLDI 2017),
+the listed orderings and operations, float read-modify-writes, and runtime calls for widths with no
+lock-free sequence. The runtime calls use the `__atomic_*` generic ABI (D27), so a lock is shared
+with C code touching the same object.
+**Alternatives:** *Java's or Linux's model* — neither matches the C front end's source semantics.
+*A weaker IR model (LLVM's `unordered`)* — exists for Java's non-volatile accesses; no front end
+here needs it, and it can be added as one more ordering.
+**Why:** RC11 is the repaired, published model with proven compilation mappings to AArch64, so the
+selection rules can be checked against a known-correct mapping.
+
+## D18. `syncscope`
+*2026-12-10 · `ir.md` § Atomics and the memory model*
+
+**Decision:** Not now; the shape is fixed. A scope is an optional, printed-only-when-not-default
+word on an atomic operation or fence, from a **closed** set named by this spec (`system` by
+default); single-thread ordering is already `fence.signal`. A target that needs scopes (a GPU's
+workgroup and device) adds its words to the spec.
+**Alternatives:** *LLVM's target-defined string scopes* — an open namespace whose meaning the IR
+cannot state, the open-dialect problem in miniature.
+**Revisit when:** a GPU or other multi-scope target is started.
+
+## D19. The structured control-flow forms
+*2026-12-10 · `ir.md` § Control flow*
+
+**Decision:** Confirmed: `if`, `loop`, `block`, labels, and the rule that plain branches never cross
+a region boundary or enter an entry block.
+**Alternatives:** *Wasm's `br_table` into regions, or `loop` with an implicit back edge at its end* —
+the explicit `continue` makes the back edge a visible operation that carries its arguments, as a
+block argument does in plain blocks.
+**Why:** the three forms are what C, sysl and Wasm need, and the no-crossing rule is what makes
+`flatten` and `structurize` exact inverses on reducible code.
+
+## D20. Exceptions and unwinding
+*2026-12-10 · `ir.md` § Control flow*
+
+**Decision:** Not now; the shape is fixed so that nothing built earlier must change.
+- **Unwinding is part of the `control` effect.** A callee without `control` neither unwinds nor fails
+  to return, so no new effect class is needed and today's descriptors stay correct.
+- **A plain `call` whose callee unwinds propagates the unwind** through the caller. Unwind tables
+  are already emitted for every function (`mir.md` § The frame), so this costs nothing.
+- **A call that catches is a terminator, `call.try`**, with two successors: `^ok(results…)` and
+  `^unwind(payload…)`. Both pass values as block arguments, like every other edge; there is no
+  `landingpad` instruction and no `phi`-like special block. The unwind block's parameters are the
+  personality's payload (for Itanium-style unwinding, an exception pointer and a selector). The
+  unwind target lies in the same region, so the no-crossing rule holds; `resume %payload` continues
+  unwinding.
+- **The personality is a function attribute.**
+**Alternatives:** *LLVM's `invoke` + `landingpad`* — a landing block must start with a special
+instruction, may not be shared, and edges into it need splitting rules of their own; then Windows
+needed a second model (`catchswitch`, funclets). *Cranelift's `try_call`* (2025) is essentially this
+design, with exception payloads as block parameters, and is the model followed. *Structured `try`
+regions* — map well onto Windows funclets, and remain possible later as sugar over `call.try`.
+**Revisit when:** the first front end that unwinds (C++, or sysl if it gains unwinding) is lowered,
+or a Windows target is started (then funclets are decided).
+
+## D21. Locations on every operation, and `nowhere`
+*2026-12-10 · `ir.md` § Source locations*
+
+**Decision:** Confirmed: every operation, block and region has a location or the explicit
+`nowhere`, and an operation leaving a pass without one is a verifier error naming the pass.
+**Alternatives:** *Optional locations* (LLVM's `!dbg`) — dropped silently by passes, which is why
+LLVM's debug-info quality is policed by after-the-fact tooling (`debugify`).
+**Why:** a mandatory field makes loss a compile-time or verify-time error, not a quality metric.
+
+## D22. The text form of a fused location
+*2026-12-10 · `ir.md` § Source locations*
+
+**Decision:** `#{12:7, 14:3, "util.h":3:1 in 2}`: braces around the member locations, each in the
+ordinary location syntax, separated by commas. The set is interned, so the printer writes the members
+deduplicated and sorted (by file, line, column, then scope); the parser accepts any order. A fused set
+of one member prints as that member.
+**Alternatives:** *MLIR's `fused[...]` with metadata* — EMIT's fused locations carry no metadata, and
+`#` already marks a location, so a keyword is redundant. *Printing only the first member* — loses
+exactly what fusing exists to keep.
+**Why:** one spelling per set keeps the text canonical, and a test can compare fused locations by
+text.
+
+## D23. Variable locations for debug information
+*2026-12-10 · `ir.md` § Source locations*
+
+**Decision:** A **side table**, not operations. A function has a table of source variables (name,
+type or layout, scope) and a list of **bindings**: "from this point of the effect skeleton, variable
+3 is `%v`" (or a constant, a slot, or a short expression over values when the value was optimised
+into another form). Bindings are not operations: they have no effects, never count toward any
+heuristic, and never appear in use lists. The skeleton's value-replacement routine rewrites them, so
+a pass that replaces a value keeps its bindings without trying; a deleted value's binding is salvaged
+to an expression or marked optimised out. The text form prints a binding on its own line, `dbg var 3
+= %v`, at its position; the parser attaches it to the table.
+**Alternatives:** *Operations* (`dbg.value %v, var 3` beside the values) — exactly LLVM's
+`llvm.dbg.value` intrinsics, which made code generation differ with `-g` (instruction counts fed
+heuristics) and were dropped by passes; LLVM spent 2023–2024 replacing them with non-instruction
+"debug records" (the RemoveDIs project) to fix both. *Attach the variable to the value* — cannot
+express a variable that changes value at a point where no operation does.
+**Why:** EMIT gets the end state of LLVM's migration from the start, and gains a testable guarantee:
+a module compiled with and without debug information gives identical code bytes.
+**Revisit when:** DWARF is built (D45).
+
+## D24. The binary form's layout
+*2026-12-10 · `ir.md` § Text form*
+
+**Decision:** Built later; the shape is fixed now. A little-endian, **sectioned** file: a header
+(magic `EMIT`, the IR version, the target), a string table, the module's interning tables (types,
+layouts, constants, signatures), globals, then one **length-prefixed section per function**, each
+decodable on its own. Integers are LEB128; every reference is an index into a table, never an offset
+into the file. Bytes are deterministic: text → binary → text round-trips exactly, and two writers
+of one module write the same bytes.
+**Alternatives:** *LLVM bitcode* — the bitstream's abbreviation machinery is complex and slow to read,
+and decades of backward-compatibility readers. *A raw arena dump* — fast but neither portable across
+versions nor safe to read untrusted. *Protobuf or FlatBuffers* — a dependency and a schema language
+for a format EMIT owns.
+**Why:** per-function sections give lazy loading, parallel decoding and per-function caching
+(`ir.md` § Storage) for free; Wasm's binary format shows that sections plus LEB128 are compact and
+fast to read.
+**Revisit when:** caching or handing IR between processes is built.
+
+## D25. The pipeline, and one MIR level for every stage
+*2026-12-10 · `mir.md` § Overview*
+
+**Decision:** Confirmed: legalise, flatten, select, allocate, frame, peephole and schedule, encode,
+with one MIR level per target (D4) whose stage is recorded on the function and checked by the
+verifier.
+**Alternatives:** *Separate pre- and post-allocation representations* (LLVM's SelectionDAG then
+MachineInstr; GCC's RTL before and after reload) — a conversion boundary where information is lost.
+**Why:** one level, many stages is MLIR's progressive lowering inside one container, without a third
+representation.
+
+## D26. Legalisation as IR-to-IR, driven by a table, with EMIT's own runtime
+*2026-12-10 · `mir.md` § Legalisation*
+
+**Decision:** Confirmed, with one rule added: **widening never introduces a trap**. A vector widened
+to a register's lane count is padded with poison lanes only for operations that cannot trap; a
+`trap`-mode operation or a division is padded with a neutral value (zero, or one for a divisor), so
+a padding lane can neither trap nor make a decision on poison.
+**Alternatives:** *Legalisation on the selection DAG* (LLVM's SelectionDAG legaliser) — runs on a
+form the interpreter cannot execute, so its bugs surface only as wrong native code.
+**Why:** legalised IR stays executable, so the interpreter checks the legaliser the way it checks any
+pass. The padding rule closes a hole the poison-lane rule opened.
+
+## D27. `emitrt`'s symbol names
+*2026-12-10 · `mir.md` § Legalisation*
+
+**Decision:** Use the established names wherever a routine with the same semantics exists:
+compiler-rt/libgcc names (`__udivti3`, `__addtf3`, `__fixtfdi`) and the `__atomic_*` generic ABI.
+Where the platform's own libraries supply a routine (Darwin's compiler-rt builtins, reached through
+the `clang` driver), EMIT calls it and `emitrt` does not ship it; `emitrt` fills only what is missing.
+Routines with no counterpart (any-width division over N limbs) are `__emitrt_`-prefixed.
+**Alternatives:** *EMIT's own names throughout* — objects from EMIT and clang could not share one
+runtime, and wide atomics would use a different lock table from C's, which breaks atomicity for an
+object touched by both.
+**Why:** link compatibility is part of owning the ABI; the atomic lock-table argument makes it a
+correctness requirement, not a convenience.
+
+## D28. Selection: rules as data, cost covering per tree, proof as quality
+*2026-12-10 · `mir.md` § Selection*
+
+**Decision:** Confirmed.
+**Alternatives:** *Hand-written selectors* (LLVM's per-target `ISelDAGToDAG` C++) — unprovable and
+duplicated. *First-match ordered rules* (ISLE's priority) — cheaper to run, but makes rule order
+semantically load-bearing; BURS's dynamic programming makes the cheapest cover the answer.
+**Why:** Cranelift's ISLE plus its verification work (Crocus, VeriISLE, ASPLOS 2024) showed that
+rules as data can be proved, and found real bugs doing so.
+
+## D29. Selection by e-graph extraction over the whole function
+*2026-12-10 · `mir.md` § Selection*
+
+**Decision:** Not as the first selector. The rule format is kept extraction-ready: patterns are over
+IR operations and their descriptors, never over tree-only structure, so the same rules could later
+drive extraction.
+**Alternatives:** *Extraction now* — optimal extraction with shared subterms (DAG cost) is NP-hard,
+and the ILP-based extractors in the egg/egglog literature are far outside a compile-time budget;
+Cranelift deliberately kept ISLE lowering separate from its aegraph mid-end.
+**Revisit when:** the aegraph mid-end exists and measurement shows code lost to tree cuts at
+multi-use values.
+
+## D30. The MIR data model
+*2026-12-10 · `mir.md` § The MIR data model*
+
+**Decision:** Confirmed as written: operands by kind, descriptors per opcode, calls with clobber masks,
+one boundary description per signature, the pseudo-instructions.
+**Why:** the one-classifier rule is the heart of "EMIT owns the ABI": entry, calls, returns and tail
+calls cannot disagree because there is only one description to disagree with.
+
+## D31. SSA-based register allocation as the only allocator
+*2026-12-10 · `mir.md` § SSA in MIR, and register allocation*
+
+**Decision:** Confirmed: spill first (Braun–Hack MIN), assign on the dominator tree, coalesce by
+preference, leave SSA by parallel copies; constraints made explicit before assignment. The `-O0`
+path is copy-and-patch, later, not a second allocator.
+**Alternatives:** *Linear scan first* — almost as much code, worse results, and it needs SSA
+destroyed first. *regalloc2* (Cranelift's backtracking allocator with live-range splitting) —
+excellent results but a large, intricate code base whose behaviour is tuned rather than derived.
+*LLVM's four allocators* (fast, basic, greedy, PBQP) — the multiple-implementations problem EMIT
+avoids.
+**Why:** decoupling spilling from assignment (Hack's thesis; Braun and Hack, CC 2009) makes each
+part simple and each correct by construction.
+
+## D32. Global live-range splitting before spilling
+*2026-12-10 · `mir.md` § SSA in MIR, and register allocation*
+
+**Decision:** Not now. The spiller's next-use distances are computed globally, with loop exits
+weighted, which already places most spills outside loops. If splitting is added, it is the
+inserting of SSA copies at loop entries and exits before spilling, so it stays inside the decoupled
+design.
+**Alternatives:** *Build splitting now* — regalloc2's experience is that splitting matters, but
+it matters most for an allocator that does not spill first.
+**Revisit when:** the benchmark corpus shows spill or reload code inside loops that a loop-boundary
+split would move out, compared with `clang -O2`.
+
+## D33. The frame pass
+*2026-12-10 · `mir.md` § The frame*
+
+**Decision:** Confirmed. When a stack protector is on (D43), it overrides the size-and-alignment
+order for the objects it guards.
+
+## D34. Shrink-wrapping
+*2026-12-10 · `mir.md` § The frame; `aarch64.md` § The frame*
+
+**Decision:** Not now. When built: one save point and one restore point per function, chosen from
+the dominator and post-dominator trees (LLVM's `ShrinkWrap` shape), and a function so wrapped gets
+`__eh_frame` CFI, since compact unwind describes only frames set up at entry.
+**Alternatives:** *Per-register multi-point wrapping* (GCC's separate shrink-wrapping) — more gain,
+much more complexity and unwind-table size.
+**Revisit when:** profiles show hot early-exit paths paying a prologue they do not need.
+
+## D35. Peephole and scheduling: on or off
+*2026-12-10 · `mir.md` § Peephole and scheduling*
+
+**Decision:** **Changed.** Peephole is **on** by default on every target; scheduling is optional and
+off by default on AArch64.
+**Alternatives:** *Both off on AArch64* (the proposal) — but `ldp`/`stp` pairing is a peephole
+(`aarch64.md` § Selection), and it is one of the cheapest, largest code-size wins on AArch64.
+**Why:** peephole rules are proved and cheap to run; list scheduling gains little on Apple's wide
+out-of-order cores, so it stays for in-order targets.
+
+## D36. Encoding, fixups, and a target-neutral object model
+*2026-12-10 · `mir.md` § Encoding and fixups*
+
+**Decision:** Confirmed.
+**Why:** a format writer that knows nothing about instructions is what lets ELF follow Mach-O with
+no change above the writer (LLVM's `MCObjectWriter` split, which is one of its good designs).
+
+## D37. EMIT's own linker
+*2026-12-10 · `mir.md` § Encoding and fixups; `aarch64.md` § Mach-O*
+
+**Decision:** No general linker. On hosted targets EMIT writes object files and the platform's
+linker makes executables. Two narrow exceptions are part of the design: a **flat-image locator** for
+bare targets with no platform linker (Bitty8), static and with no dynamic linking; and, with
+copy-and-patch or JIT use, an **in-memory loader** that applies EMIT's own relocations to code it
+just generated.
+**Alternatives:** *A full linker* (Zig's self-hosted linkers; lld; mold) — Mach-O executables need
+code signing, chained fixups and load commands that Apple changes between releases (ld64 was
+replaced by a new linker in 2023); that is a product of its own.
+**Revisit when:** link time dominates an edit-compile loop, so an incremental linker would pay.
+
+## D38. The MIR text form and the syntax for constraints
+*2026-12-10 · `mir.md` § Text form*
+
+**Decision:** The form is confirmed. Constraints are written in words, mirroring the operand kinds:
+defs to the left of `=` and uses to the right; a virtual register's class only at its definition
+(`%t:gpr64`); a physical register by its name (`x0`); an early-clobber def as `early %t:gpr64`; a
+tied use as `tied(k) %a`, k being the def it is tied to; immediates bare; block targets `^b`; symbols
+`@s + n`; frame objects `$f + n`; condition codes by name. Implicit defs and uses come from the
+descriptor and are not printed; a call's clobber set is printed as its signature (`sig %s`).
+**Alternatives:** *LLVM MIR's flags* (`implicit-def dead $nzcv`, `killed`, `undef`, `early-clobber`)
+— prints facts the descriptor already holds, so text and descriptor can disagree.
+**Why:** one source of truth for every constraint (the descriptor), and the text says only what
+varies per instruction.
+
+## D39. The platform and the architecture baseline
+*2026-12-10 · `aarch64.md` § Platform*
+
+**Decision:** macOS first and `arm64`, not `arm64e`, confirmed. **Changed:** the baseline is stated
+as **the feature set of Apple's M1** — FEAT_LSE, FEAT_LRCPC (and LRCPC2), FEAT_FP16, FEAT_FRINTTS,
+FEAT_FlagM, the crypto and dot-product extensions — not as "Armv8.5-A": LLVM models the M1 as Armv8.4-A
+plus selected later features, and the list is what selection actually uses. Linux on AArch64 starts
+from Armv8.0-A, where LSE is not guaranteed, and reaches the LSE atomics through outline helpers or
+an explicit feature flag.
+**Alternatives:** *An architecture version as the baseline* — names features EMIT does not use and
+hides ones it does. *`arm64e`* — pointer authentication changes the ABI of every function pointer
+and is not available to ordinary third-party programs.
+**Revisit when:** Apple opens `arm64e` to third-party binaries, or an M-series feature beyond M1 is
+worth a second baseline.
+
+## D40. The Darwin calling convention
+*2026-12-10 · `aarch64.md` § The calling convention*
+
+**Decision:** Confirmed as written, with each Darwin difference checked against clang, and the
+two-direction test table.
+**Why:** the classifier's state (bank closing) is exactly where hand-written ABI lowering in other
+front ends goes wrong, which is why EMIT owns it and tests it in both directions.
+
+## D41. How far `cc fast` departs from the C convention
+*2026-12-10 · `aarch64.md` § The calling convention*
+
+**Decision:** `cc fast` departs only where a measurement pays for it, in this order: several results
+in registers (`x0`–`x7`, `v0`–`v7`); no caller widening of narrow integers; no bank closing; then
+more argument registers. Its fixed incoming area, which makes every `fast`-to-`fast` tail call fit,
+is already part of it. `cc fast` may change between EMIT versions, so objects from two EMIT versions
+call each other through `cc c`.
+**Alternatives:** *Departing now* — guesses without a benchmark. *Never departing* — leaves the
+multiple-result gain on the table that Swift's `swiftcc` and GHC's convention show is real.
+**Revisit when:** the benchmark corpus exists and a sysl front end makes multi-result calls.
+
+## D42. The Darwin frame layout
+*2026-12-10 · `aarch64.md` § The frame*
+
+**Decision:** Confirmed: frame pointer always kept, pairs saved with `stp`, `___chkstk_darwin`
+probes beyond 4096 bytes, the 128-byte red zone in leaves.
+
+## D43. Stack protectors
+*2026-12-10 · `aarch64.md` § The frame*
+
+**Decision:** Not now; the shape is fixed. A function attribute `protect(strong | all)` in the IR;
+the frame pass places the canary between the saved `x29`/`x30` pair and the locals, puts the guarded
+arrays next to it, loads `___stack_chk_guard` in the prologue and checks it before every return and
+every `tail call`, calling `___stack_chk_fail` on mismatch.
+**Alternatives:** *The front end inserts the canary* — it would need the frame layout, which only
+the back end knows (the ABI-in-the-front-end mistake again). *Always on* — a cost C programs do not
+ask for.
+**Revisit when:** cmit gains `-fstack-protector`, or a user asks.
+
+## D44. The Mach-O writer
+*2026-12-10 · `aarch64.md` § Mach-O*
+
+**Decision:** Confirmed as described: the listed sections, symbols, relocations, `LC_BUILD_VERSION`,
+compact unwind with `__eh_frame` for other frames, the system linker (D37), and every object read
+back by `otool` in the tests.
+
+## D45. Debug information format
+*2026-12-10 · `aarch64.md` § Mach-O*
+
+**Decision:** DWARF 5, in the object's `__DWARF` sections, left there for the linker's debug map,
+with `dsymutil` making the `.dSYM`, as clang does. Checked on this machine: Apple clang 21 emits
+DWARF 5 by default (`dwarfdump` of a `clang -g` object reports `version = 0x0005`). Variable
+locations come from the side table (D23).
+**Alternatives:** *DWARF 4* — older, larger (no `.debug_str_offsets`/`.debug_addr` indirection),
+and no longer clang's default here. *A format of EMIT's own* — no debugger reads it.
+**Revisit when:** debug information is built (roadmap step 6).
+
+## D46. cmit's lowering design
+*2026-12-10 · `cmit.md`*
+
+**Decision:** Confirmed: the target as one value, the type table, every local in a slot with
+`mem2reg` after, C's undefined behaviour as poison with `-fcheck` as traps, the pointer table, the
+canonical loop forms, flat lowering for functions with `goto`. One addition, from D13: a bit-field
+store loads its storage unit, **freezes** it, then masks and stores.
+**Why:** a front end that states the C abstract machine directly lets the interpreter check the
+lowering against C's own rules; all cleverness is EMIT's job (clang's `-O0` IR shape, minus clang's
+ABI work).
+
+## D47. Strict aliasing in cmit
+*2026-12-10 · `cmit.md` § Open*
+
+**Decision:** Confirmed: no alias classes at first (as `-fno-strict-aliasing`); classes come later
+behind a flag.
+**Why:** a wrong class miscompiles silently, and C's effective-type rules are unsettled at their
+edges (unions, `memcpy`'d objects); Linux and many C projects build with strict aliasing off.
+**Revisit when:** the interpreter can check alias classes (an effective-type shadow per byte), so a
+wrong class is reported, not silently miscompiled.
+
+## D48. Does `-fcheck` check pointer arithmetic?
+*2026-12-10 · `cmit.md` § Open*
+
+**Decision:** Only where the bound is **known statically in the front end**: indexing an array whose
+size is in its type (`int a[10]; a[i]`) checks `i` against the size and traps. Nothing that needs
+allocation sizes at run time. Full bounds checking is the interpreter's job, which checks every
+access exactly.
+**Alternatives:** *Run-time allocation bounds* (fat pointers, SoftBound, ASan's shadow memory) — a
+runtime library and an ABI change, against `-fcheck`'s promise of a compare and branch and no
+library.
+**Why:** this is what UBSan's `-fsanitize=array-bounds` does and why: the static bound is free to
+know and catches the common case.
+
+## D49. The interpreter's design
+*2026-12-10 · `interpreter.md`*
+
+**Decision:** Confirmed: refinement as the comparison, choices as outcome sets with enumeration for
+small cases, exact poison, per-byte provenance fragments, concrete deterministic addresses, vector
+clocks for races. D1's NaN rule is added to the choices: an arithmetic NaN result is a choice point,
+enumerated over a small representative set (the canonical NaN and each input NaN's payload, with
+either sign) when comparing.
+**Why:** this is Alive2's and Miri's approach, combined: refinement as the correctness criterion
+(Alive2) and an executable abstract machine that reports the exact operation at fault (Miri).
+
+## D50. A weak-memory model checker
+*2026-12-10 · `interpreter.md` § Open*
+
+**Decision:** A separate tool, later, reusing the interpreter's step function: stateless
+model-checking of RC11 in the GenMC style (dynamic partial-order reduction over execution graphs).
+The AArch64 atomics mapping is checked separately against the published RC11-to-Armv8 mappings
+with `herd7`'s litmus tests.
+**Alternatives:** *Exploring weak outcomes inside the interpreter* — slows every run for a property
+few tests need.
+**Revisit when:** the first concurrent program or lock-free library enters the corpus, or the AArch64
+atomic selection rules are written.
+
+## D51. Host functions in sysl, or as IR
+*2026-12-10 · `interpreter.md` § Open*
+
+**Decision:** Both, split by what they touch. A **small host interface** stays in sysl — write and
+read on a stream, exit, allocate and free (allocation identity is interpreter state), the clock.
+Everything above it (`string.h`, `memcmp`, the `printf` family's formatting) becomes an **IR libc**,
+written in C, lowered by cmit and linked into every interpreted run, so its undefined behaviour is
+checked by the interpreter like user code.
+**Alternatives:** *All in sysl* — every function must re-state its own UB checks, a second
+specification of C's library. *All as IR* — I/O and allocation cannot be expressed in IR.
+**Why:** KLEE's model (klee-uclibc compiled to the IR it executes) over a small set of primitives
+is the one that scales to a real libc; Miri does the same for Rust's standard library over a small
+set of shims.
+**Revisit when:** cmit lowers the corpus (the IR libc needs cmit), until then the sysl host functions
+stand.

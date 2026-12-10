@@ -5,8 +5,10 @@ representation and produces machine code, object files and executables. It is a 
 owes nothing to LLVM's IR, API or output and does not try to be comparable with it; it does try to
 avoid the problems LLVM has accumulated, and each decision below names the problem it answers.
 
-This page is the design under discussion. Every section ends with what is **decided** and what is
-**open**.
+This page is the design under discussion. Every section ends with what is **decided**: by the user,
+or by Claude under the user's delegation of 2026-12-10. Claude's decisions, each with its
+alternatives, its reasons and its trigger for revisiting, are logged in
+[`decisions.md`](decisions.md) and cited here as `D<n>`.
 
 ## What LLVM gets wrong, and what EMIT does instead
 
@@ -25,8 +27,9 @@ This page is the design under discussion. Every section ends with what is **deci
 | An unstable C++ API and unversioned textual IR | A stable sysl API, and textual and binary IR forms that carry a version |
 | `-O0` that is still slow | Compile speed is a requirement: index-based storage, few allocations, a fast path for unoptimised code |
 
-**Decided:** none yet. **Open:** this list is the starting point for the IR spec,
-[`ir.md`](ir.md), where each row has its section.
+**Decided (Claude, 2026-12-10, D6):** every row is a commitment, realised in a section of the IR
+spec, [`ir.md`](ir.md), or of [`mir.md`](mir.md) and [`aarch64.md`](aarch64.md). A change that would
+undo a row needs a superseding entry in the decision log.
 
 ## The shape
 
@@ -60,7 +63,10 @@ LLVM IR has none: its WebAssembly back end rebuilds structure from the CFG (`CFG
 pass to fix irreducible loops) and its GPU back ends run a structurizer. Only MLIR, a separate
 framework in the LLVM project, keeps it (the `scf` dialect).
 
-**Open:** whether regions go further, to a region-based dataflow form (RVSDG, below).
+**Decided (Claude, 2026-12-10, D7):** regions do not go further, to a region-based dataflow form
+(RVSDG, below), as the IR's own form. The IR keeps its effect skeleton; explicit state, where an
+optimisation wants it, is a derived analysis built on demand and never stored. Revisited if the
+e-graph mid-end meets a memory optimisation the skeleton plus that view cannot do.
 
 ## Aiming at the newest code-generation ideas
 
@@ -76,8 +82,8 @@ efficient code.** Compile speed matters, but not at the cost of closing these do
 - **SSA-based register allocation** — the SSA interference graph is chordal, so allocation and
   spilling decouple and coalescing is principled. Needs SSA kept all the way into MIR.
 - **RVSDG** (regionalised value-state dependence graph) — a structured, dataflow form where state
-  (memory, I/O) is an explicit value, which makes many optimisations local. A natural extension of the
-  structured-region decision above.
+  (memory, I/O) is an explicit value, which makes many optimisations local. EMIT takes it as a
+  derived view for the optimisations that want it, not as the IR's form (D7).
 - **Copy-and-patch** — a very fast baseline compiler that stitches precompiled templates, for `-O0`
   and JIT use, beside the optimising path.
 - **Superoptimisation** (Souper, STOKE) and **learned heuristics** (MLGO's inlining and eviction
@@ -124,7 +130,7 @@ out the ones that would cost EMIT its stated semantics or its compile speed.
    keep every source position they merge, and the verifier's "the location survives" check stays
    honest.
 7. **Graph regions.** A region kind whose operations are not ordered by SSA dominance. Nothing uses
-   it yet. It is reserved for an RVSDG form and for an e-graph held in the IR, both open above.
+   it yet. It is reserved for an e-graph held in the IR, and arrives with it (D5).
 
 **Left out:**
 
@@ -140,9 +146,15 @@ out the ones that would cost EMIT its stated semantics or its compile speed.
   decided above. Polyhedral loop work, if it comes, is an analysis over the IR's loops.
 
 **Decided (user, 2026-12-10):** the seven ideas taken above, with a closed operation set and no
-open dialects. **Open:** whether a level is a type parameter of the shared skeleton (`Func[L]`
-over a level trait) or a variant of one operation enum; whether graph regions should arrive with
-the first e-graph work or before it.
+open dialects.
+
+**Decided (Claude, 2026-12-10, D4):** a level is a **type parameter** of the shared skeleton,
+`Func[L]` over a level trait that supplies the operation type, its descriptor, the operand kinds and
+the verifier rules: the IR is `Func[Ir]`, AArch64's MIR `Func[A64]`. The IR and each target's MIR are
+then separated statically, code over the skeleton is monomorphised with no dispatch, and each target
+owns its operation type. It is not a variant of one operation enum.
+
+**Decided (Claude, 2026-12-10, D5):** graph regions arrive with the first e-graph work, not before.
 
 ## Storage
 
@@ -171,9 +183,11 @@ constraints, selection patterns, legal types, the calling conventions, data layo
 cannot be described as data goes in sysl code beside it.
 
 **Decided (user, 2026-12-06): AArch64 first** — this machine's CPU, so programs run natively, speed
-can be measured, and Mach-O comes with it. **Proposed second: Bitty8** — its emulator exists, and an
-8-bit target with 16-bit pointers exposes every width assumption early. CRAFT-2 and RV32 follow once
-the target-description shape is settled.
+can be measured, and Mach-O comes with it.
+
+**Decided (Claude, 2026-12-10, D8): Bitty8 second** — its emulator exists, and an 8-bit target with
+16-bit pointers exposes every width assumption early. CRAFT-2 and RV32 follow once the
+target-description shape is settled.
 
 ## The repository
 
@@ -184,6 +198,18 @@ the tools around them.
 |---|---|
 | `cmit/` | the C99 front end (copied from Bitty8's `cc`), to grow a lowering into EMIT's IR |
 | *core members, to be named once the IR spec settles* | IR, verifier, interpreter, passes, MIR, targets, object writers |
+
+The specification is in `docs/`:
+
+| page | what it specifies |
+|---|---|
+| [`design.md`](design.md) | this page: the reasons and the shape |
+| [`ir.md`](ir.md) | the IR: types, values, operations, semantics, text form, verifier |
+| [`mir.md`](mir.md) | MIR and the back-end pipeline: legalisation, selection, allocation, frame, encoding |
+| [`aarch64.md`](aarch64.md) | the first target: Darwin AAPCS64, selection, frame, Mach-O |
+| [`cmit.md`](cmit.md) | lowering C to the IR |
+| [`interpreter.md`](interpreter.md) | the reference interpreter, and what a comparison checks |
+| [`decisions.md`](decisions.md) | the log of Claude's design decisions, `D<n>`, for the user's review |
 
 Tools worth building, in roughly this order:
 
