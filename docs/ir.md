@@ -138,11 +138,45 @@ Its name carries every choice that affects its meaning; nothing about an operati
 implied by context.
 
 Every opcode has one **descriptor**, written in sysl and folded at compile time. It gives the
-opcode's effect set, whether it is commutative, whether it is a terminator, the kinds of regions it
-owns, whether those regions are isolated from values defined outside them, and its typing rule.
-Passes, the verifier and the rule engine ask the descriptor; none of them switches on opcodes to
-learn a property (`design.md § What EMIT takes from MLIR`). The set of opcodes is closed: it grows
-only through this specification.
+opcode's effect set, whether it is commutative, whether it is a terminator, whether it names target
+blocks, the kind of regions it owns and how many, whether those regions are isolated from values
+defined outside them, and its typing rule. Passes, the verifier and the rule engine ask the
+descriptor; none of them switches on opcodes to learn a property (`design.md § What EMIT takes from
+MLIR`). The set of opcodes is closed: it grows only through this specification.
+
+A descriptor belongs to an operation, not to a bare opcode name, because the modes in the name
+change its properties: `add.trap.s` has `traps` and `add.wrap` has none, `flag` modes give a second
+result, and `observe` and `volatile` add effects. It is computed from the whole operation and folds
+wherever the operation is a constant. A call's effects come from its callee, as below; the
+descriptor gives a call every effect, which is right when the callee is unknown.
+
+- **Commutative** means the first two operands may be swapped without changing any result or
+  effect. The commutative operations are `add` and `mul` in every overflow mode (the overflow
+  condition and the flag are symmetric in the operands, so a trap, a poison or a flag happens on
+  the same inputs either way round); `and`, `or`, `xor`; the four integer `min`/`max`; `cmp.eq` and
+  `cmp.ne` (on pointers too, which compare addresses only); `fadd`, `fmul`, `fmin`, `fmax`,
+  `fminnum` and `fmaxnum`, in either exception mode; `fma`, whose first two operands are its
+  factors; and `fcmp` with a symmetric predicate (`oeq`, `one`, `ord`, `ueq`, `une`, `uno`). The
+  other comparisons are not commutative: swapping their operands gives the *mirrored* predicate
+  (`slt` becomes `sgt`), which is a different operation and a rewrite rule of its own. `sub`, the
+  divisions, the shifts, the rotates and `select` are not commutative. The float operations are
+  commutative because the payload of a NaN result is not specified (Floating point, below).
+- **Region kinds** are `arm` (an `if`'s, one or two: left only by `yield`), `loop` (a `loop`'s body,
+  exactly one: `break` leaves it and `continue` re-enters it) and `block` (a `block`'s body, exactly
+  one: `break` leaves it). Every other operation owns none, and the verifier holds every operation
+  to its count. *Graph* regions are reserved (`design.md`) and are not a kind until an operation
+  owns one.
+- **Isolated** is false for every operation today: an arm or a body uses the values around it. The
+  function body is the isolated region; an outlined region will be the first operation's.
+- **The typing rule** is the operand count (or "the operation's own", for calls, `ret`, `yield`,
+  `break`, `continue`, `loop` and `switch`) and the **result rule**: none; the first operand's type;
+  that and an `i1` in its shape (a `flag` mode); an `i1` in the first operand's shape (a
+  comparison); the second operand's type (`select`); the type the name holds; a pointer-width
+  integer in the first operand's shape (`ptr.addr`, `ptr.expose`); `ptr`; the callee's or the
+  signature's results; or the operation's own (a structured operation's, written with it). The
+  checks on the operands' types (both operands the same integer type, a pointer first, a
+  multiple-of-8 width for `bswap`) are not in the descriptor. Each is a refusal with its own message
+  in the verifier, and no pass asks about them, so data would only add a second encoding of them.
 
 ### Effects
 
@@ -260,6 +294,13 @@ Every float operation carries its **environment**:
   writes the status flags and has the `fpenv` effect).
 
 The default is `rne ignore` and is not printed: `fadd %a, %b` is `fadd.rne.ignore %a, %b`.
+
+A NaN result's sign and payload are **not specified**: each execution gives some quiet NaN, and the
+interpreter may give any. IEEE 754 leaves the choice between two NaN operands' payloads open, and
+hardware differs (x86 and AArch64 keep the first NaN operand's, RISC-V always gives its canonical NaN). Pinning one down would
+make `fadd`, `fmul` and `fma` not commutative and cost a target that disagrees an extra instruction.
+`fmin` and `fmax` are IEEE 754-2019 `minimum` and `maximum`, and `fminnum` and `fmaxnum` are
+`minimumNumber` and `maximumNumber`. All four order −0 below +0, so each is commutative too.
 
 **Assumptions** may be added: `nnan` and `ninf` (a NaN or infinite operand or result is poison) and
 `nsz` (the sign of a zero result is unspecified). **Permissions** may be added: `reassoc`,

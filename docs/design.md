@@ -99,8 +99,8 @@ out the ones that would cost EMIT its stated semantics or its compile speed.
    this idea, decided above.
 2. **Operation properties as data.** In MLIR, passes ask an operation about its traits and
    interfaces instead of switching on opcodes. In EMIT, every opcode has one **descriptor**: its
-   effect set, purity, commutativity, whether it is a terminator, its region kinds, whether its
-   regions are isolated, and its typing rule. Passes, the verifier and the rule engine read
+   effect set, purity, commutativity, whether it is a terminator, whether it names target blocks,
+   its region kinds, whether its regions are isolated, and its typing rule. Passes, the verifier and the rule engine read
    descriptors. An opcode is added by writing its descriptor, not by editing every pass. The
    descriptor is ordinary sysl, folded at compile time.
 3. **One container from IR to encoding.** In MLIR, lowering is step by step inside one framework.
