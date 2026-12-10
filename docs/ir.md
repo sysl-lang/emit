@@ -178,13 +178,28 @@ The modes that decide what happens when the mathematical result does not fit:
 | `wrap` | the result is taken modulo 2ᴺ |
 | `trap.s`, `trap.u`, `trap.su` | traps if the result overflows as signed, as unsigned, or as either |
 | `poison.s`, `poison.u`, `poison.su` | the result is poison under the same conditions |
+| `flag.s`, `flag.u`, `flag.su` | two results: the wrapped value and an `i1` (a vector of `i1` for vector operands) set under the same conditions |
 
-`add`, `sub`, `mul` and `neg` take exactly one mode: `add.wrap`, `mul.trap.s`, `neg.poison.s`.
+`add`, `sub`, `mul`, `neg` and `abs` take exactly one mode: `add.wrap`, `mul.trap.s`, `neg.poison.s`,
+`abs.flag.s`. Every one of them takes every mode, `flag` included: a mode is one idea, and a
+checked negation or absolute value needs the overflow bit as much as a checked sum does (C's
+`__builtin_sub_overflow(0, x, &r)`, Rust's `overflowing_neg`).
+
+A sign says which interpretations of the operands the mathematical result is judged under: `su`
+overflows if it overflows as signed *or* as unsigned (`mul.trap.su` traps when either product does
+not fit). With one operand two of those spellings would say nothing new, and the text form gives each
+meaning one spelling, so they are refused:
+
+- `neg` takes `s` and `u`. `neg.u` overflows for every operand but 0 (an unsigned value's negation
+  fits only when it is 0); `neg.s` only for the minimum, which is not 0, so `neg.su` would be `neg.u`
+  and is refused.
+- `abs` takes `s` alone. The absolute value of every N-bit integer, read as signed, fits in N
+  unsigned bits, so `abs.u` would never overflow (it is `abs.wrap`), and `abs.su` would be `abs.s`.
 
 | operation | meaning |
 |---|---|
 | `add.M` `sub.M` `mul.M` `neg.M` | arithmetic in mode M |
-| `add.flag.s` `add.flag.u` (and `sub`, `mul`) | two results: the wrapped value and an `i1` set on overflow |
+| `add.flag.S` `neg.flag.S` (and `sub`, `mul`, `abs`) | two results: the wrapped value and the overflow bit |
 | `div.s.M` `div.u.M` `rem.s.M` `rem.u.M` | M is `trap` (divisor zero, or MIN / −1 signed: traps) or `poison` (the same cases give poison, so the operation is pure and may be speculated) |
 | `and` `or` `xor` `not` | bitwise |
 | `shl.M` `shr.s.M` `shr.u.M` | M is `mod` (the amount is taken modulo N) or `poison` (an amount ≥ N gives poison). A shift has no overflow mode: bits shifted out are lost. A front end that must check a left shift (C's signed `<<`) writes the check, or uses `mul` by a power of two in the mode it needs |
@@ -532,11 +547,42 @@ numbers of threads, write identical object bytes, and a test checks it.
   it, and a value or block it names is resolved once the whole function has been read.
 - A float operation's environment is written `.<round>.<exceptions>` then its assumptions and
   permissions; either half of the default `rne ignore` may be left out, and the printer writes both
-  halves or neither.
+  halves or neither. Every dot is followed by one of those words, so `fadd.` and `fadd.nnan..ninf`
+  are refused for their empty part.
 - A `break` or `continue` without a label goes to the innermost enclosing region it may leave. The
   printer writes a label whenever the region has one, and numbers an unnamed region (`'0`) only when
   a jump that is not to the innermost one reaches it.
 - A location follows its operation (`#12:7`); code with no source location has no `#`.
+- **Lines.** Each top-level item (`global`, `decl`, `func`), slot, block label and statement starts
+  its own line. The rest of a line belongs to the thing that starts it: `ret`, `yield`, `break` and
+  `continue` take their operands, a jump its label, and an operation its location only from their own
+  line, so a second statement on the line would be read as one of those (`ret %a %b = …`). Only a
+  comment and a closing `}` may follow a statement on its line. Spaces, tabs and carriage returns
+  are otherwise interchangeable, and the printer writes four spaces per depth.
+- **Decimal numbers.** No decimal number of two digits or more starts with `0` — a literal, a
+  type's width (`i8`, never `i08`), an address space (`ptr(0)`, never `ptr(00)`), a lane count, an
+  alignment, a slot's size, a switch case, a location's line and column, the version. C reads `010`
+  as eight, so a text that reads it as ten would mislead, and a canonical form needs no second
+  spelling. `0`, `-0` and `0.5` are single zeros; the digits after `0x` may have leading zeros (a
+  float's bits are written with every digit), and so may an exponent (`1e05`).
+- **Integer literals** are decimal at any width (`i128 340282366920938463463374607431768211455`) or
+  `0x` hex, and a literal of `iN` ranges from the signed minimum −2ᴺ⁻¹ to the unsigned maximum
+  2ᴺ − 1: a constant has no signedness, so `i8 255`, `i8 -1` and `i8 0xff` are one constant. The
+  printer writes decimal up to 64 bits, negative when the top bit is set (`i8 -1`), `i1` as `0` or
+  `1`, and hex above 64 bits, where decimal would be long and hard to check against the bits.
+- A `func` and a `decl` write the same attributes after the signature, each only when it is not the
+  default: linkage, `effects(…)`, then `file "name"`. A declaration's file says where the front end
+  saw it (a header), so a round trip keeps it as it keeps a definition's.
+- **Float literals.** A finite `f32` or `f64` is written in decimal, as the fewest digits that read
+  back to the same bits (`0.1`, `-1.5`, `16777216`). Where it is strictly shorter, the printer writes
+  the exponent form `d.ddde<N>`: one digit before the point, the rest after it (no point when there is
+  one digit), a lowercase `e`, a `-` only for a negative exponent, and no `+` or leading zero in it.
+  So `1e3`, `1e-3`, `5e-324`, `1.7976931348623157e308`, but `100` and `0.01`, where the two tie. Without
+  an exponent the ends of a format would be hundreds of digits long, and writing them as bits instead
+  would make the most-checked constants the least readable. The reader takes any decimal spelling
+  (`1E+3`, `1000.0`, `0.1e4`) and rounds it correctly. An infinity or NaN, and every `f16`, `bf16` and
+  `f128` (which have no decimal reader), is written as its bits in hex with every digit
+  (`f32 0x7fc00000`); a finite `f32` or `f64` may be written as its bits too, and prints back in decimal.
 
 A binary form, for caching and for handing IR between processes, carries the same version.
 
