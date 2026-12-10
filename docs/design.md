@@ -48,7 +48,8 @@ front end (cmit, later sysl, …)
   calls carrying their convention. Every operation's overflow is one of: wraps, traps, or produces
   poison — chosen per instruction, never implied.
 - **MIR** ([`mir.md`](mir.md)): the same function with virtual registers, then physical ones; target instructions; stack
-  slots; register-class constraints. One representation from selection to encoding.
+  slots; register-class constraints. One representation from selection to encoding, and it
+  shares its skeleton with the IR (What EMIT takes from MLIR, below).
 - **No high-level IR above the IR.** Aggregates stay memory layouts; structured control flow is in
   the IR itself (below), not in a layer of its own.
 
@@ -84,6 +85,64 @@ efficient code.** Compile speed matters, but not at the cost of closing these do
 
 What this asks of the IR now: effects explicit on every operation, pure values separable from
 effectful ones, SSA preserved into MIR, rules and costs as data rather than code.
+
+## What EMIT takes from MLIR
+
+MLIR is the LLVM project's newer framework for IRs. It is a toolkit for building many IRs, which
+it calls dialects, and lowering between them. EMIT is one IR, so it does not take MLIR's
+architecture. It takes the structural ideas that make MLIR more modern than LLVM IR, and it leaves
+out the ones that would cost EMIT its stated semantics or its compile speed.
+
+**Taken:**
+
+1. **Nested regions.** An operation may own regions of blocks. EMIT's structured control flow is
+   this idea, decided above.
+2. **Operation properties as data.** In MLIR, passes ask an operation about its traits and
+   interfaces instead of switching on opcodes. In EMIT, every opcode has one **descriptor**: its
+   effect set, purity, commutativity, whether it is a terminator, its region kinds, whether its
+   regions are isolated, and its typing rule. Passes, the verifier and the rule engine read
+   descriptors. An opcode is added by writing its descriptor, not by editing every pass. The
+   descriptor is ordinary sysl, folded at compile time.
+3. **One container from IR to encoding.** In MLIR, lowering is step by step inside one framework.
+   In EMIT, the IR and MIR share one function skeleton: the arenas, typed IDs, blocks with
+   parameters, regions, locations, use lists, the printer and parser framework, the verifier
+   framework and the pass manager. A level supplies only its operation set, its operand kinds and
+   its verifier rules. As a result, SSA reaches the register allocator with no conversion,
+   locations cannot be dropped at a representation boundary, and every stage prints, parses and
+   verifies through the same code (`mir.md § Overview`).
+4. **Legalisation as a legal set plus rewrite patterns.** MLIR's dialect conversion declares which
+   operations and types a target accepts, then rewrites until everything is accepted. EMIT's
+   legality table is that declaration, and legalisation, selection and peepholes all run on one
+   pattern engine. The patterns are sysl data, so each one can be proved with `sysl prove`
+   (above).
+5. **Isolated regions as the unit of parallel work.** A region that cannot refer to values defined
+   outside it, such as a function body or an outlined region, may be transformed on its own
+   thread. The pass manager schedules work by isolation, not only by function.
+6. **Locations that record merges.** MLIR has fused locations, for one operation made from
+   several, and call-site locations, for inlined code. EMIT already has inlined-at scopes
+   (`ir.md § Source locations`). A **fused** location is added so that CSE, GVN and if-conversion
+   keep every source position they merge, and the verifier's "the location survives" check stays
+   honest.
+7. **Graph regions.** A region kind whose operations are not ordered by SSA dominance. Nothing uses
+   it yet. It is reserved for an RVSDG form and for an e-graph held in the IR, both open above.
+
+**Left out:**
+
+- **Open dialects.** If any user may add operations, no one can give them a fixed meaning. The
+  interpreter could not run every program, the poison and provenance model would stop at dialect
+  boundaries, and the solver could not check rules over operations it has never seen. Those three
+  are EMIT's answer to LLVM. EMIT's operation set is **closed** and grows only through its
+  specification. Its levels, the core IR and each target's MIR, are fixed by EMIT.
+- **Generic operation storage.** MLIR keys attributes by string, dispatches dynamically and
+  generates its operations from TableGen. That costs compile speed. EMIT keeps fixed-size records
+  in arenas (Storage, below) and descriptors written in sysl.
+- **High-level dialects** (`linalg`, `tensor`, `affine`). "No high-level IR above the IR" is
+  decided above. Polyhedral loop work, if it comes, is an analysis over the IR's loops.
+
+**Decided (user, 2026-12-10):** the seven ideas taken above, with a closed operation set and no
+open dialects. **Open:** whether a level is a type parameter of the shared skeleton (`Func[L]`
+over a level trait) or a variant of one operation enum; whether graph regions should arrive with
+the first e-graph work or before it.
 
 ## Storage
 

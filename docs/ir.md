@@ -137,6 +137,13 @@ Every operation has an opcode, its operands, its results, its **effects**, and a
 Its name carries every choice that affects its meaning; nothing about an operation's semantics is
 implied by context.
 
+Every opcode has one **descriptor**, written in sysl and folded at compile time. It gives the
+opcode's effect set, whether it is commutative, whether it is a terminator, the kinds of regions it
+owns, whether those regions are isolated from values defined outside them, and its typing rule.
+Passes, the verifier and the rule engine ask the descriptor; none of them switches on opcodes to
+learn a property (`design.md § What EMIT takes from MLIR`). The set of opcodes is closed: it grows
+only through this specification.
+
 ### Effects
 
 Each operation has an effect set drawn from:
@@ -475,7 +482,14 @@ In the text a location follows the operation: `%x = add.wrap %a, %b  #12:7`, wit
 from the function's `file`, `#"other.h":3:1` for another file, and `#12:7 in 4` for code inlined
 through scope 4 (scopes are declared in the function header).
 
-**Proposed:** locations on every operation, and `nowhere` instead of absence. **Open:** variable
+An operation that a pass makes from several others (CSE, GVN, if-conversion, a merged store) gets a
+**fused** location: the set of the merged operations' locations, interned like any other. A debugger
+or a profiler may show any of them, and a test can check that none was lost. Fusing a location with
+itself, or with `nowhere`, gives the location unchanged.
+
+**Proposed:** locations on every operation, and `nowhere` instead of absence. **Decided (user,
+2026-12-10):** fused locations (`design.md § What EMIT takes from MLIR`). **Open:** the text form
+of a fused location; variable
 locations (what DWARF and the debugger see for a source variable) — an operation `dbg.value %v,
 var 3` beside the values, or a side table.
 

@@ -32,7 +32,16 @@ object file (Mach-O, ELF)
 One data structure serves every stage; a function records the stage it is in, and the verifier knows
 what each stage permits. There is no third representation between selection and encoding.
 
-**Proposed:** this pipeline, and one MIR for every stage.
+**MIR is not a second container.** The IR and MIR share one function skeleton (`design.md § What
+EMIT takes from MLIR`): arenas and typed IDs, blocks with parameters, regions, locations, use
+lists, and the frameworks for printing, parsing, verifying and running passes. MIR is a **level**
+of that skeleton. It supplies the target's operation set, the operand kinds below, and the
+verifier rules for each stage. Selection rewrites a function from the IR level to the target's
+level. It does not copy it into a different structure, so block identities, region nesting and
+every location carry through, and SSA reaches the allocator unchanged.
+
+**Decided (user, 2026-12-10):** one shared skeleton for the IR and MIR. **Proposed:** this
+pipeline, and one MIR level for every stage.
 
 ## Legalisation
 
@@ -93,13 +102,14 @@ which would let one rule set serve both the optimiser and selection.
 
 ## The MIR data model
 
-A MIR function holds:
+A MIR function is the shared skeleton at the target's level. Blocks and instructions keep the
+skeleton's IDs (`BlockId`, `InstId`); what the level adds is:
 
 | entity | what it is |
 |---|---|
-| block (`MBlockId`) | a list of instructions, its parameters (virtual registers, while in SSA), its successors |
-| instruction (`MInstId`) | an opcode from the target's table, a range of operands, a source location |
-| virtual register (`VReg`) | a register class and, while in SSA, its one definition |
+| block (`BlockId`) | a list of instructions, its parameters (virtual registers, while in SSA), its successors |
+| instruction (`InstId`) | an opcode from the target's table, a range of operands, a source location |
+| virtual register (`VReg`) | a register class and, while in SSA, its one definition (the skeleton's value, typed by a class instead of an IR type) |
 | physical register (`PReg`) | an index into the target's register table |
 | frame object | a stack slot: size, alignment, and after the frame pass an offset |
 | constant-pool entry, jump table | data the function's code refers to, emitted beside it |
@@ -117,7 +127,8 @@ An **operand** is one of:
 | `frame f + n` | a frame object plus an offset |
 | `cond c` | a condition code |
 
-Each opcode's **descriptor** in the target table gives its operand kinds and register classes, its
+Each opcode's **descriptor** in the target table, of the same shape as an IR opcode's descriptor,
+gives its operand kinds and register classes, its
 implicit defs and uses (a flags register, a link register), its effects (the IR's effect set:
 `reads`, `writes`, `sync`, `traps`, `control`), its latency and cost, and its encoder.
 
@@ -139,8 +150,8 @@ fails the check is a compile error at its location.
 once), `spill`, `reload`, `frame.setup` / `frame.destroy` (around calls that need outgoing stack
 space beyond the fixed area), `ret`, `trap`, and `kill` (a value's last use, for liveness).
 
-**Proposed:** all of the above. MIR keeps the IR's arena shape (`docs/ir.md § Storage`): typed IDs,
-operand pools, no pointers.
+**Proposed:** all of the above. MIR does not copy the IR's arena shape (`docs/ir.md § Storage`); it
+is that shape, at another level.
 
 ## SSA in MIR, and register allocation
 
@@ -272,3 +283,5 @@ own assembly mnemonics with a size suffix where the mnemonic alone is ambiguous.
 4. Shrink-wrapping.
 5. EMIT's own linker, or the platform's.
 6. MIR text syntax for constraints.
+7. How a level is expressed in sysl: a type parameter of the shared skeleton, or a variant of one
+   operation enum (`design.md § What EMIT takes from MLIR`).
