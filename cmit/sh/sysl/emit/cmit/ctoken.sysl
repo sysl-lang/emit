@@ -22,6 +22,26 @@ enum CKind
     End
 end CKind
 
+// How a string literal's elements are stored (§6.4.5p5).
+enum StrEnc
+    // Plain and `u8` strings: `char` elements, a character in UTF-8 or the byte an escape wrote.
+    Narrow
+    // `L"…"`: 16-bit code units, low byte first.
+    Wide
+    // `u"…"`: `char16_t` elements, 16-bit UTF-16 code units, low byte first; a character past U+FFFF a
+    // surrogate pair.
+    Utf16
+    // `U"…"`: `char32_t` elements, 32-bit code points, low byte first.
+    Utf32
+end StrEnc
+
+// How many bytes an element of a string literal of `enc` takes.
+unit_size(enc: StrEnc) -> usize = enc match
+    Narrow -> 1
+    Wide -> 2
+    Utf16 -> 2
+    Utf32 -> 4
+
 // One token of C.
 struct CTok
     kind: CKind
@@ -31,11 +51,11 @@ struct CTok
     span: Span
     // An integer constant's value, or a character constant's: the bits of the `int` it is.
     value: u64
-    // A string literal's bytes, after concatenation and escapes; no terminating NUL. A wide string's are
-    // its 16-bit code units, low byte first.
+    // A string literal's bytes, after concatenation and escapes; no terminating NUL. A wide or `u`
+    // string's are its 16-bit code units and a `U` string's its 32-bit ones, low byte first.
     bytes: Buf[u8]
-    // Whether a string literal is wide: one of the literals joined into it had an `L`.
-    wide: bool = false
+    // How a string literal's elements are stored: the prefix of the literals joined into it (`StrEnc`).
+    enc: StrEnc = StrEnc.Narrow
 
     is(self, p: string) -> bool = (self.kind == CKind.Punct || self.kind == CKind.Keyword) && self.text == p
 
@@ -72,8 +92,11 @@ private plain(kind: CKind, text: string, span: Span) -> CTok = CTok(kind, text, 
 // `char` it is, so `'\xff'` is 255, or -1 where plain `char` is signed; more are packed the first
 // highest and the low `int`'s width of them kept, read as `int` — `'ab'` is 0x6162, and with a 16-bit
 // `int` `'abc'` is 0x6263 — each with clang's warning. A wide one (`L'x'`) is one 16-bit code unit
-// (`decode_wide`, `wide_char`). Adjacent string literals are joined as wide when any of them is, each
-// character then a code unit and one outside the Basic Multilingual Plane a surrogate pair.
+// (`decode_wide`, `wide_char`); a `u'x'` is one 16-bit and a `U'x'` one 32-bit code unit
+// (`unicode_char`). Adjacent string literals are joined with the prefix of those that have one, each
+// character then a code unit (16 bits for `L` and `u`, 32 for `U`) and one outside the Basic
+// Multilingual Plane a surrogate pair where the unit is 16 bits; `u8` and unprefixed literals join as
+// `char`. Two different prefixes are refused (§6.4.5p2).
 convert(toks: Buf[Token], report: *Report, target: Target = default_target()) -> Buf[CTok]
     var out: Buf[CTok] = buf()
     var i = 0
@@ -104,6 +127,15 @@ convert(toks: Buf[Token], report: *Report, target: Target = default_target()) ->
                                 Ok(w) -> v = w
                                 Err(m) -> report.add(error(t.span, m))
                         Err((m, at)) -> report.add(error(Span(t.span.start + at, t.span.start + at + 2), m))
+                elif t.text.starts_with("u") || t.text.starts_with("U") then
+                    val limit = if t.text.starts_with("u") then WCHAR_LIMIT else CHAR32_LIMIT
+
+                    decode_units(t.text, limit) match
+                        Ok(vs) ->
+                            unicode_char(vs, limit) match
+                                Ok(w) -> v = w
+                                Err(m) -> report.add(error(t.span, m))
+                        Err((m, at)) -> report.add(error(Span(t.span.start + at, t.span.start + at + 2), m))
                 else
                     decode_quoted(t.text, one_char = true) match
                         Ok(b) ->
@@ -123,22 +155,32 @@ convert(toks: Buf[Token], report: *Report, target: Target = default_target()) ->
             Str ->
                 var bytes: Buf[u8] = buf()
                 var span = t.span
-                var wide = false
+                var joined = ""
+
+                // The prefix of the first literal that has one gives the joined string its encoding, and
+                // the unprefixed literals take it (§6.4.5p5). A literal with a different prefix is
+                // refused, as clang refuses it, and read like the rest.
                 var k = i
 
                 while k < toks.len() && toks[k].kind == Kind.Str
-                    if toks[k].text.starts_with("L") then wide = true
+                    val p = lit_prefix(toks[k].text)
+
+                    if p != "" && joined == "" then
+                        joined = p
+                    elif p != "" && p != joined then
+                        report.add(error(toks[k].span, "unsupported non-standard concatenation of string literals"))
 
                     k += 1
 
-                // With a wide literal among them, every literal joined is read as wide (§6.4.5p4).
+                val enc = if joined == "L" then StrEnc.Wide elif joined == "u" then StrEnc.Utf16 elif joined == "U" then StrEnc.Utf32 else StrEnc.Narrow
+
                 while i < toks.len() && toks[i].kind == Kind.Str
                     val s = toks[i]
 
                     span = span.to(s.span)
 
-                    val decoded = if !wide then decode_quoted(s.text) else decode_wide(s.text) match
-                        Ok(vs) -> Ok(wide_bytes(vs))
+                    val decoded = if enc == StrEnc.Narrow then decode_quoted(s.text) else decode_units(s.text, if enc == StrEnc.Utf32 then CHAR32_LIMIT else WCHAR_LIMIT) match
+                        Ok(vs) -> Ok(if enc == StrEnc.Utf32 then utf32_bytes(vs) else wide_bytes(vs))
                         Err(e) -> Err(e)
 
                     decoded match
@@ -148,7 +190,7 @@ convert(toks: Buf[Token], report: *Report, target: Target = default_target()) ->
                     i += 1
 
                 i -= 1
-                out.push(CTok(CKind.Str, "", span, 0, bytes, wide))
+                out.push(CTok(CKind.Str, "", span, 0, bytes, enc))
             Punct -> out.push(plain(CKind.Punct, digraph(t.text), t.span))
             Other -> report.add(error(t.span, s"stray '${t.text}' in the program"))
             Unterminated -> ()
