@@ -2349,3 +2349,84 @@ existing backend* (LLVM's usual path): copies its mistakes.
 **Why:** each rung is testable without the next one, and rungs 1–3 need no hardware, so a target can
 be correct in selection before anything runs.
 **Revisit when:** the second target (Bitty8) climbs the ladder and a rung proves misplaced.
+
+## D164. The frame pass is a shared layout and the target's `frame` hook; the stage after allocated is `final`
+*2026-12-11 · `mir.md` § The frame; `backends.md`*
+
+**Decision:** `backend/frame.sysl` lays the frame out once for every target (`Frame`: outgoing bytes,
+each slot's distance from `sp`, locals, saved registers, save area, whether there is a frame) from the
+allocation's saved registers, and calls the target's `frame` hook (D158), which rewrites addresses and
+writes the prologue and epilogue. `Target` gains `stack_align`, `frame_pointer`, `link_register`,
+`frame_record`, `red_zone`, `out_bytes` (the stack bytes a call stores), `scratch` and `frame`. The hook
+has no default yet: a default needs the roles of the encodings, which the second target will show.
+The stage after allocated is **final**: no `$slot`, `$in` or `$out` remains, every offset encodes, and the
+prologue and epilogues are operations of the function. `FinalModule` is the allocated module, its
+register table (extended by what the pass made) and each function's `Frame`.
+**Alternatives:** *The whole pass per target* — every target would redo the sorting, the pairing and the
+red-zone decision. *A hook per rewrite* (LLVM's `eliminateFrameIndex`, `emitPrologue`, `emitEpilogue`,
+`hasFP`, `hasReservedCallFrame`…) — a closed list is D158's rule.
+**Why:** the layout is the part with no target judgement; what the layout becomes in instructions is.
+**Revisit when:** the second target is framed.
+
+## D165. The layout: record on top, saved registers below it, then slots by alignment and size, then the outgoing area
+*2026-12-11 · `aarch64.md` § The frame*
+
+**Decision:** From the caller's `sp` down: the frame record (`x29`, `x30`) at the top of the save area,
+callee-saved registers below it in ascending order, paired from the lowest (an odd one is a lone store,
+the area padded to 16); then the slots, largest alignment first and within it largest size first, then the
+outgoing stack arguments at `sp`. The lowest pair is stored with a pre-indexed `stp`, which allocates the
+save area; `add x29, sp, #save-16` follows; then the locals are one or two `sub sp`. The epilogue mirrors
+it, the lowest pair loaded post-indexed. Spill and swap slots are slots like any other (D137), and are
+not shared: slot colouring is not done (trigger: measured frame sizes). Shrink-wrapping stays D34's.
+**Alternatives:** *The record at the bottom* (one `stp` for the lot) — puts the record away from the
+caller's frame, against `aarch64.md`'s picture; *`sub sp` first, plain stores* — one more instruction.
+**Why:** this is clang's Darwin sequence, and every offset in the save area is under the pair range
+(512) for up to ten saved registers.
+
+## D166. After the frame pass every address is `sp`-relative; `x16` reaches what an instruction cannot
+*2026-12-11 · `mir.md` § The frame*
+
+**Decision:** `$slot`, `$in` and `$out` addresses become `FrSp` offsets (`[sp, #d]`, `add xd, sp, #d`),
+including `$in` at `sp + frame size`. `x29` is set and kept but never addressed from (no dynamic `sp`
+movement exists yet). A load or store whose offset does not encode (scaled 12 bits, or unscaled 9) reads
+an address built in the target's scratch register, `x16`, just before it (`add x16, sp, #hi`, `add x16,
+x16, #lo`); a frame address that does not encode is built in its own result register. The final checker
+accepts a value in the scratch register and nothing else reserved. `arg` may now follow the prologue
+(extends D139). Offsets and frames reach 2^24 − 1; beyond that the pass refuses
+(`the frame is N bytes, more than the 16777215 two `sub sp` instructions reach`).
+**Alternatives:** *Address from `x29`* — only needed once `sp` moves; *a pseudo-instruction expanded at
+encoding* — hides the far case from the verifier.
+**Why:** `sp` offsets are positive and aligned, so nearly all encode; the rest cost two instructions,
+visible in the text and the checker.
+**Revisit when:** `alloca` or realignment is built.
+
+## D167. A leaf with no calls, no saved registers and slots within 128 bytes has no frame
+*2026-12-11 · `aarch64.md` § The frame*
+
+**Decision:** Such a function adjusts nothing: its slots are at negative `sp` offsets (the red zone) and
+its stack arguments at `sp + off`. A call, a saved register, or locals above the red zone gives it a
+full frame with a record. A frame is **probed** (`probe`, standing for `mov x9, #n; bl
+___chkstk_darwin`; destroys `x9`, `x16`, `x17`, flags) when it takes more than 4096 bytes (D42).
+**Alternatives:** *Always a frame record* — Darwin's clang omits it in leaves; D42 allows it.
+**Why:** the common small leaf costs nothing.
+
+## D168. `alloca`, `stack.save`/`stack.restore` and frame realignment (D72) stay refused
+*2026-12-11 · `aarch64.md` § The frame*
+
+**Decision:** Not built. A slot asking for more than 16 bytes of alignment is refused by the frame pass
+(`slot $s asks for 32-byte alignment, above the stack's 16; frame realignment is not built yet`);
+`alloca` and `stack.save`/`stack.restore` keep their selection refusals unchanged. D72 covers `alloca` only
+with realignment, and a plain `alloca` moves `sp` under the outgoing-argument area, which needs the
+dynamic-`sp` addressing and call frames D72 describes together. Trigger: cmit needs `alloca`, a VLA or
+`_Alignas(32)`. Those refusals' wording ("and the frame is not built yet") is now stale and should read
+"dynamic stack allocation is not built yet" when they are lifted.
+**Alternatives:** *Build alloca alone* — it would be redone for D72's base pointer.
+
+## D169. The final interpreter shares one register file and checks what a callee must preserve
+*2026-12-11 · `interpreter.md`*
+
+**Decision:** `run_final` keeps `x0`–`x30` and `sp` in one file for the whole run, with the program's own
+stack. A call sets `x30` to a token; a callee that returns with `x19`–`x30` or `sp` other than at entry is
+an error (`@f returns with x19 not restored`), as is a call with `sp` off 16 bytes. Every register but the
+arguments starts as garbage, and a call leaves `x0`–`x17` garbage.
+**Why:** a missed save or restore, or a wrong frame size, is a wrong answer or a named error at once.

@@ -1,6 +1,7 @@
 module sh.sysl.emit.a64
 
 import sysl.buf.{Buf, buf}
+import sh.sysl.emit.backend.{NOREG}
 import sh.sysl.emit.ir.{Module, FuncId, ValueId, BlockId, InstId, LocId, NOWHERE, SymGlobal, SymFunc, CInt, CAddr, PvBytes, PvConst, Const}
 
 // An interpreter of selected MIR, over its virtual registers: what checks selection against the IR's
@@ -54,6 +55,10 @@ private struct Mach
     // The register of each value of each function of `mm`, when the code is allocated.
     regs: Buf[Buf[PReg]]
     alloc: bool
+    // Final code: the registers are one file every call shares (`x0`–`x30`, then `sp`), the stack pointer
+    // is the program's, and a function that returns without what it must preserve is an error.
+    framed: bool
+    file: Buf[u64]
 
     // The registers of function `f`.
     regs_of(self, f: &MFunc) -> Buf[PReg]
@@ -127,6 +132,8 @@ private struct Mach
 
     // Runs `f` to its `ret`.
     run(*self, f: &MFunc, inr: Buf[u64], in_area: u64) -> Result[Buf[u64], MEnd]
+        if self.framed then return self.body(f, inr, in_area, 0, buf())
+
         val saved = self.sp
         var base = self.sp
         var slots: Buf[u64] = buf()
@@ -160,6 +167,14 @@ private struct Mach
         for _ in 0..<(if self.alloc then 256 else f.values.len())
             vals.push(if self.alloc then GARBAGE else 0)
 
+        // What the function was entered with: `x19`–`x30` and `sp` must be the same at its `ret`.
+        var entered: Buf[u64] = buf()
+
+        if self.framed
+            for r in 0..<33
+                vals[r] = self.file[r]
+                entered.push(self.file[r])
+
         var flags: u8 = 0
         var b = f.entry()
 
@@ -182,7 +197,46 @@ private struct Mach
 
                 n.op match
                     MCopy -> out = Some(av[0])
-                    MArg(r) -> out = Some(inr[usize(r)])
+                    MArg(r) -> out = Some(if self.framed then vals[usize(r)] else inr[usize(r)])
+                    MSubSp(bytes) ->
+                        vals[31] = offset_addr(vals[31], -i64(bytes))
+
+                        if vals[31] < MEM_BASE + 0x10000 then return Err(MError("the stack is exhausted"))
+                    MAddSp(bytes) -> vals[31] = offset_addr(vals[31], i64(bytes))
+                    MSetFp(off) -> vals[29] = offset_addr(vals[31], i64(off))
+                    MProbe(_) ->
+                        vals[9] = GARBAGE
+                        vals[16] = GARBAGE
+                        vals[17] = GARBAGE
+                        flags = 0
+                    MSaveRegs(ra, rb, off, wb) ->
+                        val at = if wb == WbPost then vals[31] else offset_addr(vals[31], off)
+                        val count: u64 = if rb == NOREG then 8 else 16
+                        val e = self.check(at, count)
+
+                        if e != "" then return Err(MError(e))
+
+                        if wb == WbPre then vals[31] = at
+
+                        self.write(at, 8, vals[usize(ra)])
+
+                        if rb != NOREG then self.write(at + 8, 8, vals[usize(rb)])
+
+                        if wb == WbPost then vals[31] = offset_addr(vals[31], off)
+                    MLoadRegs(ra, rb, off, wb) ->
+                        val at = if wb == WbPost then vals[31] else offset_addr(vals[31], off)
+                        val count: u64 = if rb == NOREG then 8 else 16
+                        val e = self.check(at, count)
+
+                        if e != "" then return Err(MError(e))
+
+                        if wb == WbPre then vals[31] = at
+
+                        vals[usize(ra)] = self.read(at, 8)
+
+                        if rb != NOREG then vals[usize(rb)] = self.read(at + 8, 8)
+
+                        if wb == WbPost then vals[31] = offset_addr(vals[31], off)
                     MMovz(_, imm, sh) -> out = Some(u64(imm) << u64(sh))
                     MMovn(sz, imm, sh) -> out = Some(low(~(u64(imm) << u64(sh)), sz_bits(sz)))
                     MMovk(_, imm, sh) -> out = Some((av[0] & ~(u64(0xffff) << u64(sh))) | (u64(imm) << u64(sh)))
@@ -233,7 +287,7 @@ private struct Mach
                     MCsel(c, _) -> out = Some(if cond_holds(c, flags) then av[0] else av[1])
                     MCneg(c, sz) -> out = Some(if cond_holds(c, flags) then alu(AlSub, sz, 0, av[0]).0 else av[0])
                     MLdr(acc, sz, m) ->
-                        val p = self.address(m, av, 0, in_area, out_area, slots)
+                        val p = self.address(m, av, 0, in_area, out_area, slots, sp_of(vals, self.alloc))
                         val bytes = access_bytes(acc)
                         val e = self.check(p, u64(bytes))
 
@@ -243,14 +297,14 @@ private struct Mach
 
                         out = Some(low(if access_signed(acc) then sext(v, 8 * bytes) else v, sz_bits(sz)))
                     MStr(acc, m) ->
-                        val p = self.address(m, av, 1, in_area, out_area, slots)
+                        val p = self.address(m, av, 1, in_area, out_area, slots, sp_of(vals, self.alloc))
                         val bytes = access_bytes(acc)
                         val e = self.check(p, u64(bytes))
 
                         if e != "" then return Err(MError(e))
 
                         self.write(p, bytes, av[0])
-                    MFrameAddr(fr, off) -> out = Some(frame_at(fr, off, in_area, out_area, slots))
+                    MFrameAddr(fr, off) -> out = Some(frame_at(fr, off, in_area, out_area, slots, sp_of(vals, self.alloc)))
                     MAdr(SymGlobal(g), off) -> out = Some(offset_addr(self.globals[g.ix()], off))
                     MAdr(SymFunc(g), off) -> out = Some(offset_addr(self.func_addr(g), off))
                     MCall(callee, regs, results, _) ->
@@ -274,11 +328,24 @@ private struct Mach
 
                                 self.mm.m.funcs[usize((x - FUNC_BASE) / 16)].name
 
+                        if self.framed
+                            if vals[31] % 16 != 0 then return Err(MError(s"@${f.name}: calls with sp ${hex(vals[31])}, not 16-byte aligned"))
+
+                            // The callee finds the caller's registers, and `bl` leaves its return address in `x30`.
+                            for r in 0..<32
+                                self.file[r] = vals[r]
+
+                            self.file[30] = 0x5f000000 + self.steps
+
                         val got = self.call(name, r9, out_area)?
 
                         if self.alloc
                             for r in 0..<18
                                 vals[r] = GARBAGE
+
+                        if self.framed
+                            for r in 19..<32
+                                vals[r] = self.file[r]
 
                         for k in 0..<results.len()
                             val res = n.result(u32(k))
@@ -289,6 +356,14 @@ private struct Mach
                         // A call leaves the flags unspecified.
                         flags = 0
                     MRet(regs) ->
+                        if self.framed
+                            for r in 19..<32
+                                if vals[r] != entered[r]
+                                    return Err(MError("@" + f.name + " returns with " + (if r == 31 then "sp" else s"x${r}") + " not restored"))
+
+                            for r in 0..<32
+                                self.file[r] = vals[r]
+
                         var ret: Buf[u64] = buf()
 
                         for _ in 0..<8
@@ -315,16 +390,20 @@ private struct Mach
                 None -> return Err(MError(s"@${f.name}: a block ends with no branch"))
     end body
 
-    address(self, m: AMode, av: Buf[u64], at: usize, in_area: u64, out_area: u64, slots: Buf[u64]) -> u64 = m match
+    address(self, m: AMode, av: Buf[u64], at: usize, in_area: u64, out_area: u64, slots: Buf[u64], sp: u64) -> u64 = m match
         AmOff(off) -> offset_addr(av[at], off)
         AmIdx(sh) -> av[at] + (av[at + 1] << u64(sh))
-        AmFrame(fr, off) -> frame_at(fr, off, in_area, out_area, slots)
+        AmFrame(fr, off) -> frame_at(fr, off, in_area, out_area, slots, sp)
 end Mach
 
-private frame_at(fr: FrameRef, off: i64, in_area: u64, out_area: u64, slots: Buf[u64]) -> u64 = fr match
+private frame_at(fr: FrameRef, off: i64, in_area: u64, out_area: u64, slots: Buf[u64], sp: u64) -> u64 = fr match
     FrSlot(s) -> offset_addr(slots[s.ix()], off)
     FrIn -> offset_addr(in_area, off)
     FrOut -> offset_addr(out_area, off)
+    FrSp -> offset_addr(sp, off)
+
+// The stack pointer register of the values, which only allocated code has.
+private sp_of(vals: Buf[u64], alloc: bool) -> u64 = if alloc then vals[31] else 0
 
 // The index in `vals` of value `v`: its own, or its register's once allocated.
 private loc(rg: Buf[PReg], alloc: bool, v: usize) -> usize = if alloc then usize(rg[v]) else v
@@ -472,16 +551,23 @@ private put_const(mach: Mach, m: &Module, at: u64, c: Const)
         _ -> ()
 
 // Runs selected function `name` of `mm` with `args` in `x0`, `x1`, …, as a C caller would.
-run_mir(mm: MirModule, name: string, args: []const u64) -> MEnd = run_with(mm, buf(), false, name, args)
+run_mir(mm: MirModule, name: string, args: []const u64) -> MEnd = run_with(mm, buf(), false, false, name, args)
 
 // Runs allocated function `name` of `am` as `run_mir` does selected code, but in physical registers: a
 // value is read from the register the allocator gave it, a branch moves nothing (its arguments must
 // already be in their parameters' registers), a call leaves `x0`–`x17` unspecified, and a function starts
 // with every register unspecified, so a value kept where the convention does not keep it, or read before
 // it is written, gives a wrong answer.
-run_alloc(am: AllocModule, name: string, args: []const u64) -> MEnd = run_with(am.mm, am.regs, true, name, args)
+run_alloc(am: AllocModule, name: string, args: []const u64) -> MEnd = run_with(am.mm, am.regs, true, false, name, args)
 
-private run_with(mm: MirModule, regs: Buf[Buf[PReg]], alloc: bool, name: string, args: []const u64) -> MEnd
+// Runs final function `name` of `fm` on the machine's own stack, with one register file for the whole run:
+// `sp` and `x30` are the program's, a call leaves `x0`–`x17` unspecified and its return address in `x30`,
+// every register but the arguments starts unspecified, and a function that returns with `x19`–`x30` or
+// `sp` other than it was entered with is an error (`error: @f returns with x19 not restored`), as is a call
+// with `sp` off a 16-byte boundary.
+run_final(fm: FinalModule, name: string, args: []const u64) -> MEnd = run_with(fm.mm, fm.regs, true, true, name, args)
+
+private run_with(mm: MirModule, regs: Buf[Buf[PReg]], alloc: bool, framed: bool, name: string, args: []const u64) -> MEnd
     val m = mm.m
     var mem: Buf[u8] = buf()
 
@@ -501,7 +587,15 @@ private run_with(mm: MirModule, regs: Buf[Buf[PReg]], alloc: bool, name: string,
         addrs.push(at)
         at += if size == 0 then 1 else size
 
-    var mach = Mach(mm, mem, addrs, MEM_BASE + MEM_SIZE, 0, regs, alloc)
+    var file: Buf[u64] = buf()
+
+    for r in 0..<33
+        file.push(if r < 9 then (if r < args.len then args[r] else 0) else GARBAGE)
+
+    file[31] = MEM_BASE + MEM_SIZE
+    file[30] = 0x5f000000
+
+    var mach = Mach(mm, mem, addrs, MEM_BASE + MEM_SIZE, 0, regs, alloc, framed, file)
 
     for k in 0..<m.globals.len()
         val g = m.globals[k]

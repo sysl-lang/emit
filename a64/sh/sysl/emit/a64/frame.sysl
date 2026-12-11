@@ -1,0 +1,244 @@
+module sh.sysl.emit.a64
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{BlockId, InstId, ValueId, LocId, NOWHERE}
+import sh.sysl.emit.backend.{Frame, NOREG, makeValue, makeEffect, takeBlock, keep}
+
+// AArch64's frame pass (`docs/aarch64.md § The frame`, D164): the prologue and epilogue the `frame` hook
+// writes, and the rewrite that gives every frame address a distance from `sp`. The layout is the shared
+// pass's (`backend/frame.sysl`); this is what the layout becomes in instructions.
+//
+//     stp  x19, x20, [sp, #-48]!     the lowest pair of callee-saved registers, and the stack pointer moves
+//     stp  x21, x22, [sp, #16]       the other pairs, each at its place in the save area
+//     stp  x29, x30, [sp, #32]       the frame record, at the top of the area
+//     add  x29, sp, #32              the frame pointer, at the record
+//     sub  sp, sp, #locals           the slots and the outgoing arguments
+//
+// and the epilogue undoes it. With no callee-saved register the first line is the frame record's,
+// `stp x29, x30, [sp, #-16]!`.
+
+// A frame is probed (`___chkstk_darwin`) when it takes more than a page.
+val PROBE_ABOVE: u32 = 4096
+
+// What two `sub sp` immediates reach: a 12-bit one, and a 12-bit one shifted by 12.
+val FRAME_LIMIT: u32 = 16777216
+
+// `sub sp, sp, #bytes`, or `add`, as the shifted and the plain halves an immediate holds.
+private sp_steps(sub: bool, bytes: u32, out: Buf[MOp])
+    val lo = bytes & 0xfff
+    val hi = bytes - lo
+
+    if hi != 0 then out.push(if sub then MSubSp(hi) else MAddSp(hi))
+
+    if lo != 0 then out.push(if sub then MSubSp(lo) else MAddSp(lo))
+
+// The save area's other pairs, from the second pair on, as `st` stores them or `ld` loads them.
+private pairs_from(fr: Frame, store: bool, out: Buf[MOp])
+    val n = fr.saved.len()
+    var k = 2
+
+    while k < n
+        val b = if k + 1 < n then fr.saved[k + 1] else NOREG
+
+        out.push(if store then MSaveRegs(fr.saved[k], b, i64(8 * k), WbNone) else MLoadRegs(fr.saved[k], b, i64(8 * k), WbNone))
+        k += 2
+
+// The operations at the top of the entry; none for a function with no frame.
+prologue_ops(fr: Frame) -> Buf[MOp]
+    var out: Buf[MOp] = buf()
+
+    if !fr.has_frame then return out
+
+    val s = i64(fr.save_area)
+    val fp = A64T.frame_pointer()
+    val lr = A64T.link_register()
+    val n = fr.saved.len()
+
+    if n > 0
+        out.push(MSaveRegs(fr.saved[0], if n > 1 then fr.saved[1] else NOREG, -s, WbPre))
+        pairs_from(fr, true, out)
+        out.push(MSaveRegs(fp, lr, s - 16, WbNone))
+    else
+        out.push(MSaveRegs(fp, lr, -s, WbPre))
+
+    out.push(MSetFp(u32(s - 16)))
+
+    if fr.size() > PROBE_ABOVE then out.push(MProbe(fr.locals))
+
+    sp_steps(true, fr.locals, out)
+    out
+
+// The operations before each return.
+epilogue_ops(fr: Frame) -> Buf[MOp]
+    var out: Buf[MOp] = buf()
+
+    if !fr.has_frame then return out
+
+    val s = i64(fr.save_area)
+    val fp = A64T.frame_pointer()
+    val lr = A64T.link_register()
+    val n = fr.saved.len()
+
+    sp_steps(false, fr.locals, out)
+
+    if n > 0
+        out.push(MLoadRegs(fp, lr, s - 16, WbNone))
+        pairs_from(fr, false, out)
+        out.push(MLoadRegs(fr.saved[0], if n > 1 then fr.saved[1] else NOREG, s, WbPost))
+    else
+        out.push(MLoadRegs(fp, lr, s, WbPost))
+
+    out
+
+private setOp(f: &MFunc, i: InstId, op: MOp)
+    var n = f.insts[i.ix()]
+
+    n.op = op
+    f.insts[i.ix()] = n
+
+private setArgs(f: &MFunc, i: InstId, args: Buf[ValueId])
+    var n = f.insts[i.ix()]
+
+    n.args_at = u32(f.operands.len())
+    n.args_len = u32(args.len())
+    f.operands.extend(args.view())
+    f.insts[i.ix()] = n
+
+// A new `gpr64` value from `op`, at the end of block `b`, in register `r`.
+private scratch_value(f: &MFunc, reg: Buf[u8], b: BlockId, op: MOp, args: Buf[ValueId], loc: LocId, r: u8) -> ValueId
+    val v = makeValue(f, b, op, args, RcGpr64, loc)
+
+    while reg.len() <= v.ix()
+        reg.push(NOREG)
+
+    reg[v.ix()] = r
+    v
+
+// The distance from `sp` of frame object `o`, in a body.
+private base_of(fr: Frame, o: FrameRef) -> i64 = o match
+    FrSlot(s) -> fr.slot_at[s.ix()]
+    FrIn -> fr.in_at()
+    FrOut -> 0
+    FrSp -> 0
+
+private reach(f: &MFunc, d: i64) -> string
+    val m = if d < 0 then -d else d
+
+    if m >= i64(FRAME_LIMIT) then s"@${f.name}: an address ${d} bytes from sp is beyond the ${FRAME_LIMIT - 1} bytes a frame reaches" else ""
+
+// The same load or store, with address `m`.
+private with_mode(op: MOp, m: AMode) -> MOp = op match
+    MLdr(a, sz, _) -> MLdr(a, sz, m)
+    MStr(a, _) -> MStr(a, m)
+    _ -> op
+
+private mem_bytes(op: MOp) -> u32 = op match
+    MLdr(a, _, _) -> access_bytes(a)
+    MStr(a, _) -> access_bytes(a)
+    _ -> 0
+
+// `sp + d` as the one or two instructions that make it, the last of which is `last`; the halves of an
+// offset too long for one immediate are its page-aligned part and the rest.
+private split(d: i64) -> (u64, u64, bool)
+    val neg = d < 0
+    val m = u64(if neg then -d else d)
+    val lo = m & 0xfff
+
+    (m - lo, lo, neg)
+
+// A load or store of `$o + off` made an access at a distance from `sp`: kept if its instruction encodes
+// the distance, and otherwise reading an address built in the scratch register just before it.
+private lower_mem(f: &MFunc, reg: Buf[u8], b: BlockId, i: InstId, fr: Frame, o: FrameRef, off: i64) -> string
+    if o == FrSp then return ""
+
+    val d = base_of(fr, o) + off
+    val e = reach(f, d)
+
+    if e != "" then return e
+
+    val n = f.inst_at(i)
+
+    if is_mem_offset(d, mem_bytes(n.op))
+        setOp(f, i, with_mode(n.op, AmFrame(FrSp, d)))
+        return ""
+
+    val (hi, lo, neg) = split(d)
+    var args: Buf[ValueId] = buf()
+    var none: Buf[ValueId] = buf()
+
+    if n.op is MStr(_, _) then args.push(f.arg(i, 0))
+
+    val single = is_arith_imm(hi + lo)
+    val first = if single then d else if neg then -i64(hi) else i64(hi)
+    var base = scratch_value(f, reg, b, MFrameAddr(FrSp, first), none, n.loc, A64T.scratch())
+
+    if !single
+        var from: Buf[ValueId] = buf()
+
+        from.push(base)
+        base = scratch_value(f, reg, b, MAluI(if neg then AlSub else AlAdd, SzX, lo), from, n.loc, A64T.scratch())
+
+    args.push(base)
+    setArgs(f, i, args)
+    setOp(f, i, with_mode(n.op, AmOff(0)))
+    ""
+
+// `add xd, sp, #d`, or, when `d` does not fit an immediate, its page-aligned part into the result's
+// register and the rest added to it.
+private lower_addr(f: &MFunc, reg: Buf[u8], b: BlockId, i: InstId, fr: Frame, o: FrameRef, off: i64) -> string
+    if o == FrSp then return ""
+
+    val d = base_of(fr, o) + off
+    val e = reach(f, d)
+
+    if e != "" then return e
+
+    val n = f.inst_at(i)
+    val (hi, lo, neg) = split(d)
+
+    if is_arith_imm(hi + lo)
+        setOp(f, i, MFrameAddr(FrSp, d))
+        return ""
+
+    var none: Buf[ValueId] = buf()
+    var from: Buf[ValueId] = buf()
+    val t = scratch_value(f, reg, b, MFrameAddr(FrSp, if neg then -i64(hi) else i64(hi)), none, n.loc, reg[n.result(0).ix()])
+
+    from.push(t)
+    setArgs(f, i, from)
+    setOp(f, i, MAluI(if neg then AlSub else AlAdd, SzX, lo))
+    ""
+
+// The `frame` hook: writes the prologue at the top of the entry, an epilogue before each `ret`, and gives
+// every `$slot`, `$in` and `$out` address its distance from `sp`.
+lower_frame(f: &MFunc, reg: Buf[u8], fr: Frame) -> string
+    if fr.size() >= FRAME_LIMIT
+        return s"@${f.name}: the frame is ${fr.size()} bytes, more than the ${FRAME_LIMIT - 1} two `sub sp` instructions reach"
+
+    for bi in 0..<f.blocks.len()
+        val bid = BlockId(u32(bi))
+        val old = takeBlock(f, bid)
+
+        if bid == f.entry()
+            for op in prologue_ops(fr)
+                makeEffect(f, bid, op, buf(), NOWHERE)
+
+        for i in old
+            val n = f.inst_at(i)
+            var e = ""
+
+            n.op match
+                MRet(_) ->
+                    for op in epilogue_ops(fr)
+                        makeEffect(f, bid, op, buf(), n.loc)
+                MLdr(_, _, AmFrame(o, off)) -> e = lower_mem(f, reg, bid, i, fr, o, off)
+                MStr(_, AmFrame(o, off)) -> e = lower_mem(f, reg, bid, i, fr, o, off)
+                MFrameAddr(o, off) -> e = lower_addr(f, reg, bid, i, fr, o, off)
+                _ -> ()
+
+            if e != "" then return e
+
+            keep(f, bid, i)
+
+    ""
+end lower_frame

@@ -323,6 +323,13 @@ After allocation, the frame pass:
 - records what the unwinder needs (where each callee-saved register went, how to find the caller's
   frame) for the object writer's unwind tables.
 
+**Built (D164–D169, 2026-12-11):** the stage after allocated is **final**. The shared layout
+(`backend/frame.sysl`) sorts slots by alignment, then size, and the target's `frame` hook writes the
+prologue and epilogues and turns every `$slot`/`$in`/`$out` into a distance from `sp`; a distance an
+instruction cannot encode is built in the target's scratch register. The final verifier requires no
+symbolic address and every offset in range. Slot colouring and shrink-wrapping are not done. Unwind
+tables are the object writer's, from `Frame`.
+
 **Decided (Claude, 2026-12-10, D33):** the pass; a stack protector (`aarch64.md § The frame`, D43)
 overrides the size-and-alignment order for the objects it guards. **Decided (Claude, 2026-12-10,
 D34):** no shrink-wrapping (saving only on the paths that need it) for now. When profiles show hot

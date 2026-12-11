@@ -227,7 +227,12 @@ D123):** the checked sequences and trap blocks. **Decided (Claude, 2026-12-10, D
 - Callee-saved registers are saved in pairs with `stp`.
 - **Stack probe**: a frame larger than 4096 bytes is allocated by calling `___chkstk_darwin` with the
   size in `x9`, through `x16`, before `sp` moves (checked: 4000 bytes is not probed, 5000 is).
-- `alloca` moves `sp` at run time, so a function with one addresses its locals from `x29`.
+- The layout as built (D165): the lowest saved pair is stored with a pre-indexed `stp` that allocates the
+  save area, the record is above the pairs, `add x29, sp, #save-16` sets the frame pointer, and the
+  locals are one or two `sub sp`. Every address is `sp`-relative (D166), the caller's stack arguments at
+  `sp + frame size`. A leaf with no calls, no saved registers and slots within 128 bytes has no frame (D167).
+- `alloca` moves `sp` at run time, so a function with one addresses its locals from `x29`. (Not built:
+  `alloca`, `stack.save`/`stack.restore` and realignment are refused, D168.)
 - `stack.save` is `mov xN, sp` and `stack.restore` is `mov sp, xN` (`ir.md § Memory`).
 - Darwin user code may use 128 bytes below `sp` (the red zone) in leaf functions.
 

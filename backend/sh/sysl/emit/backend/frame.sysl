@@ -1,0 +1,160 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{Func}
+
+// The frame pass's layout, written once over a target (D164). It runs on allocated code, where every
+// frame object — the function's `slot`s, the spill and swap slots the allocator made, the area its calls
+// store their stack arguments in — is still addressed by name, and gives each a distance from the stack
+// pointer. The target's `frame` hook then rewrites every address and writes the prologue and epilogue.
+//
+// The frame, from the caller's stack pointer on entry downward:
+//
+//     the caller's stack arguments           $in, at `in_at` above the callee's stack pointer
+//     ────────────────────────────────────── ← the stack pointer on entry (aligned)
+//     the frame record and callee-saved registers      `save_area` bytes
+//     slots, largest alignment first
+//     outgoing stack arguments               `out` bytes, at the stack pointer
+//     ────────────────────────────────────── ← the stack pointer in the body
+//
+// A function that calls nothing, saves no register and keeps its slots within the target's red zone has
+// no frame: its stack pointer never moves and its slots sit below it.
+struct Frame
+    // Bytes of stack arguments the most demanding call stores at the stack pointer.
+    out: u32
+    // The distance from the stack pointer, in the body, of each slot of the function, by slot; negative
+    // for a slot in the red zone.
+    slot_at: Buf[i64]
+    // Bytes the prologue moves the stack pointer for the slots and the outgoing arguments.
+    locals: u32
+    // The callee-saved registers the function saves, in ascending order.
+    saved: Buf[PReg]
+    // Bytes of the frame record and the saved registers, a multiple of the alignment.
+    save_area: u32
+    // Whether there is a prologue at all.
+    has_frame: bool
+    // Whether the function calls anything.
+    has_call: bool
+    // Bytes of slots below the stack pointer in a function with no frame.
+    below: u32
+
+    // Bytes the frame takes from the caller's stack: the stack pointer's distance from where it was.
+    size(self) -> u32 = self.save_area + self.locals
+
+    // The distance from the stack pointer, in the body, of the caller's stack arguments.
+    in_at(self) -> i64 = i64(self.save_area + self.locals)
+end Frame
+
+// The frame of a function with no body.
+private emptyFrame() -> Frame = Frame(0, buf(), 0, buf(), 0, false, false, 0)
+
+// `n` rounded up to a multiple of `a`.
+roundUp(n: u32, a: u32) -> u32 = (n + a - 1) / a * a
+
+// The layout of `f`, whose allocation saved `saved`; or why it cannot be framed.
+frameLayout[T: Target](f: &Func[T::L], saved_in: Buf[PReg]) -> Result[Frame, string]
+    if !f.is_defined() then return Ok(emptyFrame())
+
+    val align = T.stack_align()
+    var out: u32 = 0
+    var has_call = false
+
+    for blk in f.blocks
+        for i in blk.insts
+            val op = f.inst_at(i).op
+            val n = T.out_bytes(op)
+
+            if T.is_call(op) then has_call = true
+
+            if n > out then out = n
+
+    val count = f.slots.len()
+
+    for s in f.slots
+        if s.align > align
+            return Err("@" + f.name + ": slot $" + s.name + s" asks for ${s.align}-byte alignment, above the stack's ${align}; frame realignment is not built yet")
+
+    // Largest alignment first, then largest size, so the padding between slots is least.
+    var order: Buf[usize] = buf()
+    var placed: Buf[bool] = buf()
+
+    for _ in 0..<count
+        placed.push(false)
+
+    for _ in 0..<count
+        var best = count
+
+        for k in 0..<count
+            if placed[k] then continue
+
+            if best == count
+                best = k
+            else
+                val b = f.slots[best]
+                val c = f.slots[k]
+
+                if c.align > b.align || (c.align == b.align && c.size > b.size) then best = k
+
+        placed[best] = true
+        order.push(best)
+
+    var at: Buf[i64] = buf()
+
+    for _ in 0..<count
+        at.push(0)
+
+    var cur = u64(out)
+
+    for k in order
+        val s = f.slots[k]
+        val a = u64(if s.align == 0 then 1 else s.align)
+
+        cur = (cur + a - 1) / a * a
+        at[k] = i64(cur)
+        cur += s.size
+
+    val locals = roundUp(u32(cur), align)
+    var saved: Buf[PReg] = buf()
+
+    for r in saved_in
+        var seen = false
+
+        for x in saved
+            if x == r then seen = true
+
+        if !seen then saved.push(r)
+
+    // Ascending, so the registers pair the way the saves read.
+    for a in 1..<saved.len()
+        var k = a
+
+        while k > 0 && saved[k - 1] > saved[k]
+            val t = saved[k]
+
+            saved[k] = saved[k - 1]
+            saved[k - 1] = t
+            k -= 1
+
+    if !has_call && saved.len() == 0 && locals <= T.red_zone()
+        for k in 0..<count
+            at[k] = at[k] - i64(locals)
+
+        return Ok(Frame(out, at, 0, saved, 0, false, false, locals))
+
+    // A target with no frame record saves its link register itself, among `saved`.
+    val record: u32 = if T.frame_record() then 16 else 0
+
+    Ok(Frame(out, at, locals, saved, roundUp(record + 8 * u32(saved.len()), align), true, has_call, 0))
+end frameLayout
+
+// Lays out `f`'s frame and has the target write it: the layout, or the first refusal. `reg` is the register
+// of each value of `f` and gains one for each value the frame pass makes.
+frame[T: Target](f: &Func[T::L], reg: Buf[PReg], saved: Buf[PReg]) -> Result[Frame, string]
+    val fr = frameLayout[T](f, saved)?
+
+    if f.is_defined()
+        val e = T.frame(f, reg, fr)
+
+        if e != "" then return Err(e)
+
+    Ok(fr)
