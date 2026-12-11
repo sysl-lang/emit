@@ -1,6 +1,7 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
 import sh.sysl.parsing.Span
 import sh.sysl.emit.ir as ir
 
@@ -15,8 +16,8 @@ import sh.sysl.emit.ir as ir
 enum LeafKind
     // A scalar, from an expression.
     LScalar(e: Expr)
-    // A character array's bytes, from a string literal.
-    LString(bytes: Buf[u8], wide: bool, at: Span)
+    // A character array's bytes, from a string literal of `enc`.
+    LString(bytes: Buf[u8], enc: StrEnc, at: Span)
     // A struct or union an expression gives.
     LCopy(e: Expr)
 
@@ -57,8 +58,8 @@ impl Lowerer
     init_expr(*self, t: CType, off: u64, bf: Option[BitField], e: Expr, out: *Buf[Leaf])
         if is_array(t)
             e.kind match
-                StrLit(bytes, wide) ->
-                    out.push(Leaf(off, t, LString(bytes, wide, e.span)))
+                StrLit(bytes, enc) ->
+                    out.push(Leaf(off, t, LString(bytes, enc, e.span)))
                     return
                 _ -> ()
 
@@ -205,7 +206,7 @@ impl Lowerer
         val leaves = self.leaves(t, init)
         // A string that fills the whole array leaves no byte to zero.
         val whole = leaves.len() == 1 && leaves[0].offset == 0 && (leaves[0].kind match
-            LString(bytes, false, _) -> self.string_len(t, bytes) == self.size_of(t)
+            LString(bytes, enc, _) -> enc != StrEnc.Wide && self.string_len(t, bytes, unit_size(enc)) == self.size_of(t)
             _ -> false)
 
         self.at(init.span.start)
@@ -226,57 +227,75 @@ impl Lowerer
 
                     self.at(e.span.start)
                     self.b.copy(at, v.v, self.size_value(leaf.ty), self.align_of(leaf.ty), false)
-                LString(bytes, wide, span) ->
-                    if wide
+                LString(bytes, enc, span) ->
+                    if enc == StrEnc.Wide
                         self.nyi(span, "a wide string literal")
                         continue
 
-                    val n = self.string_len(leaf.ty, bytes)
+                    val n = self.string_len(leaf.ty, bytes, unit_size(enc))
 
                     if n > 0
                         self.at(span.start)
-                        self.b.copy(at, self.string_addr(bytes), self.b.int(self.m.ptr_bits, i64.wrap(n)), 1, false)
+                        self.b.copy(at, self.string_addr(bytes, enc), self.b.int(self.m.ptr_bits, i64.wrap(n)), 1, false)
     end initialize
 
     // `t`'s size as a `ptr`-wide integer.
     size_value(*self, t: CType) -> ir.ValueId = self.b.int(self.m.ptr_bits, i64.wrap(self.size_of(t)))
 
-    // How many of a string literal's bytes and its terminator go into the array `t`: all of them, or as
-    // many as it holds (§6.7.8p14).
-    string_len(self, t: CType, bytes: Buf[u8]) -> u64
-        val whole = u64(bytes.len()) + 1
+    // How many bytes of a string literal's `bytes` and its terminator, `unit` bytes of zero, go into the
+    // array `t`: all of them, or as many as it holds (§6.7.8p14).
+    string_len(self, t: CType, bytes: Buf[u8], unit: usize) -> u64
+        val whole = u64(bytes.len() + unit)
         val room = self.size_of(t)
 
         if room < whole then room else whole
 
     // The address of a string literal's array: a constant internal global, one for each distinct
     // literal, its bytes and a terminating zero.
-    string_addr(*self, bytes: Buf[u8]) -> ir.ValueId
-        val g = self.string_global(bytes)
+    string_addr(*self, bytes: Buf[u8], enc: StrEnc) -> ir.ValueId
+        val g = self.string_global(bytes, enc)
 
         self.b.constant(self.m.address(ir.SymGlobal(g), 0))
 
-    string_global(*self, bytes: Buf[u8]) -> ir.GlobalId
-        val key = sysl.text.from_utf8_lossy(bytes.view())
+    // The global of the string literal `bytes` of `enc`: an array of `char`, `char16_t` or `char32_t`
+    // elements with their terminating zero, aligned as an element is. Two literals are one global when
+    // their elements are the same bytes of the same size.
+    string_global(*self, bytes: Buf[u8], enc: StrEnc) -> ir.GlobalId
+        val unit = unit_size(enc)
+        var spelled = str_builder()
+
+        spelled.push(s"${unit}:")
+
+        for x in bytes
+            spelled.push(f"${x}%02x")
+
+        val key = spelled.finish()
 
         self.strings.get(key) match
             Some(g) -> return g
             None -> ()
 
-        val n = u64(bytes.len()) + 1
-        val l = self.layout_of(ctype(TArray(t_char(), Some(n), None)), Span(0, 0))
+        val target = self.tables.target
+        val elem = enc match
+            Narrow -> t_char()
+            Wide -> t_int_of(target.wchar_type)
+            Utf16 -> t_int_of(target.char16_type)
+            Utf32 -> t_int_of(target.char32_type)
+        val n = u64(bytes.len() / unit) + 1
+        val l = self.layout_of(ctype(TArray(elem, Some(n), None)), Span(0, 0))
         var whole: Buf[u8] = buf()
 
         for x in bytes
             whole.push(x)
 
-        whole.push(0)
+        for _ in 0..<unit
+            whole.push(0)
 
         var pieces: Buf[ir.Piece] = buf()
 
         pieces.push(ir.Piece(0, ir.PvBytes(whole)))
 
-        val g = self.m.layout_global(s"str.${self.strings.len()}", l, Some(pieces), 1, true, ir.LkInternal)
+        val g = self.m.layout_global(s"str.${self.strings.len()}", l, Some(pieces), u32(unit), true, ir.LkInternal)
 
         self.strings.put(key, g)
         g
@@ -453,10 +472,10 @@ impl Lowerer
             if !s.is_static then return None
 
             Some((ir.SymGlobal(self.global_named(s, e.span)), 0))
-        StrLit(bytes, wide) ->
-            if wide then return None
+        StrLit(bytes, enc) ->
+            if enc == StrEnc.Wide then return None
 
-            Some((ir.SymGlobal(self.string_global(bytes)), 0))
+            Some((ir.SymGlobal(self.string_global(bytes, enc)), 0))
         Index(base, index) ->
             val (pe, ie) = if is_ptr(self.type_of(base)) || is_array(self.type_of(base)) then (base, index) else (index, base)
 
@@ -531,12 +550,12 @@ impl Lowerer
                             val c = self.scalar_const(leaf.ty, e)
 
                             self.put_span(&spans, leaf.offset, self.size_of(leaf.ty), ir.PvConst(c))
-                LString(bytes, wide, span) ->
-                    if wide
+                LString(bytes, enc, span) ->
+                    if enc == StrEnc.Wide
                         self.nyi(span, "a wide string literal")
                         continue
 
-                    val n = self.string_len(leaf.ty, bytes)
+                    val n = self.string_len(leaf.ty, bytes, unit_size(enc))
                     var out: Buf[u8] = buf()
 
                     for i in 0..<n
