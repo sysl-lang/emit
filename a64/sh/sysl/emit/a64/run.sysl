@@ -130,6 +130,20 @@ private struct Mach
         Ok(out)
     end call
 
+    // Why `x29` is not the running function's frame record, or "": at a call it must sit at the top of the
+    // frame, 16 bytes below `sp` as the function was entered (`entered`), and hold the caller's `x29` and
+    // the return address, which is how Darwin's tools walk the stack.
+    record_error(self, vals: Buf[u64], entered: Buf[u64]) -> string
+        val fp = vals[29]
+
+        if fp + 16 != entered[31] || self.check(fp, 16) != ""
+            return s"x29 ${hex(fp)}, not the frame record at the top of the frame"
+
+        if self.read(fp, 8) != entered[29] || self.read(fp + 8, 8) != entered[30]
+            return s"a frame record at ${hex(fp)} that does not hold the caller's x29 and x30"
+
+        ""
+
     // Runs `f` to its `ret`.
     run(*self, f: &MFunc, inr: Buf[u64], in_area: u64) -> Result[Buf[u64], MEnd]
         if self.framed then return self.body(f, inr, in_area, 0, buf())
@@ -167,7 +181,8 @@ private struct Mach
         for _ in 0..<(if self.alloc then 256 else f.values.len())
             vals.push(if self.alloc then GARBAGE else 0)
 
-        // What the function was entered with: `x19`–`x30` and `sp` must be the same at its `ret`.
+        // What the function was entered with: `x18` (the platform's, never written), `x19`–`x30` and `sp`
+        // must be the same at its `ret`.
         var entered: Buf[u64] = buf()
 
         if self.framed
@@ -175,6 +190,9 @@ private struct Mach
                 vals[r] = self.file[r]
                 entered.push(self.file[r])
 
+        // The lowest address `sp` may move to: a page below where it was on entry, and, after a probe, the
+        // bottom of what the probe touched.
+        var floor = if self.framed then offset_addr(vals[31], -i64(PROBE_ABOVE)) else 0
         var flags: u8 = 0
         var b = f.entry()
 
@@ -202,16 +220,41 @@ private struct Mach
                         vals[31] = offset_addr(vals[31], -i64(bytes))
 
                         if vals[31] < MEM_BASE + 0x10000 then return Err(MError("the stack is exhausted"))
+
+                        if vals[31] < floor
+                            return Err(MError(s"@${f.name}: moves sp to ${hex(vals[31])}, more than a page below the last address probed"))
                     MAddSp(bytes) -> vals[31] = offset_addr(vals[31], i64(bytes))
                     MSetFp(off) -> vals[29] = offset_addr(vals[31], i64(off))
-                    MProbe(_) ->
+                    MProbe(bytes) ->
+                        // `bl ___chkstk_darwin`: a call, so `sp` is aligned; it touches every page down to
+                        // `sp - bytes`, and leaves `x9`, `x16`, `x17`, `x30` and the flags unspecified.
+                        if vals[31] % 16 != 0 then return Err(MError(s"@${f.name}: probes with sp ${hex(vals[31])}, not 16-byte aligned"))
+
+                        val bad = self.record_error(vals, entered)
+
+                        if bad != "" then return Err(MError(s"@${f.name}: probes with " + bad))
+
+                        val bottom = offset_addr(vals[31], -i64(bytes))
+
+                        if bottom < MEM_BASE + 0x10000 then return Err(MError("the stack is exhausted"))
+
+                        if bottom < floor then floor = bottom
+
                         vals[9] = GARBAGE
                         vals[16] = GARBAGE
                         vals[17] = GARBAGE
+                        vals[30] = GARBAGE
                         flags = 0
                     MSaveRegs(ra, rb, off, wb) ->
                         val at = if wb == WbPost then vals[31] else offset_addr(vals[31], off)
                         val count: u64 = if rb == NOREG then 8 else 16
+
+                        val bad = misaligned(f, n.op, vals[31])
+
+                        if bad != "" then return Err(MError(bad))
+
+                        if wb == WbPre && at < MEM_BASE + 0x10000 then return Err(MError("the stack is exhausted"))
+
                         val e = self.check(at, count)
 
                         if e != "" then return Err(MError(e))
@@ -226,6 +269,10 @@ private struct Mach
                     MLoadRegs(ra, rb, off, wb) ->
                         val at = if wb == WbPost then vals[31] else offset_addr(vals[31], off)
                         val count: u64 = if rb == NOREG then 8 else 16
+                        val bad = misaligned(f, n.op, vals[31])
+
+                        if bad != "" then return Err(MError(bad))
+
                         val e = self.check(at, count)
 
                         if e != "" then return Err(MError(e))
@@ -288,6 +335,10 @@ private struct Mach
                     MCneg(c, sz) -> out = Some(if cond_holds(c, flags) then alu(AlSub, sz, 0, av[0]).0 else av[0])
                     MLdr(acc, sz, m) ->
                         val p = self.address(m, av, 0, in_area, out_area, slots, sp_of(vals, self.alloc))
+                        val bad = if self.framed && m is AmFrame(FrSp, _) then misaligned(f, n.op, vals[31]) else ""
+
+                        if bad != "" then return Err(MError(bad))
+
                         val bytes = access_bytes(acc)
                         val e = self.check(p, u64(bytes))
 
@@ -298,6 +349,10 @@ private struct Mach
                         out = Some(low(if access_signed(acc) then sext(v, 8 * bytes) else v, sz_bits(sz)))
                     MStr(acc, m) ->
                         val p = self.address(m, av, 1, in_area, out_area, slots, sp_of(vals, self.alloc))
+                        val bad = if self.framed && m is AmFrame(FrSp, _) then misaligned(f, n.op, vals[31]) else ""
+
+                        if bad != "" then return Err(MError(bad))
+
                         val bytes = access_bytes(acc)
                         val e = self.check(p, u64(bytes))
 
@@ -331,6 +386,10 @@ private struct Mach
                         if self.framed
                             if vals[31] % 16 != 0 then return Err(MError(s"@${f.name}: calls with sp ${hex(vals[31])}, not 16-byte aligned"))
 
+                            val bad = self.record_error(vals, entered)
+
+                            if bad != "" then return Err(MError(s"@${f.name}: calls with " + bad))
+
                             // The callee finds the caller's registers, and `bl` leaves its return address in `x30`.
                             for r in 0..<32
                                 self.file[r] = vals[r]
@@ -357,7 +416,7 @@ private struct Mach
                         flags = 0
                     MRet(regs) ->
                         if self.framed
-                            for r in 19..<32
+                            for r in 18..<32
                                 if vals[r] != entered[r]
                                     return Err(MError("@" + f.name + " returns with " + (if r == 31 then "sp" else s"x${r}") + " not restored"))
 
@@ -401,6 +460,11 @@ private frame_at(fr: FrameRef, off: i64, in_area: u64, out_area: u64, slots: Buf
     FrIn -> offset_addr(in_area, off)
     FrOut -> offset_addr(out_area, off)
     FrSp -> offset_addr(sp, off)
+
+// Why `op` of `f`, an access based on `sp`, faults with `sp` where it is, or "": the architecture's stack
+// alignment check wants `sp` 16-aligned whenever it is a base register.
+private misaligned(f: &MFunc, op: MOp, sp: u64) -> string =
+    if sp % 16 == 0 then "" else s"@${f.name}: ${mword(op)}: accesses memory with sp ${hex(sp)}, not 16-byte aligned"
 
 // The stack pointer register of the values, which only allocated code has.
 private sp_of(vals: Buf[u64], alloc: bool) -> u64 = if alloc then vals[31] else 0
@@ -562,9 +626,10 @@ run_alloc(am: AllocModule, name: string, args: []const u64) -> MEnd = run_with(a
 
 // Runs final function `name` of `fm` on the machine's own stack, with one register file for the whole run:
 // `sp` and `x30` are the program's, a call leaves `x0`–`x17` unspecified and its return address in `x30`,
-// every register but the arguments starts unspecified, and a function that returns with `x19`–`x30` or
-// `sp` other than it was entered with is an error (`error: @f returns with x19 not restored`), as is a call
-// with `sp` off a 16-byte boundary.
+// every register but the arguments starts unspecified, and a function that returns with `x18`–`x30` or
+// `sp` other than it was entered with is an error (`error: @f returns with x19 not restored`), as is a call,
+// a probe or an `sp`-based access with `sp` off a 16-byte boundary, and a `sub sp` that lands more than a
+// page below the last address probed (`docs/aarch64.md § The frame`, D169, D170).
 run_final(fm: FinalModule, name: string, args: []const u64) -> MEnd = run_with(fm.mm, fm.regs, true, true, name, args)
 
 private run_with(mm: MirModule, regs: Buf[Buf[PReg]], alloc: bool, framed: bool, name: string, args: []const u64) -> MEnd

@@ -80,7 +80,10 @@ against clang's output.
   the callee may rely on it (**Darwin**; checked: the caller emits `sxtb`/`and #0xffff`, the callee
   does nothing). Standard AAPCS64 leaves the upper bits unspecified.
 - **Stack arguments** are packed at their natural size and alignment, not in 8-byte slots
-  (**Darwin**; checked: a `char`, `short`, `char` land at `sp+0`, `+2`, `+4`).
+  (**Darwin**; checked: a `char`, `short`, `char` land at `sp+0`, `+2`, `+4`). The caller stores only
+  the C width, so the extension the register rule above gives for free is the callee's on the stack: it
+  loads a signed narrow argument with `ldrsb`/`ldrsh`/`ldrsw` and an unsigned one with `ldrb`/`ldrh`/`ldr
+  w` (D170). The caller stores a 64-bit value of a 4-byte C type through its 32-bit view.
 - **Variadic arguments** — everything after the `...` — go on the stack, never in registers
   (**Darwin**; checked). Each takes a slot of at least 8 bytes, aligned to its own alignment when
   that is more: `vf(1, 2, (__int128)3, 4)` puts `2` at offset 0, the `__int128` at 16 (not 8) and
@@ -223,10 +226,12 @@ D123):** the checked sequences and trap blocks. **Decided (Claude, 2026-12-10, D
 ```
 
 - The frame pointer is always set up (`stp x29, x30, [sp, #-16]!`, `mov x29, sp`) except in leaf
-  functions that use no stack at all; Apple's tools and profilers walk frames by it.
+  functions that call nothing, save nothing and keep their slots within the red zone (D167); Apple's
+  tools and profilers walk frames by it. At every call `x29` addresses the record at the top of the frame.
 - Callee-saved registers are saved in pairs with `stp`.
-- **Stack probe**: a frame larger than 4096 bytes is allocated by calling `___chkstk_darwin` with the
-  size in `x9`, through `x16`, before `sp` moves (checked: 4000 bytes is not probed, 5000 is).
+- **Stack probe**: a frame — save area and locals — larger than 4096 bytes is probed with `mov x9,
+  #locals; bl ___chkstk_darwin` after `x29` is set and before `sp` moves over the locals (checked: 4000
+  bytes is not probed, 5000 is). The `bl` destroys `x30`, which the record already holds (D167).
 - The layout as built (D165): the lowest saved pair is stored with a pre-indexed `stp` that allocates the
   save area, the record is above the pairs, `add x29, sp, #save-16` sets the frame pointer, and the
   locals are one or two `sub sp`. Every address is `sp`-relative (D166), the caller's stack arguments at

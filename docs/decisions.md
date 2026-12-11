@@ -2357,8 +2357,13 @@ be correct in selection before anything runs.
 each slot's distance from `sp`, locals, saved registers, save area, whether there is a frame) from the
 allocation's saved registers, and calls the target's `frame` hook (D158), which rewrites addresses and
 writes the prologue and epilogue. `Target` gains `stack_align`, `frame_pointer`, `link_register`,
-`frame_record`, `red_zone`, `out_bytes` (the stack bytes a call stores), `scratch` and `frame`. The hook
-has no default yet: a default needs the roles of the encodings, which the second target will show.
+`frame_record`, `red_zone`, `out_bytes` (the stack bytes a call stores), `scratch` and `frame`. **The
+hook is the one exception to D158's "every hook but the last has a working default"**, until the roles
+exist: a working default would write the prologue from the store-pair, stack-adjust and frame-address
+roles (D150, D158), and `Target` has no roles yet — only A64's hand-written `MOp`s. A default that
+refuses ("this target has no frame pass") would compile a target that cannot finish a function, which is
+the hidden-default trap D158 names; a missing method is a compile error, which says it sooner. Trigger:
+the roles land with the second target's description, and the default is written over them then.
 The stage after allocated is **final**: no `$slot`, `$in` or `$out` remains, every offset encodes, and the
 prologue and epilogues are operations of the function. `FinalModule` is the allocated module, its
 register table (extended by what the pass made) and each function's `Frame`.
@@ -2390,7 +2395,9 @@ caller's frame, against `aarch64.md`'s picture; *`sub sp` first, plain stores* �
 including `$in` at `sp + frame size`. `x29` is set and kept but never addressed from (no dynamic `sp`
 movement exists yet). A load or store whose offset does not encode (scaled 12 bits, or unscaled 9) reads
 an address built in the target's scratch register, `x16`, just before it (`add x16, sp, #hi`, `add x16,
-x16, #lo`); a frame address that does not encode is built in its own result register. The final checker
+x16, #lo`), or `sub` for a negative distance (a constant `ptr.add` below a red-zone slot folds into
+the access, so a negative far distance is reachable); a frame address that does not encode is built in
+its own result register, either sign. The final checker
 accepts a value in the scratch register and nothing else reserved. `arg` may now follow the prologue
 (extends D139). Offsets and frames reach 2^24 − 1; beyond that the pass refuses
 (`the frame is N bytes, more than the 16777215 two `sub sp` instructions reach`).
@@ -2405,9 +2412,21 @@ visible in the text and the checker.
 
 **Decision:** Such a function adjusts nothing: its slots are at negative `sp` offsets (the red zone) and
 its stack arguments at `sp + off`. A call, a saved register, or locals above the red zone gives it a
-full frame with a record. A frame is **probed** (`probe`, standing for `mov x9, #n; bl
-___chkstk_darwin`; destroys `x9`, `x16`, `x17`, flags) when it takes more than 4096 bytes (D42).
-**Alternatives:** *Always a frame record* — Darwin's clang omits it in leaves; D42 allows it.
+full frame with a record. Apple's ABI allows both: a leaf may skip the frame record, and the 128 bytes
+below `sp` are not touched by signal delivery. A frame is **probed** (`probe n`, standing for `mov x9,
+#n; bl ___chkstk_darwin`) when the whole frame — save area and locals — takes more than 4096 bytes (D42).
+The probe sits after `add x29` and before the first `sub sp`: it is a call, so `sp` is aligned and `x29`
+is a valid record there, and, being a `bl`, it destroys `x30` (already in the record) as well as `x9`,
+`x16`, `x17` and the flags; arguments in `x0`–`x8` survive it, which is why it may precede the `arg`s.
+**Probe: `___chkstk_darwin`, not an inline loop (amended 2026-12-11).** The inline probe (LLVM's
+stack-clash loop, `sub`/`str xzr` a page at a time) needs no symbol and suits a bare-metal target, but on
+Darwin the platform routine is what Apple's clang emits, it checks against the thread's real stack bounds
+rather than assuming a guard-page size, and it is one instruction pair in every frame instead of a loop
+whose scratch registers the prologue would have to own. A bare-metal target chooses the inline loop in
+its own `frame` hook. A 4096-byte threshold is a quarter of Darwin arm64's 16 KiB guard page, so the at
+most one unprobed page a caller leaves plus the callee's never skip the guard.
+**Alternatives:** *Always a frame record* — Darwin's clang omits it in leaves; D42 allows it. *Inline
+probe* — above.
 **Why:** the common small leaf costs nothing.
 
 ## D168. `alloca`, `stack.save`/`stack.restore` and frame realignment (D72) stay refused
@@ -2415,18 +2434,42 @@ ___chkstk_darwin`; destroys `x9`, `x16`, `x17`, flags) when it takes more than 4
 
 **Decision:** Not built. A slot asking for more than 16 bytes of alignment is refused by the frame pass
 (`slot $s asks for 32-byte alignment, above the stack's 16; frame realignment is not built yet`);
-`alloca` and `stack.save`/`stack.restore` keep their selection refusals unchanged. D72 covers `alloca` only
-with realignment, and a plain `alloca` moves `sp` under the outgoing-argument area, which needs the
-dynamic-`sp` addressing and call frames D72 describes together. Trigger: cmit needs `alloca`, a VLA or
-`_Alignas(32)`. Those refusals' wording ("and the frame is not built yet") is now stale and should read
-"dynamic stack allocation is not built yet" when they are lifted.
+`alloca` and `stack.save`/`stack.restore` keep their selection refusals, reworded now that the frame
+exists (`it moves the stack pointer at run time, and dynamic stack allocation is not built yet`), as is
+`tail call`'s (`a tail call tears this frame down and reuses its incoming argument area, and tail calls are
+not built yet`). D72 covers `alloca` only with realignment, and a plain `alloca` moves `sp` under the
+outgoing-argument area, which needs the dynamic-`sp` addressing and call frames D72 describes together.
+Trigger: cmit needs `alloca`, a VLA or `_Alignas(32)`.
 **Alternatives:** *Build alloca alone* — it would be redone for D72's base pointer.
 
 ## D169. The final interpreter shares one register file and checks what a callee must preserve
 *2026-12-11 · `interpreter.md`*
 
 **Decision:** `run_final` keeps `x0`–`x30` and `sp` in one file for the whole run, with the program's own
-stack. A call sets `x30` to a token; a callee that returns with `x19`–`x30` or `sp` other than at entry is
-an error (`@f returns with x19 not restored`), as is a call with `sp` off 16 bytes. Every register but the
-arguments starts as garbage, and a call leaves `x0`–`x17` garbage.
+stack. A call sets `x30` to a token; a callee that returns with `x18`–`x30` or `sp` other than at entry is
+an error (`@f returns with x19 not restored`; `x18` is Darwin's and never written), as is a call with `sp`
+off 16 bytes. Every register but the arguments starts as garbage, and a call leaves `x0`–`x17` garbage.
+**Amended 2026-12-11, what else a run checks:** at every call and every probe, `x29` must sit 16 bytes
+below the entry `sp` and hold the caller's `x29` and the return address (a valid frame record at the top
+of the frame); every `sp`-based access (`stp`, `ldp`, `[sp, #d]`) needs `sp` 16-aligned, as the hardware's
+stack-alignment check does; a probe also clobbers `x9`, `x16`, `x17`, `x30` and the flags, and a `sub sp`
+may land at most a page below the entry `sp` or the bottom of the last probe; a pre-indexed save or a
+`sub sp` into the globals is `the stack is exhausted`.
 **Why:** a missed save or restore, or a wrong frame size, is a wrong answer or a named error at once.
+
+## D170. A narrow stack argument is extended by the callee's load; the caller stores the C width
+*2026-12-11 · `aarch64.md` § The calling convention*
+
+**Decision:** Darwin packs a stack argument at its C size, so a `char` is one byte in memory and no
+caller-side extension survives the trip. The callee's entry loads a `sext from` parameter narrower than
+its register sign-extending (`ldrsb`, `ldrsh`, `ldrsw`) and every other one zero-extending (`ldrb`,
+`ldrh`, `ldr w`), so the value in the register is what the register rule (the caller extends to 32 bits)
+promises. The caller stores the C width; a 64-bit value whose C type is 4 bytes or fewer is stored through
+its 32-bit view (a `copy` to `gpr32`), as `str.w`, `strh` and `strb` take a `w` register. Found by the
+frame pass's run of mixed-size stack arguments: the entry loaded a `signed char` with `ldrb`, and a call
+storing an `i64 sext from i32` failed the MIR verifier.
+**Alternatives:** *Store 8-byte slots* — AAPCS64's rule, which Darwin's callers do not follow, so a
+clang-compiled caller would be read wrongly. *Extend after a zero-extending load* — one more instruction
+for what the load does itself.
+**Why:** the boundary is one classifier (D157); both sides of it must agree with what Apple's clang emits
+and reads.
