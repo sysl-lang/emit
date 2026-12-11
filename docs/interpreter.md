@@ -98,7 +98,9 @@ multiple of its alignment that is **never a multiple of twice it**, so an access
 alignment than its allocation promises is misaligned from its first byte, whatever the run. An
 address is never reused, so every use after free is caught. A byte holds its value, a poison flag
 and a fragment (the stored pointer's allocation and the byte's index in it); a pointer loaded keeps
-its provenance only when its bytes are one pointer's fragments, in order. A stack slot is named
+its provenance only when its bytes are one pointer's fragments, in order. A load of any other type
+exposes the allocation of every fragment among its bytes, poison or not (D94); a pointer load, a
+`copy`, and `memcmp` and `strlen`, which return no bytes, expose nothing. A stack slot is named
 `$s in @f`, an `alloca` `alloca #k in @f`, a heap allocation `@malloc #k` (k counts every
 allocation of the run), a mark `mark #k in @f`. The live allocations may hold `max_bytes` (16 MiB by
 default); a run that needs more, or fills the address space, is inconclusive. A mark is an

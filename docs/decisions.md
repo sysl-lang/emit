@@ -1295,6 +1295,7 @@ effect, and deleting an unused load would become a transformation that can make 
 front end has asked for; zero extension is what `ptr.addr` widened back gives. *Checking provenance on
 calls* — code is not data an access reads, and compiled code cannot tell.
 **Why:** the cast stays a pure function of the state at the cast, and `load` stays deletable.
+**Superseded in part by D94:** an integer load of a pointer's bytes exposes; the rest stands.
 
 ## D92. The undefined-behaviour list names every misuse of memory
 *2026-12-10 · `ir.md` § Undefined behaviour, § Poison and freeze, § Memory; `interpreter.md` § Undefined behaviour and traps*
@@ -1328,3 +1329,26 @@ do it. *`memcmp`'s sign only* — what C promises; the difference is what Darwin
 comparison against compiled code needs one value.
 **Why:** enough of `stdlib.h` and `string.h` to write tests of the memory model in IR, each function
 checking its accesses exactly as `copy` and `fill` do.
+
+## D94. An integer load of a pointer's bytes exposes its allocation
+*2026-12-10 · decided by the director · `ir.md` § Effects, § Pointers and provenance; `interpreter.md` § Memory; `ir/…/desc.sysl`, `module.sysl`; `interp/…/memory.sysl`*
+
+**Supersedes D91's exposure rule.**
+**Decision:** A `load` of anything but a pointer (or a vector of pointers) whose bytes include any pointer
+fragment exposes, at the load, each allocation those fragments point to; the value loaded has no
+provenance. One fragment is enough, and a load that comes out poison still read its fragments. A
+pointer-typed load, a `copy`, and a `store` of a pointer expose nothing. A host function exposes only
+if it returns bytes as an integer; `memcmp` and `strlen` decide on bytes and return none, so they do
+not. A load's descriptor carries `exposes`, since it cannot see its type; `Module.inst_effects`
+removes it for a load of pointers. A pass may delete a non-pointer load unused, move it across another
+`exposes` operation, or treat it as pure only when it proves the bytes hold no pointer fragment.
+**Alternatives:** *D91: expose nothing, and let the front end write `ptr.expose`* — cmit cannot know
+which copies carry pointer bytes (`memcpy` through `void *`, a `char` loop, a union), so
+`memcpy(&u, &p, sizeof p); *(int *)u = 1;`, defined in C17 with TS 6010, would be undefined in EMIT,
+and an optimiser trusting that `ptr.from_exposed` pointers miss unexposed allocations would
+miscompile it. *Exposing on every copy* — a `copy` keeps the fragments, so the pointer is still a
+pointer and nothing about it has been revealed. *Exposing on a pointer load* — the provenance travels
+with the value; nothing is lost that exposure would have to stand in for.
+**Why:** it is the one place an address escapes its provenance without an operation saying so, which
+is LLVM's provenance-bug class; the cost is that dead integer loads need a proof to delete, which
+mem2reg and store-to-load forwarding already have.

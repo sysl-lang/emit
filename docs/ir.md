@@ -237,7 +237,7 @@ Each operation has an effect set drawn from:
 | `sync` | an atomic, a fence, or a `volatile` access: ordered with other threads or devices |
 | `fpenv` | reads or writes the floating-point environment (a float op in `observe` mode) |
 | `control` | transfers control (terminators, calls that may not return, `if`/`loop`/`block`) |
-| `exposes` | changes or reads the set of exposed allocations (`ptr.expose`, `ptr.from_exposed`) |
+| `exposes` | changes or reads the set of exposed allocations (`ptr.expose`, `ptr.from_exposed`, and a `load` of anything but pointers, which exposes the pointers whose bytes it reads) |
 
 An operation with the empty set is **pure**: it may be moved, merged, speculated or deleted when its
 result is unused. `freeze` is pure with one restriction: it may be merged or hoisted but never
@@ -249,6 +249,10 @@ Cranelift-style, needs.)
 
 A call's effects are its callee's declared effects (a function attribute, below), or all of them
 when the callee is unknown.
+
+A load of a non-pointer type has `exposes` (D94, Pointers and provenance): a pass may drop that
+effect for one load — delete it unused, move it across another `exposes` operation, treat it as pure
+— only after proving its bytes hold no pointer fragment.
 
 ### Integer arithmetic
 
@@ -407,12 +411,24 @@ unsigned and cut or zero-extended to the pointer's width, as `ptr.addr`'s result
 be. `ptr.from_exposed` chooses at the cast: the live exposed allocation whose footprint, one past
 its end included, holds the address. Two can only when one ends where the next begins, and then the
 first access decides (PNVI-ae-udi); the interpreter leaves gaps between allocations, so it never
-meets the case. A pointer's bytes read as an integer give its address with no provenance and expose
-nothing, so `load` keeps no `exposes` effect and an unused load may still be deleted; C's rule that
-reading a pointer's representation exposes it (TS 6010) is the front end's to state with
-`ptr.expose`. A call through a pointer reaches the function at its address; code is not an
+meets the case. A call through a pointer reaches the function at its address; code is not an
 allocation that an access reads, so its provenance is not consulted. **Decided (Claude, 2026-12-10,
 D91).**
+
+**A load that reads a pointer's bytes as anything but a pointer exposes.** A `load` of a non-pointer
+type whose bytes include any pointer fragment (one byte of a stored pointer is enough) exposes, at the
+load, each allocation those fragments point to; the loaded value has no provenance. This is C's rule
+that reading an object's representation exposes it (TS 6010), and a front end cannot always state it
+itself: a `memcpy` through `void *`, a `char` loop or a union may carry a pointer's bytes into an
+integer without the front end knowing. A `load` of a pointer (or a vector of pointers), a `copy`, and
+a `store` of a pointer expose nothing. So a load's descriptor carries `exposes`, and
+`Module.inst_effects` removes it for a load of pointers. **The rule passes follow:** an integer (or
+float, or vector) load may be deleted when unused, moved across another `exposes` operation, or
+treated as pure **only when the pass proves its bytes hold no pointer fragment** — mem2reg seeing
+every store to the slot be an integer's, say. Otherwise it keeps its place among the `exposes`
+operations, as a `ptr.expose` does. A host function exposes only if it hands bytes back as an
+integer; `memcmp` and `strlen` decide on bytes and return none, so they do not. **Decided
+(director, 2026-12-10, D94, superseding D91's exposure rule).**
 
 `null` has no provenance. Integer arithmetic never creates provenance; only `ptr.from_exposed` and
 `ptr.with_addr` turn an integer into a usable pointer, so an optimiser can tell exactly which
