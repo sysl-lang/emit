@@ -8,12 +8,18 @@ copying its architecture — see [`docs/design.md`](docs/design.md).
 
 The repository is a workspace:
 
-- **`cmit/`** — a C99 front end (lexer, preprocessor, parser, type checker), the front end EMIT is
-  developed and tested against.
+- **`cmit/`** — a C17 front end (lexer, preprocessor, parser, type checker, lowering to EMIT's IR;
+  [`docs/cmit.md`](docs/cmit.md), [`docs/c17.md`](docs/c17.md)), the front end EMIT is developed and
+  tested against.
 - **`ir/`** — the intermediate representation ([`docs/ir.md`](docs/ir.md)): module, operations,
-  builder, text printer and parser, verifier.
+  layouts, builder, text printer and parser, verifier.
 - **`interp/`** — the reference interpreter ([`docs/interpreter.md`](docs/interpreter.md)): integer
-  values with poison, control flow, calls, traps and undefined behaviour.
+  values with poison, pointers with provenance, byte-level memory, control flow, calls, traps and
+  undefined behaviour.
+- **`legal/`** — legalisation of the IR for a target ([`docs/mir.md`](docs/mir.md) § Legalisation):
+  narrow integers promoted, wide ones split into 64-bit limbs, wide division to runtime calls.
+
+Design decisions, with the alternatives weighed, are logged in [`docs/decisions.md`](docs/decisions.md).
 
 The back end's other members arrive as the design settles.
 
