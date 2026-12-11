@@ -1,0 +1,448 @@
+module sh.sysl.emit.obj
+
+import sysl.buf.{Buf, buf}
+import sysl.slices.sort_by
+
+// The Mach-O writer (`docs/aarch64.md § Mach-O`, D44, D179–D185): a relocatable object, `MH_OBJECT`,
+// with one unnamed `LC_SEGMENT_64` holding every section, `LC_BUILD_VERSION`, `LC_SYMTAB` and
+// `LC_DYSYMTAB`. It reads an `Object` and a target's few Mach-O facts and knows no instruction: each
+// relocation arrives with its type number and where its addend goes (D161, D181).
+
+val MH_MAGIC_64: u32 = 0xfeedfacf
+val MH_OBJECT: u32 = 1
+val MH_SUBSECTIONS_VIA_SYMBOLS: u32 = 0x2000
+val LC_SYMTAB: u32 = 0x2
+val LC_DYSYMTAB: u32 = 0xb
+val LC_SEGMENT_64: u32 = 0x19
+val LC_BUILD_VERSION: u32 = 0x32
+val S_ZEROFILL: u32 = 0x1
+val S_CSTRING_LITERALS: u32 = 0x2
+val S_ATTR_PURE_INSTRUCTIONS: u32 = 0x80000000
+val S_ATTR_SOME_INSTRUCTIONS: u32 = 0x400
+val N_EXT: u64 = 0x01
+val N_SECT: u64 = 0x0e
+val N_WEAK_REF: u64 = 0x0040
+val N_WEAK_DEF: u64 = 0x0080
+
+// The header, the segment command without its sections, one section, and the other three commands.
+val HEADER_SIZE: u64 = 32
+val SEGMENT_SIZE: u64 = 72
+val SECTION_SIZE: u64 = 80
+val BUILD_VERSION_SIZE: u64 = 24
+val SYMTAB_SIZE: u64 = 24
+val DYSYMTAB_SIZE: u64 = 80
+val NLIST_SIZE: u64 = 16
+val RELOC_SIZE: u64 = 8
+
+// What a target says about its Mach-O objects, the `object_extras` hook of `docs/backends.md`: the CPU
+// the header names, and the platform and versions `LC_BUILD_VERSION` names, each `x.y.z` as
+// `x << 16 | y << 8 | z`.
+struct MachoTarget derives Eq
+    cputype: u32
+    cpusubtype: u32
+    platform: u32
+    minos: u32
+    sdk: u32
+
+// A version `x.y.z` as Mach-O writes it.
+macho_version(x: u32, y: u32, z: u32) -> u32 = (x << 16) | (y << 8) | z
+
+// A section kind's segment, name and flags (D180).
+macho_section(k: SecKind) -> (string, string, u32) = k match
+    SkText -> ("__TEXT", "__text", S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)
+    SkConst -> ("__TEXT", "__const", 0)
+    SkConstRel -> ("__DATA", "__const", 0)
+    SkCString -> ("__TEXT", "__cstring", S_CSTRING_LITERALS)
+    SkData -> ("__DATA", "__data", 0)
+    SkZero -> ("__DATA", "__bss", S_ZEROFILL)
+
+private sec_title(k: SecKind) -> string
+    val (seg, name, _) = macho_section(k)
+
+    seg + "," + name
+
+// How symbol `s` is spelled in the object: `_` and its C name, or `l_` and its name for a local in a
+// section of strings, a label the linker keeps out of the executable (D182).
+macho_name(o: Object, s: Symbol) -> string = s.def match
+    DfSection(sec, _, _) ->
+        if s.bind == BdLocal && usize(sec) < o.sections.len() && o.sections[usize(sec)].kind == SkCString then "l_" + s.name else "_" + s.name
+    _ -> "_" + s.name
+
+// -- the bytes ----------------------------------------------------------------------------------------
+
+private put8(out: Buf[u8], v: u64)
+    out.push(u8(v & 0xff))
+
+private put16(out: Buf[u8], v: u64)
+    for k in 0..<2
+        put8(out, v >> u64(8 * k))
+
+private put32(out: Buf[u8], v: u64)
+    for k in 0..<4
+        put8(out, v >> u64(8 * k))
+
+private put64(out: Buf[u8], v: u64)
+    for k in 0..<8
+        put8(out, v >> u64(8 * k))
+
+// `s` in a 16-byte field, padded with NULs.
+private put_name16(out: Buf[u8], s: string)
+    for k in 0..<16
+        put8(out, if k < s.bytes.len then u64(s.bytes[k]) else 0)
+
+private pad_to(out: Buf[u8], at: u64)
+    while u64(out.len()) < at
+        out.push(0)
+
+// -- checking -----------------------------------------------------------------------------------------
+
+// What is wrong with the sections, or "".
+private check_sections(o: Object) -> string
+    for k in 0..<o.sections.len()
+        val s = o.sections[k]
+        val t = sec_title(s.kind)
+
+        if !is_pow2(s.align) then return s"section ${t}: alignment ${s.align} is not a power of two"
+
+        if s.kind == SkZero
+            if s.bytes.len() != 0 then return s"section ${t}: a zero section holds no bytes, and it has ${s.bytes.len()}"
+        else if s.size != u64(s.bytes.len())
+            return s"section ${t}: its size is ${s.size}, and it holds ${s.bytes.len()} bytes"
+
+        for j in 0..<k
+            if o.sections[j].kind == s.kind then return s"section ${t} is given twice"
+
+    ""
+
+// What is wrong with symbol `s`, or "".
+private check_symbol(o: Object, s: Symbol) -> string
+    val n = macho_name(o, s)
+
+    if s.name == "" then return "a symbol has no name"
+
+    s.def match
+        DfSection(sec, off, size) ->
+            if usize(sec) >= o.sections.len() then return s"symbol ${n} names section ${sec}, and there are ${o.sections.len()}"
+
+            val x = o.sections[usize(sec)]
+
+            if off + size > x.size then return s"symbol ${n} at ${off}, ${size} bytes, lies outside ${sec_title(x.kind)}'s ${x.size} bytes"
+        DfUndefined ->
+            if s.bind == BdLocal then return s"symbol ${n} is undefined and local"
+        DfCommon(size, align) ->
+            if s.bind != BdGlobal then return s"symbol ${n} is common, and a common symbol is global"
+            if size == 0 then return s"symbol ${n} is common with no bytes"
+            if !is_pow2(align) || align > 32768 then return s"symbol ${n}: common alignment ${align} is not a power of two up to 32768"
+
+    ""
+
+// -- symbols ------------------------------------------------------------------------------------------
+
+// The symbols in the order `LC_DYSYMTAB` demands (D183): the locals by address, then the defined
+// externals, then the undefined and common ones, these two by spelled name.
+private symbol_order(o: Object, sec_addr: Buf[u64]) -> Buf[u32]
+    var locals: Buf[u32] = buf()
+    var defs: Buf[u32] = buf()
+    var undefs: Buf[u32] = buf()
+
+    for k in 0..<o.symbols.len()
+        val s = o.symbols[k]
+
+        s.def match
+            DfSection(_, _, _) -> if s.bind == BdLocal then locals.push(u32(k)) else defs.push(u32(k))
+            _ -> undefs.push(u32(k))
+
+    sort_by(locals.view_mut(), (a, b) -> address_less(o, sec_addr, a, b))
+    sort_by(defs.view_mut(), (a, b) -> macho_name(o, o.symbols[usize(a)]) < macho_name(o, o.symbols[usize(b)]))
+    sort_by(undefs.view_mut(), (a, b) -> macho_name(o, o.symbols[usize(a)]) < macho_name(o, o.symbols[usize(b)]))
+
+    var out: Buf[u32] = buf()
+
+    out.extend(locals.view())
+    out.extend(defs.view())
+    out.extend(undefs.view())
+    out
+
+private address_of(o: Object, sec_addr: Buf[u64], k: u32) -> u64 = o.symbols[usize(k)].def match
+    DfSection(sec, off, _) -> sec_addr[usize(sec)] + off
+    _ -> 0
+
+private address_less(o: Object, sec_addr: Buf[u64], a: u32, b: u32) -> bool
+    val x = address_of(o, sec_addr, a)
+    val y = address_of(o, sec_addr, b)
+
+    if x != y then x < y else macho_name(o, o.symbols[usize(a)]) < macho_name(o, o.symbols[usize(b)])
+
+// -- relocations --------------------------------------------------------------------------------------
+
+private reloc_word(sym: u64, pcrel: bool, log_size: u32, ext: bool, kind: u32) -> u64 =
+    (sym & 0xffffff) | (u64(if pcrel then 1 else 0) << 24) | (u64(log_size) << 25) | (u64(if ext then 1 else 0) << 27) | (u64(kind) << 28)
+
+// Section `x`'s relocation entries, its relocations by ascending offset, each with a paired addend before
+// it where its type takes one; `index` maps a symbol to its place in the table. The addends written in
+// place go into `bytes`, the section's copy.
+private section_relocs(o: Object, x: Section, index: Buf[u32], bytes: Buf[u8]) -> Result[Buf[u8], string]
+    val t = sec_title(x.kind)
+    var order: Buf[u32] = buf()
+
+    for k in 0..<x.relocs.len()
+        order.push(u32(k))
+
+    sort_by(order.view_mut(), (a, b) -> x.relocs[usize(a)].at < x.relocs[usize(b)].at || (x.relocs[usize(a)].at == x.relocs[usize(b)].at && a < b))
+
+    var out: Buf[u8] = buf()
+
+    for k in order
+        val r = x.relocs[usize(k)]
+
+        if x.kind == SkZero then return Err(s"section ${t}: a zero section has no bytes to relocate")
+
+        if usize(r.sym) >= o.symbols.len() then return Err(s"section ${t}: ${r.rel.name} at ${r.at} names symbol ${r.sym}, and there are ${o.symbols.len()}")
+
+        val n = macho_name(o, o.symbols[usize(r.sym)])
+        val what = s"${r.rel.name} at ${r.at} to ${n}"
+
+        if r.rel.kind > 15 then return Err(s"section ${t}: ${what}: type ${r.rel.kind} does not fit 4 bits")
+
+        if r.rel.log_size > 3 then return Err(s"section ${t}: ${what}: ${u64(1) << u64(r.rel.log_size)} bytes do not fit Mach-O's length")
+
+        val width = u64(1) << u64(r.rel.log_size)
+
+        if r.at + width > x.size then return Err(s"section ${t}: ${what} writes past its ${x.size} bytes")
+
+        r.rel.addend match
+            AmNone ->
+                if r.addend != 0 then return Err(s"section ${t}: ${what} cannot carry an addend, and it has ${r.addend}")
+            AmPaired(pair) ->
+                if r.addend < -(i64(1) << 23) || r.addend >= (i64(1) << 23) then return Err(s"section ${t}: ${what}: the addend ${r.addend} does not fit 24 bits")
+
+                if r.addend != 0
+                    put32(out, r.at)
+                    put32(out, reloc_word(u64.wrap(r.addend), false, 2, false, pair))
+            AmInPlace ->
+                if width < 8
+                    val half = i64(1) << i64(8 * width - 1)
+
+                    if r.addend < -half || r.addend >= half then return Err(s"section ${t}: ${what}: the addend ${r.addend} does not fit ${width} bytes")
+
+                for j in 0..<width
+                    bytes[usize(r.at + j)] = u8((u64.wrap(r.addend) >> u64(8 * j)) & 0xff)
+
+        put32(out, r.at)
+        put32(out, reloc_word(u64(index[usize(r.sym)]), r.rel.pcrel, r.rel.log_size, true, r.rel.kind))
+
+    Ok(out)
+end section_relocs
+
+// -- the object ---------------------------------------------------------------------------------------
+
+// `o` as a Mach-O relocatable object for target `mt`, or why it cannot be one.
+write_macho(o: Object, mt: MachoTarget) -> Result[Buf[u8], string]
+    val bad = check_sections(o)
+
+    if bad != "" then return Err(bad)
+
+    for s in o.symbols
+        val e = check_symbol(o, s)
+
+        if e != "" then return Err(e)
+
+    for k in 0..<o.symbols.len()
+        for j in 0..<k
+            if macho_name(o, o.symbols[j]) == macho_name(o, o.symbols[k]) then return Err(s"two symbols are spelled ${macho_name(o, o.symbols[k])}")
+
+    // The sections in the segment: those with bytes in their order, then the zero ones (D180).
+    var emitted: Buf[u32] = buf()
+
+    for k in 0..<o.sections.len()
+        if o.sections[k].kind != SkZero then emitted.push(u32(k))
+
+    for k in 0..<o.sections.len()
+        if o.sections[k].kind == SkZero then emitted.push(u32(k))
+
+    var number: Buf[u64] = buf()
+    var sec_addr: Buf[u64] = buf()
+
+    for _ in o.sections
+        number.push(0)
+        sec_addr.push(0)
+
+    var addr: u64 = 0
+    var file_end: u64 = 0
+
+    for p in 0..<emitted.len()
+        val k = usize(emitted[p])
+        val x = o.sections[k]
+
+        number[k] = u64(p + 1)
+        addr = align_to(addr, x.align)
+        sec_addr[k] = addr
+        addr += x.size
+
+        if x.kind != SkZero then file_end = addr
+
+    // The symbol table, the string table, and each symbol's place in the table.
+    val order = symbol_order(o, sec_addr)
+    var index: Buf[u32] = buf()
+
+    for _ in o.symbols
+        index.push(0)
+
+    for p in 0..<order.len()
+        index[usize(order[p])] = u32(p)
+
+    var strtab: Buf[u8] = buf()
+    var nlocal: u64 = 0
+    var ndef: u64 = 0
+    var syms: Buf[u8] = buf()
+
+    strtab.push(0)
+
+    for k in order
+        val s = o.symbols[usize(k)]
+        val n = macho_name(o, s)
+
+        put32(syms, u64(strtab.len()))
+
+        for b in n.bytes
+            strtab.push(b)
+
+        strtab.push(0)
+
+        s.def match
+            DfSection(sec, off, _) ->
+                put8(syms, N_SECT | (if s.bind == BdLocal then 0 else N_EXT))
+                put8(syms, number[usize(sec)])
+                put16(syms, if s.bind == BdWeak then N_WEAK_DEF else 0)
+                put64(syms, sec_addr[usize(sec)] + off)
+
+                if s.bind == BdLocal then nlocal += 1 else ndef += 1
+            DfUndefined ->
+                put8(syms, N_EXT)
+                put8(syms, 0)
+                put16(syms, if s.bind == BdWeak then N_WEAK_REF else 0)
+                put64(syms, 0)
+            DfCommon(size, align) ->
+                put8(syms, N_EXT)
+                put8(syms, 0)
+                put16(syms, u64(log2(align)) << 8)
+                put64(syms, size)
+
+    pad_to(strtab, align_to(u64(strtab.len()), 8))
+
+    // Each section's bytes, with in-place addends, and its relocation entries.
+    var bodies: Buf[Buf[u8]] = buf()
+    var relocs: Buf[Buf[u8]] = buf()
+
+    for x in o.sections
+        var b: Buf[u8] = buf()
+
+        b.extend(x.bytes.view())
+        relocs.push(section_relocs(o, x, index, b)?)
+        bodies.push(b)
+
+    val nsects = u64(o.sections.len())
+    val cmds = SEGMENT_SIZE + SECTION_SIZE * nsects + BUILD_VERSION_SIZE + SYMTAB_SIZE + DYSYMTAB_SIZE
+    val data_at = HEADER_SIZE + cmds
+    var reloc_at = align_to(data_at + file_end, 8)
+    var reloff: Buf[u64] = buf()
+
+    for k in 0..<o.sections.len()
+        reloff.push(if relocs[k].len() == 0 then 0 else reloc_at)
+        reloc_at += u64(relocs[k].len())
+
+    val symoff = align_to(reloc_at, 8)
+    val nsyms = u64(order.len())
+    val stroff = symoff + NLIST_SIZE * nsyms
+    var out: Buf[u8] = buf()
+
+    // The header.
+    put32(out, u64(MH_MAGIC_64))
+    put32(out, u64(mt.cputype))
+    put32(out, u64(mt.cpusubtype))
+    put32(out, u64(MH_OBJECT))
+    put32(out, 4)
+    put32(out, cmds)
+    put32(out, u64(MH_SUBSECTIONS_VIA_SYMBOLS))
+    put32(out, 0)
+
+    // The segment, unnamed, and its sections.
+    put32(out, u64(LC_SEGMENT_64))
+    put32(out, SEGMENT_SIZE + SECTION_SIZE * nsects)
+    put_name16(out, "")
+    put64(out, 0)
+    put64(out, addr)
+    put64(out, data_at)
+    put64(out, file_end)
+    put32(out, 7)
+    put32(out, 7)
+    put32(out, nsects)
+    put32(out, 0)
+
+    for p in emitted
+        val k = usize(p)
+        val x = o.sections[k]
+        val (seg, name, flags) = macho_section(x.kind)
+
+        put_name16(out, name)
+        put_name16(out, seg)
+        put64(out, sec_addr[k])
+        put64(out, x.size)
+        put32(out, if x.kind == SkZero then 0 else data_at + sec_addr[k])
+        put32(out, u64(log2(x.align)))
+        put32(out, reloff[k])
+        put32(out, u64(relocs[k].len()) / RELOC_SIZE)
+        put32(out, u64(flags))
+        put32(out, 0)
+        put32(out, 0)
+        put32(out, 0)
+
+    // The platform, with no tools listed.
+    put32(out, u64(LC_BUILD_VERSION))
+    put32(out, BUILD_VERSION_SIZE)
+    put32(out, u64(mt.platform))
+    put32(out, u64(mt.minos))
+    put32(out, u64(mt.sdk))
+    put32(out, 0)
+
+    put32(out, u64(LC_SYMTAB))
+    put32(out, SYMTAB_SIZE)
+    put32(out, symoff)
+    put32(out, nsyms)
+    put32(out, stroff)
+    put32(out, u64(strtab.len()))
+
+    put32(out, u64(LC_DYSYMTAB))
+    put32(out, DYSYMTAB_SIZE)
+    put32(out, 0)
+    put32(out, nlocal)
+    put32(out, nlocal)
+    put32(out, ndef)
+    put32(out, nlocal + ndef)
+    put32(out, nsyms - nlocal - ndef)
+
+    for _ in 0..<12
+        put32(out, 0)
+
+    // The bytes of the sections, the relocations, the symbols and their names.
+    for p in emitted
+        val k = usize(p)
+
+        if o.sections[k].kind == SkZero then continue
+
+        pad_to(out, data_at + sec_addr[k])
+        out.extend(bodies[k].view())
+
+    pad_to(out, data_at + file_end)
+
+    for k in 0..<o.sections.len()
+        if relocs[k].len() == 0 then continue
+
+        pad_to(out, reloff[k])
+        out.extend(relocs[k].view())
+
+    pad_to(out, symoff)
+    out.extend(syms.view())
+    out.extend(strtab.view())
+    Ok(out)
+end write_macho

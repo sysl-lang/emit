@@ -329,6 +329,28 @@ the linker's debug map, with `dsymutil` making the `.dSYM`, as clang does (check
 linker on a hosted target (`mir.md § Encoding and fixups`, D37). **Decided (Claude, 2026-12-10,
 D45):** DWARF 5 and the debug map, built with debug information (roadmap step 6).
 
+**Built (D179–D185).** The writer is target-neutral, in the member `obj/` (D179); A64 gives it only its
+text section, a table from fixup kind to relocation, and its CPU and platform (`a64/object.sysl`):
+
+| fixup | relocation | addend |
+|---|---|---|
+| `call26` | `ARM64_RELOC_BRANCH26`, pc-relative | an `ARM64_RELOC_ADDEND` before it, when not zero |
+| `page21` | `ARM64_RELOC_PAGE21`, pc-relative | the same |
+| `pageoff12` | `ARM64_RELOC_PAGEOFF12` | the same |
+| `got.page21` | `ARM64_RELOC_GOT_LOAD_PAGE21`, pc-relative | none (refused) |
+| `got.pageoff12` | `ARM64_RELOC_GOT_LOAD_PAGEOFF12` | none (refused) |
+| a pointer in data | `ARM64_RELOC_UNSIGNED`, 8 bytes | in the bytes (D181) |
+
+The object has one unnamed `LC_SEGMENT_64`, then `LC_BUILD_VERSION` (macOS, minimum 11.0, no tools),
+`LC_SYMTAB` and `LC_DYSYMTAB`, and `MH_SUBSECTIONS_VIA_SYMBOLS`. Sections are made only when a global
+needs one, `__text` always (D180); `__TEXT,__const` holds read-only data with no pointer, `__DATA,__const`
+read-only data with one. Symbols are ordered locals by address, then definitions and undefined ones by
+name (D183); a local C string is an `l_` label (D182). How a module's globals become bytes is D184.
+`driver/` writes the file and links it with `clang -arch arm64`; its tests run what it links and read the
+object back with `nm -m`, `otool -l`, `otool -rv` and `objdump -d --reloc` (D185). **Not yet written:**
+compact unwind and `__eh_frame` (with unwinding, D20), thread-local sections, `SUBTRACTOR` and
+`POINTER_TO_GOT` (no fixup asks for them yet), and DWARF.
+
 ## Runtime (`emitrt`)
 
 What the AArch64 lowering calls rather than emits: `i128` and wider division and remainder, `f128`

@@ -2585,3 +2585,115 @@ refused. This is exactly `is_mem_offset`, which the verifier already applies to 
 for `[x1, #8]`.
 **Why:** one rule shared by the verifier and the encoder, matching the assembler's choice.
 **Revisit when:** pre- and post-indexed loads are selected outside the frame.
+
+## D179. Object files are a member of their own, `obj`, shared by every target and format
+*2026-12-11 · `backends.md` § Assembler and objects; `aarch64.md` § Mach-O*
+
+**Decision:** a workspace member `obj/` (module `sh.sysl.emit.obj`) holds the object model (sections by
+kind, symbols by C name, relocations already in a format's numbers), the assembly of a module's code
+and data into one object, and the Mach-O writer; ELF will sit beside it. It imports `ir` and no
+target. A target contributes exactly three things: its encoded text (bytes, function places, and one
+reference per fixup), a table from fixup kind to the format's `RelocType`, and its `MachoTarget`
+facts (CPU, platform, minimum OS) — A64's are 40 lines in `a64/object.sysl`.
+**Alternatives:** *The writer in `a64/`*: Mach-O is not A64's (x86-64 Darwin uses it), so a second
+target would copy it. *The writer in `backend/`*: `backend` is the allocator and the passes over
+MIR; object files read none of it. *LLVM's MC layer*: an `MCAssembler` with fragments, an
+`MCObjectWriter` per format and, per target, an `MCAsmBackend` and an `MCObjectTargetWriter` whose
+`getRelocType` is a C++ switch over fixup kinds and instruction variants.
+**Why:** above LLVM: the target's object knowledge is data (one `RelocType` per fixup kind, D161),
+not virtual methods, so the writer is instruction-blind by construction and its tests need no target
+at all. The data layout of globals, which LLVM's `AsmPrinter` does per target through
+`emitGlobalConstant`, is written once here, from the IR's constants.
+**Revisit when:** a second object format arrives; the model's `AddendMode` is then checked against it.
+
+## D180. A section kind is what it holds; the format names it, and a zero section goes last
+*2026-12-11 · `aarch64.md` § Mach-O*
+
+**Decision:** six kinds: code, read-only, read-only-relocated, merged C strings, writable, zero. Mach-O
+names them `__TEXT,__text` (pure and some instructions), `__TEXT,__const`, `__DATA,__const`,
+`__TEXT,__cstring` (`S_CSTRING_LITERALS`), `__DATA,__data`, `__DATA,__bss` (`S_ZEROFILL`). Every section
+lives in one unnamed `LC_SEGMENT_64`, at addresses from 0 each aligned to its own alignment, with the
+file offset `data start + address`; zero sections take addresses after every other and no file bytes.
+`__text` is always present, even empty; the others only when a global needs them.
+**Alternatives:** *Sections by name in the model* (LLVM's `MCSectionMachO`): the format's spelling leaks
+into every producer. *`.rodata`-style read-only for relocated constants*: on Darwin a relocated pointer is
+written by `dyld` at load, so it must be in `__DATA` (clang puts it in `__DATA,__const` for this reason).
+**Why:** a producer says what the bytes are; the writer knows where its format puts them.
+**Revisit when:** thread-locals (`__thread_vars`/`__thread_data`/`__thread_bss`) and jump tables arrive.
+
+## D181. A relocation's addend goes where its format's table says: none, a pair, or the bytes
+*2026-12-11 · `backends.md` § Assembler and objects; `aarch64.md` § Mach-O*
+
+**Decision:** every `RelocType` carries an `AddendMode`: `AmNone` (an addend is refused: A64's GOT
+loads), `AmPaired(type)` (a relocation of that type goes first carrying the addend in its 24-bit symbol
+field: `ARM64_RELOC_ADDEND` before `BRANCH26`, `PAGE21`, `PAGEOFF12`), or `AmInPlace` (the writer writes
+it little-endian into the relocated bytes: `ARM64_RELOC_UNSIGNED`). A zero paired addend emits no pair.
+Each limit is checked by the writer, with the relocation named.
+**Alternatives:** *Always a pair*: `UNSIGNED` takes none. *The addend in the instruction*: Apple's arm64
+linker reads none from `adrp`/`add`/`bl`. *The writer knowing per type* (LLVM's
+`AArch64MachObjectWriter::recordRelocation`): instruction and format knowledge mixed in one function.
+**Why:** where an addend lives is a property of the (format, type) pair, so it belongs in the same table
+entry as the type number; ELF's RELA will be `AmNone`-free with its addend in the entry, a fourth mode.
+**Revisit when:** ELF arrives (`AmEntry` for RELA).
+
+## D182. Symbol spelling: `_` and the C name; a local C string is an `l_` label
+*2026-12-11 · `aarch64.md` § Mach-O*
+
+**Decision:** the model holds C names; Mach-O adds `_`. A local symbol in the C-string section is spelled
+`l_<name>`, the linker-private label clang uses for string literals, so it never reaches the executable's
+symbol table and the linker may merge the string with an equal one. A global may be placed in the
+string section only when it is internal, constant, aligned to at most 1, and exactly one C string (its
+only NUL last); any other constant goes to `__TEXT,__const`. Every relocation is external, to a symbol,
+including local ones. `LC_BUILD_VERSION` names macOS 11.0, the first arm64 macOS, with no tools listed,
+so an object links into any deployment target without a "built for newer macOS" warning.
+**Alternatives:** *`L` labels* (assembler-temporary): not in the symbol table, so a relocation would have
+to be section-relative, which arm64 ld64 does not accept for `PAGE21`. *The SDK's current version as
+minimum*: warns when linking for an older deployment target.
+**Revisit when:** a front end asks for a deployment target (`-mmacosx-version-min`).
+
+## D183. Symbol order: locals by address, then definitions, then undefined, each of these by name
+*2026-12-11 · `aarch64.md` § Mach-O*
+
+**Decision:** `LC_DYSYMTAB` needs three runs: locals, defined externals, undefined (and common). Locals
+are ordered by address, then name; the other two by the bytes of their spelled names, as `ld64` and
+`dyld` binary-search them. Relocations are renumbered to the final order and written by ascending offset
+(stable at equal offsets), each paired addend directly before its relocation. Weak definitions get
+`N_WEAK_DEF`, weak undefined `N_WEAK_REF`, and a common symbol is undefined-external with its size as
+value and log₂ of its alignment (at most 2¹⁵) in `n_desc`. Two symbols of one spelling are refused.
+**Alternatives:** *Creation order for locals* (LLVM): depends on the order a producer happened to visit.
+*Relocations in reverse* (LLVM's habit): nothing reads them in order, and ascending order reads better in
+`otool -r`.
+**Why:** an object that is a function of its module only, byte for byte.
+
+## D184. A module's globals become data once, for every target
+*2026-12-11 · `aarch64.md` § Mach-O; `ir.md` § Functions, globals and attributes*
+
+**Decision:** `assemble` lays each defined global out from its constant or its pieces (D104): integers
+and floats little-endian at their store size, `null` and `poison` as zeros, an address as zero bytes and
+a pointer relocation (the target's `RelocType`) with the offset as addend. A global of no bytes takes one,
+so no two share an address. A constant global goes to strings, read-only or read-only-relocated
+(D180, D182); a writable one of only zeros to the zero section, others to data. A `common` global must
+start as zeros, and is a common symbol; a `common` function is refused. A `decl` no code names gets no
+symbol. A reference by C name (`__chkstk_darwin`, `memcpy`) is the module's own symbol when it defines
+one of that name, else one undefined symbol shared by every reference. A function and a global of one
+name are refused (`` `x` is defined twice in the object ``).
+**Alternatives:** *Per-target data emission* (LLVM `AsmPrinter::emitGlobalConstant`, with target hooks):
+the IR already says every byte; nothing in it is target-specific but the byte order and the pointer
+relocation, which the target passes in.
+**Revisit when:** a big-endian target arrives (the byte order becomes a target fact), or thread-locals.
+
+## D185. The driver is a member of its own, and the writer is proved by linking and running
+*2026-12-11 · `design.md` § The repository; `aarch64.md` § Mach-O*
+
+**Decision:** a member `driver/` (module `sh.sysl.emit.driver`) is the one member that requires `os`: it
+compiles a module (`a64.macho_object`: legalise, flatten, select, allocate, frame, encode, assemble,
+write), writes the object, and links through `clang -arch arm64`, which finds the SDK and `libSystem` and
+signs the executable (D37). Its tests link each object with the system linker, run it, and assert the
+exit status and standard output exactly; others read the object back with `nm -m`, `otool -l`, `otool
+-rv` and `objdump -d --reloc` and assert their text exactly, and assert that the linker takes it with no
+warning. C programs go through cmit to an executable the same way.
+**Alternatives:** *Native tests in `a64`*: they would make the target library require `os`. *A
+hand-written Mach-O reader as the only check*: it would share the writer's misunderstandings; Apple's
+tools are the oracle (`obj`'s own reader pins the layout, Apple's confirms it).
+**Revisit when:** a second target runs natively or under an emulator; the driver's link step then
+follows the target's os.

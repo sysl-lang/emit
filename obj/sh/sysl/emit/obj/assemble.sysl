@@ -1,0 +1,253 @@
+module sh.sysl.emit.obj
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{Module, Sym, SymGlobal, SymFunc, Const, CInt, CFloat, CNull, CPoison, CAddr, PvBytes, PvConst,
+                        Linkage, LkInternal, LkExport, LkWeak, LkCommon}
+
+// A module's object (D179, D184): the code a target encoded, its functions' places and its references,
+// with the module's globals laid out as data. Written once for every target and format: the target gives
+// the bytes and a relocation type for each reference, the module gives the rest.
+
+// What a reference names: a global or function of the module, or a routine by its C name (`memcpy`,
+// `__chkstk_darwin`), which is the module's own symbol of that name when it has one.
+enum RefTo derives Eq, Hash
+    RtSym(s: Sym)
+    RtName(name: string)
+
+// A reference the code leaves to the linker: the bytes at `at`, relocated by `rel` to `to` + `addend`.
+struct CodeRef derives Eq
+    at: u64
+    to: RefTo
+    rel: RelocType
+    addend: i64
+
+// Where a defined function's code is.
+struct FuncPlace derives Eq
+    name: string
+    at: u64
+    size: u64
+
+// A module's code as a target encoded it.
+struct Code
+    bytes: Buf[u8]
+    funcs: Buf[FuncPlace]
+    refs: Buf[CodeRef]
+    // Its alignment in bytes.
+    align: u64
+
+// A pointer in a global's bytes: at `at`, to `to` + `addend`.
+struct DataPtr derives Eq
+    at: u64
+    to: Sym
+    addend: i64
+
+// One global's bytes, the pointers in them, and the section kind they choose.
+struct GlobalData
+    bytes: Buf[u8]
+    ptrs: Buf[DataPtr]
+    kind: SecKind
+
+private bind_of(l: Linkage) -> Bind = l match
+    LkInternal -> BdLocal
+    LkExport -> BdGlobal
+    LkWeak -> BdWeak
+    LkCommon -> BdGlobal
+
+// Constant `c`'s bytes at `at` of `out`, little-endian; an address leaves zeros and a pointer.
+private put_const(m: &Module, out: GlobalData, at: u64, c: Const)
+    c match
+        CInt(t, w) ->
+            for j in 0..<m.store_size(t)
+                out.bytes[usize(at + j)] = u8((w[usize(j / 8)] >> u64(8 * (j % 8))) & 0xff)
+        CFloat(t, w) ->
+            for j in 0..<m.store_size(t)
+                out.bytes[usize(at + j)] = u8((w[usize(j / 8)] >> u64(8 * (j % 8))) & 0xff)
+        CNull(_) -> ()
+        CPoison(_) -> ()
+        CAddr(_, s, off) -> out.ptrs.push(DataPtr(at, s, off))
+
+// Whether `b` is one C string: at least its NUL, which is its last byte and its only one.
+private is_cstring(b: Buf[u8]) -> bool
+    if b.len() == 0 || b[b.len() - 1] != 0 then return false
+
+    for k in 0..<b.len() - 1
+        if b[k] == 0 then return false
+
+    true
+
+private all_zero(b: Buf[u8]) -> bool
+    for x in b
+        if x != 0 then return false
+
+    true
+
+// Global `k` of `m` as data (D184): its bytes (one at least, so no two globals share an address), its
+// pointers, and its section: strings for an internal constant C string at alignment 1, read-only for any
+// other constant, read-only-but-relocated for a constant holding a pointer, zero for a writable one with
+// only zeros, and writable data for the rest.
+global_data(m: &Module, k: usize) -> GlobalData
+    val g = m.globals[k]
+    val size = g.layout match
+        Some(l) -> m.layout_at(l).size
+        None -> m.store_size(g.ty)
+    var d = GlobalData(buf(), buf(), SkData)
+
+    for _ in 0..<(if size == 0 then 1 else size)
+        d.bytes.push(0)
+
+    g.init match
+        Some(c) -> put_const(m, d, 0, m.const_at(c))
+        None -> ()
+
+    g.pieces match
+        Some(ps) ->
+            for p in ps
+                p.value match
+                    PvBytes(bs) ->
+                        for j in 0..<bs.len()
+                            d.bytes[usize(p.offset) + j] = bs[j]
+                    PvConst(c) -> put_const(m, d, p.offset, m.const_at(c))
+        None -> ()
+
+    d.kind = data_kind(g.constant, g.linkage == LkInternal && g.align <= 1, d)
+    d
+end global_data
+
+private data_kind(constant: bool, may_merge: bool, d: GlobalData) -> SecKind
+    if constant
+        if d.ptrs.len() > 0 then return SkConstRel
+        if may_merge && is_cstring(d.bytes) then return SkCString
+
+        return SkConst
+
+    if d.ptrs.len() == 0 && all_zero(d.bytes) then SkZero else SkData
+
+// The order sections are made in: code, then read-only data, then writable.
+private val KINDS: [6]SecKind = [SkText, SkCString, SkConst, SkConstRel, SkData, SkZero]
+
+// The object of module `m` with code `code`, a pointer in data relocated by `pointer` (D184).
+assemble(m: &Module, code: Code, pointer: RelocType) -> Result[Object, string]
+    var o = new_object()
+    // Each kind's section index, or the number of kinds where it has none.
+    var sec: Buf[u32] = buf()
+    var datas: Buf[GlobalData] = buf()
+
+    for k in 0..<m.globals.len()
+        datas.push(global_data(m, k))
+
+    for kind in KINDS
+        var used = kind == SkText
+
+        for k in 0..<m.globals.len()
+            if !m.globals[k].is_extern() && m.globals[k].linkage != LkCommon && datas[k].kind == kind then used = true
+
+        sec.push(if used then u32(o.sections.len()) else 99)
+
+        if used then o.sections.push(new_section(kind, if kind == SkText then code.align else 1))
+
+    val text = usize(sec[0])
+    var tx = o.sections[text]
+
+    tx.bytes.extend(code.bytes.view())
+    tx.size = u64(code.bytes.len())
+    o.sections[text] = tx
+
+    for p in code.funcs
+        val f = find_func(m, p.name)
+
+        if f == m.funcs.len() then return Err(s"the code defines @${p.name}, which the module does not have")
+
+        if m.funcs[f].linkage == LkCommon then return Err(s"@${p.name}: a function cannot be common")
+
+        define(o, Symbol(p.name, DfSection(u32(text), p.at, p.size), bind_of(m.funcs[f].linkage)))?
+
+    // Each global's place in its section, or where it is when it has none.
+    var place: Buf[u64] = buf()
+
+    for k in 0..<m.globals.len()
+        val g = m.globals[k]
+        val d = datas[k]
+
+        place.push(0)
+
+        if g.is_extern() then continue
+
+        val al = u64(if g.align == 0 then 1 else g.align)
+
+        if g.linkage == LkCommon
+            if d.ptrs.len() > 0 || !all_zero(d.bytes) then return Err(s"@${g.name}: a common global starts as zeros")
+
+            define(o, Symbol(g.name, DfCommon(u64(d.bytes.len()), al), BdGlobal))?
+            continue
+
+        val s = usize(sec[kind_index(d.kind)])
+        var x = o.sections[s]
+        val at = align_to(x.size, al)
+
+        if al > x.align then x.align = al
+
+        if d.kind != SkZero
+            pad_to_size(x.bytes, at)
+            x.bytes.extend(d.bytes.view())
+
+        x.size = at + u64(d.bytes.len())
+        o.sections[s] = x
+        place[k] = at
+        define(o, Symbol(g.name, DfSection(u32(s), at, u64(d.bytes.len())), bind_of(g.linkage)))?
+
+    for r in code.refs
+        o.sections[text].relocs.push(Reloc(r.at, symbol_for(m, o, r.to), r.rel, r.addend))
+
+    for k in 0..<m.globals.len()
+        val g = m.globals[k]
+
+        if g.is_extern() || g.linkage == LkCommon then continue
+
+        val s = usize(sec[kind_index(datas[k].kind)])
+
+        for p in datas[k].ptrs
+            o.sections[s].relocs.push(Reloc(place[k] + p.at, symbol_for(m, o, RtSym(p.to)), pointer, p.addend))
+
+    Ok(o)
+end assemble
+
+private kind_index(k: SecKind) -> usize
+    for j in 0..<KINDS.len
+        if KINDS[j] == k then return j
+
+    0
+
+private pad_to_size(b: Buf[u8], n: u64)
+    while u64(b.len()) < n
+        b.push(0)
+
+// The index of the function of `m` named `name`, or the number of functions.
+private find_func(m: &Module, name: string) -> usize
+    for k in 0..<m.funcs.len()
+        if m.funcs[k].name == name then return k
+
+    m.funcs.len()
+
+// Adds symbol `s`, refusing a second definition of its name.
+private define(o: Object, s: Symbol) -> Result[unit, string]
+    o.find(s.name) match
+        Some(_) -> Err(s"`${s.name}` is defined twice in the object")
+        None ->
+            o.symbols.push(s)
+            Ok(())
+
+// The C name `to` refers to.
+private ref_name(m: &Module, to: RefTo) -> string = to match
+    RtSym(SymGlobal(g)) -> m.globals[g.ix()].name
+    RtSym(SymFunc(f)) -> m.funcs[f.ix()].name
+    RtName(n) -> n
+
+// The symbol `to` refers to: the object's own of its name, or a new undefined one.
+private symbol_for(m: &Module, o: Object, to: RefTo) -> u32
+    val n = ref_name(m, to)
+
+    o.find(n) match
+        Some(k) -> k
+        None ->
+            o.symbols.push(Symbol(n, DfUndefined, BdGlobal))
+            u32(o.symbols.len() - 1)

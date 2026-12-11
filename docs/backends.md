@@ -310,7 +310,10 @@ A **fixup kind** is data (D161): the field it fills, a transform (`abs`, `pcrel`
 is resolved by the generic applier, which is the encoder's own field code. One that is not becomes a
 relocation through the per-format table `reloc(format, kind)`. The object writers stay target-neutral
 (D36): Mach-O (D44) and ELF know relocations by the numbers this table gives them, never by
-instruction.
+instruction. **Decided (Claude, 2026-12-11, D179, D181):** the writers and the layout of a module's
+data live in the member `obj/`, which imports no target; a table entry is a `RelocType` — the type
+number, pc-relative or not, the log₂ of the bytes it writes, and where its addend goes (none, a paired
+relocation, or the relocated bytes) — so the writer needs nothing else from the target.
 
 The object format follows from the target id's os: `darwin` → Mach-O, `linux`/`none-elf` → ELF, and
 `none` → the **flat image** of D37, for Bitty8 and other bare targets, through the flat-image locator.

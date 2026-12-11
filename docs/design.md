@@ -212,7 +212,13 @@ the tools around them.
 | member | what it is |
 |---|---|
 | `cmit/` | the C front end (copied from Bitty8's `cc`), aiming for C17, to grow a lowering into EMIT's IR |
-| *core members, to be named once the IR spec settles* | IR, verifier, interpreter, passes, MIR, targets, object writers |
+| `ir/` | the IR: module, functions, operations, builder, printer, parser and verifier |
+| `interp/` | the reference interpreter |
+| `legal/` | legalisation and flattening |
+| `backend/` | what every target shares: the `Target` trait, the allocator, the frame layout, the bit patterns |
+| `a64/` | the AArch64 target, down to its encoder and its relocation table |
+| `obj/` | object files for every target and format: the model, a module's data, the Mach-O writer (D179) |
+| `driver/` | a module to an object file on disk and a linked executable; the native tests (D185) |
 
 The specification is in `docs/`:
 
