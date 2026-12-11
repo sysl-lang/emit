@@ -2913,3 +2913,19 @@ pipeline calls it; un-wiring it would leave such a test green. *A test-only buil
 cheaper seam than a value, and an `Option` that is `None` costs one branch a stage.
 **Why:** the property under test is "the object path runs this checker after this stage", and only a
 fault planted inside the object path can show it. Each test fails when its checker is un-wired.
+
+## D197. cmit's include paths are `sysl.path`'s: `normalize`, `parent` and `join`
+*2026-12-11 · `cmit/files.sysl`, `cmit/pp.sysl` · Decided (Claude, 2026-12-11, D197)*
+
+**Decision:** an `#include` candidate is `normalize(join(dir, name))`, where `dir` is the including
+file's `parent` (none for a bare name) or a search directory, and the in-memory table compares
+`normalize`d names. cmit's own `normal_path` and `dir_of` are gone. Three edges move with it: a `..`
+above the root stays at the root (`/../x.h` is `/x.h`, as the file system has it; the old code kept
+`/../x.h`, which named no file it held); an empty search directory is the current one (the old code
+made `/x.h` of it); and a path that cancels to nothing is `.`, not the empty name.
+**Alternatives:** *Keep cmit's own normaliser* — a second copy of library machinery, which the
+project's rule forbids, and it was wrong at the root. *`file_name`/`stem` for the driver's output
+names too* — refused: `stem(".c")` is `.c` by the dotfile rule, where clang names that object `.o`;
+the driver keeps its own two-line `with_ext`, which follows clang.
+**Why:** path surgery is general machinery, and the library's answers are the file system's. Each
+moved edge has a test in `tests_pp.sysl`.
