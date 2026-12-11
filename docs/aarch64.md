@@ -87,9 +87,19 @@ against clang's output.
   `4` at 32 (checked). `va_list` is a plain pointer into that area, so `va.arg T` aligns the
   pointer to `T`, loads, and bumps it.
 - **A struct passed `byval`**:
-  - a **homogeneous floating aggregate** (HFA: 1–4 members of one float type, or one vector type)
-    goes in consecutive `v` registers if enough remain (checked: a struct of four `float` arrives in
-    `s0`–`s3`);
+  - a **homogeneous floating aggregate** goes in consecutive `v` registers if enough remain
+    (checked: a struct of four `float` arrives in `s0`–`s3`). This covers the HFA, made of one float
+    type, and the HVA, made of one short-vector type of 8 or 16 bytes. The classifier decides it on
+    the layout's fields **after flattening**, as AAPCS64 § 5.9.5 does:
+    - nested structs and arrays are opened down to their scalar elements;
+    - the overlapping fields of a union-shaped layout count too;
+    - a `_Complex` is two elements (`c17.md § 3.4`).
+
+    The layout is homogeneous when every element has the same float type, or the same vector type,
+    when there are 1–4 of them, and when they tile the layout with no padding. So
+    `struct { float v[3]; }`, `struct { struct { double a; } x; double b; }` and
+    `double _Complex` are HFAs. `struct { float a; int b; }` and any layout with a bit-field are
+    not;
   - otherwise, 16 bytes or fewer go in one or two `x` registers;
   - otherwise the caller copies it to memory and passes a pointer.
 
@@ -130,7 +140,8 @@ narrow integers; no bank closing; then more argument registers. It may change be
 so objects built by two versions of EMIT call each other through `cc c`.
 
 **Decided (Claude, 2026-12-10, D40):** all of the above. **Decided (Claude, 2026-12-10, D41):** how
-far `cc fast` departs, and in what order, as above.
+far `cc fast` departs, and in what order, as above. **Decided (Claude, 2026-12-10, D73):** the HFA
+test runs on the flattened fields.
 
 ## Selection
 
@@ -196,7 +207,26 @@ trapped. `k` encodes the trap's kind (overflow, division, explicit `trap`).
 - **Stack probe**: a frame larger than 4096 bytes is allocated by calling `___chkstk_darwin` with the
   size in `x9`, through `x16`, before `sp` moves (checked: 4000 bytes is not probed, 5000 is).
 - `alloca` moves `sp` at run time, so a function with one addresses its locals from `x29`.
+- `stack.save` is `mov xN, sp` and `stack.restore` is `mov sp, xN` (`ir.md § Memory`).
 - Darwin user code may use 128 bytes below `sp` (the red zone) in leaf functions.
+
+**Realignment.** A frame is realigned when a `slot` or an `alloca` asks for more than 16 bytes of
+alignment, as C's `_Alignas(64)` does. Let A be the largest such alignment.
+- The prologue sets up `x29` and saves the callee-saved pairs as usual. It then allocates the rest
+  and rounds down at the same time: `sub x9, sp, #size`, then `and sp, x9, #-A`. The `and` writes
+  `sp` directly.
+- Incoming stack arguments are reached from `x29`, since the distance from `sp` is no longer a
+  constant. Locals are reached from `sp`, now aligned to A.
+- If the function also has an `alloca`, neither `sp` nor `x29` is a constant distance from the
+  locals. The prologue then copies the realigned `sp` into `x19`, the **base pointer**, which is
+  reserved for the whole function and saved as a callee-saved register. Locals are reached from
+  `x19`.
+- An `alloca` aligned above 16 is `sub x9, sp, %n`, `and x9, x9, #-A`, `mov sp, x9`.
+- The epilogue never reads the frame size. It sets `sp` from `x29` (`sub sp, x29, #saved`) before
+  restoring the pairs.
+- The stack probe counts the worst case, the frame size plus A − 16.
+- Compact unwind cannot describe a realigned frame, so such a function gets `__eh_frame` CFI
+  (`§ Mach-O`).
 
 **Stack protectors** are not built yet; their shape is fixed. The IR function attribute
 `protect(strong | all)` asks for one. The frame pass places the canary between the saved `x29`/`x30`
@@ -205,7 +235,8 @@ and checks it before every return and every `tail call`, calling `___stack_chk_f
 (as clang does under `-fstack-protector`).
 
 **Decided (Claude, 2026-12-10, D42):** the layout. **Decided (Claude, 2026-12-10, D43):** stack
-protectors as above, built when cmit gains `-fstack-protector` or a user asks.
+protectors as above, built when cmit gains `-fstack-protector` or a user asks. **Decided (Claude,
+2026-12-10, D72):** realignment with a masked `sp` and `x19` as the base pointer, as above.
 
 ## Encoding
 
@@ -249,10 +280,19 @@ D45):** DWARF 5 and the debug map, built with debug information (roadmap step 6)
 ## Runtime (`emitrt`)
 
 What the AArch64 lowering calls rather than emits: `i128` and wider division and remainder, `f128`
-arithmetic and conversions, any-width multiplication beyond an inline threshold, atomics wider than
-128 bits, `copy`/`fill` beyond an inline size (the platform's `memcpy`/`memmove`/`memset`). Where
-Darwin's own libraries supply one of these, EMIT calls theirs by its established name, and `emitrt`
-supplies only the rest (`mir.md § Legalisation`, D27).
+arithmetic and conversions, any-width multiplication beyond an inline threshold, and `copy`/`fill`
+beyond an inline size (the platform's `memcpy`/`memmove`/`memset`). Where Darwin's own libraries
+supply one of these, EMIT calls theirs by its established name, and `emitrt` supplies only the rest
+(`mir.md § Legalisation`, D27).
+
+**Atomics** wider than 16 bytes have no lock-free sequence on this target. They become calls to the
+generic `__atomic_*` functions in **libSystem**, and never to `emitrt`, so that a clang-compiled
+object touching the same atomic takes the same lock (`ir.md § Atomics`, D71). Everything up to 16
+bytes is inline: LSE, LSE2's single-copy-atomic `ldp`/`stp`, and `casp`.
+
+C's `_Complex` `*` and `/` helpers (`__muldc3`, `__divdc3` and their `sc3` forms) also come from
+libSystem. `emitrt` carries C copies only for the interpreter and for targets without compiler-rt
+(D62).
 
 ## Deferred, collected
 

@@ -388,11 +388,30 @@ PNVI-ae model the C committee published, and close to Rust's strict and exposed 
 | `copy %dst, %src, %n, align A` / `copy.overlap` | `memcpy` / `memmove` |
 | `fill %dst, %byte, %n, align A` | `memset` |
 | `addr $slot` | the address of a stack slot |
-| `alloca %n, align A` | a dynamically sized stack allocation, freed when the function returns |
+| `alloca %n, align A` | a dynamically sized stack allocation, freed when the function returns or by a `stack.restore` |
+| `%m = stack.save` | a **mark** of the current function's `alloca`s: a `ptr` with no provenance, which no access may go through |
+| `stack.restore %m` | frees every `alloca` made by this activation since `%m` was taken |
 
 An alignment is always written; `align 1` is the honest value when nothing better is known. Loads and
 stores may carry an **alias class** (`!class 3`): accesses with different classes do not alias. The
 front end states the classes (C's type-based rules become classes); EMIT never invents them.
+
+**Marks** give `alloca` a lifetime shorter than the function's. C's variable-length arrays need
+this: a VLA declared in a loop body dies at the end of each iteration (C17 §6.2.4p7), and an
+`alloca` freed only at return would grow the stack on every pass.
+- `stack.restore %m` ends the life of each `alloca` allocation the activation made after `%m`. An
+  access to one afterwards is the dead-allocation item of the UB list.
+- Marks nest. Restoring an outer mark also frees what an inner mark covered.
+- Restoring a mark after an outer restore has already freed past it is undefined behaviour, and so
+  is restoring a mark taken in another activation.
+- Both operations have the effects `reads` and `writes`, so no memory access moves across them.
+- The interpreter ends the allocations' lives exactly. The AArch64 back end saves `sp` and moves it
+  back (`aarch64.md § The frame`).
+
+A front end restores on every edge that leaves the scope: a branch, a `break`, or a `goto` lowered
+as plain blocks. A `ret` or a `tail call` needs no restore.
+
+**Decided (Claude, 2026-12-10, D68):** marks with `stack.save` and `stack.restore`.
 
 **Stack slots** are declared in the function header, not created by an operation:
 
@@ -431,8 +450,25 @@ C's `consume` is written `acquire`, as every compiler treats it.
 | `fence.signal O` | orders only with a signal handler on the same thread (C's `atomic_signal_fence`): a compiler barrier, no instruction |
 
 - An atomic access is of an integer, float or pointer type, its alignment is at least its size, and
-  its size is a power of two. Wider than the target's native atomic width is legal: the target lowers
-  it to a lock-free sequence if one exists and to a call into EMIT's runtime otherwise.
+  its size is a power of two. Wider than the target's native atomic width is legal. The target
+  lowers such an access to a lock-free sequence if one exists. Otherwise it becomes a call into the
+  **`__atomic_*` ABI**: the sized functions (`__atomic_load_16`, `__atomic_fetch_add_8`, …) up to
+  16 bytes, and the generic ones (`__atomic_load(n, p, ret, order)`, …) above that.
+  - Where the platform's library has these functions (libSystem's compiler-rt on Darwin), the call
+    goes there.
+  - Where it has none, `emitrt` supplies them under the same names and with the same lock discipline
+    (D27).
+  
+  It is never a private EMIT lock table: C code compiled by another compiler that touches the same
+  object must take the same lock.
+- An object whose size is not a power of two (a 24-byte C struct) has no atomic value type. A front
+  end reaches it by calling the generic `__atomic_*` functions itself, as ordinary `decl`s. The
+  interpreter knows them as host functions, each one indivisible and `sync`, so its race checking
+  sees them as atomic accesses.
+- **`.volatile`** may be added to any atomic access (`load.atomic.volatile`,
+  `store.atomic.volatile`, `rmw.OP.volatile`, `cmpxchg.volatile`, C's `volatile _Atomic`). The
+  access then also follows `load.volatile`'s rules: it is never removed, even when its result is
+  unused, never merged, split or duplicated, and it happens exactly once per execution.
 - Every atomic operation and fence has the `sync` effect, and the atomic accesses also `reads`
   and/or `writes`. A `relaxed` load may still not be merged with another load, nor removed; it may be
   removed only if its result is unused and its address is known valid.
@@ -452,7 +488,10 @@ read-modify-writes, runtime calls for widths with no lock-free sequence, through
 generic ABI so that a lock is shared with C code touching the same object. **Decided (Claude,
 2026-12-10, D18):** a scope, when a target needs one (a GPU's workgroup and device), is an optional
 word on an atomic operation or fence from a closed set this spec names, `system` by default and not
-printed; single-thread ordering is already `fence.signal`.
+printed; single-thread ordering is already `fence.signal`. **Decided (Claude, 2026-12-10, D70):**
+volatile atomics as a `.volatile` suffix. **Decided (Claude, 2026-12-10, D71):** wide atomics go
+through the platform's `__atomic_*` ABI, or `emitrt`'s copy of it, and objects whose size is not a
+power of two are reached through the generic calls.
 
 ### Calls
 
@@ -473,8 +512,15 @@ sig %s = (i32, ptr, byval %pair, ...) -> sret %pair  cc c
   it as the target's C convention says.
 - `sret L` returns a struct of layout `L`: the call takes a destination pointer, `call @g(%a) into %dst`,
   and EMIT decides whether it travels in registers or memory.
-- `...` marks a variadic function. `va.start`, `va.arg T`, `va.copy` and `va.end` are operations,
-  lowered per target.
+- `...` marks a variadic function. `va.start`, `va.arg`, `va.copy` and `va.end` are operations,
+  lowered per target. `va.arg` comes in two forms, mirroring `byval`:
+  - `%v = va.arg T, %ap` takes the next argument as a value of type `T`;
+  - `va.arg %L, %ap into %dst` copies the next argument, passed as a `byval L`, into the memory at
+    `%dst`, which must hold `L`.
+
+  The layout form serves C's `va_arg` of a struct, a union or a `_Complex`, wherever the
+  convention put that argument: in the variadic area, behind a pointer, or, on a target that passes
+  variadic aggregates in registers, in the register save area.
 - `cc` names the convention: `c` (the platform's C), `fast` (EMIT's own, free to change), `cold`,
   `preserve_all`, or a target-specific one.
 - integer parameters narrower than the convention's register say how to widen: `i8 zext`, `i16 sext`
@@ -496,6 +542,11 @@ sig %s = (i32, ptr, byval %pair, ...) -> sret %pair  cc c
 A `tail call` forwards the caller's own `sret` destination, if it has one, as the callee's. A `byval`
 argument whose source is in the caller's frame is copied into the outgoing area before the frame is
 released. `cc fast` is designed so that a `tail call` between two `fast` functions always succeeds.
+
+**Decided (Claude, 2026-12-10, D69):** `va.arg` of a layout, written into memory. **Decided (Claude,
+2026-12-10, D74):** a layout carries no "complex" marker yet. AArch64's HFA rule classifies C's
+`_Complex` correctly as `struct { T, T }`. The marker comes with the first target whose convention
+tells the two apart (below).
 
 ### Control flow
 
@@ -748,3 +799,6 @@ trigger arrives (`decisions.md` gives each one's reasons):
    operation means.
 6. The binary form (D24): when caching or handing IR between processes is built.
 7. `syncscope` (D18): when a GPU or other multi-scope target is started.
+8. A complex marker on a `byval`/`sret` layout (D74): when an x86-64 target is started. Its SysV
+   convention passes `long double _Complex` (class COMPLEX_X87) unlike a struct of two
+   `long double`s.

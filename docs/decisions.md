@@ -688,3 +688,288 @@ is the one that scales to a real libc; Miri does the same for Rust's standard li
 set of shims.
 **Revisit when:** cmit lowers the corpus (the IR libc needs cmit), until then the sysl host functions
 stand.
+
+## D52. cmit's editions and `-std`
+*2026-12-10 · `c17.md` § 1*
+
+**Decision:** `-std=c99|c11|c17`, plus the aliases `c18` and `iso9899:1999/2011/2017/2018`. The
+last one given wins, and c17 is the default. C11's keywords and `_Generic` are keywords in every
+edition. `-std=gnu*` is refused with the accepted list.
+**Alternatives:**
+- *Accepting `gnu17`*, clang's default, would oblige cmit to GNU keyword spellings (`typeof`,
+  `asm`) and `__STRICT_ANSI__` rules that nothing has designed yet.
+- *Dropping c99* would lose the copied tests that pin C99 answers. With twins, both editions stay
+  meaningful.
+
+**Why:** this is b8cc's C1, already landed in Bitty8 at `65ccb36`, so the port is mechanical. Clang
+and GCC also keep C11's keywords in C99 mode, since they are reserved identifiers there.
+**Revisit when:** a real build passes `-std=gnu*` to cmit.
+
+## D53. Darwin arm64 first, with real alignment from the first part
+*2026-12-10 · `c17.md` § 1, § 3.1*
+
+**Decision:** cmit's first target uses the platform's sizes and alignments, with `long double` the
+same as `double`. Bitty8's target, where every alignment is 1, stays as a second `Target` value.
+**Alternatives:** *Keeping alignment 1 for now* would make every layout, every ABI test and every
+`_Alignof` change twice.
+**Why:** EMIT links with clang-compiled code and with libSystem, so the layouts are ABI.
+
+## D54. Extended alignment is honoured
+*2026-12-10 · `c17.md` § 3.1*
+
+**Decision:** every power of two up to 2²⁸ is honoured for objects, members, slots and `alloca`s.
+On Darwin `max_align_t` is 8, so this includes the common `_Alignas(16)`.
+**Alternatives:** *Refusing extended alignments*, which §6.7.5p3 permits, would reject ordinary
+SIMD and cache-line code.
+**Why:** clang and GCC honour them. The cost is frame realignment (D72), which every production back
+end has, LLVM's `stackrealign` among them.
+
+## D55. cmit writes every layout explicitly
+*2026-12-10 · `c17.md` § 3.1*
+
+**Decision:** every layout cmit emits states its field offsets, its size and its alignment.
+**Alternatives:** *Letting EMIT compute layouts from its C rules* would put C's layout algorithm in
+two places, which would have to agree on bit-fields and `_Alignas`.
+**Why:** the checker must compute the layout anyway, for constant expressions. Clang does the same:
+`CGRecordLayout` lowers its own `ASTRecordLayout` to an LLVM struct with explicit padding.
+
+## D56. `_Atomic` layout follows clang
+*2026-12-10 · `c17.md` § 3.2*
+
+**Decision:** an atomic type of up to 16 bytes is padded to a power of two and aligned to its size.
+Above 16 bytes it keeps `T`'s size and alignment.
+**Alternatives:**
+- *GCC's rule*, which pads but aligns only power-of-two sizes, is incompatible with clang on this
+  platform.
+- *Keeping `T`'s layout always* gives up lock-freedom for a 3-byte struct.
+
+**Why:** atomic layout is ABI on Darwin, where clang is the system compiler (checked:
+`_Atomic struct { char a, b, c; }` is 4 bytes, aligned 4).
+
+## D57. C atomics up to 16 bytes are IR atomics; larger ones call the platform's libatomic
+*2026-12-10 · `c17.md` § 3.2*
+
+**Decision:** up to 16 bytes, cmit emits `load.atomic`, `store.atomic`, `rmw` and `cmpxchg`, which
+are lock-free on Armv8.5 through LSE, LSE2 and `casp`. So every `ATOMIC_*_LOCK_FREE` is 2. Above 16
+bytes cmit calls the generic `__atomic_*` functions in libSystem.
+**Alternatives:**
+- *An `emitrt` lock table* would let a clang-compiled unit and a cmit-compiled one lock the same
+  object with different locks.
+- *An IR atomic of any size* fails for a 24-byte struct, which has no power-of-two type (D71).
+
+**Why:** this is the libatomic ABI that GCC, clang and compiler-rt share, and Darwin ships it
+(checked: clang calls `___atomic_load` for a 24-byte struct). It applies D17 and D27 to C.
+
+## D58. Atomic compound assignment: `rmw` where it is exact, a `cmpxchg` loop otherwise
+*2026-12-10 · `c17.md` § 3.2*
+
+**Decision:** integer `+ - & | ^` and pointer steps become one `rmw`. Everything else becomes a
+weak-`cmpxchg` loop, and so does every signed operation under `-fcheck`, which then traps at the
+source location.
+**Alternatives:** *Always looping* is slower under contention, and LSE's `ldadd` exists.
+**Why:** clang emits `atomicrmw` for the same five operations and a cmpxchg loop for the rest.
+Truncation from the promoted type commutes with exactly those five, so the narrow `rmw` is exact.
+
+## D59. Two atomic builtin families, with clang's header readable unchanged
+*2026-12-10 · `c17.md` § 3.2*
+
+**Decision:** cmit provides clang's `__c11_atomic_*` family and GCC's `__atomic_*` family, with
+clang's predefined order and lock-free macros. A memory order that is not a constant becomes
+`seq_cst`, and so does an invalid constant, after clang's warning.
+**Alternatives:** *A private `__cmit_atomic_*` set* would mean nothing written for clang or GCC
+compiles.
+**Why:** clang's `stdatomic.h` then reads unchanged, which gives a free oracle. GCC also treats an
+unknown order as `seq_cst`.
+
+## D60. `_Complex` has no IR type
+*2026-12-10 · `c17.md` § 3.4*
+
+**Decision:** in lowering a complex value is a pair of SSA scalars. In memory and in signatures it
+is `struct { T, T }`.
+**Alternatives:**
+- *An IR complex type*, like MLIR's `complex` dialect or GCC's `COMPLEX_TYPE` (which GIMPLE's
+  `tree-complex.c` lowers early), adds a type, operations and verifier rules for one front end's
+  convenience.
+- *`<2 x f64>`* is wrong for the ABI: the vector convention passes it in one `q` register, not as an
+  HFA in `d0`/`d1`.
+
+**Why:** LLVM has no complex type either. Clang lowers to pairs, and AAPCS64's HFA rule (D73)
+gives the right registers without a marker (D74).
+
+## D61. Complex `*` inline with a NaN fallback, `/` by call, no contraction
+*2026-12-10 · `c17.md` § 3.4*
+
+**Decision:**
+- `*` is the textbook formula inline, with a cold call to `__mul*c3` only when both parts come out
+  NaN.
+- `/` always calls `__div*c3`.
+- The expansion is never contracted.
+- `#pragma STDC CX_LIMITED_RANGE ON` inlines the textbook formulas for both.
+
+**Alternatives:**
+- *Always calling for `*`* makes the common finite product pay for a call.
+- *Inlining Smith's division* is not enough: Annex G's infinities need G.5.1's full algorithm, which
+  is too large to inline at every `/`.
+
+**Why:** this is exactly clang's code on this machine (checked: four `fmul`, an `fcmp`, `___muldc3`
+on the slow path, and a tail call to `___divdc3`), and GCC's default too, so results match bit for
+bit.
+
+## D62. Complex helpers: libSystem on Darwin, C copies in `emitrt`, one algorithm folded in sysl
+*2026-12-10 · `c17.md` § 3.4*
+
+**Decision:** native code calls compiler-rt's helpers in libSystem. `emitrt` holds C versions of
+G.5.1's algorithms, compiled by cmit with contraction off, for the interpreter and for later targets
+without compiler-rt. The checker folds complex constants with the same algorithm, written in sysl,
+and tests tie all three implementations together.
+**Alternatives:**
+- *Linking emitrt's copies natively* duplicates libSystem's symbols, against D27.
+- *Hand-written assembly* is several times the work for no gain.
+
+**Why:** this is b8cc's plan's answer (helpers in C), adjusted for a host that already has
+compiler-rt. Writing the helpers in
+C also has cmit compile part of its own runtime.
+
+## D63. Annexes F and G not claimed; `_Imaginary` out
+*2026-12-10 · `c17.md` § 2.1, § 3.4*
+
+**Decision:** cmit defines neither `__STDC_IEC_559__` nor `__STDC_IEC_559_COMPLEX__`. G.5.1's
+behaviour is still met, and `_Imaginary` is refused with a reason.
+**Alternatives:** *Claiming Annex G* requires `_Imaginary` and an audit of the library.
+**Why:** clang on Darwin claims neither annex (checked), and Annex G is optional (G.1p1).
+**Revisit when:** someone audits Annex F for EMIT's float lowering together with libSystem's math
+library.
+
+## D64. GNU imaginary constants and complex brace initializers are accepted
+*2026-12-10 · `c17.md` § 3.4*
+
+**Decision:** constants in the style of `1.0iF`, and `(double _Complex){re, im}`, are accepted in
+every edition.
+**Alternatives:** *A private `complex.h`* would shadow the SDK's declarations of 66 functions.
+**Why:** the SDK's own `complex.h` uses both (checked), so the host's header cannot be read without
+them.
+
+## D65. VLAs are supported and freed at block exit
+*2026-12-10 · `c17.md` § 3.6*
+
+**Decision:** VLAs stay. Each is an `alloca` inside a `stack.save`/`stack.restore` pair around the
+block that declares it (D68), and `__STDC_NO_VLA__` stays undefined.
+**Alternatives:** *Defining `__STDC_NO_VLA__`* would discard support cmit's checker already has,
+and clang supports VLAs.
+**Why:** clang frees VLA storage at every scope exit, and C requires it (§6.2.4p7).
+
+## D66. Thread-locals use the IR's `thread_local`
+*2026-12-10 · `c17.md` § 3.3*
+
+**Decision:** a `_Thread_local` object becomes a `thread_local` global. The checker refuses its
+address in constant expressions (§6.6p9) before lowering runs.
+**Alternatives:** none worth having, since the IR already has the feature.
+**Why:** on Darwin it lowers to the TLV descriptors clang emits (checked).
+
+## D67. cmit ships a header directory
+*2026-12-10 · `c17.md` § 3.8*
+
+**Decision:** cmit ships the headers the SDK leaves to the compiler: `stdarg.h`, `stdalign.h`,
+`stdnoreturn.h`, `stdbool.h` and `stdatomic.h`. The directory is searched after `-I` and before the
+SDK.
+**Alternatives:** *Borrowing clang's resource headers* fails because they depend on clang-only
+builtins and on `__has_feature`.
+**Why:** clang and GCC each ship such a directory, and the SDK lacks these headers (checked).
+
+## D68. Short-lived `alloca`s: marks with `stack.save` and `stack.restore`
+*2026-12-10 · `ir.md` § Memory*
+
+**Decision:** `%m = stack.save` gives a mark, a `ptr` with no provenance. `stack.restore %m` ends
+the lives of every `alloca` that the activation made after the mark. Marks nest. Restoring a mark
+already freed past is undefined behaviour, and so is restoring one taken in another activation.
+Both operations read and write memory. On AArch64 they are `mov` to and from `sp`.
+**Alternatives:**
+- *An `alloca` scoped to its region* fails because a function with a `goto` is lowered as plain
+  blocks (`cmit.md`), so there is no region to scope it to.
+- *An `alloca.free %p` per allocation* must still be LIFO, which a mark states directly, and it
+  needs one operation per VLA where a mark needs one per block.
+- *Leaving `alloca` function-scoped* lets a VLA in a loop grow the stack without bound.
+
+**Why:** these are LLVM's `stacksave` and `stackrestore` (and Cranelift's dynamic stack slots solve
+the same problem), made precise in terms of allocation lifetimes, so the interpreter checks each use
+after a restore.
+
+## D69. `va.arg` of a layout
+*2026-12-10 · `ir.md` § Calls*
+
+**Decision:** a second form, `va.arg %L, %ap into %dst`, copies the next argument, passed as a
+`byval L`, into memory, beside the value form `va.arg T`.
+**Alternatives:**
+- *Front ends walking the `va_list` themselves* would put the target's variadic convention in every
+  front end, which is exactly what EMIT owns.
+- *Returning a pointer into the argument area* leaves the result dangling on targets that pass
+  aggregates in registers.
+
+**Why:** it mirrors `byval` and `sret`, so EMIT owns every part of the convention. C's `va_arg` of a
+struct, a union or a `_Complex` needs it.
+
+## D70. Volatile atomics
+*2026-12-10 · `ir.md` § Atomics*
+
+**Decision:** a `.volatile` suffix on any atomic access. Such an access is never removed, merged,
+split or duplicated, and it happens exactly once per execution.
+**Alternatives:** *Lowering `volatile _Atomic` to the plain atomic* is wrong, because the IR may
+remove an unused relaxed load, and a volatile one must stay.
+**Why:** C allows `volatile _Atomic`, and LLVM likewise marks its atomic loads and stores
+`volatile`. It reuses `load.volatile`'s rules rather than adding new ones.
+
+## D71. Wide and odd-sized atomics through the `__atomic_*` ABI
+*2026-12-10 · `ir.md` § Atomics; `aarch64.md` § Runtime; `interpreter.md` § Calls out of the module*
+
+**Decision:** this makes D17 and D27 concrete. An IR atomic with no lock-free sequence lowers to the
+sized `__atomic_*` functions up to 16 bytes and to the generic ones above that, taken from the
+platform's library (libSystem on Darwin), or from `emitrt` under the same names where the platform
+has none. Never a private lock table. An object whose size is not a power of two has no IR atomic,
+so the front end calls the generic functions itself. The interpreter knows them all as
+indivisible `sync` host functions.
+**Alternatives:** *Any-size IR atomics* (`load.atomic` of a layout) would add an operation whose
+only lowering is the same call.
+**Why:** this is the libatomic ABI that GCC, clang and compiler-rt share. A lock must be shared with
+code from other compilers, or the object is not atomic.
+
+## D72. AArch64 frame realignment above 16 bytes
+*2026-12-10 · `aarch64.md` § The frame*
+
+**Decision:**
+- When a slot or an `alloca` asks for more than 16 bytes of alignment, the prologue masks `sp`
+  (`sub x9, sp, #size`, then `and sp, x9, #-A`).
+- Incoming arguments are reached from `x29`, and locals from `sp`.
+- With an `alloca` present as well, `x19` becomes a reserved base pointer.
+- The epilogue restores `sp` from `x29`.
+- The stack probe counts the slack.
+- Such a frame uses `__eh_frame` CFI.
+
+**Alternatives:**
+- *Over-allocating and aligning each object by hand* wastes stack per object and complicates
+  addressing.
+- *Refusing alignments above 16* is ruled out by D54.
+
+**Why:** this is LLVM's AArch64 frame lowering, which uses `x19` as its base pointer for exactly
+this case, and clang's output on Darwin.
+
+## D73. HFA classification on flattened fields
+*2026-12-10 · `aarch64.md` § The calling convention*
+
+**Decision:** the classifier opens nested structs and arrays and counts union-shaped overlapping
+fields, so a `_Complex` counts as two elements. A layout is homogeneous when 1–4 elements of one
+float type, or of one 8- or 16-byte vector type, tile it with no padding. Any bit-field disqualifies
+it.
+**Alternatives:** *Counting only the top-level fields* misclassifies `struct { float v[3]; }` and
+nested structs, which AAPCS64 § 5.9.5 calls HFAs.
+**Why:** AAPCS64 defines it this way, and the both-directions tests against clang check it.
+
+## D74. No complex marker on layouts yet
+*2026-12-10 · `ir.md` § Calls*
+
+**Decision:** a `byval` or `sret` layout carries no "complex" flag. On AArch64, `struct { T, T }`
+classifies exactly as `_Complex T` does (D73).
+**Alternatives:** *Adding the marker now* designs for a convention no target here has.
+**Why:** like `f80` (D10) and scalable vectors (D11), the marker arrives with the target that needs
+it. Its shape is fixed now: a word on the layout, read only by the classifier.
+**Revisit when:** an x86-64 target is started. SysV passes `long double _Complex` (class
+COMPLEX_X87) unlike a struct of two `long double`s.
