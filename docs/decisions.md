@@ -1058,7 +1058,7 @@ bytes. `long long` bit-fields are taken. Bitty8 keeps its packed layout as a sec
   bit-fields cross bytes freely, and its zero-width bit-field rounds to the type's size.
 
 **Why:** the layout is ABI, and clang on this machine is the oracle. Every rule above was probed,
-with 50 records in the tests and each bit-field's first bit found by setting it in a zeroed struct.
+with over 70 records in the tests and each bit-field's first bit found by setting it in a zeroed struct.
 
 ## D79. The alignment limit stays 2²⁸, below clang 21's 2³²
 *2026-12-10 · `c17.md` § 3.1*
