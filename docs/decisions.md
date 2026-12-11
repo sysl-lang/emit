@@ -1105,3 +1105,19 @@ strictest one: after `16, 8, 4` it reports `8 vs 16` and `4 vs 16`, and after `8
 reports only the second.
 **Why:** this is §6.7.5p7's "equivalent alignment", which part 1 could not reach while every
 alignment was 1. Clang's words and places are cmit's.
+
+## D88. An anonymous member binds its qualifiers and its `_Alignas` as a named member does
+*2026-12-10 · `c17.md` § 2.1, row 8*
+
+**Decision:** a member reached through a qualified anonymous structure or union has that member's
+qualifiers added to its own, every level's together: in `struct { const struct { int a; }; } v;`,
+`v.a` is `const int` and `v.a = 1` is refused. An `_Alignas` on an anonymous member is checked by
+§6.7.5p4 as on a named one, so one weaker than the member's own alignment is `requested alignment
+is less than minimum alignment of 4 for type 'struct <anonymous>'`. A stricter one moves the member,
+as clang moves it.
+**Alternatives:** *clang's behaviour*, which lets `v.a = 1` through and accepts `_Alignas(1)
+struct { int x; };` silently, keeping the alignment of 4.
+**Why:** §6.7.2.1p13 makes the anonymous member's members the enclosing record's members, but their
+bytes are still the anonymous member's, and §6.7.5p4 constrains every member being declared. b8cc's
+C2 already refuses the write. Clang's silence is a gap in its checks, not a layout rule: it lays the
+records out the same way.

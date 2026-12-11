@@ -814,14 +814,7 @@ impl Checker
                         self.err(at, s"'__builtin_offsetof' of the incomplete type '${self.show(ty)}'")
                         return bad()
 
-                    var found: Option[Member] = None
-
-                    for k in 0..<rec.members.len()
-                        if rec.members[k].name == name then
-                            found = Some(rec.members[k])
-                            break
-
-                    val m = found match
+                    val m = self.tables.find_member(id, name) match
                         Some(m) -> m
                         None ->
                             self.err(at, s"'${self.show(ty)}' has no member '${name}'")
@@ -1048,13 +1041,12 @@ impl Checker
             self.err(at, s"'${op}${name}' on the incomplete type '${self.show(rt)}'")
             return bad()
 
-        for i in 0..<rec.members.len()
-            val m = rec.members[i]
-
-            if m.name == name then
+        self.tables.find_member(id, name) match
+            Some(m) ->
                 val stat = if arrow then b.addr else b.stat
 
                 return EInfo(add_quals(m.ty, rt.q), lvalue = arrow || b.lvalue, stat = stat, bits = m.width)
+            None -> ()
 
         self.err(at, s"'${self.show(rt)}' has no member '${name}'")
         bad()
@@ -1099,7 +1091,7 @@ impl Checker
                     return ty
 
                 var i: usize = 0
-                val n = self.fill(ty, items, &i, true, is_static)
+                val n = self.fill(ty, items, &i, true, 0, false, is_static)
 
                 if i < items.len() then self.err(init.span, s"excess elements in the initializer of '${self.show(ty)}'")
 
@@ -1165,26 +1157,33 @@ impl Checker
     // The subobjects of the aggregate `ty` from `items`, starting at `*i`: a braced list when `top`,
     // or the items a brace left out covers (§6.7.8p20), which end at a designator or when `ty` is
     // full. Answers, for an array, how many elements the items reached.
-    private fill(*self, ty: CType, items: Buf[InitItem], i: *usize, top: bool, is_static: bool) -> u64
+    //
+    // Filling starts at the element or member numbered `from`. With `lead`, the item at `*i` is taken
+    // in order though it has designators: its caller has applied them, and the item initializes the
+    // subobject they reached (`designated`). An anonymous structure or union is a member filled in
+    // its turn; an unnamed bit-field is passed over.
+    private fill(*self, ty: CType, items: Buf[InitItem], i: *usize, top: bool, from: u64, lead: bool, is_static: bool) -> u64
+        var leading = lead
+
         ty.kind match
             TArray(of, len, _) ->
-                var idx: u64 = 0
+                var idx: u64 = from
                 var most: u64 = 0
 
                 while *i < items.len()
                     val item = items[*i]
 
-                    if !item.designators.is_empty() then
+                    if !item.designators.is_empty() && !leading then
                         if !top then return most
 
-                        idx = self.designated(ty, item, 0, is_static)
-                        *i += 1
+                        idx = self.designated(ty, items, i, 0, false, is_static)
                     else
                         len match
                             Some(n) -> if idx >= n then return most
                             None -> ()
 
-                        self.element(of, items, i, is_static)
+                        self.element(of, items, i, leading, is_static)
+                        leading = false
 
                     idx += 1
 
@@ -1193,24 +1192,24 @@ impl Checker
                 most
             TRecord(id) ->
                 val rec = self.tables.records[id]
-                var k: usize = 0
+                var k: usize = usize(from)
 
                 while *i < items.len()
                     val item = items[*i]
 
-                    if !item.designators.is_empty() then
+                    if !item.designators.is_empty() && !leading then
                         if !top then return 0
 
-                        k = usize(self.designated(ty, item, 0, is_static)) + 1
-                        *i += 1
+                        k = usize(self.designated(ty, items, i, 0, false, is_static)) + 1
                         continue
 
-                    while k < rec.members.len() && rec.members[k].name == ""
+                    while k < rec.members.len() && rec.members[k].name == "" && !is_anonymous(rec.members[k])
                         k += 1
 
                     if k >= rec.members.len() || (rec.is_union && k > 0) then return 0
 
-                    self.element(rec.members[k].ty, items, i, is_static)
+                    self.element(rec.members[k].ty, items, i, leading, is_static)
+                    leading = false
                     k += 1
 
                 0
@@ -1218,8 +1217,8 @@ impl Checker
     end fill
 
     // One subobject of type `ty` from the item at `*i`, which may begin a run of items whose braces
-    // were left out.
-    private element(*self, ty: CType, items: Buf[InitItem], i: *usize, is_static: bool)
+    // were left out; `lead` as `fill` takes it.
+    private element(*self, ty: CType, items: Buf[InitItem], i: *usize, lead: bool, is_static: bool)
         val item = items[*i]
 
         item.init.kind match
@@ -1244,28 +1243,38 @@ impl Checker
                         *i += 1
                         return
 
-                    val _ = self.fill(ty, items, i, false, is_static)
+                    val _ = self.fill(ty, items, i, false, 0, lead, is_static)
                     return
 
                 if is_array(ty) then
-                    val _ = self.fill(ty, items, i, false, is_static)
+                    val _ = self.fill(ty, items, i, false, 0, lead, is_static)
                     return
 
                 self.scalar_init(ty, e, is_static)
                 *i += 1
     end element
 
-    // The designators of `item` from the `k`th on, applied within `ty`, and its initializer to the
-    // subobject they reach. Answers the index or member number the first of them chose.
-    private designated(*self, ty: CType, item: InitItem, k: usize, is_static: bool) -> u64
+    // The designators of the item at `*i` from the `k`th on, applied within `ty`, and its initializer
+    // to the subobject they reach — braces may be left out there too, the items after it taken
+    // (§6.7.9p20). Where `nested`, `ty` is itself a subobject a designator reached, and the items
+    // without designators that follow go on in order from the next subobject of `ty` (§6.7.9p17,
+    // "beginning with the next subobject after that described by the designator"). A `.name` found
+    // in an anonymous structure or union reaches through it, as if the member were named. Answers
+    // the index or member number this level chose; always takes at least the item at `*i`.
+    private designated(*self, ty: CType, items: Buf[InitItem], i: *usize, k: usize, nested: bool, is_static: bool) -> u64
+        val start = *i
+        val n = self.designate(ty, items, i, k, nested, is_static)
+
+        if *i == start then *i += 1
+
+        n
+    end designated
+
+    private designate(*self, ty: CType, items: Buf[InitItem], i: *usize, k: usize, nested: bool, is_static: bool) -> u64
+        val item = items[*i]
+
         if k == item.designators.len() then
-            var one: Buf[InitItem] = buf()
-
-            one.push(InitItem(buf(), item.init))
-
-            var j: usize = 0
-
-            self.element(ty, one, &j, is_static)
+            self.element(ty, items, i, true, is_static)
             return 0
 
         item.designators[k] match
@@ -1288,7 +1297,10 @@ impl Checker
                     self.err(e.span, s"the designator [${n}] is outside '${self.show(ty)}'")
                     return 0
 
-                val _ = self.designated(of, item, k + 1, is_static)
+                val _ = self.designate(of, items, i, k + 1, true, is_static)
+
+                if nested then
+                    val _ = self.fill(ty, items, i, false, u64(n) + 1, false, is_static)
 
                 u64(n)
             Field(name) ->
@@ -1301,14 +1313,19 @@ impl Checker
                 val rec = self.tables.records[id]
 
                 for m in 0..<rec.members.len()
-                    if rec.members[m].name == name then
-                        val _ = self.designated(rec.members[m].ty, item, k + 1, is_static)
+                    val direct = rec.members[m].name == name
+
+                    if direct || self.tables.leads_to(rec.members[m], name) then
+                        val _ = self.designate(rec.members[m].ty, items, i, if direct then k + 1 else k, true, is_static)
+
+                        if nested then
+                            val _ = self.fill(ty, items, i, false, u64(m) + 1, false, is_static)
 
                         return u64(m)
 
                 self.err(item.init.span, s"'${self.show(ty)}' has no member '${name}'")
                 0
-    end designated
+    end designate
 end Checker
 
 private is_char_array(t: CType) -> bool = t.kind match

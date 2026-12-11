@@ -167,6 +167,8 @@ struct Checker
     goto_vms: Buf[Buf[usize]]
     // The symbol of the function whose body is being checked.
     func: Option[usize] = None
+    // Whether the record whose members are defined next is an anonymous structure or union.
+    anonymous: bool = false
 end Checker
 
 new_checker(target: Target) -> Checker =
@@ -382,16 +384,27 @@ impl Checker
     private records_len(self) -> usize = self.tables.records.len()
 
     // The members `ms` of the record `id`, laid out by the target's rules (`Platform`).
+    //
+    // An anonymous structure or union (§6.7.2.1p13, C11) is a member with no name whose members are
+    // found as this record's (`TypeTables.find_member`). It is laid out where a named member of its
+    // type would be, `_Alignas` included, and no name may be declared twice across the levels. When
+    // this record is one (`self.anonymous`), it may end in a flexible array member with no named
+    // member before it, the enclosing struct ending in it and holding another (DR 502).
     private define_members(*self, id: usize, ms: Buf[MemberDecl], at: Span)
         val rec = self.tables.records[id]
+        val anonymous = self.anonymous
         val packed = self.tables.target.platform == Platform.Bitty8
         var bits: u64 = 0
         var size: u64 = 0
         var align: u64 = 1
         var named = 0
         var members: Buf[Member] = buf()
+        // Every name declared so far, an anonymous member's taken in its place.
+        var seen: Buf[Member] = buf()
         val limit = self.object_limit()
         var too_large = false
+
+        self.anonymous = false
 
         for i in 0..<ms.len()
             val md = ms[i]
@@ -402,17 +415,79 @@ impl Checker
                     continue
                 None -> ()
 
+            var anon = false
+
+            if md.items.is_empty() && self.tables.target.std != CStd.C99 then
+                md.specs.base match
+                    Record(_, "", _) -> anon = true
+                    _ -> ()
+
+            self.anonymous = anon
+
             val base = self.specs_type(md.specs, md.items.is_empty())
+
+            self.anonymous = false
+
             val req = self.alignment_requested(md.specs)
             val aligned = req.is_some()
 
+            if anon then
+                val rid = base.kind match
+                    TRecord(r) -> r
+                    _ -> continue
+                val inner = self.tables.records[rid]
+                val kind = if inner.is_union then "union" else "struct"
+                val names = self.tables.named_members(rid)
+                // A name twice within the anonymous member was reported there.
+                val before = seen.len()
+
+                for k in 0..<names.len()
+                    for s in 0..<before
+                        if seen[s].name == names[k].name then
+                            self.err(names[k].span, s"member of anonymous ${kind} redeclares '${names[k].name}'")
+                            break
+
+                    seen.push(names[k])
+
+                if !inner.complete then continue
+
+                if inner.flexible && (rec.is_union || i + 1 < ms.len()) then
+                    self.err(md.span, "an anonymous struct ending in a flexible array member must be the last member of a struct")
+                    continue
+
+                named += names.len()
+
+                val ma = max(inner.align, self.specified_alignment(req, base))
+
+                align = max(align, ma)
+
+                if rec.is_union then
+                    if inner.size > size then size = inner.size
+
+                    members.push(Member("", base, 0, None, 0, md.span))
+                    continue
+
+                if !packed && (bits / 8 > limit || inner.size > limit - bits / 8) then
+                    too_large = true
+                    break
+
+                bits = round_up(bits, ma * 8)
+                members.push(Member("", base, bits / 8, None, bits, md.span))
+                bits += inner.size * 8
+
+                if inner.flexible then
+                    rec.flexible = true
+
+                    if !anonymous && named < 2 then
+                        val last = names[names.len() - 1]
+
+                        self.err(last.span, s"the flexible array member '${last.name}' is the struct's only named member")
+
+                continue
+
             if md.items.is_empty() then
                 md.specs.base match
-                    Record(_, "", _) ->
-                        if self.tables.target.std == CStd.C99 then
-                            self.err(md.span, "an unnamed struct or union member is not C99: give it a name")
-                        else
-                            self.err(md.span, "anonymous structures and unions are not supported yet")
+                    Record(_, "", _) -> self.err(md.span, "an unnamed struct or union member is not C99: give it a name")
                     // An enumeration's constants alone, as clang lets them be declared here.
                     EnumType("", _) -> ()
                     _ -> self.warn(md.specs.span, "declaration does not declare anything")
@@ -425,8 +500,13 @@ impl Checker
                 val last = i + 1 == ms.len() && j + 1 == md.items.len()
                 var width: Option[u64] = None
 
-                for k in 0..<members.len()
-                    if dd.name != "" && members[k].name == dd.name then self.err(dd.span, s"duplicate member '${dd.name}'")
+                if dd.name != "" then
+                    for k in 0..<seen.len()
+                        if seen[k].name == dd.name then
+                            self.err(dd.span, s"duplicate member '${dd.name}'")
+                            break
+
+                    seen.push(Member(dd.name, dd.ty, 0, None, 0, dd.span))
 
                 if is_func(dd.ty) then
                     self.err(dd.span, s"member '${dd.name}' has the function type '${self.show(dd.ty)}'")
@@ -438,7 +518,7 @@ impl Checker
                     self.err(dd.span, "fields must have a constant size: 'variable length array in structure' extension will never be supported")
                     continue
 
-                val flexible = !rec.is_union && last && named > 0 && dd.ty.kind is TArray(_, None, None)
+                val flexible = !rec.is_union && last && (named > 0 || anonymous) && dd.ty.kind is TArray(_, None, None)
 
                 if !flexible && !self.tables.is_complete(dd.ty) then
                     self.err(dd.span, s"member '${dd.name}' has the incomplete type '${self.show(dd.ty)}'")
