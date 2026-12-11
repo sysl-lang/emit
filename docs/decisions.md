@@ -1217,3 +1217,85 @@ not one, and its own item gives the report its own name.
 **Why:** undefined behaviour is the only rule that every outcome of compiled code refines. It is the
 same shape as branching on poison, and a front end that wants a checked operation on a maybe-poison
 value freezes it first.
+
+## D90. The interpreter's pointers and memory: allocations, bytes and fragments
+*2026-12-10 · `interpreter.md` § Values, § Memory; `ir.md` § Memory; `interp/…/memory.sysl`, `machine.sysl`, `value.sysl`*
+
+**Decision:** A pointer is an address, held in the integer's words at the target's pointer width (whole
+bytes, at most 64 bits), and a provenance: an allocation, or none. An allocation is a global, a
+function's address (no bytes), a slot, an `alloca`, a heap allocation or a `stack.save` mark (no bytes);
+it has a name for reports, a base, a size, a life, an exposed flag, and per byte a value, a poison flag
+and a fragment (the stored pointer's allocation and the byte's index in it). A pointer loaded keeps its
+provenance only when its bytes are one pointer's fragments in order; integer bytes, `fill`, or bytes out
+of order give an address with none. An `iN` takes ⌈N/8⌉ bytes, little-endian, its upper bits written as
+zero and ignored when read. Addresses start at `0x10000`; every allocation leaves a 16-byte gap and sits
+at an odd multiple of its alignment; addresses are never reused. Every access is checked before it
+touches a byte: poison address (item 3), provenance, `extern`, liveness, bounds, `constant` (item 1),
+then alignment (item 2). The live allocations may hold `max_bytes` (16 MiB by default); past it, or past
+the address space, the run is inconclusive.
+**Alternatives:** *Addresses packed with no gap* — then one allocation's one-past-the-end is the next's
+start, and `ptr.from_exposed` would need a wildcard resolved at first use. *Bases at their alignment
+exactly* — a slot of `align 4` would often sit at 8 or 16, hiding a load that states `align 8`. *Reusing
+freed addresses* — what a real allocator does, but a use after free could then land in a live
+allocation of another provenance and be reported confusingly or, through an integer, not at all.
+*Provenance per whole value in memory* (a side table of pointer stores) — a pointer copied a byte at a
+time, as `copy` must allow, would lose it. *Upper bits of an `iN` as poison* — per-byte poison would
+then poison the value itself on reload.
+**Why:** each choice makes a bug the deterministic outcome on every run: the odd-multiple base turns an
+over-stated alignment into item 2 at offset 0, the gaps and no reuse turn every stale or out-of-range
+pointer into item 1, and the fragments are the exact per-byte model `copy` exists to preserve (D13).
+Every rule is one compiled code can honour: zeroing the upper bits is one mask before a store.
+**Revisit when:** a program needs more than 16 MiB, or a target is big-endian.
+
+## D91. Exposure, casts to pointers, `inbounds`, and calls through pointers
+*2026-12-10 · `ir.md` § Pointers and provenance; `interp/…/machine.sysl`*
+
+**Decision:** `ptr.from_exposed` chooses at the cast the live exposed allocation whose footprint, one past
+the end included, holds the address; the interpreter's gaps make it unique, and the spec says the first
+access decides where two touch (PNVI-ae-udi). An allocation that dies stops being exposed. The integer
+operand of `ptr.from_exposed` and `ptr.with_addr` is read as unsigned at any width and cut or
+zero-extended to the pointer's. A pointer's bytes loaded as an integer expose nothing. `ptr.add.inbounds`
+judges the exact result (an offset that does not fit 64 bits signed is never in bounds) against the
+allocation's footprint, alive or not; with no provenance only offset 0 is in bounds. `call.indirect`
+reaches the function whose address the pointer holds, whatever its provenance, and its signature must be
+the call's (item 6); no function there is item 6 too.
+**Alternatives:** *A wildcard provenance resolved at first access* — exact for adjacent allocations, which
+the interpreter never has. *Exposing on an integer load* (TS 6010) — `load` would need the `exposes`
+effect, and deleting an unused load would become a transformation that can make a program undefined.
+*Requiring the address operand to be pointer-width* — sound, but a tightening of the verifier that no
+front end has asked for; zero extension is what `ptr.addr` widened back gives. *Checking provenance on
+calls* — code is not data an access reads, and compiled code cannot tell.
+**Why:** the cast stays a pure function of the state at the cast, and `load` stays deletable.
+
+## D92. The undefined-behaviour list names every misuse of memory
+*2026-12-10 · `ir.md` § Undefined behaviour, § Poison and freeze, § Memory; `interpreter.md` § Undefined behaviour and traps*
+
+**Decision:** Item 1 covers every access (a host function's too), a write to a `constant` global,
+freeing anything but the start of a live heap allocation, and a `stack.restore` of anything but a live
+mark of this activation. Item 3's decisions include a `copy`'s and `fill`'s pointers and length (even
+zero), an `alloca`'s size, a restore's mark, and a byte a host function decides on. Item 7 covers an
+overlapping `copy` or `memcpy`. A `copy` or `fill` of zero bytes touches nothing.
+**Alternatives:** *Leaving them off* — the list is exhaustive (D14), so each would be defined, and the
+interpreter would have to give a value where compiled code crashes or corrupts memory. *A trap for a
+write to a constant global* — merged or relocated constants may sit in writable memory, so compiled
+code cannot promise to trap. *Requiring live, aligned pointers for zero bytes* (C's `memcpy(NULL, …,
+0)`) — nothing compiled reads them, and C2y drops the rule.
+**Why:** the soundness check: for each, compiled AArch64 code can neither be made to trap nor to give
+the defined answer (a store to a constant may succeed or fault, `free` and `mov sp` trust their
+operand, `memcpy` copies in any order, a poison length is a garbage count), so undefined behaviour is
+the only rule every compiled outcome refines.
+
+## D93. The memory host functions
+*2026-12-10 · `interpreter.md` § Calls out of the module; `interp/…/machine.sysl`*
+
+**Decision:** The host adds `malloc`, `calloc`, `realloc`, `free`, `memcpy`, `memmove`, `memset`,
+`memcmp` and `strlen`, with `size_t` the pointer's width. Heap allocations are aligned to 16 and
+poison (`calloc`'s zero). `malloc(0)` is unique; a size above half the address space or an overflowing
+`calloc` gives `null`; `realloc(p, 0)` frees `p` and gives an empty allocation (Darwin); `realloc`
+copies bytes whole and leaves `p` alive when refused. `memcmp` gives the difference of the first
+differing unsigned bytes. `puts` and the formatting functions wait for the IR libc (D51).
+**Alternatives:** *`null` for `malloc(0)`* — C allows it, but Darwin, the default target (D80), does not
+do it. *`memcmp`'s sign only* — what C promises; the difference is what Darwin returns, and a
+comparison against compiled code needs one value.
+**Why:** enough of `stdlib.h` and `string.h` to write tests of the memory model in IR, each function
+checking its accesses exactly as `copy` and `fill` do.

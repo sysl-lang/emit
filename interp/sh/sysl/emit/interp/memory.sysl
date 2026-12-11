@@ -1,0 +1,327 @@
+module sh.sysl.emit.interp
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{mask_top}
+
+// The interpreter's memory (`docs/interpreter.md § Memory`): a set of allocations laid out in a
+// simulated address space, each byte holding its value, a poison flag and, when it is part of a
+// stored pointer, a provenance fragment. Every access is checked against the pointer's provenance,
+// the allocation's life and bounds, and the alignment the operation states, before anything is read
+// or written.
+
+// What made an allocation.
+enum Kind derives Eq
+    AkGlobal
+    // A function's address: an allocation of no bytes, so no access goes through it.
+    AkFunc
+    AkSlot
+    AkAlloca
+    // Made by the host's `malloc`, `calloc` or `realloc`; only these may be freed.
+    AkHeap
+    // A `stack.save` mark: an allocation of no bytes, so no access goes through it.
+    AkMark
+
+struct Alloc
+    // As a report names it: `@g`, `$buf in @main`, `alloca #4 in @main`, `@malloc #7`.
+    name: string
+    kind: Kind
+    base: u64
+    size: u64
+    live: bool
+    exposed: bool
+    // A `constant` global, which no store may write.
+    constant: bool
+    // An `extern` global: its address exists, its bytes do not.
+    external: bool
+    // Why it died: `@free freed it`, `its call returned`.
+    death: string
+    // The activation that made a slot, an `alloca` or a mark, or 0.
+    frame: u64
+    // A mark's count of its activation's `alloca`s when it was taken.
+    depth: usize
+    // Each byte's value, whether it is poison, and its provenance fragment: 0, or the stored pointer's
+    // provenance shifted up 8 bits over the byte's index in the pointer.
+    data: Buf[u8]
+    poisoned: Buf[bool]
+    frag: Buf[u64]
+
+// The address the first allocation may take; every address below it is never allocated, so `null`
+// and small integers reach nothing.
+val FIRST_ADDRESS: u64 = 0x10000
+
+// The bytes left free after every allocation, so no two allocations' footprints (one past the end
+// included) touch.
+val GAP: u64 = 16
+
+// What checking an access gives: the allocation and the offset, undefined behaviour, or a refusal of
+// something this interpreter cannot run.
+enum Access
+    AOk(k: u32, off: u64)
+    ABad(item: u32, detail: string)
+    ANotYet(what: string)
+
+struct Memory
+    ptr_bits: u32
+    allocs: Buf[Alloc]
+    // The address the next allocation's gap starts at.
+    cursor: u64
+    // The bytes the live allocations hold, and how many they may.
+    used: u64
+    limit: u64
+    // The allocations ever exposed, in order.
+    exposed: Buf[u32]
+
+    // The highest address.
+    top(self) -> u64 = if self.ptr_bits >= 64 then ~u64(0) else (u64(1) << u64(self.ptr_bits)) - 1
+
+    // A new allocation of `size` poison bytes at alignment `align`, or the limit its size would pass:
+    // the memory limit or the address space. Its base is a multiple of `align` but never of twice it,
+    // so an access that states more alignment than the allocation has is misaligned at its start.
+    alloc(*self, name: string, kind: Kind, size: u64, align: u64, frame: u64) -> Result[u32, string]
+        if size > self.limit - self.used then return Err(self.limit_text())
+
+        val a = u128(if align == 0 then 1 else align)
+        var base = (u128(self.cursor) + u128(GAP) + a - 1) / a * a
+
+        if base / a % 2 == 0 then base += a
+
+        if base + u128(size) + u128(GAP) > u128(self.top()) then return Err(s"the ${self.ptr_bits}-bit address space is full")
+
+        self.cursor = u64(base + u128(size))
+        self.used += size
+
+        var data: Buf[u8] = buf()
+        var poisoned: Buf[bool] = buf()
+        var frag: Buf[u64] = buf()
+
+        for _ in 0..<size
+            data.push(0)
+            poisoned.push(true)
+            frag.push(0)
+
+        self.allocs.push(Alloc(name, kind, u64(base), size, true, false, false, false, "", frame, 0, data, poisoned, frag))
+        Ok(u32(self.allocs.len() - 1))
+    end alloc
+
+    // How reaching the memory limit is reported.
+    limit_text(self) -> string = s"the memory limit of ${self.limit} bytes was reached"
+
+    // Each allocation as a pointer's text names it.
+    places(self) -> Buf[Place]
+        var ps: Buf[Place] = buf()
+
+        for a in self.allocs
+            ps.push(Place(a.name, a.base))
+
+        ps
+
+    at(self, k: u32) -> Alloc = self.allocs[usize(k)]
+
+    // Ends allocation `k`'s life, for the reason `death`, and gives its bytes back.
+    kill(*self, k: u32, death: string)
+        var a = self.allocs[usize(k)]
+
+        if !a.live then return
+
+        a.live = false
+        a.death = death
+        a.data = buf()
+        a.poisoned = buf()
+        a.frag = buf()
+        self.allocs[usize(k)] = a
+        self.used -= a.size
+
+    expose(*self, k: u32)
+        var a = self.allocs[usize(k)]
+
+        if a.exposed then return
+
+        a.exposed = true
+        self.allocs[usize(k)] = a
+        self.exposed.push(k)
+
+    // The live exposed allocation whose footprint, one past the end included, holds `addr`, as a
+    // provenance; 0 when none does. The gaps between allocations make it the only one.
+    exposed_at(self, addr: u64) -> u32
+        for k in self.exposed
+            val a = self.allocs[usize(k)]
+
+            if a.live && a.base <= addr && u128(addr) <= u128(a.base) + u128(a.size) then return k + 1
+
+        0
+
+    // An access of `n` bytes, `n` at least 1, through `p` at alignment `align`, a write if `write`.
+    // `role` names the pointer in a report (`its source`), or is "" for a load's or store's address.
+    check(self, p: IVal, n: u64, align: u32, write: bool, role: string) -> Access
+        val pre = if role == "" then "" else s"${role}: "
+
+        if p.poison then return ABad(3, if role == "" then "its address is poison" else s"${role} is poison")
+
+        val addr = addr_of(p)
+
+        if p.prov == 0 then return ABad(1, if addr == 0 then s"${pre}the pointer is null" else s"${pre}the pointer ${hex(addr)} has no provenance")
+
+        val k = p.prov - 1
+        val a = self.allocs[usize(k)]
+
+        if a.kind == AkMark then return ABad(1, s"${pre}the pointer is ${a.name}, which no access may go through")
+
+        if a.external then return ANotYet(s"${a.name} is defined outside the module, and its bytes are not interpreted")
+
+        if !a.live then return ABad(1, s"${pre}${a.name} is dead: ${a.death}")
+
+        val off = i128(addr) - i128(a.base)
+
+        if off < 0 || off + i128(n) > i128(a.size)
+            return ABad(1, s"${pre}${bytes_text(n)} at offset ${off} leave ${a.name}, which has ${a.size}")
+
+        if write && a.constant then return ABad(1, s"${pre}${a.name} is constant")
+
+        if addr % u64(align) != 0
+            return ABad(2, s"${pre}the address ${hex(addr)} (${at_text(Place(a.name, a.base), addr)}) is not a multiple of ${align}")
+
+        AOk(k, u64(off))
+    end check
+
+    // `load` of a value of `bits` bits, a pointer if `ptr`, through `p` at alignment `align`.
+    load(self, bits: u32, ptr: bool, p: IVal, align: u32) -> Res
+        val n = store_bytes(bits)
+
+        self.check(p, n, align, false, "") match
+            AOk(k, off) -> one(read_val(self.at(k), off, bits, n, ptr))
+            ABad(item, detail) -> RUb(item, detail)
+            ANotYet(what) -> RNotYet(what)
+
+    // `store` of `v` through `p` at alignment `align`.
+    store(self, v: IVal, p: IVal, align: u32) -> Res
+        val n = store_bytes(v.bits)
+
+        self.check(p, n, align, true, "") match
+            AOk(k, off) ->
+                write_val(self.at(k), off, v, n)
+                RVals(buf())
+            ABad(item, detail) -> RUb(item, detail)
+            ANotYet(what) -> RNotYet(what)
+
+    // Copies `n` bytes from `src` to `dst`, both at alignment `align`, each byte whole: its value, its
+    // poison and its fragment. Unless `overlap`, the two ranges may not overlap (item 7). `who` names
+    // the operation's pointers in a report: `its` for `copy`, `@memcpy's` for the host's. Zero bytes
+    // touch nothing, so they need no live memory and no alignment.
+    copy(self, dst: IVal, src: IVal, n: u64, align: u32, overlap: bool, who: string) -> Res
+        if n == 0 then return RVals(buf())
+
+        val (ks, os) = self.check(src, n, align, false, s"${who} source") match
+            AOk(k, off) -> (k, off)
+            ABad(item, detail) -> return RUb(item, detail)
+            ANotYet(what) -> return RNotYet(what)
+        val (kd, od) = self.check(dst, n, align, true, s"${who} destination") match
+            AOk(k, off) -> (k, off)
+            ABad(item, detail) -> return RUb(item, detail)
+            ANotYet(what) -> return RNotYet(what)
+
+        if !overlap && ks == kd && os < od + n && od < os + n
+            return RUb(7, s"${who} source and destination overlap: ${bytes_text(n)} at offsets ${os} and ${od} of ${self.at(ks).name}")
+
+        val s = self.at(ks)
+        val d = self.at(kd)
+        var data: Buf[u8] = buf()
+        var poisoned: Buf[bool] = buf()
+        var frag: Buf[u64] = buf()
+
+        for k in 0..<n
+            data.push(s.data[usize(os + k)])
+            poisoned.push(s.poisoned[usize(os + k)])
+            frag.push(s.frag[usize(os + k)])
+
+        for k in 0..<n
+            d.data[usize(od + k)] = data[usize(k)]
+            d.poisoned[usize(od + k)] = poisoned[usize(k)]
+            d.frag[usize(od + k)] = frag[usize(k)]
+
+        RVals(buf())
+    end copy
+
+    // Sets `n` bytes from `dst` at alignment `align` to the `i8` `byte`, or to poison if it is
+    // poison; no byte keeps a fragment. `role` names `dst` in a report.
+    fill(self, dst: IVal, byte: IVal, n: u64, align: u32, role: string) -> Res
+        if n == 0 then return RVals(buf())
+
+        val (k, off) = self.check(dst, n, align, true, role) match
+            AOk(k, off) -> (k, off)
+            ABad(item, detail) -> return RUb(item, detail)
+            ANotYet(what) -> return RNotYet(what)
+        val a = self.at(k)
+
+        for j in 0..<n
+            a.data[usize(off + j)] = u8(byte.w[0] & 255)
+            a.poisoned[usize(off + j)] = byte.poison
+            a.frag[usize(off + j)] = 0
+
+        RVals(buf())
+    end fill
+
+    // The byte at `p` for a host function that decides on it (`@strlen`, `@memcmp`): its value, or
+    // the undefined behaviour of reading it — a poison byte is item 3.
+    byte_at(self, p: IVal, role: string) -> Result[u8, Res]
+        val (k, off) = self.check(p, 1, 1, false, role) match
+            AOk(k, off) -> (k, off)
+            ABad(item, detail) -> return Err(RUb(item, detail))
+            ANotYet(what) -> return Err(RNotYet(what))
+        val a = self.at(k)
+
+        if a.poisoned[usize(off)] then return Err(RUb(3, s"${role} reads a poison byte at offset ${off} of ${a.name}"))
+
+        Ok(a.data[usize(off)])
+
+    // `p` moved `d` bytes on, provenance kept.
+    moved(self, p: IVal, d: u64) -> IVal = IVal(p.bits, false, of_u64(p.bits, (addr_of(p) +% d) & self.top()), true, p.prov)
+end Memory
+
+// A memory for pointers `ptr_bits` wide holding at most `limit` bytes.
+new_memory(ptr_bits: u32, limit: u64) -> Memory = Memory(ptr_bits, buf(), FIRST_ADDRESS, 0, limit, buf())
+
+// The bytes a value of `bits` bits takes in memory: the whole bytes that hold it. The bits above its
+// width in the last byte are written as zero and ignored when read.
+store_bytes(bits: u32) -> u64 = (u64(bits) + 7) / 8
+
+// `1 byte`, `4 bytes`.
+bytes_text(n: u64) -> string = if n == 1 then "1 byte" else s"${n} bytes"
+
+// `w` as a `u64`, if it fits.
+to_u64(w: Buf[u64]) -> Option[u64]
+    for k in 1..<w.len()
+        if w[k] != 0 then return None
+
+    Some(w[0])
+
+// Writes `v` to `n` bytes of allocation `a` from offset `off`, least significant first: its bits,
+// poison in every byte if it is poison, and for a pointer with provenance a fragment in each byte.
+write_val(a: Alloc, off: u64, v: IVal, n: u64)
+    for k in 0..<n
+        val i = usize(off + k)
+
+        a.data[i] = u8((v.w[usize(k / 8)] >> (8 * (k % 8))) & 255)
+        a.poisoned[i] = v.poison
+        a.frag[i] = if v.ptr && !v.poison && v.prov != 0 then (u64(v.prov) << 8) | k else 0
+
+// Reads a value of `bits` bits from `n` bytes of allocation `a` at offset `off`: poison if any byte
+// is; a pointer, if `ptr`, keeps its provenance only when every byte is the fragment of one pointer,
+// in order.
+read_val(a: Alloc, off: u64, bits: u32, n: u64, ptr: bool) -> IVal
+    val w = zeros(bits)
+    val prov = u32(a.frag[usize(off)] >> 8)
+    var whole = true
+
+    for k in 0..<n
+        val i = usize(off + k)
+
+        if a.poisoned[i] then return if ptr then poison_ptr(bits) else poison_val(bits)
+
+        w[usize(k / 8)] = w[usize(k / 8)] | (u64(a.data[i]) << (8 * (k % 8)))
+
+        if a.frag[i] != (u64(prov) << 8) | k then whole = false
+
+    mask_top(w, bits)
+
+    if ptr then IVal(bits, false, w, true, if whole then prov else 0) else int_val(bits, w)
+end read_val

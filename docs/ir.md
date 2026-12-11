@@ -117,7 +117,10 @@ There is one deferred-error value, **poison**. There is no `undef`.
   provenance) expands a small one into register moves. A front end updating a bit-field freezes the
   storage unit it loaded before masking in the new bits, so the neighbouring fields stay defined.
 - Using poison where a decision is made is **undefined behaviour** (below): a branch condition, a
-  `switch` selector, an `if` condition, a load or store address, a call target. A poison operand of
+  `switch` selector, an `if` condition, a load or store address, a call target, a `copy`'s or
+  `fill`'s pointers and length (even a length of zero), an `alloca`'s size, a `stack.restore`'s
+  mark, a host function's argument, and a byte a host function decides on (`strlen`, `memcmp`). A
+  value stored, or a `fill`'s byte, is not a decision: it writes poison bytes. A poison operand of
   an operation in a `trap` mode, a division's divisor among them, is undefined behaviour too, as an
   item of its own (8, below).
 
@@ -132,8 +135,11 @@ memory as poison, and `copy` kept whole until selection.
 
 The IR's undefined behaviour is this list and nothing else. The interpreter detects every item.
 
-1. A load or store through a pointer whose provenance does not cover every byte accessed, or whose
-   allocation is dead.
+1. An access — a load, a store, a `copy`, a `fill`, or a host function's read or write — through a
+   pointer whose provenance does not cover every byte accessed, or whose allocation is dead; a write
+   to a `constant` global; freeing anything but the start of a live allocation that an allocation
+   function made (a double free, a slot, an interior pointer); and a `stack.restore` of anything but
+   a mark this activation took and no outer restore has freed past.
 2. A load or store whose address is not a multiple of the alignment the operation states.
 3. Poison where a decision is made (the list in the previous section).
 4. A data race: two accesses to the same byte from different threads, at least one a write, at
@@ -141,7 +147,8 @@ The IR's undefined behaviour is this list and nothing else. The interpreter dete
 5. Reaching `unreachable`.
 6. A call whose signature does not match the callee's definition.
 7. Breaking a promise the IR states: a `noalias` parameter that aliases, a `nonnull` that is null, a
-   `readonly` callee that writes, an `assume` whose condition is false.
+   `readonly` callee that writes, an `assume` whose condition is false, a `copy` (or `memcpy`) whose
+   source and destination overlap.
 8. A poison operand of an operation in a `trap` mode: `add`, `sub`, `mul`, `neg` and `abs` in
    `trap.s`, `trap.u` or `trap.su`, `div.*.trap` and `rem.*.trap` (either operand), and `ftoi.*.trap`.
    Compiled code checks whatever bits the register holds, so it may trap or not, and the IR can
@@ -162,7 +169,12 @@ Two things are, by that rule, **not** undefined:
 
 **Decided (Claude, 2026-12-10, D14):** the list, the rule that it is exhaustive, and the two
 exclusions above. **Decided (director, 2026-12-10, D87):** item 8, which extends the list; the list
-stays exhaustive.
+stays exhaustive. **Decided (Claude, 2026-12-10, D92):** item 1 names the other ways memory is
+misused — a write to a `constant` global, a bad free, a bad `stack.restore` — and item 7 names an
+overlapping `copy`. Each is something compiled code cannot be made to catch: a constant global may
+sit in writable memory once merged or placed by a linker, `free` and `mov sp` trust their operand,
+and `memcpy` copies in whatever order its implementation likes. Before, the list was silent on all
+four, which by its own rule made them defined.
 
 ## Operations
 
@@ -376,7 +388,7 @@ none. Allocations are globals, stack slots, `alloca` results, and memory a funct
 | operation | meaning |
 |---|---|
 | `ptr.add %p, %off` | address + offset (signed, any integer width), provenance kept |
-| `ptr.add.inbounds %p, %off` | the same, but poison if the result leaves the allocation (one past the end is in bounds) |
+| `ptr.add.inbounds %p, %off` | the same, but poison if the exact result leaves the allocation (one past the end is in bounds; the allocation need not be alive; with no provenance only an offset of 0 is in bounds) |
 | `ptr.addr %p` | the address as an integer of the pointer's width; provenance is dropped and *not* exposed |
 | `ptr.expose %p` | the address as an integer; the allocation becomes **exposed**. Effect `exposes` (below) |
 | `ptr.from_exposed %a` | a pointer with the address `%a` and the provenance of whichever exposed allocation makes the program defined, if any (the C `(T*)int` cast) |
@@ -389,6 +401,18 @@ undefined one (the address can be recovered from an integer computed independent
 operations carry the `exposes` effect and keep their order with each other and with calls; a
 `ptr.expose` is deleted only when no `ptr.from_exposed` and no call that may perform one can follow
 it while the allocation lives. An exposed allocation stays exposed until it dies.
+
+The integer operand of `ptr.from_exposed` and `ptr.with_addr` may be of any width; it is read as
+unsigned and cut or zero-extended to the pointer's width, as `ptr.addr`'s result widened back would
+be. `ptr.from_exposed` chooses at the cast: the live exposed allocation whose footprint, one past
+its end included, holds the address. Two can only when one ends where the next begins, and then the
+first access decides (PNVI-ae-udi); the interpreter leaves gaps between allocations, so it never
+meets the case. A pointer's bytes read as an integer give its address with no provenance and expose
+nothing, so `load` keeps no `exposes` effect and an unused load may still be deleted; C's rule that
+reading a pointer's representation exposes it (TS 6010) is the front end's to state with
+`ptr.expose`. A call through a pointer reaches the function at its address; code is not an
+allocation that an access reads, so its provenance is not consulted. **Decided (Claude, 2026-12-10,
+D91).**
 
 `null` has no provenance. Integer arithmetic never creates provenance; only `ptr.from_exposed` and
 `ptr.with_addr` turn an integer into a usable pointer, so an optimiser can tell exactly which
@@ -410,6 +434,17 @@ PNVI-ae model the C committee published, and close to Rust's strict and exposed 
 | `%m = stack.save` | a **mark** of the current function's `alloca`s: a `ptr` with no provenance, which no access may go through |
 | `stack.restore %m` | frees every `alloca` made by this activation since `%m` was taken |
 
+**Values in memory.** An `iN` takes ⌈N/8⌉ bytes, least significant first (every target EMIT has is
+little-endian); a `store` writes the bits above N in its last byte as zero, and a `load` ignores
+them, so an `i13` stored and read back as an `i16` gives its zero extension. A `ptr` takes the
+target's pointer width in bytes. A `copy` or `fill` of zero bytes touches nothing, so its pointers
+need no provenance, no live allocation and no alignment; they and the length are still decisions,
+so none of them may be poison. **Decided (Claude, 2026-12-10, D90):** whole bytes, the upper bits
+zero when stored and ignored when loaded — a legalised `i13` lives in a wider register whose upper
+bits are unspecified, so the back end masks before a store (one `and`, or a zero-extending
+legalisation it already does) and needs nothing at a load (`ldrh` then `ubfx`), and a program that
+reads the storage wider sees the same zeros the interpreter does.
+
 An alignment is always written; `align 1` is the honest value when nothing better is known. Loads and
 stores may carry an **alias class** (`!class 3`): accesses with different classes do not alias. The
 front end states the classes (C's type-based rules become classes); EMIT never invents them.
@@ -429,7 +464,9 @@ this: a VLA declared in a loop body dies at the end of each iteration (C17 §6.2
 A front end restores on every edge that leaves the scope: a branch, a `break`, or a `goto` lowered
 as plain blocks. A `ret` or a `tail call` needs no restore.
 
-**Decided (Claude, 2026-12-10, D68):** marks with `stack.save` and `stack.restore`.
+**Decided (Claude, 2026-12-10, D68):** marks with `stack.save` and `stack.restore`. Restoring a
+mark that is no mark of this activation, or that an outer restore freed past, is item 1 of the
+undefined-behaviour list (D92); a mark may be restored any number of times until then.
 
 **Stack slots** are declared in the function header, not created by an operation:
 

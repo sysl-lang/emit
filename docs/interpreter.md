@@ -66,8 +66,12 @@ is drawn from `sysl.rand`'s generator seeded with `--seed`, a 64-bit draw per wo
 word first, cut to the width.
 
 **Decided (Claude, 2026-12-10, D82):** an integer is its words, as a constant's, and one poison flag;
-a poison value's words are zero. A value of a type not interpreted yet (pointers, floats and vectors,
-for now) has width 0, and an operation reading one is refused by name. **Decided (director,
+a poison value's words are zero. A value of a type not interpreted yet (floats and vectors, for now)
+has width 0, and an operation reading one is refused by name. **Decided (Claude, 2026-12-10, D90):**
+a pointer is its address in the same words, the target's pointer width (8 to 64 bits, whole bytes),
+and its provenance, an allocation or none; `ptr.from_exposed` resolves at the cast (D91), so no
+wildcard is held. `freeze` of a poison pointer gives an address with no provenance (`null`, or a
+seeded one), and a returned pointer is written `ptr 0x10028 ($s in @main + 4)`. **Decided (director,
 2026-12-10, D87, superseding D83):** a poison operand in a `trap` mode is undefined behaviour, item 8;
 a `flag` mode gives a poison value and a poison flag (`ir.md § Integer arithmetic`).
 
@@ -86,6 +90,28 @@ a `flag` mode gives a poison value and a poison flag (`ir.md § Integer arithmet
 - A `load` or `store` checks the access against its provenance (UB 1) and its alignment (UB 2)
   before touching anything.
 
+**Decided (Claude, 2026-12-10, D90):** the layout. No address below `0x10000` is allocated, so `null`
+and small integers reach nothing. Globals are laid out first, in the module's order, then a
+zero-byte allocation for each function's address; slots when their call starts; `alloca`s, heap
+allocations and marks when made. Each allocation leaves 16 bytes free before it and sits at a
+multiple of its alignment that is **never a multiple of twice it**, so an access stating more
+alignment than its allocation promises is misaligned from its first byte, whatever the run. An
+address is never reused, so every use after free is caught. A byte holds its value, a poison flag
+and a fragment (the stored pointer's allocation and the byte's index in it); a pointer loaded keeps
+its provenance only when its bytes are one pointer's fragments, in order. A stack slot is named
+`$s in @f`, an `alloca` `alloca #k in @f`, a heap allocation `@malloc #k` (k counts every
+allocation of the run), a mark `mark #k in @f`. The live allocations may hold `max_bytes` (16 MiB by
+default); a run that needs more, or fills the address space, is inconclusive. A mark is an
+allocation of no bytes recording how many `alloca`s its activation had made, so no access goes
+through it; restoring it frees those made since and the marks taken since.
+
+An undefined-behaviour report for memory names the operation's role, the allocation and the offset:
+`load: 4 bytes at offset 6 leave $s in @main, which has 8`, `copy: its source: the pointer is null`,
+`store: @malloc #10 is dead: @free freed it`, `store: @g is constant`, `load: the address 0x10026
+($s in @main + 2) is not a multiple of 4`, `call: @free of @malloc #10 + 1, which is not its start`.
+An `extern` global has an address but no bytes, so reading or writing one is an error, not an
+outcome.
+
 ## Undefined behaviour and traps
 
 The run ends with one of: the function's results, a **trap** (with its location and kind), or an
@@ -94,13 +120,13 @@ fault the allocation and the offset. Each item of `ir.md § Undefined behaviour`
 
 | item | checked by |
 |---|---|
-| 1 out-of-provenance or dead access | the provenance and liveness of every access |
+| 1 out-of-provenance or dead access | the provenance, liveness and bounds of every access (a host function's too), a store's target against `constant`, every `free` and `realloc` against the live heap allocations' starts, every `stack.restore` against its activation's live marks |
 | 2 misaligned access | the address against the stated alignment |
-| 3 poison at a decision | every branch condition, selector, address, callee, host function argument |
+| 3 poison at a decision | every branch condition, selector, address, callee, length, `alloca` size, mark, host function argument, and byte a host function decides on |
 | 4 data race | vector clocks per thread, a last-access record per byte |
 | 5 `unreachable` | reaching it |
 | 6 a call that does not match its callee | the call's signature against the callee's |
-| 7 a broken promise | `noalias` (the accesses through each), `nonnull`, `readonly`, `assume` |
+| 7 a broken promise | `noalias` (the accesses through each), `nonnull`, `readonly`, `assume`; the ranges of a `copy` and a `memcpy` against each other |
 | 8 poison in a trap mode | every operand of a `trap`-mode operation, a division's dividend and divisor included, before any overflow or zero check; the report names the first poison operand (`add.trap.s: operand 1 is poison`) |
 
 A trap's kind is `overflow` (a `trap`-mode operation), `division by zero`, `division overflow` (MIN /
@@ -114,7 +140,7 @@ exit 3
 trap (overflow) at "f.c":3:9 in @main: add.trap.s
 UB 3 (poison at a decision) at 4:5 in @main: br.if: its condition is poison
 inconclusive: the call-depth limit of 10000 frames was reached
-error: `load` of ptr is not interpreted yet; 2:3 in @main
+error: `load` of f64 is not interpreted yet; 2:3 in @main
 ```
 
 An **error** is not an outcome of the program: the text did not parse or verify, there was no entry
@@ -122,6 +148,7 @@ function, or the run reached something the interpreter does not run yet.
 
 **Decided (Claude, 2026-12-10, D85):** the outcome and the limits. **Decided (Claude, 2026-12-10,
 D86):** `putchar` and `exit` as the first host functions, their signatures and arguments checked.
+**Decided (Claude, 2026-12-10, D93):** the memory host functions, below.
 
 ## Threads
 
@@ -139,6 +166,16 @@ interpreter, with exactly the IR's semantics: enough of libc for the C corpus (`
 `puts`, `putchar`, `malloc`/`calloc`/`realloc`/`free`, `memcpy`/`memmove`/`memset`/`memcmp`,
 `strlen` and the string functions, `exit`, `abort`), each checking its own preconditions as UB. A
 call to an unknown function is an error naming it.
+
+**Provided now (D86, D93):** `putchar`, `exit`, `malloc`, `calloc`, `realloc`, `free`, `memcpy`,
+`memmove`, `memset`, `memcmp` and `strlen`, with `size_t` the pointer's width (`(i64) -> ptr` for
+`malloc` on a 64-bit target). A heap allocation is aligned to 16 and its bytes are poison (`calloc`'s
+zero). `malloc(0)` is a unique allocation of no bytes; a size above half the address space, or a
+`calloc` product that overflows, gives `null`; `realloc(p, 0)` frees `p` and gives an allocation of
+no bytes, as Darwin's does; `realloc` moves the bytes whole, fragments and poison included, and on a
+refused size leaves `p` alive. `memcmp` gives the difference of the first differing bytes, as
+unsigned bytes. `memcpy` and friends check their accesses as `copy` and `fill` do, with the
+function's name in the report (`@memcpy's source: …`).
 
 The `__atomic_*` ABI is among the host functions (`ir.md § Atomics`, D71). That covers the generic
 functions (`__atomic_load(n, p, ret, order)`, `__atomic_store`, `__atomic_exchange`,
@@ -172,9 +209,10 @@ default) and holds at most `max_depth` frames (ten thousand); reaching either ma
 
 `emit run file.emit [--entry @main] [--freeze=random] [--nan=random] [--seed n] [-- args…]` runs a
 module; `main`'s
-`argc`/`argv` are built in interpreter memory. Until memory is interpreted, `emit run` is the library
+`argc`/`argv` are built in interpreter memory. Until the command exists, `emit run` is the library
 function `run_text` (`interp/`): parse, verify, run the entry with no arguments, give the outcome;
-`run_func` runs any function of a verified module with integer arguments.
+`run_func` runs any function of a verified module with integer and pointer arguments (a pointer from
+outside has no provenance).
 
 ## Deferred, collected
 

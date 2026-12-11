@@ -1,0 +1,293 @@
+module sh.sysl.emit.interp
+@tests
+
+// The host's memory functions (`docs/interpreter.md § Calls out of the module`): `malloc`, `calloc`,
+// `realloc` and `free`, each allocation an identity of the interpreter's; and `memcpy`, `memmove`,
+// `memset`, `memcmp` and `strlen`, each checking its accesses as the IR's own operations do.
+
+private val DECLS: string = raw"""
+    emit 1
+    decl @malloc(i64) -> ptr
+    decl @calloc(i64, i64) -> ptr
+    decl @realloc(ptr, i64) -> ptr
+    decl @free(ptr)
+    decl @memcpy(ptr, ptr, i64) -> ptr
+    decl @memmove(ptr, ptr, i64) -> ptr
+    decl @memset(ptr, i32, i64) -> ptr
+    decl @memcmp(ptr, ptr, i64) -> i32
+    decl @strlen(ptr) -> i64
+    """
+
+// `@main` after every declaration, with `body`, returning `results`. The declarations' addresses are
+// allocations 0 to 8, `@main`'s is 9, so a first heap allocation is number 10.
+private host(results: string, body: string) -> string = run(DECLS + s"func @main()${results} {\n${body}\n}\n")
+
+private outcome(results: string, body: string) -> Outcome =
+    run_text(DECLS + s"decl @putchar(i32) -> i32\nfunc @main()${results} {\n${body}\n}\n", default_options())
+
+// -- malloc and free -------------------------------------------------------------------------------
+
+@test
+malloc_gives_fresh_poison_bytes()
+    assert_eq(host(" -> i32", "    %p = call @malloc(i64 4)\n    %x = load i32, %p, align 4\n    ret %x"), "ret poison i32")
+    assert_eq(host(" -> i32", "    %p = call @malloc(i64 4)\n    store i32 5, %p, align 16\n    %x = load i32, %p, align 4\n    ret %x"), "ret i32 5")
+    assert_eq(host(" -> ptr", "    %p = call @malloc(i64 4)\n    ret %p"), "ret ptr 0x100d0 (@malloc #10)")
+
+@test
+malloc_bounds_its_allocation()
+    assert_eq(host(" -> i8", "    %p = call @malloc(i64 4)\n    %q = ptr.add %p, i64 4\n    %x = load i8, %q, align 1\n    ret %x"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: 1 byte at offset 4 leave @malloc #10, which has 4")
+
+// `malloc(0)` is a unique allocation of no bytes.
+@test
+malloc_of_zero_bytes_is_unique_and_holds_nothing()
+    assert_eq(host(" -> i1", "    %p = call @malloc(i64 0)\n    %q = call @malloc(i64 0)\n    %r = cmp.eq %p, %q\n    ret %r"), "ret i1 0")
+    assert_eq(host(" -> i1", "    %p = call @malloc(i64 0)\n    %r = cmp.eq %p, ptr null\n    ret %r"), "ret i1 0")
+    assert_eq(host(" -> i8", "    %p = call @malloc(i64 0)\n    %x = load i8, %p, align 1\n    ret %x"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: 1 byte at offset 0 leave @malloc #10, which has 0")
+    assert_eq(host("", "    %p = call @malloc(i64 0)\n    call @free(%p)\n    ret"), "ret")
+
+// No allocation may hold more than half the address space; such a request gets `null`. Below that,
+// past the memory limit, the run is inconclusive.
+@test
+malloc_of_too_much_gives_null()
+    assert_eq(host(" -> ptr", "    %p = call @malloc(i64 -1)\n    ret %p"), "ret ptr null")
+    assert_eq(host(" -> ptr", "    %p = call @malloc(i64 -9223372036854775808)\n    ret %p"), "ret ptr null")
+    assert_eq(host(" -> ptr", "    %p = call @malloc(i64 9223372036854775807)\n    ret %p"), "inconclusive: the memory limit of 16777216 bytes was reached")
+
+@test
+free_ends_an_allocations_life()
+    assert_eq(host(" -> i32", "    %p = call @malloc(i64 4)\n    store i32 1, %p, align 4\n    call @free(%p)\n    %x = load i32, %p, align 4  #4:4\n    ret %x"),
+        "UB 1 (out-of-provenance or dead access) at 4:4 in @main: load: @malloc #10 is dead: @free freed it")
+    assert_eq(host("", "    %p = call @malloc(i64 4)\n    call @free(%p)\n    store i32 1, %p, align 4\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: store: @malloc #10 is dead: @free freed it")
+
+@test
+free_of_null_does_nothing()
+    assert_eq(host("", "    call @free(ptr null)\n    ret"), "ret")
+
+@test
+a_double_free_is_undefined()
+    assert_eq(host("", "    %p = call @malloc(i64 4)\n    call @free(%p)\n    call @free(%p)  #3:3\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at 3:3 in @main: call: @free of @malloc #10, which is dead: @free freed it")
+
+@test
+free_of_anything_but_a_heap_allocations_start_is_undefined()
+    assert_eq(host("", "    %p = call @malloc(i64 4)\n    %q = ptr.add %p, i64 1\n    call @free(%q)\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: call: @free of @malloc #10 + 1, which is not its start")
+    assert_eq(host("", "    slot $s : 4 align 4\n    %s = addr $s\n    call @free(%s)\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: call: @free of $s in @main, which no allocation function made")
+    assert_eq(host("", "    %p = alloca i64 4, align 4\n    call @free(%p)\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: call: @free of alloca #10 in @main, which no allocation function made")
+    assert_eq(host("", "    call @free(@malloc)\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: call: @free of @malloc, which no allocation function made")
+    assert_eq(host("", "    %p = call @malloc(i64 4)\n    %a = ptr.addr %p\n    %q = ptr.from_exposed ptr, %a\n    call @free(%q)\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: call: @free of 0x100d0, which has no provenance")
+
+@test
+a_poison_argument_to_the_host_is_undefined()
+    assert_eq(host("", "    call @free(poison ptr)\n    ret"), "UB 3 (poison at a decision) at nowhere in @main: call: argument 0 of @free is poison")
+    assert_eq(host(" -> ptr", "    %p = call @malloc(poison i64)\n    ret %p"), "UB 3 (poison at a decision) at nowhere in @main: call: argument 0 of @malloc is poison")
+
+// `size_t` is the pointer's width: on a 64-bit target an `i32` size is the wrong declaration.
+@test
+a_host_memory_function_declared_wrongly_is_undefined()
+    assert_eq(run("emit 1\ndecl @malloc(i32) -> ptr\nfunc @main() {\n    %p = call @malloc(i32 4)\n    ret\n}\n"),
+        "UB 6 (a call that does not match its callee) at nowhere in @main: call: @malloc is declared (i32) -> ptr, but the host's is (i64) -> ptr")
+    assert_eq(run("emit 1\ndecl @free(ptr) -> i32\nfunc @main() {\n    %r = call @free(ptr null)\n    ret\n}\n"),
+        "UB 6 (a call that does not match its callee) at nowhere in @main: call: @free is declared (ptr) -> i32, but the host's is (ptr)")
+
+@test
+each_host_function_has_its_signature_at_the_pointers_width()
+    check_all([
+        ("putchar", host_sig("putchar", 64), "(i32) -> i32"),
+        ("exit", host_sig("exit", 64), "(i32)"),
+        ("malloc", host_sig("malloc", 64), "(i64) -> ptr"),
+        ("malloc 32", host_sig("malloc", 32), "(i32) -> ptr"),
+        ("calloc", host_sig("calloc", 64), "(i64, i64) -> ptr"),
+        ("realloc", host_sig("realloc", 64), "(ptr, i64) -> ptr"),
+        ("free", host_sig("free", 64), "(ptr)"),
+        ("memcpy", host_sig("memcpy", 64), "(ptr, ptr, i64) -> ptr"),
+        ("memmove", host_sig("memmove", 16), "(ptr, ptr, i16) -> ptr"),
+        ("memset", host_sig("memset", 64), "(ptr, i32, i64) -> ptr"),
+        ("memcmp", host_sig("memcmp", 64), "(ptr, ptr, i64) -> i32"),
+        ("strlen", host_sig("strlen", 64), "(ptr) -> i64"),
+        ("puts", host_sig("puts", 64), ""),
+    ])
+
+// -- calloc and realloc ----------------------------------------------------------------------------
+
+@test
+calloc_gives_zero_bytes()
+    assert_eq(host(" -> i64", "    %p = call @calloc(i64 2, i64 4)\n    %x = load i64, %p, align 8\n    ret %x"), "ret i64 0")
+    assert_eq(host(" -> i8", "    %p = call @calloc(i64 2, i64 4)\n    %q = ptr.add %p, i64 8\n    %x = load i8, %q, align 1\n    ret %x"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: 1 byte at offset 8 leave @calloc #10, which has 8")
+    assert_eq(host(" -> ptr", "    %p = call @calloc(i64 0, i64 4)\n    %r = ptr.addr %p\n    %z = cmp.eq %r, i64 0\n    %q = select %z, ptr null, %p\n    ret %q"),
+        "ret ptr 0x100d0 (@calloc #10)")
+
+// A product that overflows is refused with `null`, as C requires.
+@test
+calloc_of_an_overflowing_product_gives_null()
+    assert_eq(host(" -> ptr", "    %p = call @calloc(i64 4294967296, i64 4294967296)\n    ret %p"), "ret ptr null")
+    assert_eq(host(" -> ptr", "    %p = call @calloc(i64 -1, i64 1)\n    ret %p"), "ret ptr null")
+
+// `realloc` moves the bytes whole: values, poison and pointer fragments.
+@test
+realloc_keeps_the_bytes_and_frees_the_old_allocation()
+    val grow = raw"""
+            slot $s : 4 align 4
+            %s = addr $s
+            store i32 3, %s, align 4
+            %p = call @malloc(i64 9)
+            store %s, %p, align 8
+            %q = call @realloc(%p, i64 16)
+        """
+
+    assert_eq(host(" -> i32", grow + "    %r = load ptr, %q, align 8\n    %x = load i32, %r, align 4\n    ret %x"), "ret i32 3")
+    assert_eq(host(" -> i8", grow + "    %r = ptr.add %q, i64 8\n    %x = load i8, %r, align 1\n    ret %x"), "ret poison i8")
+    assert_eq(host(" -> ptr", grow + "    %x = load ptr, %p, align 8\n    ret %x"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: @malloc #11 is dead: @realloc freed it")
+    assert_eq(host(" -> ptr", grow + "    ret %q"), "ret ptr 0x100f0 (@realloc #12)")
+
+@test
+realloc_to_fewer_bytes_keeps_as_many_as_fit()
+    assert_eq(host(" -> i16", "    %p = call @malloc(i64 4)\n    store i32 66051, %p, align 4\n    %q = call @realloc(%p, i64 2)\n    %x = load i16, %q, align 2\n    ret %x"), "ret i16 515")
+    assert_eq(host(" -> i8", "    %p = call @malloc(i64 4)\n    %q = call @realloc(%p, i64 2)\n    %r = ptr.add %q, i64 2\n    %x = load i8, %r, align 1\n    ret %x"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: 1 byte at offset 2 leave @realloc #11, which has 2")
+
+@test
+realloc_of_null_is_malloc()
+    assert_eq(host(" -> ptr", "    %p = call @realloc(ptr null, i64 4)\n    ret %p"), "ret ptr 0x100d0 (@realloc #10)")
+
+// `realloc(p, 0)` frees `p` and gives an allocation of no bytes, as Darwin's does.
+@test
+realloc_to_zero_bytes_frees_and_gives_an_empty_allocation()
+    assert_eq(host(" -> ptr", "    %p = call @malloc(i64 4)\n    %q = call @realloc(%p, i64 0)\n    call @free(%p)\n    ret %q"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: call: @free of @malloc #10, which is dead: @realloc freed it")
+    assert_eq(host(" -> ptr", "    %p = call @malloc(i64 4)\n    %q = call @realloc(%p, i64 0)\n    ret %q"), "ret ptr 0x100f0 (@realloc #11)")
+
+// A refused size leaves `p` alive and gives `null`.
+@test
+realloc_of_too_much_gives_null_and_keeps_the_allocation()
+    assert_eq(host(" -> (ptr, i32)", "    %p = call @malloc(i64 4)\n    store i32 2, %p, align 4\n    %q = call @realloc(%p, i64 -1)\n    %x = load i32, %p, align 4\n    ret %q, %x"),
+        "ret ptr null, i32 2")
+
+@test
+realloc_of_what_free_refuses_is_undefined()
+    assert_eq(host(" -> ptr", "    %p = call @malloc(i64 4)\n    call @free(%p)\n    %q = call @realloc(%p, i64 8)\n    ret %q"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: call: @realloc of @malloc #10, which is dead: @free freed it")
+    assert_eq(host(" -> ptr", "    slot $s : 4 align 4\n    %s = addr $s\n    %q = call @realloc(%s, i64 8)\n    ret %q"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: call: @realloc of $s in @main, which no allocation function made")
+
+// -- memcpy, memmove, memset --------------------------------------------------------------------
+
+private val EIGHT: string = raw"""
+        slot $s : 8 align 8
+        %s = addr $s
+        store i64 506097522914230528, %s, align 8
+    """
+
+@test
+memcpy_copies_and_returns_its_destination()
+    assert_eq(host(" -> (i64, i1)", EIGHT + "    %d = ptr.add %s, i64 4\n    %r = call @memcpy(%d, %s, i64 4)\n    %x = load i64, %s, align 8\n    %e = cmp.eq %r, %d\n    ret %x, %e"),
+        "ret i64 216736831629295872, i1 1")
+
+@test
+memcpy_of_overlapping_ranges_is_undefined()
+    assert_eq(host("", EIGHT + "    %d = ptr.add %s, i64 1\n    %r = call @memcpy(%d, %s, i64 4)\n    ret"),
+        "UB 7 (a broken promise) at nowhere in @main: call: @memcpy's source and destination overlap: 4 bytes at offsets 0 and 1 of $s in @main")
+
+@test
+memcpy_checks_its_accesses()
+    assert_eq(host("", EIGHT + "    %d = ptr.add %s, i64 6\n    %r = call @memcpy(%d, %s, i64 4)\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: call: @memcpy's destination: 4 bytes at offset 6 leave $s in @main, which has 8")
+    assert_eq(host("", "    %r = call @memcpy(ptr null, ptr null, i64 1)\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: call: @memcpy's source: the pointer is null")
+    assert_eq(host("", "    %r = call @memcpy(ptr null, ptr null, i64 0)\n    ret"), "ret")
+
+// Copied by `memcpy`, a pointer keeps its provenance, as with `copy`.
+@test
+memcpy_keeps_a_pointers_provenance()
+    assert_eq(host(" -> i32", raw"""
+            slot $a : 4 align 4
+            slot $b : 8 align 8
+            slot $c : 8 align 8
+            %a = addr $a
+            %b = addr $b
+            %c = addr $c
+            store i32 42, %a, align 4
+            store %a, %b, align 8
+            %r = call @memcpy(%c, %b, i64 8)
+            %q = load ptr, %c, align 8
+            %x = load i32, %q, align 4
+            ret %x
+        """), "ret i32 42")
+
+@test
+memmove_moves_overlapping_bytes()
+    assert_eq(host(" -> i64", EIGHT + "    %d = ptr.add %s, i64 1\n    %r = call @memmove(%d, %s, i64 7)\n    %x = load i64, %s, align 8\n    ret %x"), "ret i64 433757350076153856")
+    assert_eq(host("", "    %r = call @memmove(ptr null, ptr null, i64 0)\n    ret"), "ret")
+
+@test
+memset_fills_with_the_low_byte_of_its_value()
+    assert_eq(host(" -> i64", EIGHT + "    %r = call @memset(%s, i32 257, i64 3)\n    %x = load i64, %s, align 8\n    ret %x"), "ret i64 506097522914164993")
+    assert_eq(host("", "    %r = call @memset(ptr null, i32 0, i64 1)\n    ret"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: call: @memset's destination: the pointer is null")
+    assert_eq(host("", "    %r = call @memset(ptr null, i32 0, i64 0)\n    ret"), "ret")
+
+// -- memcmp and strlen ------------------------------------------------------------------------------
+
+@test
+memcmp_gives_the_difference_of_the_first_differing_bytes()
+    val cmp = (b: string, n: string) -> host(" -> i32",
+        s"    slot $$s : 8 align 8\n    slot $$t : 8 align 8\n    %s = addr $$s\n    %t = addr $$t\n    store i64 506097522914230528, %s, align 8\n    store i64 ${b}, %t, align 8\n    %r = call @memcmp(%s, %t, i64 ${n})\n    ret %r")
+
+    assert_eq(cmp("506097522914230528", "8"), "ret i32 0")
+    assert_eq(cmp("506097522914230784", "8"), "ret i32 -1")
+    assert_eq(cmp("506097522914230784", "1"), "ret i32 0")
+    assert_eq(cmp("-1", "1"), "ret i32 -255")
+    assert_eq(cmp("0", "2"), "ret i32 1")
+    assert_eq(cmp("0", "0"), "ret i32 0")
+
+@test
+memcmp_of_a_poison_byte_is_undefined()
+    assert_eq(host(" -> i32", "    %p = call @malloc(i64 2)\n    store i8 1, %p, align 1\n    %q = call @calloc(i64 2, i64 1)\n    store i8 1, %q, align 1\n    %r = call @memcmp(%q, %p, i64 2)\n    ret %r"),
+        "UB 3 (poison at a decision) at nowhere in @main: call: @memcmp's second argument reads a poison byte at offset 1 of @malloc #10")
+
+@test
+memcmp_past_the_end_is_undefined()
+    assert_eq(host(" -> i32", EIGHT + "    %r = call @memcmp(%s, %s, i64 9)\n    ret %r"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: call: @memcmp's first argument: 1 byte at offset 8 leave $s in @main, which has 8")
+
+@test
+strlen_counts_the_bytes_before_a_zero()
+    assert_eq(host(" -> i64", EIGHT + "    %p = ptr.add %s, i64 1\n    %r = call @strlen(%p)\n    ret %r"),
+        "UB 1 (out-of-provenance or dead access) at nowhere in @main: call: @strlen's argument: 1 byte at offset 8 leave $s in @main, which has 8")
+    assert_eq(host(" -> i64", EIGHT + "    %r = call @strlen(%s)\n    ret %r"), "ret i64 0")
+    assert_eq(host(" -> i64", EIGHT + "    store i32 6513249, %s, align 4\n    %r = call @strlen(%s)\n    ret %r"), "ret i64 3")
+    assert_eq(host(" -> i64", "    %p = call @malloc(i64 4)\n    store i8 65, %p, align 1\n    %r = call @strlen(%p)\n    ret %r"),
+        "UB 3 (poison at a decision) at nowhere in @main: call: @strlen's argument reads a poison byte at offset 1 of @malloc #10")
+
+// A whole program: a string built on the heap, measured and printed.
+@test
+a_program_builds_a_string_on_the_heap_and_prints_it()
+    val o = outcome(" -> i64", raw"""
+            %p = call @calloc(i64 3, i64 1)
+            store i16 26984, %p, align 1
+            %n = call @strlen(%p)
+            br ^loop(i64 0)
+        ^loop(%i: i64):
+            %q = ptr.add %p, %i
+            %c = load i8, %q, align 1
+            %w = ext.u i32, %c
+            %r = call @putchar(%w)
+            %i2 = add.wrap %i, i64 1
+            %more = cmp.ult %i2, %n
+            br.if %more, ^loop(%i2), ^done
+        ^done:
+            call @free(%p)
+            ret %n
+        """)
+
+    assert_eq(o.text(), "ret i64 2")
+    assert_eq(o.output_text(), "hi")

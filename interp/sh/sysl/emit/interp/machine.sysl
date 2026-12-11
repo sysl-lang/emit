@@ -7,7 +7,8 @@ import sh.sysl.emit.ir.*
 // The machine (`docs/interpreter.md § How it runs`): it walks a verified module's arenas directly.
 // Nothing recurses: each call is a frame on the machine's own stack, and each structured region
 // entered is a cursor on its frame's, so neither the IR's call depth nor its region nesting reaches
-// the host's stack, and a `tail call` replaces its frame, running in constant space.
+// the host's stack, and a `tail call` replaces its frame, running in constant space. Memory is
+// `memory.sysl`'s; the machine makes and ends the allocations whose lives follow its frames.
 
 // How a run is made.
 struct Options
@@ -20,9 +21,11 @@ struct Options
     // The operations a run may execute, and the frames it may hold, before it is inconclusive.
     max_steps: u64
     max_depth: u32
+    // The bytes the live allocations may hold at once before the run is inconclusive.
+    max_bytes: u64
 
-// `@main`, `freeze` picking zero, a billion steps and ten thousand frames.
-default_options() -> Options = Options("main", false, 0, 1000000000, 10000)
+// `@main`, `freeze` picking zero, a billion steps, ten thousand frames and 16 MiB of memory.
+default_options() -> Options = Options("main", false, 0, 1000000000, 10000, 16777216)
 
 // A place in a function: the next operation to run is operation `at` of `block`. An operation that
 // owns regions stays the place while they run, and its results are set when they leave it.
@@ -30,17 +33,17 @@ private struct Cursor
     block: BlockId
     at: u32
 
-// A call in progress: its function, a value per `ValueId`, and a cursor per region it is inside, the
-// innermost last.
+// A call in progress: its function, a value per `ValueId`, a cursor per region it is inside (the
+// innermost last), the number of its activation, its slots' allocations by `SlotId`, its `alloca`s in
+// the order made, and its marks that may still be restored, in the order taken.
 private struct Frame
     f: &Function
     vals: Buf[IVal]
     cur: Buf[Cursor]
-
-// What leaving a call gives the machine: values to hand back, or the end of the run.
-private enum Back
-    BVals(vs: Buf[IVal])
-    BEnd(e: End)
+    serial: u64
+    slots: Buf[u32]
+    allocas: Buf[u32]
+    marks: Buf[u32]
 
 private struct Machine
     m: &Module
@@ -51,9 +54,21 @@ private struct Machine
     steps: u64
     // Each module constant as a value, by `ConstId`.
     consts: Buf[IVal]
+    mem: Memory
+    // The allocation of each global and each function's address, by `GlobalId` and `FuncId`.
+    globals: Buf[u32]
+    funcs: Buf[u32]
+    // The number of the newest activation.
+    serial: u64
 
-    // A frame for `f` with `args` as its parameters.
-    new_frame(self, f: &Function, args: Buf[IVal]) -> Frame
+    // The width of a pointer.
+    pb(self) -> u32 = self.mem.ptr_bits
+
+    // A pointer to the start of allocation `k`.
+    start(self, k: u32) -> IVal = ptr_val(self.pb(), self.mem.at(k).base, k + 1)
+
+    // A frame for `f` with `args` as its parameters, its slots allocated; or the limit reached.
+    new_frame(*self, f: &Function, args: Buf[IVal]) -> Result[Frame, End]
         var vals: Buf[IVal] = buf()
 
         for k in 0..<f.values.len()
@@ -67,8 +82,28 @@ private struct Machine
         var cur: Buf[Cursor] = buf()
 
         cur.push(Cursor(f.entry(), 0))
-        Frame(f, vals, cur)
+        self.serial += 1
+
+        var slots: Buf[u32] = buf()
+
+        for s in f.slots
+            self.mem.alloc(s"$$${s.name} in @${f.name}", AkSlot, s.size, u64(s.align), self.serial) match
+                Ok(k) -> slots.push(k)
+                Err(limit) -> return Err(EInconclusive(limit))
+
+        Ok(Frame(f, vals, cur, self.serial, slots, buf(), buf()))
     end new_frame
+
+    // Ends the lives of everything frame `fr` allocated.
+    private release(*self, fr: Frame)
+        for k in fr.slots
+            self.mem.kill(k, "its call returned")
+
+        for k in fr.allocas
+            self.mem.kill(k, "its call returned")
+
+        for k in fr.marks
+            self.mem.kill(k, "its call returned")
 
     // Where operation `i` of `fr` is.
     where(self, fr: Frame, i: InstId) -> Where
@@ -136,6 +171,7 @@ private struct Machine
 
     // Ends the innermost call with results `vs`: the caller gets them, or the run ends with them.
     private give_back(*self, vs: Buf[IVal]) -> Option[End]
+        self.release(self.frames[self.frames.len() - 1])
         self.frames.truncate(self.frames.len() - 1)
 
         if self.frames.is_empty() then return Some(EReturned(vs))
@@ -143,9 +179,12 @@ private struct Machine
         self.finish(self.frames[self.frames.len() - 1], vs)
         None
 
-    // What `freeze` gives for `x`: `x` itself, or for poison zero or a seeded random value.
+    // What `freeze` gives for `x`: `x` itself, or for poison zero or a seeded random value. A
+    // pointer chosen so has no provenance.
     private freeze(*self, x: IVal) -> IVal
         if !x.poison then return x
+
+        if x.ptr then return ptr_val(x.bits, if self.opts.freeze_random then self.rng.next_u64() & self.mem.top() else 0, 0)
 
         if !self.opts.freeze_random then return int_val(x.bits, zeros(x.bits))
 
@@ -157,32 +196,329 @@ private struct Machine
         mask_top(w, x.bits)
         int_val(x.bits, w)
 
-    // Calls host function `g` (`docs/interpreter.md § Calls out of the module`) from operation `i`.
-    private host(*self, fr: Frame, i: InstId, g: &Function, args: Buf[IVal]) -> Back
-        val at = self.where(fr, i)
-        val want = host_sig(g.name)
+    // How result `r` of operation `i` of `fr` goes on: its values set, or the run's end.
+    private settle(self, fr: Frame, i: InstId, r: Res) -> Option[End] = r match
+        RVals(vs) ->
+            self.finish(fr, vs)
+            None
+        RTrap(kind) -> Some(ETrapped(kind, self.where(fr, i)))
+        RUb(item, detail) -> Some(EUndefined(item, detail, self.where(fr, i)))
+        RNotYet(what) ->
+            val at = self.where(fr, i)
 
-        if want == "" then return BEnd(EError(s"@${g.name} has no body and is not a host function this interpreter provides; ${at.loc} in @${at.func}"))
+            Some(EError(s"${what}; ${at.loc} in @${at.func}"))
+        RLimit(limit) -> Some(EInconclusive(limit))
+        RExit(code) -> Some(EExited(code))
+
+    // Calls `g` with `args` from operation `i` of `fr`, replacing `fr` if `tail`.
+    private call(*self, fr: Frame, i: InstId, g: &Function, args: Buf[IVal], tail: bool) -> Option[End]
+        if !g.is_defined()
+            val r = self.host(fr, i, g, args)
+
+            return r match
+                RVals(vs) -> if tail then self.give_back(vs) else self.settle(fr, i, r)
+                _ -> self.settle(fr, i, r)
+
+        if tail
+            self.release(fr)
+            self.frames.truncate(self.frames.len() - 1)
+        else if self.frames.len() >= usize(self.opts.max_depth)
+            return Some(EInconclusive(s"the call-depth limit of ${self.opts.max_depth} frames was reached"))
+
+        self.new_frame(g, args) match
+            Ok(nf) -> self.frames.push(nf)
+            Err(e) -> return Some(e)
+
+        None
+    end call
+
+    // The function an indirect call of signature `s` through `p` reaches: the one whose address `p`
+    // holds, which must have signature `s`. Code is not memory, so provenance is not consulted.
+    private callee(self, p: IVal, s: SigId) -> Result[&Function, Res]
+        if p.poison then return Err(RUb(3, "its callee is poison"))
+
+        for k in 0..<self.funcs.len()
+            if self.mem.at(self.funcs[k]).base == addr_of(p)
+                val g = self.m.funcs[k]
+
+                if g.sig != s then return Err(RUb(6, s"@${g.name} is ${sig_text(self.m, g.sig)}, but the call says ${sig_text(self.m, s)}"))
+
+                return Ok(g)
+
+        Err(RUb(6, s"the callee ${if addr_of(p) == 0 then "is null" else s"${hex(addr_of(p))} is not a function"}"))
+
+    // -- pointers ----------------------------------------------------------------------------------
+
+    // The low pointer-width bits of integer `a`: an address.
+    private low(self, a: IVal) -> u64 = a.w[0] & self.mem.top()
+
+    // `ptr.addr` and `ptr.expose`: the address as a pointer-width integer.
+    private address(self, p: IVal) -> IVal = if p.poison then poison_val(p.bits) else int_val(p.bits, of_u64(p.bits, addr_of(p)))
+
+    // `ptr.add` and `ptr.add.inbounds`: `p` moved by the signed `off`, its provenance kept. In bounds,
+    // the exact result must lie in `p`'s allocation, one past the end included, live or dead, or the
+    // result is poison; with no provenance only an offset of zero stays in bounds.
+    private ptr_add(self, inbounds: bool, p: IVal, off: IVal) -> IVal
+        if p.poison || off.poison then return poison_ptr(p.bits)
+
+        val d = if off.bits >= 64 then off.w[0] else sext(off.w, off.bits, 64)[0]
+        val q = self.mem.moved(p, d)
+
+        if !inbounds then return q
+
+        if off.bits > 64 && !same(sext(trunc(off.w, 64), 64, off.bits), off.w) then return poison_ptr(p.bits)
+
+        if p.prov == 0 then return if d == 0 then q else poison_ptr(p.bits)
+
+        val a = self.mem.at(p.prov - 1)
+        val t = i128(addr_of(p)) + i128(i64.wrap(d))
+
+        if t < i128(a.base) || t > i128(a.base) + i128(a.size) then poison_ptr(p.bits) else q
+    end ptr_add
+
+    // -- the stack ---------------------------------------------------------------------------------
+
+    // `alloca`: `n` fresh poison bytes at alignment `align`, alive until the call returns or a
+    // `stack.restore` frees them.
+    private alloca(*self, fr: Frame, n: IVal, align: u32) -> Res
+        if n.poison then return RUb(3, "its size is poison")
+
+        val size = to_u64(n.w) match
+            Some(x) -> x
+            None -> return RLimit(self.mem.limit_text())
+
+        self.mem.alloc(s"alloca #${self.mem.allocs.len()} in @${fr.f.name}", AkAlloca, size, u64(align), fr.serial) match
+            Ok(k) ->
+                fr.allocas.push(k)
+                one(self.start(k))
+            Err(limit) -> RLimit(limit)
+
+    // `stack.save`: a mark, an allocation of no bytes that records how many `alloca`s `fr` has made.
+    private save(*self, fr: Frame) -> Res
+        val k = self.mem.alloc(s"mark #${self.mem.allocs.len()} in @${fr.f.name}", AkMark, 0, 16, fr.serial) match
+            Ok(k) -> k
+            Err(limit) -> return RLimit(limit)
+
+        var a = self.mem.allocs[usize(k)]
+
+        a.depth = fr.allocas.len()
+        self.mem.allocs[usize(k)] = a
+        fr.marks.push(k)
+        one(self.start(k))
+
+    // `stack.restore`: frees every `alloca` `fr` made since mark `m`, and every mark taken since. A
+    // mark of another activation, or one an outer restore has freed past, is undefined behaviour
+    // (item 1), and so is a pointer that is no mark at all.
+    private restore(*self, fr: Frame, m: IVal) -> Res
+        if m.poison then return RUb(3, "its mark is poison")
+
+        if m.prov == 0 || self.mem.at(m.prov - 1).kind != AkMark || self.mem.at(m.prov - 1).base != addr_of(m)
+            return RUb(1, "its operand is not a mark from `stack.save`")
+
+        val k = m.prov - 1
+        val a = self.mem.at(k)
+
+        if a.frame != fr.serial then return RUb(1, s"${a.name} was taken in another activation")
+
+        var j = fr.marks.len()
+
+        for x in 0..<fr.marks.len()
+            if fr.marks[x] == k then j = x
+
+        if j == fr.marks.len() then return RUb(1, s"${a.name} was freed past by an outer `stack.restore`")
+
+        for x in j + 1..<fr.marks.len()
+            self.mem.kill(fr.marks[x], "an outer `stack.restore` freed it")
+
+        fr.marks.truncate(j + 1)
+
+        for x in a.depth..<fr.allocas.len()
+            self.mem.kill(fr.allocas[x], "a `stack.restore` freed it")
+
+        fr.allocas.truncate(a.depth)
+        RVals(buf())
+    end restore
+
+    // -- the host ----------------------------------------------------------------------------------
+
+    // A fresh heap allocation from host function `who` of `size` bytes (the words of an integer), as
+    // a pointer, its bytes zero if `zeroed` and poison otherwise; `null` for a size above half the
+    // address space, which no allocation may hold.
+    private heap(*self, who: string, size: Buf[u64], zeroed: bool) -> Res
+        val n = to_u64(size) match
+            Some(x) -> x
+            None -> return one(ptr_val(self.pb(), 0, 0))
+
+        if n > self.mem.top() / 2 then return one(ptr_val(self.pb(), 0, 0))
+
+        val k = self.mem.alloc(s"${who} #${self.mem.allocs.len()}", AkHeap, n, 16, 0) match
+            Ok(k) -> k
+            Err(limit) -> return RLimit(limit)
+
+        if zeroed
+            val a = self.mem.at(k)
+
+            for b in 0..<n
+                a.poisoned[usize(b)] = false
+
+        one(self.start(k))
+    end heap
+
+    // Why `who` may not free `p`, or "": only the start of a live allocation that `malloc`, `calloc`
+    // or `realloc` made may be freed.
+    private unfreeable(self, p: IVal, who: string) -> string
+        if p.prov == 0 then return s"${who} of ${hex(addr_of(p))}, which has no provenance"
+
+        val a = self.mem.at(p.prov - 1)
+
+        if a.kind != AkHeap then return s"${who} of ${a.name}, which no allocation function made"
+
+        if !a.live then return s"${who} of ${a.name}, which is dead: ${a.death}"
+
+        if addr_of(p) != a.base then return s"${who} of ${at_text(Place(a.name, a.base), addr_of(p))}, which is not its start"
+
+        ""
+
+    // `realloc(p, size)`: a fresh allocation holding `p`'s bytes, as many as both have, whole, and
+    // `p` freed; `p` untouched and `null` given when the size is refused.
+    private realloc(*self, p: IVal, size: IVal) -> Res
+        if addr_of(p) == 0 then return self.heap("@realloc", size.w, false)
+
+        val bad = self.unfreeable(p, "@realloc")
+
+        if bad != "" then return RUb(1, bad)
+
+        val q = self.heap("@realloc", size.w, false) match
+            RVals(vs) -> vs[0]
+            r -> return r
+
+        if addr_of(q) == 0 then return one(q)
+
+        val old = self.mem.at(p.prov - 1)
+        val n = if old.size < self.mem.at(q.prov - 1).size then old.size else self.mem.at(q.prov - 1).size
+
+        self.mem.copy(q, p, n, 1, false, "@realloc's")
+        self.mem.kill(p.prov - 1, "@realloc freed it")
+        one(q)
+
+    // `memcmp`: the difference of the first two bytes that differ, as unsigned bytes, or 0.
+    private memcmp(self, a: IVal, b: IVal, n: u64) -> Res
+        for k in 0..<n
+            val x = self.mem.byte_at(self.mem.moved(a, k), "@memcmp's first argument") match
+                Ok(x) -> x
+                Err(r) -> return r
+            val y = self.mem.byte_at(self.mem.moved(b, k), "@memcmp's second argument") match
+                Ok(y) -> y
+                Err(r) -> return r
+
+            if x != y then return one(int_val(32, of_u64(32, u64.wrap(i64(x) - i64(y)))))
+
+        one(int_val(32, zeros(32)))
+
+    // `strlen`: the bytes before the first zero.
+    private strlen(self, p: IVal) -> Res
+        var k: u64 = 0
+
+        loop
+            val c = self.mem.byte_at(self.mem.moved(p, k), "@strlen's argument") match
+                Ok(c) -> c
+                Err(r) -> return r
+
+            if c == 0 then return one(int_val(self.pb(), of_u64(self.pb(), k)))
+
+            k += 1
+
+    // Calls host function `g` (`docs/interpreter.md § Calls out of the module`) from operation `i`.
+    private host(*self, fr: Frame, i: InstId, g: &Function, args: Buf[IVal]) -> Res
+        val want = host_sig(g.name, self.pb())
+
+        if want == "" then return RNotYet(s"@${g.name} has no body and is not a host function this interpreter provides")
 
         val got = sig_text(self.m, g.sig)
 
-        if got != want then return BEnd(EUndefined(6, s"@${g.name} is declared ${got}, but the host's is ${want}", at))
+        if got != want then return RUb(6, s"@${g.name} is declared ${got}, but the host's is ${want}")
 
         for k in 0..<args.len()
-            if args[k].poison then return BEnd(EUndefined(3, s"argument ${k} of @${g.name} is poison", at))
+            if args[k].poison then return RUb(3, s"argument ${k} of @${g.name} is poison")
 
         g.name match
             "putchar" ->
                 val c = args[0].w[0] & 255
 
                 self.out.push(u8(c))
+                one(int_val(32, of_u64(32, c)))
+            "exit" -> RExit(i32.wrap(u32.wrap(args[0].w[0])))
+            "malloc" -> self.heap("@malloc", args[0].w, false)
+            "calloc" ->
+                val n = to_u64(args[0].w)
+                val m = to_u64(args[1].w)
 
-                var vs: Buf[IVal] = buf()
+                if n is Some(a) && m is Some(b) && u128(a) * u128(b) <= u128(~u64(0))
+                    self.heap("@calloc", of_u64(64, a * b), true)
+                else
+                    one(ptr_val(self.pb(), 0, 0))
+            "realloc" -> self.realloc(args[0], args[1])
+            "free" ->
+                if addr_of(args[0]) == 0 then return RVals(buf())
 
-                vs.push(int_val(32, of_u64(32, c)))
-                BVals(vs)
-            _ -> BEnd(EExited(i32.wrap(u32.wrap(args[0].w[0]))))
+                val bad = self.unfreeable(args[0], "@free")
+
+                if bad != "" then return RUb(1, bad)
+
+                self.mem.kill(args[0].prov - 1, "@free freed it")
+                RVals(buf())
+            "memcpy" -> self.mem.copy(args[0], args[1], length(args[2]), 1, false, "@memcpy's") match
+                RVals(_) -> one(args[0])
+                r -> r
+            "memmove" -> self.mem.copy(args[0], args[1], length(args[2]), 1, true, "@memmove's") match
+                RVals(_) -> one(args[0])
+                r -> r
+            "memset" -> self.mem.fill(args[0], int_val(8, of_u64(8, args[1].w[0] & 255)), length(args[2]), 1, "@memset's destination") match
+                RVals(_) -> one(args[0])
+                r -> r
+            "memcmp" -> self.memcmp(args[0], args[1], length(args[2]))
+            _ -> self.strlen(args[0])
     end host
+
+    // -- operations --------------------------------------------------------------------------------
+
+    // What operation `op` over `args` gives, for every operation that is neither control flow, a
+    // call, `freeze`, nor one of the stack's.
+    private eval(*self, op: Op, args: Buf[IVal]) -> Res = op match
+        OpPtrAdd(inbounds) -> one(self.ptr_add(inbounds, args[0], args[1]))
+        OpPtrAddr -> one(self.address(args[0]))
+        OpPtrExpose ->
+            if !args[0].poison && args[0].prov != 0 then self.mem.expose(args[0].prov - 1)
+
+            one(self.address(args[0]))
+        OpPtrFromExposed(_) ->
+            if args[0].poison then one(poison_ptr(self.pb()))
+            else one(ptr_val(self.pb(), self.low(args[0]), self.mem.exposed_at(self.low(args[0]))))
+        OpPtrWithAddr ->
+            if args[0].poison || args[1].poison then one(poison_ptr(self.pb()))
+            else one(ptr_val(self.pb(), self.low(args[1]), args[0].prov))
+        OpLoad(t, align, _) -> self.m.type_at(t) match
+            TInt(n) -> self.mem.load(n, false, args[0], align)
+            TPtr(_) -> self.mem.load(self.pb(), true, args[0], align)
+            _ -> RNotYet(s"`${op_name(op)}` of ${type_text(self.m, t)} is not interpreted yet")
+        OpStore(align, _) -> self.mem.store(args[0], args[1], align)
+        OpCopy(align, overlap) ->
+            if args[0].poison then RUb(3, "its destination is poison")
+            else if args[1].poison then RUb(3, "its source is poison")
+            else if args[2].poison then RUb(3, "its length is poison")
+            else self.mem.copy(args[0], args[1], length(args[2]), align, overlap, "its")
+        OpFill(align) ->
+            if args[0].poison then RUb(3, "its destination is poison")
+            else if args[2].poison then RUb(3, "its length is poison")
+            else self.mem.fill(args[0], args[1], length(args[2]), align, "its destination")
+        _ ->
+            val to = op match
+                OpExt(_, t) -> self.m.int_bits(t)
+                OpTrunc(_, t) -> self.m.int_bits(t)
+                _ -> 0
+
+            eval_int(op, args, to)
+    end eval
 
     // Runs operation `i` of `fr`; the end of the run, if it ends here.
     private step(*self, fr: Frame, i: InstId) -> Option[End]
@@ -227,42 +563,23 @@ private struct Machine
             OpRet -> return self.give_back(args)
             OpTrap -> return Some(ETrapped("trap", self.where(fr, i)))
             OpUnreachable -> return Some(EUndefined(5, "reached", self.where(fr, i)))
-            OpCall(callee) ->
-                val g = self.m.func_at(callee)
+            OpCall(callee) -> return self.call(fr, i, self.m.func_at(callee), args, false)
+            OpTailCall(callee) -> return self.call(fr, i, self.m.func_at(callee), args, true)
+            OpCallIndirect(s) ->
+                var rest: Buf[IVal] = buf()
 
-                if g.is_defined()
-                    if self.frames.len() >= usize(self.opts.max_depth)
-                        return Some(EInconclusive(s"the call-depth limit of ${self.opts.max_depth} frames was reached"))
+                for k in 1..<args.len()
+                    rest.push(args[k])
 
-                    self.frames.push(self.new_frame(g, args))
-                else
-                    self.host(fr, i, g, args) match
-                        BVals(vs) -> self.finish(fr, vs)
-                        BEnd(e) -> return Some(e)
-            OpTailCall(callee) ->
-                val g = self.m.func_at(callee)
-
-                if g.is_defined()
-                    self.frames[self.frames.len() - 1] = self.new_frame(g, args)
-                else
-                    return self.host(fr, i, g, args) match
-                        BVals(vs) -> self.give_back(vs)
-                        BEnd(e) -> Some(e)
+                return self.callee(args[0], s) match
+                    Ok(g) -> self.call(fr, i, g, rest, false)
+                    Err(r) -> self.settle(fr, i, r)
             OpFreeze -> self.finish(fr, one_val(self.freeze(args[0])))
-            op ->
-                val to = op match
-                    OpExt(_, t) -> self.m.int_bits(t)
-                    OpTrunc(_, t) -> self.m.int_bits(t)
-                    _ -> 0
-
-                eval_int(op, args, to) match
-                    RVals(vs) -> self.finish(fr, vs)
-                    RTrap(kind) -> return Some(ETrapped(kind, self.where(fr, i)))
-                    RUb(item, detail) -> return Some(EUndefined(item, detail, self.where(fr, i)))
-                    RNotYet(what) ->
-                        val at = self.where(fr, i)
-
-                        return Some(EError(s"${what}; ${at.loc} in @${at.func}"))
+            OpAddr(s) -> self.finish(fr, one_val(self.start(fr.slots[s.ix()])))
+            OpAlloca(align) -> return self.settle(fr, i, self.alloca(fr, args[0], align))
+            OpStackSave -> return self.settle(fr, i, self.save(fr))
+            OpStackRestore -> return self.settle(fr, i, self.restore(fr, args[0]))
+            op -> return self.settle(fr, i, self.eval(op, args))
 
         None
     end step
@@ -281,6 +598,65 @@ private struct Machine
             self.step(fr, i) match
                 Some(e) -> return e
                 None -> ()
+
+    // The value of constant `c`: an integer, a pointer, poison of either, or a value of another type.
+    private const_val(self, c: Const) -> IVal = c match
+        CInt(t, ws) -> int_val(self.m.int_bits(t), ws)
+        CNull(_) -> ptr_val(self.pb(), 0, 0)
+        CPoison(t) -> self.m.type_at(t) match
+            TInt(n) -> poison_val(n)
+            TPtr(_) -> poison_ptr(self.pb())
+            _ -> OTHER_VAL
+        CAddr(_, sym, off) ->
+            val k = sym match
+                SymGlobal(g) -> self.globals[g.ix()]
+                SymFunc(f) -> self.funcs[f.ix()]
+
+            self.mem.moved(self.start(k), u64.wrap(off))
+        _ -> OTHER_VAL
+
+    // Lays out every global, then every function's address, and writes the globals' initialisers;
+    // the run's end if one cannot be.
+    lay_out(*self) -> Option[End]
+        for g in self.m.globals
+            val size = self.m.type_at(g.ty) match
+                TInt(n) -> store_bytes(n)
+                TFloat(f) -> store_bytes(float_bits(f))
+                TPtr(_) -> store_bytes(self.pb())
+                _ -> return Some(EError(s"@${g.name} is ${type_text(self.m, g.ty)}, which is not interpreted yet"))
+
+            self.mem.alloc(s"@${g.name}", AkGlobal, size, u64(g.align), 0) match
+                Ok(k) -> self.globals.push(k)
+                Err(limit) -> return Some(EInconclusive(limit))
+
+        for f in self.m.funcs
+            self.mem.alloc(s"@${f.name}", AkFunc, 0, 4, 0) match
+                Ok(k) -> self.funcs.push(k)
+                Err(limit) -> return Some(EInconclusive(limit))
+
+        for k in 0..<self.m.consts.len()
+            self.consts.push(self.const_val(self.m.consts[k]))
+
+        for x in 0..<self.m.globals.len()
+            val g = self.m.globals[x]
+            var a = self.mem.at(self.globals[x])
+
+            a.constant = g.constant
+
+            g.init match
+                Some(c) ->
+                    // A float's bits are written as an integer's.
+                    val v = self.m.const_at(c) match
+                        CFloat(_, ws) -> int_val(u32(a.size) * 8, ws)
+                        _ -> self.consts[c.ix()]
+
+                    write_val(a, 0, v, a.size)
+                None -> a.external = true
+
+            self.mem.allocs[usize(self.globals[x])] = a
+
+        None
+    end lay_out
 end Machine
 
 private one_val(v: IVal) -> Buf[IVal]
@@ -289,10 +665,20 @@ private one_val(v: IVal) -> Buf[IVal]
     vs.push(v)
     vs
 
-// The signature the host gives function `name`, as `sig_text` writes it, or "" when it gives none.
-host_sig(name: string) -> string = name match
+// The signature the host gives function `name`, as `sig_text` writes it, for a target whose pointers
+// are `pb` bits wide (`size_t` is an integer of that width), or "" when it gives none.
+host_sig(name: string, pb: u32) -> string = name match
     "putchar" -> "(i32) -> i32"
     "exit" -> "(i32)"
+    "malloc" -> s"(i${pb}) -> ptr"
+    "calloc" -> s"(i${pb}, i${pb}) -> ptr"
+    "realloc" -> s"(ptr, i${pb}) -> ptr"
+    "free" -> "(ptr)"
+    "memcpy" -> s"(ptr, ptr, i${pb}) -> ptr"
+    "memmove" -> s"(ptr, ptr, i${pb}) -> ptr"
+    "memset" -> s"(ptr, i32, i${pb}) -> ptr"
+    "memcmp" -> s"(ptr, ptr, i${pb}) -> i32"
+    "strlen" -> s"(ptr) -> i${pb}"
     _ -> ""
 
 // Location `l` of `f`: `3:5`, `"f.c":3:5` when it names a file, or `nowhere`.
@@ -303,11 +689,13 @@ loc_text(m: &Module, f: &Function, l: LocId) -> string
 
     if usize(at.file) < m.files.len() then s"\"${m.files[usize(at.file)]}\":${at.line}:${at.col}" else s"${at.line}:${at.col}"
 
-// The value of constant `c`: an integer or integer poison, or a value of another type.
-private const_val(m: &Module, c: Const) -> IVal = c match
-    CInt(t, ws) -> int_val(m.int_bits(t), ws)
-    CPoison(t) -> if m.int_bits(t) > 0 then poison_val(m.int_bits(t)) else OTHER_VAL
-    _ -> OTHER_VAL
+// A length operand as a count of bytes; one that does not fit 64 bits leaves every allocation.
+private length(v: IVal) -> u64 = to_u64(v.w) match
+    Some(x) -> x
+    None -> ~u64(0)
+
+// How a value is written where a parameter's type is: `ptr`, `i8`.
+private arg_type(v: IVal) -> string = if v.ptr then "ptr" else s"i${v.bits}"
 
 // Runs function `name` of the verified module `m` with `args` as its parameters.
 run_func(m: &Module, name: string, args: Buf[IVal], opts: Options) -> Outcome
@@ -318,40 +706,47 @@ run_func(m: &Module, name: string, args: Buf[IVal], opts: Options) -> Outcome
 
     val f = found match
         Some(f) -> f
-        None -> return Outcome(buf(), EError(s"there is no function @${name}"))
+        None -> return Outcome(buf(), EError(s"there is no function @${name}"), buf())
 
-    if !f.is_defined() then return Outcome(buf(), EError(s"@${name} has no body"))
+    if !f.is_defined() then return Outcome(buf(), EError(s"@${name} has no body"), buf())
+
+    val pb = m.ptr_bits
+
+    if pb == 0 || pb > 64 || pb % 8 != 0 then return Outcome(buf(), EError(s"pointers of ${pb} bits are not interpreted"), buf())
 
     val params = m.sig_at(f.sig).params
 
-    if params.len() != args.len() then return Outcome(buf(), EError(s"@${name} takes ${params.len()} parameters, and ${args.len()} were given"))
+    if params.len() != args.len() then return Outcome(buf(), EError(s"@${name} takes ${params.len()} parameters, and ${args.len()} were given"), buf())
 
     for k in 0..<params.len()
-        if m.int_bits(params[k]) == 0
-            return Outcome(buf(), EError(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, which is not interpreted yet"))
+        val (bits, ptr) = m.type_at(params[k]) match
+            TInt(n) -> (n, false)
+            TPtr(_) -> (pb, true)
+            _ -> return Outcome(buf(), EError(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, which is not interpreted yet"), buf())
 
-        if m.int_bits(params[k]) != args[k].bits
-            return Outcome(buf(), EError(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, and the argument is i${args[k].bits}"))
+        if bits != args[k].bits || ptr != args[k].ptr
+            return Outcome(buf(), EError(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, and the argument is ${arg_type(args[k])}"), buf())
 
-    var consts: Buf[IVal] = buf()
+    var mc = Machine(m, opts, buf(), buf(), rng(opts.seed, 0), 0, buf(), new_memory(pb, opts.max_bytes), buf(), buf(), 0)
 
-    for k in 0..<m.consts.len()
-        consts.push(const_val(m, m.consts[k]))
+    mc.lay_out() match
+        Some(e) -> return Outcome(buf(), e, mc.mem.places())
+        None -> ()
 
-    var mc = Machine(m, opts, buf(), buf(), rng(opts.seed, 0), 0, consts)
-
-    mc.frames.push(mc.new_frame(f, args))
+    mc.new_frame(f, args) match
+        Ok(fr) -> mc.frames.push(fr)
+        Err(e) -> return Outcome(buf(), e, mc.mem.places())
 
     val e = mc.run()
 
-    Outcome(mc.out, e)
+    Outcome(mc.out, e, mc.mem.places())
 end run_func
 
 // `emit run`: parses `text`, verifies it, and runs its entry function with no arguments.
 run_text(text: string, opts: Options) -> Outcome = parse_module(text, 64) match
-    Err(d) -> Outcome(buf(), EError(s"the text does not parse: ${d.message}"))
+    Err(d) -> Outcome(buf(), EError(s"the text does not parse: ${d.message}"), buf())
     Ok(m) ->
         val errors = verify_text(m)
 
-        if errors != "" then Outcome(buf(), EError(s"the module does not verify: ${errors}"))
+        if errors != "" then Outcome(buf(), EError(s"the module does not verify: ${errors}"), buf())
         else run_func(m, opts.entry, buf(), opts)
