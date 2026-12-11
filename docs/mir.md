@@ -114,7 +114,9 @@ operation on floats or vectors is refused by name until their rows of the table 
   spare bits unspecified the same way. **Decided (Claude, 2026-12-10, D97).**
 - **Calls and returns** pass a promoted value zero-extended and an expanded one with its top limb
   zero-extended; a receiver assumes neither until the IR's `zext`/`sext` marks say so. **Decided
-  (Claude, 2026-12-10, D98).**
+  (Claude, 2026-12-10, D98).** Signatures keep their attributes: `byval`/`sret` stay, a limb has
+  none, a promoted `i8 sext` becomes `i32 sext from i8`, and a `sext` value crosses sign-extended.
+  **Decided (Claude, 2026-12-10, D125).**
 - **Division** of 65 to 128 bits calls compiler-rt with each `i128` as two `i64` limbs, after the
   zero divisor and MIN / −1 are checked and the operands frozen, so the routine never sees what it
   leaves undefined (D95). Wider division is not a call into `emitrt` but a shift-and-subtract `loop`
@@ -154,8 +156,26 @@ target whose divide traps (x86's `idiv`), the rule for `div.*.poison` must guard
 target's rule set is tested with a poison-mode divide by zero whose result is unused, and one whose
 result is frozen and printed.
 
+**As built (member `a64/`, module `sh.sysl.emit.a64`).** `flatten` (`legal/`) runs after
+legalisation, an IR pass the interpreter checks, so selection takes plain blocks and refuses an
+operation with regions. Selection gives each operation to the one rule its key names (family and
+class of the type it is judged by) on legalisation's engine. A pure operation used once in its own
+block waits for its user, which folds it (a comparison into `b.cond`/`csel`, an `addr` or a
+`ptr.add` into an address, a constant into an immediate, an identity into its operand) or asks for its
+value. Selection makes a new `Func[A64]`: IDs are new, the location table is copied, and every
+instruction has its IR operation's location. Poison constants are made as zero, `freeze` is its
+operand's register, a `poison` mode is the `wrap` instruction. What legal IR may contain that no rule
+covers is refused by name (`@f: popcnt: …`, `alloca`, `stack.save`/`stack.restore` and `tail call`
+until the frame exists). Selected MIR runs in an interpreter over its virtual registers, against the
+IR's interpreter, on edge values. **Decided (Claude, 2026-12-10, D120):** one rule per key, folding at
+the user, BURS covering and proved rules deferred until two rules compete for one tree; this
+supersedes the covering part of D28. **Decided (Claude, 2026-12-10, D121):** flattening as an IR pass;
+selection keeps locations, not IDs — "block identities carry through" in § Overview no longer holds.
+**Decided (Claude, 2026-12-10, D122):** poison as above. **Decided (Claude, 2026-12-10, D128):** the MIR
+interpreter as selection's oracle.
+
 **Decided (Claude, 2026-12-10, D28):** rules as data, BURS-style cost covering per tree, proof as
-the target's quality measure. **Decided (Claude, 2026-12-10, D29):** selection does not move to
+the target's quality measure (the covering superseded by D120). **Decided (Claude, 2026-12-10, D29):** selection does not move to
 e-graph extraction over the whole function for now, but a rule's pattern is written over IR
 operations and their descriptors, never over tree-only structure, so the same rules could drive
 extraction later; revisited once the e-graph mid-end exists and tree cuts at multi-use values are
@@ -212,7 +232,11 @@ once), `spill`, `reload`, `frame.setup` / `frame.destroy` (around calls that nee
 space beyond the fixed area), `ret`, `trap`, and `kill` (a value's last use, for liveness).
 
 **Decided (Claude, 2026-12-10, D30):** all of the above. MIR does not copy the IR's arena shape
-(`docs/ir.md § Storage`); it is that shape, at another level.
+(`docs/ir.md § Storage`); it is that shape, at another level. **Decided (Claude, 2026-12-10, D118):**
+AArch64's level as built: classes `gpr32`/`gpr64` (views of one register) and `fpr` (declared); the
+descriptor's typing part gives the result's class, the operands' and the flags' use; the flags are no
+value, and a reader needs a setter before it in its block with no call between; the verifier checks
+classes, every immediate's encoding, `arg` placement, and the registers of returns and calls.
 
 ## SSA in MIR, and register allocation
 
@@ -366,6 +390,12 @@ bl @f sig %s
 ```
 
 **Decided (Claude, 2026-12-10, D38):** the form above, and the operand syntax for constraints.
+**Decided (Claude, 2026-12-10, D119):** as built, an incoming argument is `%a:gpr64 = arg x0` at the
+top of the entry (a stack one a load from `$in`), not a header parameter; a call prints where each
+operand goes and each result comes from, `%r:gpr64 = bl @g(x0: %a, w1: %b) -> x0`, and a return
+`ret x0: %r`, not `sig %s`; a load's mnemonic names what it moves (`ldrb`, `ldr.w`, `ldrsh.x`); frame
+objects are `$slot + n`, `$in + n`, `$out + n`. The parser comes with the first pass that reads
+saved MIR.
 
 ## Deferred, collected
 

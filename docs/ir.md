@@ -615,6 +615,12 @@ sig %s = (i32, ptr, byval %pair, ...) -> sret %pair  cc c
   — the C convention's own rule, stated once in the signature. A result may say so too
   (`-> i8 zext`): Darwin's callee widens a narrow result, and a caller may then rely on it.
   **Decided (Claude, 2026-12-10, D103):** extension on results, and `sret` as the first parameter.
+  A register-width integer that carries a narrower C one says so: `i32 sext from i8`, `i32 zext from
+  i16` — what legalisation makes of a promoted `i8 sext`, so the target keeps the C width (a stack
+  argument's size) and the extension. The width must be below the type's. **Decided (Claude,
+  2026-12-10, D125).** A `byval` parameter is the callee's own copy: its writes never reach the
+  caller's struct, and the copy dies with the callee; the interpreter makes it. **Decided (Claude,
+  2026-12-10, D127).**
 
 **Tail calls.** There are two kinds, and they never blur:
 

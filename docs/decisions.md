@@ -1664,3 +1664,187 @@ names is zero, and C's rule for a static object. *Only the global's own alignmen
 with less alignment than its layout would make a layout's own access misaligned.
 **Why:** the interpreter must agree with the zeros compiled code finds in `.data`/`.bss`; the
 stricter alignment keeps every access the layout allows well aligned.
+
+## D118. The A64 level: its operations, classes, flags and verifier
+*2026-12-10 · `mir.md` § The MIR data model, § The verifier, for MIR; `a64/…/ops.sysl`, `regs.sysl`,
+`level.sysl`*
+
+**Decision:** AArch64's MIR is `Func[A64]`. An operation (`MOp`) is a mnemonic with everything that is
+not a register in it — a width (`.w`/`.x`), an immediate, a condition, an addressing mode, a frame object
+(`$slot`, `$in`, `$out`), a symbol, a callee — so the operand pool holds only virtual registers.
+Values are typed by register class: `gpr32` and `gpr64`, two views of one general register, and `fpr`,
+declared and defined by nothing yet. The descriptor's level part (`ARule`) says the class of the result,
+the class of every operand (or "the operation's own", checked by hand for `copy`, `arg`, `ret`, calls,
+stores and a narrow `sbfx`), and whether the operation sets, reads or clobbers the flags. The flags are
+not a value: a reader must find a setter before it in its own block with no call between, and the
+verifier checks exactly that. It also checks every immediate against its encoding (move shifts, the
+12-bit arithmetic immediate, logical immediates, shift amounts, bit fields, scaled and unscaled
+offsets, index scales), `arg` only at the top of the entry, the registers a return and a call name,
+and a call's stack bytes a multiple of 16. A `gpr32` read as a `gpr64` is refused except by an
+extraction that reads only the low 32 bits (`uxtw`, `sxtb.x`…), since the upper half of a `w` view is
+not known to be zero once a `copy` makes one.
+**Alternatives:** *Flags as an SSA value of a `flags` class* — explicit, but every rematerialisation and
+the allocator would then have to treat a class of one register that cannot be spilled; the same-block
+rule gives the same guarantee for what selection makes. *One class for both views* — the allocator would
+then not know a `w` write's upper half is zero, nor the printer which name to write.
+**Why:** everything a later pass must not break is a property the verifier reads from the descriptor
+and the operation, so the level stays one table.
+
+## D119. The MIR text form, as built
+*2026-12-10 · `mir.md` § Text form (supersedes part of D38); `a64/…/print.sysl`*
+
+**Spec change.**
+**Decision:** Three departures from D38's sketch. (1) An incoming argument is an instruction, `%a:gpr64 =
+arg x0`, at the top of the entry, rather than the function header `func @f(x0: %a:gpr64)`; a stack
+argument is a load from `$in`. (2) A call prints where each operand goes and where each result comes
+from, `%r:gpr64 = bl @g(x0: %a, w1: %b) -> x0`, and a return likewise, `ret x0: %r`, rather than `sig
+%s`. (3) A load's mnemonic names what it moves (`ldrb`, `ldrh`, `ldr.w`, `ldr.x`; the sign-extending
+ones with the width they extend to, `ldrsb.x`), since a zero-extending load may define either view.
+The parser is deferred: no pass reads saved MIR yet; it comes with the first that does (the
+allocator's tests), and the text is already unambiguous for it.
+**Alternatives:** *The header form* — a stack argument has no register to name, and the entry would need
+the boundary to be recomputed by every reader. *`sig %s`* — names the signature, not the values: a
+`byval` struct split into two registers, a variadic call, or an `sret` in registers has operands the
+signature does not list.
+**Why:** the text says what the instruction does with its operands, which is what a test of selection
+has to see.
+
+## D120. Selection: one rule per key on the shared engine, folding at the user
+*2026-12-10 · `mir.md` § Selection (supersedes the covering part of D28); `a64/…/select.sysl`,
+`rules.sysl`*
+
+**Spec change.**
+**Decision:** Selection walks each function in reverse postorder and gives each operation to the one
+rule its key names (family and the class of the type it is judged by), on legalisation's engine
+(D100). A pure operation with one result used once in its own block waits for its user; the user's
+rule either folds it — a comparison into `b.cond`/`csel`, an `addr` or a `ptr.add` of a constant or of
+a scaled index into an address, a constant into an immediate, an identity (`add 0`, `and -1`, `mul 1`)
+into its operand — or asks for its value, and then it is selected just before the user. Rules are sysl
+functions; their keys are data. BURS covering by dynamic programming and proved rules stay the
+target, revisited when two rules compete for one tree (a second target, or `madd`/shifted-operand
+forms); until then every fold here strictly removes instructions, so the greedy cover is the cheapest.
+The rule count is 52, none proved yet; they are checked differentially instead (D128).
+**Alternatives:** *BURS now* — a matcher and a cost model with nothing yet to choose between.
+*LLVM's SelectionDAG* — a second graph per block, built and thrown away.
+**Why:** one function per key is what a reviewer can read and a test can cover; deferring at the user
+gives tree-shaped folding without building trees.
+
+## D121. Flattening is an IR pass before selection; selection keeps locations, not IDs
+*2026-12-10 · `mir.md` § Overview, § Selection; `legal/…/flatten.sysl`*
+
+**Spec change.**
+**Decision:** `flatten` (IR to IR, in `legal/`) turns `if`, `loop` and `block` into plain blocks of the
+body: a continuation block whose parameters are the operation's results, `yield` and `break` as
+branches to it, `continue` to the loop's head; unreachable blocks are dropped. Selection takes flat IR
+and refuses an operation with regions. Selection makes a new `Func[A64]`, so block, operation and value
+IDs are new; the location table is copied, so every `LocId` names the same place, and every
+instruction carries its IR operation's location. `mir.md`'s "block identities … carry through" is
+replaced by this.
+**Alternatives:** *Flatten inside selection* — then nothing checks the flattening; as IR, the
+interpreter runs it. *Keep IDs* — one IR operation becomes several instructions and a trap check splits
+its block, so IDs cannot survive; locations are what a debugger needs.
+**Why:** each pass small, and each checked by running it.
+
+## D122. What selection emits for poison
+*2026-12-10 · `mir.md` § Selection; `a64/…/select.sysl`*
+
+**Decision:** A poison constant is made as zero; `freeze` is its operand's register, so every use sees
+one value; an operation in a `poison` mode is the instruction of its `wrap` mode (every one is total on
+AArch64: `sdiv` by zero gives 0, MIN / −1 wraps, a shift amount is taken modulo the width), so nothing
+the IR lets run past poison traps. Tested with a poison division by zero whose result is unused and one
+frozen and returned.
+**Alternatives:** *An undefined register* (`implicit_def`) — one instruction cheaper, but an `i1` must be
+exactly 0 or 1 for `cbnz` and `eor 1` to mean what the IR says.
+**Why:** zero is one instruction and sound for every use.
+
+## D123. Checked operations: the sequences and the trap blocks
+*2026-12-10 · `aarch64.md` § Selection; `a64/…/rules.sysl`*
+
+**Decision:** Overflow: `adds`/`subs` with `vs` (signed), the carry (`hs`) or the borrow (`lo`)
+(unsigned); 64-bit `mul` with `smulh` against the low half's sign (`cmp hi, lo, asr 63`) or `umulh`
+against zero; 32-bit `mul` with `smull`/`umull` against the product's own `sxtw` or high half (`tst`);
+`neg` as `negs`; `abs` as `negs` + `csel mi`, overflowing on `vs`. A `su` mode catches both conditions
+with `cset` and `orr`, and branches with `cbnz`. Division: `cbz` on the divisor, then for a signed one
+`cmn b, 1` and `negs a` (which overflows exactly at the minimum) caught and `and`ed; a constant divisor
+skips the checks it cannot fail. Each check branches to a trap block at the end of the function,
+holding `brk k`, one per kind and source place: `k` is 0 for `unreachable`, 1 `trap`, 2 overflow, 3
+division by zero, 4 division overflow.
+**Alternatives:** *`ccmp` chains* for the two-condition checks — fewer instructions, and kept for the
+peephole pass, which sees real registers.
+**Why:** each sequence is the one clang emits for the same builtin, and each is checked against the
+interpreter on every pair of edge values at both widths.
+
+## D124. Calls, entries and returns from one boundary
+*2026-12-10 · `aarch64.md` § The calling convention; `a64/…/abi.sysl`, `calls.sysl`*
+
+**Decision:** `classify` computes a signature's boundary once (Darwin's rules, D40). A call is one
+`bl`/`blr` whose operands are the values in their registers and whose results come back in theirs;
+stack arguments are stores into `$out` before it; it clobbers what the convention lets a callee
+clobber, the flags included. A `byval` struct of 16 bytes or fewer is loaded an eightbyte to a
+register (an odd tail by exact loads, never past its end), and stored back into a slot of the callee's;
+a larger one is copied by the caller into a slot of its own and passed by address. An `sret` struct of
+16 bytes or fewer is built in a slot of the callee's and returned in `x0`/`x1`, which the caller stores
+through its destination; a larger one goes through `x8`. Every variadic argument goes on the stack in
+an 8-byte slot. A narrow argument's stack size is its C width (`sext from i8` is one byte). A `cc c`
+signature with an integer wider than 64 bits is refused before legalisation, since Darwin passes a
+128-bit integer in an even register pair, which its separate limbs no longer say. A variadic
+definition is refused until `va.start` is selected.
+**Alternatives:** *Placement in the call's descriptor only* — the stack stores would then be invisible
+to every pass before the frame.
+**Why:** entry, call and return read one description, so they cannot disagree; and every store is an
+instruction a later pass can see.
+
+## D125. Signatures keep their attributes through legalisation
+*2026-12-10 · `ir.md` § Calls, `mir.md` § Legalisation (completes D98); `ir/…/layout.sysl`,
+`legal/…/legalise.sysl`, `emit.sysl`*
+
+**Spec change.**
+**Decision:** Legalisation used to drop a signature's attributes. Now `byval` and `sret` stay on their
+pointers, each limb of an expanded value has none, and a promoted `i8 sext` becomes `i32 sext from
+i8` — a new attribute (`PaSextFrom`, `PaZextFrom`, printed `sext from iN`) on a register-width
+integer that carries a narrower C one. A value marked `sext` crosses a call or a return sign-extended
+from its width, as Darwin's caller (or, for a result, callee) does; `zext` and unmarked values still
+cross zero-extended (D98). The verifier refuses a `from` width that is not below the type's.
+**Alternatives:** *Keep `i8 sext` on the original type* — then the legal signature would not match the
+values passed. *Recompute from the original signature in the target* — an indirect call's signature
+is replaced by legalisation, so the original is gone.
+**Why:** the target needs the C width for stack placement, and the sign for the extension Darwin
+requires; legalisation is the last pass that knows both.
+
+## D126. `copy` and `fill`: inline up to 64 bytes
+*2026-12-10 · `aarch64.md` § Runtime; `a64/…/calls.sysl`*
+
+**Decision:** A constant length up to 64 bytes is inline: loads of 8, 4, 2 and 1 bytes, every load
+before any store (so `copy.overlap` is right too), then the stores; `fill` spreads its byte by a
+multiply by 0x0101010101010101 (or makes the spread constant) and stores the pieces. Longer or unknown
+lengths call `memcpy`, `memmove` or `memset`.
+**Alternatives:** *`ldp`/`stp` pairs* — the peephole's job (D35). *A larger threshold* — eight
+registers live at once is what the allocator can always give.
+**Why:** a struct copy (the common case) is a handful of instructions, and the calls are the
+platform's own.
+
+## D127. A `byval` parameter is the callee's own copy, in the interpreter too
+*2026-12-10 · `ir.md` § Calls; `interp/…/machine.sysl`*
+
+**Decision:** `ir.md` says EMIT copies a `byval` struct for the callee; the interpreter passed the
+caller's address, so a callee's write reached the caller. It now copies the bytes (with their poison
+and provenance) into an allocation of the callee's frame, which dies with it. cmit already passes a
+fresh copy (D110), so no C program changes meaning.
+**Alternatives:** *Make the IR's `byval` a borrowed pointer* — compiled code copies (registers, or a
+caller's slot), so the interpreter would disagree with every target.
+**Why:** the interpreter is the oracle compiled code is checked against; it must mean what the spec
+says.
+
+## D128. An interpreter of selected MIR checks selection
+*2026-12-10 · `mir.md` § Selection; `a64/…/run.sysl`*
+
+**Decision:** Until there is an allocator and an encoder, selected MIR runs in an interpreter over its
+virtual registers: 64-bit registers with `w` writes clearing the upper half, the NZCV flags, flat
+little-endian memory with globals and a frame of slots and argument areas per call, the convention's
+registers at calls and returns, `memcpy`/`memmove`/`memset` as host routines, `brk` as a trap with its
+place. Every selection test runs its function both ways on edge values and requires the same results
+(low bits), the same trap kind, function and place, or undefined behaviour in the IR.
+**Alternatives:** *Exact text only* — catches a changed sequence, not a wrong one. *Run on the machine*
+— needs the allocator, frame, encoder and object writer first.
+**Why:** it is the cheapest oracle that sees semantics, and it carries over: the allocated stage runs in
+it unchanged once physical registers replace the virtual ones.

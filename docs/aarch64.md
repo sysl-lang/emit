@@ -139,6 +139,16 @@ for it, in this order: several results in registers (`x0`–`x7`, `v0`–`v7`); 
 narrow integers; no bank closing; then more argument registers. It may change between EMIT versions,
 so objects built by two versions of EMIT call each other through `cc c`.
 
+**As built** (`a64/…/abi.sysl`, `calls.sysl`): one classifier gives a signature's boundary; a call's
+operands are its register arguments, its stack arguments are stores into `$out` before it, and an
+entry's are `arg` instructions and loads from `$in`. A `byval` struct of 16 bytes or fewer is loaded
+an eightbyte to a register, never past its end, and stored back into a slot of the callee's; a larger
+one is copied by the caller to a slot of its own. An `sret` struct of 16 bytes or fewer is built in a
+slot of the callee's and comes back in `x0`/`x1`. A narrow argument's stack size is the C width its
+legal signature records (`i32 sext from i8`). A struct holding floating point, and a `cc c` integer
+wider than 64 bits (an even register pair on Darwin), are refused until they are placed. **Decided
+(Claude, 2026-12-10, D124).**
+
 **Decided (Claude, 2026-12-10, D40):** all of the above. **Decided (Claude, 2026-12-10, D41):** how
 far `cc fast` departs, and in what order, as above. **Decided (Claude, 2026-12-10, D73):** the HFA
 test runs on the flattened fields.
@@ -179,6 +189,17 @@ The selection rules cover, among others:
 **Trap blocks**: every trapping check branches to a cold block at the end of the function holding
 `brk #k`, one per source location, so the debugger and the crash report point at the operation that
 trapped. `k` encodes the trap's kind (overflow, division, explicit `trap`).
+
+**As built** (`a64/…/rules.sysl`): `k` is 0 for `unreachable`, 1 `trap`, 2 overflow, 3 division by
+zero, 4 division overflow, and a trap block is shared by the checks of one kind at one source place.
+A two-sign (`su`) check catches both conditions with `cset` and `orr` and branches with `cbnz`; the
+signed division check is `cmn b, 1` and `negs a` (which overflows exactly at the minimum), caught and
+`and`ed; a constant divisor skips the checks it cannot fail. 32-bit `mul.trap.u` tests the `umull`
+product's high half with `tst`. `popcnt` is refused until selection uses the SIMD registers (`cnt`).
+`copy` and `fill` of a constant length up to 64 bytes are inline, every load before every store;
+longer or unknown lengths call `memcpy`, `memmove` or `memset`. **Decided (Claude, 2026-12-10,
+D123):** the checked sequences and trap blocks. **Decided (Claude, 2026-12-10, D126):** `copy` and
+`fill`.
 
 **Global addresses**:
 
