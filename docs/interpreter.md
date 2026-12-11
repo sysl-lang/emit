@@ -3,7 +3,9 @@
 The interpreter executes EMIT IR exactly as [`ir.md`](ir.md) defines it, and is the oracle every
 pass and every target is tested against. It is not fast and need not be; it is **complete**:
 every value, every mode, poison, provenance and every item of the undefined-behaviour list.
-Everything here is **proposed**.
+
+**Decided (Claude, 2026-12-10, D49):** the design on this page, with D1's NaN rule among the
+choices; the reasons are in the decision log, [`decisions.md`](decisions.md).
 
 ## What it is for
 
@@ -28,11 +30,20 @@ an outcome the source could have had. Equality is the special case for runs with
 - **A source run that reaches undefined behaviour** permits any outcome from that point on; the
   transformed run must still match the trace up to it.
 - **Choices** — a `freeze` of poison, a `ptr.from_exposed` with several candidates, a thread
-  schedule — make a set of outcomes. A seeded run is one sample of the set, and a sample of the
-  transformed program must be *allowed* by the source, not equal to the source's sample under the
-  same seed. For small cases the interpreter **enumerates** the choices (every value of an `i1`–`i8`
-  freeze, every candidate allocation) and checks set inclusion directly: merging two freezes into one
-  passes (it removes outcomes), splitting one freeze into two fails (it adds them).
+  schedule, the sign and payload of an arithmetic NaN result — make a set of outcomes. A seeded run
+  is one sample of the set, and a sample of the transformed program must be *allowed* by the source,
+  not equal to the source's sample under the same seed. For small cases the interpreter
+  **enumerates** the choices (every value of an `i1`–`i8` freeze, every candidate allocation, and for
+  a NaN result the canonical quiet NaN and each NaN operand's payload, with either sign) and checks
+  set inclusion directly: merging two freezes into one passes (it removes outcomes), splitting one
+  freeze into two fails (it adds them), and swapping the operands of an `fadd` passes although the
+  NaN it gives may change.
+- **NaN results** (`ir.md § Floating point`, D1): an arithmetic operation whose result is a NaN gives
+  the canonical quiet NaN (positive, only the quiet bit set in the payload) by default, and a seeded
+  random quiet NaN under `--nan=random`. A program whose outcome differs between the two depends on
+  an unspecified choice, and its comparison runs under set inclusion. Native code is compared the
+  same way: AArch64's NaN (the first NaN operand's, quietened) is one allowed outcome. `fneg`,
+  `fabs`, `bitcast`, `select`, loads and stores keep the payload exactly and make no choice.
 
 Two executions of one `freeze` operation choose independently; the uses of one result all see the
 same choice. So a pass may merge two `freeze` operations, or hoist a loop-invariant one out of a loop (the
@@ -44,7 +55,7 @@ into a loop.
 | IR value | interpreter value |
 |---|---|
 | `iN` | its bits (one `u64` per 64, as the module's constants are held) and a poison flag |
-| float | its IEEE bits and a poison flag; arithmetic in the format's own precision and rounding mode, including `f16`, `bf16` and `f128` in software |
+| float | its IEEE bits and a poison flag; arithmetic in the format's own precision and rounding mode, including `f16`, `bf16` and `f128` in software; a NaN result by the rule above |
 | `ptr` | an address, a provenance (an allocation, or none, or "wildcard over the exposed set" for `ptr.from_exposed` before it is resolved), and a poison flag |
 | vector | one of the above per lane |
 
@@ -60,6 +71,7 @@ and `freeze` follow their own. `freeze` of poison picks zero, or a seeded random
 - **Addresses are concrete and deterministic**: allocations are laid out in a simulated address space
   with gaps between them, so address arithmetic and `ptr.expose` behave as on a machine, and the run
   is reproducible.
+- A fresh allocation's bytes are poison until written (`ir.md § Poison and freeze`).
 - Each byte holds its value, a poison flag, and, when it is part of a stored pointer, a
   **provenance fragment** (which allocation, which byte of the pointer), so a pointer copied byte by
   byte keeps its provenance and a pointer rebuilt from integers does not.
@@ -87,7 +99,9 @@ fault the allocation and the offset. Each item of `ir.md § Undefined behaviour`
 Threads run one at a time, switching only at `sync` operations, by a seeded schedule; the same seed
 replays the same interleaving. Happens-before is tracked with vector clocks, so a race is reported
 whether or not the schedule made it visible. Weak-memory outcomes (`relaxed` reordering) are not
-explored here.
+explored here. They are explored by a **separate tool**, later, reusing the interpreter's step
+function: stateless model checking of RC11 (the IR's model) in the GenMC style. The AArch64 atomic
+mapping is checked on its own against the published RC11-to-Armv8 mappings with `herd7` litmus tests.
 
 ## Calls out of the module
 
@@ -97,6 +111,12 @@ interpreter, with exactly the IR's semantics: enough of libc for the C corpus (`
 `strlen` and the string functions, `exit`, `abort`), each checking its own preconditions as UB. A
 call to an unknown function is an error naming it.
 
+Once cmit lowers the corpus, the host functions shrink to a **small host interface** — write and read
+a stream, exit, allocate and free (an allocation's identity is interpreter state), the clock — and
+everything above it (`string.h`, `memcmp`, the `printf` family's formatting) becomes an **IR libc**:
+C, lowered by cmit and linked into every interpreted run, so its undefined behaviour is checked by
+the interpreter like the program's own.
+
 ## How it runs
 
 The interpreter walks the IR directly over the function's arenas: a frame holds a value per
@@ -105,10 +125,14 @@ blocks, `break`/`continue`/`yield` unwinding to the region they name. Use lists 
 needed to execute, only the verifier's guarantee that the function is well formed, so the
 interpreter runs only verified modules.
 
-`emit run file.emit [--entry @main] [--freeze=random] [--seed n] [-- args…]` runs a module; `main`'s
+`emit run file.emit [--entry @main] [--freeze=random] [--nan=random] [--seed n] [-- args…]` runs a
+module; `main`'s
 `argc`/`argv` are built in interpreter memory.
 
-## Open
+## Deferred, collected
 
-1. Exploring weak-memory outcomes (a model checker) as a separate tool.
-2. Whether host functions should instead be IR, written once and linked in.
+1. **Decided (Claude, 2026-12-10, D50):** weak-memory outcomes in a separate model checker
+   (Threads), built when the first concurrent program enters the corpus or the AArch64 atomic
+   selection rules are written.
+2. **Decided (Claude, 2026-12-10, D51):** host functions split into a small sysl host interface and
+   an IR libc above it, made once cmit lowers the corpus.

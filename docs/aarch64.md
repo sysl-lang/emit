@@ -6,7 +6,8 @@ object files it writes. The machine-level form is on [`mir.md`](mir.md).
 
 Statements about the platform's convention were checked against what Apple's clang emits on this
 machine (`clang -O2 -S`, macOS 27, arm64), and say so where the check matters. Every section ends with
-what is **decided** and **proposed**; the only decision so far is the user's: AArch64 first.
+what is **decided**: by the user (AArch64 first), or by Claude under the user's delegation of
+2026-12-10, cited as `D<n>` from the decision log, [`decisions.md`](decisions.md).
 
 ## Platform
 
@@ -14,12 +15,19 @@ The first platform is **macOS on Apple silicon** (`arm64-apple-macos`): the mach
 so every test runs natively. Linux on AArch64 (`aarch64-linux-gnu`, ELF, the standard AAPCS64)
 follows with the ELF writer; the two differ only in the places this page marks **Darwin**.
 
-The baseline architecture is **Armv8.5-A**, which every Apple M-series chip implements. It includes:
-LSE atomics (`ldadd`, `swp`, `cas`), RCpc loads (`ldapr`), half-precision arithmetic (FEAT_FP16),
-`frint32x`-style rounding, and the flag-manipulation instructions. Pointer authentication (`arm64e`)
-is not used: ordinary macOS programs are `arm64`.
+The baseline is **the feature set of Apple's M1**, which every later M-series chip has, named feature
+by feature rather than as an architecture version (LLVM models the M1 as Armv8.4-A plus selected
+later features): LSE atomics (`ldadd`, `swp`, `cas`; FEAT_LSE), RCpc loads (`ldapr`; FEAT_LRCPC and
+LRCPC2), half-precision arithmetic (FEAT_FP16), `frint32x`-style rounding (FEAT_FRINTTS), the
+flag-manipulation instructions (FEAT_FlagM), and the crypto and dot-product extensions. Selection
+uses exactly this list. Pointer authentication (`arm64e`) is not used: ordinary macOS programs are
+`arm64`.
 
-**Decided:** AArch64 first. **Proposed:** macOS first, Armv8.5-A baseline, `arm64` not `arm64e`.
+Linux on AArch64 starts from Armv8.0-A, where LSE is not guaranteed: its atomics go through outline
+helpers that pick LSE at run time, unless a feature flag names LSE.
+
+**Decided:** AArch64 first. **Decided (Claude, 2026-12-10, D39):** macOS first, `arm64` not
+`arm64e`, and the baseline as the M1's named features (changed from "Armv8.5-A").
 
 ## Registers
 
@@ -116,10 +124,13 @@ caller's incoming area. That area belongs to the caller's caller, so it is the l
 needing more stack-argument space than the caller received cannot be tail-called under `cc c`.
 `cc fast` reserves a fixed incoming area, so that every `fast`-to-`fast` tail call fits.
 
-`cc fast` (EMIT's own) is the same at first, and is where EMIT may later pass more in registers,
-return several values in registers, and drop the narrow-argument widening.
+`cc fast` (EMIT's own) is the same at first. It departs from `cc c` only where a measurement pays
+for it, in this order: several results in registers (`x0`–`x7`, `v0`–`v7`); no caller widening of
+narrow integers; no bank closing; then more argument registers. It may change between EMIT versions,
+so objects built by two versions of EMIT call each other through `cc c`.
 
-**Proposed:** all of the above.
+**Decided (Claude, 2026-12-10, D40):** all of the above. **Decided (Claude, 2026-12-10, D41):** how
+far `cc fast` departs, and in what order, as above.
 
 ## Selection
 
@@ -187,8 +198,14 @@ trapped. `k` encodes the trap's kind (overflow, division, explicit `trap`).
 - `alloca` moves `sp` at run time, so a function with one addresses its locals from `x29`.
 - Darwin user code may use 128 bytes below `sp` (the red zone) in leaf functions.
 
-**Proposed:** the layout. **Open:** stack protectors (`___stack_chk_guard`, as clang emits under
-`-fstack-protector`) — an IR function attribute, lowered here.
+**Stack protectors** are not built yet; their shape is fixed. The IR function attribute
+`protect(strong | all)` asks for one. The frame pass places the canary between the saved `x29`/`x30`
+pair and the locals, with the guarded arrays next to it, loads `___stack_chk_guard` in the prologue,
+and checks it before every return and every `tail call`, calling `___stack_chk_fail` on a mismatch
+(as clang does under `-fstack-protector`).
+
+**Decided (Claude, 2026-12-10, D42):** the layout. **Decided (Claude, 2026-12-10, D43):** stack
+protectors as above, built when cmit gains `-fstack-protector` or a user asks.
 
 ## Encoding
 
@@ -220,18 +237,30 @@ Linking is done by the platform's linker (`ld`, through `clang` as the driver, s
 to run it. Checking the writer: every object EMIT writes is read back by `otool`/`objdump` in the
 tests, and linked and run.
 
-**Proposed:** the writer as described, the system linker. **Open:** an EMIT linker (`mir.md` open
-question 5); DWARF (`__DWARF` sections, then `dsymutil`), which comes with debug information.
+Debug information, when it comes, is **DWARF 5** in the object's `__DWARF` sections, left there for
+the linker's debug map, with `dsymutil` making the `.dSYM`, as clang does (checked: Apple clang 21's
+`clang -g` writes DWARF version 5). Its variable locations come from the IR's side table
+(`ir.md § Source locations`).
+
+**Decided (Claude, 2026-12-10, D44):** the writer as described, and the system linker; no EMIT
+linker on a hosted target (`mir.md § Encoding and fixups`, D37). **Decided (Claude, 2026-12-10,
+D45):** DWARF 5 and the debug map, built with debug information (roadmap step 6).
 
 ## Runtime (`emitrt`)
 
 What the AArch64 lowering calls rather than emits: `i128` and wider division and remainder, `f128`
 arithmetic and conversions, any-width multiplication beyond an inline threshold, atomics wider than
-128 bits, `copy`/`fill` beyond an inline size (the platform's `memcpy`/`memmove`/`memset`).
+128 bits, `copy`/`fill` beyond an inline size (the platform's `memcpy`/`memmove`/`memset`). Where
+Darwin's own libraries supply one of these, EMIT calls theirs by its established name, and `emitrt`
+supplies only the rest (`mir.md § Legalisation`, D27).
 
-## Open questions, collected
+## Deferred, collected
 
-1. Stack protectors.
-2. Shrink-wrapping (shared with `mir.md`).
-3. DWARF and `dsymutil`.
-4. Whether `cc fast` departs from the C convention, and how far.
+No question on this page is open. These are decided in shape and built when their trigger arrives
+(`decisions.md` gives each one's reasons):
+
+1. Stack protectors (D43): when cmit gains `-fstack-protector`, or a user asks.
+2. Shrink-wrapping (D34, shared with `mir.md`): when profiles show hot early-exit paths paying a
+   prologue.
+3. DWARF 5 and `dsymutil` (D45): with debug information.
+4. `cc fast`'s departures (D41): each when the benchmark corpus shows it pays.

@@ -5,8 +5,9 @@ operation means, and how the IR is written as text. The reference interpreter im
 where they disagree, one of them has a bug. MIR, the target-level form, has its own page.
 
 The reasons behind the choices are in [`design.md`](design.md). Every section ends with what is
-**decided** (by the user) and what is **proposed** (written down here, waiting for a decision), and
-lists the questions still **open**.
+**decided**: by the user, or by Claude under the user's delegation of 2026-12-10, cited as `D<n>`
+from the decision log, [`decisions.md`](decisions.md), which gives each one's alternatives, reasons
+and trigger for revisiting.
 
 ## Overview
 
@@ -62,11 +63,14 @@ align 8`). Layouts are what signatures use to pass a struct by value (see Calls)
 
 Types and layouts are interned in the module: two equal types have one `TypeId`.
 
-**Decided:** any-width integers, with signedness on the operation. **Proposed:** the float set;
-vectors of fixed length; aggregates only as memory layouts, never as SSA values (LLVM's first-class
-aggregates — `insertvalue`, struct-typed loads — are a long-standing source of poor code and
-special cases). **Open:** scalable vectors (SVE, RVV); `f80` for x87 `long double`; whether a vector
-of `i1` is a mask type of its own.
+**Decided:** any-width integers, with signedness on the operation. **Decided (Claude, 2026-12-10,
+D9):** the float set; vectors of fixed length; aggregates only as memory layouts, never as SSA values
+(LLVM's first-class aggregates — `insertvalue`, struct-typed loads — are a long-standing source of
+poor code and special cases). **Decided (Claude, 2026-12-10, D10):** `f80` joins the float set when
+an x86 target arrives, as the x87 extended format; PowerPC's double-double never does. **Decided
+(Claude, 2026-12-10, D11):** scalable vectors, when an SVE or RVV target arrives, are a type kind of
+their own with no static size, taking an explicit active length beside the mask. **Decided (Claude,
+2026-12-10, D16):** a vector of `i1` is the mask; there is no mask type (Vectors).
 
 ## Values
 
@@ -78,12 +82,18 @@ A value is one of:
   (`@name`), or a constant expression over those (`ptr.add(@table, i64 16)`, parenthesised so it
   reads as one operand).
 
+A constant expression is a **relocation form**, something an object file can express, and nothing
+else: `ptr.add(@g, k)` with a constant integer `k`, anywhere a constant may be; and, in a global's
+initialiser only, an address difference `ptr.diff(@a, @b)`, optionally `+ k`, stored as an integer
+of a width the target can relocate (C's `&a - &b` in static data, a relative jump table).
+Arithmetic, comparisons, casts and divisions are never constant expressions: a front end folds them
+or computes them in code.
+
 In the text, values are `%name`; a constant may be written inline wherever a value is expected, with
 its type: `i64 1`, `f64 0.5`, `poison i32`, `ptr null`. Constants are interned in the module, so an
 inline constant is a reference, not a new definition.
 
-**Proposed:** this list. **Open:** whether constant expressions go beyond `ptr.add` on a global (C
-static initialisers need address-plus-offset and, rarely, address differences).
+**Decided (Claude, 2026-12-10, D12):** this list, and constant expressions as relocation forms only.
 
 ## Poison and freeze
 
@@ -97,8 +107,15 @@ There is one deferred-error value, **poison**. There is no `undef`.
   Each execution of a `freeze` picks one value and every use of that result sees the same one. Two
   `freeze`s of the same value may be merged into one (choosing the same value is an allowed outcome);
   one may never be duplicated into two.
-- Poison in memory: a store of poison writes poison bytes; a load of a byte that is poison yields
-  poison in the bits that byte supplies (for integers, the whole value is poison).
+- Poison in memory is tracked **per byte**: a store of poison writes poison bytes; a load of a byte
+  that is poison yields poison in the bits that byte supplies (for integers, the whole value is
+  poison; for vectors, the lanes that byte belongs to). Memory nobody has written — a fresh slot,
+  `alloca` or allocation — holds poison bytes.
+- So a `copy` is not equivalent to integer loads and stores: an `i64` load of a struct with padding
+  would make its defined bytes poison too, and a pointer copied through an integer loses its
+  provenance. `copy` stays an operation until selection, where MIR (which has neither poison nor
+  provenance) expands a small one into register moves. A front end updating a bit-field freezes the
+  storage unit it loaded before masking in the new bits, so the neighbouring fields stay defined.
 - Using poison where a decision is made is **undefined behaviour** (below): a branch condition, a
   `switch` selector, an `if` condition, a load or store address, a call target, a division's divisor
   in the `trap` mode.
@@ -107,8 +124,8 @@ The interpreter tracks poison exactly, per bit-group as the rules above say, and
 behaviour at the operation that commits it. Its `freeze` picks zero by default and a random value
 under `--freeze=random`, so a program that depends on the choice is caught.
 
-**Proposed:** all of it. **Open:** whether poison is tracked per byte in memory (as above) or per
-bit.
+**Decided (Claude, 2026-12-10, D13):** all of it, with poison per byte in memory, uninitialised
+memory as poison, and `copy` kept whole until selection.
 
 ## Undefined behaviour
 
@@ -129,7 +146,17 @@ Everything else is defined: either it produces a value (possibly poison) or it *
 ends the program abnormally and is observable; an optimisation may neither remove one nor introduce
 one.
 
-**Proposed:** the list, and the rule that it is exhaustive.
+Two things are, by that rule, **not** undefined:
+
+- **A loop that never ends is defined.** There is no forward-progress assumption: an optimiser may
+  not delete a loop because it has no effects unless it proves the loop terminates. A front end
+  whose language assumes progress says so with `assume` or `unreachable`.
+- **Running out of stack** ends the program abnormally, but it is not a trap that optimisations must
+  preserve: a pass may change how much stack a program uses (inlining, spilling). In the interpreter
+  it is a recursion limit, so the run is inconclusive (`interpreter.md`).
+
+**Decided (Claude, 2026-12-10, D14):** the list, the rule that it is exhaustive, and the two
+exclusions above.
 
 ## Operations
 
@@ -177,6 +204,8 @@ descriptor gives a call every effect, which is right when the callee is unknown.
   checks on the operands' types (both operands the same integer type, a pointer first, a
   multiple-of-8 width for `bswap`) are not in the descriptor. Each is a refusal with its own message
   in the verifier, and no pass asks about them, so data would only add a second encoding of them.
+
+**Decided (Claude, 2026-12-10, D3):** the commutativity set above.
 
 ### Effects
 
@@ -275,9 +304,16 @@ A vector of any length and element type is a valid value type; legalisation (`mi
 widens what the target cannot hold in one register. A plain `load` or `store` of a vector accesses
 every lane, as one access of the whole width.
 
-**Proposed:** the list, poison per lane, fixed constant shuffle masks, ordered float reductions by
-default. **Open:** scalable vectors; whether a vector of `i1` is a distinct mask type (SVE and AVX-512
-keep masks in their own registers).
+A vector of `i1` is the **mask**: there is no mask type of its own. Where a target keeps masks (SVE's
+and AVX-512's predicate registers, NEON's all-ones lanes, a bitmask in a general register) is a
+legalisation and selection choice. A vector whose element width is not a multiple of 8 (`<8 x i1>`,
+`<4 x i3>`) has **no memory form**: `load`, `store` and their `vec.` forms refuse it, each with its
+own verifier message, and a program stores one by `bitcast` to an integer (lane 0 the least
+significant bit) or by widening its lanes.
+
+**Decided (Claude, 2026-12-10, D15):** the list, poison per lane, fixed constant shuffle masks,
+ordered float reductions by default. **Decided (Claude, 2026-12-10, D16):** `<n x i1>` is the mask,
+and a vector of lanes narrower than a byte has no memory form. Scalable vectors are D11 (Types).
 
 ### Floating point
 
@@ -299,8 +335,15 @@ A NaN result's sign and payload are **not specified**: each execution gives some
 interpreter may give any. IEEE 754 leaves the choice between two NaN operands' payloads open, and
 hardware differs (x86 and AArch64 keep the first NaN operand's, RISC-V always gives its canonical NaN). Pinning one down would
 make `fadd`, `fmul` and `fma` not commutative and cost a target that disagrees an extra instruction.
+The operations that only move a value or change its sign bit — `fneg`, `fabs`, `bitcast`, `select`,
+loads and stores — are not arithmetic: they keep a NaN's payload exactly, and `fneg` and `fabs`
+change only the sign bit.
 `fmin` and `fmax` are IEEE 754-2019 `minimum` and `maximum`, and `fminnum` and `fmaxnum` are
 `minimumNumber` and `maximumNumber`. All four order −0 below +0, so each is commutative too.
+
+**Decided (Claude, 2026-12-10, D1):** a NaN result's sign and payload are unspecified, so any quiet
+NaN may result; the non-arithmetic operations keep it. **Decided (Claude, 2026-12-10, D2):** the
+2019 minimum and maximum operations, with −0 below +0.
 
 **Assumptions** may be added: `nnan` and `ninf` (a NaN or infinite operand or result is poison) and
 `nsz` (the sign of a zero result is unspecified). **Permissions** may be added: `reassoc`,
@@ -404,9 +447,12 @@ each non-atomic access against the vector clocks happens-before gives, so a race
 happens. It does not explore the weaker outcomes `relaxed` allows; a model checker for those is a
 separate, later tool.
 
-**Proposed:** C11's model and orderings, the operation list, float read-modify-writes, runtime calls
-for widths with no lock-free sequence. **Open:** a `syncscope` (GPU workgroups, single-thread) once a
-target needs one.
+**Decided (Claude, 2026-12-10, D17):** C11's model and orderings (RC11), the operation list, float
+read-modify-writes, runtime calls for widths with no lock-free sequence, through the `__atomic_*`
+generic ABI so that a lock is shared with C code touching the same object. **Decided (Claude,
+2026-12-10, D18):** a scope, when a target needs one (a GPU's workgroup and device), is an optional
+word on an atomic operation or fence from a closed set this spec names, `system` by default and not
+printed; single-thread ordering is already `fence.signal`.
 
 ### Calls
 
@@ -500,9 +546,24 @@ A front end that has structure keeps it; one that has a CFG writes plain blocks.
 turns regions into plain blocks for targets that do not care; a `structurize` pass rebuilds regions
 from a reducible CFG for targets that need them.
 
-**Decided:** structured regions in the IR from the start. **Proposed:** the three forms, labels, and
-the rule that plain branches never cross a region boundary. **Open:** exceptions and unwinding
-(`invoke`-like calls, cleanup regions); whether `loop` gains RVSDG-style explicit state (below).
+**Exceptions and unwinding** are not built yet, but their shape is fixed, so nothing built before
+them changes when they come:
+
+- Unwinding is part of the `control` effect: a callee without `control` neither unwinds nor fails to
+  return.
+- A plain `call` whose callee unwinds propagates the unwind through the caller; every function
+  already has unwind tables (`mir.md § The frame`).
+- A call that catches is a terminator, `call.try @f(%a) to ^ok unwind ^pad`. `^ok` receives the
+  results as block arguments and `^pad` the personality's payload (for Itanium-style unwinding, an
+  exception pointer and a selector) as block arguments; there is no landing-pad instruction. Both
+  targets are in the call's own region. `resume %payload…` continues unwinding.
+- The personality is a function attribute, `personality @p`.
+
+**Decided:** structured regions in the IR from the start. **Decided (Claude, 2026-12-10, D19):** the
+three forms, labels, and the rule that plain branches never cross a region boundary. **Decided
+(Claude, 2026-12-10, D20):** the shape of unwinding above, built when the first front end that
+unwinds is lowered. **Decided (Claude, 2026-12-10, D7):** `loop` does not gain RVSDG-style explicit
+state; state is a derived analysis.
 
 ## Functions, globals and attributes
 
@@ -522,7 +583,9 @@ global @tab : ptr = @msg, align 8
   is reached (on Darwin, a call through the variable's descriptor).
 - **Function attributes**: `effects(…)` (its effect set; omitted means every effect), `noreturn`,
   `allocates` (a returned pointer is a fresh allocation), `inline.always`, `inline.never`, `cold`,
-  `denormals(preserve | flush)`.
+  `denormals(preserve | flush)`. Two more arrive with their features: `personality @p` with
+  unwinding (Control flow, D20) and `protect(strong | all)` with stack protectors
+  (`aarch64.md § The frame`, D43).
 - **Parameter attributes**: `noalias`, `nonnull`, `align A`, `deref N` (at least N bytes are
   dereferenceable), `readonly`, `nocapture` — each a promise whose breach is undefined behaviour.
 
@@ -543,11 +606,25 @@ An operation that a pass makes from several others (CSE, GVN, if-conversion, a m
 or a profiler may show any of them, and a test can check that none was lost. Fusing a location with
 itself, or with `nowhere`, gives the location unchanged.
 
-**Proposed:** locations on every operation, and `nowhere` instead of absence. **Decided (user,
-2026-12-10):** fused locations (`design.md § What EMIT takes from MLIR`). **Open:** the text form
-of a fused location; variable
-locations (what DWARF and the debugger see for a source variable) — an operation `dbg.value %v,
-var 3` beside the values, or a side table.
+A fused location is written `#{12:7, 14:3, "util.h":3:1 in 2}`: its members in the ordinary
+location syntax, separated by commas, inside braces. The printer writes them deduplicated and sorted
+by file, line, column and scope; the parser takes any order. A set of one member prints as that
+member.
+
+**Variable locations** (what DWARF and the debugger see for a source variable) are a **side table**,
+not operations. A function has a table of source variables (name, type or layout, scope) and a list
+of **bindings**: from a point in the effect skeleton, variable 3 is `%v` (or a constant, a slot, or a
+short expression over values, when the value was optimised into another form). Bindings have no
+effects, count toward no heuristic, and are not uses; the skeleton's value-replacement routine
+rewrites them, and a deleted value's binding is salvaged to an expression or marked optimised out.
+The text prints a binding on its own line at its position, `dbg var 3 = %v`, and the parser attaches
+it to the table. So a module compiled with and without debug information gives the same code bytes,
+and a test checks it.
+
+**Decided (Claude, 2026-12-10, D21):** locations on every operation, and `nowhere` instead of
+absence. **Decided (user, 2026-12-10):** fused locations (`design.md § What EMIT takes from MLIR`).
+**Decided (Claude, 2026-12-10, D22):** the text form of a fused location above. **Decided (Claude,
+2026-12-10, D23):** variable locations as a side table of bindings, built with DWARF.
 
 ## Storage
 
@@ -625,9 +702,16 @@ numbers of threads, write identical object bytes, and a test checks it.
   `f128` (which have no decimal reader), is written as its bits in hex with every digit
   (`f32 0x7fc00000`); a finite `f32` or `f64` may be written as its bits too, and prints back in decimal.
 
-A binary form, for caching and for handing IR between processes, carries the same version.
+A binary form, for caching and for handing IR between processes, carries the same version. It is a
+little-endian, sectioned file: a header (magic `EMIT`, the version, the target), a string table, the
+module's interning tables (types, layouts, constants, signatures), the globals, then one
+length-prefixed section per function, each decodable on its own, so functions load lazily, decode
+in parallel and cache one by one. Integers are LEB128, and every reference is an index into a table,
+never a file offset. Text → binary → text round-trips exactly, and one module always gives the same
+bytes.
 
-**Open:** the binary form's layout.
+**Decided (Claude, 2026-12-10, D24):** the binary form's layout above, built when caching or handing
+IR between processes is.
 
 ## The verifier
 
@@ -648,15 +732,19 @@ The verifier checks, for a module:
 
 It reports every error it finds, each with the function, the operation and its location.
 
-## Open questions, collected
+## Deferred, collected
 
-1. Scalable vectors; an `i1`-vector mask type; `f80`.
-2. Exceptions and unwinding.
-3. Variable locations for debug information.
-4. Region-based dataflow (RVSDG): making memory and other state explicit values threaded through
-   operations and regions, instead of the effect skeleton. The effect classes above are chosen so
-   that this can be added as a stricter form without changing what any operation means.
-5. Constant expressions beyond address-plus-offset.
-6. The binary form.
-7. Poison per byte or per bit in memory.
-8. A `syncscope` for atomics.
+No question on this page is open. These are decided in shape and built, or revisited, when their
+trigger arrives (`decisions.md` gives each one's reasons):
+
+1. Scalable vectors (D11): when an SVE or RISC-V V target is started.
+2. `f80` (D10): when an x86 target is started.
+3. Exceptions and unwinding (D20): when the first front end that unwinds is lowered, or a Windows
+   target (funclets) is started.
+4. Variable locations (D23): with DWARF (`aarch64.md`, D45).
+5. Region-based dataflow, RVSDG (D7): not the IR's form; revisited if the e-graph mid-end meets a
+   memory optimisation that the effect skeleton plus a derived state view cannot do. The effect
+   classes are chosen so that a stricter form could still be added without changing what any
+   operation means.
+6. The binary form (D24): when caching or handing IR between processes is built.
+7. `syncscope` (D18): when a GPU or other multi-scope target is started.

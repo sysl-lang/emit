@@ -5,8 +5,8 @@ moment they are selected until they are encoded as bytes. This page defines what
 stages it passes through, and the passes that move it from one stage to the next. The IR is on
 [`ir.md`](ir.md); AArch64, the first target, is on [`aarch64.md`](aarch64.md).
 
-Every section ends with what is **decided** and what is **proposed**, and lists what is **open**.
-Nothing on this page is decided yet.
+Every section ends with what is **decided**: by the user, or by Claude under the user's delegation
+of 2026-12-10, cited as `D<n>` from the decision log, [`decisions.md`](decisions.md).
 
 ## Overview
 
@@ -40,8 +40,15 @@ verifier rules for each stage. Selection rewrites a function from the IR level t
 level. It does not copy it into a different structure, so block identities, region nesting and
 every location carry through, and SSA reaches the allocator unchanged.
 
-**Decided (user, 2026-12-10):** one shared skeleton for the IR and MIR. **Proposed:** this
-pipeline, and one MIR level for every stage.
+A level is a **type parameter** of the skeleton: `Func[L]`, over a level trait that supplies the
+operation type, its descriptor, the operand kinds and the verifier rules. The IR is `Func[Ir]`;
+AArch64's MIR is `Func[A64]`. The IR and every target's MIR are therefore separate types, code over
+the skeleton is monomorphised with no dispatch, and each target owns its operation type in its own
+module; no enum holds every target's opcodes.
+
+**Decided (user, 2026-12-10):** one shared skeleton for the IR and MIR. **Decided (Claude,
+2026-12-10, D4):** a level is a type parameter of it. **Decided (Claude, 2026-12-10, D25):** this
+pipeline, and one MIR level per target for every stage.
 
 ## Legalisation
 
@@ -54,7 +61,7 @@ target's **legality table**:
 |---|---|
 | an integer narrower than a register (`i1`, `i13`) | **promote**: computed in the next legal width, with an explicit `ext` or mask where the narrower width shows (comparisons, division, shifts right, stores, calls) |
 | an integer wider than a register (`i128`, `i1000`) | **expand**: split into register-width limbs; `add` becomes a carry chain, `mul` a schoolbook product of limbs, `div`/`rem` a call into EMIT's runtime |
-| a vector narrower than a register | **widen**: pad with poison lanes |
+| a vector narrower than a register | **widen**: pad with poison lanes, or, for an operation that could trap (a `trap` mode, a division), with a neutral value — zero, or one for a divisor — so a padding lane never traps |
 | a vector wider than a register | **split** into halves until legal |
 | a vector of an illegal element type | **scalarise** |
 | a float type with no hardware (`f128` on AArch64) | **soften**: a call into EMIT's runtime per operation |
@@ -65,9 +72,16 @@ Legalisation keeps every operation's effects and location. Because it produces I
 the interpreter both check it: a function legalised for AArch64 still runs in the interpreter and
 must give the same results.
 
-**Proposed:** legalisation as IR-to-IR, driven by a table; EMIT's own runtime library (`emitrt`, in
-sysl and assembly, shipped with EMIT) for the calls. **Open:** whether `emitrt` reuses compiler-rt's
-symbol names where they exist (`__udivti3`, `__addtf3`), so object files link against either.
+The runtime calls use the established names wherever a routine with the same meaning exists:
+compiler-rt's and libgcc's (`__udivti3`, `__addtf3`) and the `__atomic_*` generic ABI, so a wide
+atomic shares its lock with C code touching the same object. Where the platform's libraries already
+supply a routine (Darwin's compiler-rt builtins, through the `clang` driver), EMIT calls theirs;
+`emitrt` supplies only what is missing, and its routines with no counterpart (division of any width
+over N limbs) are named `__emitrt_…`.
+
+**Decided (Claude, 2026-12-10, D26):** legalisation as IR-to-IR, driven by a table, widening that
+never traps; EMIT's own runtime library (`emitrt`, in sysl and assembly, shipped with EMIT) for the
+calls. **Decided (Claude, 2026-12-10, D27):** the established symbol names, as above.
 
 ## Selection
 
@@ -96,9 +110,12 @@ target whose divide traps (x86's `idiv`), the rule for `div.*.poison` must guard
 target's rule set is tested with a poison-mode divide by zero whose result is unused, and one whose
 result is frozen and printed.
 
-**Proposed:** rules as data, BURS-style cost covering per tree, proof as the target's quality
-measure. **Open:** whether selection later moves to e-graph extraction over the whole function,
-which would let one rule set serve both the optimiser and selection.
+**Decided (Claude, 2026-12-10, D28):** rules as data, BURS-style cost covering per tree, proof as
+the target's quality measure. **Decided (Claude, 2026-12-10, D29):** selection does not move to
+e-graph extraction over the whole function for now, but a rule's pattern is written over IR
+operations and their descriptors, never over tree-only structure, so the same rules could drive
+extraction later; revisited once the e-graph mid-end exists and tree cuts at multi-use values are
+measured to cost code.
 
 ## The MIR data model
 
@@ -150,8 +167,8 @@ fails the check is a compile error at its location.
 once), `spill`, `reload`, `frame.setup` / `frame.destroy` (around calls that need outgoing stack
 space beyond the fixed area), `ret`, `trap`, and `kill` (a value's last use, for liveness).
 
-**Proposed:** all of the above. MIR does not copy the IR's arena shape (`docs/ir.md § Storage`); it
-is that shape, at another level.
+**Decided (Claude, 2026-12-10, D30):** all of the above. MIR does not copy the IR's arena shape
+(`docs/ir.md § Storage`); it is that shape, at another level.
 
 ## SSA in MIR, and register allocation
 
@@ -197,10 +214,13 @@ The flags register (NZCV on AArch64) is not allocated. Selection only emits a fl
 block as its def, with no flags-writing instruction between; the verifier checks it, and
 rematerialisation never moves a flags def.
 
-**Proposed:** SSA-based allocation as EMIT's only allocator, replacing the roadmap's "linear scan
-first" — it is little more code than linear scan, gives better results, and keeps SSA in MIR as
-`design.md` asks. The `-O0` path is copy-and-patch, later, not a second allocator. **Open:** whether
-a later global pass (live-range splitting around loops) is needed for good spill placement.
+**Decided (Claude, 2026-12-10, D31):** SSA-based allocation as EMIT's only allocator, replacing
+the roadmap's "linear scan first" — it is little more code than linear scan, gives better results,
+and keeps SSA in MIR as `design.md` asks. The `-O0` path is copy-and-patch, later, not a second
+allocator. **Decided (Claude, 2026-12-10, D32):** no global live-range splitting pass for now; the
+spiller's next-use distances are global, with loop exits weighted. If splitting is added, it inserts
+SSA copies at loop entries and exits before spilling, inside the decoupled design; the trigger is
+spill code inside loops, in the benchmark corpus, that such a split would move out.
 
 ## The frame
 
@@ -216,11 +236,17 @@ After allocation, the frame pass:
 - records what the unwinder needs (where each callee-saved register went, how to find the caller's
   frame) for the object writer's unwind tables.
 
-**Proposed:** the pass. **Open:** shrink-wrapping (saving only on the paths that need it).
+**Decided (Claude, 2026-12-10, D33):** the pass; a stack protector (`aarch64.md § The frame`, D43)
+overrides the size-and-alignment order for the objects it guards. **Decided (Claude, 2026-12-10,
+D34):** no shrink-wrapping (saving only on the paths that need it) for now. When profiles show hot
+early-exit paths paying a prologue, it comes as one save point and one restore point per function,
+chosen from the dominator and post-dominator trees, and such a function gets full CFI unwind
+information rather than the compact form.
 
 ## Peephole and scheduling
 
-Both are optional, and both are rules or models in the target's data.
+Both are rules or models in the target's data. Peephole runs by default on every target; scheduling
+is optional.
 
 - **Peephole** rules match short instruction sequences in a block (after allocation, so they see real
   registers) and rewrite them; like selection rules, each one can be proved.
@@ -228,7 +254,9 @@ Both are optional, and both are rules or models in the target's data.
   register, flags and effect dependences. Wide out-of-order cores (Apple's) gain little from it; it
   exists for in-order targets (Bitty8, CRAFT-2).
 
-**Proposed:** both as optional passes, off by default on AArch64.
+**Decided (Claude, 2026-12-10, D35):** peephole on by default on every target — on AArch64 it is
+where `ldp`/`stp` pairing happens (`aarch64.md § Selection`), and its rules are proved and cheap —
+and scheduling optional, off by default on AArch64.
 
 ## Encoding and fixups
 
@@ -243,8 +271,11 @@ The output is a target-neutral **object model**: sections (name, kind, alignment
 (name, section, offset, binding, kind), relocations (section, offset, kind, symbol, addend). A
 format writer turns it into Mach-O or ELF; nothing above the writer knows which.
 
-**Proposed:** this split. **Open:** whether EMIT writes executables itself (its own linker) or always
-hands object files to the platform's linker.
+**Decided (Claude, 2026-12-10, D36):** this split. **Decided (Claude, 2026-12-10, D37):** EMIT has
+no general linker: on a hosted target it hands object files to the platform's linker. Two narrow
+pieces are part of the design: a **flat-image locator** for bare targets with no platform linker
+(Bitty8), static and with no dynamic linking; and, with copy-and-patch or JIT use, an **in-memory
+loader** that applies EMIT's own relocations to code it has just generated.
 
 ## The verifier, for MIR
 
@@ -273,15 +304,33 @@ func @add3(x0: %a:gpr64, x1: %b:gpr64, x2: %c:gpr64) -> x0 {
 The text names the target and the stage; the parser checks them. Instruction names are the target's
 own assembly mnemonics with a size suffix where the mnemonic alone is ambiguous.
 
-**Proposed:** the form above. **Open:** the exact operand syntax for constraints.
+Operands are written in words, one per operand kind:
 
-## Open questions, collected
+- defs to the left of `=`, uses to the right;
+- a virtual register's class only at its definition (`%t:gpr64`), a physical register by its name
+  (`x0`);
+- an early-clobber def as `early %t:gpr64`, a use tied to def k as `tied(k) %a`;
+- immediates bare (`17`, `0x1234`), block targets `^b`, symbols `@s + n`, frame objects `$f + n`,
+  condition codes by name (`eq`, `hs`);
+- implicit defs and uses come from the opcode's descriptor and are not printed; a call's clobber set
+  is printed as its signature (`sig %s`), from which the boundary description is computed.
 
-1. `emitrt`'s symbol names: its own, or compiler-rt's.
-2. Selection by e-graph extraction over the whole function.
-3. Global live-range splitting before spilling.
-4. Shrink-wrapping.
-5. EMIT's own linker, or the platform's.
-6. MIR text syntax for constraints.
-7. How a level is expressed in sysl: a type parameter of the shared skeleton, or a variant of one
-   operation enum (`design.md § What EMIT takes from MLIR`).
+```
+%d:gpr64 = movk tied(0) %s, 0x1234, 16
+early %ok:gpr32 = stlxr %v, %p
+bl @f sig %s
+```
+
+**Decided (Claude, 2026-12-10, D38):** the form above, and the operand syntax for constraints.
+
+## Deferred, collected
+
+No question on this page is open. These are decided in shape and revisited when their trigger
+arrives (`decisions.md` gives each one's reasons):
+
+1. Selection by e-graph extraction over the whole function (D29): once the e-graph mid-end exists
+   and tree cuts are measured to cost code.
+2. Global live-range splitting before spilling (D32): when the benchmark corpus shows spill code in
+   loops that a loop-boundary split would move out.
+3. Shrink-wrapping (D34): when profiles show hot early-exit paths paying a prologue.
+4. A general linker (D37): only if link time comes to dominate an edit-compile loop.

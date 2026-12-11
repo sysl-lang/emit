@@ -2,7 +2,10 @@
 
 cmit is EMIT's C99 front end. Its preprocessor, parser and checker came from Bitty8's `cc`; this
 page describes the part it does not have yet: **lowering** a checked translation unit to an EMIT IR
-module ([`ir.md`](ir.md)). Everything here is **proposed**.
+module ([`ir.md`](ir.md)).
+
+**Decided (Claude, 2026-12-10, D46):** the lowering described on this page, with the bit-field rule
+below (D13); the reasons are in the decision log, [`decisions.md`](decisions.md).
 
 ## Where lowering sits
 
@@ -31,7 +34,7 @@ data layout cannot disagree. Bitty8's 16-bit-`int` target stays available, for E
 | `float`, `double`, `long double` | `f32`, `f64`, `f64` (Darwin) |
 | any pointer | `ptr` |
 | a struct, union or array | a `layout`, used in memory and in signatures only |
-| a bit-field | its storage unit's integer type, with shifts and masks around each access |
+| a bit-field | its storage unit's integer type, with shifts and masks around each access; a store loads the unit, **freezes** it, masks in the new bits and stores it, so a fresh struct's other fields do not turn the stored one to poison (`ir.md § Poison and freeze`) |
 
 ## Storage of locals
 
@@ -143,13 +146,16 @@ graph is reducible. Every other function keeps its regions.
 - **UB found**: a program the interpreter reports for undefined behaviour is a finding about the
   program or about the lowering, and the report names the C location.
 
-## Open
+## Aliasing and bounds
 
-1. Strict aliasing. **Proposed: cmit emits no alias classes at first** (as `-fno-strict-aliasing`).
-   Classes say two accesses *never* alias, so getting one wrong miscompiles silently, and C's
-   effective-type rules have to deal with character-type access, unions, `memcpy`'d objects and
-   aggregates first. The first alias tests are an overlapping `memmove` and a load that must see a
-   store made through a second pointer of another type. Classes come later, behind a flag, once
-   the interpreter can check them.
-2. Whether `-fcheck` also checks pointer arithmetic (`ptr.add.inbounds` → a bounds check), which
-   needs allocation sizes at run time.
+1. Strict aliasing. **Decided (Claude, 2026-12-10, D47): cmit emits no alias classes at first** (as
+   `-fno-strict-aliasing`). Classes say two accesses *never* alias, so getting one wrong miscompiles
+   silently, and C's effective-type rules have to deal with character-type access, unions,
+   `memcpy`'d objects and aggregates first. The first alias tests are an overlapping `memmove` and a
+   load that must see a store made through a second pointer of another type. Classes come later,
+   behind a flag, once the interpreter can check them (an effective-type shadow per byte).
+2. Pointer arithmetic under `-fcheck`. **Decided (Claude, 2026-12-10, D48):** `-fcheck` checks an
+   index only where the bound is in the type the front end already knows (`int a[10]; a[i]` checks
+   `i` against 10 and traps), as UBSan's `-fsanitize=array-bounds` does. Nothing that needs
+   allocation sizes at run time: full bounds checking is the interpreter's job, which checks every
+   access exactly.
