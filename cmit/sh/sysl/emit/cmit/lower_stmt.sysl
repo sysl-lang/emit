@@ -1,0 +1,662 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sh.sysl.parsing.Span
+import sh.sysl.emit.ir as ir
+
+// Functions and statements (`docs/cmit.md` § Control flow). C's structure stays structure: `if` is an
+// `if` region, each loop a `loop` region whose body is a `block 'body` (so a C `continue` is a
+// `break 'body`, which reaches a `for`'s step and a `do`'s test), and a `switch` a `block 'switch`
+// whose plain blocks are its cases. A function holding a `goto` is plain blocks throughout, since a
+// `goto` may enter or leave a loop, which no region allows; its expressions keep their `if` regions,
+// which no jump enters or leaves.
+
+// Whether `s` holds a `goto`.
+private has_goto(s: Stmt) -> bool = s.kind match
+    Goto(_) -> true
+    Compound(items) -> items.iter().any((it) -> it match
+        BStmt(x) -> has_goto(x)
+        BDecl(_) -> false)
+    If(_, y, n) -> has_goto(y) || (n match
+        Some(x) -> has_goto(x)
+        None -> false)
+    Switch(_, b) -> has_goto(b)
+    While(_, b) -> has_goto(b)
+    DoWhile(b, _) -> has_goto(b)
+    For(_, _, _, b) -> has_goto(b)
+    Labeled(_, b) -> has_goto(b)
+    Case(_, b) -> has_goto(b)
+    Default(b) -> has_goto(b)
+    _ -> false
+
+// Whether `s` holds a `case` or `default` label of the `switch` around it (not of one inside it).
+private has_case(s: Stmt) -> bool = s.kind match
+    Case(_, _) -> true
+    Default(_) -> true
+    Compound(items) -> items.iter().any((it) -> it match
+        BStmt(x) -> has_case(x)
+        BDecl(_) -> false)
+    If(_, y, n) -> has_case(y) || (n match
+        Some(x) -> has_case(x)
+        None -> false)
+    While(_, b) -> has_case(b)
+    DoWhile(b, _) -> has_case(b)
+    For(_, _, _, b) -> has_case(b)
+    Labeled(_, b) -> has_case(b)
+    _ -> false
+
+// Whether `s` needs no block of its own after a terminator in a function of plain blocks: a label
+// begins one, and a compound statement leaves it to what it holds.
+private starts_block(s: Stmt) -> bool = s.kind match
+    Case(_, _) -> true
+    Default(_) -> true
+    Labeled(_, _) -> true
+    Compound(_) -> true
+    _ -> false
+
+// The parameters of the function a definition's declarator declares: the function declarator nearest
+// its name.
+private def_params(d: Decl) -> Option[(Buf[Param], bool)] = d.kind match
+    DFunc(inner, ps, _, proto) -> inner.kind match
+        DName(_) -> Some((ps, proto))
+        _ -> def_params(inner)
+    DPointer(_, inner) -> def_params(inner)
+    DArray(inner, _, _, _, _) -> def_params(inner)
+    DName(_) -> None
+
+impl Lowerer
+    // -- functions ------------------------------------------------------------------------------
+
+    // The definition `f`: its parameters stored to slots (a struct parameter is the copy `byval`
+    // hands it), its body, and a return where the end is reached — 0 from `main`, poison from any
+    // other function that returns a value, as C leaves that value unusable (§6.9.1p12).
+    function(*self, f: FuncDef)
+        val name = decl_name(f.decl)
+        val s = self.c.lookup(name) match
+            Some(x) -> x
+            None -> return
+
+        if s.is_inline_definition() then return
+
+        val (ret, variadic) = s.ty.kind match
+            TFunc(r, _, v, _) -> (unqual(r), v)
+            _ -> return
+
+        if variadic
+            self.nyi(f.span, "a variadic function definition")
+            return
+
+        val (params, proto) = def_params(f.decl).unwrap_or((buf(), true))
+
+        if !proto && !params.is_empty()
+            self.nyi(f.span, "an old-style function definition")
+            return
+
+        val fid = self.funcs.get(name).unwrap()
+
+        self.b = ir.builder(self.m, fid)
+
+        val (file, _, _) = self.loc_of(f.span.start)
+
+        self.b.f.file = file
+        self.fname = name
+        self.ret = ret
+        self.locals = map()
+        self.slots = map()
+        self.labels = map()
+        self.flat = has_goto(f.body)
+        self.open = true
+        self.jumps = Jumps(None, None, None, None)
+        self.switch_blocks = None
+        self.sret = NO_VALUE
+
+        var k: u32 = 0
+
+        if is_record(ret)
+            self.sret = self.b.f.param(0)
+            self.b.f.name_value(self.sret, "sret")
+            k = 1
+
+        for p in params
+            val v = self.b.f.param(k)
+            val pname = decl_name(p.decl)
+
+            k += 1
+            self.b.f.name_value(v, pname)
+
+            val idx = self.c.sym_declared(p.decl) match
+                Some(i) -> i
+                None -> continue
+            val pt = self.c.sym(idx).ty
+
+            if is_vla(pt) || is_vm(pt) then self.nyi(p.span, "a variable-length array")
+
+            if is_record(pt)
+                self.locals.put(idx, v)
+                continue
+
+            self.at(p.span.start)
+
+            val slot = self.b.f.slot(self.slot_name(pname), self.size_of(pt), self.align_of(pt))
+
+            self.slots.put(idx, slot)
+            self.store(LV(self.b.addr(slot), pt), v, p.span)
+
+        f.body.kind match
+            Compound(items) ->
+                for it in items
+                    self.block_item(it)
+            _ -> self.stmt(f.body)
+
+        if self.open
+            self.at(f.body.span.end - 1)
+
+            if is_void(ret) || is_record(ret)
+                self.b.ret([])
+            elif name == "main"
+                self.b.ret([self.int_value(ret, 0)])
+            else
+                self.b.ret([self.b.poison(self.value_type(ret, f.span))])
+    end function
+
+    block_item(*self, it: BlockItem) = it match
+        BDecl(d) -> self.local_declaration(d)
+        BStmt(s) -> self.stmt(s)
+
+    // A block-scope declaration: each object a slot, initialized where the declaration is; a `static`
+    // one a global of the function's (`f.x`); an `extern` one the file-scope object it names.
+    local_declaration(*self, d: Declaration)
+        // A declaration nothing reaches still makes its objects, which a `case` label after it may use.
+        if !self.open && self.flat then self.reopen()
+
+        if d.specs.storage == "typedef"
+            for item in d.items
+                self.c.sym_declared(item.decl) match
+                    Some(i) -> if is_vm(self.c.sym(i).ty) then self.nyi(item.decl.span, "a variable-length array")
+                    None -> ()
+
+            return
+
+        for item in d.items
+            val idx = self.c.sym_declared(item.decl) match
+                Some(i) -> i
+                None -> continue
+            val s = self.c.sym(idx)
+
+            if s.kind != SymKind.Object || d.specs.storage == "extern" then continue
+
+            if is_vla(s.ty)
+                self.nyi(item.decl.span, "a variable-length array")
+                continue
+
+            if s.is_static
+                self.define_static(idx, s, item.init, item.decl.span)
+                continue
+
+            val slot = self.b.f.slot(self.slot_name(s.name), self.size_of(s.ty), self.object_align(s))
+
+            self.slots.put(idx, slot)
+
+            if !self.open then continue
+
+            item.init match
+                Some(init) ->
+                    self.at(item.decl.span.start)
+                    self.initialize(self.b.addr(slot), s.ty, init)
+                None -> ()
+    end local_declaration
+
+    // `name`, or `name.k` for the first `k` no slot of the function has: a C name declared again in an
+    // inner block gets a slot of its own.
+    slot_name(self, name: string) -> string
+        var n = name
+        var k = 1
+
+        loop
+            var taken = false
+
+            for s in self.b.f.slots
+                if s.name == n then taken = true
+
+            if !taken then return n
+
+            n = s"${name}.${k}"
+            k += 1
+    end slot_name
+
+    // -- statements -----------------------------------------------------------------------------
+
+    // A fresh block for code after a terminator, which only a label can reach: in a function of plain
+    // blocks.
+    reopen(*self)
+        self.b.at(self.b.new_block([], ""))
+        self.open = true
+
+    stmt(*self, s: Stmt)
+        if !self.open
+            if self.flat
+                if !starts_block(s) then self.reopen()
+            elif self.switch_blocks.is_none() || !has_case(s)
+                // Nothing reaches it.
+                return
+
+        s.kind match
+            Compound(items) ->
+                for it in items
+                    self.block_item(it)
+            ExprStmt(v) -> v match
+                Some(e) -> self.rv(e)
+                None -> ()
+            If(t, y, n) -> if self.flat then self.flat_if(t, y, n, s) else self.if_stmt(t, y, n, s)
+            While(t, body) -> if self.flat then self.flat_loop(None, Some(t), None, body, false, s) else self.loop_stmt(None, Some(t), None, body, "while", s)
+            DoWhile(body, t) -> if self.flat then self.flat_loop(None, Some(t), None, body, true, s) else self.do_stmt(body, t, s)
+            For(init, t, step, body) -> if self.flat then self.flat_loop(Some(init), t, step, body, false, s) else self.loop_stmt(Some(init), t, step, body, "for", s)
+            Switch(v, body) -> self.switch_stmt(v, body, s)
+            Goto(l) ->
+                self.at(s.span.start)
+                self.b.br(self.label_block(l), [])
+                self.open = false
+            Continue -> self.jump(false, s)
+            Break -> self.jump(true, s)
+            Return(v) -> self.return_stmt(v, s)
+            Labeled(l, body) ->
+                if self.flat
+                    val blk = self.label_block(l)
+
+                    self.at(s.span.start)
+
+                    if self.open then self.b.br(blk, [])
+
+                    self.b.at(blk)
+                    self.open = true
+
+                self.stmt(body)
+            Case(_, body) -> self.case_label(s, body)
+            Default(body) -> self.case_label(s, body)
+            _ -> ()
+    end stmt
+
+    // The block of label `l`, made the first time it is named.
+    label_block(*self, l: string) -> ir.BlockId
+        self.labels.get(l) match
+            Some(b) -> return b
+            None -> ()
+
+        val blk = self.b.f.block(self.b.f.body(), [], l)
+
+        self.labels.put(l, blk)
+        blk
+
+    // `break` or `continue`: out of the region, or to the block, the innermost loop or `switch` gave.
+    jump(*self, is_break: bool, s: Stmt)
+        self.at(s.span.start)
+
+        if self.flat
+            val t = if is_break then self.jumps.brk_block else self.jumps.cont_block
+
+            t match
+                Some(blk) -> self.b.br(blk, [])
+                None -> return
+        else
+            val r = if is_break then self.jumps.brk else self.jumps.cont
+
+            r match
+                Some(x) -> self.b.break_to(x, [])
+                None -> return
+
+        self.open = false
+
+    return_stmt(*self, v: Option[Expr], s: Stmt)
+        v match
+            Some(e) ->
+                val x = self.rv(e)
+
+                self.at(s.span.start)
+
+                if is_record(self.ret)
+                    val n = self.b.int(self.m.ptr_bits, i64.wrap(self.size_of(self.ret)))
+
+                    self.b.copy(self.sret, x.v, n, self.align_of(self.ret), true)
+                    self.b.ret([])
+                elif is_void(self.ret) || x.v == NO_VALUE
+                    self.b.ret([])
+                else
+                    self.b.ret([self.conv(x, self.ret, e.span)])
+            None ->
+                self.at(s.span.start)
+                self.b.ret([])
+
+        self.open = false
+    end return_stmt
+
+    // A `case` or `default` label: its block, reached from the `switch` and by falling into it.
+    case_label(*self, s: Stmt, body: Stmt)
+        val blk = self.switch_blocks match
+            Some(sb) -> sb.cases.get(s.kind)
+            None -> None
+
+        blk match
+            Some(x) ->
+                self.at(s.span.start)
+
+                if self.open then self.b.br(x, [])
+
+                self.b.at(x)
+                self.open = true
+            None -> ()
+
+        self.stmt(body)
+
+    // -- structured -----------------------------------------------------------------------------
+
+    // `if (t) y else n` as an `if` region.
+    if_stmt(*self, t: Expr, y: Stmt, n: Option[Stmt], s: Stmt)
+        val c = self.test(t, true)
+
+        self.at(s.span.start)
+
+        val here = self.b.cur
+        val i = self.b.if_op(c, [], n.is_some())
+
+        self.arm(self.b.entry_of(i, 0), y, s)
+
+        n match
+            Some(x) -> self.arm(self.b.entry_of(i, 1), x, s)
+            None -> ()
+
+        self.b.at(here)
+        self.open = true
+    end if_stmt
+
+    // `s` as the region whose entry is `entry`, left by `yield` if its end is reached: the `yield` is
+    // the statement `owner`'s, the `if` or the loop the region belongs to.
+    arm(*self, entry: ir.BlockId, s: Stmt, owner: Stmt)
+        self.b.at(entry)
+        self.open = true
+        self.stmt(s)
+
+        if self.open
+            self.at(owner.span.start)
+            self.b.yields([])
+
+    // `while (t) body` or `for (init; t; step) body`: `loop 'L { test; if !t break 'L; block 'body;
+    // step; continue 'L }`.
+    loop_stmt(*self, init: Option[ForInit], t: Option[Expr], step: Option[Expr], body: Stmt, label: string, s: Stmt)
+        init match
+            Some(InitExpr(e)) -> self.rv(e)
+            Some(InitDecl(d)) -> self.local_declaration(d)
+            _ -> ()
+
+        self.at(s.span.start)
+
+        val here = self.b.cur
+        val lp = self.b.loop_op(label, [], [])
+        val lr = self.b.region_of(lp, 0)
+
+        self.b.at(self.b.entry_of(lp, 0))
+        self.open = true
+
+        t match
+            Some(e) ->
+                val stop = self.test(e, false)
+
+                self.at(s.span.start)
+
+                val blk = self.b.cur
+                val i = self.b.if_op(stop, [], false)
+
+                self.b.at(self.b.entry_of(i, 0))
+                self.b.break_to(lr, [])
+                self.b.at(blk)
+            None -> ()
+
+        self.body(body, lr, s)
+
+        step match
+            Some(e) -> self.rv(e)
+            None -> ()
+
+        self.at(s.span.start)
+        self.b.continue_to(lr, [])
+        self.b.at(here)
+        self.open = true
+    end loop_stmt
+
+    // A loop's body as `block 'body`, with `break` leaving the loop `lr` and `continue` the body.
+    body(*self, body: Stmt, lr: ir.RegionId, s: Stmt)
+        self.at(s.span.start)
+
+        val blk = self.b.cur
+        val bo = self.b.block_op("body", [])
+        val br = self.b.region_of(bo, 0)
+        val saved = self.jumps
+
+        self.jumps = Jumps(Some(lr), Some(br), None, None)
+        self.arm(self.b.entry_of(bo, 0), body, s)
+        self.jumps = saved
+        self.b.at(blk)
+        self.open = true
+    end body
+
+    // `do body while (t);`: `loop 'L { block 'body; if t continue 'L; break 'L }`.
+    do_stmt(*self, body: Stmt, t: Expr, s: Stmt)
+        self.at(s.span.start)
+
+        val here = self.b.cur
+        val lp = self.b.loop_op("do", [], [])
+        val lr = self.b.region_of(lp, 0)
+
+        self.b.at(self.b.entry_of(lp, 0))
+        self.body(body, lr, s)
+
+        val go = self.test(t, true)
+
+        self.at(s.span.start)
+
+        val blk = self.b.cur
+        val i = self.b.if_op(go, [], false)
+
+        self.b.at(self.b.entry_of(i, 0))
+        self.b.continue_to(lr, [])
+        self.b.at(blk)
+        self.b.break_to(lr, [])
+        self.b.at(here)
+        self.open = true
+    end do_stmt
+
+    // `switch (v) body`: the controlling value promoted, a `switch` to a block per label, `break` out
+    // of the `block 'switch` holding them (a function of plain blocks has no region: its `switch` is a
+    // terminator like any other, and `break` goes to the block after it).
+    switch_stmt(*self, v: Expr, body: Stmt, s: Stmt)
+        val x = self.promoted(self.rv(v), v.span)
+
+        self.at(s.span.start)
+
+        val here = self.b.cur
+        var region: Option[ir.RegionId] = None
+
+        if !self.flat
+            val bo = self.b.block_op("switch", [])
+
+            region = Some(self.b.region_of(bo, 0))
+            self.b.at(self.b.entry_of(bo, 0))
+
+        val entry = self.b.cur
+        var labels: Buf[Stmt] = buf()
+
+        self.case_labels(body, &labels)
+
+        var sb = SwitchBlocks(map())
+        var cases: Buf[(i64, ir.BlockId, []const ir.ValueId)] = buf()
+        var default: Option[ir.BlockId] = None
+
+        for l in labels
+            val blk = self.b.new_block([], "")
+
+            sb.cases.put(l.kind, blk)
+
+            l.kind match
+                Case(e, _) -> cases.push((self.value_of(e).unwrap_or(0), blk, []))
+                _ -> default = Some(blk)
+
+        val exit = if self.flat then Some(self.b.new_block([], "")) else None
+        val other = default match
+            Some(d) -> d
+            None -> exit match
+                Some(e) -> e
+                None -> self.b.new_block([], "")
+
+        self.b.at(entry)
+        self.at(s.span.start)
+        self.b.switch(x.v, other, [], cases.view())
+        self.open = false
+
+        val saved = self.jumps
+        val saved_blocks = self.switch_blocks
+
+        self.jumps = Jumps(region, saved.cont, exit, saved.cont_block)
+        self.switch_blocks = Some(sb)
+        self.stmt(body)
+        self.at(s.span.start)
+
+        region match
+            Some(r) ->
+                if self.open then self.b.break_to(r, [])
+
+                if default.is_none()
+                    self.b.at(other)
+                    self.b.break_to(r, [])
+
+                self.b.at(here)
+            None ->
+                if self.open then self.b.br(exit.unwrap(), [])
+
+                self.b.at(exit.unwrap())
+
+        self.jumps = saved
+        self.switch_blocks = saved_blocks
+        self.open = true
+    end switch_stmt
+
+    // The `case` and `default` labels of the `switch` whose body is `s`, in order. In structured code
+    // one inside a nested statement (Duff's device) would jump into its region, so it is refused.
+    case_labels(*self, s: Stmt, out: *Buf[Stmt])
+        s.kind match
+            Case(_, b) ->
+                out.push(s)
+                self.case_labels(b, out)
+            Default(b) ->
+                out.push(s)
+                self.case_labels(b, out)
+            Compound(items) ->
+                for it in items
+                    it match
+                        BStmt(x) -> self.case_labels(x, out)
+                        BDecl(_) -> ()
+            Labeled(_, b) -> self.case_labels(b, out)
+            Switch(_, _) -> ()
+            _ ->
+                if has_case(s)
+                    if self.flat then self.nested_cases(s, out) else self.nyi(s.span, "a case label inside a nested statement")
+    end case_labels
+
+    // Every label of the enclosing `switch` inside `s`, for a function of plain blocks.
+    nested_cases(*self, s: Stmt, out: *Buf[Stmt])
+        s.kind match
+            If(_, y, n) ->
+                self.case_labels(y, out)
+
+                n match
+                    Some(x) -> self.case_labels(x, out)
+                    None -> ()
+            While(_, b) -> self.case_labels(b, out)
+            DoWhile(b, _) -> self.case_labels(b, out)
+            For(_, _, _, b) -> self.case_labels(b, out)
+            _ -> ()
+
+    // -- plain blocks ---------------------------------------------------------------------------
+
+    flat_if(*self, t: Expr, y: Stmt, n: Option[Stmt], s: Stmt)
+        val c = self.test(t, true)
+        val yes = self.b.new_block([], "")
+        val no = if n.is_some() then self.b.new_block([], "") else NO_BLOCK
+        val join = self.b.new_block([], "")
+
+        self.at(s.span.start)
+        self.b.br_if(c, yes, [], if n.is_some() then no else join, [])
+        self.b.at(yes)
+        self.open = true
+        self.stmt(y)
+        self.at(s.span.start)
+
+        if self.open then self.b.br(join, [])
+
+        n match
+            Some(x) ->
+                self.b.at(no)
+                self.open = true
+                self.stmt(x)
+                self.at(s.span.start)
+
+                if self.open then self.b.br(join, [])
+            None -> ()
+
+        self.b.at(join)
+        self.open = true
+    end flat_if
+
+    // A loop of plain blocks: the test's block, the body's, the step's, and the block after.
+    flat_loop(*self, init: Option[ForInit], t: Option[Expr], step: Option[Expr], body: Stmt, test_last: bool, s: Stmt)
+        init match
+            Some(InitExpr(e)) -> self.rv(e)
+            Some(InitDecl(d)) -> self.local_declaration(d)
+            _ -> ()
+
+        val head = self.b.new_block([], "")
+        val main = self.b.new_block([], "")
+        val next = self.b.new_block([], "")
+        val exit = self.b.new_block([], "")
+
+        self.at(s.span.start)
+        self.b.br(if test_last then main else head, [])
+
+        // The test.
+        self.b.at(head)
+        self.open = true
+
+        t match
+            Some(e) ->
+                val c = self.test(e, true)
+
+                self.at(s.span.start)
+                self.b.br_if(c, main, [], exit, [])
+            None -> self.b.br(main, [])
+
+        // The body.
+        val saved = self.jumps
+
+        self.jumps = Jumps(None, None, Some(exit), Some(next))
+        self.b.at(main)
+        self.open = true
+        self.stmt(body)
+        self.jumps = saved
+        self.at(s.span.start)
+
+        if self.open then self.b.br(next, [])
+
+        // The step, then the test again.
+        self.b.at(next)
+
+        step match
+            Some(e) -> self.rv(e)
+            None -> ()
+
+        self.at(s.span.start)
+        self.b.br(head, [])
+        self.b.at(exit)
+        self.open = true
+    end flat_loop
+end Lowerer
+
+private val NO_BLOCK = ir.BlockId(0xffffffff)

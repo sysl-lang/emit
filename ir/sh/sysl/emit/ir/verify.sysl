@@ -11,6 +11,8 @@ verify_module(m: &Module) -> Buf[VerifyError]
     var out: Buf[VerifyError] = buf()
 
     verify_types(m, out)
+    verify_layouts(m, out)
+    verify_sigs(m, out)
     verify_globals(m, out)
 
     for fi in 0..<m.funcs.len()
@@ -107,15 +109,106 @@ private verify_types(m: &Module, out: Buf[VerifyError])
                 if m.type_at(e) is TVec(_, _) then module_error(out, "a vector's lanes are vectors")
             _ -> ()
 
-// Alignments are powers of two, and an initialiser is of its global's type.
+// Alignments are powers of two, and an initialiser is of its global's type: a constant of a value
+// type, or pieces that fit inside a layout, in order and apart.
 private verify_globals(m: &Module, out: Buf[VerifyError])
     for g in m.globals
         if !is_pow2(u64(g.align)) then module_error(out, s"`@${g.name}`: alignment ${g.align} is not a power of two")
 
-        if g.init is Some(c)
-            val ct = const_type(m.const_at(c))
+        g.layout match
+            Some(l) -> if l.ix() >= m.layouts.len() then module_error(out, s"`@${g.name}`: layout ${u32(l)} does not exist")
+            None -> ()
 
-            if ct != g.ty then module_error(out, s"`@${g.name}`: the initialiser is `${type_text(m, ct)}`, the global `${type_text(m, g.ty)}`")
+        g.init match
+            Some(c) ->
+                val ct = const_type(m.const_at(c))
+
+                if g.layout.is_some()
+                    module_error(out, s"`@${g.name}`: a layout global is initialised by pieces, not `${const_text(m, c)}`")
+                elif ct != g.ty
+                    module_error(out, s"`@${g.name}`: the initialiser is `${type_text(m, ct)}`, the global `${type_text(m, g.ty)}`")
+            None -> ()
+
+        g.pieces match
+            Some(ps) ->
+                if g.layout.is_none()
+                    module_error(out, s"`@${g.name}`: an `${type_text(m, g.ty)}` global is initialised by a constant, not pieces")
+                else
+                    val size = m.elem_size(g.object())
+                    var end: u64 = 0
+
+                    for k in 0..<ps.len()
+                        val p = ps[k]
+                        val n = p.value match
+                            PvConst(c) -> m.store_size(const_type(m.const_at(c)))
+                            PvBytes(bs) -> u64(bs.len())
+
+                        if k > 0 && p.offset < end then module_error(out, s"`@${g.name}`: piece ${k} at ${p.offset} overlaps or precedes the one before")
+
+                        if p.offset > size || n > size - p.offset
+                            module_error(out, s"`@${g.name}`: piece ${k} takes bytes ${p.offset} to ${p.offset + n}, past the layout's ${size}")
+
+                        end = p.offset + n
+            None -> ()
+
+// Each layout's alignment is a power of two its size is a multiple of, every field and element is a
+// type or an earlier layout, and every field ends inside the layout; an array is its elements.
+private verify_layouts(m: &Module, out: Buf[VerifyError])
+    for k in 0..<m.layouts.len()
+        val l = m.layouts[k]
+        val who = s"`%${l.name}`"
+        val earlier = (e: LElem) -> e match
+            LeLayout(x) -> x.ix() < k
+            LeType(_) -> true
+
+        if !is_pow2(u64(l.align))
+            module_error(out, s"${who}: alignment ${l.align} is not a power of two")
+        elif l.size % u64(l.align) != 0
+            module_error(out, s"${who}: size ${l.size} is not a multiple of its alignment ${l.align}")
+
+        l.shape match
+            ShStruct(fs) ->
+                for f in fs
+                    if !earlier(f.elem)
+                        module_error(out, s"${who}: a field is a layout not defined before it")
+                    elif f.offset > l.size || m.elem_size(f.elem) > l.size - f.offset
+                        module_error(out, s"${who}: the field at ${f.offset} ends past its size ${l.size}")
+            ShArray(n, e) ->
+                if !earlier(e)
+                    module_error(out, s"${who}: its element is a layout not defined before it")
+                elif m.elem_size(e) != 0 && n > l.size / m.elem_size(e)
+                    module_error(out, s"${who}: ${n} elements of ${m.elem_size(e)} bytes do not fit its size ${l.size}")
+
+// Each signature's attributes: `sext` and `zext` on integers alone, `byval` on a parameter and
+// `sret` on the first, each naming a layout, and a signature with `sret` returns no values.
+private verify_sigs(m: &Module, out: Buf[VerifyError])
+    for k in 0..<m.sigs.len()
+        val s = m.sigs[k]
+        val who = s"signature ${k}"
+
+        for i in 0..<s.attrs.len()
+            sig_attr(m, out, who, s.params[i], s.attrs[i], i, false)
+
+        for i in 0..<s.rattrs.len()
+            sig_attr(m, out, who, s.results[i], s.rattrs[i], i, true)
+
+        if s.sret().is_some() && !s.results.is_empty() then module_error(out, s"${who}: returns through `sret` and returns values too")
+
+private sig_attr(m: &Module, out: Buf[VerifyError], who: string, t: TypeId, a: PAttr, i: usize, result: bool)
+    val what = if result then s"result ${i}" else s"parameter ${i}"
+
+    a match
+        PaNone -> ()
+        PaSext -> if m.int_bits(t) == 0 then module_error(out, s"${who}: ${what} is `${type_text(m, t)}`, and only an integer is `sext`")
+        PaZext -> if m.int_bits(t) == 0 then module_error(out, s"${who}: ${what} is `${type_text(m, t)}`, and only an integer is `zext`")
+        PaByval(l) ->
+            if result then module_error(out, s"${who}: ${what} is `byval`, which only a parameter is")
+            elif l.ix() >= m.layouts.len() then module_error(out, s"${who}: ${what} names layout ${u32(l)}, which does not exist")
+            elif !(m.type_at(t) is TPtr(_)) then module_error(out, s"${who}: ${what} is `byval` and passes `${type_text(m, t)}`, not a `ptr`")
+        PaSret(l) ->
+            if result || i != 0 then module_error(out, s"${who}: ${what} is `sret`, which only the first parameter is")
+            elif l.ix() >= m.layouts.len() then module_error(out, s"${who}: ${what} names layout ${u32(l)}, which does not exist")
+            elif !(m.type_at(t) is TPtr(_)) then module_error(out, s"${who}: ${what} is `sret` and passes `${type_text(m, t)}`, not a `ptr`")
 
 
 // The function, signature, type or slot `op` names that does not exist, said, or "".

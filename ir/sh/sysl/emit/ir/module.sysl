@@ -45,11 +45,29 @@ conv_name(c: Conv) -> string = c match
     CvCold -> "cold"
     CvPreserveAll -> "preserve_all"
 
+// A signature in C terms (`docs/ir.md § Calls`). `params` are the types the call passes: a `byval`
+// parameter is a `ptr`, and a struct result is a first `ptr` parameter marked `sret`, with no result.
+// `attrs` holds each parameter's attribute and `rattrs` each result's, both empty when every one is
+// `PaNone`, so equal signatures are one.
 struct Sig derives Eq, Hash
     params: Buf[TypeId]
     results: Buf[TypeId]
     variadic: bool
     cc: Conv
+    attrs: Buf[PAttr] = buf()
+    rattrs: Buf[PAttr] = buf()
+
+    // Parameter `i`'s attribute.
+    attr(self, i: usize) -> PAttr = if i < self.attrs.len() then self.attrs[i] else PaNone
+
+    // Result `i`'s attribute.
+    rattr(self, i: usize) -> PAttr = if i < self.rattrs.len() then self.rattrs[i] else PaNone
+
+    // The layout of the struct it returns through its first parameter, if it does.
+    sret(self) -> Option[LayoutId] = self.attr(0) match
+        PaSret(l) -> Some(l)
+        _ -> None
+end Sig
 
 enum Linkage derives Hash
     LkInternal
@@ -65,12 +83,26 @@ linkage_name(l: Linkage) -> string = l match
 
 struct Global
     name: string
+    // Its value type; for a layout global `i8`, which nothing reads.
     ty: TypeId
-    // Absent for a global defined elsewhere.
+    // Its constant; absent for a layout global and for a global defined elsewhere.
     init: Option[ConstId]
     align: u32
     constant: bool
     linkage: Linkage
+    // A layout global: its layout, and, when it is defined here, its initialiser as pieces in ascending
+    // order, every byte no piece gives zero.
+    layout: Option[LayoutId] = None
+    pieces: Option[Buf[Piece]] = None
+
+    // Defined elsewhere: no constant and no pieces.
+    is_extern(self) -> bool = self.init.is_none() && self.pieces.is_none()
+
+    // What it holds: its value type or its layout.
+    object(self) -> LElem = self.layout match
+        Some(l) -> LeLayout(l)
+        None -> LeType(self.ty)
+end Global
 
 struct Module
     // The target's pointer width in bits: the type `ptr.addr` and `ptr.expose` give.
@@ -81,6 +113,7 @@ struct Module
     const_ids: Map[Const, ConstId]
     sigs: Buf[Sig]
     sig_ids: Map[Sig, SigId]
+    layouts: Buf[Layout]
     globals: Buf[Global]
     funcs: Buf[&Function]
     // The source files locations name, by index.
@@ -129,14 +162,20 @@ struct Module
     // The address of `s` plus `offset`, a `ptr`.
     address(*self, s: Sym, offset: i64) -> ConstId = self.constant(CAddr(self.ptr(), s, offset))
 
-    sig(*self, params: []const TypeId, results: []const TypeId, variadic: bool, cc: Conv) -> SigId
+    sig(*self, params: []const TypeId, results: []const TypeId, variadic: bool, cc: Conv) -> SigId =
+        self.sig_with(params, [], results, [], variadic, cc)
+
+    // The same with each parameter's attribute (`attrs`, one per parameter or none) and each result's
+    // (`rattrs`, likewise).
+    sig_with(*self, params: []const TypeId, attrs: []const PAttr, results: []const TypeId, rattrs: []const PAttr, variadic: bool,
+            cc: Conv) -> SigId
         var ps: Buf[TypeId] = buf()
         var rs: Buf[TypeId] = buf()
 
         ps.extend(params)
         rs.extend(results)
 
-        val s = Sig(ps, rs, variadic, cc)
+        val s = Sig(ps, rs, variadic, cc, attrs_of(attrs), attrs_of(rattrs))
 
         self.sig_ids.get(s) match
             Some(id) -> id
@@ -146,9 +185,34 @@ struct Module
                 self.sigs.push(s)
                 self.sig_ids.put(s, id)
                 id
-    end sig
+    end sig_with
 
     sig_at(self, id: SigId) -> Sig = self.sigs[id.ix()]
+
+    layout(*self, l: Layout) -> LayoutId
+        val id = LayoutId(u32(self.layouts.len()))
+
+        self.layouts.push(l)
+        id
+
+    layout_at(self, id: LayoutId) -> Layout = self.layouts[id.ix()]
+
+    // A global holding layout `l`, initialised by `pieces` unless it is defined elsewhere.
+    layout_global(*self, name: string, l: LayoutId, pieces: Option[Buf[Piece]], align: u32, constant: bool, linkage: Linkage) -> GlobalId =
+        self.global(Global(name, self.int(8), None, align, constant, linkage, Some(l), pieces))
+
+    // The bytes a value of type `t` takes in memory: an integer's bits rounded up to whole bytes, a
+    // pointer's the target's, a vector's its lanes'.
+    store_size(self, t: TypeId) -> u64 = self.type_at(t) match
+        TInt(n) -> (u64(n) + 7) / 8
+        TFloat(f) -> u64(float_bits(f)) / 8
+        TPtr(_) -> u64(self.ptr_bits) / 8
+        TVec(n, e) -> u64(n) * self.store_size(e)
+
+    // The bytes `e` takes: a type's store size, a layout's size.
+    elem_size(self, e: LElem) -> u64 = e match
+        LeType(t) -> self.store_size(t)
+        LeLayout(l) -> if l.ix() < self.layouts.len() then self.layouts[l.ix()].size else 0
 
     global(*self, g: Global) -> GlobalId
         val id = GlobalId(u32(self.globals.len()))
@@ -189,8 +253,23 @@ struct Module
         _ -> false
 end Module
 
+// A global of value type `ty`, initialised by the constant `init` unless it is defined elsewhere.
+scalar_global(name: string, ty: TypeId, init: Option[ConstId], align: u32, constant: bool, linkage: Linkage) -> Global =
+    Global(name, ty, init, align, constant, linkage)
+
 // A module for a target whose pointers are `ptr_bits` wide.
-new_module(ptr_bits: u32) -> &Module = Module(ptr_bits, buf(), map(), buf(), map(), buf(), map(), buf(), buf(), buf())
+new_module(ptr_bits: u32) -> &Module = Module(ptr_bits, buf(), map(), buf(), map(), buf(), map(), buf(), buf(), buf(), buf())
+
+// `xs`, or nothing when every one is `PaNone`.
+private attrs_of(xs: []const PAttr) -> Buf[PAttr]
+    var out: Buf[PAttr] = buf()
+
+    for a in xs
+        if a != PaNone
+            out.extend(xs)
+            break
+
+    out
 
 // `v` as the words of a `bits`-wide integer: sign-extended across the words, then cut to the width.
 int_words(bits: u32, v: i64) -> Buf[u64]

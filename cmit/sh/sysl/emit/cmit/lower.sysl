@@ -1,0 +1,452 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sh.sysl.parsing.{Report, Span, error, report}
+import sysl.text.str_builder
+import sh.sysl.emit.ir as ir
+
+// Lowering: a checked translation unit becomes an EMIT IR module (`docs/cmit.md`).
+//
+// **Lowering reads what the checker decided and states the C abstract machine directly.** Every
+// local lives in a stack slot and every use of it is a load or a store; C's undefined behaviour is
+// the IR's poison, or a trap at the C location under `-fcheck`; C's structure stays structure
+// (`if`, `loop` and `block` regions), except in a function holding a `goto`, whose statements are
+// plain blocks. Every layout states its offsets, size and alignment, taken from the checker's
+// tables. What cmit cannot lower yet is refused by name, at its place, with
+// `cmit cannot lower <what> yet`.
+
+// What changes how a program is lowered.
+struct LowerOptions
+    // `-fcheck`: every arithmetic undefined behaviour traps at its C location.
+    check: bool = false
+    // `-fwrapv`: signed `+ - *` and negation wrap.
+    wrapv: bool = false
+end LowerOptions
+
+// The module lowering made, and every diagnostic: the parser's, the checker's and lowering's own. A
+// module is only made from a unit that checked cleanly, and it is only good when `ok`.
+struct Lowered
+    m: &ir.Module
+    report: Report
+    checked: Checked
+
+    ok(self) -> bool = !self.report.has_errors()
+
+    rendered(self) -> string = self.report.render_in(self.checked.parsed.sources.set)
+
+    // Each diagnostic as `file:line:col: message`, one a line.
+    diagnostics(self) -> string
+        var b = str_builder()
+
+        for i in 0..<self.report.len()
+            if i > 0 then b.push("\n")
+
+            b.push(s"${self.checked.parsed.sources.where(self.report.at(i).span.start)}: ${self.report.at(i).message}")
+
+        b.finish()
+    end diagnostics
+end Lowered
+
+// `c` lowered with `opts`. A unit with an error before lowering gets no functions.
+lower(c: Checked, opts: LowerOptions = LowerOptions()) -> Lowered
+    val t = c.checker.tables.target
+    val m = ir.new_module(u32(t.ptr_size * 8))
+    var r = c.report()
+
+    if r.has_errors() then return Lowered(m, r, c)
+
+    var l = new_lowerer(c, m, opts)
+
+    l.unit()
+    r.absorb(l.report)
+    Lowered(m, r, c)
+end lower
+
+// `text`, read as the file `name`, checked and lowered.
+lower_text(name: string, text: string, opts: LowerOptions = LowerOptions(), target: Target = default_target()) -> Lowered =
+    lower(check_text(name, text, target), opts)
+
+// -- the lowerer ----------------------------------------------------------------------------------
+
+// A value as an expression gives it: the IR value and its C type, after lvalue conversion (arrays
+// and functions are pointers by then; a bit-field read has its promoted type). A struct or union is
+// the address of its bytes. `void` has no value (`NO_VALUE`).
+struct V
+    v: ir.ValueId
+    ty: CType
+
+val NO_VALUE = ir.ValueId(0xffffffff)
+
+// An lvalue: where its object is, its type, and for a bit-field the bytes holding it.
+struct LV
+    addr: ir.ValueId
+    ty: CType
+    // A bit-field: `addr` is the first byte holding a bit of it; `bytes` of them are accessed, the field
+    // `shift` bits up from the first, `width` bits wide.
+    bf: Option[BitField] = None
+
+struct BitField
+    bytes: u64
+    shift: u64
+    width: u64
+
+// Where a C `break` and `continue` go: the region each leaves, or, in a function of plain blocks, the
+// block each branches to.
+struct Jumps
+    brk: Option[ir.RegionId]
+    cont: Option[ir.RegionId]
+    brk_block: Option[ir.BlockId]
+    cont_block: Option[ir.BlockId]
+
+// The `switch` being lowered: the block for each case label and for `default`, by the label's
+// statement.
+struct SwitchBlocks
+    cases: Map[&StmtKind, ir.BlockId]
+
+struct Lowerer
+    c: Checked
+    m: &ir.Module
+    opts: LowerOptions
+    report: Report
+    tables: TypeTables
+    t: Target
+    // The IR function of each name, and the IR global of each file-scope object's name.
+    funcs: Map[string, ir.FuncId]
+    globals: Map[string, ir.GlobalId]
+    // Each block-scope static object's global, by symbol.
+    statics: Map[usize, ir.GlobalId]
+    // The global each distinct string literal is, by its bytes.
+    strings: Map[string, ir.GlobalId]
+    // The layout of each record, by its index, and of each array, by its name.
+    record_layouts: Map[usize, ir.LayoutId]
+    array_layouts: Map[string, ir.LayoutId]
+    // The function being lowered: its builder, its C return type, each local's slot by symbol and each
+    // struct parameter's address, its `sret` destination, whether its statements are plain blocks, its
+    // labels' blocks.
+    b: ir.Builder
+    fname: string
+    ret: CType
+    slots: Map[usize, ir.SlotId]
+    locals: Map[usize, ir.ValueId]
+    sret: ir.ValueId
+    flat: bool
+    labels: Map[string, ir.BlockId]
+    // Whether the current block can still take operations: false after a terminator.
+    open: bool
+    jumps: Jumps
+    switch_blocks: Option[SwitchBlocks]
+end Lowerer
+
+// Until its first function, the lowerer's builder writes to a function no module holds.
+new_lowerer(c: Checked, m: &ir.Module, opts: LowerOptions) -> Lowerer
+    val idle = ir.new_function("", m.sig([], [], false, ir.CvC), ir.LkInternal, [])
+
+    Lowerer(c, m, opts, report(), c.checker.tables, c.checker.tables.target, map(), map(), map(), map(), map(), map(),
+        ir.Builder(m, idle, idle.entry(), ir.NOWHERE), "", t_void(), map(), map(), NO_VALUE, false, map(), false,
+        Jumps(None, None, None, None), None)
+
+impl Lowerer
+    // -- diagnostics and locations --------------------------------------------------------------
+
+    // Refuses `what` at `at`: `cmit cannot lower <what> yet`.
+    // Said once for each place.
+    nyi(*self, at: Span, what: string)
+        val message = s"cmit cannot lower ${what} yet"
+
+        for i in 0..<self.report.len()
+            if self.report.at(i).span.start == at.start && self.report.at(i).message == message then return
+
+        self.report.add(error(at, message))
+    end nyi
+
+    // The IR location of `offset`: the file, line and column the checker presumes there.
+    loc_of(self, offset: usize) -> (u32, u32, u32)
+        val set = self.c.parsed.sources.set
+
+        set.presumed(offset) match
+            Some(p) -> (self.m.file(p.name), u32(p.line), u32(p.col))
+            None -> (0, 0, 0)
+
+    // The following operations come from `offset`.
+    at(*self, offset: usize)
+        val (f, line, col) = self.loc_of(offset)
+
+        self.b.locate_in(f, line, col)
+
+    // Where the operator `op` is written after `from` (the end of its left operand), skipping white
+    // space, comments and closing parentheses; `fallback` — the right operand's start — when it is not
+    // found there, as inside a macro's expansion. The operator's place is where a trap reports, as
+    // clang's does.
+    op_at(self, from: usize, op: string, fallback: usize) -> usize
+        val set = self.c.parsed.sources.set
+        val fi = set.index_of(from) match
+            Some(i) -> i
+            None -> return fallback
+        val f = self.c.parsed.sources.files[fi]
+        val text = f.text.bytes
+        var i = from - f.base
+
+        while i < text.len
+            val ch = text[i]
+
+            if ch == u8(' ') || ch == u8('\t') || ch == u8('\n') || ch == u8('\r') || ch == u8(')') || ch == u8('\\')
+                i += 1
+            elif ch == u8('/') && i + 1 < text.len && text[i + 1] == u8('*')
+                i += 2
+
+                while i + 1 < text.len && !(text[i] == u8('*') && text[i + 1] == u8('/'))
+                    i += 1
+
+                i += 2
+            elif ch == u8('/') && i + 1 < text.len && text[i + 1] == u8('/')
+                while i < text.len && text[i] != u8('\n')
+                    i += 1
+            else
+                break
+
+        if i + op.len <= text.len && f.text[i..<i + op.len] == op then f.base + i else fallback
+    end op_at
+
+    // -- types ----------------------------------------------------------------------------------
+
+    signed(self, t: CType) -> bool = self.t.signed(self.tables.int_kind(t))
+
+    // The IR type of a scalar value of C type `t`: an integer of its width (`_Bool` is `i1`), or `ptr`.
+    // A floating type is refused, as `poison`'s `i32` stands in.
+    value_type(*self, t: CType, at: Span) -> ir.TypeId = t.kind match
+        TInt(Bool) -> self.m.int(1)
+        TInt(k) -> self.m.int(u32(self.t.size(k) * 8))
+        TEnum(_) -> self.m.int(u32(self.t.int_size * 8))
+        TPtr(_) -> self.m.ptr()
+        TFloat(_) ->
+            self.nyi(at, "floating point")
+            self.m.int(32)
+        _ -> self.m.ptr()
+
+    // The IR type a scalar of C type `t` has in memory: a `_Bool` is a byte.
+    mem_type(*self, t: CType, at: Span) -> ir.TypeId = if t.kind is TInt(Bool) then self.m.int(8) else self.value_type(t, at)
+
+    size_of(self, t: CType) -> u64 = self.tables.size_of(t).unwrap_or(0)
+
+    align_of(self, t: CType) -> u32 = u32(self.tables.align_of(t))
+
+    // Whether values of `t` live only in memory: a struct, a union or an array.
+    is_aggregate(self, t: CType) -> bool = is_record(t) || is_array(t)
+
+    // What a field, an element or a global of C type `t` is in a layout.
+    elem_of(*self, t: CType, at: Span) -> ir.LElem
+        if is_record(t) || is_array(t) then return ir.LeLayout(self.layout_of(t, at))
+
+        ir.LeType(self.mem_type(t, at))
+
+    // The layout of the struct, union or array `t`, made once. A record's fields are its members at
+    // their offsets — a union's all at 0 — with each byte bit-fields occupy as an `i8` of its own, so
+    // the layout says where every byte with a value is. An array is its elements.
+    layout_of(*self, t: CType, at: Span) -> ir.LayoutId
+        t.kind match
+            TRecord(id) ->
+                self.record_layouts.get(id) match
+                    Some(l) -> return l
+                    None -> ()
+
+                val r = self.tables.records[id]
+                var fields: Buf[ir.Field] = buf()
+                var bit_bytes: Map[u64, bool] = map()
+
+                for mb in r.members
+                    mb.width match
+                        Some(w) ->
+                            if w > 0 && mb.name != ""
+                                var k = mb.bit / 8
+
+                                while k * 8 < mb.bit + w
+                                    if bit_bytes.get(k) is None
+                                        bit_bytes.put(k, true)
+                                        fields.push(ir.Field(ir.LeType(self.m.int(8)), k))
+
+                                    k += 1
+                        None -> fields.push(ir.Field(self.elem_of(mb.ty, at), mb.offset))
+
+                val name = self.fresh_layout_name(s"${if r.is_union then "union" else "struct"}.${if r.tag == "" then "anon" else r.tag}")
+                val l = self.m.layout(ir.Layout(name, ir.ShStruct(sorted_fields(fields)), r.size, u32(r.align)))
+
+                self.record_layouts.put(id, l)
+                l
+            TArray(of, n, _) ->
+                val key = self.array_name(t)
+
+                self.array_layouts.get(key) match
+                    Some(l) -> return l
+                    None -> ()
+
+                val e = self.elem_of(of, at)
+                val l = self.m.layout(ir.Layout(key, ir.ShArray(n.unwrap_or(0), e), self.size_of(t), self.align_of(t)))
+
+                self.array_layouts.put(key, l)
+                l
+            _ -> ir.LayoutId(0)
+    end layout_of
+
+    // `a4.i32`, `a2.a3.i8`, `a3.struct.pair`: an array layout's name, from its count and element.
+    array_name(*self, t: CType) -> string = t.kind match
+        TArray(of, n, _) -> s"a${n.unwrap_or(0)}.${self.array_name(of)}"
+        TRecord(_) -> self.m.layouts[self.layout_of(t, Span(0, 0)).ix()].name
+        TInt(Bool) -> "i8"
+        _ -> ir.type_text(self.m, self.value_type(t, Span(0, 0)))
+
+    // `stem`, or `stem.k` for the first `k` no layout has.
+    fresh_layout_name(self, stem: string) -> string
+        var name = stem
+        var k = 1
+
+        loop
+            var taken = false
+
+            for l in self.m.layouts
+                if l.name == name then taken = true
+
+            if !taken then return name
+
+            name = s"${stem}.${k}"
+            k += 1
+    end fresh_layout_name
+
+    // -- signatures -----------------------------------------------------------------------------
+
+    // A parameter or result of C type `t`: its IR type and how it travels — an integer narrower than
+    // `int` says how it widens (as its promotion would), a struct or union goes `byval` (or, as the
+    // result, `sret`).
+    param_of(*self, t: CType, at: Span, result: bool) -> (ir.TypeId, ir.PAttr)
+        if is_record(t)
+            val l = self.layout_of(t, at)
+
+            return (self.m.ptr(), if result then ir.PaSret(l) else ir.PaByval(l))
+
+        val ty = self.value_type(t, at)
+
+        if is_integer(t)
+            val bits = self.m.int_bits(ty)
+
+            if u64(bits) < self.t.int_size * 8 then return (ty, if self.signed(t) then ir.PaSext else ir.PaZext)
+
+        (ty, ir.PaNone)
+    end param_of
+
+    // The IR signature of the C function type `ft`: its parameters, then, for a struct result, an
+    // `sret` destination first.
+    sig_of(*self, ft: CType, at: Span) -> ir.SigId = ft.kind match
+        TFunc(ret, params, v, _) -> self.sig_parts(unqual(ret), params, v, at)
+        _ -> self.sig_parts(t_void(), buf(), false, at)
+
+    // The signature of a function returning `ret` that takes `params`.
+    sig_parts(*self, ret: CType, params: Buf[CType], variadic: bool, at: Span) -> ir.SigId
+        var ps: Buf[ir.TypeId] = buf()
+        var pa: Buf[ir.PAttr] = buf()
+        var rs: Buf[ir.TypeId] = buf()
+        var ra: Buf[ir.PAttr] = buf()
+
+        if is_record(ret)
+            val (t, a) = self.param_of(ret, at, true)
+
+            ps.push(t)
+            pa.push(a)
+        elif !is_void(ret)
+            val (t, a) = self.param_of(ret, at, true)
+
+            rs.push(t)
+            ra.push(a)
+
+        for p in params
+            val (t, a) = self.param_of(decayed(p), at, false)
+
+            ps.push(t)
+            pa.push(a)
+
+        self.m.sig_with(ps.view(), pa.view(), rs.view(), ra.view(), variadic, ir.CvC)
+    end sig_parts
+
+    // The IR function named `name` of C type `ft`, declared the first time it is asked for.
+    func_named(*self, name: string, ft: CType, linkage: ir.Linkage, at: Span) -> ir.FuncId
+        self.funcs.get(name) match
+            Some(f) -> return f
+            None -> ()
+
+        val f = self.m.func(name, self.sig_of(ft, at), linkage)
+
+        self.funcs.put(name, f)
+        f
+    end func_named
+
+    // -- the unit -------------------------------------------------------------------------------
+
+    // Every file-scope definition, in order: the functions first get their names, so a call before a
+    // definition names the function it defines.
+    unit(*self)
+        for x in self.c.parsed.unit.items
+            x match
+                ExtFunc(f) ->
+                    val name = decl_name(f.decl)
+
+                    self.c.lookup(name) match
+                        Some(s) ->
+                            if !s.is_inline_definition()
+                                self.func_named(name, s.ty, if s.linkage == Linkage.Internal then ir.LkInternal else ir.LkExport, f.span)
+                        None -> ()
+                ExtDecl(d) -> self.file_declaration(d)
+
+        for x in self.c.parsed.unit.items
+            x match
+                ExtFunc(f) -> self.function(f)
+                ExtDecl(_) -> ()
+    end unit
+
+    // A file-scope declaration's objects, each defined here, tentatively or with an initializer, made a
+    // global; a declaration that only names one made elsewhere waits for a use.
+    file_declaration(*self, d: Declaration)
+        if d.specs.storage == "typedef" then return
+
+        for item in d.items
+            val idx = self.c.sym_declared(item.decl) match
+                Some(i) -> i
+                None -> continue
+            val s = self.c.sym(idx)
+
+            if s.kind != SymKind.Object then continue
+
+            if !s.defined && d.specs.storage == "extern" then continue
+
+            if self.globals.get(s.name) is Some(_)
+                // A later declaration may give the initializer a tentative one lacked.
+                if item.init is Some(init) then self.define_global(s.name, s, Some(init), d.span)
+
+                continue
+
+            self.define_global(s.name, s, item.init, d.span)
+    end file_declaration
+end Lowerer
+
+// A parameter's type as the function receives it: an array a pointer to its element, a function a
+// pointer to it (§6.7.5.3p7, p8).
+decayed(t: CType) -> CType = t.kind match
+    TArray(of, _, _) -> ptr_to(of)
+    TFunc(_, _, _, _) -> ptr_to(t)
+    _ -> unqual(t)
+
+// `fs` by offset, keeping the order of those at one offset.
+private sorted_fields(fs: Buf[ir.Field]) -> Buf[ir.Field]
+    var out: Buf[ir.Field] = buf()
+
+    for f in fs
+        var k = out.len()
+
+        out.push(f)
+
+        while k > 0 && out[k - 1].offset > f.offset
+            out[k] = out[k - 1]
+            k -= 1
+
+        out[k] = f
+
+    out
+end sorted_fields

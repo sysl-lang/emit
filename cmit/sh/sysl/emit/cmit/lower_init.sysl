@@ -1,0 +1,605 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.parsing.Span
+import sh.sysl.emit.ir as ir
+
+// Objects with static storage and initializers (`docs/cmit.md` § Globals). An initializer is first
+// flattened to its leaves (§6.7.8): each scalar, each string that initializes a character array and
+// each struct an expression gives, at its offset in the object, with brace elision and designators
+// applied, a later leaf replacing an earlier one it overlaps (p19). A global's leaves become its
+// pieces — a constant, or a run of bytes for strings and bit-fields — and a local's become stores
+// after its bytes are zeroed, since every member an initializer leaves out is zero (p21).
+
+// One leaf of an initializer.
+enum LeafKind
+    // A scalar, from an expression.
+    LScalar(e: Expr)
+    // A character array's bytes, from a string literal.
+    LString(bytes: Buf[u8], wide: bool, at: Span)
+    // A struct or union an expression gives.
+    LCopy(e: Expr)
+
+struct Leaf
+    offset: u64
+    ty: CType
+    kind: LeafKind
+    bf: Option[BitField] = None
+
+impl Lowerer
+    // -- flattening -----------------------------------------------------------------------------
+
+    // The leaves of `init` for an object of type `t` at offset `off`.
+    leaves(*self, t: CType, init: Init) -> Buf[Leaf]
+        var out: Buf[Leaf] = buf()
+
+        self.init_obj(t, 0, None, init, &out)
+        out
+
+    // `init` for the object `t` at `off` (a bit-field when `bf`).
+    init_obj(*self, t: CType, off: u64, bf: Option[BitField], init: Init, out: *Buf[Leaf])
+        init.kind match
+            IExpr(e) -> self.init_expr(t, off, bf, e, out)
+            IList(items) ->
+                if !self.is_aggregate(t)
+                    // A scalar's braces: its first item initializes it (§6.7.8p11).
+                    if !items.is_empty() then self.init_obj(t, off, bf, items[0].init, out)
+
+                    return
+
+                var k: usize = 0
+
+                self.fill_list(t, off, items, &k, true, 0, out)
+    end init_obj
+
+    // An expression initializing `t`: a string literal a character array's bytes, a struct of the
+    // object's type a copy, and anything else a scalar.
+    init_expr(*self, t: CType, off: u64, bf: Option[BitField], e: Expr, out: *Buf[Leaf])
+        if is_array(t)
+            e.kind match
+                StrLit(bytes, wide) ->
+                    out.push(Leaf(off, t, LString(bytes, wide, e.span)))
+                    return
+                _ -> ()
+
+        if is_record(t)
+            out.push(Leaf(off, t, LCopy(e)))
+            return
+
+        out.push(Leaf(off, t, LScalar(e), bf))
+
+    // Whether the expression `e` initializes the aggregate `t` whole, rather than its first scalar: a
+    // string for a character array, a struct or union for one.
+    whole(self, t: CType, e: Expr) -> bool
+        if is_array(t)
+            return e.kind is StrLit(_, _) && is_integer(element(t))
+
+        is_record(t) && is_record(self.type_of(e))
+
+    // The members of the record `id` an initializer gives values to, in order: every member but an
+    // unnamed bit-field (§6.7.8p9).
+    init_members(self, id: usize) -> Buf[Member]
+        var ms: Buf[Member] = buf()
+
+        for m in self.tables.records[id].members
+            if !(m.width.is_some() && m.name == "") then ms.push(m)
+
+        ms
+
+    // Items `k..` of a list filling the aggregate `t` at `off`: all of them when `braced`, else
+    // (brace elision, p20) only as many as `t` takes, stopping at an item with a designator, which
+    // belongs to a list around. The first item's first `depth` designators were already followed to
+    // `t`; the rest of them go on from it, and the items after it fill what follows the subobject they
+    // name (p17): `{ .in.b = 1, 2 }` gives `in.c` the 2.
+    fill_list(*self, t: CType, off: u64, items: Buf[InitItem], k: *usize, braced: bool, depth: usize, out: *Buf[Leaf])
+        var pos: u64 = 0
+        var first = true
+
+        while *k < items.len()
+            val item = items[*k]
+            val path = item.designators
+            val done = if first then depth else 0
+
+            first = false
+
+            if done < path.len()
+                if done == 0 && !braced then return
+
+                // A designator: where the walk goes on from.
+                pos = self.designate(t, path[done], item.init.span)
+
+            val (sub, sub_off, sub_bf) = self.position(t, pos) match
+                Some(x) -> x
+                None ->
+                    if !braced then return
+
+                    // More items than the aggregate takes: the checker warned.
+                    *k += 1
+                    continue
+
+            if done + 1 < path.len()
+                // `.a.b = v` or `[1].x = v`: the rest of the path goes on inside the subobject.
+                self.fill_list(sub, off + sub_off, items, k, false, done + 1, out)
+            elif self.is_aggregate(sub) && !(item.init.kind is IList(_)) && !self.whole(sub, expr_of(item.init))
+                // Brace elision: the subobject takes as many items as it has scalars.
+                self.fill_list(sub, off + sub_off, items, k, false, path.len(), out)
+            else
+                self.init_obj(sub, off + sub_off, sub_bf, item.init, out)
+                *k += 1
+
+            pos += 1
+
+            // An elided union takes one item; a braced one more only through designators, since the
+            // checker refuses excess items.
+            if self.is_union(t) && !braced then return
+    end fill_list
+
+    // The position a designator names in `t`: an element's index, or a member's among `init_members`.
+    designate(*self, t: CType, d: Designator, at: Span) -> u64 = d match
+        At(index) -> u64.wrap(self.value_of(index).unwrap_or(0))
+        Field(name) -> t.kind match
+            TRecord(id) ->
+                val ms = self.init_members(id)
+
+                for i in 0..<ms.len()
+                    if ms[i].name == name then return u64(i)
+
+                // A member of an anonymous struct or union inside.
+                self.nyi(at, "a designator naming a member of an anonymous struct or union")
+                u64(ms.len())
+            _ -> 0
+
+    // The subobject at position `pos` of `t`: its type, offset and bit-field; `None` past the end.
+    position(self, t: CType, pos: u64) -> Option[(CType, u64, Option[BitField])] = t.kind match
+        TArray(of, n, _) ->
+            if n is Some(len) && pos >= len then return None
+
+            Some((of, pos * self.size_of(of), None))
+        TRecord(id) ->
+            val ms = self.init_members(id)
+
+            if pos >= u64(ms.len()) then return None
+
+            val m = ms[usize(pos)]
+            val ty = qualified(m.ty, t.q)
+
+            m.width match
+                Some(w) ->
+                    val shift = m.bit % 8
+
+                    Some((ty, m.bit / 8, Some(BitField((shift + w + 7) / 8, shift, w))))
+                None -> Some((ty, m.offset, None))
+        _ -> None
+
+    is_union(self, t: CType) -> bool = t.kind match
+        TRecord(id) -> self.tables.records[id].is_union
+        _ -> false
+
+    // -- locals ---------------------------------------------------------------------------------
+
+    // Initializes the local object of type `t` at `addr` with `init`: an aggregate's bytes zeroed,
+    // then each leaf stored.
+    initialize(*self, addr: ir.ValueId, t: CType, init: Init)
+        if !self.is_aggregate(t)
+            init.kind match
+                IExpr(e) ->
+                    val v = self.rv(e)
+
+                    self.at(init.span.start)
+                    self.store(LV(addr, t), self.conv(v, unqual(t), e.span), e.span)
+                IList(items) -> if !items.is_empty() then self.initialize(addr, t, items[0].init)
+
+            return
+
+        init.kind match
+            IExpr(e) ->
+                if is_record(t)
+                    val v = self.rv(e)
+
+                    self.at(init.span.start)
+                    self.b.copy(addr, v.v, self.size_value(t), self.align_of(t), false)
+
+                    return
+            _ -> ()
+
+        val leaves = self.leaves(t, init)
+        // A string that fills the whole array leaves no byte to zero.
+        val whole = leaves.len() == 1 && leaves[0].offset == 0 && (leaves[0].kind match
+            LString(bytes, false, _) -> self.string_len(t, bytes) == self.size_of(t)
+            _ -> false)
+
+        self.at(init.span.start)
+
+        if !whole then self.b.fill(addr, self.b.int(8, 0), self.size_value(t), self.align_of(t))
+
+        for leaf in leaves
+            val at = self.offset(addr, leaf.offset)
+
+            leaf.kind match
+                LScalar(e) ->
+                    val v = self.rv(e)
+
+                    self.at(e.span.start)
+                    self.store(LV(at, leaf.ty, leaf.bf), self.conv(v, unqual(leaf.ty), e.span), e.span)
+                LCopy(e) ->
+                    val v = self.rv(e)
+
+                    self.at(e.span.start)
+                    self.b.copy(at, v.v, self.size_value(leaf.ty), self.align_of(leaf.ty), false)
+                LString(bytes, wide, span) ->
+                    if wide
+                        self.nyi(span, "a wide string literal")
+                        continue
+
+                    val n = self.string_len(leaf.ty, bytes)
+
+                    if n > 0
+                        self.at(span.start)
+                        self.b.copy(at, self.string_addr(bytes), self.b.int(self.m.ptr_bits, i64.wrap(n)), 1, false)
+    end initialize
+
+    // `t`'s size as a `ptr`-wide integer.
+    size_value(*self, t: CType) -> ir.ValueId = self.b.int(self.m.ptr_bits, i64.wrap(self.size_of(t)))
+
+    // How many of a string literal's bytes and its terminator go into the array `t`: all of them, or as
+    // many as it holds (§6.7.8p14).
+    string_len(self, t: CType, bytes: Buf[u8]) -> u64
+        val whole = u64(bytes.len()) + 1
+        val room = self.size_of(t)
+
+        if room < whole then room else whole
+
+    // The address of a string literal's array: a constant internal global, one for each distinct
+    // literal, its bytes and a terminating zero.
+    string_addr(*self, bytes: Buf[u8]) -> ir.ValueId
+        val g = self.string_global(bytes)
+
+        self.b.constant(self.m.address(ir.SymGlobal(g), 0))
+
+    string_global(*self, bytes: Buf[u8]) -> ir.GlobalId
+        val key = sysl.text.from_utf8_lossy(bytes.view())
+
+        self.strings.get(key) match
+            Some(g) -> return g
+            None -> ()
+
+        val n = u64(bytes.len()) + 1
+        val l = self.layout_of(ctype(TArray(t_char(), Some(n), None)), Span(0, 0))
+        var whole: Buf[u8] = buf()
+
+        for x in bytes
+            whole.push(x)
+
+        whole.push(0)
+
+        var pieces: Buf[ir.Piece] = buf()
+
+        pieces.push(ir.Piece(0, ir.PvBytes(whole)))
+
+        val g = self.m.layout_global(s"str.${self.strings.len()}", l, Some(pieces), 1, true, ir.LkInternal)
+
+        self.strings.put(key, g)
+        g
+    end string_global
+
+    // -- globals --------------------------------------------------------------------------------
+
+    // The global a file-scope object symbol is, made on its first use: a declaration of one defined in
+    // another unit is an `extern` global.
+    global_named(*self, s: &Sym, at: Span) -> ir.GlobalId
+        self.globals.get(s.name) match
+            Some(g) -> return g
+            None -> ()
+
+        val g = if self.is_aggregate(s.ty)
+            self.m.layout_global(s.name, self.layout_of(s.ty, at), None, self.object_align(s), false, ir.LkExport)
+        else
+            self.m.global(ir.scalar_global(s.name, self.mem_type(s.ty, at), None, self.object_align(s), false, ir.LkExport))
+
+        self.globals.put(s.name, g)
+        g
+    end global_named
+
+    // An object's alignment: its type's, or the stricter one an `_Alignas` asked for.
+    object_align(self, s: &Sym) -> u32 = if s.align > self.tables.align_of(s.ty) then u32(s.align) else self.align_of(s.ty)
+
+    // Defines the file-scope object `s` here, with `init` or as zero (a tentative definition, §6.9.2p2).
+    define_global(*self, name: string, s: &Sym, init: Option[Init], at: Span)
+        val linkage = if s.linkage == Linkage.Internal then ir.LkInternal else ir.LkExport
+        val g = self.global_named(s, at)
+
+        self.fill_global(g, s.ty, init, linkage, self.object_align(s), s.ty.q.is_const)
+
+    // A block-scope `static` object: an internal global named after its function, `f.x`.
+    // Its global is known before its initializer is read, which may take its address.
+    define_static(*self, idx: usize, s: &Sym, init: Option[Init], at: Span)
+        val name = self.fresh_global_name(s"${self.fname}.${s.name}")
+        val g = if self.is_aggregate(s.ty)
+            self.m.layout_global(name, self.layout_of(s.ty, at), None, self.object_align(s), false, ir.LkInternal)
+        else
+            self.m.global(ir.scalar_global(name, self.mem_type(s.ty, at), None, self.object_align(s), false, ir.LkInternal))
+
+        self.statics.put(idx, g)
+        self.fill_global(g, s.ty, init, ir.LkInternal, self.object_align(s), s.ty.q.is_const)
+    end define_static
+
+    // `stem`, or `stem.k` for the first `k` no global has.
+    fresh_global_name(self, stem: string) -> string
+        var name = stem
+        var k = 1
+
+        loop
+            var taken = false
+
+            for g in self.m.globals
+                if g.name == name then taken = true
+
+            if !taken then return name
+
+            name = s"${stem}.${k}"
+            k += 1
+    end fresh_global_name
+
+    // Gives the global `g` of type `t` its initializer: a scalar's constant, an aggregate's pieces.
+    fill_global(*self, g: ir.GlobalId, t: CType, init: Option[Init], linkage: ir.Linkage, align: u32, constant: bool)
+        var gl = self.m.globals[g.ix()]
+
+        gl.linkage = linkage
+        gl.constant = constant
+        gl.align = align
+
+        if self.is_aggregate(t)
+            var pieces: Buf[ir.Piece] = buf()
+
+            init match
+                Some(i) -> pieces = self.pieces_of(t, i)
+                None -> ()
+
+            gl.pieces = Some(pieces)
+        else
+            val ty = self.mem_type(t, Span(0, 0))
+
+            gl.init = Some(init match
+                Some(i) -> self.scalar_const(t, scalar_init(i))
+                None -> self.zero_const(t))
+
+        self.m.globals[g.ix()] = gl
+    end fill_global
+
+    // The zero value of the scalar type `t` in memory.
+    zero_const(*self, t: CType) -> ir.ConstId =
+        if is_ptr(t) then self.m.null_ptr(self.m.ptr()) else self.m.const_int(self.mem_type(t, Span(0, 0)), 0)
+
+    // The constant the expression `e` gives a static object of scalar type `t` (§6.6): an integer
+    // constant converted to `t`, a null pointer, or an address constant.
+    scalar_const(*self, t: CType, e: Expr) -> ir.ConstId
+        if is_floating(t) || is_floating(self.type_of(e))
+            self.nyi(e.span, "floating point")
+            return self.m.const_int(self.m.int(32), 0)
+
+        self.value_of(e).or_else(() -> self.cast_integer(e)) match
+            Some(v) ->
+                if is_ptr(t)
+                    if v == 0 then return self.m.null_ptr(self.m.ptr())
+
+                    self.nyi(e.span, "an integer converted to a pointer in a static initializer")
+                    return self.m.null_ptr(self.m.ptr())
+
+                val k = self.tables.int_kind(t)
+                val w = if t.kind is TInt(Bool) then (if v != 0 then 1 else 0) else self.t.wrap(k, v)
+
+                return self.m.const_int(self.mem_type(t, Span(0, 0)), w)
+            None -> ()
+
+        self.address_const(e) match
+            Some((sym, off)) ->
+                if is_ptr(t) then return self.m.address(sym, off)
+
+                self.nyi(e.span, "an address converted to an integer in a static initializer")
+                self.zero_const(t)
+            None ->
+                self.nyi(e.span, "this static initializer")
+                self.zero_const(t)
+    end scalar_const
+
+    // The integer constant a pointer constant is cast from, as `(int *)8` is.
+    cast_integer(self, e: Expr) -> Option[i64] = e.kind match
+        Cast(_, x) -> self.value_of(x).or_else(() -> self.cast_integer(x))
+        _ -> None
+
+    // The address constant `e` is (§6.6p9): the symbol it points into and the offset.
+    address_const(*self, e: Expr) -> Option[(ir.Sym, i64)]
+        val ty = self.type_of(e)
+
+        e.kind match
+            Cast(_, x) ->
+                if self.value_of(x) == Some(0) then return None
+
+                return self.address_const(x)
+            Unary(op, x) -> if op == "&" then return self.lvalue_const(x)
+            Binary(op, l, r) ->
+                if op == "+" || op == "-"
+                    val (p, n) = if is_ptr(self.type_of(l)) then (l, r) else (r, l)
+
+                    self.value_of(n) match
+                        Some(v) ->
+                            self.address_const(p) match
+                                Some((s, off)) ->
+                                    val step = i64.wrap(self.size_of(pointee(self.type_of(p)))) * v
+
+                                    return Some((s, if op == "-" then off - step else off + step))
+                                None -> return None
+                        None -> return None
+            Generic(_, _) -> return self.address_const(self.c.checker.selected(e))
+            _ -> ()
+
+        if is_array(ty) || is_func(ty) then return self.lvalue_const(e)
+
+        None
+    end address_const
+
+    // The address of the lvalue `e` with static storage, as a constant.
+    lvalue_const(*self, e: Expr) -> Option[(ir.Sym, i64)] = e.kind match
+        Name(_) ->
+            val idx = self.c.typed_of(e).unwrap().sym.unwrap_or(0)
+            val s = self.c.sym(idx)
+
+            if s.kind == SymKind.Function then return Some((ir.SymFunc(self.func_named(s.name, s.ty, ir.LkInternal, e.span)), 0))
+
+            self.statics.get(idx) match
+                Some(g) -> return Some((ir.SymGlobal(g), 0))
+                None -> ()
+
+            if !s.is_static then return None
+
+            Some((ir.SymGlobal(self.global_named(s, e.span)), 0))
+        StrLit(bytes, wide) ->
+            if wide then return None
+
+            Some((ir.SymGlobal(self.string_global(bytes)), 0))
+        Index(base, index) ->
+            val (pe, ie) = if is_ptr(self.type_of(base)) || is_array(self.type_of(base)) then (base, index) else (index, base)
+
+            self.value_of(ie) match
+                Some(v) -> self.address_const(pe) match
+                    Some((s, off)) -> Some((s, off + i64.wrap(self.size_of(self.type_of(e))) * v))
+                    None -> None
+                None -> None
+        Member(base, name, arrow) ->
+            val inner = if arrow then self.address_const(base) else self.lvalue_const(base)
+            val rt = if arrow then pointee(self.type_of(base)) else self.type_of(base)
+
+            inner match
+                Some((s, off)) -> rt.kind match
+                    TRecord(id) -> self.tables.find_member(id, name) match
+                        Some(m) -> if m.width.is_some() then None else Some((s, off + i64.wrap(m.offset)))
+                        None -> None
+                    _ -> None
+                None -> None
+        Unary(op, x) -> if op == "*" then self.address_const(x) else None
+        Generic(_, _) -> self.lvalue_const(self.c.checker.selected(e))
+        _ -> None
+
+    // The pieces of an aggregate's initializer: each scalar a constant, each string and each run of
+    // bit-field bytes its bytes, in order of offset, a later leaf replacing any it overlaps.
+    pieces_of(*self, t: CType, init: Init) -> Buf[ir.Piece]
+        var spans: Buf[(u64, u64, ir.PieceVal)] = buf()
+
+        for leaf in self.leaves(t, init)
+            leaf.kind match
+                LScalar(e) ->
+                    leaf.bf match
+                        Some(bf) ->
+                            val v = self.value_of(e) match
+                                Some(x) -> u64.wrap(x)
+                                None ->
+                                    self.nyi(e.span, "this static initializer")
+                                    0
+                            // The run of bytes the bit-fields sharing these bytes already hold grows
+                            // to take this one's in.
+                            var lo = leaf.offset
+                            var hi = leaf.offset + bf.bytes
+
+                            for (o, len, x) in spans
+                                if x is ir.PvBytes(_) && o < hi && lo < o + len
+                                    if o < lo then lo = o
+
+                                    if o + len > hi then hi = o + len
+
+                            var old: Buf[u8] = self.bytes_at(&spans, lo, hi - lo)
+                            val mask = if bf.width >= 64 then ~u64(0) else (u64(1) << bf.width) - 1
+                            val bits = v & mask
+                            val first = leaf.offset - lo
+
+                            for i in 0..<bf.bytes
+                                var keep: u64 = 0xff
+                                var add: u64 = 0
+
+                                for j in 0..<8
+                                    val bit = i * 8 + j
+
+                                    if bit >= bf.shift && bit < bf.shift + bf.width
+                                        keep = keep & ~(u64(1) << j)
+                                        add = add | (((bits >> (bit - bf.shift)) & 1) << j)
+
+                                val k = usize(first + i)
+
+                                old[k] = u8.wrap((u64(old[k]) & keep) | add)
+
+                            self.put_span(&spans, lo, hi - lo, ir.PvBytes(old))
+                        None ->
+                            val c = self.scalar_const(leaf.ty, e)
+
+                            self.put_span(&spans, leaf.offset, self.size_of(leaf.ty), ir.PvConst(c))
+                LString(bytes, wide, span) ->
+                    if wide
+                        self.nyi(span, "a wide string literal")
+                        continue
+
+                    val n = self.string_len(leaf.ty, bytes)
+                    var out: Buf[u8] = buf()
+
+                    for i in 0..<n
+                        out.push(if i < u64(bytes.len()) then bytes[usize(i)] else 0)
+
+                    if n > 0 then self.put_span(&spans, leaf.offset, n, ir.PvBytes(out))
+                LCopy(e) ->
+                    self.nyi(e.span, "a struct initialized from an expression in a static initializer")
+
+        var pieces: Buf[ir.Piece] = buf()
+
+        for (off, _, v) in spans
+            pieces.push(ir.Piece(off, v))
+
+        pieces
+    end pieces_of
+
+    // The bytes `off..off + n` hold so far among `spans`: a run of bytes copied out, zero elsewhere.
+    // A bit-field shares its bytes only with other bit-fields, whose pieces are bytes.
+    bytes_at(self, spans: *Buf[(u64, u64, ir.PieceVal)], off: u64, n: u64) -> Buf[u8]
+        var out: Buf[u8] = buf()
+
+        for _ in 0..<n
+            out.push(0)
+
+        for (o, len, v) in *spans
+            v match
+                ir.PvBytes(bs) ->
+                    for i in 0..<len
+                        val at = o + i
+
+                        if at >= off && at < off + n then out[usize(at - off)] = bs[usize(i)]
+                ir.PvConst(_) -> ()
+
+        out
+    end bytes_at
+
+    // Puts the piece `v` over `off..off + n`, dropping each one it overlaps, keeping the order.
+    put_span(self, spans: *Buf[(u64, u64, ir.PieceVal)], off: u64, n: u64, v: ir.PieceVal)
+        var kept: Buf[(u64, u64, ir.PieceVal)] = buf()
+        var placed = false
+
+        for (o, len, x) in *spans
+            if o < off + n && off < o + len then continue
+
+            if !placed && o > off
+                kept.push((off, n, v))
+                placed = true
+
+            kept.push((o, len, x))
+
+        if !placed then kept.push((off, n, v))
+
+        *spans = kept
+    end put_span
+end Lowerer
+
+// The expression of an initializer `{ e }` or `e`, for a scalar.
+scalar_init(i: Init) -> Expr = i.kind match
+    IExpr(e) -> e
+    IList(items) -> if items.is_empty() then Expr(i.span, ExprKind.Bad) else scalar_init(items[0].init)
+
+// The expression `i` is, or a stand-in for a list.
+expr_of(i: Init) -> Expr = i.kind match
+    IExpr(e) -> e
+    IList(_) -> Expr(i.span, ExprKind.Bad)

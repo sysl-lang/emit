@@ -1,0 +1,924 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.parsing.Span
+import sh.sysl.emit.ir as ir
+
+// Expressions (`docs/cmit.md` § Arithmetic, § Pointers). Each expression's operations carry its
+// location: an operator's, where it is written, as clang reports one; every other expression's, where
+// it starts. Conversions between an operand and its operator are the operator's.
+
+// The predicate `cc` tests the opposite of.
+private inverse(cc: ir.Cc) -> ir.Cc = cc match
+    ir.CcEq -> ir.CcNe
+    ir.CcNe -> ir.CcEq
+    ir.CcSlt -> ir.CcSge
+    ir.CcSge -> ir.CcSlt
+    ir.CcSle -> ir.CcSgt
+    ir.CcSgt -> ir.CcSle
+    ir.CcUlt -> ir.CcUge
+    ir.CcUge -> ir.CcUlt
+    ir.CcUle -> ir.CcUgt
+    ir.CcUgt -> ir.CcUle
+
+private is_comparison(op: string) -> bool = op == "<" || op == ">" || op == "<=" || op == ">=" || op == "==" || op == "!="
+
+private is_shift(op: string) -> bool = op == "<<" || op == ">>" || op == "<<=" || op == ">>="
+
+// The operator a compound assignment applies: `+` for `+=`.
+private base_op(op: string) -> string = op[0..<op.len - 1]
+
+impl Lowerer
+    // -- what the checker gave --------------------------------------------------------------------
+
+    // The type the checker gave `e`, or an error type.
+    type_of(self, e: Expr) -> CType = self.c.typed_of(e) match
+        Some(t) -> t.ty
+        None -> t_error()
+
+    // The value of the integer constant `e`, if the checker found one.
+    value_of(self, e: Expr) -> Option[i64] = self.c.typed_of(e) match
+        Some(t) -> if is_integer(t.ty) then t.value else None
+        None -> None
+
+    // The width in bits of the IR type of an integer or pointer C type.
+    bits_of(*self, t: CType) -> u32
+        val ty = self.value_type(t, Span(0, 0))
+
+        if self.m.int_bits(ty) > 0 then self.m.int_bits(ty) else self.m.ptr_bits
+
+    int_value(*self, t: CType, v: i64) -> ir.ValueId = self.b.int(self.bits_of(t), v)
+
+    // A value of C type `t` that stands where lowering refused something.
+    placeholder(*self, t: CType) -> V
+        if is_void(t) then return V(NO_VALUE, t)
+
+        if is_record(t) then return V(self.b.null_ptr(), t)
+
+        val ty = if is_scalar(t) && !is_floating(t) then self.value_type(t, Span(0, 0)) else self.m.int(32)
+
+        V(self.b.poison(ty), t)
+
+    // A fresh stack slot for `t`'s bytes, and its address.
+    temp(*self, t: CType) -> ir.ValueId = self.b.addr(self.b.f.slot("", self.size_of(t), self.align_of(t)))
+
+    // Traps when `bad` is true.
+    trap_if(*self, bad: ir.ValueId)
+        val here = self.b.cur
+        val i = self.b.if_op(bad, [], false)
+
+        self.b.at(self.b.entry_of(i, 0))
+        self.b.trap()
+        self.b.at(here)
+
+    // -- conversions ----------------------------------------------------------------------------
+
+    // `x` converted to C type `to` (§6.3): integers extended by their sign or wrapped; a test against
+    // zero for `_Bool`; a pointer's address exposed when it becomes an integer, and an integer's address
+    // given exposed provenance when it becomes a pointer, except a null pointer constant.
+    conv(*self, x: V, to: CType, at: Span) -> ir.ValueId
+        if is_void(to) || x.v == NO_VALUE then return NO_VALUE
+
+        if is_floating(to) || is_floating(x.ty)
+            self.nyi(at, "floating point")
+
+            return self.placeholder(to).v
+
+        if is_record(to) then return x.v
+
+        val from_ptr = is_ptr(x.ty)
+
+        if to.kind is TInt(Bool)
+            if x.ty.kind is TInt(Bool) then return x.v
+
+            val zero = if from_ptr then self.b.null_ptr() else self.int_value(x.ty, 0)
+
+            return self.b.cmp(ir.CcNe, x.v, zero)
+
+        if is_ptr(to)
+            if from_ptr then return x.v
+
+            if self.value_is(x, 0) then return self.b.null_ptr()
+
+            val wide = self.resize(x.v, self.signed(x.ty), self.m.ptr_bits)
+
+            return self.b.ptr_from_exposed(self.m.ptr(), wide)
+
+        val bits = self.bits_of(to)
+
+        if from_ptr then return self.resize(self.b.ptr_expose(x.v), false, bits)
+
+        self.resize(x.v, self.signed(x.ty), bits)
+    end conv
+
+    // The bits of `v` when it is an integer constant of at most 64 bits, above its width zero.
+    const_word(self, v: ir.ValueId) -> Option[u64] = self.b.f.value_at(v).def match
+        ir.DConst(c) -> self.m.const_at(c) match
+            ir.CInt(t, ws) -> if self.m.int_bits(t) <= 64 then Some(ws[0]) else None
+            _ -> None
+        _ -> None
+
+    // Whether `x` is the constant `k`.
+    value_is(self, x: V, k: i64) -> bool = self.b.f.value_at(x.v).def match
+        ir.DConst(c) -> self.m.const_at(c) match
+            ir.CInt(_, ws) -> ws.len() == 1 && ws[0] == u64.wrap(k)
+            _ -> false
+        _ -> false
+
+    // The integer `v` at `bits` bits: extended by `signed`, or wrapped.
+    resize(*self, v: ir.ValueId, signed: bool, bits: u32) -> ir.ValueId
+        val have = self.m.int_bits(self.b.type_of(v))
+
+        if have == bits then return v
+
+        // A constant is converted here, not by an operation.
+        self.const_word(v) match
+            Some(w) ->
+                val x = if signed && have > 1 && have < 64 then i64.wrap(w << u64(64 - have)) >> i64(64 - have) else i64.wrap(w)
+
+                if bits <= 64 || x >= 0 || (signed && have > 1) then return self.b.int(bits, x)
+            None -> ()
+
+        if have < bits then return self.b.ext(signed && have > 1, self.m.int(bits), v)
+
+        self.b.trunc(ir.TrWrap, self.m.int(bits), v)
+
+    // `x` with the integer promotions applied (§6.3.1.1p2).
+    promoted(*self, x: V, at: Span) -> V
+        if !is_integer(x.ty) then return x
+
+        val t = self.tables.promote(x.ty)
+
+        V(self.conv(x, t, at), t)
+
+    // -- values ---------------------------------------------------------------------------------
+
+    // The value of `e`, after lvalue conversion.
+    rv(*self, e: Expr) -> V
+        val ty = self.type_of(e)
+
+        self.at(e.span.start)
+
+        if is_error(ty) then return self.placeholder(t_int())
+
+        self.value_of(e) match
+            Some(v) -> return V(self.int_value(unqual(ty), v), unqual(ty))
+            None -> ()
+
+        e.kind match
+            Name(_) -> self.load_value(self.lv(e), e.span)
+            IntLit(_, _) -> self.placeholder(ty)
+            CharLit(_, _) -> self.placeholder(ty)
+            FloatLit(_) ->
+                self.nyi(e.span, "floating point")
+                self.placeholder(ty)
+            StrLit(_, _) -> self.load_value(self.lv(e), e.span)
+            Unary(op, x) -> self.unary(op, x, e)
+            Postfix(op, x) -> self.incdec(op, x, false, e)
+            Binary(op, l, r) -> self.binary(op, l, r, e)
+            Assign(op, t, v) -> self.assign(op, t, v, e)
+            Cond(c, y, n) -> self.conditional(c, y, n, e)
+            Cast(_, x) ->
+                val x0 = self.rv(x)
+
+                self.at(e.span.start)
+
+                if is_void(ty) then V(NO_VALUE, ty) else V(self.conv(x0, unqual(ty), e.span), unqual(ty))
+            SizeofExpr(_) ->
+                self.nyi(e.span, "a variable-length array")
+                self.placeholder(ty)
+            SizeofType(_) ->
+                self.nyi(e.span, "a variable-length array")
+                self.placeholder(ty)
+            VaArg(_, _) ->
+                self.nyi(e.span, "variadic arguments")
+                self.placeholder(ty)
+            Call(callee, args) -> self.call(callee, args, e)
+            Index(_, _) -> self.load_value(self.lv(e), e.span)
+            Member(_, _, _) -> self.load_value(self.lv(e), e.span)
+            CompoundLit(_, _) ->
+                self.nyi(e.span, "a compound literal")
+                self.placeholder(ty)
+            Generic(_, _) -> self.rv(self.c.checker.selected(e))
+            _ -> self.placeholder(ty)
+    end rv
+
+    // What reading the lvalue `x` gives: an array its first element's address, a function its own, a
+    // struct or union the address of its bytes, a bit-field its value promoted by its width, any other
+    // object its value.
+    load_value(*self, x: LV, at: Span) -> V
+        val t = x.ty
+
+        if is_array(t) then return V(x.addr, ptr_to(element(t)))
+
+        if is_func(t) then return V(x.addr, ptr_to(t))
+
+        if is_record(t) then return V(x.addr, unqual(t))
+
+        if is_error(t) then return self.placeholder(t_int())
+
+        x.bf match
+            Some(bf) ->
+                val raw = self.load_bits(x, bf)
+                val pt = self.tables.bit_field_promote(t, bf.width)
+
+                V(self.resize(raw, self.signed(t), self.bits_of(pt)), pt)
+            None -> V(self.load(x, at), unqual(t))
+    end load_value
+
+    // The object `x` (not a bit-field) loaded: a `_Bool`'s byte read back as an `i1`, poison unless it
+    // is 0 or 1.
+    load(*self, x: LV, at: Span) -> ir.ValueId
+        val mt = self.mem_type(x.ty, at)
+        val v = self.b.load(mt, x.addr, self.align_of(x.ty), x.ty.q.is_volatile)
+
+        if x.ty.kind is TInt(Bool) then self.b.trunc(ir.TrPoisonU, self.m.int(1), v) else v
+
+    // The bit-field `x`'s bits as an integer of its width: only the bytes holding it are read.
+    load_bits(*self, x: LV, bf: BitField) -> ir.ValueId
+        val n = u32(bf.bytes * 8)
+        val unit = self.b.load(self.m.int(n), x.addr, 1, x.ty.q.is_volatile)
+        val down = if bf.shift > 0 then self.b.shift(ir.ShShrU, ir.AmPoison, unit, self.b.int(n, i64(bf.shift))) else unit
+
+        if u64(n) == bf.width then down else self.b.trunc(ir.TrWrap, self.m.int(u32(bf.width)), down)
+
+    // Stores `v`, of `x`'s type, to `x`; the value the object then holds, which for a bit-field is `v`
+    // wrapped to its width and read back.
+    store(*self, x: LV, v: ir.ValueId, at: Span) -> ir.ValueId
+        x.bf match
+            Some(bf) ->
+                val w = if self.m.int_bits(self.b.type_of(v)) == u32(bf.width) then v
+                    else self.b.trunc(ir.TrWrap, self.m.int(u32(bf.width)), v)
+
+                self.store_bits(x, bf, w)
+
+                return self.resize(w, self.signed(x.ty), self.m.int_bits(self.b.type_of(v)))
+            None -> ()
+
+        val mv = if x.ty.kind is TInt(Bool) then self.b.ext(false, self.m.int(8), v) else v
+
+        self.b.store(mv, x.addr, self.align_of(x.ty), x.ty.q.is_volatile)
+        v
+    end store
+
+    // Writes the bits `w`, of the field's width, into the bytes holding bit-field `x`: those bytes are
+    // loaded and **frozen** before the new bits are masked in, so a fresh struct's other fields stay
+    // defined (D13).
+    store_bits(*self, x: LV, bf: BitField, w: ir.ValueId)
+        val n = u32(bf.bytes * 8)
+        val nt = self.m.int(n)
+        val wide = if u64(n) == bf.width then w else self.b.ext(false, nt, w)
+        val placed = if bf.shift > 0 then self.b.shift(ir.ShShl, ir.AmPoison, wide, self.b.int(n, i64(bf.shift))) else wide
+
+        if u64(n) == bf.width
+            self.b.store(placed, x.addr, 1, x.ty.q.is_volatile)
+            return
+
+        val ones = if bf.width >= 64 then ~u64(0) else (u64(1) << bf.width) - 1
+        val keep = ~(ones << bf.shift)
+        val old = self.b.freeze(self.b.load(nt, x.addr, 1, x.ty.q.is_volatile))
+        val kept = self.b.bit(ir.BwAnd, old, self.b.int(n, i64.wrap(keep)))
+
+        self.b.store(self.b.bit(ir.BwOr, kept, placed), x.addr, 1, x.ty.q.is_volatile)
+    end store_bits
+
+    // -- lvalues --------------------------------------------------------------------------------
+
+    // Where the lvalue `e` is.
+    lv(*self, e: Expr) -> LV
+        val ty = self.type_of(e)
+
+        self.at(e.span.start)
+
+        e.kind match
+            Name(_) ->
+                val idx = self.c.typed_of(e).unwrap().sym.unwrap_or(0)
+
+                LV(self.object_addr(idx, e.span), ty)
+            StrLit(bytes, wide) ->
+                if wide
+                    self.nyi(e.span, "a wide string literal")
+                    return LV(self.b.null_ptr(), ty)
+
+                LV(self.string_addr(bytes), ty)
+            Unary(op, p) ->
+                if op != "*" then return LV(self.rv(e).v, ty)
+
+                val pv = self.rv(p)
+
+                LV(pv.v, ty)
+            Index(base, index) -> LV(self.element_addr(base, index, e, false), ty)
+            Member(base, name, arrow) -> self.member(base, name, arrow, e)
+            Generic(_, _) -> self.lv(self.c.checker.selected(e))
+            CompoundLit(_, _) ->
+                self.nyi(e.span, "a compound literal")
+                LV(self.b.null_ptr(), ty)
+            _ -> LV(self.rv(e).v, ty)
+    end lv
+
+    // The address of the object or function symbol `idx` names.
+    object_addr(*self, idx: usize, at: Span) -> ir.ValueId
+        self.slots.get(idx) match
+            Some(slot) -> return self.b.addr(slot)
+            None -> ()
+
+        self.locals.get(idx) match
+            Some(a) -> return a
+            None -> ()
+
+        self.statics.get(idx) match
+            Some(g) -> return self.b.constant(self.m.address(ir.SymGlobal(g), 0))
+            None -> ()
+
+        val s = self.c.sym(idx)
+
+        if s.kind == SymKind.Function
+            val f = self.func_named(s.name, s.ty, ir.LkInternal, at)
+
+            return self.b.constant(self.m.address(ir.SymFunc(f), 0))
+
+        self.b.constant(self.m.address(ir.SymGlobal(self.global_named(s, at)), 0))
+    end object_addr
+
+    // `base.name` or `base->name`: the member's address, and for a bit-field the bytes holding it.
+    member(*self, base: Expr, name: string, arrow: bool, e: Expr) -> LV
+        val bv = self.rv(base)
+        val rt = if arrow then pointee(bv.ty) else self.type_of(base)
+
+        self.at(e.span.start)
+
+        val id = rt.kind match
+            TRecord(i) -> i
+            _ -> return LV(bv.v, self.type_of(e))
+
+        val mb = self.tables.find_member(id, name).unwrap()
+        val ty = qualified(self.type_of(e), rt.q)
+
+        mb.width match
+            Some(w) ->
+                val first = mb.bit / 8
+                val shift = mb.bit % 8
+
+                LV(self.offset(bv.v, first), ty, Some(BitField((shift + w + 7) / 8, shift, w)))
+            None -> LV(self.offset(bv.v, mb.offset), ty)
+    end member
+
+    // `p` moved `n` bytes on inside its object.
+    offset(*self, p: ir.ValueId, n: u64) -> ir.ValueId =
+        if n == 0 then p else self.b.ptr_add(true, p, self.b.int(self.m.ptr_bits, i64.wrap(n)))
+
+    // `p` moved `i` elements of `size` bytes, backwards when `back`: `ptr.add.inbounds` by the index
+    // times the size, the product poison where it overflows (§6.5.6p8).
+    ptr_offset(*self, p: ir.ValueId, i: V, size: u64, back: bool, at: Span) -> ir.ValueId
+        val pb = self.m.ptr_bits
+        val idx = self.conv(i, t_int_of(self.t.ptrdiff_type), at)
+        val n = if pb != 64 then self.resize(idx, true, pb) else idx
+        val mode = ir.OvPoison(ir.SgS)
+
+        // A constant index is a constant offset, when the product fits.
+        if pb == 64
+            self.const_word(n) match
+                Some(w) ->
+                    val whole = i128(i64.wrap(w)) * i128(size) * (if back then -1 else 1)
+
+                    if whole >= -9223372036854775807 - 1 && whole <= 9223372036854775807
+                        val off = i64(whole)
+
+                        return if off == 0 then p else self.b.ptr_add(true, p, self.b.int(pb, off))
+                None -> ()
+
+        val scaled = if size == 1 && !back then n
+            elif size == 1 then self.b.neg(mode, n)
+            else self.b.mul(mode, n, self.b.int(pb, if back then -i64.wrap(size) else i64.wrap(size)))
+
+        self.b.ptr_add(true, p, scaled)
+    end ptr_offset
+
+    // The address of `base[index]` (either may be the pointer, §6.5.2.1p2). Under `-fcheck` an index
+    // into an array whose length its type gives is checked against it and traps (D48): past the last
+    // element for an access, past one beyond it for `&a[i]` (`address`).
+    element_addr(*self, base: Expr, index: Expr, e: Expr, address: bool) -> ir.ValueId
+        val bt = self.type_of(base)
+        val (pe, ie) = if is_ptr(bt) || is_array(bt) then (base, index) else (index, base)
+        val pt = self.type_of(pe)
+        val p = self.rv(pe)
+        val i0 = self.rv(ie)
+        val elem = self.type_of(e)
+
+        self.at(e.span.start)
+
+        // The index as a `ptrdiff_t`: a negative one, compared unsigned, is past every bound.
+        val i = V(self.conv(i0, t_int_of(self.t.ptrdiff_type), e.span), t_int_of(self.t.ptrdiff_type))
+
+        if self.opts.check
+            pt.kind match
+                TArray(_, Some(n), None) ->
+                    val inside = self.const_word(i.v) match
+                        Some(w) -> if address then w <= n else w < n
+                        None -> false
+
+                    if !inside
+                        val bound = self.b.int(self.m.ptr_bits, i64.wrap(n))
+
+                        self.trap_if(self.b.cmp(if address then ir.CcUgt else ir.CcUge, i.v, bound))
+                _ -> ()
+
+        self.ptr_offset(p.v, i, self.size_of(elem), false, e.span)
+    end element_addr
+
+    // The address `&x` gives.
+    address_of(*self, x: Expr, e: Expr) -> V
+        val ty = ptr_to(self.type_of(x))
+
+        x.kind match
+            Unary(op, p) ->
+                if op == "*"
+                    val v = self.rv(p)
+
+                    return V(v.v, ty)
+            Index(base, index) -> return V(self.element_addr(base, index, x, true), ty)
+            _ -> ()
+
+        V(self.lv(x).addr, ty)
+    end address_of
+
+    // -- operators ------------------------------------------------------------------------------
+
+    unary(*self, op: string, x: Expr, e: Expr) -> V
+        val ty = unqual(self.type_of(e))
+
+        if op == "&" then return self.address_of(x, e)
+
+        if op == "*" then return self.load_value(self.lv(e), e.span)
+
+        if op == "++" || op == "--" then return self.incdec(op, x, true, e)
+
+        if op == "!"
+            val t = self.test(x, false)
+
+            self.at(e.span.start)
+
+            return V(self.b.ext(false, self.m.int(32), t), ty)
+
+        val v = self.promoted(self.rv(x), e.span)
+
+        self.at(e.span.start)
+
+        if is_floating(v.ty) then return v
+
+        if op == "+" then return v
+
+        if op == "~" then return V(self.b.bit_not(v.v), v.ty)
+
+        V(self.b.neg(self.mode(v.ty), v.v), v.ty)
+    end unary
+
+    // The overflow mode of `+ - *` and negation in type `t`: unsigned arithmetic wraps; signed is
+    // poison on overflow, a trap under `-fcheck`, and wraps under `-fwrapv`.
+    mode(self, t: CType) -> ir.Ovf =
+        if !self.signed(t) || self.opts.wrapv then ir.OvWrap elif self.opts.check then ir.OvTrap(ir.SgS) else ir.OvPoison(ir.SgS)
+
+    // `a op b` of two operands already converted to their common type `t`.
+    arith(*self, op: string, a: ir.ValueId, b: ir.ValueId, t: CType) -> ir.ValueId
+        val signed = self.signed(t)
+        val dm = if self.opts.check then ir.DmTrap else ir.DmPoison
+
+        if op == "+" then return self.b.add(self.mode(t), a, b)
+
+        if op == "-" then return self.b.sub(self.mode(t), a, b)
+
+        if op == "*" then return self.b.mul(self.mode(t), a, b)
+
+        if op == "/" then return self.b.div(if signed then ir.DvDivS else ir.DvDivU, dm, a, b)
+
+        if op == "%" then return self.b.div(if signed then ir.DvRemS else ir.DvRemU, dm, a, b)
+
+        if op == "&" then return self.b.bit(ir.BwAnd, a, b)
+
+        if op == "|" then return self.b.bit(ir.BwOr, a, b)
+
+        self.b.bit(ir.BwXor, a, b)
+    end arith
+
+    // `l << r` or `l >> r`, each operand promoted on its own (§6.5.7). An amount at or past the width,
+    // or negative, is poison; under `-fcheck` it traps, and so does a signed left shift whose result is
+    // not the mathematical one (a negative operand, or bits shifted into or past the sign).
+    shift(*self, op: string, l: V, r: V, at: Span, where: usize) -> V
+        val a = self.promoted(l, at)
+        val n = self.promoted(r, at)
+
+        self.at(where)
+
+        val bits = self.bits_of(a.ty)
+        val nb = self.bits_of(n.ty)
+
+        // A constant amount inside the width needs no check, and is a constant of the width.
+        val known = self.const_word(n.v) match
+            Some(w) -> if w < u64(bits) then Some(w) else None
+            None -> None
+
+        if self.opts.check && known.is_none() then self.trap_if(self.b.cmp(ir.CcUge, n.v, self.b.int(nb, i64(bits))))
+
+        val amt = known match
+            Some(w) -> self.b.int(bits, i64(w))
+            None ->
+                if nb > bits then self.b.trunc(if self.opts.check then ir.TrWrap else ir.TrPoisonU, self.m.int(bits), n.v)
+                elif nb < bits then self.b.ext(false, self.m.int(bits), n.v)
+                else n.v
+
+        if op == ">>" then return V(self.b.shift(if self.signed(a.ty) then ir.ShShrS else ir.ShShrU, ir.AmPoison, a.v, amt), a.ty)
+
+        val r0 = self.b.shift(ir.ShShl, ir.AmPoison, a.v, amt)
+
+        if self.opts.check && self.signed(a.ty)
+            val negative = self.b.cmp(ir.CcSlt, r0, self.b.int(bits, 0))
+            val back = self.b.shift(ir.ShShrS, ir.AmPoison, r0, amt)
+            val lost = self.b.cmp(ir.CcNe, back, a.v)
+
+            self.trap_if(self.b.bit(ir.BwOr, negative, lost))
+
+        V(r0, a.ty)
+    end shift
+
+    // A binary operator.
+    binary(*self, op: string, l: Expr, r: Expr, e: Expr) -> V
+        val ty = unqual(self.type_of(e))
+        val where = self.op_at(l.span.end, op, r.span.start)
+
+        if op == ","
+            self.rv(l)
+
+            return self.rv(r)
+
+        if op == "&&" || op == "||" || is_comparison(op)
+            val t = self.test(e, true)
+
+            self.at(where)
+
+            return V(self.b.ext(false, self.m.int(32), t), ty)
+
+        val a = self.rv(l)
+        val b = self.rv(r)
+
+        self.at(where)
+
+        if is_shift(op) then return self.shift(op, a, b, e.span, where)
+
+        self.arith_of(op, a, b, ty, e.span)
+    end binary
+
+    // `a op b` for `+ - * / % & | ^` with the result type `ty`: pointer arithmetic where an operand is a
+    // pointer, else both converted to their common type.
+    arith_of(*self, op: string, a: V, b: V, ty: CType, at: Span) -> V
+        if is_ptr(a.ty) && is_ptr(b.ty)
+            // `p - q`: the distance in elements (§6.5.6p9).
+            val size = self.size_of(pointee(a.ty))
+            val d = self.b.sub(ir.OvWrap, self.b.ptr_addr(a.v), self.b.ptr_addr(b.v))
+            val q = if size > 1 then self.b.div(ir.DvDivS, ir.DmPoison, d, self.b.int(self.m.ptr_bits, i64.wrap(size))) else d
+
+            return V(self.resize(q, true, self.bits_of(ty)), ty)
+
+        if is_ptr(a.ty) then return V(self.ptr_offset(a.v, b, self.size_of(pointee(a.ty)), op == "-", at), a.ty)
+
+        if is_ptr(b.ty) then return V(self.ptr_offset(b.v, a, self.size_of(pointee(b.ty)), false, at), b.ty)
+
+        if is_floating(a.ty) || is_floating(b.ty)
+            self.nyi(at, "floating point")
+
+            return self.placeholder(ty)
+
+        val ct = self.tables.common(a.ty, b.ty)
+        val x = self.conv(a, ct, at)
+        val y = self.conv(b, ct, at)
+
+        V(self.arith(op, x, y, ct), ct)
+    end arith_of
+
+    // `e` as a condition: an `i1` that is `want` exactly when C's test of it is true. A comparison
+    // compares, `!` inverts and `&&` and `||` short-circuit; anything else is compared with zero.
+    test(*self, e: Expr, want: bool) -> ir.ValueId
+        e.kind match
+            Unary(op, x) ->
+                if op == "!" && self.value_of(e).is_none() then return self.test(x, !want)
+            Binary(op, l, r) ->
+                if self.value_of(e).is_none() && is_comparison(op)
+                    return self.compare(op, l, r, e, want)
+                if self.value_of(e).is_none() && (op == "&&" || op == "||")
+                    val t = self.logical(op, l, r, e)
+
+                    return if want then t else self.b.bit(ir.BwXor, t, self.b.int(1, 1))
+            _ -> ()
+
+        val v = self.rv(e)
+
+        self.at(e.span.start)
+
+        if is_floating(v.ty)
+            self.nyi(e.span, "floating point")
+
+            return self.b.int(1, 0)
+
+        val zero = if is_ptr(v.ty) then self.b.null_ptr() else self.int_value(v.ty, 0)
+
+        self.b.cmp(if want then ir.CcNe else ir.CcEq, v.v, zero)
+    end test
+
+    // `l op r` for a comparison, as an `i1`: arithmetic operands in their common type, signed or
+    // unsigned by it; pointers by address (`cmit.md` § Pointers).
+    compare(*self, op: string, l: Expr, r: Expr, e: Expr, want: bool) -> ir.ValueId
+        val a = self.rv(l)
+        val b = self.rv(r)
+        val where = self.op_at(l.span.end, op, r.span.start)
+
+        self.at(where)
+
+        var x = a.v
+        var y = b.v
+        var signed = false
+
+        if is_ptr(a.ty) || is_ptr(b.ty)
+            x = self.conv(a, if is_ptr(a.ty) then a.ty else b.ty, e.span)
+            y = self.conv(b, if is_ptr(b.ty) then b.ty else a.ty, e.span)
+        elif is_floating(a.ty) || is_floating(b.ty)
+            self.nyi(e.span, "floating point")
+
+            return self.b.int(1, 0)
+        else
+            val ct = self.tables.common(a.ty, b.ty)
+
+            x = self.conv(a, ct, e.span)
+            y = self.conv(b, ct, e.span)
+            signed = self.signed(ct)
+
+        val cc = if op == "==" then ir.CcEq
+            elif op == "!=" then ir.CcNe
+            elif op == "<" then (if signed then ir.CcSlt else ir.CcUlt)
+            elif op == "<=" then (if signed then ir.CcSle else ir.CcUle)
+            elif op == ">" then (if signed then ir.CcSgt else ir.CcUgt)
+            else (if signed then ir.CcSge else ir.CcUge)
+
+        self.b.cmp(if want then cc else inverse(cc), x, y)
+    end compare
+
+    // `l && r` or `l || r` as an `i1`: an `if` region evaluates `r` only when `l` does not decide.
+    logical(*self, op: string, l: Expr, r: Expr, e: Expr) -> ir.ValueId
+        val a = self.test(l, true)
+        val where = self.op_at(l.span.end, op, r.span.start)
+
+        self.at(where)
+
+        val here = self.b.cur
+        val i = self.b.if_op(a, [self.m.int(1)], true)
+        val decided = self.b.int(1, if op == "&&" then 0 else 1)
+
+        self.b.at(self.b.entry_of(i, if op == "&&" then 0 else 1))
+
+        val rt = self.test(r, true)
+
+        self.at(where)
+        self.b.yields([rt])
+        self.b.at(self.b.entry_of(i, if op == "&&" then 1 else 0))
+        self.b.yields([decided])
+        self.b.at(here)
+        self.b.result(i, 0)
+    end logical
+
+    // `c ? y : n`: an `if` region with the result as its result — a struct's address, or nothing for
+    // `void`.
+    conditional(*self, c: Expr, y: Expr, n: Expr, e: Expr) -> V
+        val ty = unqual(self.type_of(e))
+        val t = self.test(c, true)
+
+        self.at(e.span.start)
+
+        var results: Buf[ir.TypeId] = buf()
+
+        if is_record(ty)
+            results.push(self.m.ptr())
+        elif !is_void(ty)
+            results.push(self.value_type(ty, e.span))
+
+        val here = self.b.cur
+        val i = self.b.if_op(t, results.view(), true)
+        var k: u32 = 0
+
+        for arm in [y, n]
+            self.b.at(self.b.entry_of(i, k))
+
+            val v = self.rv(arm)
+
+            self.at(e.span.start)
+
+            if results.is_empty() then self.b.yields([]) else self.b.yields([self.conv(v, ty, e.span)])
+
+            k += 1
+
+        self.b.at(here)
+
+        if results.is_empty() then V(NO_VALUE, ty) else V(self.b.result(i, 0), ty)
+    end conditional
+
+    // `=` or a compound assignment: the value stored, as the left operand then holds it.
+    assign(*self, op: string, target: Expr, value: Expr, e: Expr) -> V
+        val where = self.op_at(target.span.end, op, value.span.start)
+        val x = self.lv(target)
+        val t = unqual(x.ty)
+
+        if op == "="
+            val v = self.rv(value)
+
+            self.at(where)
+
+            if is_record(t)
+                self.b.copy(x.addr, v.v, self.b.int(self.m.ptr_bits, i64.wrap(self.size_of(t))), self.align_of(t), true)
+
+                return V(x.addr, t)
+
+            return self.stored(x, self.conv(v, t, e.span), e.span)
+
+        val old = self.load_value(x, e.span)
+        val r = self.rv(value)
+
+        self.at(where)
+
+        val bop = base_op(op)
+        val res = if is_shift(op) then self.shift(bop, old, r, e.span, where) else self.arith_of(bop, old, r, t, e.span)
+
+        self.stored(x, self.conv(res, t, e.span), e.span)
+    end assign
+
+    // Stores `v`, of `x`'s type, to `x`, and gives the value it then holds, a bit-field's promoted.
+    stored(*self, x: LV, v: ir.ValueId, at: Span) -> V
+        val back = self.store(x, v, at)
+
+        x.bf match
+            Some(bf) ->
+                val pt = self.tables.bit_field_promote(x.ty, bf.width)
+
+                V(self.resize(back, self.signed(x.ty), self.bits_of(pt)), pt)
+            None -> V(back, unqual(x.ty))
+
+    // `++x`, `--x`, `x++` or `x--` (`prefix` saying which): the new value, or the old. A bit-field
+    // narrower than `int` counts in its own width (`add.wrap i13`): its promotion cannot overflow, and
+    // converting back keeps the low bits, so that is exactly C's result.
+    incdec(*self, op: string, xe: Expr, prefix: bool, e: Expr) -> V
+        val where = if prefix then e.span.start else self.op_at(xe.span.end, op, e.span.start)
+        val x = self.lv(xe)
+        val t = unqual(x.ty)
+
+        self.at(where)
+
+        x.bf match
+            Some(bf) ->
+                if bf.width < self.t.int_size * 8
+                    val raw = self.load_bits(x, bf)
+                    val w = u32(bf.width)
+                    val one = self.b.int(w, 1)
+                    val next = if op == "++" then self.b.add(ir.OvWrap, raw, one) else self.b.sub(ir.OvWrap, raw, one)
+
+                    self.store_bits(x, bf, next)
+
+                    val pt = self.tables.bit_field_promote(t, bf.width)
+
+                    return V(self.resize(if prefix then next else raw, self.signed(t), self.bits_of(pt)), pt)
+            None -> ()
+
+        val old = self.load_value(x, e.span)
+
+        self.at(where)
+
+        val next = if is_ptr(t) then V(self.ptr_offset(old.v, V(self.b.int(32, 1), t_int()), self.size_of(pointee(t)), op == "--", e.span), t)
+            else self.arith_of(if op == "++" then "+" else "-", old, V(self.int_value(t_int(), 1), t_int()), t, e.span)
+        val now = self.stored(x, self.conv(next, t, e.span), e.span)
+
+        if prefix then now else old
+    end incdec
+
+    // -- calls ----------------------------------------------------------------------------------
+
+    call(*self, callee: Expr, args: Buf[Expr], e: Expr) -> V
+        val ret = unqual(self.type_of(e))
+
+        callee.kind match
+            Name(n) ->
+                if is_overflow_builtin(n) then return self.overflow(n, args, e)
+
+                if n == "__builtin_va_start" || n == "__builtin_va_end" || n == "__builtin_va_copy"
+                    self.nyi(e.span, "variadic arguments")
+                    return self.placeholder(ret)
+            _ -> ()
+
+        val ct = self.type_of(callee)
+        val ft = if is_ptr(ct) then pointee(ct) else ct
+        var direct: Option[ir.FuncId] = None
+
+        callee.kind match
+            Name(_) ->
+                self.c.typed_of(callee).unwrap().sym match
+                    Some(i) ->
+                        val s = self.c.sym(i)
+
+                        if s.kind == SymKind.Function then direct = Some(self.func_named(s.name, s.ty, ir.LkInternal, e.span))
+                    None -> ()
+            _ -> ()
+
+        val fp = if direct.is_none() then self.rv(callee).v else NO_VALUE
+        var ops: Buf[ir.ValueId] = buf()
+        var dst = NO_VALUE
+
+        if is_record(ret)
+            self.at(e.span.start)
+            dst = self.temp(ret)
+            ops.push(dst)
+
+        val (params, variadic, proto) = ft.kind match
+            TFunc(_, ps, v, p) -> (ps, v, p)
+            _ -> (buf(), false, true)
+        // What each argument is passed as: a call through a declaration with no prototype passes
+        // each promoted (§6.5.2.2p6), and its signature is made from them.
+        var passed: Buf[CType] = buf()
+
+        for i in 0..<args.len()
+            val v = self.rv(args[i])
+
+            self.at(e.span.start)
+
+            val pt = if proto && i < params.len() then decayed(params[i]) else self.tables.arg_promoted(v.ty)
+
+            passed.push(pt)
+
+            if is_record(pt)
+                if proto && i >= params.len() then self.nyi(args[i].span, "a struct passed to a variadic function")
+
+                // A `byval` argument is the address of a copy the call owns.
+                val copy = self.temp(pt)
+
+                self.b.copy(copy, v.v, self.b.int(self.m.ptr_bits, i64.wrap(self.size_of(pt))), self.align_of(pt), false)
+                ops.push(copy)
+            else
+                ops.push(self.conv(v, pt, args[i].span))
+
+        self.at(e.span.start)
+
+        val sig = if proto then self.sig_of(ft, e.span) else self.sig_parts(ret, passed, false, e.span)
+        val inst = direct match
+            Some(f) ->
+                // The function's own signature, unless the call made its own.
+                if self.m.func_at(f).sig == sig || proto then self.b.call(f, ops.view())
+                else self.b.call_indirect(sig, self.b.constant(self.m.address(ir.SymFunc(f), 0)), ops.view())
+            None -> self.b.call_indirect(sig, fp, ops.view())
+
+        if is_void(ret) then return V(NO_VALUE, ret)
+
+        if is_record(ret) then return V(dst, ret)
+
+        V(self.b.result(inst, 0), ret)
+    end call
+
+    // `__builtin_add_overflow(a, b, r)` and its kin, as clang computes them: both operands extended to
+    // the narrowest integer that holds every value of the three types — signed if any is, one bit
+    // wider for an unsigned type beside a signed one — and the operation done there with its overflow
+    // bit; the result wrapped to `*r`'s type and stored, and the call true when either the operation
+    // overflowed or the wrapped result is not the whole one. `long long` and `unsigned long long`
+    // operands meet in `i65`.
+    overflow(*self, name: string, args: Buf[Expr], e: Expr) -> V
+        val av = self.rv(args[0])
+        val bv = self.rv(args[1])
+        val pv = self.rv(args[2])
+
+        self.at(e.span.start)
+
+        val rt = unqual(pointee(pv.ty))
+        val types = [av.ty, bv.ty, rt]
+        var any_signed = false
+
+        for t in types
+            if self.signed(t) then any_signed = true
+
+        var wide: u32 = 0
+
+        for t in types
+            val w = if t.kind is TInt(Bool) then u32(1) else self.bits_of(t)
+            val need = w + (if any_signed && !self.signed(t) then u32(1) else u32(0))
+
+            if need > wide then wide = need
+
+        val a = self.resize(av.v, self.signed(av.ty), wide)
+        val b = self.resize(bv.v, self.signed(bv.ty), wide)
+        val k = if name == "__builtin_add_overflow" then ir.ArAdd elif name == "__builtin_sub_overflow" then ir.ArSub else ir.ArMul
+        val (res, flag) = self.b.arith_flag(k, if any_signed then ir.SgS else ir.SgU, a, b)
+        val rb = self.bits_of(rt)
+        var over = flag
+        var out = res
+
+        if wide > rb
+            out = self.b.trunc(ir.TrWrap, self.m.int(rb), res)
+
+            val back = self.b.ext(self.signed(rt), self.m.int(wide), out)
+
+            over = self.b.bit(ir.BwOr, flag, self.b.cmp(ir.CcNe, back, res))
+
+        self.b.store(out, pv.v, self.align_of(rt), rt.q.is_volatile)
+        V(over, t_int_of(Bool))
+    end overflow
+end Lowerer

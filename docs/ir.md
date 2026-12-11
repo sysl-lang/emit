@@ -51,15 +51,28 @@ These are the **value types**: the only things an SSA value can be.
 Aggregates are not values. A struct or array exists only in memory, described by a **layout**:
 
 ```
-layout %pair = struct { i32, f64 }
-layout %buf  = array 16 x i8
-layout %hdr  = struct packed { i8, i32 }
+layout %pair = struct { i32 @0, f64 @8 } size 16 align 8
+layout %buf  = array 16 x i8 size 16 align 1
+layout %hdr  = struct { i8 @0, i32 @1 } size 5 align 1
+layout %u    = struct { i32 @0, i8 @0 } size 4 align 4
+layout %rows = array 2 x %pair size 32 align 8
 ```
 
-A layout names its fields' types; EMIT computes offsets, size and alignment from the target's C
-rules, unless the layout is `packed` or gives explicit offsets (`struct { i32 @0, f64 @8 } size 16
-align 8`). Layouts are what signatures use to pass a struct by value (see Calls), and what
-`layout.offset`, `layout.size` and `layout.align` fold to constants.
+A layout states every field's type and offset, and its own size and alignment: the front end, which
+knows its language's rules, computes them, and EMIT only checks them (each field inside the size, the
+size a multiple of the alignment, the alignment a power of two). A packed struct is one whose offsets
+are packed; a union is fields that overlap; a field may be another layout, defined before it. Every
+layout is named. Layouts are what signatures use to pass a struct by value (see Calls), what a global
+of aggregate type is (see Functions, globals and attributes), and what `layout.offset`, `layout.size`
+and `layout.align` fold to constants.
+
+**Decided (Claude, 2026-12-10, D102):** explicit layouts only; an earlier draft had EMIT compute
+offsets from the target's C rules, which put a second copy of the front end's rules in EMIT, one that
+could disagree with the front end's `sizeof`.
+
+The **store size** of a value type — the bytes a `load` or `store` of it touches — is ⌈N/8⌉ for `iN`
+(an `i13` is 2 bytes, an `i65` 9), the format's size for a float, the pointer width for `ptr`, and the
+elements' for a vector.
 
 Types and layouts are interned in the module: two equal types have one `TypeId`.
 
@@ -583,7 +596,10 @@ sig %s = (i32, ptr, byval %pair, ...) -> sret %pair  cc c
 - `byval L` passes a struct of layout `L`: the caller gives a pointer to it, and EMIT copies or splits
   it as the target's C convention says.
 - `sret L` returns a struct of layout `L`: the call takes a destination pointer, `call @g(%a) into %dst`,
-  and EMIT decides whether it travels in registers or memory.
+  and EMIT decides whether it travels in registers or memory. In the signature's arrays the
+  destination is the first parameter, a `ptr`, and the function returns no values; the text writes it
+  as the result. A function definition names it after `into`:
+  `func @mk(%a: i32) -> sret %pair into %dst { … }`, where `%dst` is the first of its parameters.
 - `...` marks a variadic function. `va.start`, `va.arg`, `va.copy` and `va.end` are operations,
   lowered per target. `va.arg` comes in two forms, mirroring `byval`:
   - `%v = va.arg T, %ap` takes the next argument as a value of type `T`;
@@ -596,7 +612,9 @@ sig %s = (i32, ptr, byval %pair, ...) -> sret %pair  cc c
 - `cc` names the convention: `c` (the platform's C), `fast` (EMIT's own, free to change), `cold`,
   `preserve_all`, or a target-specific one.
 - integer parameters narrower than the convention's register say how to widen: `i8 zext`, `i16 sext`
-  — the C convention's own rule, stated once in the signature.
+  — the C convention's own rule, stated once in the signature. A result may say so too
+  (`-> i8 zext`): Darwin's callee widens a narrow result, and a caller may then rely on it.
+  **Decided (Claude, 2026-12-10, D103):** extension on results, and `sret` as the first parameter.
 
 **Tail calls.** There are two kinds, and they never blur:
 
@@ -694,10 +712,18 @@ state; state is a derived analysis.
 func @name(%a: i32, %p: ptr noalias nonnull) -> i32  cc c  effects(reads, traps)  file "f.c" { … }
 decl @puts(ptr) -> i32  cc c
 global @count : i64 = i64 0, align 8
-global @msg : array 6 x i8 = "hello\00", align 1, constant
+global @msg : %a6.i8 = { 0: "hello\00" }, align 1, constant
 global @tab : ptr = @msg, align 8
+global @pt : %pair = { 0: i32 7, 8: f64 2.5 }, align 8, export
+global @zero : %pair = {}, align 8
 ```
 
+- **Initialisers**: a global of a value type is initialised by a constant of that type; a global of a
+  layout by **pieces**, each at a byte offset: a constant (whose store size it fills) or a string of
+  bytes, written with printable characters as they are and any other byte, `"` and `\` as `\` and two
+  hex digits. Pieces are in increasing order and do not overlap, and each ends inside the layout;
+  every byte no piece names is zero, so `{}` is all zeros. A bit-field's bits are bytes like any
+  others. **Decided (Claude, 2026-12-10, D104).**
 - **Linkage**: `export`, `internal` (the default), `weak`, `common`; imports are `decl`s, and an
   imported global is `global @errno_val : i32, extern`.
 - **`thread_local`** on a global gives each thread its own copy (C's `_Thread_local`). Its address,

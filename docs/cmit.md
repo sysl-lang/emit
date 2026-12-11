@@ -35,7 +35,7 @@ data layout cannot disagree. Bitty8's 16-bit-`int` target stays available, for E
 | `float`, `double`, `long double` | `f32`, `f64`, `f64` (Darwin) |
 | any pointer | `ptr` |
 | a struct, union or array | a `layout`, used in memory and in signatures only |
-| a bit-field | its storage unit's integer type, with shifts and masks around each access; a store loads the unit, **freezes** it, masks in the new bits and stores it, so a fresh struct's other fields do not turn the stored one to poison (`ir.md § Poison and freeze`) |
+| a bit-field | an integer of its own width (`unsigned v : 13` is an `i13`), read from just the bytes holding it — a load of `i(8n)` at its first byte, a shift, a `trunc.wrap` — and promoted; a store loads those bytes, **freezes** them, masks in the new bits and stores them, so a fresh struct's other fields do not turn the stored one to poison (`ir.md § Poison and freeze`). Its layout names each byte a bit-field holds as an `i8` (D105) |
 
 ## Storage of locals
 
@@ -54,12 +54,24 @@ the interpreter still reports the program that relied on it.
 | signed `+ - *`, unary `-` | `add.poison.s` … | `add.trap.s` … |
 | unsigned `+ - *` | `add.wrap` … | the same — unsigned arithmetic is defined |
 | `/` `%` | `div.s.poison`, `rem.u.poison` … | `div.s.trap` … |
-| `<<` `>>` | `shl.poison`, `shr.s.poison`/`shr.u.poison` (an amount ≥ the width is poison) | an amount check that traps |
-| signed `<<` overflow | the bits are lost (C's UB is defined to wrap here) | a check that traps |
-| `-fwrapv` | signed ops use `wrap` | — |
+| `<<` `>>` | `shl.poison`, `shr.s.poison`/`shr.u.poison` (an amount ≥ the width is poison; a wider amount is narrowed by `trunc.poison.u`) | `cmp.uge` of the promoted amount against the width (a negative one compares huge), then `if { trap }` |
+| signed `<<` overflow | the bits are lost (C's UB is defined to wrap here) | the result negative, or `shr.s` of it not the operand, traps |
+| `-fwrapv` | signed `+ - *` and negation use `wrap`; `/` and `%` stay poison for `INT_MIN / -1`, as clang's `-fwrapv` leaves them | — |
 
 **`-fcheck`** makes every arithmetic undefined behaviour trap at its source location: an
-UBSan-style mode that costs a compare and branch per operation, not a runtime library.
+UBSan-style mode that costs a compare and branch per operation, not a runtime library. A trap's
+location is its operator's, as clang reports it: the place written after the left operand, past
+white space, comments and parentheses (inside a macro's expansion, the right operand's). A constant
+amount inside the width and a constant index inside the bound need no check (D111).
+
+The arithmetic of a type narrower than `int` happens in `int` after promotion, so it cannot
+overflow, and converting back wraps (implementation-defined, and wrapping on every target EMIT has).
+`++` and `--` on a bit-field narrower than `int` count in the field's own width (`add.wrap i13`),
+which is exactly C's result. `__builtin_add_overflow`, `sub` and `mul` compute in the narrowest
+integer holding every value of their three types, as clang does — signed if any is, one bit wider
+for an unsigned type beside a signed one — so `long long` and `unsigned long long` meet in `i65`:
+`add.flag.s`, the result wrapped to `*r`'s type, and the answer true when either the flag or the
+wrapping lost something (D106).
 
 Floating point is `rne ignore` by default (C's `FENV_ACCESS OFF`); `#pragma STDC FENV_ACCESS ON`
 switches the operations in its scope to `dyn observe`. `FP_CONTRACT ON` (the default, as clang's)
@@ -89,7 +101,7 @@ cmit keeps C's structure where C has it:
 | `while`, `for`, `do … while` | a `loop` region holding a `block` region for the body; the canonical forms are below |
 | `switch` | a `block` region whose body is plain blocks: a `switch` terminator to one block per case, fall-through as a branch to the next, `break` as a `break` out of the region |
 | `return` | `ret` |
-| `goto`, labels | the function is lowered as **plain blocks throughout**: no regions at all |
+| `goto`, labels | the function's statements are lowered as **plain blocks throughout**, each label a block of its name; its expressions keep their `if` regions (`?:`, `&&`), which no jump enters or leaves |
 
 The IR's `continue` goes to the loop's head, but C's `continue` must still run a `for`'s step and a
 `do`'s test. So the C body sits in a `block` region of its own, `'body`. A C `continue` is a `break`
@@ -119,23 +131,49 @@ Locals live in stack slots (above), so these loops carry no block arguments when
 
 A `goto` may jump into and out of loops, which no region may do, so a function that holds one is
 lowered as a flat control-flow graph; EMIT's `structurize` can rebuild regions from it where the
-graph is reducible. Every other function keeps its regions.
+graph is reducible. Every other function keeps its regions. A `case` label inside a statement nested
+in its `switch` (Duff's device) would jump into that statement's region, so a structured function
+refuses it as not yet lowered; a function of plain blocks takes it. Code after a terminator that
+nothing reaches is not lowered, unless a label inside it can reach it (D109).
+
+A function whose end is reached returns: nothing from a `void` function or through `sret`, 0 from
+`main` (§5.1.2.2.3), and poison from any other, since using that value is undefined (§6.9.1p12).
 
 ## Functions, calls, globals
 
 - A function's signature comes from its prototype; `...` makes it variadic; `va_start`, `va_arg`,
   `va_copy` and `va_end` become the IR's `va.*` operations.
-- A struct parameter is `byval L`; a struct result is `sret L`. EMIT decides how it travels.
-- A narrow integer parameter carries `sext` or `zext` from its C type, so EMIT can follow the
-  platform's widening rule (`aarch64.md § The calling convention`).
+- A struct parameter is `byval L`; a struct result is `sret L`. EMIT decides how it travels. The
+  caller passes a `byval` argument as the address of a copy it made in a slot, so the callee may
+  change its parameter; it passes a slot for an `sret` result, and `return` copies into the
+  destination. A struct assignment is a `copy.overlap`, since `*p = *q` may have `p == q` (D110).
+- An integer parameter or result narrower than `int` carries `sext` or `zext` from its C type
+  (`_Bool` is an `i1 zext`), so EMIT can follow the platform's widening rule (`aarch64.md § The
+  calling convention`).
 - A call through an unprototyped declaration builds its signature at the call from the promoted
   argument types (C99 § 6.5.2.2).
 - `static` storage becomes `global`, with `internal` linkage unless `extern`-visible; `_Thread_local`
   is `thread_local`; tentative definitions are `common` only under `-fcommon`.
 - Static initialisers are IR constants: integers, floats, string bytes, `null`, and address-plus-offset
-  (`&arr[3]`, `&s.f`).
-- String literals are `constant` globals with `internal` linkage, one per distinct literal.
-- Every operation carries the location of the expression or statement it came from.
+  (`&arr[3]`, `&s.f`). An aggregate's are its layout's pieces, the bits of the bit-fields sharing
+  bytes gathered into one run of bytes; a later initializer replaces one it overlaps (§6.7.8p19).
+  A local aggregate's bytes are zeroed by `fill` and each initialized scalar stored.
+- String literals are `constant` globals with `internal` linkage, one per distinct literal, named
+  `str.K`; a block-scope `static` is an internal global named `f.x` after its function.
+- Every operation carries the location of the expression or statement it came from: an operator's
+  where it is written, any other expression's where it starts, a region's `yield` its statement's,
+  a function's closing return its closing brace (D107).
+- A local is a slot named after it (`x`, then `x.1` for another `x`); a layout is named after what it
+  is (`struct.tag`, `union.tag`, `struct.anon`, `a4.i32`) (D108).
+
+## Not lowered yet
+
+Each of these is refused at its place with `cmit cannot lower <what> yet` (D112): floating point,
+variable-length arrays (and `sizeof` of one), variadic function definitions and `va_*`, old-style
+function definitions, compound literals, wide string literals, a struct passed to a variadic
+function, a designator naming a member of an anonymous struct or union, an integer converted to a
+pointer in a static initializer, and a `case` label inside a nested statement of a structured
+function. `_Atomic`, `_Thread_local` and `_Complex` are refused by the parser before lowering.
 
 ## Testing
 

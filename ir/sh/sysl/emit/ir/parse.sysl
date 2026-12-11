@@ -146,6 +146,31 @@ private all_digits(s: string) -> bool
 
     true
 
+private hex_value(c: u8) -> u8 = if is_digit(c) then c - u8('0') else (c | 0x20) - u8('a') + 10
+
+// The bytes a quoted string stands for: each `\HH` one byte, every other character itself; none when
+// a `\` is not followed by two hex digits.
+private unescape(text: string) -> Option[Buf[u8]]
+    var out: Buf[u8] = buf()
+    val b = text.bytes
+    var i: usize = 0
+
+    while i < b.len
+        if b[i] != u8('\\')
+            out.push(b[i])
+            i += 1
+            continue
+
+        if i + 2 >= b.len then return None
+
+        if !is_hex_digit(b[i + 1]) || !is_hex_digit(b[i + 2]) then return None
+
+        out.push(hex_value(b[i + 1]) * 16 + hex_value(b[i + 2]))
+        i += 3
+
+    Some(out)
+end unescape
+
 // The front end's name behind printed name `name`, given the names already read in its namespace.
 private restore[V](name: string, seen: Map[string, V]) -> string
     if all_digits(name) then return ""
@@ -320,6 +345,9 @@ private struct Header
     linkage: Linkage
     effects: Effects
     file: u32
+    // Each parameter's attribute and each result's; an `sret` destination is the first parameter.
+    attrs: Buf[PAttr] = buf()
+    rattrs: Buf[PAttr] = buf()
 
 private struct Parser
     toks: Buf[Token]
@@ -345,6 +373,7 @@ private struct Parser
     // Operations whose result types (or, for a `loop`, entry parameters' types) wait for operands.
     pending: Buf[(InstId, Span)]
     scopes: Buf[Scope]
+    layouts: Map[string, LayoutId] = map()
 
     // -- tokens ----------------------------------------------------------------------------------
 
@@ -609,13 +638,50 @@ private struct Parser
                     h.names.push(self.name(u8('%'), "a parameter")?)
                     self.expect_punct(":")?
 
-                h.params.push(self.ty()?)
+                val (t, a) = self.param_type()?
+
+                h.params.push(t)
+                h.attrs.push(a)
 
                 if self.accept_punct(")") then break
 
                 self.expect_punct(",")?
 
-        h.results = self.results()?
+        if self.accept_punct("->")
+            if self.accept_word("sret")
+                val l = self.layout_name()?
+                var ps: Buf[TypeId] = buf()
+                var ats: Buf[PAttr] = buf()
+                var ns: Buf[(string, Span)] = buf()
+
+                ps.push(self.m.ptr())
+                ps.extend(h.params.view())
+                ats.push(PaSret(l))
+                ats.extend(h.attrs.view())
+
+                if named
+                    self.expect_word("into")?
+                    ns.push(self.name(u8('%'), "the destination's name")?)
+                    ns.extend(h.names.view())
+
+                h.params = ps
+                h.attrs = ats
+                h.names = ns
+            else if !self.accept_punct("(")
+                val (t, a) = self.result_type()?
+
+                h.results.push(t)
+                h.rattrs.push(a)
+            else
+                loop
+                    val (t, a) = self.result_type()?
+
+                    h.results.push(t)
+                    h.rattrs.push(a)
+
+                    if self.accept_punct(")") then break
+
+                    self.expect_punct(",")?
 
         loop
             val w = self.word()
@@ -651,6 +717,124 @@ private struct Parser
 
         Ok(h)
     end header
+
+    // A parameter's type and attribute: `T`, `T sext`, `T zext`, or `byval %L`, which passes a `ptr`.
+    private param_type(*self) -> Result[(TypeId, PAttr), Diagnostic]
+        if self.accept_word("byval") then return Ok((self.m.ptr(), PaByval(self.layout_name()?)))
+
+        if self.word() == "sret" then return Err(error(self.span(), "`sret` is written as the result: `-> sret %L`"))
+
+        self.result_type()
+
+    // A result's type and attribute: `T`, `T sext` or `T zext`.
+    private result_type(*self) -> Result[(TypeId, PAttr), Diagnostic]
+        val t = self.ty()?
+
+        if self.accept_word("sext") then return Ok((t, PaSext))
+
+        if self.accept_word("zext") then return Ok((t, PaZext))
+
+        Ok((t, PaNone))
+
+    // The signature a header describes.
+    private sig_of(*self, h: Header) -> SigId =
+        self.m.sig_with(h.params.view(), h.attrs.view(), h.results.view(), h.rattrs.view(), h.variadic, h.cc)
+
+    // `%name`, a layout defined above.
+    private layout_name(*self) -> Result[LayoutId, Diagnostic]
+        val (n, sp) = self.name(u8('%'), "a layout")?
+
+        self.layouts.get(n) match
+            Some(l) -> Ok(l)
+            None -> Err(error(sp, s"no layout is named `%${n}`"))
+
+    // A field's, an element's or a global's type: a value type or `%layout`.
+    private elem(*self) -> Result[LElem, Diagnostic]
+        if self.sigil() == u8('%') then return Ok(LeLayout(self.layout_name()?))
+
+        Ok(LeType(self.ty()?))
+
+    // `%name = struct { E @off, … } size S align A`, or `%name = array N x E size S align A`.
+    private layout_item(*self) -> Result[unit, Diagnostic]
+        val (name, sp) = self.name(u8('%'), "the layout's name")?
+
+        if self.layouts.get(name) is Some(_) then return Err(error(sp, s"`%${name}` is defined twice"))
+
+        self.expect_punct("=")?
+
+        var shape = ShArray(0, LeType(self.m.int(8)))
+
+        if self.accept_word("struct")
+            var fs: Buf[Field] = buf()
+
+            self.expect_punct("{")?
+
+            if !self.accept_punct("}")
+                loop
+                    val e = self.elem()?
+                    val (off, osp) = self.name(u8('@'), "a field's offset, `@N`,")?
+
+                    if !all_digits(off) || (off.len > 1 && off.bytes[0] == u8('0'))
+                        return Err(error(osp, "a field's offset is a decimal number"))
+
+                    val n = parse_ulong_base(off, 10) match
+                        Ok(v) -> u64(v)
+                        Err(_) -> return Err(error(osp, "a field's offset must fit 64 bits"))
+
+                    fs.push(Field(e, n))
+
+                    if self.accept_punct("}") then break
+
+                    self.expect_punct(",")?
+
+            shape = ShStruct(fs)
+        else if self.accept_word("array")
+            val n = self.number("an element count")?
+
+            self.expect_word("x")?
+            shape = ShArray(n, self.elem()?)
+        else
+            return Err(self.fail("`struct` or `array`"))
+
+        self.expect_word("size")?
+
+        val size = self.number("a size")?
+
+        self.expect_word("align")?
+
+        val align = self.small("an alignment")?
+
+        self.layouts.put(name, self.m.layout(Layout(name, shape, size, align)))
+        Ok(())
+    end layout_item
+
+    // A layout global's initialiser: `{ off: constant or "bytes", … }`.
+    private pieces(*self) -> Result[Buf[Piece], Diagnostic]
+        var ps: Buf[Piece] = buf()
+
+        self.expect_punct("{")?
+
+        if self.accept_punct("}") then return Ok(ps)
+
+        loop
+            val off = self.number("a piece's offset")?
+
+            self.expect_punct(":")?
+
+            self.tok() match
+                TkStr(x) ->
+                    val sp = self.span()
+
+                    self.pos += 1
+                    ps.push(Piece(off, PvBytes(unescape(x) match
+                        Some(bs) -> bs
+                        None -> return Err(error(sp, "a byte is escaped as `\\` and two hex digits")))))
+                _ -> ps.push(Piece(off, PvConst(self.constant()?)))
+
+            if self.accept_punct("}") then return Ok(ps)
+
+            self.expect_punct(",")?
+    end pieces
 
     // A linkage word, taken if present.
     private linkage(*self) -> Option[Linkage]
@@ -726,9 +910,9 @@ private struct Parser
 
             if self.tok() == TkEnd || (depth == 0 && p == ",") then return
 
-            if p == "(" || p == "<" then depth += 1
+            if p == "(" || p == "<" || p == "{" then depth += 1
 
-            if p == ")" || p == ">" then depth -= 1
+            if p == ")" || p == ">" || p == "}" then depth -= 1
 
             self.pos += 1
 
@@ -756,7 +940,7 @@ private struct Parser
         self.claim(name, sp)?
         self.expect_punct(":")?
 
-        val t = self.ty()?
+        val t = self.elem()?
         var init_at: usize = 0
 
         if self.accept_punct("=")
@@ -784,7 +968,9 @@ private struct Parser
         if external == (init_at != 0)
             return Err(error(sp, if external then "an `extern` global has no initialiser" else "a global with no initialiser is `extern`"))
 
-        val g = self.m.global(Global(name, t, None, align, constant, linkage))
+        val g = t match
+            LeType(ty) -> self.m.global(Global(name, ty, None, align, constant, linkage))
+            LeLayout(l) -> self.m.layout_global(name, l, None, align, constant, linkage)
 
         self.globals.put(name, g)
 
@@ -800,7 +986,7 @@ private struct Parser
         self.claim(name, sp)?
 
         val h = self.header(defined, true)?
-        val id = self.m.func(name, self.m.sig(h.params.view(), h.results.view(), h.variadic, h.cc), h.linkage)
+        val id = self.m.func(name, self.sig_of(h), h.linkage)
         val f = self.m.func_at(id)
 
         f.effects = h.effects
@@ -831,33 +1017,39 @@ private struct Parser
         while self.tok() != TkEnd
             val w = self.word()
 
-            if w == "global" || w == "decl" || w == "func" then self.own_line()?
+            if w == "layout" || w == "global" || w == "decl" || w == "func" then self.own_line()?
 
-            if self.accept_word("global")
+            if self.accept_word("layout")
+                self.layout_item()?
+            else if self.accept_word("global")
                 self.global(&inits)?
             else if self.accept_word("decl")
                 self.function(false)?
             else if self.accept_word("func")
                 bodies.push(self.function(true)?)
             else
-                return Err(self.fail("`global`, `decl` or `func`"))
+                return Err(self.fail("`layout`, `global`, `decl` or `func`"))
 
         for (g, at) in inits
             self.pos = at
 
             val sp = self.span()
-            val c = self.constant()?
+            var x = self.m.globals[g.ix()]
+
+            if x.layout.is_some()
+                x.pieces = Some(self.pieces()?)
+            else
+                val c = self.constant()?
+                val ct = const_type(self.m.const_at(c))
+
+                if ct != x.ty
+                    return Err(error(sp, s"the initialiser is an ${type_text(self.m, ct)}, the global an ${type_text(self.m, x.ty)}"))
+
+                x.init = Some(c)
 
             // The initialiser was skipped to its `,`; nothing may stand between.
             if self.punct() != "," then return Err(self.fail("`,`"))
 
-            var x = self.m.globals[g.ix()]
-            val ct = const_type(self.m.const_at(c))
-
-            if ct != x.ty
-                return Err(error(sp, s"the initialiser is an ${type_text(self.m, ct)}, the global an ${type_text(self.m, x.ty)}"))
-
-            x.init = Some(c)
             self.m.globals[g.ix()] = x
 
         for (id, names, at) in bodies
@@ -1038,6 +1230,32 @@ private struct Parser
         self.operands(vs)?
         self.expect_punct(")")
 
+    // A call's `(args)`, then `into %dst` exactly when signature `s` (what `who` names) returns a
+    // struct; the destination goes into `vs` before the arguments, as the first parameter it is.
+    private call_rest(*self, vs: *Vals, s: SigId, who: string) -> Result[unit, Diagnostic]
+        var args = vals()
+
+        self.call_args(&args)?
+
+        val sp = self.span()
+        val into = self.accept_word("into")
+        val sret = self.m.sig_at(s).sret().is_some()
+
+        if into && !sret then return Err(error(sp, s"${who} returns no struct, so the call has no `into`"))
+
+        if !into && sret then return Err(error(sp, s"${who} returns a struct: `into %dst` expected"))
+
+        if into then self.operand(vs)?
+
+        val base = vs.ids.len()
+
+        for l in args.later
+            vs.later.push(Later(base + l.at, l.name, l.span))
+
+        vs.ids.extend(args.ids.view())
+        Ok(())
+    end call_rest
+
     // `^name` or `^name(args)`.
     private target(*self) -> Result[Target, Diagnostic]
         val (n, sp) = self.name(u8('^'), "a block")?
@@ -1181,7 +1399,7 @@ private struct Parser
             val callee = self.callee()?
             var vs = vals()
 
-            self.call_args(&vs)?
+            self.call_rest(&vs, self.m.func_at(callee).sig, s"`@${self.m.func_at(callee).name}`")?
 
             return Ok(self.make_typed(OpCall(callee), vs, sp))
 
@@ -1191,18 +1409,18 @@ private struct Parser
             val callee = self.callee()?
             var vs = vals()
 
-            self.call_args(&vs)?
+            self.call_rest(&vs, self.m.func_at(callee).sig, s"`@${self.m.func_at(callee).name}`")?
 
             return Ok(self.make(OpTailCall(callee), vs, [], buf(), 0, ""))
 
         if w == "call.indirect"
             val h = self.header(false, false)?
-            val s = self.m.sig(h.params.view(), h.results.view(), h.variadic, h.cc)
+            val s = self.sig_of(h)
             var vs = vals()
 
             self.expect_punct(",")?
             self.operand(&vs)?
-            self.call_args(&vs)?
+            self.call_rest(&vs, s, "the signature")?
 
             return Ok(self.make_typed(OpCallIndirect(s), vs, sp))
 

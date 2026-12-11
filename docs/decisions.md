@@ -1496,3 +1496,157 @@ register and a compare. *Split a volatile access* — breaks its one guarantee, 
 length to its low limb* — turns 2⁶⁴ + 4 bytes into 4, a defined program out of an undefined one.
 **Why:** the legal set says exactly what selection must cover, and `legal_errors` makes that a
 checked promise rather than a convention.
+
+## D102. Layouts state every offset, their size and their alignment
+*2026-12-10 · `ir.md` § Types; `ir/…/layout.sysl`, `module.sysl`, `print.sysl`, `parse.sysl`, `verify.sysl`*
+
+**Spec change.**
+**Decision:** A layout is named and written whole: `layout %pair = struct { i32 @0, f64 @8 } size 16
+align 8`, `layout %buf = array 16 x i8 size 16 align 1`. A field is a value type or a layout defined
+before it; a union is fields at one offset; a packed struct is one whose offsets are packed, so there
+is no `packed` keyword. The verifier checks the alignment is a power of two, the size a multiple of it,
+each field (an array's elements) inside the size, and each layout a field names defined before it.
+**Alternatives:** *EMIT computes offsets from the target's C rules (ir.md's first draft)* — a second
+copy of the front end's rules, one that could disagree with the front end's `sizeof` and
+`offsetof`, which are constants the program has already used. *Anonymous layouts written inline* — a
+signature, a global and a field all name the same struct, and one name keeps them one layout.
+**Why:** the front end decides the layout of its language's aggregates; EMIT needs only to know it.
+
+## D103. Signatures carry how a narrow integer widens, results too, and `sret` as the first parameter
+*2026-12-10 · `ir.md` § Calls; `ir/…/module.sysl`, `print.sysl`, `parse.sysl`, `verify.sysl`*
+
+**Spec change.**
+**Decision:** Each parameter and result of a signature has an attribute: none, `sext`, `zext` (an
+integer only), `byval %L` (a parameter only, passed as a `ptr`) or `sret %L`. `sret` is the first
+parameter, a `ptr`, of a signature with no results; the text writes it as the result, `-> sret %L`,
+a definition names it `-> sret %L into %dst`, and a call `call @mk(%a) into %dst`. A signature whose
+attributes are all none stores none, so it is the signature it was before.
+**Alternatives:** *Extension on parameters only (ir.md's first draft)* — Darwin's callee widens a
+narrow result and its callers rely on it, so the result needs the same word. *`sret` as a result
+value* — there is no value: the caller owns the memory, and the callee writes it through a pointer
+that is a parameter at every level below the text.
+**Why:** the C convention's rules, stated once in the signature, are what the back end lowers.
+
+## D104. A global of a layout is initialised by pieces; a value's store size is ⌈N/8⌉ bytes
+*2026-12-10 · `ir.md` § Types, § Functions, globals and attributes; `ir/…/layout.sysl`, `module.sysl`, `print.sysl`, `parse.sysl`, `verify.sysl`*
+
+**Spec change.**
+**Decision:** `global @g : %L = { 0: i32 7, 8: @x, 16: "ab\00" }`: pieces at byte offsets, each a
+constant or a run of bytes (printable characters as they are; any other byte, `"` and `\` as `\` and
+two hex digits), in increasing order, not overlapping, each inside the layout; every other byte is
+zero, and `{}` is all zero. A global of a value type keeps its constant initialiser. The store size
+of `iN` is ⌈N/8⌉ bytes. The interpreter does not lay out a global of a layout yet; cmit's tests of
+programs using one are ignored until it does.
+**Alternatives:** *`array 6 x i8 = "hello\00"` (ir.md's first draft)* — covers strings, not a struct
+holding a pointer, a string and a bit-field, which C's static data needs in one object. *A constant
+aggregate type* — aggregates are never values (D9); pieces describe memory, as a relocation table
+would. *Every byte written out* — a large zeroed array would be its size in text.
+**Why:** static data is bytes and relocations, and pieces are exactly that.
+
+## D105. A bit-field is accessed through the bytes holding it, as an integer of its width
+*2026-12-10 · `cmit.md` § Types; `cmit/…/lower_expr.sysl`, `lower.sysl`*
+
+**Spec change.**
+**Decision:** A bit-field `w` bits wide starting `s` bits into byte `k` is read by loading the
+⌈(s + w)/8⌉ bytes from `k` as one integer, `shr.u` by `s`, `trunc.wrap` to `iw`, and extending to its
+promoted type; a store loads those bytes, freezes them, clears the field's bits, ors the new ones in
+and stores them. The record's layout lists each byte bit-fields hold as an `i8` field.
+**Alternatives:** *The storage unit's integer type (cmit.md's first draft)* — a 4-byte load for a
+3-bit field reaches bytes of other members, and since poison is per byte (D13), a neighbour never
+written would make the field read poison, though C defines it; it could also read past a struct
+whose last bit-field ends before the unit does.
+**Why:** each access touches exactly the bytes C says the field occupies.
+
+## D106. Where cmit's odd widths come from
+*2026-12-10 · `cmit.md` § Arithmetic; `cmit/…/lower_expr.sysl`, `check_expr.sysl`*
+
+**Decision:** Two C constructs give EMIT's odd widths. A bit-field is a value of its own width
+(D105), and `++`/`--` on one narrower than `int` is `add.wrap iW`: its promotion cannot overflow and
+the conversion back keeps the low bits, so that is C's result. `__builtin_add_overflow`, `sub` and
+`mul` (checked as clang checks them, with clang's messages) compute in the narrowest integer holding
+every value of their three types — signed if any is signed, one bit wider for an unsigned type beside
+a signed one — so `long long` and `unsigned long long` meet in `i65`; `op.flag.s` or `.u`, the result
+wrapped to `*r`'s type and stored, and the answer the flag or'd with whether the wrapping changed it.
+**Alternatives:** *`_BitInt(N)`* — C23, outside cmit's C99 and C17. *Promoting a bit-field's `++`
+to `int`* — exact too, but no odd-width arithmetic would reach the back end from C at all.
+**Why:** the thin slice needs `i13` arithmetic and an `i65` carry from real C, and both are the exact
+semantics of what the programmer wrote.
+
+## D107. Where each operation's location is
+*2026-12-10 · `cmit.md` § Functions, calls, globals, § Arithmetic; `cmit/…/lower.sysl`, `lower_expr.sysl`, `lower_stmt.sysl`*
+
+**Decision:** A binary operator's operations, and the conversions of its operands to its type, are
+at the operator: the first place after the left operand's end past white space, comments, closing
+parentheses and line splices where the operator is written, and the right operand's start when it is
+not there (inside a macro's expansion). A postfix `++`/`--` is at its operator, a prefix one at the
+expression's start, every other expression at its start; a parameter's store at its declarator; a
+region's closing `yield` and terminator at its statement; the return made at a function's end at its
+closing brace. The file and line are the presumed ones (`#line`).
+**Alternatives:** *Every operation at its expression's start* — a trap at `a + b` would point at
+`a`, and two operators of one expression would share a place.
+**Why:** a trap under `-fcheck` reports where clang and UBSan report it.
+
+## D108. The names lowering gives
+*2026-12-10 · `cmit.md` § Functions, calls, globals; `cmit/…/lower.sysl`, `lower_stmt.sysl`, `lower_init.sysl`*
+
+**Decision:** A local's slot is its C name, or `x.1`, `x.2` for later locals of that name; a parameter
+value is its C name, and an `sret` destination `%sret`; temporaries are unnamed. A block-scope
+`static` is the internal global `f.x`; a string literal `str.K`, one per distinct literal. A layout is
+`struct.tag`, `union.tag` or `struct.anon`, then `.1` for a later one of that name; an array layout
+`aN.` followed by its element's name (`a4.i32`, `a2.a3.i8`, `a2.struct.s`). Regions are `'for`,
+`'while`, `'do`, `'body` and `'switch`, and a label's block is the label.
+**Alternatives:** *Numbered names only* — the printed IR could not be read against its C.
+**Why:** the IR reads as the C it came from, and no C name can clash with one containing a dot.
+
+## D109. Control flow lowering's rules beyond cmit.md's table
+*2026-12-10 · `cmit.md` § Control flow; `cmit/…/lower_stmt.sysl`*
+
+**Spec change.**
+**Decision:** In a function holding a `goto`, the statements are plain blocks and the expressions
+keep their `if` regions (`?:`, `&&`, `||`, `-fcheck`'s traps), since no jump enters or leaves an
+expression. A structured function refuses a `case` label inside a statement nested in its `switch`
+as not yet lowered; a function of plain blocks takes it. Statements after a terminator are not
+lowered unless a label inside them can be reached; their declarations still make their slots. A
+function reaching its end returns nothing (`void`, `sret`), 0 (`main`) or poison.
+**Alternatives:** *No regions at all in a `goto` function (cmit.md's first draft)* — an expression's
+`if` region is a tree no jump can cross, and flattening it would only lengthen the IR.
+*Lowering Duff's device by making the function plain blocks* — possible, and the obvious next step;
+refused for now so the switch lowering stays one shape.
+**Why:** each rule is the smallest that keeps every jump legal in the IR.
+
+## D110. Structs as values: copies the caller owns
+*2026-12-10 · `cmit.md` § Functions, calls, globals; `cmit/…/lower_expr.sysl`, `lower_stmt.sysl`*
+
+**Decision:** A struct expression's value is the address of its bytes. A `byval` argument is the
+address of a slot the caller copied it into; an `sret` call gets a fresh slot, which is its value; a
+`return` copies into the destination with `copy.overlap`; struct assignment is `copy.overlap`; a
+struct initialized from an expression is a `copy`; `?:` of structs yields one of two addresses.
+**Alternatives:** *Passing the original's address as `byval`* — the callee may write its parameter,
+and C gives it a copy. *`copy` for assignment* — `*p = *q` with `p == q` is defined C, and `copy`
+requires disjoint ranges.
+**Why:** every copy C's semantics make is explicit and checked by the interpreter.
+
+## D111. `-fcheck`'s checks, and division under `-fwrapv`
+*2026-12-10 · `cmit.md` § Arithmetic; `cmit/…/lower_expr.sysl`*
+
+**Decision:** A shift checks `cmp.uge` of its promoted amount against the width, so a negative one
+traps too, then narrows a wider amount with `trunc.wrap` (the check made it exact); a signed `<<`
+traps when its result is negative or `shr.s` of it is not the operand. A constant amount inside the
+width and a constant index inside its array's bound need no check. An array index is converted to
+`ptrdiff_t` and compared unsigned. `-fwrapv` wraps signed `+ - *` and negation only: `/` and `%` stay
+poison for `INT_MIN / -1`, as clang's `-fwrapv` leaves them undefined.
+**Alternatives:** *Checking every constant* — a trap that can never fire is noise in every module.
+**Why:** the checks are UBSan's, made where the operator is.
+
+## D112. What lowering refuses as not yet lowered
+*2026-12-10 · `cmit.md` § Not lowered yet; `cmit/…/lower*.sysl`*
+
+**Decision:** `cmit cannot lower <what> yet`, at the construct, once per place: floating point;
+variable-length arrays and `sizeof` of one; variadic definitions and `va_*`; old-style definitions;
+compound literals; wide string literals; a struct passed to a variadic function; a designator naming
+a member of an anonymous struct or union; an integer converted to a pointer in a static initializer;
+a `case` label inside a nested statement of a structured function. A unit with any error gets no
+functions. Calls through unprototyped declarations are lowered (cmit.md), through a signature built
+from the promoted arguments and the function's address.
+**Alternatives:** *Lowering a placeholder silently* — a module that verifies but means something else.
+**Why:** the thin slice needs none of them, and each refusal is a test that turns into a feature.
