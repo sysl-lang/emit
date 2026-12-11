@@ -46,6 +46,10 @@ operation type, its descriptor, the operand kinds and the verifier rules. The IR
 are therefore separate types, code over the skeleton is monomorphised with no dispatch, and each
 target owns its operation type in its own module; no enum holds every target's opcodes.
 
+The shared back-end passes (allocation, frame layout, branch relaxation, the object writers) are
+generic over a `Target` trait whose associated `Level` is the target's MIR level, and are
+monomorphised per target; see D129.
+
 The trait, `Level` (`ir/…/level.sysl`), declares four associated types: `Op`, the operation;
 `Ty`, what a value is typed by (an IR type, a register class); `Rule`, the descriptor's typing part;
 and `Env`, what the level's rules read beside the function (the IR's module). Its members, all

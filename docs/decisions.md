@@ -1899,3 +1899,38 @@ string literals", at that literal, and the rest is read under the first. An unpr
 a `u` or `U` one is read with that prefix, so its `\x` escapes are checked against the element's range.
 **Alternatives:** *Accept `L` with `u8`* as C11's implementation-defined case — clang refuses.
 **Why:** the oracle's behaviour is the one a user compares against.
+
+## D129. Many backends: one member per target, a `Target` trait, one dynamic seam
+*2026-12-11 · `design.md` § Targets; `mir.md` § Overview*
+
+**Decision:** (1) **One workspace member per target**: `a64/` now, `bitty8/`, `rv32/` and `x64/` later.
+The shared members (`ir`, `interp`, `legal`, and the future shared back-end member) never import a
+target. Adding a backend adds a member and edits no shared code. (2) **A `Target` trait**, in a shared
+member, with an associated `Level` (D4, D25, D75, D76). It supplies the target's `LegalTable`
+(D99/D100), whether it wants flattening, selection, the register file (classes, allocatable,
+callee-saved and reserved registers), the ABI boundary classifier (EMIT owns the ABI), the frame
+lowering hooks, encoding and the object format. Register allocation (D31), frame layout, branch
+relaxation, the object writers (Mach-O, ELF) and the pass manager are written once, generic over
+`T: Target`, and monomorphised per target: no virtual calls in hot loops. (3) **One dynamic boundary**:
+a `Backend` interface, `compile(module, options) -> object`, the only place a target is chosen at run
+time. The driver (the `emit` CLI) holds an explicit list of backends; there is no global registry
+filled by static initialisers, and a tool links only the target members it names. (4) **Target
+identity is structured data**: arch, os, abi and a typed feature set, not a triple string parsed in
+many places and not feature strings like "+neon,-fp-armv8". (5) **cmit derives its C type sizes and
+alignments from the backend target's data layout** instead of restating them; cmit's own `Target`
+values stay until that change is built. (6) **One shared conformance suite**: the same IR programs run
+on the IR interpreter and through each target's selected-MIR interpreter (D128), and natively or on an
+emulator where available, against every target rather than each target keeping its own tests.
+**Alternatives:** *One member holding every target* — each backend edits shared code and every tool
+links every target. *Virtual `TargetInstrInfo`/`TargetRegisterInfo` objects* (LLVM) — dispatch in
+every hot loop of allocation and encoding. *A global registry filled by static initialisers*
+(`InitializeAllTargets`, TargetRegistry) — link-order and initialisation hazards, and every tool pays
+for every target. *Triple strings and feature strings* — parsed in many places, spelling errors found
+at run time. *cmit keeping its own size tables* — clang and LLVM keep two copies of the datalayout, a
+known source of mismatches. *Per-target test suites* — the same program is checked differently on
+each target.
+**Why:** a static contract makes the target a type, so shared passes are specialised with no dispatch
+and the compiler refuses a missing hook; one dynamic seam keeps run-time selection where a user
+needs it and nowhere else. Structured identity and one datalayout leave a single place for each fact.
+**Revisit when:** a second target is built and the `Target` trait shows a hook that most targets
+leave empty, or when a tool must load targets as plugins.

@@ -190,6 +190,17 @@ can be measured, and Mach-O comes with it.
 16-bit pointers exposes every width assumption early. CRAFT-2 and RV32 follow once the
 target-description shape is settled.
 
+**Decided (Claude, 2026-12-11, D129):** many backends, as in LLVM, with the target as a static
+contract and one dynamic seam. Each target is its own workspace member (`a64/`, later `bitty8/`,
+`rv32/`, `x64/`); shared members never import a target, so a new backend edits no shared code. A
+`Target` trait with an associated `Level` supplies the legal table, flattening, selection, register
+file, ABI classifier, frame hooks, encoding and object format; allocation, frame layout, branch
+relaxation, the object writers and the pass manager are written once, generic over `T: Target`, with
+no virtual calls in hot loops. The only run-time choice is a `Backend` interface,
+`compile(module, options) -> object`, held in the driver's explicit list: no global registry. Target
+identity is structured data (arch, os, abi, typed features), not a triple string. cmit will take C
+sizes from the target's data layout. One conformance suite runs against every target.
+
 ## The repository
 
 A workspace (`sysl.hocon`): the back end's members, the front end it is developed against, and
