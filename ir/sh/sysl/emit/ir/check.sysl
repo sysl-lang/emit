@@ -1,0 +1,435 @@
+module sh.sysl.emit.ir
+
+import sysl.buf.{Buf, buf}
+
+// The skeleton's verifier (`docs/ir.md § The verifier`, `docs/decisions.md` D76): what every level's
+// functions owe, whatever their operations. Each operation is listed once and has a location; each
+// block is non-empty and ends in its one terminator; each use is dominated by its definition, region
+// nesting included; operand and region counts are the descriptor's; each target is a block of the
+// branch's own region other than its entry, passed its parameters. The level's rules
+// (`Level.refers`, `Level.check`) run inside the same walk, so errors come in block order.
+
+// One error: the function it is in ("" for the module's own tables), the operation it is about (none
+// for a block or a slot), that operation's word and location, and what is wrong.
+struct VerifyError
+    func: string
+    inst: Option[InstId]
+    op: string
+    loc: Loc
+    message: string
+
+// `@f: add #3:5: message`, `@f: message` for an error about no one operation, and `module: message`
+// for one in the module's own tables. An operation with no source location has no `#`.
+error_text(e: VerifyError) -> string
+    if e.func == "" then return s"module: ${e.message}"
+
+    if e.op == "" then return s"@${e.func}: ${e.message}"
+
+    val at = if e.loc.line == 0 && e.loc.col == 0 then "" else s" #${e.loc.line}:${e.loc.col}"
+
+    s"@${e.func}: ${e.op}${at}: ${e.message}"
+
+// Appends every error of `f`, at level `L` beside `env`, to `out`.
+verify_func[L: Level](env: L::Env, f: &Func[L], out: Buf[VerifyError])
+    var c = Checker(env, f, out, buf(), buf(), buf(), buf(), buf())
+
+    c.run()
+
+is_pow2(a: u64) -> bool = a != 0 && (a & (a - 1)) == 0
+
+// `1 operand`, `2 operands`.
+count_of(n: usize, word: string) -> string = if n == 1 then s"1 ${word}" else s"${n} ${word}s"
+
+// `a` or `an`, for `word`.
+article(word: string) -> string
+    for v in ["a", "e", "i", "o", "u"]
+        if word.starts_with(v) then return "an"
+
+    "a"
+
+// How many regions an operation described by `d` owns, in words: `none`, `one`, `one or two`.
+region_range[R](d: OpDesc[R]) -> string
+    val words = ["none", "one", "two"]
+
+    if d.min_regions == d.max_regions then words[usize(d.min_regions)] else s"${words[usize(d.min_regions)]} or ${words[usize(d.max_regions)]}"
+
+// Checks one function of level `L`. A level's rules reach it through `Level.refers` and `Level.check`
+// and report with `fail`.
+struct Checker[L: Level]
+    env: L::Env
+    f: &Func[L]
+    out: Buf[VerifyError]
+    // Where each operation sits, or none for one in no block.
+    pos: Buf[Option[(BlockId, u32)]]
+    // The region each block is listed in, or -1.
+    home: Buf[i64]
+    // Each block's immediate dominator within its region: the entry's is itself, an unreachable
+    // block's -1.
+    idom: Buf[i64]
+    // Each block's number in its region's postorder.
+    ponum: Buf[i64]
+    // Each block's predecessors within its region.
+    preds: Buf[Buf[u32]]
+
+    run(*self)
+        self.place()
+        self.dominators()
+
+        for s in self.f.slots
+            if !is_pow2(u64(s.align)) then self.fail_block(s"slot `$$${s.name}`: alignment ${s.align} is not a power of two")
+
+        for r in 0..<self.f.regions.len()
+            val reg = self.f.regions[r]
+
+            if reg.blocks.is_empty()
+                reg.parent match
+                    Some(p) -> self.fail(p, s"region ${r} has no blocks")
+                    None -> ()
+
+            for b in reg.blocks
+                self.block(b)
+    end run
+
+    // -- errors ----------------------------------------------------------------------------------
+
+    // Reports `message` about operation `i`.
+    fail(*self, i: InstId, message: string)
+        val n = self.f.inst_at(i)
+        val loc = if n.loc.ix() < self.f.locs.len() then self.f.loc_at(n.loc) else Loc(0, 0, 0)
+
+        self.out.push(VerifyError(self.f.name, Some(i), L.word(n.op), loc, message))
+
+    // Reports `message` about no one operation.
+    fail_block(*self, message: string)
+        self.out.push(VerifyError(self.f.name, None, "", Loc(0, 0, 0), message))
+
+    // -- names in messages -----------------------------------------------------------------------
+
+    // A constant always dominates its uses, so only a parameter or a result is named here.
+    private value(self, v: ValueId) -> string
+        val name = self.f.value_at(v).name
+
+        if name != "" then s"%${name}" else s"value ${u32(v)}"
+
+    block_name(self, b: BlockId) -> string
+        val name = self.f.block_at(b).name
+
+        if name != "" then s"^${name}" else s"block ${u32(b)}"
+
+    region_name(self, r: RegionId) -> string
+        val label = self.f.region_at(r).label
+
+        if label != "" then s"'${label}" else s"region ${u32(r)}"
+
+    ty(self, t: L::Ty) -> string = s"`${L.ty_text(self.env, t)}`"
+
+    // -- placing operations and dominators -------------------------------------------------------
+
+    // Records where each operation sits; one listed twice would define its results twice.
+    private place(*self)
+        for _ in 0..<self.f.insts.len()
+            self.pos.push(None)
+
+        for _ in 0..<self.f.blocks.len()
+            self.home.push(-1)
+            self.idom.push(-1)
+            self.ponum.push(-1)
+            self.preds.push(buf())
+
+        for r in 0..<self.f.regions.len()
+            for b in self.f.regions[r].blocks
+                if self.home[b.ix()] < 0 then self.home[b.ix()] = i64(r)
+
+                val is = self.f.block_at(b).insts
+
+                for k in 0..<is.len()
+                    val i = is[k]
+
+                    if self.pos[i.ix()] is Some(_)
+                        self.fail(i, "appears twice, so its results are defined twice")
+                    else
+                        self.pos[i.ix()] = Some((b, u32(k)))
+    end place
+
+    // The blocks of region `r` that block `b`'s terminator may go to.
+    private targets(self, b: BlockId, r: i64) -> Buf[u32]
+        var ts: Buf[u32] = buf()
+
+        self.f.last(b) match
+            Some(i) ->
+                val n = self.f.inst_at(i)
+
+                for k in 0..<n.succ_len
+                    val t = self.f.succ(i, k).block
+
+                    if t.ix() < self.f.blocks.len() && self.home[t.ix()] == r then ts.push(u32(t))
+            None -> ()
+
+        ts
+    end targets
+
+    // Each region's dominator tree over its own blocks (Cooper, Harvey and Kennedy).
+    private dominators(*self)
+        for r in 0..<self.f.regions.len()
+            val reg = self.f.regions[r]
+
+            if !reg.blocks.is_empty() then self.dominators_of(i64(r), u32(reg.entry()))
+
+    private dominators_of(*self, r: i64, entry: u32)
+        var po: Buf[u32] = buf()
+        var stack: Buf[(u32, u32)] = buf()
+
+        self.ponum[usize(entry)] = -2
+        stack.push((entry, 0))
+
+        while !stack.is_empty()
+            val top = stack.len() - 1
+            val (b, k) = stack[top]
+            val ts = self.targets(BlockId(b), r)
+
+            if usize(k) < ts.len()
+                stack[top] = (b, k + 1)
+
+                val t = ts[usize(k)]
+
+                self.preds[usize(t)].push(b)
+
+                if self.ponum[usize(t)] == -1
+                    self.ponum[usize(t)] = -2
+                    stack.push((t, 0))
+            else
+                stack.pop()
+                self.ponum[usize(b)] = i64(po.len())
+                po.push(b)
+
+        self.idom[usize(entry)] = i64(entry)
+
+        var changed = true
+
+        while changed
+            changed = false
+
+            for j in 0..<po.len()
+                val b = po[po.len() - 1 - j]
+
+                if b != entry
+                    var new = -1i64
+
+                    for p in self.preds[usize(b)]
+                        if self.idom[usize(p)] >= 0
+                            new = if new < 0 then i64(p) else self.intersect(i64(p), new)
+
+                    if self.idom[usize(b)] != new
+                        self.idom[usize(b)] = new
+                        changed = true
+    end dominators_of
+
+    private intersect(self, a: i64, b: i64) -> i64
+        var x = a
+        var y = b
+
+        while x != y
+            while self.ponum[usize(x)] < self.ponum[usize(y)]
+                x = self.idom[usize(x)]
+
+            while self.ponum[usize(y)] < self.ponum[usize(x)]
+                y = self.idom[usize(y)]
+
+        x
+
+    // Whether block `a` dominates block `b`, both of one region. Every block dominates an unreachable one.
+    private dominates(self, a: BlockId, b: BlockId) -> bool
+        if self.idom[b.ix()] < 0 then return true
+
+        if self.idom[a.ix()] < 0 then return false
+
+        var x = i64(u32(b))
+
+        loop
+            if x == i64(u32(a)) then return true
+
+            val up = self.idom[usize(x)]
+
+            if up == x then return false
+
+            x = up
+    end dominates
+
+    // Where `v` is defined: a block and the index of its operation there, -1 for a parameter.
+    private def_point(self, v: ValueId) -> Option[(BlockId, i64)] = self.f.value_at(v).def match
+        DParam(b, _) -> Some((b, -1))
+        DResult(i, _) -> self.pos[i.ix()] match
+            Some((b, k)) -> Some((b, i64(k)))
+            None -> None
+        DConst(_) -> None
+
+    // Whether `v`'s definition dominates a use by operation `k` of block `b`. A use inside a region is
+    // a use by the operation holding it, so a value defined inside a region is not seen after it.
+    private dominated(self, v: ValueId, b: BlockId, k: u32) -> bool
+        if self.f.value_at(v).def is DConst(_) then return true
+
+        val (db, dk) = self.def_point(v) match
+            Some(d) -> d
+            None -> return false
+
+        val home = self.f.block_at(db).region
+        var ub = b
+        var uk = i64(k)
+
+        loop
+            if ub == db then return dk < uk
+
+            val ur = self.f.block_at(ub).region
+
+            if ur == home then return self.dominates(db, ub)
+
+            val holder = self.f.region_at(ur).parent match
+                Some(p) -> self.pos[p.ix()]
+                None -> None
+
+            holder match
+                Some((pb, pk)) ->
+                    ub = pb
+                    uk = i64(pk)
+                None -> return false
+    end dominated
+
+    // Whether region `t` is `b`'s own or one holding it.
+    encloses(self, t: RegionId, b: BlockId) -> bool
+        var r = self.f.block_at(b).region
+
+        loop
+            if r == t then return true
+
+            val holder = self.f.region_at(r).parent match
+                Some(p) -> self.pos[p.ix()]
+                None -> None
+
+            holder match
+                Some((pb, _)) -> r = self.f.block_at(pb).region
+                None -> return false
+
+    // -- blocks and operations -------------------------------------------------------------------
+
+    private block(*self, b: BlockId)
+        val is = self.f.block_at(b).insts
+
+        if is.is_empty() then return self.fail_block(s"${self.block_name(b)} is empty")
+
+        for k in 0..<is.len()
+            val i = is[k]
+            val term = L.desc(self.f.inst_at(i).op).terminator
+
+            if term && k + 1 < is.len() then self.fail(i, s"is a terminator in the middle of ${self.block_name(b)}")
+
+            if !term && k + 1 == is.len() then self.fail(i, s"ends ${self.block_name(b)} but is not a terminator")
+
+            self.inst(b, u32(k), i)
+
+    // Operation `i`, the `k`th of block `b`: the skeleton's checks, then the level's.
+    private inst(*self, b: BlockId, k: u32, i: InstId)
+        val n = self.f.inst_at(i)
+
+        if n.loc.ix() >= self.f.locs.len() then self.fail(i, "has no location")
+
+        val missing = L.refers(self, i)
+
+        if missing != "" then return self.fail(i, missing)
+
+        // Operands, including the arguments it passes to its targets.
+        var known = true
+
+        for s in 0..<n.succ_len
+            if !self.uses(i, b, k, self.f.succ_args(self.f.succ(i, s))) then known = false
+
+        if !self.uses(i, b, k, self.f.args(i)) then return
+
+        val d = L.desc(n.op)
+        val want = d.operands
+
+        if want >= 0 && i64(n.args_len) != i64(want)
+            return self.fail(i, s"takes ${count_of(usize(want), "operand")}, not ${n.args_len}")
+
+        if n.succ_len > 0 && !d.targets then self.fail(i, "has targets but is not a branch")
+
+        if n.nregions < d.min_regions || n.nregions > d.max_regions
+            val w = L.word(n.op)
+
+            return self.fail(i, s"has ${count_of(usize(n.nregions), "region")}; ${article(w)} `${w}` has ${region_range(d)}")
+
+        if d.targets
+            for s in 0..<n.succ_len
+                self.target(b, i, self.f.succ(i, s), known)
+
+        L.check(self, b, i)
+    end inst
+
+    // Target `s` of branch `i` in block `b`: a block of `b`'s region other than its entry, passed as
+    // many arguments as it has parameters, of their types.
+    private target(*self, b: BlockId, i: InstId, s: Succ, known: bool)
+        val t = s.block
+
+        if t.ix() >= self.f.blocks.len() then return self.fail(i, s"branches to block ${u32(t)}, which does not exist")
+
+        val tb = self.f.block_at(t)
+
+        if tb.region != self.f.block_at(b).region
+            self.fail(i, s"branches to ${self.block_name(t)}, outside its region")
+        else if self.f.region_at(tb.region).entry() == t
+            self.fail(i, s"branches to ${self.block_name(t)}, the entry of its region")
+
+        if known
+            val got = self.types_of(self.f.succ_args(s))
+
+            self.agree(i, "passes", "argument", got.view(), self.params_of(t).view(), self.block_name(t), false)
+    end target
+
+    // Checks each of `vs` names a value whose definition dominates its use; false if one names none.
+    private uses(*self, i: InstId, b: BlockId, k: u32, vs: []const ValueId) -> bool
+        var ok = true
+
+        for v in vs
+            if v.ix() >= self.f.values.len()
+                self.fail(i, s"uses value ${u32(v)}, which does not exist")
+                ok = false
+            else if !self.dominated(v, b, k)
+                self.fail(i, s"the definition of ${self.value(v)} does not dominate this use")
+
+        ok
+
+    // `got` against `want`, in number and type: `i` `verb`s `noun`s where `whom` wants others.
+    agree(*self, i: InstId, verb: string, noun: string, got: []const L::Ty, want: []const L::Ty, whom: string, at_least: bool)
+        if got.len != want.len && !(at_least && got.len > want.len)
+            val wants = if at_least then s"at least ${want.len}" else s"${want.len}"
+
+            return self.fail(i, s"${verb} ${count_of(got.len, noun)} where ${whom} wants ${wants}")
+
+        for k in 0..<want.len
+            if got[k] != want[k] then self.fail(i, s"${noun} ${k} is ${self.ty(got[k])} where ${whom} wants ${self.ty(want[k])}")
+
+    types_of(self, vs: []const ValueId) -> Buf[L::Ty]
+        var ts: Buf[L::Ty] = buf()
+
+        for v in vs
+            ts.push(self.f.type_of(v))
+
+        ts
+
+    params_of(self, b: BlockId) -> Buf[L::Ty]
+        val blk = self.f.block_at(b)
+        var ts: Buf[L::Ty] = buf()
+
+        for k in 0..<blk.nparams
+            ts.push(self.f.type_of(blk.param(k)))
+
+        ts
+
+    results_of(self, i: InstId) -> Buf[L::Ty]
+        val n = self.f.inst_at(i)
+        var ts: Buf[L::Ty] = buf()
+
+        for k in 0..<n.nresults
+            ts.push(self.f.type_of(n.result(k)))
+
+        ts
+end Checker

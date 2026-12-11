@@ -41,14 +41,30 @@ level. It does not copy it into a different structure, so block identities, regi
 every location carry through, and SSA reaches the allocator unchanged.
 
 A level is a **type parameter** of the skeleton: `Func[L]`, over a level trait that supplies the
-operation type, its descriptor, the operand kinds and the verifier rules. The IR is `Func[Ir]`;
-AArch64's MIR is `Func[A64]`. The IR and every target's MIR are therefore separate types, code over
-the skeleton is monomorphised with no dispatch, and each target owns its operation type in its own
-module; no enum holds every target's opcodes.
+operation type, its descriptor, the operand kinds and the verifier rules. The IR is
+`Func[IrLevel]` (`Function` for short); AArch64's MIR is `Func[A64]`. The IR and every target's MIR
+are therefore separate types, code over the skeleton is monomorphised with no dispatch, and each
+target owns its operation type in its own module; no enum holds every target's opcodes.
+
+The trait, `Level` (`ir/…/level.sysl`), declares four associated types: `Op`, the operation;
+`Ty`, what a value is typed by (an IR type, a register class); `Rule`, the descriptor's typing part;
+and `Env`, what the level's rules read beside the function (the IR's module). Its members, all
+without a receiver, are `desc`, `word`, `ty_text`, and the verifier's two hooks, `refers` and
+`check`. The descriptor `OpDesc[R]` is shared: every field but `results` means the same at every
+level. Only an operation's `op` and a value's `ty` depend on the level, so every ID (`ValueId`,
+`InstId`, `BlockId`, `RegionId`) means the same entity at every level, and selection keeps them. A
+non-register operand (an immediate, a condition, a symbol, a frame object) is part of the level's
+`Op`, as the IR's alignment, type and slot are, so the operand pool holds only values.
+
+The verifier is shared as a framework (`Checker[L]`): placement, dominance, terminators, operand and
+region counts, and targets are checked once for every level, and the level's rules run inside the
+same walk. The printer and the parser are still the IR's own; they are split when the MIR text form
+is built.
 
 **Decided (user, 2026-12-10):** one shared skeleton for the IR and MIR. **Decided (Claude,
-2026-12-10, D4):** a level is a type parameter of it. **Decided (Claude, 2026-12-10, D25):** this
-pipeline, and one MIR level per target for every stage.
+2026-12-10, D4):** a level is a type parameter of it. **Decided (Claude, 2026-12-10, D75, D76):**
+the level trait's members, level-independent IDs, and how far the shared frameworks go. **Decided
+(Claude, 2026-12-10, D25):** this pipeline, and one MIR level per target for every stage.
 
 ## Legalisation
 

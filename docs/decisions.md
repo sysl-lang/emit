@@ -974,6 +974,59 @@ it. Its shape is fixed now: a word on the layout, read only by the classifier.
 **Revisit when:** an x86-64 target is started. SysV passes `long double _Complex` (class
 COMPLEX_X87) unlike a struct of two `long double`s.
 
+## D75. The level trait, and what depends on the level
+*2026-12-10 · `mir.md` § Overview; `ir/…/level.sysl`, `func.sysl`, `desc.sysl`*
+
+**Decision:** `trait Level` has four associated types — `Op` (the operation), `Ty` (what a value is
+typed by: an IR type, a register class), `Rule` (the descriptor's typing part) and `Env` (what the
+level's rules read beside the function: the IR's `&Module`) — and five members with no receiver:
+`desc(op) -> OpDesc[Rule]`, `word(op)`, `ty_text(env, t)`, and the verifier hooks `refers` and
+`check`. Only `Inst[L].op` and `Value[L].ty` depend on the level; `ValueId` and `InstId` index tags
+(`ValueTag`, `InstTag`), so every ID means the same entity at every level. The descriptor is one
+generic `OpDesc[R]`, every field but `results` shared. A non-register operand (immediate, condition,
+symbol, frame object) is part of the level's `Op`, as the IR's alignment, type and slot already are,
+so the operand pool holds only values and the skeleton checks every use's dominance without asking
+the level. The IR's level is named `IrLevel`, not `Ir`, because a type may not share its package's
+name up to case; `Function` is `Func[IrLevel]`.
+**Alternatives:** *IDs per level* (`Id[Inst[L]]`) — an IR `BlockId` would not be a MIR one, against
+"selection keeps block identities". *An operand type per level* (`type Operand`, MIR's `def`/`use`/
+`imm`/… in the pool) — every walk and the dominance check then need a hook to find the values among
+the operands, for a distinction the opcode already carries. *A descriptor type per level* — the
+skeleton's verifier would need a trait to read terminator, targets and region counts back out of it.
+*Members with a receiver* (a level as a value) — a value nobody needs, and the query would not fold.
+**Why:** a second level in the tests (`tests_level.sysl`'s `TestLevel`: four operations, values
+typed by a class number) builds, walks and verifies through the skeleton with nothing else, and the
+IR's tests pass through the same trait. sysl took all of it without a workaround: associated types,
+projections in fields and signatures (`Buf[Inst[L]]`, `[]const L::Ty`), receiverless members called
+through a parameter (`L.desc(op)`), and a trait member whose parameter is a generic type over `Self`
+(`*Checker[Self]`).
+**Revisit when:** the AArch64 level is written: its register-class values, its tied and early
+operands (expected in its `Rule`) and its implicit defs test whether the trait needs a member more.
+
+## D76. How far the shared frameworks go now
+*2026-12-10 · `design.md` § What EMIT takes from MLIR (item 3); `mir.md` § Overview; `ir/…/check.sysl`*
+
+**Decision:** The **verifier** is shared: `Checker[L]` checks what every level owes — each operation
+listed once and located, non-empty blocks ending in their one terminator, dominance of every use with
+regions nested, operand and region counts from the descriptor, slot alignment, and each target being
+a block of its own region other than the entry, passed its parameters' types — and calls the level's
+`refers` before the operand checks and its `check` after them, inside the same walk, so errors come in
+block order. The IR's rules (types, results, calls, `break`/`continue`, alignments, target counts)
+are its `check`. The **printer** and the **parser** stay the IR's until the MIR text form (D38) is
+built. **Use lists** and the **pass manager** do not exist yet at any level; they are written over the
+skeleton when they are written.
+**Alternatives:** *A generic printer now*, with a hook per operation — its level-independent part is
+the namer, the block headers and the location suffix (about sixty lines); the rest is the IR's
+structured syntax (`if`/`loop`/`block`, implicit `break` labels), and the hook shapes would be guessed
+for a text form that has no code. *A generic parser now* — the same, over 1,700 lines. *The IR's
+verifier untouched, with a second structural one for MIR* — two copies of dominance.
+**Why:** the verifier's skeleton part is the largest piece of level-independent logic, and a second
+level (the tests' `TestLevel`) uses it unchanged. Each target's checks now run before the IR's type
+rules and its target count for that operation, a reordering visible only where one operation breaks
+both; no existing test changed.
+**Revisit when:** the AArch64 MIR text form is implemented: split the printer into `Printer[L]` (namer,
+blocks, locations) plus an operation hook, and the parser likewise.
+
 ## D77. `_Alignas` on the definition is judged per declaration, as clang does
 *2026-12-10 · `c17.md` § 2.1, row 4*
 

@@ -150,9 +150,10 @@ open dialects.
 
 **Decided (Claude, 2026-12-10, D4):** a level is a **type parameter** of the shared skeleton,
 `Func[L]` over a level trait that supplies the operation type, its descriptor, the operand kinds and
-the verifier rules: the IR is `Func[Ir]`, AArch64's MIR `Func[A64]`. The IR and each target's MIR are
-then separated statically, code over the skeleton is monomorphised with no dispatch, and each target
-owns its operation type. It is not a variant of one operation enum.
+the verifier rules: the IR is `Func[IrLevel]`, AArch64's MIR `Func[A64]`. The IR and each target's
+MIR are then separated statically, code over the skeleton is monomorphised with no dispatch, and each
+target owns its operation type. It is not a variant of one operation enum. The trait's members and
+how far the shared frameworks go are D75 and D76 (`mir.md § Overview`).
 
 **Decided (Claude, 2026-12-10, D5):** graph regions arrive with the first e-graph work, not before.
 
