@@ -1076,6 +1076,7 @@ checked add of a value computed under `poison.s` is an ordinary program.
 **Why:** a pure operation's rule is "poison in, poison out", and a `trap` mode's trap is decided by
 the operands' values, which poison does not have. A zero divisor is the exception that proves it:
 there the trap does not depend on the dividend at all, so every value of the poison traps.
+**Superseded by D83:** a poison operand in a `trap` mode is undefined behaviour.
 
 ## D80. The interpreter's machine: frames and region cursors on its own stacks
 *2026-12-10 · `interpreter.md` § How it runs; `interp/…/machine.sysl`*
@@ -1128,3 +1129,26 @@ error naming it.
 wrongly must be caught where the program is wrong.
 **Why:** the smallest host set that lets a program write output and end with a status, each part of
 it checked as the IR's own calls are.
+
+## D83. A poison operand in a `trap` mode is undefined behaviour
+*2026-12-10 · decided by the director · `ir.md` § Integer arithmetic, § Undefined behaviour (item
+8); `interpreter.md` § Undefined behaviour and traps; `interp/…/eval.sysl`*
+
+**Supersedes D79.**
+**Decision:** A poison operand of an operation in a `trap` mode — `add`, `sub`, `mul`, `neg` and
+`abs` in `trap.s`, `trap.u` or `trap.su`; `div.*.trap` and `rem.*.trap`, dividend or divisor; and
+`ftoi.*.trap` — is undefined behaviour, a new item 8 of the list, which stays exhaustive (D14). The
+interpreter checks it before any overflow, zero or MIN / −1 check and reports `operand k is poison`,
+naming the first poison operand. The poison-trap-mode divisor leaves item 3 for item 8. The other
+modes keep propagating poison: `wrap` and `poison` give poison; a `flag` mode, which never traps,
+gives a poison value and a poison flag; `div.*.poison` and `rem.*.poison` give poison for a poison
+operand or a zero divisor. A zero divisor with no poison operand still traps in the `trap` mode.
+**Alternatives:** *D79, poison in and poison out with no trap* — compiled code cannot honour it: the
+register holds some bits, the check on them may fire, and a trap is observable, so legalised and
+selected code would disagree with the interpreter whenever the bits trip the check. *Trap whenever
+some value of the poison would* — compiled code cannot honour that either, for the bits that do not.
+*Folding it into item 3* — item 3 is the list of decisions; an operand of an arithmetic operation is
+not one, and its own item gives the report its own name.
+**Why:** undefined behaviour is the only rule that every outcome of compiled code refines. It is the
+same shape as branching on poison, and a front end that wants a checked operation on a maybe-poison
+value freezes it first.

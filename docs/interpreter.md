@@ -67,8 +67,9 @@ word first, cut to the width.
 
 **Decided (Claude, 2026-12-10, D78):** an integer is its words, as a constant's, and one poison flag;
 a poison value's words are zero. A value of a type not interpreted yet (pointers, floats and vectors,
-for now) has width 0, and an operation reading one is refused by name. **Decided (Claude, 2026-12-10,
-D79):** poison in a `trap` or `flag` mode (`ir.md § Integer arithmetic`).
+for now) has width 0, and an operation reading one is refused by name. **Decided (director,
+2026-12-10, D83, superseding D79):** a poison operand in a `trap` mode is undefined behaviour, item 8;
+a `flag` mode gives a poison value and a poison flag (`ir.md § Integer arithmetic`).
 
 ## Memory
 
@@ -95,11 +96,12 @@ fault the allocation and the offset. Each item of `ir.md § Undefined behaviour`
 |---|---|
 | 1 out-of-provenance or dead access | the provenance and liveness of every access |
 | 2 misaligned access | the address against the stated alignment |
-| 3 poison at a decision | every branch condition, selector, address, callee, `trap`-mode divisor, host function argument |
+| 3 poison at a decision | every branch condition, selector, address, callee, host function argument |
 | 4 data race | vector clocks per thread, a last-access record per byte |
 | 5 `unreachable` | reaching it |
 | 6 a call that does not match its callee | the call's signature against the callee's |
 | 7 a broken promise | `noalias` (the accesses through each), `nonnull`, `readonly`, `assume` |
+| 8 poison in a trap mode | every operand of a `trap`-mode operation, a division's dividend and divisor included, before any overflow or zero check; the report names the first poison operand (`add.trap.s: operand 1 is poison`) |
 
 A trap's kind is `overflow` (a `trap`-mode operation), `division by zero`, `division overflow` (MIN /
 −1) or `trap` (the operation). A host function decides on its arguments (what to write, what status
