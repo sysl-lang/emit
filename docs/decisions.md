@@ -2791,3 +2791,58 @@ in the test's own process* — the status, the streams and the current directory
 runner's.
 **Why:** a real process with real descriptors, exit status and directory, running the code the binary
 runs, with no build inside a test.
+
+## D191. Every cmit run test is also a native run, held to the interpreter's
+*2026-12-11 · `cmit.md` § Lowering; `interpreter.md`*
+
+**Decision:** `ran_with`, through which every cmit test that runs a program passes, runs `main` in
+EMIT's interpreter as before and then, when the target is Darwin arm64 and the interpreter's run ended
+in a way a machine can be held to, lowers the unit again, compiles it through the driver
+(`write_object`), links it with the system's linker, runs it, and requires agreement: a `ret` of one
+defined integer is `exit` with its low 8 bits and the same standard output; the host's `exit` the
+same; a trap is SIGTRAP (its output is not compared — a signal loses what stdio buffered). Undefined
+behaviour, a poison or pointer result, a limit or an interpreter error leave the native run out. A
+disagreement fails the test with both answers. cmit takes `driver` as a dev dependency for this —
+`driver` depends on `cmit` for the command, and a dev dependency closes no cycle in the build of
+either package.
+**Alternatives:** *Move the run tests to `driver`* — the programs live beside the features they test;
+moving several hundred would split each feature's tests across two packages. *Native as the only
+oracle* — the interpreter names undefined behaviour and the place of a trap, which a native run cannot.
+*A separate sweep* — a corpus run once is a report, not a guard; in `ran_with` every future run test is
+differential without anyone remembering to make it so.
+**Why:** D128/D129's rule is that the interpreter checks every stage; the native run is the last
+stage, and it found two classes of fault on its first day (an allocator bug, D193; programs that only
+linked because the interpreter never called a missing function). The cost is one link per program.
+
+## D192. A waiting run test names the exact refusal it waits for, and runs only at Darwin
+*2026-12-11 · `cmit.md` § Lowering*
+
+**Decision:** `pending_run(text, out, what)` skips only while lowering's diagnostics contain `cmit
+cannot lower <what> yet` — `what` is the refusal's own words (`floating point`, `a variadic function
+definition`, `a compound literal`, `a variable-length array`, `an old-style function definition`, `a
+designator naming a member of an anonymous struct or union`). Any other refusal fails the test. The
+tests that called a `runs` that always skipped now use `runs` (= `expect_ran`) or `pending_run`, and
+run at Darwin arm64 only.
+**Alternatives:** *Skip on any refusal* (before) — a test could sit skipped for a reason other than the
+one it names, and its TODO would lie. *Also run the b8cc-ported programs at Bitty8 in the interpreter*
+— Bitty8 has no native target, and its 16-bit space runs out under the interpreter's allocations for
+several of them (`inconclusive`), which is noise, not a check.
+**Why:** an ignored test's reason must be current; tying the skip to the exact diagnostic makes it so
+by construction.
+
+## D193. An unfixed operand sitting where a fixed one goes moves first
+*2026-12-11 · `mir.md` § Register allocation*
+
+**Decision:** when an operation's fixed-register operands are placed by one parallel copy, any operand
+with no fixed register whose value sits in one of those destinations — a `blr`'s address in `x0` when
+an argument is bound for `w0` — joins the same parallel copy, moving to the first allocatable register
+that nothing holds and no fixed operand wants; the operation then reads it there. With no such
+register the allocator refuses by name.
+**Alternatives:** *Let the value die there* (before) — the allocator saw the address's last use at the
+call and let the argument's copy overwrite it; the checker reported it, but the object path does not
+run the checker, so the program jumped to the argument (SIGBUS). *Constrain the address away from
+argument registers in selection* — a hint, not a guarantee, and every target would repeat it. *Spill
+the address when no register is free* — reachable only on a target with almost no registers; a
+refusal is honest and testable.
+**Why:** the fix sits where the hazard is — the one place fixed operands are met — and holds for any
+target and any operation with a mix of fixed and unfixed operands.
