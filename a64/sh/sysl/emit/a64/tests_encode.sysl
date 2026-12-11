@@ -1,0 +1,778 @@
+module sh.sysl.emit.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{FuncId, GlobalId, SymFunc, SymGlobal}
+import sh.sysl.emit.backend.{NOREG, fl, encode_pattern, pattern_matches, pattern_field}
+
+// The encoder (`docs/aarch64.md § Encoding`, D171–D178). Every expected word below was read once from the
+// system assembler — the form written in assembly, `clang -c -arch arm64`, then `objdump -d` — and is
+// recorded here, so the suite needs no tool to run.
+
+// -- helpers ----------------------------------------------------------------------------------------------
+
+private hx(w: u32) -> string
+    val digits = "0123456789abcdef"
+    var out = ""
+
+    for k in 0..<8
+        val nib = usize((w >> u32(28 - 4 * k)) & 15)
+
+        out = out + digits[nib..<nib + 1]
+
+    out
+
+private target_text(t: FixTarget) -> string = t match
+    FtSym(s) -> s match
+        SymFunc(f) -> s"f${u32(f)}"
+        SymGlobal(g) -> s"g${u32(g)}"
+    FtName(n) -> n
+
+private addend_text(a: i64) -> string = if a == 0 then "" else if a > 0 then s"+${a}" else s"${a}"
+
+private piece_text(p: Piece) -> string = p match
+    PcWord(w) -> hx(w)
+    PcFix(w, k, t, a) -> hx(w) + "/" + fix_kind_name(k) + ":" + target_text(t) + addend_text(a)
+    PcBranch(k, w, to) -> hx(w) + "/" + br_name(k) + s"^${to}"
+
+private pieces_text(ps: Buf[Piece]) -> string
+    var out = ""
+
+    for p in ps
+        out = if out == "" then piece_text(p) else out + " " + piece_text(p)
+
+    out
+
+private enc_with(op: MOp, d: []const PReg, u: []const PReg, wide: bool, ext: bool) -> string
+    var out: Buf[Piece] = buf()
+
+    encode_op(op, d, u, wide, ext, out) match
+        Err(e) -> e
+        Ok(_) -> pieces_text(out)
+
+// `op` with a 64-bit result.
+private enc(op: MOp, d: []const PReg, u: []const PReg) -> string = enc_with(op, d, u, true, false)
+
+private words_text(ws: Buf[u32]) -> string
+    var out = ""
+
+    for w in ws
+        out = if out == "" then hx(w) else out + " " + hx(w)
+
+    out
+
+private fix_text(f: Fixup) -> string = s"${f.at}:" + fix_kind_name(f.kind) + ":" + target_text(f.target) + addend_text(f.addend)
+
+private fixes_text(fs: Buf[Fixup]) -> string
+    var out = ""
+
+    for f in fs
+        out = if out == "" then fix_text(f) else out + " " + fix_text(f)
+
+    out
+
+// The section's bytes as little-endian words.
+private section_words(t: TextSection) -> string
+    var ws: Buf[u32] = buf()
+    var k: usize = 0
+
+    while k + 3 < t.bytes.len()
+        ws.push(u32(t.bytes[k]) | (u32(t.bytes[k + 1]) << 8) | (u32(t.bytes[k + 2]) << 16) | (u32(t.bytes[k + 3]) << 24))
+        k += 4
+
+    words_text(ws)
+
+private funcs_text(t: TextSection) -> string
+    var out = ""
+
+    for f in t.funcs
+        val one = s"@${f.name} ${f.at} ${f.size}"
+
+        out = if out == "" then one else out + "; " + one
+
+    out
+
+private section_of(text: string) -> TextSection = encode_module(final_module(text).unwrap()).unwrap()
+
+private section_error(text: string) -> string = encode_module(final_module(text).unwrap()) match
+    Ok(_) -> "encoded"
+    Err(e) -> e
+
+private val NOP: u32 = 0xd503201f
+
+// `n` words of `nop`.
+private pad(ps: Buf[Piece], n: u32)
+    for _ in 0..<n
+        ps.push(PcWord(NOP))
+
+private body(pieces: Buf[Piece], starts: []const u32) -> Body
+    var ss: Buf[u32] = buf()
+    var names: Buf[string] = buf()
+
+    for s in starts
+        ss.push(s)
+        names.push(s"b${names.len()}")
+
+    Body("f", pieces, ss, names)
+
+private resolved(b: Body) -> Resolved = resolve(b, 0).unwrap()
+
+// The first `n` words of `r`, and how many there are.
+private head(r: Resolved, n: usize) -> string
+    var ws: Buf[u32] = buf()
+
+    for k in 0..<n
+        ws.push(r.words[k])
+
+    words_text(ws) + s" (${r.words.len()})"
+
+// -- arithmetic and logic, shifted register ---------------------------------------------------------------
+
+@test
+encode_add_sub_shifted_register()
+    assert_eq(enc(MAlu(AlAdd, SzX, SkLsl, 0), [0], [1, 2]), "8b020020")
+    assert_eq(enc(MAlu(AlAdd, SzW, SkLsl, 0), [0], [1, 2]), "0b020020")
+    assert_eq(enc(MAlu(AlAdd, SzX, SkLsl, 63), [30], [29, 28]), "8b1cffbe")
+    assert_eq(enc(MAlu(AlAdd, SzW, SkLsr, 31), [3], [4, 5]), "0b457c83")
+    assert_eq(enc(MAlu(AlSub, SzX, SkAsr, 1), [0], [1, 2]), "cb820420")
+    assert_eq(enc(MAlu(AlAdds, SzX, SkLsl, 0), [0], [XZR, 2]), "ab0203e0")
+    assert_eq(enc(MAlu(AlSubs, SzW, SkLsl, 0), [0], [1, XZR]), "6b1f0020")
+
+@test
+encode_logical_shifted_register()
+    assert_eq(enc(MAlu(AlAnd, SzX, SkRor, 5), [0], [1, 2]), "8ac21420")
+    assert_eq(enc(MAlu(AlOrr, SzW, SkLsl, 0), [0], [1, 2]), "2a020020")
+    assert_eq(enc(MAlu(AlEor, SzX, SkLsr, 7), [0], [1, 2]), "ca421c20")
+
+@test
+encode_shifted_register_refusals()
+    assert_eq(enc(MAlu(AlAdd, SzX, SkLsl, 64), [0], [1, 2]), "shift amount 64 is not below 64")
+    assert_eq(enc(MAlu(AlAdd, SzW, SkLsl, 32), [0], [1, 2]), "shift amount 32 is not below 32")
+    assert_eq(enc(MAlu(AlOrr, SzW, SkLsl, 32), [0], [1, 2]), "shift amount 32 is not below 32")
+    assert_eq(enc(MAlu(AlAdd, SzX, SkRor, 1), [0], [1, 2]), "an arithmetic operation cannot shift by ror")
+    assert_eq(enc(MAlu(AlAdd, SzX, SkLsl, 0), [0], [SP, 2]), "operand 0 cannot be sp")
+    assert_eq(enc(MAlu(AlAdd, SzX, SkLsl, 0), [0], [1, SP]), "operand 1 cannot be sp")
+    assert_eq(enc(MAlu(AlAdd, SzX, SkLsl, 0), [SP], [1, 2]), "the result cannot be sp")
+    assert_eq(enc(MAlu(AlAdd, SzX, SkLsl, 0), [0], [1]), "operand 1 is missing")
+    assert_eq(enc(MAlu(AlAdd, SzX, SkLsl, 0), [], [1, 2]), "the result is missing")
+    assert_eq(enc(MAlu(AlAdd, SzX, SkLsl, 0), [0], [33, 2]), "operand 0 is not a register (33)")
+    assert_eq(enc(MAlu(AlAdd, SzX, SkLsl, 0), [NOREG], [1, 2]), "the result is not a register (255)")
+
+// -- immediates --------------------------------------------------------------------------------------------
+
+@test
+encode_add_sub_immediate()
+    assert_eq(enc(MAluI(AlAdd, SzX, 0), [0], [SP]), "910003e0")
+    assert_eq(enc(MAluI(AlAdd, SzX, 4095), [SP], [1]), "913ffc3f")
+    assert_eq(enc(MAluI(AlAdd, SzX, 4096), [0], [1]), "91400420")
+    assert_eq(enc(MAluI(AlAdd, SzX, 0xfff000), [0], [1]), "917ffc20")
+    assert_eq(enc(MAluI(AlSub, SzW, 1), [0], [1]), "51000420")
+    assert_eq(enc(MAluI(AlAdds, SzX, 1), [0], [1]), "b1000420")
+
+@test
+encode_add_sub_immediate_refusals()
+    assert_eq(enc(MAluI(AlAdd, SzX, 4097), [0], [1]), "immediate 4097 is not 12 bits, shifted by 0 or 12")
+    assert_eq(enc(MAluI(AlAdd, SzX, 0x1000000), [0], [1]), "immediate 16777216 is not 12 bits, shifted by 0 or 12")
+    assert_eq(enc(MAluI(AlAdd, SzX, 0xfff001), [0], [1]), "immediate 16773121 is not 12 bits, shifted by 0 or 12")
+    assert_eq(enc(MAluI(AlAdds, SzX, 1), [SP], [1]), "the result cannot be sp")
+    assert_eq(enc(MAluI(AlAdd, SzX, 1), [XZR], [1]), "the result cannot be xzr")
+    assert_eq(enc(MAluI(AlAdd, SzX, 1), [0], [XZR]), "operand 0 cannot be xzr")
+
+@test
+encode_logical_immediate()
+    assert_eq(enc(MAluI(AlAnd, SzX, 1), [0], [1]), "92400020")
+    assert_eq(enc(MAluI(AlAnd, SzX, 0xfffffffffffffffe), [SP], [1]), "927ff83f")
+    assert_eq(enc(MAluI(AlOrr, SzW, 1), [0], [1]), "32000020")
+    assert_eq(enc(MAluI(AlEor, SzX, 0x5555555555555555), [0], [1]), "d200f020")
+    assert_eq(enc(MMovI(SzW, 0x80000000), [0], []), "320103e0")
+    assert_eq(enc(MMovI(SzX, 0x00ff00ff00ff00ff), [0], []), "b2009fe0")
+    assert_eq(enc(MTstI(SzX, 0x8000000000000000), [], [1]), "f241003f")
+    assert_eq(enc(MTstI(SzW, 0x7fffffff), [], [1]), "7200783f")
+
+@test
+encode_logical_fields_of_every_element_size()
+    // One element of each size, its run and rotation as the Arm ARM's DecodeBitMasks reads them.
+    assert_eq(logical_fields(0x5555555555555555, 64).unwrap(), (0, 0, 0x3c))
+    assert_eq(logical_fields(0x3333333333333333, 64).unwrap(), (0, 0, 0x39))
+    assert_eq(logical_fields(0x0f0f0f0f0f0f0f0f, 64).unwrap(), (0, 0, 0x33))
+    assert_eq(logical_fields(0x00ff00ff00ff00ff, 64).unwrap(), (0, 0, 0x27))
+    assert_eq(logical_fields(0x0000ffff0000ffff, 64).unwrap(), (0, 0, 0x0f))
+    assert_eq(logical_fields(0x00000000ffffffff, 64).unwrap(), (1, 0, 0x1f))
+    assert_eq(logical_fields(0x7fffffffffffffff, 64).unwrap(), (1, 0, 0x3e))
+    assert_eq(logical_fields(0x8000000000000001, 64).unwrap(), (1, 1, 0x01))
+    assert_eq(logical_fields(0xffff, 32).unwrap(), (0, 0, 0x0f))
+    assert_eq(logical_fields(0xfffffffe, 32).unwrap(), (0, 31, 0x1e))
+
+@test
+encode_logical_immediate_refusals()
+    assert_eq(enc(MAluI(AlAnd, SzX, 0), [0], [1]), "immediate 0x0 is not a logical immediate of 64 bits")
+    assert_eq(enc(MAluI(AlAnd, SzX, 0xffffffffffffffff), [0], [1]), "immediate 0xffffffffffffffff is not a logical immediate of 64 bits")
+    assert_eq(enc(MAluI(AlOrr, SzW, 0xffffffff), [0], [1]), "immediate 0xffffffff is not a logical immediate of 32 bits")
+    assert_eq(enc(MAluI(AlEor, SzX, 5), [0], [1]), "immediate 0x5 is not a logical immediate of 64 bits")
+    assert_eq(enc(MAluI(AlAnd, SzX, 1), [0], [SP]), "operand 0 cannot be sp")
+    assert_eq(enc(MAluI(AlAnd, SzX, 1), [XZR], [1]), "the result cannot be xzr")
+    assert_eq(enc(MTstI(SzX, 0), [], [1]), "immediate 0x0 is not a logical immediate of 64 bits")
+
+// -- negation, inversion and comparison -----------------------------------------------------------------
+
+@test
+encode_neg_mvn()
+    assert_eq(enc(MNeg(SzX, false), [0], [1]), "cb0103e0")
+    assert_eq(enc(MNeg(SzW, false), [0], [1]), "4b0103e0")
+    assert_eq(enc(MNeg(SzX, true), [0], [1]), "eb0103e0")
+    assert_eq(enc(MMvn(SzX), [0], [1]), "aa2103e0")
+    assert_eq(enc(MMvn(SzW), [0], [1]), "2a2103e0")
+
+@test
+encode_comparisons()
+    assert_eq(enc(MCmp(SzX, SkLsl, 0), [], [1, 2]), "eb02003f")
+    assert_eq(enc(MCmp(SzW, SkLsl, 3), [], [1, 2]), "6b020c3f")
+    assert_eq(enc(MCmp(SzX, SkAsr, 63), [], [1, 2]), "eb82fc3f")
+    assert_eq(enc(MCmpI(SzX, 1), [], [1]), "f100043f")
+    assert_eq(enc(MCmpI(SzW, 4095), [], [SP]), "713fffff")
+    assert_eq(enc(MCmnI(SzX, 1), [], [1]), "b100043f")
+
+@test
+encode_comparison_refusals()
+    assert_eq(enc(MCmp(SzX, SkRor, 1), [], [1, 2]), "an arithmetic operation cannot shift by ror")
+    assert_eq(enc(MCmp(SzX, SkLsl, 64), [], [1, 2]), "shift amount 64 is not below 64")
+    assert_eq(enc(MCmp(SzW, SkLsl, 32), [], [1, 2]), "shift amount 32 is not below 32")
+    assert_eq(enc(MCmpI(SzX, 4097), [], [1]), "immediate 4097 is not 12 bits, shifted by 0 or 12")
+    assert_eq(enc(MCmnI(SzX, 4097), [], [1]), "immediate 4097 is not 12 bits, shifted by 0 or 12")
+    assert_eq(enc(MCmpI(SzX, 1), [], [XZR]), "operand 0 cannot be xzr")
+
+// -- multiplication and division -------------------------------------------------------------------------
+
+@test
+encode_multiply()
+    assert_eq(enc(MMul(SzX), [0], [1, 2]), "9b027c20")
+    assert_eq(enc(MMul(SzW), [0], [1, 2]), "1b027c20")
+    assert_eq(enc(MMadd(SzX), [0], [1, 2, 3]), "9b020c20")
+    assert_eq(enc(MMsub(SzW), [0], [1, 2, 3]), "1b028c20")
+    assert_eq(enc(MMulh(true), [0], [1, 2]), "9b427c20")
+    assert_eq(enc(MMulh(false), [0], [1, 2]), "9bc27c20")
+    assert_eq(enc(MMull(true), [0], [1, 2]), "9b227c20")
+    assert_eq(enc(MMull(false), [0], [1, 2]), "9ba27c20")
+    assert_eq(enc(MMadd(SzX), [0], [1, 2]), "operand 2 is missing")
+
+@test
+encode_divide_and_shift_by_register()
+    assert_eq(enc(MDiv(true, SzX), [0], [1, 2]), "9ac20c20")
+    assert_eq(enc(MDiv(false, SzW), [0], [1, 2]), "1ac20820")
+    assert_eq(enc(MShiftV(SkLsl, SzX), [0], [1, 2]), "9ac22020")
+    assert_eq(enc(MShiftV(SkLsr, SzW), [0], [1, 2]), "1ac22420")
+    assert_eq(enc(MShiftV(SkAsr, SzX), [0], [1, 2]), "9ac22820")
+    assert_eq(enc(MShiftV(SkRor, SzW), [0], [1, 2]), "1ac22c20")
+
+// -- shifts and bit fields ----------------------------------------------------------------------------------
+
+@test
+encode_shift_by_immediate()
+    assert_eq(enc(MShiftI(SkLsl, SzX, 1), [0], [1]), "d37ff820")
+    assert_eq(enc(MShiftI(SkLsl, SzX, 63), [0], [1]), "d3410020")
+    assert_eq(enc(MShiftI(SkLsl, SzW, 31), [0], [1]), "53010020")
+    assert_eq(enc(MShiftI(SkLsl, SzX, 0), [0], [1]), "d340fc20")
+    assert_eq(enc(MShiftI(SkLsr, SzX, 63), [0], [1]), "d37ffc20")
+    assert_eq(enc(MShiftI(SkLsr, SzW, 1), [0], [1]), "53017c20")
+    assert_eq(enc(MShiftI(SkAsr, SzX, 5), [0], [1]), "9345fc20")
+    assert_eq(enc(MShiftI(SkAsr, SzW, 31), [0], [1]), "131f7c20")
+    assert_eq(enc(MShiftI(SkRor, SzX, 7), [0], [1]), "93c11c20")
+    assert_eq(enc(MShiftI(SkRor, SzW, 31), [0], [1]), "13817c20")
+    assert_eq(enc(MShiftI(SkLsl, SzX, 64), [0], [1]), "shift amount 64 is not below 64")
+    assert_eq(enc(MShiftI(SkRor, SzW, 32), [0], [1]), "shift amount 32 is not below 32")
+
+@test
+encode_bit_field_extracts()
+    assert_eq(enc(MBfx(true, SzX, 0, 8), [0], [1]), "93401c20")
+    assert_eq(enc(MBfx(false, SzX, 56, 8), [0], [1]), "d378fc20")
+    assert_eq(enc(MBfx(true, SzW, 4, 28), [0], [1]), "13047c20")
+    assert_eq(enc(MBfx(false, SzW, 0, 32), [0], [1]), "53007c20")
+    assert_eq(enc(MBfx(true, SzX, 0, 64), [0], [1]), "9340fc20")
+    assert_eq(enc(MBfx(true, SzX, 0, 0), [0], [1]), "a field of 0 bits")
+    assert_eq(enc(MBfx(true, SzX, 60, 5), [0], [1]), "bits 60 to 64 are not within 64")
+    assert_eq(enc(MBfx(false, SzW, 0, 33), [0], [1]), "bits 0 to 32 are not within 32")
+
+@test
+encode_one_source_operations()
+    assert_eq(enc(MClz(SzX), [0], [1]), "dac01020")
+    assert_eq(enc(MClz(SzW), [0], [1]), "5ac01020")
+    assert_eq(enc(MRbit(SzX), [0], [1]), "dac00020")
+    assert_eq(enc(MRbit(SzW), [0], [1]), "5ac00020")
+    assert_eq(enc(MRev(SzX), [0], [1]), "dac00c20")
+    assert_eq(enc(MRev(SzW), [0], [1]), "5ac00820")
+
+// -- conditions -----------------------------------------------------------------------------------------------
+
+@test
+encode_conditional_selects()
+    assert_eq(enc(MCset(CoEq, SzX), [0], []), "9a9f17e0")
+    assert_eq(enc(MCset(CoLe, SzW), [0], []), "1a9fc7e0")
+    assert_eq(enc(MCsel(CoNe, SzX), [0], [1, 2]), "9a821020")
+    assert_eq(enc(MCsel(CoHs, SzW), [0], [1, 2]), "1a822020")
+    assert_eq(enc(MCneg(CoMi, SzX), [0], [1]), "da815420")
+    assert_eq(enc(MCneg(CoGt, SzW), [0], [1]), "5a81d420")
+
+@test
+encode_every_condition_and_its_inversion()
+    // `b.<c> #8` is 0x54000040 with the condition's code; the codes run in declaration order, and the
+    // inverse of each differs in bit 0.
+    var n = 0
+
+    for const c in Cond::Variants
+        val k = Cond::Make(c, ())
+
+        assert_eq(cond_code(k), u64(c.index))
+        assert_eq(cond_code(invert(k)), u64(c.index) ^ 1)
+        assert_eq(br_place(BkBcond, 0x54000000 | u32(cond_code(k)), 8), 0x54000040 | u32(c.index))
+        n += 1
+
+    assert_eq(n, 14)
+
+// -- moves ------------------------------------------------------------------------------------------------
+
+@test
+encode_move_wide()
+    assert_eq(enc(MMovz(SzX, 0, 0), [0], []), "d2800000")
+    assert_eq(enc(MMovz(SzX, 0xffff, 48), [0], []), "d2ffffe0")
+    assert_eq(enc(MMovz(SzW, 1, 16), [0], []), "52a00020")
+    assert_eq(enc(MMovn(SzX, 5, 32), [0], []), "92c000a0")
+    assert_eq(enc(MMovn(SzW, 0xffff, 0), [0], []), "129fffe0")
+    assert_eq(enc(MMovk(SzX, 0x1234, 16), [0], [0]), "f2a24680")
+    assert_eq(enc(MMovk(SzW, 0xffff, 0), [0], [0]), "729fffe0")
+
+@test
+encode_move_wide_refusals()
+    assert_eq(enc(MMovz(SzX, 1, 64), [0], []), "shift 64 is not a multiple of 16 below 64")
+    assert_eq(enc(MMovz(SzW, 1, 32), [0], []), "shift 32 is not a multiple of 16 below 32")
+    assert_eq(enc(MMovn(SzX, 1, 8), [0], []), "shift 8 is not a multiple of 16 below 64")
+    assert_eq(enc(MMovk(SzX, 1, 0), [0], [1]), "operand 0 is tied to the result but is in another register")
+    assert_eq(enc(MMovz(SzX, 1, 0), [SP], []), "the result cannot be sp")
+
+@test
+encode_copies()
+    assert_eq(enc_with(MCopy, [0], [1], true, false), "aa0103e0")
+    assert_eq(enc_with(MCopy, [0], [1], false, false), "2a0103e0")
+    assert_eq(enc_with(MCopy, [0], [SP], true, false), "910003e0")
+    assert_eq(enc_with(MCopy, [SP], [1], true, false), "9100003f")
+    assert_eq(enc_with(MCopy, [0], [SP], false, false), "110003e0")
+    assert_eq(enc_with(MCopy, [0], [XZR], true, false), "aa1f03e0")
+    assert_eq(enc_with(MCopy, [7], [7], true, false), "")
+    assert_eq(enc_with(MCopy, [SP], [XZR], true, false), "operand 0 cannot be xzr")
+    assert_eq(enc_with(MCopy, [0], [], true, false), "operand 0 is missing")
+
+// -- memory -------------------------------------------------------------------------------------------------
+
+@test
+encode_loads_at_a_scaled_offset()
+    assert_eq(enc(MLdr(AcB, SzW, AmOff(0)), [0], [1]), "39400020")
+    assert_eq(enc(MLdr(AcB, SzW, AmOff(4095)), [0], [1]), "397ffc20")
+    assert_eq(enc(MLdr(AcH, SzW, AmOff(8190)), [0], [1]), "797ffc20")
+    assert_eq(enc(MLdr(AcW, SzW, AmOff(16380)), [0], [1]), "b97ffc20")
+    assert_eq(enc(MLdr(AcX, SzX, AmOff(32760)), [0], [1]), "f97ffc20")
+    assert_eq(enc(MLdr(AcX, SzX, AmFrame(FrSp, 8)), [0], []), "f94007e0")
+    assert_eq(enc(MLdr(AcX, SzX, AmOff(8)), [0], [SP]), "f94007e0")
+    assert_eq(enc(MLdr(AcSB, SzX, AmOff(1)), [0], [1]), "39800420")
+    assert_eq(enc(MLdr(AcSB, SzW, AmOff(1)), [0], [1]), "39c00420")
+    assert_eq(enc(MLdr(AcSH, SzX, AmOff(2)), [0], [1]), "79800420")
+    assert_eq(enc(MLdr(AcSH, SzW, AmOff(2)), [0], [1]), "79c00420")
+    assert_eq(enc(MLdr(AcSW, SzX, AmOff(4)), [0], [1]), "b9800420")
+    assert_eq(enc(MLdr(AcW, SzX, AmOff(4)), [0], [1]), "b9400420")
+
+@test
+encode_loads_at_an_unscaled_offset()
+    assert_eq(enc(MLdr(AcX, SzX, AmOff(-256)), [0], [1]), "f8500020")
+    assert_eq(enc(MLdr(AcX, SzX, AmOff(255)), [0], [1]), "f84ff020")
+    assert_eq(enc(MLdr(AcW, SzW, AmOff(-1)), [0], [1]), "b85ff020")
+    assert_eq(enc(MLdr(AcB, SzW, AmOff(-1)), [0], [1]), "385ff020")
+    assert_eq(enc(MLdr(AcSB, SzW, AmOff(-1)), [0], [1]), "38dff020")
+    assert_eq(enc(MLdr(AcSW, SzX, AmOff(-4)), [0], [1]), "b89fc020")
+
+@test
+encode_load_offset_refusals()
+    assert_eq(enc(MLdr(AcX, SzX, AmOff(32768)), [0], [1]), "offset 32768 is out of range for 8 bytes")
+    assert_eq(enc(MLdr(AcX, SzX, AmOff(-257)), [0], [1]), "offset -257 is out of range for 8 bytes")
+    assert_eq(enc(MLdr(AcB, SzW, AmOff(4096)), [0], [1]), "offset 4096 is out of range for 1 bytes")
+    assert_eq(enc(MLdr(AcH, SzW, AmOff(8191)), [0], [1]), "offset 8191 is out of range for 2 bytes")
+    assert_eq(enc(MLdr(AcX, SzW, AmOff(0)), [0], [1]), "a doubleword cannot be loaded into a w register")
+    assert_eq(enc(MLdr(AcSW, SzW, AmOff(0)), [0], [1]), "a sign-extended word cannot be loaded into a w register")
+    assert_eq(enc(MLdr(AcX, SzX, AmFrame(FrIn, 0)), [0], []), "the frame object has no distance from sp")
+    assert_eq(enc(MLdr(AcX, SzX, AmOff(0)), [0], [XZR]), "operand 0 cannot be xzr")
+    assert_eq(enc(MLdr(AcX, SzX, AmOff(0)), [SP], [1]), "the result cannot be sp")
+
+@test
+encode_loads_at_a_register_index()
+    assert_eq(enc(MLdr(AcX, SzX, AmIdx(0)), [0], [1, 2]), "f8626820")
+    assert_eq(enc(MLdr(AcX, SzX, AmIdx(3)), [0], [1, 2]), "f8627820")
+    assert_eq(enc(MLdr(AcW, SzW, AmIdx(2)), [0], [1, 2]), "b8627820")
+    assert_eq(enc(MLdr(AcH, SzW, AmIdx(1)), [0], [1, 2]), "78627820")
+    assert_eq(enc(MLdr(AcB, SzW, AmIdx(0)), [0], [1, 2]), "38626820")
+    assert_eq(enc(MLdr(AcSW, SzX, AmIdx(2)), [0], [1, 2]), "b8a27820")
+    assert_eq(enc(MLdr(AcSB, SzW, AmIdx(0)), [0], [1, 2]), "38e26820")
+    assert_eq(enc(MLdr(AcX, SzX, AmIdx(2)), [0], [1, 2]), "index shift 2 is neither 0 nor 3")
+    assert_eq(enc(MLdr(AcB, SzW, AmIdx(1)), [0], [1, 2]), "index shift 1 is neither 0 nor 0")
+    assert_eq(enc(MLdr(AcX, SzX, AmIdx(0)), [0], [1, SP]), "operand 1 cannot be sp")
+
+@test
+encode_stores()
+    assert_eq(enc(MStr(AcB, AmOff(4095)), [], [0, 1]), "393ffc20")
+    assert_eq(enc(MStr(AcSB, AmOff(4095)), [], [0, 1]), "393ffc20")
+    assert_eq(enc(MStr(AcH, AmOff(2)), [], [0, 1]), "79000420")
+    assert_eq(enc(MStr(AcW, AmOff(4)), [], [0, 1]), "b9000420")
+    assert_eq(enc(MStr(AcX, AmFrame(FrSp, 32760)), [], [0]), "f93fffe0")
+    assert_eq(enc(MStr(AcX, AmOff(0)), [], [XZR, 1]), "f900003f")
+    assert_eq(enc(MStr(AcX, AmOff(-8)), [], [0, 1]), "f81f8020")
+    assert_eq(enc(MStr(AcB, AmOff(-256)), [], [0, 1]), "38100020")
+    assert_eq(enc(MStr(AcX, AmIdx(3)), [], [0, 1, 2]), "f8227820")
+    assert_eq(enc(MStr(AcB, AmIdx(0)), [], [0, 1, 2]), "38226820")
+    assert_eq(enc(MStr(AcX, AmOff(0)), [], [0, XZR]), "operand 1 cannot be xzr")
+    assert_eq(enc(MStr(AcX, AmOff(0)), [], [SP, 1]), "operand 0 cannot be sp")
+    assert_eq(enc(MStr(AcX, AmFrame(FrOut, 0)), [], [0]), "the frame object has no distance from sp")
+
+// -- the frame's operations ----------------------------------------------------------------------------------
+
+@test
+encode_stack_pointer_steps()
+    assert_eq(enc(MSubSp(16), [], []), "d10043ff")
+    assert_eq(enc(MSubSp(4095), [], []), "d13fffff")
+    assert_eq(enc(MSubSp(4096), [], []), "d14007ff")
+    assert_eq(enc(MAddSp(0xfff000), [], []), "917fffff")
+    assert_eq(enc(MSubSp(4097), [], []), "immediate 4097 is not 12 bits, shifted by 0 or 12")
+    assert_eq(enc(MSetFp(16), [], []), "910043fd")
+    assert_eq(enc(MSetFp(0), [], []), "910003fd")
+
+@test
+encode_register_pairs()
+    assert_eq(enc(MSaveRegs(29, 30, -16, WbPre), [], []), "a9bf7bfd")
+    assert_eq(enc(MSaveRegs(19, 20, -512, WbPre), [], []), "a9a053f3")
+    assert_eq(enc(MSaveRegs(21, 22, 16, WbNone), [], []), "a9015bf5")
+    assert_eq(enc(MSaveRegs(21, 22, 504, WbNone), [], []), "a91fdbf5")
+    assert_eq(enc(MLoadRegs(29, 30, 16, WbPost), [], []), "a8c17bfd")
+    assert_eq(enc(MLoadRegs(29, 30, 16, WbNone), [], []), "a9417bfd")
+    assert_eq(enc(MLoadRegs(19, 20, 504, WbPost), [], []), "a8dfd3f3")
+
+@test
+encode_lone_saved_registers()
+    assert_eq(enc(MSaveRegs(19, NOREG, -16, WbPre), [], []), "f81f0ff3")
+    assert_eq(enc(MSaveRegs(21, NOREG, 8, WbNone), [], []), "f90007f5")
+    assert_eq(enc(MLoadRegs(19, NOREG, 16, WbPost), [], []), "f84107f3")
+    assert_eq(enc(MLoadRegs(21, NOREG, 8, WbNone), [], []), "f94007f5")
+
+@test
+encode_saved_register_refusals()
+    assert_eq(enc(MSaveRegs(19, 20, 512, WbNone), [], []), "64 is not within -64 to 63")
+    assert_eq(enc(MSaveRegs(19, 20, -520, WbPre), [], []), "-65 is not within -64 to 63")
+    assert_eq(enc(MSaveRegs(19, 20, 12, WbNone), [], []), "offset 12 is not a multiple of 8")
+    assert_eq(enc(MSaveRegs(19, NOREG, -264, WbPre), [], []), "-264 is not within -256 to 255")
+    assert_eq(enc(MLoadRegs(19, NOREG, 256, WbPost), [], []), "256 is not within -256 to 255")
+    assert_eq(enc(MSaveRegs(SP, 20, 0, WbNone), [], []), "the first register cannot be sp")
+    assert_eq(enc(MSaveRegs(19, SP, 0, WbNone), [], []), "the second register cannot be sp")
+
+@test
+encode_probe()
+    // `mov w9, #bytes` in one or two halves, then `bl ___chkstk_darwin`.
+    assert_eq(enc(MProbe(0x11180), [], []), "52823009 72a00029 94000000/call26:__chkstk_darwin")
+    assert_eq(enc(MProbe(0xffff), [], []), "529fffe9 94000000/call26:__chkstk_darwin")
+    assert_eq(enc(MProbe(0x10000), [], []), "52800009 72a00029 94000000/call26:__chkstk_darwin")
+
+// -- calls, returns, traps and addresses -----------------------------------------------------------------
+
+@test
+encode_calls_returns_and_traps()
+    assert_eq(enc(MRet(buf()), [], [0]), "d65f03c0")
+    assert_eq(enc(MCall(CeFunc(FuncId(3)), buf(), buf(), 0), [], []), "94000000/call26:f3")
+    assert_eq(enc(MCall(CeSym("memcpy"), buf(), buf(), 0), [], [0, 1, 2]), "94000000/call26:memcpy")
+    assert_eq(enc(MCall(CeReg, buf(), buf(), 0), [], [8]), "d63f0100")
+    assert_eq(enc(MCall(CeReg, buf(), buf(), 0), [], [30]), "d63f03c0")
+    assert_eq(enc(MCall(CeReg, buf(), buf(), 0), [], [XZR]), "operand 0 cannot be xzr")
+    assert_eq(enc(MCall(CeReg, buf(), buf(), 0), [], [SP]), "operand 0 cannot be sp")
+    assert_eq(enc(MBrk(0), [], []), "d4200000")
+    assert_eq(enc(MBrk(0xffff), [], []), "d43fffe0")
+    assert_eq(enc(MArg(3), [3], []), "")
+
+@test
+encode_frame_addresses()
+    assert_eq(enc(MFrameAddr(FrSp, 8), [0], []), "910023e0")
+    assert_eq(enc(MFrameAddr(FrSp, -8), [0], []), "d10023e0")
+    assert_eq(enc(MFrameAddr(FrSp, -0xfff000), [0], []), "d17fffe0")
+    assert_eq(enc(MFrameAddr(FrSp, 0x1000001), [0], []), "immediate 16777217 is not 12 bits, shifted by 0 or 12")
+    assert_eq(enc(MFrameAddr(FrIn, 0), [0], []), "the frame object has no distance from sp")
+
+@test
+encode_symbol_addresses()
+    val g = SymGlobal(GlobalId(0))
+
+    assert_eq(enc(MAdr(g, 4), [0], []), "90000000/page21:g0+4 91000000/pageoff12:g0+4")
+    assert_eq(enc(MAdr(SymFunc(FuncId(2)), 0), [8], []), "90000008/page21:f2 91000108/pageoff12:f2")
+    assert_eq(enc_with(MAdr(g, 0), [8], [], true, true), "90000008/got.page21:g0 f9400108/got.pageoff12:g0")
+    assert_eq(enc_with(MAdr(g, 4), [0], [], true, true), "90000000/got.page21:g0 f9400000/got.pageoff12:g0 91001000")
+    assert_eq(enc_with(MAdr(g, -4), [0], [], true, true), "90000000/got.page21:g0 f9400000/got.pageoff12:g0 d1001000")
+    assert_eq(enc_with(MAdr(g, 4097), [0], [], true, true), "offset 4097 from a symbol of another module is not 12 bits, shifted by 0 or 12")
+    assert_eq(enc(MAdr(g, 0), [XZR], []), "the result cannot be xzr")
+    assert_eq(enc(MAdr(g, 0), [SP], []), "the result cannot be sp")
+
+@test
+encode_branches_belong_to_their_block()
+    assert_eq(enc(MB, [], []), "a branch is encoded with its block")
+    assert_eq(enc(MBcond(CoEq), [], []), "a branch is encoded with its block")
+    assert_eq(enc(MCb(true, SzX), [], [0]), "a branch is encoded with its block")
+
+// -- the round trip ----------------------------------------------------------------------------------------
+
+@test
+encode_words_match_their_patterns_and_read_back()
+    // A word from each pattern matches the pattern's fixed bits, and each field reads back what went in.
+    val w = encode_pattern(P_ADDS, [fl("s", 1), fl("x", 0), fl("y", 0), fl("h", 0), fl("m", 28), fl("i", 63), fl("n", 29), fl("d", 30)]).unwrap()
+
+    assert_eq(hx(w), "8b1cffbe")
+    assert(pattern_matches(P_ADDS, w))
+    assert_eq(pattern_field(P_ADDS, w, "m"), 28)
+    assert_eq(pattern_field(P_ADDS, w, "i"), 63)
+    assert_eq(pattern_field(P_ADDS, w, "n"), 29)
+    assert_eq(pattern_field(P_ADDS, w, "d"), 30)
+    assert(!pattern_matches(P_LOGS, w))
+
+    val pats = [P_ADDS, P_LOGS, P_ADDI, P_LOGI, P_BFM, P_EXTR, P_MADD, P_MULH, P_MULL, P_DP2, P_DP1, P_CSEL, P_MOVW, P_LDSTU, P_LDSTI, P_LDSTR, P_LDSTP, P_B, P_BL, P_BCOND, P_CB, P_TB, P_RET, P_BLR, P_BRK, P_ADRP]
+    val words: [26]u32 = [0x8b020020, 0x8ac21420, 0x913ffc3f, 0x927ff83f, 0xd37ff820, 0x93c11c20, 0x9b020c20, 0x9b427c20, 0x9b227c20, 0x9ac20c20, 0xdac01020, 0x9a821020, 0xd2ffffe0, 0xf97ffc20, 0xf8500020, 0xf8627820, 0xa9bf7bfd, 0x14000000, 0x94000000, 0x54000040, 0xb4000040, 0xb6f80040, 0xd65f03c0, 0xd63f0100, 0xd43fffe0, 0x90000000]
+
+    for k in 0..<pats.len
+        assert(pattern_matches(pats[k], words[k]))
+
+    // tbz x0, #63: `b` and `j` read back the bit number's halves.
+    assert_eq(pattern_field(P_TB, 0xb6f80040, "b"), 1)
+    assert_eq(pattern_field(P_TB, 0xb6f80040, "j"), 31)
+    assert_eq(pattern_field(P_LDSTP, 0xa9bf7bfd, "i"), 0x7e)
+
+// -- branches and relaxation ---------------------------------------------------------------------------------
+
+@test
+encode_branch_reach_at_each_limit()
+    assert(br_reaches(BkB, 134217724))
+    assert(!br_reaches(BkB, 134217728))
+    assert(br_reaches(BkB, -134217728))
+    assert(!br_reaches(BkB, -134217732))
+    assert(br_reaches(BkBcond, 1048572))
+    assert(!br_reaches(BkBcond, 1048576))
+    assert(br_reaches(BkBcond, -1048576))
+    assert(!br_reaches(BkBcond, -1048580))
+    assert(br_reaches(BkCb, 1048572))
+    assert(!br_reaches(BkCb, 1048576))
+    assert(br_reaches(BkTb, 32764))
+    assert(!br_reaches(BkTb, 32768))
+    assert(br_reaches(BkTb, -32768))
+    assert(!br_reaches(BkTb, -32772))
+    assert(!br_reaches(BkB, 2))
+    assert(br_reaches(BkB, 0))
+
+@test
+encode_branch_offsets_placed_in_their_fields()
+    assert_eq(hx(br_place(BkB, 0x14000000, 0)), "14000000")
+    assert_eq(hx(br_place(BkB, 0x14000000, 134217724)), "15ffffff")
+    assert_eq(hx(br_place(BkB, 0x14000000, -134217728)), "16000000")
+    assert_eq(hx(br_place(BkBcond, 0x54000001, 4)), "54000021")
+    assert_eq(hx(br_place(BkBcond, 0x54000002, -4)), "54ffffe2")
+    assert_eq(hx(br_place(BkBcond, 0x54000003, 1048572)), "547fffe3")
+    assert_eq(hx(br_place(BkBcond, 0x54000004, -1048576)), "54800004")
+    assert_eq(hx(br_place(BkCb, 0x3400001e, 1048572)), "347ffffe")
+    assert_eq(hx(br_place(BkCb, 0xb5000000, -1048576)), "b5800000")
+    assert_eq(hx(br_place(BkCb, 0x35000000, -8)), "35ffffc0")
+    assert_eq(hx(br_place(BkTb, 0x37000000, -32768)), "37040000")
+    assert_eq(hx(br_place(BkTb, 0x36280003, 32764)), "362bffe3")
+    assert_eq(hx(br_invert(BkBcond, 0x54000000)), "54000001")
+    assert_eq(hx(br_invert(BkCb, 0xb4000000)), "b5000000")
+    assert_eq(hx(br_invert(BkTb, 0x37000000)), "36000000")
+    assert_eq(hx(br_invert(BkB, 0x14000000)), "14000000")
+
+@test
+encode_a_conditional_branch_at_its_reach_stays_short()
+    var ps: Buf[Piece] = buf()
+
+    ps.push(PcBranch(BkBcond, 0x54000003, 1))
+    pad(ps, 262142)
+    ps.push(PcWord(NOP))
+
+    assert_eq(head(resolved(body(ps, [0, 262143])), 1), "547fffe3 (262144)")
+
+@test
+encode_a_conditional_branch_one_past_its_reach_is_relaxed()
+    var ps: Buf[Piece] = buf()
+
+    ps.push(PcBranch(BkBcond, 0x54000003, 1))
+    pad(ps, 262143)
+    ps.push(PcWord(NOP))
+
+    // `b.hs` over the `b`; the block is 1048580 bytes from the `b.lo` and 1048576 from the `b`.
+    assert_eq(head(resolved(body(ps, [0, 262144])), 2), "54000042 14040000 (262146)")
+
+@test
+encode_a_backward_branch_at_its_reach_and_one_past()
+    var at: Buf[Piece] = buf()
+
+    pad(at, 262144)
+    at.push(PcBranch(BkBcond, 0x54000004, 0))
+    assert_eq(hx(resolved(body(at, [0])).words[262144]), "54800004")
+
+    var past: Buf[Piece] = buf()
+
+    pad(past, 262145)
+    past.push(PcBranch(BkBcond, 0x54000004, 0))
+
+    val r = resolved(body(past, [0]))
+
+    assert_eq(hx(r.words[262145]), "54000045")
+    assert_eq(hx(r.words[262146]), "17fbfffe")
+
+@test
+encode_test_and_compare_branches_relax_at_their_own_reach()
+    var tb: Buf[Piece] = buf()
+
+    tb.push(PcBranch(BkTb, 0x36280003, 1))
+    pad(tb, 8190)
+    tb.push(PcWord(NOP))
+    assert_eq(head(resolved(body(tb, [0, 8191])), 1), "362bffe3 (8192)")
+
+    var tb2: Buf[Piece] = buf()
+
+    tb2.push(PcBranch(BkTb, 0x36280003, 1))
+    pad(tb2, 8191)
+    tb2.push(PcWord(NOP))
+    assert_eq(head(resolved(body(tb2, [0, 8192])), 2), "37280043 14002000 (8194)")
+
+    var cb: Buf[Piece] = buf()
+
+    cb.push(PcBranch(BkCb, 0x3400001e, 1))
+    pad(cb, 262143)
+    cb.push(PcWord(NOP))
+    assert_eq(head(resolved(body(cb, [0, 262144])), 2), "3500005e 14040000 (262146)")
+
+@test
+encode_relaxation_cascades()
+    // Relaxing the second branch moves the first one's target out of its reach.
+    var ps: Buf[Piece] = buf()
+
+    ps.push(PcBranch(BkBcond, 0x54000000, 1))
+    ps.push(PcBranch(BkBcond, 0x54000001, 2))
+    pad(ps, 262141)
+    pad(ps, 2)
+    ps.push(PcWord(NOP))
+
+    assert_eq(head(resolved(body(ps, [0, 262143, 262145])), 4), "54000041 14040000 54000040 14040000 (262148)")
+
+@test
+encode_a_branch_to_itself_and_to_the_next_word()
+    var ps: Buf[Piece] = buf()
+
+    ps.push(PcBranch(BkB, 0x14000000, 0))
+    ps.push(PcBranch(BkBcond, 0x54000000, 1))
+    ps.push(PcWord(NOP))
+    assert_eq(words_text(resolved(body(ps, [0, 2])).words), "14000000 54000020 " + hx(NOP))
+
+@test
+encode_a_branch_beyond_bs_reach_is_refused()
+    assert_eq(place_branch("f", "far", 134217728, 0x14000000), Err("@f: the branch to ^far is 134217728 bytes away, beyond the reach of b"))
+    assert_eq(place_branch("f", "far", -134217732, 0x14000000), Err("@f: the branch to ^far is -134217732 bytes away, beyond the reach of b"))
+    assert_eq(place_branch("f", "far", 134217724, 0x14000000), Ok(0x15ffffff))
+
+@test
+encode_fixups_are_at_section_offsets_after_relaxation()
+    var ps: Buf[Piece] = buf()
+
+    ps.push(PcBranch(BkBcond, 0x54000000, 1))
+    pad(ps, 262143)
+    ps.push(PcFix(0x94000000, FkCall26, FtName("g"), 0))
+
+    val r = resolve(body(ps, [0, 262144]), 100).unwrap()
+
+    assert_eq(fixes_text(r.fixups), "1048680:call26:g")
+
+@test
+encode_an_empty_body_is_no_words()
+    assert_eq(resolved(Body("f", buf(), buf(), buf())).words.len(), 0)
+
+// -- functions and modules ------------------------------------------------------------------------------------
+
+@test
+encode_a_leaf()
+    val t = section_of("emit 1\nfunc @main(%a: i64) -> i64 {\n    %r = add.wrap %a, i64 1\n    ret %r\n}\n")
+
+    assert_eq(section_words(t), "91000400 d65f03c0")
+    assert_eq(funcs_text(t), "@main 0 8")
+    assert_eq(t.fixups.len(), 0)
+
+@test
+encode_a_declaration_has_no_code()
+    val t = section_of("emit 1\ndecl @ext(i64) -> i64\n")
+
+    assert_eq(t.bytes.len(), 0)
+    assert_eq(funcs_text(t), "")
+
+@test
+encode_calls_between_functions_are_fixups()
+    val t = section_of("emit 1\nfunc @g(%a: i64) -> i64 {\n    %r = add.wrap %a, i64 1\n    ret %r\n}\nfunc @main(%a: i64) -> i64 {\n    %r = call @g(%a)\n    ret %r\n}\n")
+
+    // `@main` is framed: `stp x29, x30, [sp, #-16]!`, `mov x29, sp`, `bl`, `ldp x29, x30, [sp], #16`, `ret`.
+    assert_eq(section_words(t), "91000400 d65f03c0 a9bf7bfd 910003fd 94000000 a8c17bfd d65f03c0")
+    assert_eq(funcs_text(t), "@g 0 8; @main 8 20")
+    assert_eq(fixes_text(t.fixups), "16:call26:f0")
+
+@test
+encode_a_conditional_falls_through_to_the_next_block()
+    val t = section_of("emit 1\nfunc @main(%a: i64) -> i64 {\n    %c = cmp.sle %a, i64 0\n    br.if %c, ^base, ^rec\n^base:\n    ret i64 7\n^rec:\n    ret i64 9\n}\n")
+
+    // `cmp x0, #0`, `b.le` to `^base` laid out last, `^rec` falling through: `mov x0, #9`, `ret`,
+    // `mov x0, #7`, `ret`.
+    assert_eq(section_words(t), "f100001f 5400006d d2800120 d65f03c0 d28000e0 d65f03c0")
+
+@test
+encode_a_jump_to_the_next_block_is_dropped_and_a_loop_jumps_back()
+    val next = section_of("emit 1\nfunc @main(%a: i64) -> i64 {\n    br ^x\n^x:\n    ret %a\n}\n")
+    val back = section_of("emit 1\nfunc @main(%n: i64) -> i64 {\n    br ^head(%n, i64 0)\n^head(%i: i64, %s: i64):\n    %d = cmp.eq %i, i64 0\n    br.if %d, ^done, ^body\n^body:\n    %s1 = add.wrap %s, %i\n    %i1 = sub.wrap %i, i64 1\n    br ^head(%i1, %s1)\n^done:\n    ret %s\n}\n")
+
+    assert_eq(section_words(next), "d65f03c0")
+    // `mov x1, #0`; `^head`: `cmp x0, #0`, `b.eq` 20 bytes on to `^done`; `^body`: `sub x2, x0, #1`,
+    // `add x1, x1, x0`, `mov x0, x2`, `b` 20 bytes back to `^head`; `^done`: `mov x0, x1`, `ret`. The
+    // entry's jump to `^head`, the next block, is gone.
+    assert_eq(section_words(back), "d2800001 f100001f 540000a0 d1000402 8b000021 aa0203e0 17fffffb aa0103e0 d65f03c0")
+
+@test
+encode_a_conditional_branch_by_where_its_targets_are()
+    var fall: Buf[Piece] = buf()
+    var taken: Buf[Piece] = buf()
+    var neither: Buf[Piece] = buf()
+
+    cond_branch(fall, BkBcond, 0x5400000d, 3, 7, 4)
+    cond_branch(taken, BkBcond, 0x5400000d, 3, 4, 7)
+    cond_branch(neither, BkCb, 0xb4000000, 3, 7, 9)
+    assert_eq(pieces_text(fall), "5400000d/b.cond^7")
+    assert_eq(pieces_text(taken), "5400000c/b.cond^7")
+    assert_eq(pieces_text(neither), "b4000000/cbz^7 14000000/b^9")
+
+@test
+encode_global_addresses()
+    val t = section_of("emit 1\nglobal @here : i64 = i64 3, align 8\nglobal @there : i64, align 8, extern\nfunc @main() -> i64 {\n    %a = load i64, ptr.add(@here, i64 8), align 8\n    %b = load i64, @there, align 8\n    %r = add.wrap %a, %b\n    ret %r\n}\n")
+
+    // `adrp x0` and `add x0, x0` to `@here + 8`, the addend in both fixups; `adrp x1` and `ldr x1, [x1]` of
+    // `@there`'s GOT entry, then the load through it.
+    assert_eq(section_words(t), "90000000 91000000 f9400000 90000001 f9400021 f9400021 8b010000 d65f03c0")
+    assert_eq(fixes_text(t.fixups), "0:page21:g0+8 4:pageoff12:g0+8 12:got.page21:g1 16:got.pageoff12:g1")
+
+private set_op(fm: FinalModule, old: MOp, new: MOp)
+    for f in fm.mm.funcs
+        for k in 0..<f.insts.len()
+            if f.insts[k].op == old
+                var n = f.insts[k]
+
+                n.op = new
+                f.insts[k] = n
+                return
+
+@test
+encode_a_refusal_names_the_function_and_the_operation()
+    val fm = final_module("emit 1\nfunc @main(%a: i64) -> i64 {\n    %r = add.wrap %a, i64 1\n    ret %r\n}\n").unwrap()
+
+    set_op(fm, MAluI(AlAdd, SzX, 1), MAluI(AlAdd, SzX, 4097))
+
+    val got = encode_module(fm) match
+        Ok(_) -> "encoded"
+        Err(e) -> e
+
+    assert_eq(got, "@main: add.x: immediate 4097 is not 12 bits, shifted by 0 or 12")

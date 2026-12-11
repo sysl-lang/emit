@@ -271,12 +271,33 @@ protectors as above, built when cmit gains `-fstack-protector` or a user asks. *
 
 ## Encoding
 
-Every AArch64 instruction is 32 bits. The encoder is a table of descriptors (`mir.md § The MIR data
-model`), each with a function from operands to bits; its unit tests compare every descriptor against
-the system assembler (`as`) on a sample of operands, so the table cannot drift from the hardware.
+Every AArch64 instruction is 32 bits. Each form is drawn as the Arm ARM draws it, a 32-character bit
+pattern with lettered fields (`"sxy01011hh0mmmmmiiiiiinnnnnddddd"`, D155), filled by the shared
+`encode_pattern` (`backend/encoding.sysl`); `a64/encode.sysl` maps each final operation to its patterns
+and fields. Its tests assert exact words, each read once from the system assembler (`clang -c -arch
+arm64`, then `objdump -d`) and recorded, at every immediate's limits and one past them, for `w` and `x`,
+and for registers 0, 30, `sp` and `xzr`. The same pattern reads each field back out of a word, the round
+trip that needs no decoder. **Decided (Claude, 2026-12-11, D171):** patterns now, ahead of the
+description (`backends.md § Migrating the A64 member`); they move into `describe` unchanged.
 
-Branch ranges: `b`/`bl` ±128 MiB, `b.cond`/`cbz` ±1 MiB, `tbz` ±32 KiB. Within one function, only
-`tbz` and, in a very large function, `b.cond` can need relaxing.
+A register field reads 31 as `sp` or as `xzr`, never both, and the encoder refuses the other one by name
+(`operand 0 cannot be sp`) rather than writing 31 for it (D177). A load or store at an offset takes the
+scaled unsigned form when it fits and the unscaled signed one otherwise (D178).
+
+The output is a **text section**: the bytes, one fixup per reference out of the function (`call26`,
+`page21`, `pageoff12`, `got.page21`, `got.pageoff12`, each with a target and an addend), and each defined
+function's offset and size, at 4-byte alignment. Every call is a fixup, even to a function of the same
+module, as `.subsections_via_symbols` lets the linker move it (D172). The address of a symbol of this
+module is `adrp` and `add` with the offset as both fixups' addend; one defined elsewhere is loaded from
+its GOT entry and the offset added after (D173). The probe is `mov w9, #bytes` and `bl
+___chkstk_darwin` (D174).
+
+Blocks are laid out in the body's order; a jump to the next block is dropped, a conditional branch whose
+taken target is next is inverted, and one with neither next is followed by a `b` (D175).
+
+Branch ranges: `b`/`bl` ±128 MiB, `b.cond`/`cbz` ±1 MiB, `tbz` ±32 KiB. A conditional branch that cannot
+reach becomes its inverse over a `b`, repeated to a fixed point (lengths only grow); a `b` that cannot
+reach, in a function over 128 MiB, is refused (D176).
 
 ## Mach-O
 

@@ -134,7 +134,7 @@ The vocabulary is next.
 | operand count, classes, flag use | operands, implicit defs | `ops.sysl` (`op_operands`, `op_rule`) |
 | MIR verifier | operands | `level.sysl` |
 | MIR interpreter step | semantics | `run.sysl`'s match over every op |
-| encoder, decoder, disassembler | encoding, syntax | not yet written |
+| encoder, decoder, disassembler | encoding, syntax | the encoder: `encode.sysl`, through the shared bit patterns (D171); no decoder yet |
 | assembly parser | syntax, aliases | not yet written |
 | simulator of encoded bytes | decoder + semantics | none |
 | size of an instruction | encoding | none |
@@ -375,8 +375,11 @@ green and adds the description's tests beside them. No step is big-bang.
    op match. The machine model (memory, frame slots, calls) stays shared code.
 5. **Turn on the selection check** (D153) for the 52 rules (D120). Any rule it refutes is a bug, fixed
    in the same piece of work.
-6. **Add encodings**, checked against `llvm-mc` on this machine as the rung-2 oracle. Derive the
-   encoder, the decoder and the parser. This is where A64 gains its first encoder, written once.
+6. **Add encodings**, checked against the system assembler (`clang -c` and `objdump -d`; this machine
+   has no `llvm-mc`) as the rung-2 oracle. Derive the decoder and the parser. A64's encoder came first,
+   ahead of steps 1–5 (D171): its bit patterns, already checked, move into `describe` here unchanged.
+   sysl lists an enum's variants (`T::Variants`, `T::Make`), so every check can visit every form with
+   no hand-kept list.
 7. **Write the CC as data** in place of `abi.sysl`'s classifier, compared against the existing
    `Boundary` results for every signature in the tests (D124, D40).
 8. **Roles and hooks**: `materialize` from `select.sysl`'s constant code, `frame` when the frame pass
@@ -412,7 +415,5 @@ bitmask-immediate predicate and `frame`.
 
 ## Open
 
-- Whether sysl can derive the list of an enum's variants. If it can't, `verify_target` needs a
-  hand-kept `all_forms()`, which is the kind of workaround Rule 9 says to report first.
 - How large a description folds at sysl compile time without slowing the build. Measure it at
   migration step 3.

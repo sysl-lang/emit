@@ -2474,3 +2474,114 @@ clang-compiled caller would be read wrongly. *Extend after a zero-extending load
 for what the load does itself.
 **Why:** the boundary is one classifier (D157); both sides of it must agree with what Apple's clang emits
 and reads.
+
+## D171. A64's encoder comes first, through shared bit patterns, ahead of the description
+*2026-12-11 · `aarch64.md` § Encoding, `backends.md` § Migrating the A64 member*
+
+**Decision:** A64 gets its encoder now, before migration steps 1–5 (D163). Each form is a manual-style
+bit pattern (D155) filled by one shared, target-neutral `encode_pattern` in the back-end member, which
+refuses a malformed pattern, a missing, repeated or unknown field, and a value too wide for its field,
+each by message. `a64/encode.sysl` is a `match` over `MOp` choosing patterns and field values. The same
+pattern reads a field back out of a word (`pattern_field`, `pattern_matches`), the decoder-free round
+trip. The probe the brief asked for found that sysl *does* enumerate an enum's variants (`T::Variants`,
+`T::Make`), so `backends.md`'s open question is closed and no hand-kept `all_forms()` is needed.
+**Alternatives:** *Do steps 1–5 first*: weeks before the slice can be linked, and the encodings are the
+part that least depends on them. *Shifts and ORs per form* (most JITs, LLVM's hand-written
+`getBinaryCodeForInstr` helpers): unreviewable against the manual, and no round trip.
+**Why:** the patterns are exactly what `describe` will hold, so the step-6 migration moves strings, not
+logic. Above LLVM's MC layer: one string per form gives encoding, field placement for fixups and the
+round trip, where LLVM has TableGen bits plus a hand-written C++ operand encoder per operand kind plus
+a separate `applyFixup`.
+**Revisit when:** migration step 6 lands and the patterns move into `describe`.
+
+## D172. A fixup is a target kind, a target, an addend and a section offset; every call is one
+*2026-12-11 · `aarch64.md` § Encoding*
+
+**Decision:** the encoder's output is a text section: bytes, fixups, and each defined function's offset
+and size. A fixup names a target kind (`call26`, `page21`, `pageoff12`, `got.page21`, `got.pageoff12`),
+a target (a module symbol, or a runtime routine by its C name), an addend, and its byte offset in the
+section; the field it fills is left zero. Every reference out of the function is a fixup, calls to
+functions of the same module included. The Mach-O writer maps kind to `ARM64_RELOC_*` (an addend
+becomes an `ARM64_RELOC_ADDEND` pair), knowing no instruction.
+**Alternatives:** *Resolve calls within the module*: breaks `.subsections_via_symbols`, which lets the
+linker dead-strip and reorder functions. *Fixups as Mach-O relocation numbers*: ties the encoder to one
+format (D36). *Per-function sections*: the writer would merge them anyway.
+**Why:** matches clang's output (checked with `objdump -r`), keeps the encoder format-blind, and the
+kinds are exactly the A64 entries of D161's table.
+**Revisit when:** thread-locals (`TLVP_LOAD_*`) or data relocations (`UNSIGNED`, `SUBTRACTOR`) are
+needed; they are new kinds, not a new shape.
+
+## D173. A symbol's address: `adrp`/`add` with the addend for one defined here, the GOT for one elsewhere
+*2026-12-11 · `aarch64.md` § Encoding*
+
+**Decision:** `adr @g + off` becomes `adrp` and `add` with `off` as both fixups' addend when `g` is
+defined in the module (a global with a value, a function with a body); otherwise `adrp` and `ldr x` of
+its GOT entry, then `add` or `sub` of `off`, refused when `off` is not an arithmetic immediate.
+**Alternatives:** *Always the GOT*: a load more for every local global. *Always direct*: ld64 cannot
+reach a symbol of a dylib with `PAGE21`. *An addend on the GOT fixup*: would address past the GOT slot,
+not past the symbol.
+**Why:** what clang emits for both cases (checked); the linker relaxes a GOT load of a symbol it finds
+local, never the other way.
+**Revisit when:** an offset beyond an arithmetic immediate is needed for an external symbol (a second
+`add`, or `materialize`).
+
+## D174. The stack probe is `mov w9, #bytes` and `bl ___chkstk_darwin`
+*2026-12-11 · `aarch64.md` § Encoding, § The frame*
+
+**Decision:** `probe` encodes as `movz w9` of the low half, `movk w9, lsl #16` of the high half when
+it is not zero, and a `call26` fixup to `__chkstk_darwin`.
+**Alternatives:** *clang's `adrp x16`/`ldr x16` of the GOT and `blr x16`*: three instructions where
+one does; the linker's stub already uses only `x16` and `x17`, which the probe declares destroyed.
+**Why:** the size in `w9` (bytes, not pages) is what clang passes (checked: a 70016-byte frame gives
+`mov w9, #0x1180`, `movk w9, #0x1, lsl #16`).
+**Revisit when:** a target without lazy-binding stubs (static linking) needs the probe.
+
+## D175. Blocks in the body's order; the next block is reached by falling through
+*2026-12-11 · `aarch64.md` § Encoding*
+
+**Decision:** blocks are laid out in the body's order. A `b` to the next block is dropped. A conditional
+branch whose fall target is next is emitted as is; one whose taken target is next is inverted to the
+other; one with neither next is followed by a `b`.
+**Alternatives:** *A layout pass choosing the order* (LLVM's `MachineBlockPlacement`): profile-driven
+and worth having later as its own pass, not in the encoder. *Always two branches*: an instruction per
+conditional.
+**Why:** the encoder must not change semantics, only choose spellings; order is a decision for a pass
+with the information to make it.
+**Revisit when:** block placement exists.
+
+## D176. Branch relaxation is a fixed point over kinds stated as data
+*2026-12-11 · `aarch64.md` § Encoding, `backends.md` § Encoding*
+
+**Decision:** a branch is a piece with a kind: `b` (26 bits), `b.cond` (19, inverted by bit 0), `cbz`
+(19, bit 24) and `tbz` (14, bit 24). All start short; each round marks long every short conditional
+that cannot reach, until a round marks none. A long one is its inverse over 8 bytes and a `b`. A `b`
+that cannot reach is refused by message; there is no veneer inside a function.
+**Alternatives:** *LLVM's `MCRelaxableFragment` and per-target `mayNeedRelaxation`/`relaxInstruction`
+C++*: the reach and the inversion stated as code. *Start long and shrink*: can oscillate. *Veneers*: a
+function over 128 MiB is not worth the machinery.
+**Why:** growth only, so the iteration ends; the kinds are data a future description supplies
+(`relaxes_to`, D155). `tbz` is in the table and tested though selection does not emit it yet.
+**Revisit when:** a function over 128 MiB is real, or Thumb's narrow branches arrive.
+
+## D177. A register field says whether 31 is `sp` or `xzr`, and the other is refused
+*2026-12-11 · `aarch64.md` § Encoding*
+
+**Decision:** every register field is read either as "31 is the zero register" or "31 is the stack
+pointer", and handing it the other one is refused (`operand 0 cannot be sp`). A copy to or from `sp` is
+`add #0`, not `orr`.
+**Alternatives:** *Write 31 for both* (what any encoder fed a bad register does silently): an `add x0,
+sp, x1` that adds `xzr` instead.
+**Why:** the distinction is the commonest A64 encoding bug; LLVM keeps it in register classes, and the
+encoder is where EMIT's register numbers become 31, so the check belongs there.
+**Revisit when:** the description's register classes carry it, and the check is derived.
+
+## D178. A load or store offset takes the scaled form first, then the unscaled one
+*2026-12-11 · `aarch64.md` § Encoding*
+
+**Decision:** an offset that is non-negative, a multiple of the access size and at most 4095 sizes uses
+the scaled unsigned form; otherwise one in −256..255 uses the unscaled `ldur` form; otherwise it is
+refused. This is exactly `is_mem_offset`, which the verifier already applies to final code.
+**Alternatives:** *Prefer `ldur` for small offsets*: the same length, but not what assemblers choose
+for `[x1, #8]`.
+**Why:** one rule shared by the verifier and the encoder, matching the assembler's choice.
+**Revisit when:** pre- and post-indexed loads are selected outside the frame.
