@@ -1,0 +1,402 @@
+module sh.sysl.emit.a64
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{FuncId, SlotId, Sym, Effects, EFF_READS, EFF_WRITES, EFF_ALL, EFF_TRAPS, EFF_CONTROL}
+
+// AArch64's machine operations (`docs/mir.md § The MIR data model`, `docs/aarch64.md § Selection`):
+// what an `MOp` names besides its register operands — a width, an immediate, a condition, an
+// addressing mode, a frame object, a callee — so the operand pool holds only virtual registers.
+
+// A two-register arithmetic or logical operation; `adds` and `subs` also set the flags.
+enum Alu derives Hash
+    AlAdd
+    AlSub
+    AlAnd
+    AlOrr
+    AlEor
+    AlAdds
+    AlSubs
+
+alu_name(k: Alu) -> string = k match
+    AlAdd -> "add"
+    AlSub -> "sub"
+    AlAnd -> "and"
+    AlOrr -> "orr"
+    AlEor -> "eor"
+    AlAdds -> "adds"
+    AlSubs -> "subs"
+
+alu_sets_flags(k: Alu) -> bool = k == AlAdds || k == AlSubs
+
+// Whether `k` takes a logical immediate (`and`, `orr`, `eor`) rather than an arithmetic one.
+alu_logical(k: Alu) -> bool = k == AlAnd || k == AlOrr || k == AlEor
+
+// A shift: of a second operand, by a register, or by an immediate.
+enum ShiftK derives Hash
+    SkLsl
+    SkLsr
+    SkAsr
+    SkRor
+
+shift_name(k: ShiftK) -> string = k match
+    SkLsl -> "lsl"
+    SkLsr -> "lsr"
+    SkAsr -> "asr"
+    SkRor -> "ror"
+
+// A frame object, addressed before the frame pass gives it an offset: a slot, the area holding the
+// stack arguments this function was called with, or the area its own calls' stack arguments go in.
+enum FrameRef derives Eq, Hash
+    FrSlot(s: SlotId)
+    FrIn
+    FrOut
+
+// An addressing mode: what a load's or a store's address operands are.
+enum AMode derives Eq, Hash
+    // `[%base, off]`: one operand.
+    AmOff(off: i64)
+    // `[%base, %index, lsl shift]`: two operands.
+    AmIdx(shift: u8)
+    // `[$f + off]`: no operand.
+    AmFrame(f: FrameRef, off: i64)
+
+amode_operands(a: AMode) -> u32 = a match
+    AmOff(_) -> 1
+    AmIdx(_) -> 2
+    AmFrame(_, _) -> 0
+
+// What a load or a store moves: a byte, a half, a word or a doubleword, zero-extended into the
+// register a load writes, or sign-extended (`ldrsb`, `ldrsh`, `ldrsw`).
+enum Access derives Hash
+    AcB
+    AcH
+    AcW
+    AcX
+    AcSB
+    AcSH
+    AcSW
+
+access_bytes(a: Access) -> u32 = a match
+    AcB -> 1
+    AcH -> 2
+    AcW -> 4
+    AcX -> 8
+    AcSB -> 1
+    AcSH -> 2
+    AcSW -> 4
+
+access_signed(a: Access) -> bool = a == AcSB || a == AcSH || a == AcSW
+
+// What a call goes to: a function of the module, a routine of the platform's runtime by name
+// (`memcpy`), or the address in operand 0 (`blr`).
+enum Callee derives Eq, Hash
+    CeFunc(f: FuncId)
+    CeSym(name: string)
+    CeReg
+
+// The operations. A width `Sz` says which view of the general registers the operation reads and
+// writes; the immediates are checked against their encodings by the verifier (`check.sysl`).
+enum MOp derives Eq, Hash
+    // -- pseudo-instructions --
+    // `%d = copy %s`: the same class, or a `gpr32` view of a `gpr64`.
+    MCopy
+    // `%d = arg x0`: an argument the function received in register `r`; only at the top of the entry.
+    MArg(r: PReg)
+    // `ret x0: %a, …`: returns operand k in register `regs[k]`.
+    MRet(regs: Buf[PReg])
+    // A call: operand k (after the address, for `CeReg`) goes in `args[k]`, result k comes back in
+    // `results[k]`; `stack` bytes of stack arguments were stored at `$out` before it. It clobbers what
+    // the C convention lets a callee clobber, the flags included.
+    MCall(callee: Callee, args: Buf[PReg], results: Buf[PReg], stack: u32)
+    // `brk k`: traps; `k` says why (`BRK_*`).
+    MBrk(k: u16)
+    // -- constants --
+    MMovz(sz: Sz, imm: u16, shift: u8)
+    MMovn(sz: Sz, imm: u16, shift: u8)
+    // `movk`: operand 0 is tied to the result.
+    MMovk(sz: Sz, imm: u16, shift: u8)
+    // `mov` of a logical immediate (`orr` with the zero register).
+    MMovI(sz: Sz, imm: u64)
+    // -- integers --
+    // Two registers, the second shifted by `amount` (0: not shifted).
+    MAlu(k: Alu, sz: Sz, shift: ShiftK, amount: u8)
+    // A register and an immediate: arithmetic for `add`/`sub`/`adds`/`subs`, logical otherwise.
+    MAluI(k: Alu, sz: Sz, imm: u64)
+    // `neg` (`sub` from zero), or `negs`, which sets the flags as `subs` from zero would.
+    MNeg(sz: Sz, flags: bool)
+    MMvn(sz: Sz)
+    // The comparisons, which only set the flags: `cmp` of two registers (the second shifted),
+    // `cmp` and `cmn` of an arithmetic immediate, `tst` of a logical one.
+    MCmp(sz: Sz, shift: ShiftK, amount: u8)
+    MCmpI(sz: Sz, imm: u64)
+    MCmnI(sz: Sz, imm: u64)
+    MTstI(sz: Sz, imm: u64)
+    MMul(sz: Sz)
+    // `madd %a, %b, %c` is a × b + c; `msub` is c − a × b.
+    MMadd(sz: Sz)
+    MMsub(sz: Sz)
+    // The high 64 bits of a 64 × 64 product.
+    MMulh(signed: bool)
+    // The 64-bit product of two 32-bit registers.
+    MMull(signed: bool)
+    MDiv(signed: bool, sz: Sz)
+    // A shift by a register, its amount taken modulo the width (`lslv`…), and by an immediate.
+    MShiftV(k: ShiftK, sz: Sz)
+    MShiftI(k: ShiftK, sz: Sz, amount: u8)
+    // `sbfx`/`ubfx`: `width` bits from bit `lsb`, extended. A `.x` one reading only the low 32 bits
+    // may take a `gpr32`.
+    MBfx(signed: bool, sz: Sz, lsb: u8, width: u8)
+    MClz(sz: Sz)
+    MRbit(sz: Sz)
+    MRev(sz: Sz)
+    // The flags readers: 1 or 0; `%a` or `%b`; `%a` or its negation.
+    MCset(c: Cond, sz: Sz)
+    MCsel(c: Cond, sz: Sz)
+    MCneg(c: Cond, sz: Sz)
+    // -- memory --
+    // A load of `a` into a register of width `sz`, from the address `mode` says.
+    MLdr(a: Access, sz: Sz, mode: AMode)
+    // A store of operand 0's low `a` bytes; the address operands follow.
+    MStr(a: Access, mode: AMode)
+    // `add.x $f + off`: the address of a frame object.
+    MFrameAddr(f: FrameRef, off: i64)
+    // `adr @g + off`: the address of a global or a function (`adrp` and `add`, or the GOT, once
+    // encoded).
+    MAdr(sym: Sym, off: i64)
+    // -- control --
+    MB
+    // `b.cond ^taken, ^not`: both targets are named.
+    MBcond(c: Cond)
+    // `cbz`/`cbnz %v, ^taken, ^not`.
+    MCb(nz: bool, sz: Sz)
+end MOp
+
+// Why a `brk` traps: its immediate, one per kind (`docs/aarch64.md § Selection`, trap blocks).
+val BRK_UNREACHABLE: u16 = 0
+val BRK_TRAP: u16 = 1
+val BRK_OVERFLOW: u16 = 2
+val BRK_DIV_ZERO: u16 = 3
+val BRK_DIV_OVERFLOW: u16 = 4
+
+// The interpreter's words for each kind, as its `trap (…)` outcome says them.
+brk_kind(k: u16) -> string = k match
+    0 -> "unreachable"
+    1 -> "trap"
+    2 -> "overflow"
+    3 -> "division by zero"
+    4 -> "division overflow"
+    _ -> s"brk ${k}"
+
+// -- typing rules ---------------------------------------------------------------------------------
+
+// What a rule asks of an operation's result or its operands.
+enum ClassReq derives Eq, Hash
+    // None at all.
+    CrNone
+    // Every one of this class.
+    CrOne(c: RegClass)
+    // The operation's own, which `check` works out.
+    CrOwn
+
+// How an operation touches the flags.
+enum FlagUse derives Hash
+    FuNone
+    FuSets
+    FuReads
+    // A call: what the flags held before it is gone.
+    FuClobbers
+
+// The A64 level's typing rule: its result's class, its operands', and its flags.
+struct ARule derives Eq
+    def: ClassReq
+    uses: ClassReq
+    flags: FlagUse
+
+private rule(def: ClassReq, uses: ClassReq, flags: FlagUse) -> ARule = ARule(def, uses, flags)
+
+// One result and every operand of width `sz`.
+private same(sz: Sz) -> ARule = ARule(CrOne(class_of(sz)), CrOne(class_of(sz)), FuNone)
+
+// What an operation's mnemonic is, the way the text writes it.
+mword(op: MOp) -> string = op match
+    MCopy -> "copy"
+    MArg(_) -> "arg"
+    MRet(_) -> "ret"
+    MCall(c, _, _, _) -> if c == CeReg then "blr" else "bl"
+    MBrk(_) -> "brk"
+    MMovz(sz, _, _) -> "movz" + sz_suffix(sz)
+    MMovn(sz, _, _) -> "movn" + sz_suffix(sz)
+    MMovk(sz, _, _) -> "movk" + sz_suffix(sz)
+    MMovI(sz, _) -> "mov" + sz_suffix(sz)
+    MAlu(k, sz, _, _) -> alu_name(k) + sz_suffix(sz)
+    MAluI(k, sz, _) -> alu_name(k) + sz_suffix(sz)
+    MNeg(sz, f) -> (if f then "negs" else "neg") + sz_suffix(sz)
+    MMvn(sz) -> "mvn" + sz_suffix(sz)
+    MCmp(sz, _, _) -> "cmp" + sz_suffix(sz)
+    MCmpI(sz, _) -> "cmp" + sz_suffix(sz)
+    MCmnI(sz, _) -> "cmn" + sz_suffix(sz)
+    MTstI(sz, _) -> "tst" + sz_suffix(sz)
+    MMul(sz) -> "mul" + sz_suffix(sz)
+    MMadd(sz) -> "madd" + sz_suffix(sz)
+    MMsub(sz) -> "msub" + sz_suffix(sz)
+    MMulh(s) -> if s then "smulh" else "umulh"
+    MMull(s) -> if s then "smull" else "umull"
+    MDiv(s, sz) -> (if s then "sdiv" else "udiv") + sz_suffix(sz)
+    MShiftV(k, sz) -> shift_name(k) + sz_suffix(sz)
+    MShiftI(k, sz, _) -> shift_name(k) + sz_suffix(sz)
+    MBfx(s, sz, lsb, w) -> bfx_word(s, sz, lsb, w)
+    MClz(sz) -> "clz" + sz_suffix(sz)
+    MRbit(sz) -> "rbit" + sz_suffix(sz)
+    MRev(sz) -> "rev" + sz_suffix(sz)
+    MCset(_, sz) -> "cset" + sz_suffix(sz)
+    MCsel(_, sz) -> "csel" + sz_suffix(sz)
+    MCneg(_, sz) -> "cneg" + sz_suffix(sz)
+    MLdr(a, sz, _) -> ldr_word(a) + sz_suffix(sz)
+    MStr(a, _) -> a match
+        AcB -> "strb"
+        AcH -> "strh"
+        AcW -> "str.w"
+        _ -> "str.x"
+    MFrameAddr(_, _) -> "add.x"
+    MAdr(_, _) -> "adr"
+    MB -> "b"
+    MBcond(c) -> "b." + cond_name(c)
+    MCb(nz, sz) -> (if nz then "cbnz" else "cbz") + sz_suffix(sz)
+end mword
+
+private ldr_word(a: Access) -> string = a match
+    AcB -> "ldrb"
+    AcH -> "ldrh"
+    AcSB -> "ldrsb"
+    AcSH -> "ldrsh"
+    AcSW -> "ldrsw"
+    _ -> "ldr"
+
+// `sxtb`, `uxth`, `uxtw` for the extensions; `sbfx`/`ubfx` for any other field.
+private bfx_word(signed: bool, sz: Sz, lsb: u8, w: u8) -> string
+    if lsb == 0 && (w == 8 || w == 16 || (w == 32 && sz == SzX))
+        val base = (if signed then "sxt" else "uxt") + (if w == 8 then "b" else if w == 16 then "h" else "w")
+
+        return if w == 32 then base else base + sz_suffix(sz)
+
+    (if signed then "sbfx" else "ubfx") + sz_suffix(sz)
+
+// The typing rule of `op`.
+op_rule(op: MOp) -> ARule = op match
+    MCopy -> rule(CrOwn, CrOwn, FuNone)
+    MArg(_) -> rule(CrOwn, CrNone, FuNone)
+    MRet(_) -> rule(CrNone, CrOwn, FuNone)
+    MCall(_, _, _, _) -> rule(CrOwn, CrOwn, FuClobbers)
+    MBrk(_) -> rule(CrNone, CrNone, FuNone)
+    MMovz(sz, _, _) -> rule(CrOne(class_of(sz)), CrNone, FuNone)
+    MMovn(sz, _, _) -> rule(CrOne(class_of(sz)), CrNone, FuNone)
+    MMovk(sz, _, _) -> same(sz)
+    MMovI(sz, _) -> rule(CrOne(class_of(sz)), CrNone, FuNone)
+    MAlu(k, sz, _, _) -> rule(CrOne(class_of(sz)), CrOne(class_of(sz)), if alu_sets_flags(k) then FuSets else FuNone)
+    MAluI(k, sz, _) -> rule(CrOne(class_of(sz)), CrOne(class_of(sz)), if alu_sets_flags(k) then FuSets else FuNone)
+    MNeg(sz, f) -> rule(CrOne(class_of(sz)), CrOne(class_of(sz)), if f then FuSets else FuNone)
+    MMvn(sz) -> same(sz)
+    MCmp(sz, _, _) -> rule(CrNone, CrOne(class_of(sz)), FuSets)
+    MCmpI(sz, _) -> rule(CrNone, CrOne(class_of(sz)), FuSets)
+    MCmnI(sz, _) -> rule(CrNone, CrOne(class_of(sz)), FuSets)
+    MTstI(sz, _) -> rule(CrNone, CrOne(class_of(sz)), FuSets)
+    MMul(sz) -> same(sz)
+    MMadd(sz) -> same(sz)
+    MMsub(sz) -> same(sz)
+    MMulh(_) -> same(SzX)
+    MMull(_) -> rule(CrOne(RcGpr64), CrOne(RcGpr32), FuNone)
+    MDiv(_, sz) -> same(sz)
+    MShiftV(_, sz) -> same(sz)
+    MShiftI(_, sz, _) -> same(sz)
+    MBfx(_, sz, _, _) -> rule(CrOne(class_of(sz)), CrOwn, FuNone)
+    MClz(sz) -> same(sz)
+    MRbit(sz) -> same(sz)
+    MRev(sz) -> same(sz)
+    MCset(_, sz) -> rule(CrOne(class_of(sz)), CrNone, FuReads)
+    MCsel(_, sz) -> rule(CrOne(class_of(sz)), CrOne(class_of(sz)), FuReads)
+    MCneg(_, sz) -> rule(CrOne(class_of(sz)), CrOne(class_of(sz)), FuReads)
+    MLdr(_, sz, _) -> rule(CrOne(class_of(sz)), CrOne(RcGpr64), FuNone)
+    MStr(_, _) -> rule(CrNone, CrOwn, FuNone)
+    MFrameAddr(_, _) -> rule(CrOne(RcGpr64), CrNone, FuNone)
+    MAdr(_, _) -> rule(CrOne(RcGpr64), CrNone, FuNone)
+    MB -> rule(CrNone, CrNone, FuNone)
+    MBcond(_) -> rule(CrNone, CrNone, FuReads)
+    MCb(_, sz) -> rule(CrNone, CrOne(class_of(sz)), FuNone)
+end op_rule
+
+// How many operands `op` takes, or -1 where the count is its own.
+op_operands(op: MOp) -> i32 = op match
+    MCopy -> 1
+    MArg(_) -> 0
+    MRet(_) -> -1
+    MCall(_, _, _, _) -> -1
+    MBrk(_) -> 0
+    MMovz(_, _, _) -> 0
+    MMovn(_, _, _) -> 0
+    MMovk(_, _, _) -> 1
+    MMovI(_, _) -> 0
+    MAlu(_, _, _, _) -> 2
+    MAluI(_, _, _) -> 1
+    MNeg(_, _) -> 1
+    MMvn(_) -> 1
+    MCmp(_, _, _) -> 2
+    MCmpI(_, _) -> 1
+    MCmnI(_, _) -> 1
+    MTstI(_, _) -> 1
+    MMul(_) -> 2
+    MMadd(_) -> 3
+    MMsub(_) -> 3
+    MMulh(_) -> 2
+    MMull(_) -> 2
+    MDiv(_, _) -> 2
+    MShiftV(_, _) -> 2
+    MShiftI(_, _, _) -> 1
+    MBfx(_, _, _, _) -> 1
+    MClz(_) -> 1
+    MRbit(_) -> 1
+    MRev(_) -> 1
+    MCset(_, _) -> 0
+    MCsel(_, _) -> 2
+    MCneg(_, _) -> 1
+    MLdr(_, _, m) -> i32(amode_operands(m))
+    MStr(_, m) -> i32(amode_operands(m)) + 1
+    MFrameAddr(_, _) -> 0
+    MAdr(_, _) -> 0
+    MB -> 0
+    MBcond(_) -> 0
+    MCb(_, _) -> 1
+end op_operands
+
+// What `op` may do beyond writing its result: memory, calls, traps, control.
+op_effects(op: MOp) -> Effects = op match
+    MLdr(_, _, _) -> EFF_READS
+    MStr(_, _) -> EFF_WRITES
+    MCall(_, _, _, _) -> EFF_ALL
+    MBrk(_) -> EFF_TRAPS | EFF_CONTROL
+    MRet(_) -> EFF_CONTROL
+    MB -> EFF_CONTROL
+    MBcond(_) -> EFF_CONTROL
+    MCb(_, _) -> EFF_CONTROL
+    _ -> 0
+
+op_terminator(op: MOp) -> bool = op match
+    MRet(_) -> true
+    MBrk(_) -> true
+    MB -> true
+    MBcond(_) -> true
+    MCb(_, _) -> true
+    _ -> false
+
+// How many targets a branch names.
+op_targets(op: MOp) -> u32 = op match
+    MB -> 1
+    MBcond(_) -> 2
+    MCb(_, _) -> 2
+    _ -> 0
+
+op_commutative(op: MOp) -> bool = op match
+    MAlu(k, _, _, amount) -> amount == 0 && (k == AlAdd || k == AlAnd || k == AlOrr || k == AlEor || k == AlAdds)
+    MMul(_) -> true
+    MMulh(_) -> true
+    MMull(_) -> true
+    _ -> false

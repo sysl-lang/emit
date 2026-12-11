@@ -1,0 +1,183 @@
+module sh.sysl.emit.a64
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{Module, SigId, TypeId, LayoutId, PAttr, PaNone, PaSext, PaZext, PaSextFrom, PaZextFrom, PaByval, PaSret, TInt, TPtr,
+    TFloat, TVec, LElem, LeType, LeLayout, ShStruct, ShArray, type_text}
+
+// Darwin's calling convention for `cc c` (`docs/aarch64.md § The calling convention`, D40), as the one
+// classifier `docs/mir.md § The MIR data model` asks for: a signature's **boundary** says where each
+// parameter and result travels, and function entry, calls and returns are all selected from it, so a
+// caller's and a callee's view of one signature cannot disagree.
+//
+// It classifies a legal signature: every value is `i32`, `i64`, a pointer or an `i1`, a narrow C
+// integer arrives already extended by legalisation and says its C width (`i32 sext from i8`), and a
+// struct is a `byval` or `sret` pointer with its layout. The rules, Apple's departures from the standard
+// AAPCS64 marked:
+//
+// - integers and pointers go in `x0`–`x7` in order, then on the stack **packed at their natural size
+//   and alignment** (Darwin: a `char` takes one byte, not eight);
+// - a `byval` struct of 16 bytes or fewer goes in as many `x` registers as its eightbytes; if too few
+//   are left it goes on the stack whole, 8-aligned, and **closes the bank**, so no later integer takes
+//   a register; a larger one is copied by the caller and passed by its address;
+// - an `sret` struct of 16 bytes or fewer comes back in `x0`/`x1`; a larger one is written through the
+//   address the caller passes in `x8`;
+// - every **variadic** argument goes on the stack (Darwin), in a slot of at least 8 bytes;
+// - results come back in `x0`, `x1`, …, as many as there are, up to eight.
+//
+// A struct holding floating point is a homogeneous aggregate or a mixed one, and floats are not
+// selected yet, so it is refused, as a float parameter is.
+
+// How one parameter travels.
+enum Pass derives Eq
+    // A value in a register.
+    PsReg(r: PReg)
+    // A value of `bytes` bytes at `off` in the stack-argument area.
+    PsStack(off: u32, bytes: u32)
+    // A `byval` struct of `size` ≤ 16 bytes in the registers `regs`, an eightbyte each.
+    PsSplit(regs: Buf[PReg], size: u64)
+    // A `byval` struct of `size` ≤ 16 bytes copied into the stack-argument area at `off`.
+    PsStackCopy(off: u32, size: u64)
+    // A `byval` struct over 16 bytes: the address of the caller's copy, in a register or on the stack.
+    PsRefReg(r: PReg)
+    PsRefStack(off: u32)
+    // The `sret` destination of a struct of `size` ≤ 16 bytes, which comes back in `x0` (and `x1`).
+    PsSretRegs(size: u64)
+    // The `sret` destination of a larger struct, passed in `x8`.
+    PsSretPtr
+
+// Where a signature's values travel.
+struct Boundary
+    // A `Pass` per parameter, then one per variadic argument.
+    params: Buf[Pass]
+    // The registers its results come back in; for an `sret` in registers, the struct's eightbytes.
+    results: Buf[PReg]
+    // The bytes of stack arguments, a multiple of 16.
+    stack: u32
+
+private align_up(x: u32, a: u32) -> u32 = (x + a - 1) / a * a
+
+// Whether layout `l` holds a float or a vector anywhere.
+private has_float(m: &Module, l: LayoutId) -> bool = m.layout_at(l).shape match
+    ShStruct(fs) ->
+        for f in fs
+            if elem_float(m, f.elem) then return true
+
+        false
+    ShArray(_, e) -> elem_float(m, e)
+
+private elem_float(m: &Module, e: LElem) -> bool = e match
+    LeType(t) -> m.type_at(t) is TFloat(_) || m.type_at(t) is TVec(_, _)
+    LeLayout(l) -> has_float(m, l)
+
+// The bytes a value of type `t` with attribute `a` takes on the stack: its C size.
+private natural(m: &Module, t: TypeId, a: PAttr) -> Result[u32, string]
+    val c_bits = a match
+        PaSextFrom(n) -> n
+        PaZextFrom(n) -> n
+        _ -> m.int_bits(t)
+
+    m.type_at(t) match
+        TPtr(_) -> Ok(8)
+        TInt(_) -> Ok(if c_bits <= 8 then 1 else if c_bits <= 16 then 2 else if c_bits <= 32 then 4 else 8)
+        _ -> Err(s"passes `${type_text(m, t)}`, and only integers and pointers are selected yet")
+
+private struct Classifier
+    m: &Module
+    ngrn: u32
+    nsaa: u32
+
+    // The next integer register, or none once the bank is used up or closed.
+    next_reg(*self) -> Option[PReg]
+        if self.ngrn >= 8 then return None
+
+        val r = PReg(self.ngrn)
+
+        self.ngrn += 1
+        Some(r)
+
+    // `bytes` of stack at `align`.
+    stack(*self, bytes: u32, align: u32) -> u32
+        val off = align_up(self.nsaa, align)
+
+        self.nsaa = off + bytes
+        off
+
+    value(*self, t: TypeId, a: PAttr) -> Result[Pass, string]
+        val n = natural(self.m, t, a)?
+
+        Ok(self.next_reg() match
+            Some(r) -> PsReg(r)
+            None -> PsStack(self.stack(n, n), n))
+
+    byval(*self, l: LayoutId) -> Result[Pass, string]
+        val lay = self.m.layout_at(l)
+
+        if has_float(self.m, l) then return Err(s"passes `%${lay.name}` by value, and a struct holding floating point is not selected yet")
+
+        if lay.size > 16
+            return Ok(self.next_reg() match
+                Some(r) -> PsRefReg(r)
+                None -> PsRefStack(self.stack(8, 8)))
+
+        val k = u32((lay.size + 7) / 8)
+
+        if self.ngrn + k <= 8
+            var regs: Buf[PReg] = buf()
+
+            for _ in 0..<k
+                regs.push(self.next_reg().unwrap())
+
+            return Ok(PsSplit(regs, lay.size))
+
+        // Too few registers: the struct goes on the stack whole, and the bank closes behind it.
+        self.ngrn = 8
+
+        val a = if lay.align > 8 then lay.align else 8
+
+        Ok(PsStackCopy(self.stack(u32(k * 8), a), lay.size))
+end Classifier
+
+// The boundary of signature `s` at a call passing `extra` variadic arguments after its parameters
+// (none at an entry or a call of a fixed signature).
+classify(m: &Module, s: SigId, extra: []const TypeId) -> Result[Boundary, string]
+    val sig = m.sig_at(s)
+    var c = Classifier(m, 0, 0)
+    var params: Buf[Pass] = buf()
+    var results: Buf[PReg] = buf()
+
+    for k in 0..<sig.params.len()
+        val t = sig.params[k]
+        val p = sig.attr(k) match
+            PaSret(l) ->
+                val lay = m.layout_at(l)
+
+                if has_float(m, l) then return Err(s"returns `%${lay.name}`, and a struct holding floating point is not selected yet")
+
+                if lay.size <= 16
+                    for j in 0..<(lay.size + 7) / 8
+                        results.push(PReg(j))
+
+                    PsSretRegs(lay.size)
+                else PsSretPtr
+            PaByval(l) -> c.byval(l)?
+            a -> c.value(t, a)?
+
+        params.push(p)
+
+    for t in extra
+        val n = natural(m, t, PaNone)?
+
+        params.push(PsStack(c.stack(n, 8), n))
+        c.nsaa = align_up(c.nsaa, 8)
+
+    if sig.results.len() > 8 then return Err(s"returns ${sig.results.len()} values, and eight registers carry results")
+
+    for k in 0..<sig.results.len()
+        val t = sig.results[k]
+
+        if !(m.type_at(t) is TInt(_)) && !(m.type_at(t) is TPtr(_)) then return Err(s"returns `${type_text(m, t)}`, and only integers and pointers are selected yet")
+
+        results.push(PReg(k))
+
+    Ok(Boundary(params, results, align_up(c.nsaa, 16)))
+end classify

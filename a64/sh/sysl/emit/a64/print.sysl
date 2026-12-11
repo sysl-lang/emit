@@ -1,0 +1,287 @@
+module sh.sysl.emit.a64
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.{StrBuilder, str_builder}
+import sh.sysl.emit.ir.{Module, ValueId, BlockId, InstId, SlotId, LocId, NOWHERE, SymGlobal, SymFunc, Sym}
+
+// MIR as text (`docs/mir.md § Text form`, D38). The module line names the target and the stage; each
+// function lists its slots, then its blocks in order, the entry unlabelled. Defs are left of `=`,
+// a virtual register's class written where it is defined (`%t:gpr64`) and its name alone where it is
+// used; a use tied to the result is `tied(0) %a`. Registers are named in the view their value's class
+// takes (`w0`, `x0`). Immediates are bare, logical and move immediates in hex; frame objects are
+// `$slot + n`, `$in + n` and `$out + n`; symbols `@g + n`; targets `^b(args)`. A location follows its
+// instruction as the IR's does (`#3:5`).
+
+// The functions selection made from one module, beside it.
+struct MirModule
+    m: &Module
+    funcs: Buf[&MFunc]
+
+// Hands out unique names in one namespace: the front end's, with `.1`, `.2` added on a clash, or
+// numbers.
+private struct Names
+    used: Map[string, bool]
+    next: u32
+
+    fresh(*self, name: string) -> string
+        var s = name
+
+        if name == ""
+            loop
+                s = s"${self.next}"
+                self.next += 1
+
+                if self.used.get(s) is None then break
+        else
+            var k = 1
+
+            while self.used.get(s) is Some(_)
+                s = s"${name}.${k}"
+                k += 1
+
+        self.used.put(s, true)
+        s
+    end fresh
+end Names
+
+private names() -> Names = Names(map(), 0)
+
+private struct Printer
+    m: &Module
+    f: &MFunc
+    vals: Buf[string]
+    blocks: Buf[string]
+    slots: Buf[string]
+    out: StrBuilder
+
+    v(self, x: ValueId) -> string = if x.ix() < self.vals.len() && self.vals[x.ix()] != "" then "%" + self.vals[x.ix()] else s"%?${u32(x)}"
+
+    def(self, x: ValueId) -> string = self.v(x) + ":" + class_name(self.f.type_of(x))
+
+    frame(self, fr: FrameRef, off: i64) -> string
+        val base = fr match
+            FrSlot(s) -> if s.ix() < self.slots.len() then "$" + self.slots[s.ix()] else "$?" + s"${u32(s)}"
+            FrIn -> "$in"
+            FrOut -> "$out"
+
+        base + offset(off)
+
+    sym(self, s: Sym, off: i64) -> string
+        val name = s match
+            SymGlobal(g) -> if g.ix() < self.m.globals.len() then self.m.globals[g.ix()].name else s"?${u32(g)}"
+            SymFunc(f) -> if f.ix() < self.m.funcs.len() then self.m.funcs[f.ix()].name else s"?${u32(f)}"
+
+        s"@${name}" + (if off == 0 then "" else offset(off))
+
+    callee(self, c: Callee) -> string = c match
+        CeFunc(f) -> if f.ix() < self.m.funcs.len() then "@" + self.m.funcs[f.ix()].name else s"@?${u32(f)}"
+        CeSym(name) -> "@" + name
+        CeReg -> ""
+
+    target(self, i: InstId, k: u32) -> string
+        val s = self.f.succ(i, k)
+        var t = if s.block.ix() < self.blocks.len() then "^" + self.blocks[s.block.ix()] else s"^?${u32(s.block)}"
+        val args = self.f.succ_args(s)
+
+        if args.len > 0
+            var parts: Buf[string] = buf()
+
+            for a in args
+                parts.push(self.v(a))
+
+            t = t + "(" + joined(parts, ", ") + ")"
+
+        t
+
+    // `[%p, 8]`, `[%p, %i, lsl 2]`, `[$s + 8]`, from operand `at` on.
+    address(self, m: AMode, i: InstId, at: u32) -> string = m match
+        AmOff(off) -> "[" + self.v(self.f.arg(i, at)) + (if off == 0 then "" else s", ${off}") + "]"
+        AmIdx(sh) -> "[" + self.v(self.f.arg(i, at)) + ", " + self.v(self.f.arg(i, at + 1)) + (if sh == 0 then "" else s", lsl ${sh}") + "]"
+        AmFrame(fr, off) -> "[" + self.frame(fr, off) + "]"
+
+    // `x0: %a, w1: %b`: values in registers, each register in its value's view.
+    placed(self, vs: []const ValueId, regs: Buf[PReg]) -> string
+        var parts: Buf[string] = buf()
+
+        for k in 0..<vs.len
+            val r = if k < regs.len() then preg_name(regs[k], self.f.type_of(vs[k])) else "?"
+
+            parts.push(s"${r}: ${self.v(vs[k])}")
+
+        joined(parts, ", ")
+
+    // The operands written after the mnemonic.
+    operands(self, i: InstId) -> string
+        val n = self.f.inst_at(i)
+        val a = self.f.args(i)
+        val args = (from: usize) ->
+            var parts: Buf[string] = buf()
+
+            for k in from..<a.len
+                parts.push(self.v(a[k]))
+
+            joined(parts, ", ")
+
+        n.op match
+            MArg(r) -> preg_name(r, self.f.type_of(n.result(0)))
+            MRet(regs) -> self.placed(a, regs)
+            MCall(c, regs, results, _) ->
+                val first = if c == CeReg then 1 else 0
+                val head = if c == CeReg then self.v(a[0]) else self.callee(c)
+                var rs: Buf[string] = buf()
+
+                for k in 0..<results.len()
+                    val cls = if k < usize(n.nresults) then self.f.type_of(n.result(u32(k))) else RcGpr64
+
+                    rs.push(preg_name(results[k], cls))
+
+                head + "(" + self.placed(a[first..<a.len], regs) + ")" + (if rs.is_empty() then "" else " -> " + joined(rs, ", "))
+            MBrk(k) -> s"${k}"
+            MMovz(_, imm, sh) -> move(u64(imm), sh)
+            MMovn(_, imm, sh) -> move(u64(imm), sh)
+            MMovk(_, imm, sh) -> "tied(0) " + self.v(a[0]) + ", " + move(u64(imm), sh)
+            MMovI(_, imm) -> hex(imm)
+            MAlu(_, _, sh, amount) -> args(0) + (if amount == 0 then "" else s", ${shift_name(sh)} ${amount}")
+            MAluI(k, _, imm) -> args(0) + ", " + (if alu_logical(k) then hex(imm) else s"${imm}")
+            MCmp(_, sh, amount) -> args(0) + (if amount == 0 then "" else s", ${shift_name(sh)} ${amount}")
+            MCmpI(_, imm) -> args(0) + s", ${imm}"
+            MCmnI(_, imm) -> args(0) + s", ${imm}"
+            MTstI(_, imm) -> args(0) + ", " + hex(imm)
+            MShiftI(_, _, amount) -> args(0) + s", ${amount}"
+            MBfx(_, sz, lsb, w) ->
+                val alias = lsb == 0 && (w == 8 || w == 16 || (w == 32 && sz == SzX))
+
+                if alias then args(0) else args(0) + s", ${lsb}, ${w}"
+            MCset(c, _) -> cond_name(c)
+            MCsel(c, _) -> args(0) + ", " + cond_name(c)
+            MCneg(c, _) -> args(0) + ", " + cond_name(c)
+            MLdr(_, _, m) -> self.address(m, i, 0)
+            MStr(_, m) -> self.v(a[0]) + ", " + self.address(m, i, 1)
+            MFrameAddr(fr, off) -> self.frame(fr, off)
+            MAdr(s, off) -> self.sym(s, off)
+            MB -> self.target(i, 0)
+            MBcond(_) -> self.target(i, 0) + ", " + self.target(i, 1)
+            MCb(_, _) -> args(0) + ", " + self.target(i, 0) + ", " + self.target(i, 1)
+            _ -> args(0)
+    end operands
+
+    inst(*self, i: InstId)
+        val n = self.f.inst_at(i)
+        var defs: Buf[string] = buf()
+
+        for k in 0..<n.nresults
+            defs.push(self.def(n.result(k)))
+
+        val ops = self.operands(i)
+        val left = if defs.is_empty() then "" else joined(defs, ", ") + " = "
+
+        self.out.push("    " + left + mword(n.op) + (if ops == "" then "" else " " + ops) + self.at(n.loc) + "\n")
+
+    // `  #3:5`, `  #"other.h":3:1`, or nothing for no location.
+    at(self, l: LocId) -> string
+        if l == NOWHERE || l.ix() >= self.f.locs.len() then return ""
+
+        val loc = self.f.loc_at(l)
+
+        if loc.line == 0 && loc.col == 0 then return ""
+
+        if loc.file != self.f.file && usize(loc.file) < self.m.files.len() then return s"  #\"${self.m.files[usize(loc.file)]}\":${loc.line}:${loc.col}"
+
+        s"  #${loc.line}:${loc.col}"
+end Printer
+
+private move(imm: u64, sh: u8) -> string = if sh == 0 then hex(imm) else s"${hex(imm)}, lsl ${sh}"
+
+private offset(off: i64) -> string = if off == 0 then " + 0" else if off < 0 then s" - ${-off}" else s" + ${off}"
+
+joined(parts: Buf[string], sep: string) -> string
+    var b = str_builder()
+
+    for k in 0..<parts.len()
+        if k > 0 then b.push(sep)
+
+        b.push(parts[k])
+
+    b.finish()
+
+// One function as text.
+print_mfunc(m: &Module, f: &MFunc) -> string
+    var vn = names()
+    var bn = names()
+    var sn = names()
+    var vals: Buf[string] = buf()
+    var blocks: Buf[string] = buf()
+    var slots: Buf[string] = buf()
+
+    for _ in 0..<f.values.len()
+        vals.push("")
+
+    for _ in 0..<f.blocks.len()
+        blocks.push("")
+
+    for s in f.slots
+        slots.push(sn.fresh(s.name))
+
+    val order = f.region_at(f.body()).blocks
+
+    // Names in the order the text defines them, so a block's parameters are named before a branch
+    // passes them.
+    for b in order
+        blocks[b.ix()] = if b == f.entry() then "entry" else bn.fresh(f.block_at(b).name)
+
+        val blk = f.block_at(b)
+
+        for k in 0..<blk.nparams
+            val p = blk.param(k)
+
+            vals[p.ix()] = vn.fresh(f.value_at(p).name)
+
+        for i in blk.insts
+            val n = f.inst_at(i)
+
+            for k in 0..<n.nresults
+                val r = n.result(k)
+
+                vals[r.ix()] = vn.fresh(f.value_at(r).name)
+
+    var p = Printer(m, f, vals, blocks, slots, str_builder())
+
+    p.out.push(s"func @${f.name} {\n")
+
+    for k in 0..<f.slots.len()
+        val s = f.slots[k]
+
+        p.out.push("    slot $" + slots[k] + s" : ${s.size} align ${s.align}\n")
+
+    if !f.slots.is_empty() then p.out.push("\n")
+
+    for b in order
+        val blk = f.block_at(b)
+
+        if b != f.entry()
+            var ps: Buf[string] = buf()
+
+            for k in 0..<blk.nparams
+                ps.push(p.def(blk.param(k)))
+
+            p.out.push("^" + blocks[b.ix()] + (if ps.is_empty() then "" else "(" + joined(ps, ", ") + ")") + ":\n")
+
+        for i in blk.insts
+            p.inst(i)
+
+    p.out.push("}\n")
+    p.out.finish()
+end print_mfunc
+
+// A module's selected functions as text.
+print_mir(mm: MirModule) -> string
+    var b = str_builder()
+
+    b.push("mir 1 aarch64 selected\n")
+
+    for f in mm.funcs
+        b.push("\n")
+        b.push(print_mfunc(mm.m, f))
+
+    b.finish()

@@ -1,0 +1,344 @@
+module sh.sysl.emit.a64
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// The boundaries and the memory routines (`abi.sysl`, `docs/aarch64.md § The calling convention`):
+// function entry, calls, returns, `copy` and `fill`. Each is selected from the one boundary its
+// signature has, so the two sides of a call agree.
+//
+// A value in a register is an operand of the call, or an `arg` at the entry; one on the stack is a
+// store into `$out` before the call, or a load from `$in` at the entry. A `byval` struct of 16 bytes
+// or fewer is loaded an eightbyte to a register (an odd tail by exact loads, never past its end) and
+// stored back into a slot of the callee's; a larger one is copied into a slot of the caller's and
+// passed by its address. An `sret` struct of 16 bytes or fewer is built in a slot of the callee's and
+// returned in `x0`/`x1`, which the caller stores through its destination.
+//
+// `copy` and `fill` of a constant length up to 64 bytes are inline: loads of 8, 4, 2 and 1 bytes, all
+// of them before any store, so an overlapping `copy` is right too, then the stores; `fill`'s byte is
+// spread across a register by a multiply. Anything longer, or of a length known only at run time, calls
+// the platform's `memcpy`, `memmove` (for `copy.overlap`) or `memset`.
+
+// The longest `copy` or `fill` made inline.
+val INLINE_BYTES: u64 = 64
+
+// The pieces `n` bytes split into, largest first: offsets and sizes.
+pieces(n: u64) -> Buf[(u64, u32)]
+    var out: Buf[(u64, u32)] = buf()
+    var at: u64 = 0
+
+    for size in [8, 4, 2, 1]
+        while n - at >= u64(size)
+            out.push((at, u32(size)))
+            at += u64(size)
+
+    out
+
+private align8(n: u64) -> u64 = (n + 7) / 8 * 8
+
+impl Selector
+    // -- loads and stores of struct bytes ---------------------------------------------------------
+
+    // `n` bytes (1 to 8) at `off` past `b`, zero-extended into a `gpr64`: one load for 1, 2, 4 or 8,
+    // otherwise the largest such piece or'd with the rest shifted above it.
+    load_bytes(*self, b: Base, off: i64, n: u32) -> ValueId
+        var p: u32 = 8
+
+        while p > n
+            p = p / 2
+
+        val (mode, ops) = self.at(b, off)
+        val lo = self.emit1(MLdr(access_of(p), SzX, mode), ops.view(), RcGpr64)
+
+        if p == n then return lo
+
+        val hi = self.load_bytes(b, off + i64(p), n - p)
+        val up = self.emit1(MShiftI(SkLsl, SzX, u8(8 * p)), [hi], RcGpr64)
+
+        self.emit1(MAlu(AlOrr, SzX, SkLsl, 0), [lo, up], RcGpr64)
+
+    // The low `n` bytes (1 to 8) of the `gpr64` `x`, stored at `off` past `b`.
+    store_bytes(*self, x: ValueId, b: Base, off: i64, n: u32)
+        var p: u32 = 8
+
+        while p > n
+            p = p / 2
+
+        val (mode, ops) = self.at(b, off)
+        val v = if p == 8 then x else self.emit1(MCopy, [x], RcGpr32)
+        var all: Buf[ValueId] = buf()
+
+        all.push(v)
+        all.extend(ops.view())
+        self.emit0(MStr(access_of(p), mode), all.view())
+
+        if p < n then self.store_bytes(self.emit1(MShiftI(SkLsr, SzX, u8(8 * p)), [x], RcGpr64), b, off + i64(p), n - p)
+
+    // `n` bytes from `src` to `dst`, every load before every store.
+    move_bytes(*self, dst: Base, src: Base, n: u64)
+        var got: Buf[ValueId] = buf()
+        val ps = pieces(n)
+
+        for (off, size) in ps
+            val (mode, ops) = self.at(src, i64(off))
+            val sz = if size == 8 then SzX else SzW
+
+            got.push(self.emit1(MLdr(access_of(size), sz, mode), ops.view(), class_of(sz)))
+
+        for k in 0..<ps.len()
+            val (off, size) = ps[k]
+            val (mode, ops) = self.at(dst, i64(off))
+            var all: Buf[ValueId] = buf()
+
+            all.push(got[k])
+            all.extend(ops.view())
+            self.emit0(MStr(access_of(size), mode), all.view())
+
+    // A call of the platform routine `name` on `args`, in `x0`, `x1`, … .
+    runtime(*self, name: string, args: []const ValueId)
+        var regs: Buf[PReg] = buf()
+
+        for k in 0..<args.len
+            regs.push(PReg(k))
+
+        self.emit(MCall(CeSym(name), regs, buf(), 0), args, [])
+
+    // -- entry and return -------------------------------------------------------------------------
+
+    // The entry's arguments, from the function's own boundary: every register first (`arg` stays at
+    // the top of the entry), then what the stack and the struct slots hold.
+    prologue(*self) -> string
+        val e = self.src.entry()
+        val blk = self.src.block_at(e)
+        val ps = self.own.params
+        var regs: Buf[Buf[ValueId]] = buf()
+
+        self.loc = NOWHERE
+
+        for k in 0..<blk.nparams
+            val t = self.src.type_of(blk.param(k))
+            var got: Buf[ValueId] = buf()
+
+            ps[usize(k)] match
+                PsReg(r) -> got.push(self.emit1(MArg(r), [], self.rc(t)))
+                PsSplit(rs, _) ->
+                    for r in rs
+                        got.push(self.emit1(MArg(r), [], RcGpr64))
+                PsRefReg(r) -> got.push(self.emit1(MArg(r), [], RcGpr64))
+                PsSretPtr -> got.push(self.emit1(MArg(X8), [], RcGpr64))
+                _ -> ()
+
+            regs.push(got)
+
+        for k in 0..<blk.nparams
+            val p = blk.param(k)
+            val t = self.src.type_of(p)
+            val r = ps[usize(k)] match
+                PsReg(_) -> regs[usize(k)][0]
+                PsRefReg(_) -> regs[usize(k)][0]
+                PsSretPtr -> regs[usize(k)][0]
+                PsStack(off, bytes) ->
+                    self.emit1(MLdr(access_of(bytes), self.sz(t), AmFrame(FrIn, i64(off))), [], self.rc(t))
+                PsRefStack(off) -> self.emit1(MLdr(AcX, SzX, AmFrame(FrIn, i64(off))), [], RcGpr64)
+                PsStackCopy(off, _) -> self.emit1(MFrameAddr(FrIn, i64(off)), [], RcGpr64)
+                PsSplit(_, size) ->
+                    val s = self.f.slot("byval", align8(size), 8)
+                    val got = regs[usize(k)]
+
+                    for j in 0..<got.len()
+                        self.emit0(MStr(AcX, AmFrame(FrSlot(s), i64(8 * j))), [got[j]])
+
+                    self.emit1(MFrameAddr(FrSlot(s), 0), [], RcGpr64)
+                PsSretRegs(size) ->
+                    val s = self.f.slot("sret", align8(size), 8)
+
+                    self.sret_slot = Some(s)
+                    self.sret_size = size
+                    self.emit1(MFrameAddr(FrSlot(s), 0), [], RcGpr64)
+
+            self.bind(p, r)
+
+        ""
+    end prologue
+
+    // `ret`, its values in the registers the boundary names; an `sret` struct built in the slot comes
+    // back an eightbyte a register.
+    ret(*self, i: InstId) -> string
+        var vals: Buf[ValueId] = buf()
+
+        self.sret_slot match
+            Some(s) ->
+                for j in 0..<(self.sret_size + 7) / 8
+                    val n = if self.sret_size - 8 * j >= 8 then 8 else u32(self.sret_size - 8 * j)
+
+                    vals.push(self.load_bytes(BFrame(FrSlot(s), 0), i64(8 * j), n))
+            None -> vals = self.regs(self.src.args(i))
+
+        self.emit0(MRet(self.own.results), vals.view())
+        ""
+
+    // -- calls ------------------------------------------------------------------------------------
+
+    // IR call `i` of signature `s` to `callee`, its arguments from operand `first`.
+    call(*self, i: InstId, callee: Callee, s: SigId, first: u32) -> string
+        val n = self.src.inst_at(i)
+        val sig = self.m.sig_at(s)
+        var extra: Buf[TypeId] = buf()
+
+        for k in first + u32(sig.params.len())..<n.args_len
+            extra.push(self.aty(i, k))
+
+        val b = classify(self.m, s, extra.view()) match
+            Ok(b) -> b
+            Err(e) -> return self.refuse(i, s"its signature ${e}")
+
+        // The callee's address first, then each argument in its place; copies before stores, stores
+        // before the call.
+        var ops: Buf[ValueId] = buf()
+        var regs: Buf[PReg] = buf()
+        var stores: Buf[(ValueId, u32, u32)] = buf()
+        var dst: Option[ValueId] = None
+        var dst_size: u64 = 0
+
+        if callee == CeReg then ops.push(self.reg(self.arg(i, 0)))
+
+        for k in 0..<b.params.len()
+            val v = self.arg(i, first + u32(k))
+
+            b.params[k] match
+                PsReg(r) ->
+                    ops.push(self.reg(v))
+                    regs.push(r)
+                PsStack(off, bytes) -> stores.push((self.reg(v), off, bytes))
+                PsSplit(rs, size) ->
+                    val p = self.reg(v)
+
+                    for j in 0..<rs.len()
+                        val left = size - u64(8 * j)
+
+                        ops.push(self.load_bytes(BReg(p), i64(8 * j), if left >= 8 then 8 else u32(left)))
+                        regs.push(rs[j])
+                PsStackCopy(off, size) -> self.move_bytes(BFrame(FrOut, i64(off)), BReg(self.reg(v)), size)
+                PsRefReg(r) ->
+                    ops.push(self.copy_out(i, first + u32(k)))
+                    regs.push(r)
+                PsRefStack(off) -> stores.push((self.copy_out(i, first + u32(k)), off, 8))
+                PsSretRegs(size) ->
+                    dst = Some(self.reg(v))
+                    dst_size = size
+                PsSretPtr ->
+                    ops.push(self.reg(v))
+                    regs.push(X8)
+
+        for (x, off, bytes) in stores
+            self.emit0(MStr(access_of(bytes), AmFrame(FrOut, i64(off))), [x])
+
+        var classes: Buf[RegClass] = buf()
+
+        if dst.is_some()
+            for _ in b.results
+                classes.push(RcGpr64)
+        else
+            for k in 0..<n.nresults
+                classes.push(self.rc(self.rty(i, k)))
+
+        val j = self.emit(MCall(callee, regs, b.results, b.stack), ops.view(), classes.view())
+
+        dst match
+            Some(d) ->
+                for k in 0..<b.results.len()
+                    val left = dst_size - u64(8 * k)
+
+                    self.store_bytes(self.f.inst_at(j).result(u32(k)), BReg(d), i64(8 * k), if left >= 8 then 8 else u32(left))
+            None ->
+                for k in 0..<n.nresults
+                    self.bind_result(i, k, self.f.inst_at(j).result(k))
+
+        ""
+    end call
+
+    // The caller's copy of `byval` operand `k` of IR call `i`, in a slot of its own, by address.
+    copy_out(*self, i: InstId, k: u32) -> ValueId
+        val sig = self.src.inst_at(i).op match
+            OpCall(f) -> self.m.sig_at(self.m.func_at(f).sig)
+            OpCallIndirect(s) -> self.m.sig_at(s)
+            _ -> self.m.sig_at(self.src.sig)
+        val first = if self.src.inst_at(i).op is OpCallIndirect(_) then 1 else 0
+        val lay = sig.attr(usize(k - first)) match
+            PaByval(l) -> self.m.layout_at(l)
+            _ -> self.m.layout_at(LayoutId(0))
+        val s = self.f.slot("byval", lay.size, if lay.align > 8 then lay.align else 8)
+        val src = self.reg(self.arg(i, k))
+
+        self.copy_to(BFrame(FrSlot(s), 0), src, lay.size, false)
+        self.emit1(MFrameAddr(FrSlot(s), 0), [], RcGpr64)
+
+    // `n` bytes from the register `src` to `dst`: inline up to `INLINE_BYTES`, else `memcpy`.
+    copy_to(*self, dst: Base, src: ValueId, n: u64, overlap: bool)
+        if n <= INLINE_BYTES then return self.move_bytes(dst, BReg(src), n)
+
+        val d = dst match
+            BReg(r) -> r
+            BFrame(fr, off) -> self.emit1(MFrameAddr(fr, off), [], RcGpr64)
+
+        self.runtime(if overlap then "memmove" else "memcpy", [d, src, self.materialise(n, SzX)])
+end Selector
+
+// -- the rules ------------------------------------------------------------------------------------
+
+s_call(c: *Selector, i: InstId) -> string = c.src.inst_at(i).op match
+    OpCall(f) -> c.call(i, CeFunc(f), c.m.func_at(f).sig, 0)
+    OpCallIndirect(s) -> c.call(i, CeReg, s, 1)
+    _ -> c.refuse(i, "is not a call")
+
+s_ret(c: *Selector, i: InstId) -> string = c.ret(i)
+
+s_copy(c: *Selector, i: InstId) -> string
+    val overlap = c.src.inst_at(i).op match
+        OpCopy(_, o) -> o
+        _ -> false
+
+    c.imm(c.arg(i, 2)) match
+        Some(n) ->
+            if n <= INLINE_BYTES
+                val d = c.reg(c.arg(i, 0))
+
+                c.move_bytes(BReg(d), BReg(c.reg(c.arg(i, 1))), n)
+                return ""
+        None -> ()
+
+    val d = c.reg(c.arg(i, 0))
+    val s = c.reg(c.arg(i, 1))
+
+    c.runtime(if overlap then "memmove" else "memcpy", [d, s, c.reg(c.arg(i, 2))])
+    ""
+
+// `fill`: inline, its byte times 0x0101010101010101 stored in pieces; otherwise `memset`, whose byte
+// is an `int`, zero-extended.
+s_fill(c: *Selector, i: InstId) -> string
+    val d = c.reg(c.arg(i, 0))
+
+    c.imm(c.arg(i, 2)) match
+        Some(n) ->
+            if n <= INLINE_BYTES
+                if n == 0 then return ""
+
+                val spread = c.imm(c.arg(i, 1)) match
+                    Some(b) -> c.materialise((b & 0xff) * 0x0101010101010101, SzX)
+                    None ->
+                        val byte = c.emit1(MBfx(false, SzX, 0, 8), [c.reg(c.arg(i, 1))], RcGpr64)
+
+                        c.emit1(MMul(SzX), [byte, c.materialise(0x0101010101010101, SzX)], RcGpr64)
+                val narrow = c.emit1(MCopy, [spread], RcGpr32)
+
+                for (off, size) in pieces(n)
+                    c.emit0(MStr(access_of(size), AmOff(i64(off))), [if size == 8 then spread else narrow, d])
+
+                return ""
+        None -> ()
+
+    val byte = c.emit1(MBfx(false, SzW, 0, 8), [c.reg(c.arg(i, 1))], RcGpr32)
+
+    c.runtime("memset", [d, byte, c.reg(c.arg(i, 2))])
+    ""
+end s_fill

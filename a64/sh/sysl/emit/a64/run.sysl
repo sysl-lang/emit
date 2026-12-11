@@ -1,0 +1,499 @@
+module sh.sysl.emit.a64
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{Module, FuncId, ValueId, BlockId, InstId, LocId, NOWHERE, SymGlobal, SymFunc, CInt, CAddr, PvBytes, PvConst, Const}
+
+// An interpreter of selected MIR, over its virtual registers: what checks selection against the IR's
+// interpreter until an allocator and an encoder let real code run. It does what AArch64 would: 64-bit
+// registers (a `w` write clears the upper half), the NZCV flags, little-endian bytes in one flat
+// memory, a frame of slots and argument areas per call, the C convention's registers at every call and
+// return, and `brk` as a trap. It checks nothing selection should have made impossible — a value is
+// whatever its instruction computes — so a difference from the IR's run is selection's.
+//
+// Memory is one array from `MEM_BASE`: the module's globals from the bottom, the stack from the top.
+// A function's address is `FUNC_BASE + 16 × its index`, which `blr` turns back into the function. The
+// platform's `memcpy`, `memmove` and `memset` are host routines.
+
+val MEM_BASE: u64 = 0x100000
+val MEM_SIZE: u64 = 0x40000
+val FUNC_BASE: u64 = 0x1000
+val MAX_STEPS: u64 = 10000000
+
+private val WORD: u128 = 0xffffffffffffffff
+
+// How a run ended.
+enum MEnd
+    // `ret` from the entry: `x0`–`x7` as it left them.
+    MReturned(regs: Buf[u64])
+    // `brk k` at a location of a function.
+    MTrapped(kind: u16, func: string, loc: string)
+    // The run could not go on: an access outside memory, a call of a declaration, the step limit.
+    MError(why: string)
+
+// `ret 45, 0, …`, `trap (overflow) at "t.c":8:11 in @sum_to`, `error: …`.
+mend_text(e: MEnd) -> string = e match
+    MReturned(rs) ->
+        var parts: Buf[string] = buf()
+
+        for r in rs
+            parts.push(s"${r}")
+
+        "ret " + joined(parts, ", ")
+    MTrapped(k, f, l) -> s"trap (${brk_kind(k)}) at ${l} in @${f}"
+    MError(why) -> "error: " + why
+
+// `a + off`, or 0 below the bottom of the address space.
+private offset_addr(a: u64, off: i64) -> u64 = if off >= 0 then a + u64(off) else if a >= u64(-off) then a - u64(-off) else 0
+
+private struct Mach
+    mm: MirModule
+    mem: Buf[u8]
+    globals: Buf[u64]
+    sp: u64
+    steps: u64
+
+    check(self, a: u64, n: u64) -> string =
+        if a < MEM_BASE || a + n > MEM_BASE + MEM_SIZE then s"an access of ${n} bytes at ${hex(a)} is outside memory" else ""
+
+    read(self, a: u64, n: u32) -> u64
+        var v: u64 = 0
+
+        for k in 0..<n
+            v = v | (u64(self.mem[usize(a - MEM_BASE) + usize(k)]) << u64(8 * k))
+
+        v
+
+    write(self, a: u64, n: u32, v: u64)
+        for k in 0..<n
+            self.mem[usize(a - MEM_BASE) + usize(k)] = u8((v >> u64(8 * k)) & 0xff)
+
+    func_addr(self, f: FuncId) -> u64 = FUNC_BASE + 16 * u64(u32(f))
+
+    find(self, name: string) -> Option[&MFunc]
+        for f in self.mm.funcs
+            if f.name == name then return Some(f)
+
+        None
+
+    // Calls the function or routine `name` with `x0`–`x8` as `inr`, its stack arguments at `in_area`;
+    // answers `x0`–`x7` as it returns.
+    call(*self, name: string, inr: Buf[u64], in_area: u64) -> Result[Buf[u64], MEnd]
+        self.find(name) match
+            Some(f) -> return self.run(f, inr, in_area)
+            None -> ()
+
+        if !(name == "memcpy" || name == "memmove" || name == "memset") then return Err(MError(s"calls @${name}, which has no body"))
+
+        val n = inr[2]
+        val e = self.check(inr[0], n)
+
+        if e != "" then return Err(MError(e))
+
+        if name == "memset"
+            for k in 0..<n
+                self.write(inr[0] + k, 1, inr[1])
+        else
+            val e2 = self.check(inr[1], n)
+
+            if e2 != "" then return Err(MError(e2))
+
+            var tmp: Buf[u64] = buf()
+
+            for k in 0..<n
+                tmp.push(self.read(inr[1] + k, 1))
+
+            for k in 0..<n
+                self.write(inr[0] + k, 1, tmp[usize(k)])
+
+        var out: Buf[u64] = buf()
+
+        out.push(inr[0])
+
+        for _ in 1..<8
+            out.push(0)
+
+        Ok(out)
+    end call
+
+    // Runs `f` to its `ret`.
+    run(*self, f: &MFunc, inr: Buf[u64], in_area: u64) -> Result[Buf[u64], MEnd]
+        val saved = self.sp
+        var base = self.sp
+        var slots: Buf[u64] = buf()
+        var out_size: u64 = 0
+
+        for s in f.slots
+            base = (base - s.size) / u64(s.align) * u64(s.align)
+            slots.push(base)
+
+        for n in f.insts
+            n.op match
+                MCall(_, _, _, st) -> if u64(st) > out_size then out_size = u64(st)
+                _ -> ()
+
+        base = (base - out_size) / 16 * 16
+
+        if base < MEM_BASE + 0x10000 then return Err(MError("the stack is exhausted"))
+
+        self.sp = base
+
+        val r = self.body(f, inr, in_area, base, slots)
+
+        self.sp = saved
+        r
+
+    body(*self, f: &MFunc, inr: Buf[u64], in_area: u64, out_area: u64, slots: Buf[u64]) -> Result[Buf[u64], MEnd]
+        var vals: Buf[u64] = buf()
+
+        for _ in 0..<f.values.len()
+            vals.push(0)
+
+        var flags: u8 = 0
+        var b = f.entry()
+
+        loop
+            var next: Option[BlockId] = None
+
+            for i in f.block_at(b).insts
+                self.steps += 1
+
+                if self.steps > MAX_STEPS then return Err(MError("the step limit was reached"))
+
+                val n = f.inst_at(i)
+                val a = f.args(i)
+                var av: Buf[u64] = buf()
+
+                for x in a
+                    av.push(vals[x.ix()])
+
+                var out: Option[u64] = None
+
+                n.op match
+                    MCopy -> out = Some(av[0])
+                    MArg(r) -> out = Some(inr[usize(r)])
+                    MMovz(_, imm, sh) -> out = Some(u64(imm) << u64(sh))
+                    MMovn(sz, imm, sh) -> out = Some(low(~(u64(imm) << u64(sh)), sz_bits(sz)))
+                    MMovk(_, imm, sh) -> out = Some((av[0] & ~(u64(0xffff) << u64(sh))) | (u64(imm) << u64(sh)))
+                    MMovI(_, imm) -> out = Some(imm)
+                    MAlu(k, sz, sh, amt) ->
+                        val (x, fl) = alu(k, sz, av[0], shifted(sz, av[1], sh, amt))
+
+                        out = Some(x)
+
+                        if alu_sets_flags(k) then flags = fl
+                    MAluI(k, sz, imm) ->
+                        val (x, fl) = alu(k, sz, av[0], imm)
+
+                        out = Some(x)
+
+                        if alu_sets_flags(k) then flags = fl
+                    MNeg(sz, fs) ->
+                        val (x, fl) = alu(AlSubs, sz, 0, av[0])
+
+                        out = Some(x)
+
+                        if fs then flags = fl
+                    MMvn(sz) -> out = Some(low(~av[0], sz_bits(sz)))
+                    MCmp(sz, sh, amt) -> flags = alu(AlSubs, sz, av[0], shifted(sz, av[1], sh, amt)).1
+                    MCmpI(sz, imm) -> flags = alu(AlSubs, sz, av[0], imm).1
+                    MCmnI(sz, imm) -> flags = alu(AlAdds, sz, av[0], imm).1
+                    MTstI(sz, imm) -> flags = nz(low(av[0] & imm, sz_bits(sz)), sz_bits(sz))
+                    MMul(sz) -> out = Some(low(product(av[0], av[1]), sz_bits(sz)))
+                    MMadd(sz) -> out = Some(low(add64(product(av[0], av[1]), av[2]), sz_bits(sz)))
+                    MMsub(sz) -> out = Some(low(sub64(av[2], product(av[0], av[1])), sz_bits(sz)))
+                    MMulh(signed) -> out = Some(mulh(signed, av[0], av[1]))
+                    MMull(signed) ->
+                        val x = if signed then sext(av[0], 32) else low(av[0], 32)
+                        val y = if signed then sext(av[1], 32) else low(av[1], 32)
+
+                        out = Some(product(x, y))
+                    MDiv(signed, sz) -> out = Some(divide(signed, sz_bits(sz), av[0], av[1]))
+                    MShiftV(k, sz) -> out = Some(shifted(sz, av[0], k, u8(av[1] % u64(sz_bits(sz)))))
+                    MShiftI(k, sz, amt) -> out = Some(shifted(sz, av[0], k, amt))
+                    MBfx(signed, sz, lsb, w) ->
+                        val field = low(av[0] >> u64(lsb), u32(w))
+
+                        out = Some(low(if signed then sext(field, u32(w)) else field, sz_bits(sz)))
+                    MClz(sz) -> out = Some(clz(low(av[0], sz_bits(sz)), sz_bits(sz)))
+                    MRbit(sz) -> out = Some(rbit(av[0], sz_bits(sz)))
+                    MRev(sz) -> out = Some(rev(av[0], sz_bits(sz)))
+                    MCset(c, _) -> out = Some(if cond_holds(c, flags) then 1 else 0)
+                    MCsel(c, _) -> out = Some(if cond_holds(c, flags) then av[0] else av[1])
+                    MCneg(c, sz) -> out = Some(if cond_holds(c, flags) then alu(AlSub, sz, 0, av[0]).0 else av[0])
+                    MLdr(acc, sz, m) ->
+                        val p = self.address(m, av, 0, in_area, out_area, slots)
+                        val bytes = access_bytes(acc)
+                        val e = self.check(p, u64(bytes))
+
+                        if e != "" then return Err(MError(e))
+
+                        val v = self.read(p, bytes)
+
+                        out = Some(low(if access_signed(acc) then sext(v, 8 * bytes) else v, sz_bits(sz)))
+                    MStr(acc, m) ->
+                        val p = self.address(m, av, 1, in_area, out_area, slots)
+                        val bytes = access_bytes(acc)
+                        val e = self.check(p, u64(bytes))
+
+                        if e != "" then return Err(MError(e))
+
+                        self.write(p, bytes, av[0])
+                    MFrameAddr(fr, off) -> out = Some(frame_at(fr, off, in_area, out_area, slots))
+                    MAdr(SymGlobal(g), off) -> out = Some(offset_addr(self.globals[g.ix()], off))
+                    MAdr(SymFunc(g), off) -> out = Some(offset_addr(self.func_addr(g), off))
+                    MCall(callee, regs, results, _) ->
+                        val first = if callee == CeReg then 1 else 0
+                        var r9: Buf[u64] = buf()
+
+                        for _ in 0..<9
+                            r9.push(0)
+
+                        for k in 0..<regs.len()
+                            r9[usize(regs[k])] = av[first + k]
+
+                        val name = callee match
+                            CeFunc(g) -> self.mm.m.funcs[g.ix()].name
+                            CeSym(s) -> s
+                            CeReg ->
+                                val x = av[0]
+
+                                if x < FUNC_BASE || (x - FUNC_BASE) % 16 != 0 || (x - FUNC_BASE) / 16 >= u64(self.mm.m.funcs.len())
+                                    return Err(MError(s"calls ${hex(x)}, which is no function"))
+
+                                self.mm.m.funcs[usize((x - FUNC_BASE) / 16)].name
+
+                        val got = self.call(name, r9, out_area)?
+
+                        for k in 0..<results.len()
+                            val res = n.result(u32(k))
+                            val v = got[usize(results[k])]
+
+                            vals[res.ix()] = if f.type_of(res) == RcGpr64 then v else v & 0xffffffff
+
+                        // A call leaves the flags unspecified.
+                        flags = 0
+                    MRet(regs) ->
+                        var ret: Buf[u64] = buf()
+
+                        for _ in 0..<8
+                            ret.push(0)
+
+                        for k in 0..<regs.len()
+                            ret[usize(regs[k])] = av[k]
+
+                        return Ok(ret)
+                    MBrk(k) -> return Err(MTrapped(k, f.name, mloc_text(self.mm.m, f, n.loc)))
+                    MB -> next = Some(jump(f, i, 0, vals))
+                    MBcond(c) -> next = Some(jump(f, i, if cond_holds(c, flags) then 0 else 1, vals))
+                    MCb(nz, sz) -> next = Some(jump(f, i, if (low(av[0], sz_bits(sz)) != 0) == nz then 0 else 1, vals))
+
+                out match
+                    Some(v) ->
+                        val res = n.result(0)
+
+                        vals[res.ix()] = if f.type_of(res) == RcGpr64 then v else v & 0xffffffff
+                    None -> ()
+
+            b = next match
+                Some(t) -> t
+                None -> return Err(MError(s"@${f.name}: a block ends with no branch"))
+    end body
+
+    address(self, m: AMode, av: Buf[u64], at: usize, in_area: u64, out_area: u64, slots: Buf[u64]) -> u64 = m match
+        AmOff(off) -> offset_addr(av[at], off)
+        AmIdx(sh) -> av[at] + (av[at + 1] << u64(sh))
+        AmFrame(fr, off) -> frame_at(fr, off, in_area, out_area, slots)
+end Mach
+
+private frame_at(fr: FrameRef, off: i64, in_area: u64, out_area: u64, slots: Buf[u64]) -> u64 = fr match
+    FrSlot(s) -> offset_addr(slots[s.ix()], off)
+    FrIn -> offset_addr(in_area, off)
+    FrOut -> offset_addr(out_area, off)
+
+// Passes branch `i`'s target `k` its arguments, and answers the block.
+private jump(f: &MFunc, i: InstId, k: u32, vals: Buf[u64]) -> BlockId
+    val s = f.succ(i, k)
+    val blk = f.block_at(s.block)
+    var got: Buf[u64] = buf()
+
+    for a in f.succ_args(s)
+        got.push(vals[a.ix()])
+
+    for j in 0..<blk.nparams
+        vals[blk.param(j).ix()] = got[usize(j)]
+
+    s.block
+
+// `"t.c":8:11`, as the IR's interpreter writes a place.
+mloc_text(m: &Module, f: &MFunc, l: LocId) -> string
+    if l == NOWHERE then return "nowhere"
+
+    val at = f.loc_at(l)
+
+    if usize(at.file) < m.files.len() then s"\"${m.files[usize(at.file)]}\":${at.line}:${at.col}" else s"${at.line}:${at.col}"
+
+// `v`'s low `n` bits, sign-extended to 64.
+sext(v: u64, n: u32) -> u64
+    val x = low(v, n)
+
+    if n >= 64 || ((x >> u64(n - 1)) & 1) == 0 then x else x | ~low(~u64(0), n)
+
+private product(a: u64, b: u64) -> u64 = u64((u128(a) * u128(b)) & WORD)
+
+private add64(a: u64, b: u64) -> u64 = u64((u128(a) + u128(b)) & WORD)
+
+private sub64(a: u64, b: u64) -> u64 = u64((u128(a) + (WORD + 1) - u128(b)) & WORD)
+
+// `v` shifted as `k` says by `amt`, at width `sz`.
+private shifted(sz: Sz, v: u64, k: ShiftK, amt: u8) -> u64
+    val n = sz_bits(sz)
+    val x = low(v, n)
+    val s = u64(amt)
+
+    if s == 0 then return x
+
+    k match
+        SkLsl -> low(x << s, n)
+        SkLsr -> x >> s
+        SkAsr -> if ((x >> u64(n - 1)) & 1) == 1 then low((x >> s) | (~u64(0) << (u64(n) - s)), n) else x >> s
+        SkRor -> low((x >> s) | (x << (u64(n) - s)), n)
+
+// The N and Z flags of `r`, `n` bits wide.
+private nz(r: u64, n: u32) -> u8 = (if ((r >> u64(n - 1)) & 1) == 1 then 8 else 0) | (if r == 0 then 4 else 0)
+
+// `a k b` at width `sz`, and the flags `adds`/`subs` set.
+private alu(k: Alu, sz: Sz, a: u64, b: u64) -> (u64, u8)
+    val n = sz_bits(sz)
+    val x = low(a, n)
+    val y = low(b, n)
+    val top = u64(n - 1)
+
+    k match
+        AlAdd -> (low(add64(x, y), n), 0)
+        AlAdds ->
+            val r = low(add64(x, y), n)
+            val c = u128(x) + u128(y) > u128(low(~u64(0), n))
+            val v = ((((x ^ r) & (y ^ r)) >> top) & 1) == 1
+
+            (r, nz(r, n) | (if c then 2 else 0) | (if v then 1 else 0))
+        AlSub -> (low(sub64(x, y), n), 0)
+        AlSubs ->
+            val r = low(sub64(x, y), n)
+            val c = x >= y
+            val v = ((((x ^ y) & (x ^ r)) >> top) & 1) == 1
+
+            (r, nz(r, n) | (if c then 2 else 0) | (if v then 1 else 0))
+        AlAnd -> (x & y, 0)
+        AlOrr -> (x | y, 0)
+        AlEor -> (x ^ y, 0)
+
+// `a`, a two's complement word, as a signed number.
+private signed_of(a: u64) -> i128 = if (a >> 63) == 1 then i128(a) - (i128(1) << 64) else i128(a)
+
+private mulh(signed: bool, a: u64, b: u64) -> u64
+    if !signed then return u64((u128(a) * u128(b)) >> 64)
+
+    val p = signed_of(a) * signed_of(b)
+    val hi = p >> 64
+
+    if hi < 0 then u64(hi + (i128(1) << 64)) else u64(hi)
+
+// `sdiv`/`udiv` of `n` bits: 0 for a zero divisor, MIN / −1 wraps to MIN.
+private divide(signed: bool, n: u32, a: u64, b: u64) -> u64
+    val x = low(a, n)
+    val y = low(b, n)
+
+    if y == 0 then return 0
+
+    if !signed then return x / y
+
+    val sx = signed_of(sext(x, n))
+    val sy = signed_of(sext(y, n))
+    val q = sx / sy
+
+    low(if q < 0 then u64(q + (i128(1) << 64)) else u64(q & i128(WORD)), n)
+
+private clz(x: u64, n: u32) -> u64
+    var k: u64 = 0
+
+    while k < u64(n) && ((x >> (u64(n) - 1 - k)) & 1) == 0
+        k += 1
+
+    k
+
+private rbit(x: u64, n: u32) -> u64
+    var r: u64 = 0
+
+    for k in 0..<n
+        if ((x >> u64(k)) & 1) == 1 then r = r | (u64(1) << u64(n - 1 - k))
+
+    r
+
+private rev(x: u64, n: u32) -> u64
+    var r: u64 = 0
+
+    for k in 0..<n / 8
+        r = r | (((x >> u64(8 * k)) & 0xff) << u64(n - 8 - 8 * k))
+
+    r
+
+private put_const(mach: Mach, m: &Module, at: u64, c: Const)
+    c match
+        CInt(t, w) ->
+            for j in 0..<m.store_size(t)
+                mach.write(at + j, 1, (w[usize(j / 8)] >> u64(8 * (j % 8))) & 0xff)
+        CAddr(_, SymGlobal(g), off) -> mach.write(at, 8, offset_addr(mach.globals[g.ix()], off))
+        CAddr(_, SymFunc(g), off) -> mach.write(at, 8, offset_addr(mach.func_addr(g), off))
+        _ -> ()
+
+// Runs selected function `name` of `mm` with `args` in `x0`, `x1`, …, as a C caller would.
+run_mir(mm: MirModule, name: string, args: []const u64) -> MEnd
+    val m = mm.m
+    var mem: Buf[u8] = buf()
+
+    for _ in 0..<MEM_SIZE
+        mem.push(0)
+
+    var at = MEM_BASE
+    var addrs: Buf[u64] = buf()
+
+    for g in m.globals
+        val size = g.layout match
+            Some(l) -> m.layout_at(l).size
+            None -> m.store_size(g.ty)
+        val al = u64(if g.align == 0 then 1 else g.align)
+
+        at = (at + al - 1) / al * al
+        addrs.push(at)
+        at += if size == 0 then 1 else size
+
+    var mach = Mach(mm, mem, addrs, MEM_BASE + MEM_SIZE, 0)
+
+    for k in 0..<m.globals.len()
+        val g = m.globals[k]
+
+        g.init match
+            Some(c) -> put_const(mach, m, addrs[k], m.const_at(c))
+            None -> ()
+
+        g.pieces match
+            Some(ps) ->
+                for p in ps
+                    p.value match
+                        PvBytes(bs) ->
+                            for j in 0..<bs.len()
+                                mach.write(addrs[k] + p.offset + u64(j), 1, u64(bs[j]))
+                        PvConst(c) -> put_const(mach, m, addrs[k] + p.offset, m.const_at(c))
+            None -> ()
+
+    var inr: Buf[u64] = buf()
+
+    for k in 0..<9
+        inr.push(if k < args.len then args[k] else 0)
+
+    mach.find(name) match
+        Some(f) -> mach.run(f, inr, MEM_BASE + MEM_SIZE) match
+            Ok(rs) -> MReturned(rs)
+            Err(e) -> e
+        None -> MError(s"there is no function @${name}")
+end run_mir

@@ -1,0 +1,505 @@
+module sh.sysl.emit.a64
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+import sh.sysl.emit.legal.{Patterns, patterns}
+
+// Selection's rules, one per key (`select.sysl`, D100's engine): an operation's family and the class of
+// the type it is judged by. A key with no rule is refused, naming the operation and the type.
+
+// The rule table selection runs.
+select_patterns() -> Patterns[Selector, SKey]
+    val ps: Patterns[Selector, SKey] = patterns()
+    val add = (name: string, f: SFam, k: SCls, r: &Fn(*Selector, InstId) -> string) -> ps.add(name, SKey(f, k), r)
+
+    for k in [ScW, ScX]
+        add("add/sub/mul", SfArith, k, s_arith)
+        add("neg", SfNeg, k, s_neg)
+        add("abs", SfAbs, k, s_abs)
+        add("div/rem", SfDiv, k, s_div)
+        add("shift", SfShift, k, s_shift)
+        add("rotate", SfRotate, k, s_rotate)
+        add("count", SfCount, k, s_count)
+        add("popcnt", SfPopcnt, k, s_popcnt)
+        add("min/max", SfMinMax, k, s_min_max)
+        add("cmp", SfCmp, k, s_cmp)
+        add("trunc", SfTrunc, k, s_trunc)
+        add("switch", SfSwitch, k, s_switch)
+
+    for k in [ScBool, ScW, ScX]
+        add("and/or/xor", SfBit, k, s_bit)
+        add("not", SfNot, k, s_not)
+        add("select", SfSelect, k, s_select)
+
+    for k in [ScBool, ScNarrow, ScW, ScX]
+        add("freeze", SfFreeze, k, s_freeze)
+
+    for k in [ScBool, ScNarrow, ScW]
+        add("ext", SfExt, k, s_ext)
+
+    for k in [ScNarrow, ScW, ScX]
+        add("load", SfLoad, k, s_load)
+        add("store", SfStore, k, s_store)
+
+    add("pointer", SfPtr, ScX, s_ptr)
+    add("addr", SfAddr, ScNone, s_addr)
+    add("copy", SfCopy, ScNone, s_copy)
+    add("fill", SfFill, ScNone, s_fill)
+    add("call", SfCall, ScNone, s_call)
+    add("br", SfBr, ScNone, s_br)
+    add("br.if", SfBrIf, ScNone, s_br_if)
+    add("ret", SfRet, ScNone, s_ret)
+    add("trap", SfTrap, ScNone, s_trap)
+    add("unreachable", SfUnreachable, ScNone, s_unreachable)
+    add("alloca", SfAlloca, ScNone, s_frame_owned)
+    add("stack.save/restore", SfStack, ScNone, s_frame_owned)
+    add("tail call", SfTailCall, ScNone, s_tail_call)
+    ps
+end select_patterns
+
+// -- integer arithmetic ---------------------------------------------------------------------------
+
+// The width an operation of IR operation `i` works at, judged by its operand `k`.
+private sz_at(c: *Selector, i: InstId, k: u32) -> Sz = c.sz(c.aty(i, k))
+
+// A result in the mode asked for: `wrap` and `poison` alone; `trap` branching to a trap block where
+// the overflow says; `flag` with the overflow as its second result.
+private finish(c: *Selector, i: InstId, m: Ovf, r: ValueId, o: OvAt)
+    c.bind_result(i, 0, r)
+
+    m match
+        OvTrap(_) -> c.trap_on(o, BRK_OVERFLOW)
+        OvFlag(_) -> c.bind_result(i, 1, c.flag_of(o))
+        _ -> ()
+
+s_arith(c: *Selector, i: InstId) -> string
+    val (k, m) = c.src.inst_at(i).op match
+        OpArith(k, m) -> (k, m)
+        _ -> (ArAdd, OvWrap)
+    val sz = sz_at(c, i, 0)
+    val a = c.arg(i, 0)
+    val b = c.arg(i, 1)
+
+    if ovf_sign(m) is None || m is OvPoison(_)
+        c.bind_result(i, 0, plain_arith(c, k, sz, a, b))
+        return ""
+
+    val s = ovf_sign(m).unwrap()
+    val (r, o) = if k == ArMul then mul_overflow(c, s, sz, a, b) else add_overflow(c, k == ArAdd, s, sz, a, b)
+
+    finish(c, i, m, r, o)
+    ""
+end s_arith
+
+// `a k b`, wrapping: `add`/`sub` with an immediate where one fits, `mul` by a power of two a shift.
+private plain_arith(c: *Selector, k: Arith, sz: Sz, a: ValueId, b: ValueId) -> ValueId
+    if k == ArAdd then return c.alu(AlAdd, sz, a, b)
+
+    if k == ArSub then return c.alu(AlSub, sz, a, b)
+
+    val (x, y) = if c.imm(a).is_some() && c.imm(b).is_none() then (b, a) else (a, b)
+
+    c.imm(y) match
+        Some(v) -> if v != 0 && (v & (v - 1)) == 0 then return c.emit1(MShiftI(SkLsl, sz, log2(v)), [c.reg(x)], class_of(sz))
+        None -> ()
+
+    val rx = c.reg(x)
+    val ry = c.reg(y)
+
+    c.emit1(MMul(sz), [rx, ry], class_of(sz))
+
+// `adds`/`subs`, and where the flags say it overflowed: `vs` signed; the carry for an unsigned add, its
+// absence (a borrow) for an unsigned subtract; either, caught in registers, for `su`.
+private add_overflow(c: *Selector, add: bool, s: Sign, sz: Sz, a: ValueId, b: ValueId) -> (ValueId, OvAt)
+    val r = c.alu(if add then AlAdds else AlSubs, sz, a, b)
+    val carry = if add then CoHs else CoLo
+
+    s match
+        SgS -> (r, OaCond(CoVs))
+        SgU -> (r, OaCond(carry))
+        SgSU ->
+            val v = c.emit1(MCset(CoVs, SzW), [], RcGpr32)
+            val u = c.emit1(MCset(carry, SzW), [], RcGpr32)
+
+            (r, OaReg(c.emit1(MAlu(AlOrr, SzW, SkLsl, 0), [v, u], RcGpr32)))
+
+// The product, and where it overflowed: 64 bits, the high half from `smulh`/`umulh` against the low
+// half's sign or zero; 32 bits, the 64-bit `smull`/`umull` against its own low half extended.
+private mul_overflow(c: *Selector, s: Sign, sz: Sz, a: ValueId, b: ValueId) -> (ValueId, OvAt)
+    if s != SgSU then return mul_check(c, s == SgS, sz, a, b)
+
+    val (r, os) = mul_check(c, true, sz, a, b)
+    val fs = c.flag_of(os)
+    val (_, ou) = mul_check(c, false, sz, a, b)
+    val fu = c.flag_of(ou)
+
+    (r, OaReg(c.emit1(MAlu(AlOrr, SzW, SkLsl, 0), [fs, fu], RcGpr32)))
+
+private mul_check(c: *Selector, signed: bool, sz: Sz, a: ValueId, b: ValueId) -> (ValueId, OvAt)
+    val ra = c.reg(a)
+    val rb = c.reg(b)
+
+    if sz == SzX
+        val lo = c.emit1(MMul(SzX), [ra, rb], RcGpr64)
+        val hi = c.emit1(MMulh(signed), [ra, rb], RcGpr64)
+
+        if signed then c.emit0(MCmp(SzX, SkAsr, 63), [hi, lo]) else c.emit0(MCmpI(SzX, 0), [hi])
+
+        return (lo, OaCond(CoNe))
+
+    val p = c.emit1(MMull(signed), [ra, rb], RcGpr64)
+
+    if signed
+        val t = c.emit1(MBfx(true, SzX, 0, 32), [p], RcGpr64)
+
+        c.emit0(MCmp(SzX, SkLsl, 0), [p, t])
+    else
+        c.emit0(MTstI(SzX, 0xffffffff00000000), [p])
+
+    (c.emit1(MCopy, [p], RcGpr32), OaCond(CoNe))
+
+// `neg` is `sub` from zero: `negs` sets the flags `subs` would.
+s_neg(c: *Selector, i: InstId) -> string
+    val m = c.src.inst_at(i).op match
+        OpNeg(m) -> m
+        _ -> OvWrap
+    val sz = sz_at(c, i, 0)
+    val a = c.reg(c.arg(i, 0))
+    val checked = !(ovf_sign(m) is None || m is OvPoison(_))
+    val r = c.emit1(MNeg(sz, checked), [a], class_of(sz))
+
+    if !checked
+        c.bind_result(i, 0, r)
+        return ""
+
+    val o = ovf_sign(m) match
+        Some(SgU) -> OaCond(CoLo)
+        _ -> OaCond(CoVs)
+
+    finish(c, i, m, r, o)
+    ""
+end s_neg
+
+// `negs t, a`, then `a` where `−a` is negative and `t` elsewhere; `negs` overflows exactly at the
+// minimum, which is where `abs` does.
+s_abs(c: *Selector, i: InstId) -> string
+    val m = c.src.inst_at(i).op match
+        OpAbs(m) -> m
+        _ -> OvWrap
+    val sz = sz_at(c, i, 0)
+    val a = c.reg(c.arg(i, 0))
+    val t = c.emit1(MNeg(sz, true), [a], class_of(sz))
+    val r = c.emit1(MCsel(CoMi, sz), [a, t], class_of(sz))
+
+    finish(c, i, m, r, OaCond(CoVs))
+    ""
+
+// `sdiv`/`udiv`, and `msub` for the remainder. The `trap` mode first branches to a trap block on a
+// zero divisor (`cbz`) and, signed, on MIN / −1: `cmn b, 1` and `negs a` (which overflows exactly at
+// the minimum), caught in registers and combined. A constant divisor skips the checks it cannot fail.
+s_div(c: *Selector, i: InstId) -> string
+    val (k, m) = c.src.inst_at(i).op match
+        OpDiv(k, m) -> (k, m)
+        _ -> (DvDivS, DmPoison)
+    val sz = sz_at(c, i, 0)
+    val n = sz_bits(sz)
+    val signed = k == DvDivS || k == DvRemS
+    val a = c.reg(c.arg(i, 0))
+    val b = c.reg(c.arg(i, 1))
+    val known = c.imm(c.arg(i, 1))
+
+    if m == DmTrap
+        if known.unwrap_or(0) == 0
+            val t = c.trap_block(BRK_DIV_ZERO)
+            val cont = c.split()
+
+            c.branch(MCb(false, sz), [b], [(t, []), (cont, [])])
+            c.cur = cont
+
+        if signed && (known is None || known.unwrap() == low(~u64(0), n))
+            c.emit0(MCmnI(sz, 1), [b])
+
+            val e1 = c.emit1(MCset(CoEq, SzW), [], RcGpr32)
+
+            c.emit1(MNeg(sz, true), [a], class_of(sz))
+
+            val e2 = c.emit1(MCset(CoVs, SzW), [], RcGpr32)
+
+            c.trap_on(OaReg(c.emit1(MAlu(AlAnd, SzW, SkLsl, 0), [e1, e2], RcGpr32)), BRK_DIV_OVERFLOW)
+
+    val q = c.emit1(MDiv(signed, sz), [a, b], class_of(sz))
+    val r = if k == DvRemS || k == DvRemU then c.emit1(MMsub(sz), [q, b, a], class_of(sz)) else q
+
+    c.bind_result(i, 0, r)
+    ""
+end s_div
+
+// -- bits -----------------------------------------------------------------------------------------
+
+s_bit(c: *Selector, i: InstId) -> string
+    val k = c.src.inst_at(i).op match
+        OpBit(BwAnd) -> AlAnd
+        OpBit(BwOr) -> AlOrr
+        _ -> AlEor
+
+    c.bind_result(i, 0, c.alu(k, sz_at(c, i, 0), c.arg(i, 0), c.arg(i, 1)))
+    ""
+
+// `mvn`; a condition is 1 or 0, so its `not` is `eor 1`.
+s_not(c: *Selector, i: InstId) -> string
+    val a = c.reg(c.arg(i, 0))
+    val r = if c.cls(c.aty(i, 0)) == ScBool then c.emit1(MAluI(AlEor, SzW, 1), [a], RcGpr32) else c.emit1(MMvn(sz_at(c, i, 0)), [a], class_of(sz_at(c, i, 0)))
+
+    c.bind_result(i, 0, r)
+    ""
+
+// A shift by a register is `lslv`/`lsrv`/`asrv`, whose amount is taken modulo the width — the `mod`
+// mode exactly, and one of `poison`'s outcomes; a constant amount is the immediate form, modulo the width.
+s_shift(c: *Selector, i: InstId) -> string
+    val k = c.src.inst_at(i).op match
+        OpShift(ShShl, _) -> SkLsl
+        OpShift(ShShrU, _) -> SkLsr
+        _ -> SkAsr
+    val sz = sz_at(c, i, 0)
+    val a = c.reg(c.arg(i, 0))
+    val r = c.imm(c.arg(i, 1)) match
+        Some(v) -> c.emit1(MShiftI(k, sz, u8(v % u64(sz_bits(sz)))), [a], class_of(sz))
+        None -> c.emit1(MShiftV(k, sz), [a, c.reg(c.arg(i, 1))], class_of(sz))
+
+    c.bind_result(i, 0, r)
+    ""
+
+// `ror`; a left rotation by k is a right one by N − k, by a register its negation (`rorv` takes it
+// modulo N).
+s_rotate(c: *Selector, i: InstId) -> string
+    val left = c.src.inst_at(i).op == OpCount(CtRotl)
+    val sz = sz_at(c, i, 0)
+    val n = u64(sz_bits(sz))
+    val a = c.reg(c.arg(i, 0))
+    val r = c.imm(c.arg(i, 1)) match
+        Some(v) ->
+            val k = v % n
+
+            c.emit1(MShiftI(SkRor, sz, u8(if left then (n - k) % n else k)), [a], class_of(sz))
+        None ->
+            val amt = c.reg(c.arg(i, 1))
+            val by = if left then c.emit1(MNeg(sz, false), [amt], class_of(sz)) else amt
+
+            c.emit1(MShiftV(SkRor, sz), [a, by], class_of(sz))
+
+    c.bind_result(i, 0, r)
+    ""
+
+// `clz`; `ctz` is `rbit` then `clz`; `bswap` is `rev`, `bitrev` is `rbit`.
+s_count(c: *Selector, i: InstId) -> string
+    val sz = sz_at(c, i, 0)
+    val k = class_of(sz)
+    val a = c.reg(c.arg(i, 0))
+    val r = c.src.inst_at(i).op match
+        OpCount(CtClz) -> c.emit1(MClz(sz), [a], k)
+        OpCount(CtCtz) -> c.emit1(MClz(sz), [c.emit1(MRbit(sz), [a], k)], k)
+        OpCount(CtBswap) -> c.emit1(MRev(sz), [a], k)
+        _ -> c.emit1(MRbit(sz), [a], k)
+
+    c.bind_result(i, 0, r)
+    ""
+
+s_popcnt(c: *Selector, i: InstId) -> string = c.refuse(i, "AArch64 counts bits only in its SIMD registers (`cnt`), which selection does not use yet")
+
+// `cmp` and `csel`.
+s_min_max(c: *Selector, i: InstId) -> string
+    val cond = c.src.inst_at(i).op match
+        OpMinMax(MmMinS) -> CoLt
+        OpMinMax(MmMinU) -> CoLo
+        OpMinMax(MmMaxS) -> CoGt
+        _ -> CoHi
+    val sz = sz_at(c, i, 0)
+    val a = c.reg(c.arg(i, 0))
+    val b = c.reg(c.arg(i, 1))
+
+    c.emit0(MCmp(sz, SkLsl, 0), [a, b])
+    c.bind_result(i, 0, c.emit1(MCsel(cond, sz), [a, b], class_of(sz)))
+    ""
+
+// A comparison whose value is wanted in a register: `cmp` and `cset`.
+s_cmp(c: *Selector, i: InstId) -> string
+    val cond = c.compare(i)
+
+    c.bind_result(i, 0, c.emit1(MCset(cond, SzW), [], RcGpr32))
+    ""
+
+// `csel` on the condition; the values are made before the flags are set.
+s_select(c: *Selector, i: InstId) -> string
+    val sz = sz_at(c, i, 1)
+    val a = c.reg(c.arg(i, 1))
+    val b = c.reg(c.arg(i, 2))
+    val cond = c.cond_of(c.arg(i, 0))
+
+    c.bind_result(i, 0, c.emit1(MCsel(cond, sz), [a, b], class_of(sz)))
+    ""
+
+// -- conversions ----------------------------------------------------------------------------------
+
+// An extension is a bit-field extract of the low bits: `sxtb`, `uxth`, `sxtw`, `uxtw`. An unsigned one
+// of a byte or a half a load zero-extended, or of a condition (1 or 0) into 32 bits, is free.
+s_ext(c: *Selector, i: InstId) -> string
+    val (signed, to) = c.src.inst_at(i).op match
+        OpExt(s, t) -> (s, t)
+        _ -> (false, c.rty(i, 0))
+    val v = c.arg(i, 0)
+    val from = c.bits(c.aty(i, 0))
+    val sz = c.sz(to)
+    val a = c.reg(v)
+    val clean = from == 1 || c.zext[v.ix()]
+
+    if !signed && clean && sz == SzW
+        c.bind_result(i, 0, a)
+        return ""
+
+    val width = if !signed && clean then 32 else from
+
+    c.bind_result(i, 0, c.emit1(MBfx(signed, sz, 0, u8(width)), [a], class_of(sz)))
+    ""
+
+// Narrowing reads the low bits: a `copy` into a `gpr32` from a `gpr64`, nothing within the `w` view;
+// a condition is the low bit, `and 1`.
+s_trunc(c: *Selector, i: InstId) -> string
+    val a = c.reg(c.arg(i, 0))
+    val w = if sz_at(c, i, 0) == SzX then c.emit1(MCopy, [a], RcGpr32) else a
+    val r = if c.cls(c.rty(i, 0)) == ScBool then c.emit1(MAluI(AlAnd, SzW, 1), [w], RcGpr32) else w
+
+    c.bind_result(i, 0, r)
+    ""
+
+// `freeze` is its operand's register: one value, whatever it holds, for every use.
+s_freeze(c: *Selector, i: InstId) -> string
+    val v = c.arg(i, 0)
+
+    c.bind_result(i, 0, c.reg(v))
+    c.zext[c.result(i, 0).ix()] = c.zext[v.ix()]
+    ""
+
+// -- pointers and memory --------------------------------------------------------------------------
+
+// `ptr.add` is `add` (an immediate where one fits); an address and a pointer are one register, so
+// `ptr.addr`, `ptr.expose`, `ptr.from_exposed` and `ptr.with_addr` are their operand's.
+s_ptr(c: *Selector, i: InstId) -> string
+    val r = c.src.inst_at(i).op match
+        OpPtrAdd(_) -> c.alu(AlAdd, SzX, c.arg(i, 0), c.arg(i, 1))
+        OpPtrWithAddr -> c.reg(c.arg(i, 1))
+        _ -> c.reg(c.arg(i, 0))
+
+    c.bind_result(i, 0, r)
+    ""
+
+s_addr(c: *Selector, i: InstId) -> string
+    val s = c.src.inst_at(i).op match
+        OpAddr(s) -> s
+        _ -> SlotId(0)
+
+    c.bind_result(i, 0, c.emit1(MFrameAddr(FrSlot(s), 0), [], RcGpr64))
+    ""
+
+// The access of a value of `bytes` bytes, zero-extending.
+access_of(bytes: u32) -> Access = if bytes == 1 then AcB else if bytes == 2 then AcH else if bytes == 4 then AcW else AcX
+
+// The bytes one access moves for IR type `t`.
+private bytes_of(c: *Selector, t: TypeId) -> u32 = if c.cls(t) == ScX then 8 else (c.bits(t) + 7) / 8
+
+// `ldrb`/`ldrh` (zero-extending, which `ext` may then rely on), `ldr.w`, `ldr.x`; a volatile access is
+// the same one access.
+s_load(c: *Selector, i: InstId) -> string
+    val t = c.rty(i, 0)
+    val bytes = bytes_of(c, t)
+    val (mode, ops) = c.address(c.arg(i, 0), bytes)
+    val sz = c.sz(t)
+
+    c.bind_result(i, 0, c.emit1(MLdr(access_of(bytes), sz, mode), ops.view(), class_of(sz)))
+
+    if bytes < 4 then c.zext[c.result(i, 0).ix()] = true
+
+    ""
+
+s_store(c: *Selector, i: InstId) -> string
+    val bytes = bytes_of(c, c.aty(i, 0))
+    val v = c.reg(c.arg(i, 0))
+    val (mode, ops) = c.address(c.arg(i, 1), bytes)
+    var all: Buf[ValueId] = buf()
+
+    all.push(v)
+    all.extend(ops.view())
+    c.emit0(MStr(access_of(bytes), mode), all.view())
+    ""
+
+s_frame_owned(c: *Selector, i: InstId) -> string = c.refuse(i, "it moves the stack pointer, which the frame pass owns, and the frame is not built yet")
+
+s_tail_call(c: *Selector, i: InstId) -> string =
+    c.refuse(i, "a tail call is checked against both frames' argument areas, and the frame is not built yet")
+
+// -- control --------------------------------------------------------------------------------------
+
+// The target of IR branch `i`'s successor `k`, with its arguments in registers.
+private target(c: *Selector, i: InstId, k: u32) -> (BlockId, Buf[ValueId])
+    val s = c.src.succ(i, k)
+
+    (BlockId(c.blocks[s.block.ix()]), c.regs(c.src.succ_args(s)))
+
+s_br(c: *Selector, i: InstId) -> string
+    val (t, args) = target(c, i, 0)
+
+    c.branch(MB, [], [(t, args.view())])
+    ""
+
+// A comparison folds into `cmp` and `b.cond`; any other condition is `cbnz`. The arguments are made
+// first, so nothing comes between the flags and their reader.
+s_br_if(c: *Selector, i: InstId) -> string
+    val (t, ta) = target(c, i, 0)
+    val (f, fa) = target(c, i, 1)
+    val v = c.arg(i, 0)
+
+    c.pending_def(v) match
+        Some(j) ->
+            if c.src.inst_at(j).op is OpCmp(_)
+                c.pending[j.ix()] = false
+
+                val cond = c.compare(j)
+
+                c.branch(MBcond(cond), [], [(t, ta.view()), (f, fa.view())])
+                return ""
+        None -> ()
+
+    c.branch(MCb(true, SzW), [c.reg(v)], [(t, ta.view()), (f, fa.view())])
+    ""
+
+// A chain of `cmp` and `b.eq`, a block each, ending in a branch to the default.
+s_switch(c: *Selector, i: InstId) -> string
+    val n = c.src.inst_at(i)
+    val sz = sz_at(c, i, 0)
+
+    // The selector is put in a register once, before the chain; each `cmp` reads that register.
+    c.reg(c.arg(i, 0))
+
+    for k in 1..<n.args_len
+        val (t, ta) = target(c, i, k)
+
+        c.cmp(sz, c.arg(i, 0), c.arg(i, k))
+
+        val next = c.split()
+
+        c.branch(MBcond(CoEq), [], [(t, ta.view()), (next, [])])
+        c.cur = next
+
+    val (d, da) = target(c, i, 0)
+
+    c.branch(MB, [], [(d, da.view())])
+    ""
+end s_switch
+
+s_trap(c: *Selector, i: InstId) -> string
+    c.emit0(MBrk(BRK_TRAP), [])
+    ""
+
+// Undefined if reached: `brk 0`, so a program that reaches it stops there.
+s_unreachable(c: *Selector, i: InstId) -> string
+    c.emit0(MBrk(BRK_UNREACHABLE), [])
+    ""
