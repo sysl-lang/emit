@@ -2,11 +2,12 @@ module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
+import sysl.math.max
 import sysl.slices.contains
 import sh.sysl.parsing.{Report, ScopedKinds, Span, error, report, scoped_kinds, warning}
 
 // The type checker: a pass over a parsed translation unit that gives every declaration a resolved
-// type and every expression a C type (C99 §6.2 to §6.9, at Bitty8's widths), and reports what C99
+// type and every expression a C type (C99 §6.2 to §6.9, at the target's widths), and reports what C99
 // forbids and what Bitty8 C refuses (`docs/cc.md`).
 //
 // **Ordinary identifiers and tags are two scopes of the same shape** (§6.2.3): each is a
@@ -55,6 +56,10 @@ struct Sym
     aligned_at: Option[Span] = None
     init_at: Option[Span] = None
     init_aligned: bool = false
+    // An object: the strictest alignment any declaration of it specified, counting a specifier that
+    // asks for less than its type's — `_Alignas(0)` — as its type's; 0 when none specified one. The
+    // object is aligned to this or to its type's, whichever is stricter.
+    align: u64 = 0
 
     // A function with external linkage every file-scope declaration of which so far says `inline` and
     // none `extern`: its definition is an inline definition, which provides no external definition and
@@ -62,6 +67,16 @@ struct Sym
     is_inline_definition(self) -> bool =
         self.kind == SymKind.Function && self.linkage == Linkage.External && self.inline_seen && !self.external_def
 end Sym
+
+// `n` rounded up to a multiple of `a`, which is not 0.
+private round_up(n: u64, a: u64) -> u64 = (n + a - 1) / a * a
+
+// What a declaration's alignment specifiers ask for (`alignment_requested`).
+struct Requested
+    // The strictest alignment one asked for; 0 when none did — `_Alignas(0)` — or none was accepted.
+    align: u64
+    // The last specifier accepted, where clang reports what the alignment as a whole breaks.
+    at: Option[Span]
 
 // What a tag names: an index into the records, or into the enums.
 struct TagRef
@@ -246,8 +261,8 @@ impl Checker
 
     show(self, t: CType) -> string = self.tables.show(t)
 
-    // The largest size of an object: the largest `size_t`, which spans the address space.
-    object_limit(self) -> u64 = u64(self.tables.target.max(self.tables.target.size_type))
+    // The largest size of an object (`Target.object_limit`).
+    object_limit(self) -> u64 = self.tables.target.object_limit()
 
     address_bits(self) -> u64 = self.tables.target.ptr_size * 8
 
@@ -366,16 +381,17 @@ impl Checker
 
     private records_len(self) -> usize = self.tables.records.len()
 
-    // The members `ms` of the record `id`, laid out: in order with no padding, every alignment 1
-    // (`docs/abi.md`). Bit-fields take the bits after the last one, crossing bytes; a zero-width
-    // bit-field moves to the next boundary of its type's size, and a member that is not a bit-field
-    // starts at the next byte — the layout clang gives under `#pragma pack(1)`.
+    // The members `ms` of the record `id`, laid out by the target's rules (`Platform`).
     private define_members(*self, id: usize, ms: Buf[MemberDecl], at: Span)
         val rec = self.tables.records[id]
+        val packed = self.tables.target.platform == Platform.Bitty8
         var bits: u64 = 0
         var size: u64 = 0
+        var align: u64 = 1
         var named = 0
         var members: Buf[Member] = buf()
+        val limit = self.object_limit()
+        var too_large = false
 
         for i in 0..<ms.len()
             val md = ms[i]
@@ -387,7 +403,8 @@ impl Checker
                 None -> ()
 
             val base = self.specs_type(md.specs, md.items.is_empty())
-            val aligned = self.alignment_specified(md.specs)
+            val req = self.alignment_requested(md.specs)
+            val aligned = req.is_some()
 
             if md.items.is_empty() then
                 md.specs.base match
@@ -447,6 +464,14 @@ impl Checker
                 if dd.name != "" then named += 1
 
                 val sz = self.tables.size_of(dd.ty).unwrap_or(0)
+                val natural = self.tables.align_of(dd.ty)
+                // The member's alignment: a bit-field's is its type's when it is named and 1 when
+                // not; any other member's is its type's, or its specifiers' when stricter.
+                val ma = width match
+                    Some(_) -> if dd.name != "" then natural else 1
+                    None -> max(natural, self.specified_alignment(req, dd.ty))
+
+                align = max(align, ma)
 
                 if rec.is_union then
                     val need = width match
@@ -455,30 +480,51 @@ impl Checker
 
                     if need > size then size = need
 
-                    members.push(Member(dd.name, dd.ty, 0, width, 0, dd.span))
+                    // A zero-width bit-field is no member, in a union as in a struct.
+                    if width != Some(u64(0)) then members.push(Member(dd.name, dd.ty, 0, width, 0, dd.span))
+
                     continue
+
+                // Darwin's sizes reach 2⁶¹ bytes, past which a `u64` cannot count the bits: a struct
+                // that would grow past the largest object is refused before it overflows.
+                if !packed && (bits / 8 > limit || sz > limit - bits / 8) then
+                    too_large = true
+                    break
 
                 width match
                     Some(w) ->
-                        if w == 0 then
-                            val unit = sz * 8
+                        // Bitty8 packs a bit-field after the last bit and moves a zero-width one to the
+                        // next boundary of its type's size; Darwin moves either to the next boundary
+                        // of its type's alignment, a bit-field only when it would otherwise cross one.
+                        val unit = if packed then sz * 8 else natural * 8
 
-                            bits = (bits + unit - 1) / unit * unit
+                        if w == 0 then
+                            bits = round_up(bits, unit)
                         else
+                            if !packed && bits / unit != (bits + w - 1) / unit then bits = round_up(bits, unit)
+
                             members.push(Member(dd.name, dd.ty, bits / 8, width, bits, dd.span))
                             bits += w
                     None ->
-                        bits = (bits + 7) / 8 * 8
+                        bits = round_up(bits, ma * 8)
                         members.push(Member(dd.name, dd.ty, bits / 8, None, bits, dd.span))
                         bits += sz * 8
 
                         if flexible then rec.flexible = true
 
-        if named == 0 then self.err(at, s"a ${if rec.is_union then "union" else "struct"} needs at least one named member")
+            if too_large then break
 
         rec.members = members
-        rec.size = if rec.is_union then size else (bits + 7) / 8
+        rec.align = align
         rec.complete = true
+
+        if too_large then
+            self.err(at, s"the record is too large for the ${self.address_bits()}-bit address space")
+            return
+
+        if named == 0 then self.err(at, s"a ${if rec.is_union then "union" else "struct"} needs at least one named member")
+
+        rec.size = round_up(if rec.is_union then size else (bits + 7) / 8, align)
 
         if rec.size > self.object_limit() then self.err(at, s"the record is too large for the ${self.address_bits()}-bit address space")
     end define_members
@@ -493,9 +539,12 @@ impl Checker
             return None
 
         // C99 §6.7.2.1p4 leaves every bit-field type past `_Bool`, `int` and `unsigned int` to the
-        // implementation; this one takes every integer type up to `long`.
-        if self.tables.target.bits(self.tables.int_kind(dd.ty)) > 32 then
-            self.err(dd.span, s"${what} has the type '${self.show(dd.ty)}', and a bit-field's type is at most 32 bits wide")
+        // implementation; this one takes every integer type as wide as `long` or narrower: on Darwin
+        // all of them, as clang does.
+        val most = self.tables.target.bits(Long)
+
+        if self.tables.target.bits(self.tables.int_kind(dd.ty)) > most then
+            self.err(dd.span, s"${what} has the type '${self.show(dd.ty)}', and a bit-field's type is at most ${most} bits wide")
             return None
 
         val v = self.constant(w, s"the width of ${what}")
@@ -672,7 +721,8 @@ impl Checker
                                     self.err(e.span, s"the size of an array must be greater than zero, not ${n}")
                                     return self.derive(inner, t_error(), is_param, out)
 
-                                if u64(n) * self.tables.size_of(t).unwrap_or(1) > self.object_limit() then
+                                // Divided, not multiplied: a count times a 64-bit size can overflow.
+                                if u64(n) > self.object_limit() / max(self.tables.size_of(t).unwrap_or(1), 1) then
                                     self.err(e.span, s"the array is too large for the ${self.address_bits()}-bit address space")
                                     return self.derive(inner, t_error(), is_param, out)
 
@@ -753,7 +803,8 @@ impl Checker
             self.err(d.specs.noreturn_span, "'_Noreturn' can only appear on functions")
             noreturn_refused = true
 
-        val aligned = self.alignment_specified(d.specs)
+        val req = self.alignment_requested(d.specs)
+        val aligned = req.is_some()
 
         // C11 §6.7.5p2; clang's texts, at the first alignment specifier.
         if aligned then
@@ -813,6 +864,7 @@ impl Checker
                     first_size(item.decl).unwrap_or(dd.span))
 
                 if idx < self.syms.len() then
+                    self.align_redeclared(self.syms[idx], req, self.specified_alignment(req, dd.ty))
                     self.align_on_definition(self.syms[idx], dd.span, aligned, item.init.is_some() || storage != "extern")
 
                     if aligned && self.syms[idx].aligned_at.is_none() then self.syms[idx].aligned_at = Some(d.specs.aligns[0].span)
@@ -849,6 +901,20 @@ impl Checker
             _ -> ()
     end static_assert
 
+    // A declaration of the object `s`, its earlier declarations already merged into `s`, whose
+    // specifiers asked for `req` and give it the alignment `align` (`specified_alignment`; 0 when
+    // they gave none). Every declaration with an alignment specifier must give the alignment the
+    // earlier ones did (C11 §6.7.5p7's "equivalent alignment"), judged as clang judges it: against the
+    // strictest earlier one, in clang's words at the last specifier accepted (D81).
+    private align_redeclared(*self, s: &Sym, req: Option[Requested], align: u64)
+        if align == 0 then return
+
+        if s.align != 0 && align != s.align then
+            self.err(req.unwrap().at.unwrap(), s"redeclaration has different alignment requirement (${align} vs ${s.align})")
+
+        s.align = max(s.align, align)
+    end align_redeclared
+
     // A declaration at `at` of the object `s`, its earlier declarations already merged into `s`, with
     // (`aligned`) or without an alignment specifier, and a definition (`defines`: tentative or with an
     // initializer) or not. The definition of an object some declaration of which has an alignment
@@ -867,32 +933,66 @@ impl Checker
             self.err(at, e)
     end align_on_definition
 
-    // Whether the specifiers `s` hold an alignment specifier, each checked (C11 §6.7.5): of a type, a
-    // complete object type; of an expression, an integer constant expression that is 0, which
-    // specifies nothing (p6), or a power of two (§6.2.8p4). Every alignment of the target is 1, so
-    // `_Alignof(max_align_t)` is 1 and any larger one is extended (§6.2.8p3), which cmit honours only
-    // once its layouts have real alignment (`docs/c17.md` § 3.1, part 2); nor can a type's be stricter
-    // than 1, so no specifier asks for less than its object's (§6.7.5p4).
-    private alignment_specified(*self, s: Specs) -> bool
+    // What the alignment specifiers among `s` ask for, each checked (C11 §6.7.5), or `None` when there
+    // are none. Of a type, a complete object type, which asks for its alignment (p3); of an expression,
+    // an integer constant expression that is 0, which asks for nothing (p6), or a power of two
+    // (§6.2.8p4) no stricter than the target honours (`Target.align_limit`, D79). The checks go in
+    // clang's order: a value past 2³², the most clang reads, is too strict before it is not a power of
+    // two. Every alignment above `Target.max_align` is extended (§6.2.8p3), and honoured.
+    private alignment_requested(*self, s: Specs) -> Option[Requested]
+        if s.aligns.is_empty() then return None
+
+        var r = Requested(0, None)
+
         for a in s.aligns
             a.ty match
-                Some(tn) ->
-                    val _ = self.alignment_of(self.type_name(tn), "_Alignas", tn.span)
+                Some(tn) -> self.alignment_of(self.type_name(tn), "_Alignas", tn.span) match
+                    Some(n) -> r = Requested(max(r.align, n), Some(a.span))
+                    None -> ()
                 None -> ()
 
             a.value match
-                Some(e) ->
-                    self.constant(e, "an alignment") match
-                        Some(n) ->
-                            if n < 0 || (n & (n - 1)) != 0 then
-                                self.err(a.span, "requested alignment is not a power of 2")
-                            elif n > 1 then
-                                self.err(a.span, s"an alignment of ${n} bytes is not supported yet: every object is aligned to 1")
-                        None -> ()
+                Some(e) -> self.typed_constant(e, "an alignment") match
+                    Some(c) ->
+                        val (n, ty) = c
+                        // An unsigned value past `LLONG_MAX` reads as negative (`Target.wrap`).
+                        val huge = n < 0 && !self.tables.target.signed(self.tables.int_kind(ty))
+
+                        if huge || n > i64(1) << 32 then
+                            self.err(a.span, self.too_strict(u64.wrap(n)))
+                        elif n < 0 || (n & (n - 1)) != 0 then
+                            self.err(a.span, "requested alignment is not a power of 2")
+                        elif u64(n) > self.tables.target.align_limit then
+                            self.err(a.span, self.too_strict(u64(n)))
+                        else
+                            r = Requested(max(r.align, u64(n)), Some(a.span))
+                    None -> ()
                 None -> ()
 
-        !s.aligns.is_empty()
-    end alignment_specified
+        Some(r)
+    end alignment_requested
+
+    // The refusal of an alignment of `n` bytes, stricter than the target honours: clang's words with
+    // cmit's limit on Darwin (D79); Bitty8 aligns nothing.
+    private too_strict(self, n: u64) -> string = self.tables.target.platform match
+        DarwinArm64 -> s"requested alignment must be ${self.tables.target.align_limit} bytes or smaller"
+        Bitty8 -> s"an alignment of ${n} bytes is not supported: every alignment is 1"
+
+    // The alignment an object or a member of type `t` declared with specifiers that asked for `req`
+    // gets from them: the stricter of theirs and `t`'s, or 0 when they asked for nothing or none was
+    // accepted. One that asks for less than `t`'s alignment is an error (§6.7.5p4), in clang's words
+    // at the last specifier accepted, as clang reports it; `_Alignas(0)` asks for nothing, so it is not.
+    private specified_alignment(*self, req: Option[Requested], t: CType) -> u64 = req match
+        None -> 0
+        Some(r) -> r.at match
+            None -> 0
+            Some(at) ->
+                val natural = self.tables.align_of(t)
+
+                if r.align != 0 && r.align < natural && !is_error(t) then
+                    self.err(at, s"requested alignment is less than minimum alignment of ${natural} for type '${self.show(t)}'")
+
+                max(r.align, natural)
 
     // A declaration of specifiers `s` alone must declare a tag or an enumeration's constants
     // (§6.7p2); a storage class or a qualifier then says nothing. clang's warnings: at the declaration,
@@ -1185,7 +1285,7 @@ impl Checker
     func_def(*self, f: FuncDef)
         val base = self.specs_type(f.specs, false)
 
-        if self.alignment_specified(f.specs) then
+        if self.alignment_requested(f.specs).is_some() then
             self.err(f.specs.aligns[0].span, "'_Alignas' attribute only applies to variables and fields")
 
         val dd = self.declarator(f.decl, base, false)

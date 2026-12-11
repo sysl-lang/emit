@@ -1040,3 +1040,68 @@ initializer, or else the last tentative one — is b8cc's C1. It is silent on `_
 1; char i;`, which clang refuses, and reports one error where clang reports two.
 **Why:** cmit's diagnostics follow clang's words and places, and the per-declaration rule is what
 clang's `mergeAlignedAttrs` does; probing clang 21 settles every case in the tests.
+
+## D78. Darwin arm64's record layout is clang's, with the generic zero-width rule
+*2026-12-10 · `c17.md` § 3.1*
+
+**Decision:** on Darwin arm64 a member sits at its alignment, or at its `_Alignas` when that is
+stricter. A bit-field starts at the next free bit unless it would then cross a boundary of its
+type's alignment, and then it starts at that boundary. A named bit-field raises the record's
+alignment to its type's, and an unnamed one does not. A zero-width bit-field moves to its type's
+alignment and leaves the record's alignment alone. In a union a bit-field takes its width in whole
+bytes. `long long` bit-fields are taken. Bitty8 keeps its packed layout as a second `Platform`.
+**Alternatives:**
+- *The AAPCS64 rule that a zero-width bit-field raises the record's alignment*, which 32-bit ARM
+  applies, gives `struct { char a; int : 0; char b; }` 8 bytes. Clang gives Darwin arm64 5, so it
+  would break the ABI.
+- *One algorithm for both targets* with Bitty8's alignments set to 1 is not Bitty8's layout. Its
+  bit-fields cross bytes freely, and its zero-width bit-field rounds to the type's size.
+
+**Why:** the layout is ABI, and clang on this machine is the oracle. Every rule above was probed,
+with 50 records in the tests and each bit-field's first bit found by setting it in a zeroed struct.
+
+## D79. The alignment limit stays 2²⁸, below clang 21's 2³²
+*2026-12-10 · `c17.md` § 3.1*
+
+**Decision:** `_Alignas` is honoured up to 2²⁸. Past it the refusal is `requested alignment must be
+268435456 bytes or smaller`, clang's words with cmit's limit. A value past 2³² is refused that way
+before it is checked for being a power of two, which is clang's order.
+**Alternatives:** *Clang 21's limit of 2³²*, which it reports as `requested alignment must be
+4294967296 bytes or smaller`. Clang accepts 2²⁹ to 2³² but honours none of them. A struct with an
+`_Alignas(2²⁹)` member has `sizeof` and `_Alignof` 1, a global gets no `.p2align`, and a local's
+frame is not realigned. Matching that acceptance would mean matching wrong code or silently
+honouring what clang drops.
+**Why:** 2²⁸ is the largest alignment clang both accepts and keeps, and older clangs gave exactly
+this text. The spec said 2²⁸ was "clang's limit"; that reason was wrong, and `c17.md` § 3.1 now
+gives this one.
+
+## D80. Darwin arm64 is the default target, and Bitty8's tests name theirs
+*2026-12-10 · `c17.md` § 5, part 2*
+
+**Decision:** `default_target()` is `darwin_arm64()`, and `bitty8()` is the old ABI. The copied
+tests that pin Bitty8's answers check for `bitty8()` explicitly, through a `target` parameter on
+the test helpers. A Darwin target that differs from `darwin_arm64()` in an ABI fact is refused,
+naming the fact. Plain `char`'s signedness, the edition, hosting and the epoch may still vary. The
+largest object on Darwin is 2⁶¹ − 1 bytes, and that bounds a struct as well as an array.
+**Alternatives:**
+- *Keeping Bitty8 as the default* would make every new test name Darwin, and the spec makes
+  Darwin first.
+- *Leaving structs unbounded, as clang does*: a struct of two 2⁶⁰-byte arrays has 2⁶⁴ bits, which
+  cmit's layout counts in a `u64`.
+
+**Why:** a default of Darwin keeps the first target's tests short. Pinning Bitty8 explicitly keeps
+its several hundred answers meaningful.
+
+## D81. Redeclared alignments must agree, as clang judges it
+*2026-12-10 · `c17.md` § 2.1, row 4*
+
+**Decision:** a declaration of an object with an alignment specifier must give the alignment the
+earlier ones gave. That alignment is the stricter of the specifiers' and the type's, so
+`_Alignas(0)` counts as the type's. It is compared with the strictest earlier one, and a mismatch is
+`redeclaration has different alignment requirement (new vs old)` at the last specifier accepted.
+The object keeps the strictest (`Sym.align`).
+**Alternatives:** *Comparing with the previous declaration only.* Clang compares with the merged,
+strictest one: after `16, 8, 4` it reports `8 vs 16` and `4 vs 16`, and after `8, 16, 16` it
+reports only the second.
+**Why:** this is §6.7.5p7's "equivalent alignment", which part 1 could not reach while every
+alignment was 1. Clang's words and places are cmit's.
