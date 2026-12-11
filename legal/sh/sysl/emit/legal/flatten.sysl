@@ -1,0 +1,264 @@
+module sh.sysl.emit.legal
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// Flattening (`docs/mir.md § Overview`, `docs/ir.md § Control flow`): IR to IR, every structured
+// region becomes plain blocks of the function's body, for a target whose selection wants a control
+// flow graph. Like legalisation it runs before selection and its output is IR, so the verifier and the
+// interpreter check it.
+//
+// - `%r = if %c { A } else { B }` ends its block with `br.if %c, ^then, ^else`; the arms' blocks follow,
+//   and the operations after the `if` move to a continuation block whose parameters are its results.
+//   With no `else`, the false edge goes straight to the continuation.
+// - `%r = loop (%i = %x) { … }` ends its block with `br ^loop(%x)`, the loop's entry; `continue`
+//   jumps back to it.
+// - `block { … }` ends its block with `br ^block`.
+// - `yield` and `break` jump to the continuation of the operation they leave, with their values.
+//
+// Every operation keeps its location (the function's locations are copied, so every `LocId` names
+// the same place); the branches made for a structured operation get its location. Blocks no path from
+// a region's entry reaches are dropped, as legalisation drops them.
+
+// The continuation `break` leaves region r for, and the head `continue` goes back to, by `RegionId`.
+private struct Flattener
+    m: &Module
+    src: &Function
+    g: &Function
+    vals: Buf[u32]
+    blocks: Buf[u32]
+    leave: Buf[u32]
+    again: Buf[u32]
+    cur: BlockId
+
+    // What original value `v` became; a constant is made in the new function the first time.
+    value(*self, v: ValueId) -> ValueId
+        if self.vals[v.ix()] != NO_ID then return ValueId(self.vals[v.ix()])
+
+        val made = self.src.value_at(v).def match
+            DConst(c) -> self.g.constant(c, self.src.type_of(v))
+            _ -> panic(s"@${self.src.name}: value ${u32(v)} is used before it is defined")
+
+        self.vals[v.ix()] = u32(made)
+        made
+
+    values(*self, vs: []const ValueId) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+
+        for v in vs
+            out.push(self.value(v))
+
+        out
+
+    bind(*self, v: ValueId, to: ValueId)
+        val name = self.src.value_at(v).name
+
+        if name != "" then self.g.name_value(to, name)
+
+        self.vals[v.ix()] = u32(to)
+
+    // A new block of the body with parameters of `ts`' types.
+    fresh(*self, ts: []const TypeId, name: string) -> BlockId = self.g.block(self.g.body(), ts, name)
+
+    // The types of original block `b`'s parameters.
+    param_types(self, b: BlockId) -> Buf[TypeId]
+        val blk = self.src.block_at(b)
+        var ts: Buf[TypeId] = buf()
+
+        for k in 0..<blk.nparams
+            ts.push(self.src.type_of(blk.param(k)))
+
+        ts
+
+    // The types of original operation `i`'s results.
+    result_types(self, i: InstId) -> Buf[TypeId]
+        val n = self.src.inst_at(i)
+        var ts: Buf[TypeId] = buf()
+
+        for k in 0..<n.nresults
+            ts.push(self.src.type_of(n.result(k)))
+
+        ts
+
+    // Binds original operation `i`'s results to block `j`'s parameters.
+    bind_results(*self, i: InstId, j: BlockId)
+        val n = self.src.inst_at(i)
+
+        for k in 0..<n.nresults
+            self.bind(n.result(k), self.g.block_at(j).param(k))
+
+    // A branch from the current block, at location `loc`.
+    br(*self, target: BlockId, args: []const ValueId, loc: LocId) = self.g.inst(self.cur, OpBr, [], [], [(target, args)], 0, "", loc)
+
+    // Writes original region `sr` into the body, its entry being `entry` (made, with the right
+    // parameters, by the caller); `yield` goes to `out`.
+    region(*self, sr: RegionId, entry: BlockId, out: Option[BlockId])
+        val order = rpo(self.src, sr)
+        val e = self.src.region_at(sr).entry()
+
+        for sb in order
+            val db = if sb == e then entry else self.fresh(self.param_types(sb).view(), self.src.block_at(sb).name)
+            val blk = self.src.block_at(sb)
+
+            self.blocks[sb.ix()] = u32(db)
+
+            for k in 0..<blk.nparams
+                self.bind(blk.param(k), self.g.block_at(db).param(k))
+
+        for sb in order
+            self.cur = BlockId(self.blocks[sb.ix()])
+
+            for i in self.src.block_at(sb).insts
+                self.inst(i, out)
+    end region
+
+    // Writes original operation `i` at the end of the current block.
+    inst(*self, i: InstId, out: Option[BlockId])
+        val n = self.src.inst_at(i)
+        val loc = n.loc
+
+        n.op match
+            OpIf ->
+                val c = self.value(self.src.arg(i, 0))
+                val j = self.fresh(self.result_types(i).view(), "endif")
+                val t = self.fresh([], "then")
+                val f = if n.nregions == 2 then self.fresh([], "else") else j
+
+                self.g.inst(self.cur, OpBrIf, [c], [], [(t, []), (f, [])], 0, "", loc)
+                self.bind_results(i, j)
+                self.region(n.region(0), t, Some(j))
+
+                if n.nregions == 2 then self.region(n.region(1), f, Some(j))
+
+                self.cur = j
+            OpLoop ->
+                val r = n.region(0)
+                val label = self.src.region_at(r).label
+                val name = if label != "" then label else "loop"
+                val h = self.fresh(self.param_types(self.src.region_at(r).entry()).view(), name)
+                val j = self.fresh(self.result_types(i).view(), name + ".end")
+
+                self.br(h, self.values(self.src.args(i)).view(), loc)
+                self.leave[r.ix()] = u32(j)
+                self.again[r.ix()] = u32(h)
+                self.bind_results(i, j)
+                self.region(r, h, Some(j))
+                self.cur = j
+            OpBlock ->
+                val r = n.region(0)
+                val label = self.src.region_at(r).label
+                val name = if label != "" then label else "block"
+                val b = self.fresh([], name)
+                val j = self.fresh(self.result_types(i).view(), name + ".end")
+
+                self.br(b, [], loc)
+                self.leave[r.ix()] = u32(j)
+                self.bind_results(i, j)
+                self.region(r, b, Some(j))
+                self.cur = j
+            OpYield -> self.br(out.unwrap(), self.values(self.src.args(i)).view(), loc)
+            OpBreak(r) -> self.br(BlockId(self.leave[r.ix()]), self.values(self.src.args(i)).view(), loc)
+            OpContinue(r) -> self.br(BlockId(self.again[r.ix()]), self.values(self.src.args(i)).view(), loc)
+            op ->
+                val args = self.values(self.src.args(i))
+                var succs: Buf[(BlockId, []const ValueId)] = buf()
+                var keep: Buf[Buf[ValueId]] = buf()
+
+                for k in 0..<n.succ_len
+                    val s = self.src.succ(i, k)
+
+                    val sa = self.values(self.src.succ_args(s))
+
+                    keep.push(sa)
+                    succs.push((BlockId(self.blocks[s.block.ix()]), sa.view()))
+
+                val j = self.g.inst(self.cur, op, args.view(), self.result_types(i).view(), succs.view(), 0, "", loc)
+
+                for k in 0..<n.nresults
+                    self.bind(n.result(k), self.g.inst_at(j).result(k))
+    end inst
+end Flattener
+
+// The blocks of region `r` of `f` reachable from its entry, in reverse postorder, so each block's
+// dominators come before it.
+rpo[L: Level](f: &Func[L], r: RegionId) -> Buf[BlockId]
+    var post: Buf[BlockId] = buf()
+    var seen: Buf[bool] = buf()
+    var stack: Buf[(BlockId, u32)] = buf()
+
+    for _ in 0..<f.blocks.len()
+        seen.push(false)
+
+    val e = f.region_at(r).entry()
+
+    seen[e.ix()] = true
+    stack.push((e, 0))
+
+    while !stack.is_empty()
+        val (b, k) = stack[stack.len() - 1]
+        val n = f.last(b) match
+            Some(i) -> f.inst_at(i).succ_len
+            None -> 0
+
+        if k < n
+            stack[stack.len() - 1] = (b, k + 1)
+
+            val s = f.succ(f.last(b).unwrap(), k).block
+
+            if !seen[s.ix()]
+                seen[s.ix()] = true
+                stack.push((s, 0))
+        else
+            stack.pop()
+            post.push(b)
+
+    var order: Buf[BlockId] = buf()
+
+    for k in 0..<post.len()
+        order.push(post[post.len() - 1 - k])
+
+    order
+end rpo
+
+// The function `f` with every structured region made plain blocks of its body.
+flatten_func(m: &Module, f: &Function) -> &Function
+    val g = new_function(f.name, f.sig, f.linkage, m.sig_at(f.sig).params.view())
+
+    g.effects = f.effects
+    g.file = f.file
+
+    for l in 1..<f.locs.len()
+        val at = f.locs[l]
+
+        g.loc(at.file, at.line, at.col)
+
+    for sl in f.slots
+        g.slot(sl.name, sl.size, sl.align)
+
+    if !f.is_defined() then return g
+
+    var vals: Buf[u32] = buf()
+    var blocks: Buf[u32] = buf()
+    var leave: Buf[u32] = buf()
+    var again: Buf[u32] = buf()
+
+    for _ in 0..<f.values.len()
+        vals.push(NO_ID)
+
+    for _ in 0..<f.blocks.len()
+        blocks.push(NO_ID)
+
+    for _ in 0..<f.regions.len()
+        leave.push(NO_ID)
+        again.push(NO_ID)
+
+    var c = Flattener(m, f, g, vals, blocks, leave, again, g.entry())
+
+    c.region(f.body(), g.entry(), None)
+    g
+end flatten_func
+
+// Flattens every function of `m` in place.
+flatten(m: &Module)
+    for k in 0..<m.funcs.len()
+        m.funcs[k] = flatten_func(m, m.funcs[k])
