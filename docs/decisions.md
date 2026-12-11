@@ -2453,8 +2453,9 @@ off 16 bytes. Every register but the arguments starts as garbage, and a call lea
 below the entry `sp` and hold the caller's `x29` and the return address (a valid frame record at the top
 of the frame); every `sp`-based access (`stp`, `ldp`, `[sp, #d]`) needs `sp` 16-aligned, as the hardware's
 stack-alignment check does; a probe also clobbers `x9`, `x16`, `x17`, `x30` and the flags, and a `sub sp`
-may land at most a page below the entry `sp` or the bottom of the last probe; a pre-indexed save or a
-`sub sp` into the globals is `the stack is exhausted`.
+may land at most a page below the entry `sp` or the bottom of the last probe; a pre-indexed save, a probe
+or a `sub sp` into the globals is `@f: sub.sp: the stack is exhausted`, naming the operation, so a test
+can tell which of them ran out.
 **Why:** a missed save or restore, or a wrong frame size, is a wrong answer or a named error at once.
 
 ## D170. A narrow stack argument is extended by the callee's load; the caller stores the C width
