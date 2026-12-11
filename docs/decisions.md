@@ -1106,6 +1106,118 @@ reports only the second.
 **Why:** this is §6.7.5p7's "equivalent alignment", which part 1 could not reach while every
 alignment was 1. Clang's words and places are cmit's.
 
+## D82. The interpreter's integer values: 64-bit words and a poison flag
+*2026-12-10 · `interpreter.md` § Values; `interp/…/value.sysl`, `bits.sysl`*
+
+**Decision:** An integer value is its width, its bits as the module's constants hold them (64-bit
+words, least significant first, every bit above the width zero) and a poison flag. A poison value's
+words are all zero, so nothing ever reads bits out of one. Every operation is written once over words
+(`bits.sysl`) and returns fresh words, so values share their words freely. A width of 0 marks a value
+of a type the interpreter does not run yet (a pointer, a float, a vector), and every operation that
+would read one refuses it by name. Overflow is judged on the exact result: a product is formed at 2N
+bits, signed and unsigned, and fits when the N-bit product extends back to it.
+**Alternatives:** *sysl's own `uN`* — sysl's widths are any size, but fixed when sysl compiles, and an
+IR width is known only when the program runs; an `i100` would need a `u128` path, an `i8388607` one
+more. *An inline `u64` for widths up to 64 and words beyond* — every operation written twice for a
+speed the oracle does not need; the run of a million tail calls takes about half a second as it is.
+*Poison as a mask per bit* — the IR's poison is per value for integers (`ir.md` § Poison and freeze),
+so a mask would hold nothing the flag does not.
+**Why:** one representation for every width makes `i1`, `i13`, `i65` and `i8388607` the same code, so
+the odd widths the thin slice carries test the same paths as `i64`. Division is restoring division a
+bit at a time from the dividend's top one: exact, and quadratic in the width.
+**Revisit when:** a program divides values of millions of bits (then Knuth's algorithm D).
+
+## D83. Poison in a checked operation
+*2026-12-10 · `ir.md` § Integer arithmetic; `interp/…/eval.sysl`*
+
+**Decision:** An operation in a `trap` mode with a poison operand gives poison and does not trap; in
+a `flag` mode both results are poison. A division has two exceptions: a poison divisor in the `trap`
+mode is undefined behaviour (item 3, as the spec already said), and a zero divisor traps whatever the
+dividend, poison included. A poison dividend over −1 gives poison.
+**Alternatives:** *Trap whenever some value of the poison would overflow* — makes the trap depend on a
+value nobody chose, so a pass that freezes the operand could remove a trap. *Undefined behaviour for
+any poison operand of a checked operation* — widens item 3 beyond the decisions it lists, and a
+checked add of a value computed under `poison.s` is an ordinary program.
+**Why:** a pure operation's rule is "poison in, poison out", and a `trap` mode's trap is decided by
+the operands' values, which poison does not have. A zero divisor is the exception that proves it:
+there the trap does not depend on the dividend at all, so every value of the poison traps.
+**Superseded by D87:** a poison operand in a `trap` mode is undefined behaviour.
+
+## D84. The interpreter's machine: frames and region cursors on its own stacks
+*2026-12-10 · `interpreter.md` § How it runs; `interp/…/machine.sysl`*
+
+**Decision:** Nothing in the interpreter recurses. A call pushes a frame (the function, a value per
+`ValueId`, a stack of cursors) on the machine's stack; entering an `if` arm, a `loop` or a `block`
+pushes a cursor on its frame's, and the operation that owns the region stays the cursor below it
+until the region is left. `yield` pops one cursor and gives the owner its results; `break` to region
+R pops cursors up to and including R's; `continue` to R pops those inside R and starts R's entry
+block again with its new parameters. A `tail call` replaces the top frame, so tail recursion runs in
+one frame. Block arguments are all read before any parameter is set.
+**Alternatives:** *A recursive evaluator* (a sysl call per IR call or region) — the IR's depth would
+become the host's, and a deep tail recursion would overflow the host's stack, which the IR promises
+does not happen. *Unwinding regions by a result code returned up nested loops* — the same stack, kept
+implicitly in sysl frames.
+**Why:** the cursor stack makes `break 'outer` a pop to a known depth, and the explicit frame stack
+gives the call-depth limit (D85) and constant-space tail calls for free.
+
+## D85. The interpreter's limits and its outcome
+*2026-12-10 · `interpreter.md` § What a comparison checks, § Undefined behaviour and traps;
+`interp/…/value.sysl`, `machine.sysl`*
+
+**Decision:** A run executes at most `max_steps` operations (every operation is a step, the
+structured ones and terminators included; a billion by default) and holds at most `max_depth` frames
+(the entry function's is one; a `tail call` adds none; ten thousand by default). Reaching either
+makes the run **inconclusive** (D14), naming the limit. An outcome is the bytes written and how the
+run ended: `ret` with its results; `exit` with its status; a **trap** with its kind (`overflow`,
+`division by zero`, `division overflow`, `trap`), the function, the operation's full name and its
+location; **undefined behaviour** with its item, what broke it, the function, the operation and the
+location; **inconclusive**; or an **error** — the text does not parse or verify, there is no entry, or
+something not interpreted yet (an operation, a type, a host function) was reached. An outcome is
+written as one line (`trap (overflow) at "f.c":3:9 in @main: add.trap.s`), which the tests assert.
+**Alternatives:** *A time limit* — not reproducible. *Counting only calls and back edges* — a
+straight-line body could not be bounded, and the count would depend on how the IR is shaped.
+*Reporting "not interpreted yet" as undefined behaviour* — it is the interpreter's gap, not the
+program's fault.
+**Why:** refinement checks compare outcomes, so an outcome is data with every part a comparison
+needs, and its text is stable enough to assert exactly.
+
+## D86. The first host functions: `putchar` and `exit`
+*2026-12-10 · `interpreter.md` § Calls out of the module; `interp/…/machine.sysl`*
+
+**Decision:** Until the IR libc (D51), the host gives `putchar` (`(i32) -> i32`, writing the low byte
+and returning it) and `exit` (`(i32)`, ending the run with its status). A declaration of either with
+another signature is undefined behaviour item 6 at the call; a poison argument is item 3, since a host
+function decides on its arguments (what to write, the status). A call to any other declaration is an
+error naming it.
+**Alternatives:** *A `printf` now* — formatting belongs to the IR libc; the tests print through
+`putchar`. *Accepting any signature with the right name* — a C front end that declares `putchar`
+wrongly must be caught where the program is wrong.
+**Why:** the smallest host set that lets a program write output and end with a status, each part of
+it checked as the IR's own calls are.
+
+## D87. A poison operand in a `trap` mode is undefined behaviour
+*2026-12-10 · decided by the director · `ir.md` § Integer arithmetic, § Undefined behaviour (item
+8); `interpreter.md` § Undefined behaviour and traps; `interp/…/eval.sysl`*
+
+**Supersedes D83.**
+**Decision:** A poison operand of an operation in a `trap` mode — `add`, `sub`, `mul`, `neg` and
+`abs` in `trap.s`, `trap.u` or `trap.su`; `div.*.trap` and `rem.*.trap`, dividend or divisor; and
+`ftoi.*.trap` — is undefined behaviour, a new item 8 of the list, which stays exhaustive (D14). The
+interpreter checks it before any overflow, zero or MIN / −1 check and reports `operand k is poison`,
+naming the first poison operand. The poison-trap-mode divisor leaves item 3 for item 8. The other
+modes keep propagating poison: `wrap` and `poison` give poison; a `flag` mode, which never traps,
+gives a poison value and a poison flag; `div.*.poison` and `rem.*.poison` give poison for a poison
+operand or a zero divisor. A zero divisor with no poison operand still traps in the `trap` mode.
+**Alternatives:** *D83, poison in and poison out with no trap* — compiled code cannot honour it: the
+register holds some bits, the check on them may fire, and a trap is observable, so legalised and
+selected code would disagree with the interpreter whenever the bits trip the check. *Trap whenever
+some value of the poison would* — compiled code cannot honour that either, for the bits that do not.
+*Folding it into item 3* — item 3 is the list of decisions; an operand of an arithmetic operation is
+not one, and its own item gives the report its own name.
+**Why:** undefined behaviour is the only rule that every outcome of compiled code refines. It is the
+same shape as branching on poison, and a front end that wants a checked operation on a maybe-poison
+value freezes it first.
+
 ## D88. An anonymous member binds its qualifiers and its `_Alignas` as a named member does
 *2026-12-10 · `c17.md` § 2.1, row 8*
 

@@ -10,8 +10,12 @@ The repository is a workspace:
 
 - **`cmit/`** — a C99 front end (lexer, preprocessor, parser, type checker), the front end EMIT is
   developed and tested against.
+- **`ir/`** — the intermediate representation ([`docs/ir.md`](docs/ir.md)): module, operations,
+  builder, text printer and parser, verifier.
+- **`interp/`** — the reference interpreter ([`docs/interpreter.md`](docs/interpreter.md)): integer
+  values with poison, control flow, calls, traps and undefined behaviour.
 
-The back end's own members arrive as the design settles.
+The back end's other members arrive as the design settles.
 
 ```
 sysl test .

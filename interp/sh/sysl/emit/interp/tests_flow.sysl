@@ -1,0 +1,756 @@
+module sh.sysl.emit.interp
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{parse_module}
+
+// Control flow (`docs/ir.md § Control flow`): plain blocks with block arguments, `br`, `br.if`,
+// `switch`, `ret`, `trap` and `unreachable`; the structured `if`, `loop` and `block` with `yield`,
+// `break` and `continue`; and where a trap or undefined behaviour is reported (`§ Source locations`).
+
+// The outcome of `text` run with a step and call-depth limit of its own.
+private run_limited(text: string, steps: u64, depth: u32) -> string = run_text(text, Options("main", false, 0, steps, depth)).text()
+
+// -- plain blocks ----------------------------------------------------------------------------------
+
+@test
+a_loop_of_plain_blocks_passes_its_state_as_block_arguments()
+    assert_eq(run(raw"""
+        emit 1
+        func @main() -> i64 {
+            br ^loop(i64 1, i64 0)
+        ^loop(%i: i64, %acc: i64):
+            %acc2 = add.wrap %acc, %i
+            %i2 = add.wrap %i, i64 1
+            %done = cmp.ugt %i2, i64 10
+            br.if %done, ^exit(%acc2), ^loop(%i2, %acc2)
+        ^exit(%r: i64):
+            ret %r
+        }
+        """), "ret i64 55")
+
+// A block's arguments are read before any of its parameters is set, so passing them crossed swaps.
+@test
+block_arguments_are_passed_all_at_once()
+    assert_eq(run(raw"""
+        emit 1
+        func @main() -> (i8, i8) {
+            br ^b(i8 1, i8 2, i8 0)
+        ^b(%x: i8, %y: i8, %n: i8):
+            %d = cmp.eq %n, i8 1
+            br.if %d, ^out, ^b(%y, %x, i8 1)
+        ^out:
+            ret %x, %y
+        }
+        """), "ret i8 2, i8 1")
+
+// A block may be written before the block that dominates it.
+@test
+a_block_written_before_its_dominator_runs_in_control_order()
+    assert_eq(run(raw"""
+        emit 1
+        func @main() -> i8 {
+            br ^first
+        ^second(%v: i8):
+            ret %v
+        ^first:
+            br ^second(i8 42)
+        }
+        """), "ret i8 42")
+
+@test
+br_if_takes_the_first_target_on_one_and_the_second_on_zero()
+    val prog = (c: string) -> run(s"emit 1\nfunc @main() -> i8 {\n    br.if i1 ${c}, ^t(i8 1), ^f(i8 2)\n^t(%a: i8):\n    ret %a\n^f(%b: i8):\n    ret %b\n}\n")
+
+    assert_eq(prog("1"), "ret i8 1")
+    assert_eq(prog("0"), "ret i8 2")
+
+@test
+br_if_on_poison_is_undefined()
+    assert_eq(run("emit 1\nfunc @main() -> i8 {\n    br.if poison i1, ^t, ^f  #3:5\n^t:\n    ret i8 1\n^f:\n    ret i8 2\n}\n"),
+        "UB 3 (poison at a decision) at 3:5 in @main: br.if: its condition is poison")
+
+// -- switch ----------------------------------------------------------------------------------------
+
+private switch_on(ty: string, x: string, cases: string) -> string =
+    run(s"emit 1\nfunc @main() -> i8 {\n    switch ${opnd(ty, x)}, ^d(i8 99) [${cases}]\n^a:\n    ret i8 10\n^b:\n    ret i8 11\n^c:\n    ret i8 12\n^d(%v: i8):\n    ret %v\n}\n")
+
+@test
+switch_takes_the_matching_case_or_the_default()
+    val cases = "0: ^a, -1: ^b, 127: ^c"
+
+    assert_eq(switch_on("i8", "0", cases), "ret i8 10")
+    assert_eq(switch_on("i8", "-1", cases), "ret i8 11")
+    assert_eq(switch_on("i8", "255", cases), "ret i8 11")
+    assert_eq(switch_on("i8", "127", cases), "ret i8 12")
+    assert_eq(switch_on("i8", "5", cases), "ret i8 99")
+    assert_eq(switch_on("i8", "-128", cases), "ret i8 99")
+
+@test
+switch_with_one_case_and_on_i1()
+    assert_eq(switch_on("i1", "1", "1: ^a"), "ret i8 10")
+    assert_eq(switch_on("i1", "0", "1: ^a"), "ret i8 99")
+
+@test
+switch_on_a_wide_selector_compares_every_word()
+    val cases = "0x10000000000000000: ^a, 0: ^b, -1: ^c"
+
+    assert_eq(switch_on("i100", "0x10000000000000000", cases), "ret i8 10")
+    assert_eq(switch_on("i100", "0", cases), "ret i8 11")
+    assert_eq(switch_on("i100", "-1", cases), "ret i8 12")
+    assert_eq(switch_on("i100", "1", cases), "ret i8 99")
+
+@test
+switch_on_poison_is_undefined()
+    assert_eq(switch_on("i8", "poison", "0: ^a"), "UB 3 (poison at a decision) at nowhere in @main: switch: its selector is poison")
+
+// -- trap and unreachable --------------------------------------------------------------------------
+
+@test
+trap_traps_with_its_location()
+    assert_eq(run("emit 1\nfunc @main() file \"t.c\" {\n    trap  #7:3\n}\n"), "trap (trap) at \"t.c\":7:3 in @main: trap")
+
+@test
+reaching_unreachable_is_undefined()
+    assert_eq(run("emit 1\nfunc @main() {\n    unreachable  #4:1\n}\n"), "UB 5 (unreachable) at 4:1 in @main: unreachable: reached")
+
+@test
+unreachable_that_is_never_reached_is_not_undefined()
+    assert_eq(run("emit 1\nfunc @main() -> i8 {\n    br.if i1 1, ^a, ^b\n^a:\n    ret i8 1\n^b:\n    unreachable\n}\n"), "ret i8 1")
+
+// -- locations -------------------------------------------------------------------------------------
+
+@test
+a_location_names_the_functions_file_another_file_or_none()
+    assert_eq(run("emit 1\nfunc @main() -> i8 file \"t.c\" {\n    %r = add.trap.s i8 127, i8 1  #3:9\n    ret %r\n}\n"),
+        "trap (overflow) at \"t.c\":3:9 in @main: add.trap.s")
+    assert_eq(run("emit 1\nfunc @main() -> i8 file \"t.c\" {\n    %r = add.trap.s i8 127, i8 1  #\"other.h\":9:2\n    ret %r\n}\n"),
+        "trap (overflow) at \"other.h\":9:2 in @main: add.trap.s")
+    assert_eq(run("emit 1\nfunc @main() -> i8 {\n    %r = add.trap.s i8 127, i8 1  #3:9\n    ret %r\n}\n"), "trap (overflow) at 3:9 in @main: add.trap.s")
+    assert_eq(run("emit 1\nfunc @main() -> i8 file \"t.c\" {\n    %r = add.trap.s i8 127, i8 1\n    ret %r\n}\n"), "trap (overflow) at nowhere in @main: add.trap.s")
+
+@test
+a_trap_in_a_callee_names_the_callee()
+    assert_eq(run(raw"""
+        emit 1
+        func @inc(%x: i32) -> i32 file "inc.c" {
+            %r = add.trap.s %x, i32 1  #2:12
+            ret %r
+        }
+        func @main() -> i32 file "main.c" {
+            %r = call @inc(i32 2147483647)  #5:5
+            ret %r
+        }
+        """), "trap (overflow) at \"inc.c\":2:12 in @inc: add.trap.s")
+
+// -- if --------------------------------------------------------------------------------------------
+
+private if_else(c: string) -> string = run(s"emit 1\nfunc @main() -> i32 {\n    %m = if ${opnd("i1", c)} -> i32 {\n        yield i32 1\n    } else {\n        yield i32 2\n    }\n    ret %m\n}\n")
+
+@test
+if_yields_from_the_arm_its_condition_chooses()
+    assert_eq(if_else("1"), "ret i32 1")
+    assert_eq(if_else("0"), "ret i32 2")
+
+@test
+if_on_poison_is_undefined()
+    assert_eq(if_else("poison"), "UB 3 (poison at a decision) at nowhere in @main: if: its condition is poison")
+
+@test
+if_without_else_runs_its_arm_or_nothing()
+    val prog = (c: string) -> run(s"emit 1\ndecl @putchar(i32) -> i32\nfunc @main() -> i8 {\n    if i1 ${c} {\n        %x = call @putchar(i32 65)\n        yield\n    }\n    ret i8 7\n}\n")
+    val t = run_text(s"emit 1\ndecl @putchar(i32) -> i32\nfunc @main() -> i8 {\n    if i1 1 {\n        %x = call @putchar(i32 65)\n        yield\n    }\n    ret i8 7\n}\n", default_options())
+
+    assert_eq(prog("1"), "ret i8 7")
+    assert_eq(prog("0"), "ret i8 7")
+    assert_eq(t.output_text(), "A")
+    assert_eq(run_text(s"emit 1\ndecl @putchar(i32) -> i32\nfunc @main() -> i8 {\n    if i1 0 {\n        %x = call @putchar(i32 65)\n        yield\n    }\n    ret i8 7\n}\n", default_options()).output_text(), "")
+
+@test
+if_yields_several_results()
+    assert_eq(run(raw"""
+        emit 1
+        func @main() -> (i8, i100) {
+            %a, %b = if i1 1 -> (i8, i100) {
+                yield i8 3, i100 -1
+            } else {
+                yield i8 4, i100 0
+            }
+            ret %a, %b
+        }
+        """), "ret i8 3, i100 0xfffffffffffffffffffffffff")
+
+@test
+nested_ifs_yield_outward()
+    val prog = (a: string, b: string) -> run(s"emit 1\nfunc @main() -> i8 {\n    %r = if i1 ${a} -> i8 {\n        %s = if i1 ${b} -> i8 {\n            yield i8 1\n        } else {\n            yield i8 2\n        }\n        %t = add.wrap %s, i8 10\n        yield %t\n    } else {\n        yield i8 3\n    }\n    ret %r\n}\n")
+
+    assert_eq(prog("1", "1"), "ret i8 11")
+    assert_eq(prog("1", "0"), "ret i8 12")
+    assert_eq(prog("0", "1"), "ret i8 3")
+
+// An arm may hold plain blocks of its own, and leave from any of them.
+@test
+an_arm_with_plain_blocks_yields_from_its_last()
+    assert_eq(run(raw"""
+        emit 1
+        func @main() -> i8 {
+            %r = if i1 1 -> i8 {
+                br ^inner(i8 5)
+            ^inner(%v: i8):
+                %w = mul.wrap %v, i8 2
+                yield %w
+            } else {
+                yield i8 0
+            }
+            ret %r
+        }
+        """), "ret i8 10")
+
+@test
+ret_from_inside_an_arm_leaves_the_function()
+    assert_eq(run(raw"""
+        emit 1
+        func @main() -> i8 {
+            if i1 1 {
+                ret i8 9
+            }
+            ret i8 1
+        }
+        """), "ret i8 9")
+
+// -- loop, block, break, continue ------------------------------------------------------------------
+
+@test
+a_loop_continues_with_new_values_and_breaks_with_its_results()
+    assert_eq(run(raw"""
+        emit 1
+        func @main() -> i64 {
+            %r = loop (%i = i64 0, %acc = i64 0) -> i64 {
+                %done = cmp.uge %i, i64 100
+                if %done {
+                    break %acc
+                }
+                %acc2 = add.wrap %acc, %i
+                %i2 = add.wrap %i, i64 1
+                continue %i2, %acc2
+            }
+            ret %r
+        }
+        """), "ret i64 4950")
+
+@test
+a_loop_that_breaks_at_once_runs_its_body_once()
+    assert_eq(run("emit 1\nfunc @main() -> i8 {\n    %r = loop (%i = i8 7) -> i8 {\n        break %i\n    }\n    ret %r\n}\n"), "ret i8 7")
+
+@test
+a_loop_with_no_state()
+    assert_eq(run("emit 1\nfunc @main() -> i8 {\n    loop {\n        break\n    }\n    ret i8 1\n}\n"), "ret i8 1")
+
+// `break 'outer` from an inner loop leaves both; `continue 'outer` goes to the outer loop's head.
+@test
+break_and_continue_reach_an_outer_loop_by_its_label()
+    assert_eq(run(raw"""
+        emit 1
+        func @main() -> i32 {
+            %r = loop 'outer (%i = i32 0, %n = i32 0) -> i32 {
+                %stop = cmp.eq %i, i32 5
+                if %stop {
+                    break 'outer %n
+                }
+                %i2 = add.wrap %i, i32 1
+                loop (%j = i32 0) {
+                    %jd = cmp.eq %j, %i
+                    if %jd {
+                        %n2 = add.wrap %n, %j
+                        continue 'outer %i2, %n2
+                    }
+                    %j2 = add.wrap %j, i32 1
+                    continue %j2
+                }
+                yield %n
+            }
+            ret %r
+        }
+        """), "ret i32 10")
+
+@test
+break_from_a_nested_loop_to_an_outer_block_with_its_result()
+    assert_eq(run(raw"""
+        emit 1
+        func @main() -> i32 {
+            %v = block 'found -> i32 {
+                loop (%i = i32 0) {
+                    %sq = mul.wrap %i, %i
+                    %hit = cmp.ugt %sq, i32 50
+                    if %hit {
+                        break 'found %i
+                    }
+                    %i2 = add.wrap %i, i32 1
+                    continue %i2
+                }
+                yield i32 -1
+            }
+            ret %v
+        }
+        """), "ret i32 8")
+
+@test
+a_block_that_is_not_broken_yields()
+    assert_eq(run(raw"""
+        emit 1
+        func @main() -> i32 {
+            %v = block 'b -> i32 {
+                %x = add.wrap i32 2, i32 3
+                yield %x
+            }
+            ret %v
+        }
+        """), "ret i32 5")
+
+// An unlabelled `break` leaves the innermost loop or block, passing over an `if`'s arm.
+@test
+an_unlabelled_break_leaves_the_innermost_breakable_region()
+    assert_eq(run(raw"""
+        emit 1
+        func @main() -> i32 {
+            %r = loop (%i = i32 0) -> i32 {
+                %v = block -> i32 {
+                    %big = cmp.sgt %i, i32 2
+                    if %big {
+                        break %i
+                    }
+                    yield i32 0
+                }
+                %z = cmp.ne %v, i32 0
+                if %z {
+                    break %v
+                }
+                %i2 = add.wrap %i, i32 1
+                continue %i2
+            }
+            ret %r
+        }
+        """), "ret i32 3")
+
+// Labels name regions across the whole function, so sibling regions take different ones, and each
+// `break` reaches its own; a label written twice is refused before running.
+@test
+sibling_regions_break_by_their_own_labels()
+    assert_eq(run(raw"""
+        emit 1
+        func @main() -> i32 {
+            %a = loop 'l (%i = i32 1) -> i32 {
+                break 'l %i
+            }
+            %b = loop 'm (%j = i32 2) -> i32 {
+                break 'm %j
+            }
+            %s = add.wrap %a, %b
+            ret %s
+        }
+        """), "ret i32 3")
+    assert_eq(run("emit 1\nfunc @main() {\n    loop 'l {\n        break 'l\n    }\n    loop 'l {\n        break 'l\n    }\n    ret\n}\n"),
+        "error: the text does not parse: `'l` is defined twice")
+
+@test
+ret_from_deep_inside_nested_regions()
+    assert_eq(run(raw"""
+        emit 1
+        func @main() -> i8 {
+            loop {
+                block {
+                    if i1 1 {
+                        ret i8 4
+                    }
+                    yield
+                }
+                break
+            }
+            ret i8 0
+        }
+        """), "ret i8 4")
+
+// A region's state is per execution: a loop entered twice starts from its initial values both times.
+@test
+a_loop_entered_twice_starts_afresh()
+    assert_eq(run(raw"""
+        emit 1
+        func @main() -> i32 {
+            %r = loop (%k = i32 0, %sum = i32 0) -> i32 {
+                %done = cmp.eq %k, i32 2
+                if %done {
+                    break %sum
+                }
+                %c = loop (%i = i32 0) -> i32 {
+                    %e = cmp.eq %i, i32 3
+                    if %e {
+                        break %i
+                    }
+                    %i2 = add.wrap %i, i32 1
+                    continue %i2
+                }
+                %sum2 = add.wrap %sum, %c
+                %k2 = add.wrap %k, i32 1
+                continue %k2, %sum2
+            }
+            ret %r
+        }
+        """), "ret i32 6")
+
+// -- calls -----------------------------------------------------------------------------------------
+
+@test
+a_recursive_call_keeps_each_frames_values()
+    assert_eq(run(raw"""
+        emit 1
+        func @fact(%n: i64) -> i64 {
+            %z = cmp.ule %n, i64 1
+            br.if %z, ^one, ^more
+        ^one:
+            ret i64 1
+        ^more:
+            %m = sub.wrap %n, i64 1
+            %f = call @fact(%m)
+            %r = mul.trap.s %n, %f
+            ret %r
+        }
+        func @main() -> i64 {
+            %r = call @fact(i64 20)
+            ret %r
+        }
+        """), "ret i64 2432902008176640000")
+
+@test
+a_recursive_call_that_overflows_traps_in_the_callee()
+    assert_eq(run(raw"""
+        emit 1
+        func @fact(%n: i64) -> i64 {
+            %z = cmp.ule %n, i64 1
+            br.if %z, ^one, ^more
+        ^one:
+            ret i64 1
+        ^more:
+            %m = sub.wrap %n, i64 1
+            %f = call @fact(%m)
+            %r = mul.trap.s %n, %f  #10:13
+            ret %r
+        }
+        func @main() -> i64 {
+            %r = call @fact(i64 21)
+            ret %r
+        }
+        """), "trap (overflow) at 10:13 in @fact: mul.trap.s")
+
+@test
+a_call_with_several_results_and_none()
+    assert_eq(run(raw"""
+        emit 1
+        func @divmod(%a: i13, %b: i13) -> (i13, i13) {
+            %q = div.u.trap %a, %b
+            %r = rem.u.trap %a, %b
+            ret %q, %r
+        }
+        func @nothing() {
+            ret
+        }
+        func @main() -> (i13, i13) {
+            call @nothing()
+            %q, %r = call @divmod(i13 100, i13 7)
+            ret %q, %r
+        }
+        """), "ret i13 14, i13 2")
+
+// A function may be called before it is written.
+@test
+a_call_to_a_function_written_later()
+    assert_eq(run("emit 1\nfunc @main() -> i8 {\n    %r = call @later()\n    ret %r\n}\nfunc @later() -> i8 {\n    ret i8 6\n}\n"), "ret i8 6")
+
+@test
+mutual_recursion_through_plain_calls()
+    assert_eq(run(raw"""
+        emit 1
+        func @even(%n: i32) -> i1 {
+            %z = cmp.eq %n, i32 0
+            br.if %z, ^yes, ^no
+        ^yes:
+            ret i1 1
+        ^no:
+            %m = sub.wrap %n, i32 1
+            %r = call @odd(%m)
+            ret %r
+        }
+        func @odd(%n: i32) -> i1 {
+            %z = cmp.eq %n, i32 0
+            br.if %z, ^yes, ^no
+        ^yes:
+            ret i1 0
+        ^no:
+            %m = sub.wrap %n, i32 1
+            %r = call @even(%m)
+            ret %r
+        }
+        func @main() -> (i1, i1) {
+            %a = call @even(i32 10)
+            %b = call @even(i32 7)
+            ret %a, %b
+        }
+        """), "ret i1 1, i1 0")
+
+@test
+poison_is_passed_to_a_callee_and_returned_from_it()
+    assert_eq(run(raw"""
+        emit 1
+        func @id(%x: i8) -> i8 {
+            ret %x
+        }
+        func @main() -> i8 {
+            %r = call @id(poison i8)
+            ret %r
+        }
+        """), "ret poison i8")
+
+// -- tail calls ------------------------------------------------------------------------------------
+
+private val COUNT_DOWN: string = raw"""
+    emit 1
+    func @count(%n: i64, %acc: i64) -> i64 {
+        %z = cmp.eq %n, i64 0
+        br.if %z, ^done, ^more
+    ^done:
+        ret %acc
+    ^more:
+        %n1 = sub.wrap %n, i64 1
+        %a1 = add.wrap %acc, i64 1
+        tail call @count(%n1, %a1)
+    }
+    func @main() -> i64 {
+        %r = call @count(i64 1000000, i64 0)
+        ret %r
+    }
+    """
+
+// A million tail calls run in two frames: the limit of two does not stop them.
+@test
+a_million_tail_calls_run_in_constant_frames()
+    assert_eq(run_limited(COUNT_DOWN, 100000000, 2), "ret i64 1000000")
+
+@test
+mutual_tail_recursion_runs_in_constant_frames()
+    assert_eq(run_limited(raw"""
+        emit 1
+        func @even(%n: i32) -> i1 {
+            %z = cmp.eq %n, i32 0
+            br.if %z, ^yes, ^no
+        ^yes:
+            ret i1 1
+        ^no:
+            %m = sub.wrap %n, i32 1
+            tail call @odd(%m)
+        }
+        func @odd(%n: i32) -> i1 {
+            %z = cmp.eq %n, i32 0
+            br.if %z, ^yes, ^no
+        ^yes:
+            ret i1 0
+        ^no:
+            %m = sub.wrap %n, i32 1
+            tail call @even(%m)
+        }
+        func @main() -> i1 {
+            %r = call @even(i32 100001)
+            ret %r
+        }
+        """, 100000000, 2), "ret i1 0")
+
+// A tail call from the entry function returns the callee's results as the run's.
+@test
+a_tail_call_from_the_entry_ends_the_run_with_the_callees_results()
+    assert_eq(run("emit 1\nfunc @five() -> i8 {\n    ret i8 5\n}\nfunc @main() -> i8 {\n    tail call @five()\n}\n"), "ret i8 5")
+
+// -- limits ----------------------------------------------------------------------------------------
+
+// Every operation run is a step: this body is two.
+@test
+the_step_limit_counts_every_operation()
+    val text = "emit 1\nfunc @main() -> i8 {\n    %a = add.wrap i8 1, i8 2\n    ret %a\n}\n"
+
+    assert_eq(run_limited(text, 2, 10), "ret i8 3")
+    assert_eq(run_limited(text, 1, 10), "inconclusive: the step limit of 1 operations was reached")
+    assert_eq(run_limited(text, 0, 10), "inconclusive: the step limit of 0 operations was reached")
+
+// A loop that never ends is defined (D14), so it is inconclusive, never a failure.
+@test
+an_endless_loop_is_inconclusive()
+    assert_eq(run_limited("emit 1\nfunc @main() {\n    loop {\n        continue\n    }\n    ret\n}\n", 1000, 10), "inconclusive: the step limit of 1000 operations was reached")
+    assert_eq(run_limited("emit 1\nfunc @main() {\n    br ^l\n^l:\n    br ^l\n}\n", 1000, 10), "inconclusive: the step limit of 1000 operations was reached")
+
+private val DOWN: string = raw"""
+    emit 1
+    func @down(%n: i32) -> i32 {
+        %z = cmp.eq %n, i32 0
+        br.if %z, ^done, ^more
+    ^done:
+        ret i32 0
+    ^more:
+        %m = sub.wrap %n, i32 1
+        %r = call @down(%m)
+        ret %r
+    }
+    func @main() -> i32 {
+        %r = call @down(i32 3)
+        ret %r
+    }
+    """
+
+// `@main` and four calls of `@down` are five frames.
+@test
+the_call_depth_limit_counts_frames()
+    assert_eq(run_limited(DOWN, 1000, 5), "ret i32 0")
+    assert_eq(run_limited(DOWN, 1000, 4), "inconclusive: the call-depth limit of 4 frames was reached")
+    assert_eq(run_limited(DOWN, 1000, 1), "inconclusive: the call-depth limit of 1 frames was reached")
+
+// Running out of stack is not a trap (D14): a deep plain recursion is inconclusive.
+@test
+a_deep_plain_recursion_is_inconclusive_under_the_default_limit()
+    assert_eq(run("emit 1\nfunc @f() {\n    call @f()\n    ret\n}\nfunc @main() {\n    call @f()\n    ret\n}\n"), "inconclusive: the call-depth limit of 10000 frames was reached")
+
+@test
+a_million_tail_calls_count_their_steps()
+    assert_eq(run_limited(COUNT_DOWN, 1000, 2), "inconclusive: the step limit of 1000 operations was reached")
+
+// -- the host --------------------------------------------------------------------------------------
+
+private val HELLO: string = raw"""
+    emit 1
+    decl @putchar(i32) -> i32
+    func @main() -> i32 {
+        %a = call @putchar(i32 104)
+        %b = call @putchar(i32 105)
+        %c = call @putchar(i32 10)
+        ret %a
+    }
+    """
+
+@test
+putchar_writes_a_byte_and_returns_it()
+    val o = run_text(HELLO, default_options())
+
+    assert_eq(o.output_text(), "hi\n")
+    assert_eq(o.text(), "ret i32 104")
+
+// putchar writes its argument converted to an unsigned char, and returns that.
+@test
+putchar_writes_the_low_byte()
+    val o = run_text("emit 1\ndecl @putchar(i32) -> i32\nfunc @main() -> i32 {\n    %a = call @putchar(i32 321)\n    ret %a\n}\n", default_options())
+
+    assert_eq(o.output_text(), "A")
+    assert_eq(o.text(), "ret i32 65")
+
+@test
+exit_ends_the_run_with_its_status()
+    assert_eq(run("emit 1\ndecl @exit(i32)\nfunc @main() -> i32 {\n    call @exit(i32 3)\n    ret i32 0\n}\n"), "exit 3")
+    assert_eq(run("emit 1\ndecl @exit(i32)\nfunc @main() -> i32 {\n    call @exit(i32 -1)\n    ret i32 0\n}\n"), "exit -1")
+    assert_eq(run("emit 1\ndecl @exit(i32)\nfunc @main() {\n    tail call @exit(i32 0)\n}\n"), "exit 0")
+
+@test
+exit_from_a_callee_ends_the_whole_run()
+    assert_eq(run(raw"""
+        emit 1
+        decl @exit(i32)
+        func @quit() -> i8 {
+            call @exit(i32 7)
+            ret i8 1
+        }
+        func @main() -> i8 {
+            %r = call @quit()
+            ret %r
+        }
+        """), "exit 7")
+
+// What was written before a trap is part of the outcome.
+@test
+output_before_a_trap_is_kept()
+    val o = run_text("emit 1\ndecl @putchar(i32) -> i32\nfunc @main() {\n    %a = call @putchar(i32 33)\n    trap\n}\n", default_options())
+
+    assert_eq(o.output_text(), "!")
+    assert_eq(o.text(), "trap (trap) at nowhere in @main: trap")
+
+@test
+a_tail_call_to_putchar_returns_its_result()
+    assert_eq(run("emit 1\ndecl @putchar(i32) -> i32\nfunc @main() -> i32 {\n    tail call @putchar(i32 66)\n}\n"), "ret i32 66")
+
+@test
+a_host_function_given_poison_is_undefined()
+    assert_eq(run("emit 1\ndecl @putchar(i32) -> i32\nfunc @main() {\n    %a = call @putchar(poison i32)  #2:3\n    ret\n}\n"),
+        "UB 3 (poison at a decision) at 2:3 in @main: call: argument 0 of @putchar is poison")
+    assert_eq(run("emit 1\ndecl @exit(i32)\nfunc @main() {\n    call @exit(poison i32)\n    ret\n}\n"),
+        "UB 3 (poison at a decision) at nowhere in @main: call: argument 0 of @exit is poison")
+
+@test
+a_host_function_declared_with_another_signature_is_undefined()
+    assert_eq(run("emit 1\ndecl @putchar(i64) -> i32\nfunc @main() {\n    %a = call @putchar(i64 65)\n    ret\n}\n"),
+        "UB 6 (a call that does not match its callee) at nowhere in @main: call: @putchar is declared (i64) -> i32, but the host's is (i32) -> i32")
+    assert_eq(run("emit 1\ndecl @exit(i32) -> i32\nfunc @main() {\n    %a = call @exit(i32 0)\n    ret\n}\n"),
+        "UB 6 (a call that does not match its callee) at nowhere in @main: call: @exit is declared (i32) -> i32, but the host's is (i32)")
+    assert_eq(run("emit 1\ndecl @putchar(i32, ...) -> i32\nfunc @main() {\n    %a = call @putchar(i32 65)\n    ret\n}\n"),
+        "UB 6 (a call that does not match its callee) at nowhere in @main: call: @putchar is declared (i32, ...) -> i32, but the host's is (i32) -> i32")
+
+@test
+a_call_to_an_unknown_declaration_is_an_error_naming_it()
+    assert_eq(run("emit 1\ndecl @puts(i32) -> i32\nfunc @main() {\n    %a = call @puts(i32 0)  #3:4\n    ret\n}\n"),
+        "error: @puts has no body and is not a host function this interpreter provides; 3:4 in @main")
+
+// -- what is not interpreted yet -------------------------------------------------------------------
+
+@test
+operations_on_pointers_floats_and_vectors_are_refused_as_not_yet()
+    assert_eq(run_main(" -> i32", "    %x = load i32, ptr null, align 4\n    ret %x"), "error: `load` of ptr is not interpreted yet; nowhere in @main")
+    assert_eq(run_main(" -> f64", "    %x = fadd f64 1, f64 2  #2:3\n    ret %x"), "error: `fadd` of f64 is not interpreted yet; 2:3 in @main")
+    assert_eq(run_main(" -> <2 x i8>", "    %x = add.wrap poison <2 x i8>, poison <2 x i8>\n    ret %x"), "error: `add.wrap` of <2 x i8> is not interpreted yet; nowhere in @main")
+    assert_eq(run_main(" -> i32", "    %x = call.indirect (i32) -> i32, ptr null(i32 1)\n    ret %x"), "error: `call.indirect` of ptr is not interpreted yet; nowhere in @main")
+    assert_eq(run_main(" -> ptr", "    ret ptr null"), "error: `ret` of ptr is not interpreted yet; nowhere in @main")
+
+@test
+operations_with_only_integer_operands_outside_this_interpreter_are_refused_as_not_yet()
+    assert_eq(run_main(" -> ptr", "    %p = alloca i64 8, align 8\n    ret %p"), "error: `alloca` is not interpreted yet; nowhere in @main")
+    assert_eq(run_main(" -> f32", "    %f = itof.s f32, i32 1\n    ret %f"), "error: `itof` is not interpreted yet; nowhere in @main")
+
+@test
+run_func_refuses_a_vector_parameter()
+    val m = parse_module("emit 1\nfunc @f(%v: <2 x i8>) {\n    ret\n}\n", 64).unwrap()
+    var args: Buf[IVal] = buf()
+
+    args.push(int_val(16, of_u64(16, 0)))
+    assert_eq(run_func(m, "f", args, default_options()).text(), "error: parameter 0 of @f is <2 x i8>, which is not interpreted yet")
+
+// -- the thin slice (`docs/design.md § Roadmap`, item 2) -------------------------------------------
+
+private val SLICE_FUNCS: string = raw"""
+    emit 1
+    func @sum13(%n: i13) -> i13 file "slice.c" {
+        br ^loop(i13 0, i13 0)
+    ^loop(%i: i13, %acc: i13):
+        %acc2 = add.trap.s %acc, %i  #4:15
+        %i2 = add.wrap %i, i13 1
+        %done = cmp.sgt %i2, %n
+        br.if %done, ^exit(%acc2), ^loop(%i2, %acc2)
+    ^exit(%r: i13):
+        ret %r
+    }
+    func @carry(%a: i64, %b: i64) -> i65 {
+        %wa = ext.u i65, %a
+        %wb = ext.u i65, %b
+        %s = add.wrap %wa, %wb
+        ret %s
+    }
+    """
+
+// A loop with block arguments, a checked operation, `i13` arithmetic and an `i65` carry; summing one
+// more, the checked operation traps at its location in its file.
+private slice(n: string) -> string =
+    run(SLICE_FUNCS + s"func @main() -> (i13, i65) {\n    %s = call @sum13(i13 ${n})\n    %c = call @carry(i64 -1, i64 1)\n    ret %s, %c\n}\n")
+
+@test
+the_thin_slice_runs_and_traps_where_it_should()
+    assert_eq(slice("90"), "ret i13 4095, i65 0x10000000000000000")
+    assert_eq(slice("91"), "trap (overflow) at \"slice.c\":4:15 in @sum13: add.trap.s")

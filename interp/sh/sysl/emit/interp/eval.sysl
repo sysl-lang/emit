@@ -1,0 +1,248 @@
+module sh.sysl.emit.interp
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// What one integer operation gives (`docs/ir.md § Integer arithmetic`, `§ Poison and freeze`). Each
+// rule is the spec's sentence for it: poison in gives poison out, except where `select` says
+// otherwise; a mode decides what an overflow does; a poison operand in a `trap` mode is undefined
+// behaviour. `freeze` makes a choice, so the machine runs it, not this file.
+
+// What an operation gives: its results, a trap of a kind, undefined behaviour (the item and what
+// broke it), or a refusal of something this interpreter does not run yet.
+enum Res
+    RVals(vs: Buf[IVal])
+    RTrap(kind: string)
+    RUb(item: u32, detail: string)
+    RNotYet(what: string)
+
+one(v: IVal) -> Res
+    var vs: Buf[IVal] = buf()
+
+    vs.push(v)
+    RVals(vs)
+
+two(a: IVal, b: IVal) -> Res
+    var vs: Buf[IVal] = buf()
+
+    vs.push(a)
+    vs.push(b)
+    RVals(vs)
+
+// The full name an operation is written with, modes included: `add.trap.s`, `cmp.ult`, `br.if`.
+op_name(op: Op) -> string = op match
+    OpArith(k, mode) -> s"${arith_name(k)}.${ovf_name(mode)}"
+    OpNeg(mode) -> s"neg.${ovf_name(mode)}"
+    OpAbs(mode) -> s"abs.${ovf_name(mode)}"
+    OpDiv(k, mode) -> s"${div_name(k)}.${if mode == DmTrap then "trap" else "poison"}"
+    OpShift(k, mode) -> s"${shift_name(k)}.${if mode == AmMod then "mod" else "poison"}"
+    OpCmp(cc) -> s"cmp.${cc_name(cc)}"
+    OpExt(signed, _) -> if signed then "ext.s" else "ext.u"
+    OpTrunc(mode, _) -> s"trunc.${trunc_name(mode)}"
+    _ -> op_word(op)
+
+// The result of an operation in overflow mode `mode`, whose wrapped value is `r` and which overflows
+// as signed when `os` and as unsigned when `ou`.
+private by_mode(mode: Ovf, r: IVal, os: bool, ou: bool) -> Res
+    val over = (on: Sign) -> on match
+        SgS -> os
+        SgU -> ou
+        SgSU -> os || ou
+
+    mode match
+        OvWrap -> one(r)
+        OvTrap(on) -> if over(on) then RTrap("overflow") else one(r)
+        OvPoison(on) -> one(if over(on) then poison_val(r.bits) else r)
+        OvFlag(on) -> two(r, bool_val(over(on)))
+
+// A poison operand of an operation in a `trap` mode is undefined behaviour, item 8 (`docs/ir.md §
+// Undefined behaviour`): compiled code checks whatever bits the register holds, so it may trap or
+// not. The first poison operand is named.
+private trap_poison(x: IVal, y: IVal) -> Res = RUb(8, s"operand ${if x.poison then 0 else 1} is poison")
+
+// What an operation in mode `mode` gives for a poison operand `x` or `y`: undefined behaviour in a
+// `trap` mode; otherwise poison, and a poison flag in a `flag` mode.
+private poisoned(mode: Ovf, x: IVal, y: IVal) -> Res = mode match
+    OvTrap(_) -> trap_poison(x, y)
+    OvFlag(_) -> two(poison_val(x.bits), poison_val(1))
+    _ -> one(poison_val(x.bits))
+
+private arith(k: Arith, mode: Ovf, x: IVal, y: IVal) -> Res
+    val n = x.bits
+
+    if x.poison || y.poison then return poisoned(mode, x, y)
+
+    val a = x.w
+    val b = y.w
+
+    k match
+        ArAdd ->
+            val r = add(a, b, n)
+            val sa = negative(a, n)
+
+            by_mode(mode, int_val(n, r), sa == negative(b, n) && negative(r, n) != sa, ult(r, a))
+        ArSub ->
+            val r = sub(a, b, n)
+            val sa = negative(a, n)
+
+            by_mode(mode, int_val(n, r), sa != negative(b, n) && negative(r, n) != sa, ult(a, b))
+        ArMul ->
+            // The full products, 2N bits wide, unsigned and signed: each fits when the wrapped
+            // N-bit product extends back to it.
+            val n2 = 2 * n
+            val pu = mul(zext(a, n2), zext(b, n2), n2)
+            val ps = mul(sext(a, n, n2), sext(b, n, n2), n2)
+            val r = trunc(pu, n)
+
+            by_mode(mode, int_val(n, r), !same(sext(r, n, n2), ps), !same(zext(r, n2), pu))
+end arith
+
+private negate(mode: Ovf, x: IVal) -> Res
+    val n = x.bits
+
+    if x.poison then return poisoned(mode, x, x)
+
+    // Signed, only the minimum's negation does not fit; unsigned, everything's but zero's.
+    by_mode(mode, int_val(n, neg(x.w, n)), same(x.w, min_signed(n)), !is_zero(x.w))
+
+private absolute(mode: Ovf, x: IVal) -> Res
+    val n = x.bits
+
+    if x.poison then return poisoned(mode, x, x)
+
+    val r = if negative(x.w, n) then neg(x.w, n) else x.w
+
+    // Read as unsigned every absolute value fits, which is why `abs` takes no `u` mode.
+    by_mode(mode, int_val(n, r), same(x.w, min_signed(n)), false)
+
+private divide(k: DivKind, mode: DivMode, x: IVal, y: IVal) -> Res
+    val n = x.bits
+
+    // In the `trap` mode a poison operand, either one, is undefined behaviour (item 8); in the
+    // `poison` mode it gives poison, as a zero divisor does.
+    if x.poison || y.poison then return if mode == DmTrap then trap_poison(x, y) else one(poison_val(n))
+
+    if is_zero(y.w) then return if mode == DmTrap then RTrap("division by zero") else one(poison_val(n))
+
+    val signed = k == DvDivS || k == DvRemS
+
+    if signed && same(x.w, min_signed(n)) && same(y.w, ones(n))
+        return if mode == DmTrap then RTrap("division overflow") else one(poison_val(n))
+
+    val (q, r) = if signed then sdivrem(x.w, y.w, n) else udivrem(x.w, y.w, n)
+
+    one(int_val(n, if k == DvDivS || k == DvDivU then q else r))
+end divide
+
+private shift(k: ShiftKind, mode: Amount, x: IVal, y: IVal) -> Res
+    val n = x.bits
+
+    if x.poison || y.poison then return one(poison_val(n))
+
+    if mode == AmPoison && at_least(y.w, n) then return one(poison_val(n))
+
+    val s = urem_small(y.w, n)
+
+    one(int_val(n, k match
+        ShShl -> shl(x.w, n, s)
+        ShShrS -> ashr(x.w, n, s)
+        ShShrU -> lshr(x.w, n, s)))
+
+private count(k: Count, args: Buf[IVal]) -> Res
+    val x = args[0]
+    val n = x.bits
+
+    if x.poison then return one(poison_val(n))
+
+    k match
+        CtRotl | CtRotr ->
+            val y = args[1]
+
+            if y.poison then return one(poison_val(n))
+
+            val s = urem_small(y.w, n)
+
+            one(int_val(n, if k == CtRotl then rotl(x.w, n, s) else rotr(x.w, n, s)))
+        CtClz -> one(int_val(n, of_u64(n, u64(clz(x.w, n)))))
+        CtCtz -> one(int_val(n, of_u64(n, u64(ctz(x.w, n)))))
+        CtPopcnt -> one(int_val(n, of_u64(n, u64(popcnt(x.w, n)))))
+        CtBswap -> one(int_val(n, bswap(x.w, n)))
+        CtBitrev -> one(int_val(n, bitrev(x.w, n)))
+end count
+
+private compare(cc: Cc, x: IVal, y: IVal) -> Res
+    if x.poison || y.poison then return one(poison_val(1))
+
+    val n = x.bits
+    val a = x.w
+    val b = y.w
+
+    one(bool_val(cc match
+        CcEq -> same(a, b)
+        CcNe -> !same(a, b)
+        CcSlt -> slt(a, b, n)
+        CcSle -> !slt(b, a, n)
+        CcSgt -> slt(b, a, n)
+        CcSge -> !slt(a, b, n)
+        CcUlt -> ult(a, b)
+        CcUle -> !ult(b, a)
+        CcUgt -> ult(b, a)
+        CcUge -> !ult(a, b)))
+
+private min_max(k: MinMax, x: IVal, y: IVal) -> Res
+    val n = x.bits
+
+    if x.poison || y.poison then return one(poison_val(n))
+
+    val less = k match
+        MmMinS | MmMaxS -> slt(x.w, y.w, n)
+        MmMinU | MmMaxU -> ult(x.w, y.w)
+    val want_less = k == MmMinS || k == MmMinU
+
+    one(if less == want_less then x else y)
+
+private truncate(mode: TruncMode, x: IVal, m: u32) -> Res
+    if x.poison then return one(poison_val(m))
+
+    val n = x.bits
+    val r = trunc(x.w, m)
+
+    val fits = mode match
+        TrWrap -> true
+        TrPoisonS -> same(sext(r, m, n), x.w)
+        TrPoisonU -> same(zext(r, n), x.w)
+
+    one(if fits then int_val(m, r) else poison_val(m))
+
+// The result of integer operation `op` over `args`, whose widths the verifier has made agree; `to` is
+// the width an `ext` or `trunc` gives. `freeze` is the machine's, as are the operations that are not
+// integer arithmetic.
+eval_int(op: Op, args: Buf[IVal], to: u32) -> Res = op match
+    OpArith(k, mode) -> arith(k, mode, args[0], args[1])
+    OpNeg(mode) -> negate(mode, args[0])
+    OpAbs(mode) -> absolute(mode, args[0])
+    OpDiv(k, mode) -> divide(k, mode, args[0], args[1])
+    OpBit(k) ->
+        val x = args[0]
+        val y = args[1]
+
+        if x.poison || y.poison then one(poison_val(x.bits))
+        else one(int_val(x.bits, k match
+            BwAnd -> and_bits(x.w, y.w)
+            BwOr -> or_bits(x.w, y.w)
+            BwXor -> xor_bits(x.w, y.w)))
+    OpNot -> if args[0].poison then one(poison_val(args[0].bits)) else one(int_val(args[0].bits, not_bits(args[0].w, args[0].bits)))
+    OpShift(k, mode) -> shift(k, mode, args[0], args[1])
+    OpCount(k) -> count(k, args)
+    OpMinMax(k) -> min_max(k, args[0], args[1])
+    OpCmp(cc) -> compare(cc, args[0], args[1])
+    // Poison only if the condition, or the operand it chooses, is poison.
+    OpSelect -> if args[0].poison then one(poison_val(args[1].bits)) else one(if bit(args[0].w, 0) then args[1] else args[2])
+    OpExt(signed, _) ->
+        val x = args[0]
+
+        if x.poison then one(poison_val(to))
+        else one(int_val(to, if signed then sext(x.w, x.bits, to) else zext(x.w, to)))
+    OpTrunc(mode, _) -> truncate(mode, args[0], to)
+    _ -> RNotYet(s"`${op_name(op)}` is not interpreted yet")
+end eval_int

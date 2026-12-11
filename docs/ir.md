@@ -117,8 +117,9 @@ There is one deferred-error value, **poison**. There is no `undef`.
   provenance) expands a small one into register moves. A front end updating a bit-field freezes the
   storage unit it loaded before masking in the new bits, so the neighbouring fields stay defined.
 - Using poison where a decision is made is **undefined behaviour** (below): a branch condition, a
-  `switch` selector, an `if` condition, a load or store address, a call target, a division's divisor
-  in the `trap` mode.
+  `switch` selector, an `if` condition, a load or store address, a call target. A poison operand of
+  an operation in a `trap` mode, a division's divisor among them, is undefined behaviour too, as an
+  item of its own (8, below).
 
 The interpreter tracks poison exactly, per bit-group as the rules above say, and reports undefined
 behaviour at the operation that commits it. Its `freeze` picks zero by default and a random value
@@ -141,6 +142,10 @@ The IR's undefined behaviour is this list and nothing else. The interpreter dete
 6. A call whose signature does not match the callee's definition.
 7. Breaking a promise the IR states: a `noalias` parameter that aliases, a `nonnull` that is null, a
    `readonly` callee that writes, an `assume` whose condition is false.
+8. A poison operand of an operation in a `trap` mode: `add`, `sub`, `mul`, `neg` and `abs` in
+   `trap.s`, `trap.u` or `trap.su`, `div.*.trap` and `rem.*.trap` (either operand), and `ftoi.*.trap`.
+   Compiled code checks whatever bits the register holds, so it may trap or not, and the IR can
+   promise neither a trap nor a poison result (§ Integer arithmetic).
 
 Everything else is defined: either it produces a value (possibly poison) or it **traps**. A trap
 ends the program abnormally and is observable; an optimisation may neither remove one nor introduce
@@ -156,7 +161,8 @@ Two things are, by that rule, **not** undefined:
   it is a recursion limit, so the run is inconclusive (`interpreter.md`).
 
 **Decided (Claude, 2026-12-10, D14):** the list, the rule that it is exhaustive, and the two
-exclusions above.
+exclusions above. **Decided (director, 2026-12-10, D87):** item 8, which extends the list; the list
+stays exhaustive.
 
 ## Operations
 
@@ -274,6 +280,18 @@ meaning one spelling, so they are refused:
 | `ext.s T` `ext.u T` | widen to T |
 | `trunc.wrap T` `trunc.poison.s T` `trunc.poison.u T` | narrow to T; the poison forms give poison if the value does not fit |
 | `freeze` | see Poison |
+
+**Poison in a checked operation.** A poison operand of an operation in a `trap` mode — either
+operand, for a division the dividend as well as the divisor — is **undefined behaviour** (item 8).
+Compiled code checks whatever bits the register holds: the overflow, zero or MIN / −1 test on them
+may fire or not, and a trap is observable, so neither "traps" nor "gives poison" is a behaviour every
+target can refine. It is the same shape as branching on poison. The other modes keep propagating
+poison: `wrap` and `poison` give poison, a `flag` mode (which never traps) gives a poison value and a
+poison flag, and `div.*.poison` and `rem.*.poison` give poison for a poison operand as for a zero
+divisor. A zero divisor with no poison operand traps in the `trap` mode.
+
+**Decided (director, 2026-12-10, D87):** poison in a checked operation, above; it supersedes D83,
+which let a `trap` mode give poison.
 
 All of these apply elementwise to vectors (see Vectors).
 

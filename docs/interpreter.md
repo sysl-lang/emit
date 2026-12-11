@@ -61,7 +61,15 @@ into a loop.
 
 Poison is exact: an operation's result is poison by the IR's rules and no others, and `select`
 and `freeze` follow their own. `freeze` of poison picks zero, or a seeded random value under
-`--freeze=random`; running both ways catches a program that depends on the choice.
+`--freeze=random`; running both ways catches a program that depends on the choice. The random value
+is drawn from `sysl.rand`'s generator seeded with `--seed`, a 64-bit draw per word, least significant
+word first, cut to the width.
+
+**Decided (Claude, 2026-12-10, D82):** an integer is its words, as a constant's, and one poison flag;
+a poison value's words are zero. A value of a type not interpreted yet (pointers, floats and vectors,
+for now) has width 0, and an operation reading one is refused by name. **Decided (director,
+2026-12-10, D87, superseding D83):** a poison operand in a `trap` mode is undefined behaviour, item 8;
+a `flag` mode gives a poison value and a poison flag (`ir.md § Integer arithmetic`).
 
 ## Memory
 
@@ -88,11 +96,32 @@ fault the allocation and the offset. Each item of `ir.md § Undefined behaviour`
 |---|---|
 | 1 out-of-provenance or dead access | the provenance and liveness of every access |
 | 2 misaligned access | the address against the stated alignment |
-| 3 poison at a decision | every branch condition, selector, address, callee, `trap`-mode divisor |
+| 3 poison at a decision | every branch condition, selector, address, callee, host function argument |
 | 4 data race | vector clocks per thread, a last-access record per byte |
 | 5 `unreachable` | reaching it |
 | 6 a call that does not match its callee | the call's signature against the callee's |
 | 7 a broken promise | `noalias` (the accesses through each), `nonnull`, `readonly`, `assume` |
+| 8 poison in a trap mode | every operand of a `trap`-mode operation, a division's dividend and divisor included, before any overflow or zero check; the report names the first poison operand (`add.trap.s: operand 1 is poison`) |
+
+A trap's kind is `overflow` (a `trap`-mode operation), `division by zero`, `division overflow` (MIN /
+−1) or `trap` (the operation). A host function decides on its arguments (what to write, what status
+to exit with), so a poison argument is item 3, and a declaration whose signature is not the host's is
+item 6 at the call. An outcome is written as one line, and the tests assert it exactly:
+
+```
+ret i32 7, i65 0x10000000000000000
+exit 3
+trap (overflow) at "f.c":3:9 in @main: add.trap.s
+UB 3 (poison at a decision) at 4:5 in @main: br.if: its condition is poison
+inconclusive: the call-depth limit of 10000 frames was reached
+error: `load` of ptr is not interpreted yet; 2:3 in @main
+```
+
+An **error** is not an outcome of the program: the text did not parse or verify, there was no entry
+function, or the run reached something the interpreter does not run yet.
+
+**Decided (Claude, 2026-12-10, D85):** the outcome and the limits. **Decided (Claude, 2026-12-10,
+D86):** `putchar` and `exit` as the first host functions, their signatures and arguments checked.
 
 ## Threads
 
@@ -131,9 +160,21 @@ blocks, `break`/`continue`/`yield` unwinding to the region they name. Use lists 
 needed to execute, only the verifier's guarantee that the function is well formed, so the
 interpreter runs only verified modules.
 
+Nothing recurses. Frames sit on the machine's own stack, and each frame keeps a stack of **cursors**,
+one per region it is inside: the operation that owns a region stays its cursor until the region is
+left, and then gets its results. `yield` pops one cursor; `break` pops up to and including its
+region's; `continue` pops those inside its loop and starts the loop's entry block again with the new
+parameters. A `tail call` replaces the top frame, so a million tail calls run in one frame. A run
+executes at most its options' `max_steps` operations (every operation is a step; a billion by
+default) and holds at most `max_depth` frames (ten thousand); reaching either makes it inconclusive.
+
+**Decided (Claude, 2026-12-10, D84):** the machine, its frames and its region cursors.
+
 `emit run file.emit [--entry @main] [--freeze=random] [--nan=random] [--seed n] [-- args…]` runs a
 module; `main`'s
-`argc`/`argv` are built in interpreter memory.
+`argc`/`argv` are built in interpreter memory. Until memory is interpreted, `emit run` is the library
+function `run_text` (`interp/`): parse, verify, run the entry with no arguments, give the outcome;
+`run_func` runs any function of a verified module with integer arguments.
 
 ## Deferred, collected
 
