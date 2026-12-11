@@ -65,10 +65,10 @@ and `freeze` follow their own. `freeze` of poison picks zero, or a seeded random
 is drawn from `sysl.rand`'s generator seeded with `--seed`, a 64-bit draw per word, least significant
 word first, cut to the width.
 
-**Decided (Claude, 2026-12-10, D78):** an integer is its words, as a constant's, and one poison flag;
+**Decided (Claude, 2026-12-10, D82):** an integer is its words, as a constant's, and one poison flag;
 a poison value's words are zero. A value of a type not interpreted yet (pointers, floats and vectors,
 for now) has width 0, and an operation reading one is refused by name. **Decided (director,
-2026-12-10, D83, superseding D79):** a poison operand in a `trap` mode is undefined behaviour, item 8;
+2026-12-10, D87, superseding D83):** a poison operand in a `trap` mode is undefined behaviour, item 8;
 a `flag` mode gives a poison value and a poison flag (`ir.md § Integer arithmetic`).
 
 ## Memory
@@ -120,8 +120,8 @@ error: `load` of ptr is not interpreted yet; 2:3 in @main
 An **error** is not an outcome of the program: the text did not parse or verify, there was no entry
 function, or the run reached something the interpreter does not run yet.
 
-**Decided (Claude, 2026-12-10, D81):** the outcome and the limits. **Decided (Claude, 2026-12-10,
-D82):** `putchar` and `exit` as the first host functions, their signatures and arguments checked.
+**Decided (Claude, 2026-12-10, D85):** the outcome and the limits. **Decided (Claude, 2026-12-10,
+D86):** `putchar` and `exit` as the first host functions, their signatures and arguments checked.
 
 ## Threads
 
@@ -168,7 +168,7 @@ parameters. A `tail call` replaces the top frame, so a million tail calls run in
 executes at most its options' `max_steps` operations (every operation is a step; a billion by
 default) and holds at most `max_depth` frames (ten thousand); reaching either makes it inconclusive.
 
-**Decided (Claude, 2026-12-10, D80):** the machine, its frames and its region cursors.
+**Decided (Claude, 2026-12-10, D84):** the machine, its frames and its region cursors.
 
 `emit run file.emit [--entry @main] [--freeze=random] [--nan=random] [--seed n] [-- args…]` runs a
 module; `main`'s

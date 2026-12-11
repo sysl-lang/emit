@@ -1041,7 +1041,7 @@ initializer, or else the last tentative one — is b8cc's C1. It is silent on `_
 **Why:** cmit's diagnostics follow clang's words and places, and the per-declaration rule is what
 clang's `mergeAlignedAttrs` does; probing clang 21 settles every case in the tests.
 
-## D78. The interpreter's integer values: 64-bit words and a poison flag
+## D82. The interpreter's integer values: 64-bit words and a poison flag
 *2026-12-10 · `interpreter.md` § Values; `interp/…/value.sysl`, `bits.sysl`*
 
 **Decision:** An integer value is its width, its bits as the module's constants hold them (64-bit
@@ -1062,7 +1062,7 @@ the odd widths the thin slice carries test the same paths as `i64`. Division is 
 bit at a time from the dividend's top one: exact, and quadratic in the width.
 **Revisit when:** a program divides values of millions of bits (then Knuth's algorithm D).
 
-## D79. Poison in a checked operation
+## D83. Poison in a checked operation
 *2026-12-10 · `ir.md` § Integer arithmetic; `interp/…/eval.sysl`*
 
 **Decision:** An operation in a `trap` mode with a poison operand gives poison and does not trap; in
@@ -1076,9 +1076,9 @@ checked add of a value computed under `poison.s` is an ordinary program.
 **Why:** a pure operation's rule is "poison in, poison out", and a `trap` mode's trap is decided by
 the operands' values, which poison does not have. A zero divisor is the exception that proves it:
 there the trap does not depend on the dividend at all, so every value of the poison traps.
-**Superseded by D83:** a poison operand in a `trap` mode is undefined behaviour.
+**Superseded by D87:** a poison operand in a `trap` mode is undefined behaviour.
 
-## D80. The interpreter's machine: frames and region cursors on its own stacks
+## D84. The interpreter's machine: frames and region cursors on its own stacks
 *2026-12-10 · `interpreter.md` § How it runs; `interp/…/machine.sysl`*
 
 **Decision:** Nothing in the interpreter recurses. A call pushes a frame (the function, a value per
@@ -1093,9 +1093,9 @@ become the host's, and a deep tail recursion would overflow the host's stack, wh
 does not happen. *Unwinding regions by a result code returned up nested loops* — the same stack, kept
 implicitly in sysl frames.
 **Why:** the cursor stack makes `break 'outer` a pop to a known depth, and the explicit frame stack
-gives the call-depth limit (D81) and constant-space tail calls for free.
+gives the call-depth limit (D85) and constant-space tail calls for free.
 
-## D81. The interpreter's limits and its outcome
+## D85. The interpreter's limits and its outcome
 *2026-12-10 · `interpreter.md` § What a comparison checks, § Undefined behaviour and traps;
 `interp/…/value.sysl`, `machine.sysl`*
 
@@ -1116,7 +1116,7 @@ program's fault.
 **Why:** refinement checks compare outcomes, so an outcome is data with every part a comparison
 needs, and its text is stable enough to assert exactly.
 
-## D82. The first host functions: `putchar` and `exit`
+## D86. The first host functions: `putchar` and `exit`
 *2026-12-10 · `interpreter.md` § Calls out of the module; `interp/…/machine.sysl`*
 
 **Decision:** Until the IR libc (D51), the host gives `putchar` (`(i32) -> i32`, writing the low byte
@@ -1130,11 +1130,11 @@ wrongly must be caught where the program is wrong.
 **Why:** the smallest host set that lets a program write output and end with a status, each part of
 it checked as the IR's own calls are.
 
-## D83. A poison operand in a `trap` mode is undefined behaviour
+## D87. A poison operand in a `trap` mode is undefined behaviour
 *2026-12-10 · decided by the director · `ir.md` § Integer arithmetic, § Undefined behaviour (item
 8); `interpreter.md` § Undefined behaviour and traps; `interp/…/eval.sysl`*
 
-**Supersedes D79.**
+**Supersedes D83.**
 **Decision:** A poison operand of an operation in a `trap` mode — `add`, `sub`, `mul`, `neg` and
 `abs` in `trap.s`, `trap.u` or `trap.su`; `div.*.trap` and `rem.*.trap`, dividend or divisor; and
 `ftoi.*.trap` — is undefined behaviour, a new item 8 of the list, which stays exhaustive (D14). The
@@ -1143,7 +1143,7 @@ naming the first poison operand. The poison-trap-mode divisor leaves item 3 for 
 modes keep propagating poison: `wrap` and `poison` give poison; a `flag` mode, which never traps,
 gives a poison value and a poison flag; `div.*.poison` and `rem.*.poison` give poison for a poison
 operand or a zero divisor. A zero divisor with no poison operand still traps in the `trap` mode.
-**Alternatives:** *D79, poison in and poison out with no trap* — compiled code cannot honour it: the
+**Alternatives:** *D83, poison in and poison out with no trap* — compiled code cannot honour it: the
 register holds some bits, the check on them may fire, and a trap is observable, so legalised and
 selected code would disagree with the interpreter whenever the bits trip the check. *Trap whenever
 some value of the poison would* — compiled code cannot honour that either, for the bits that do not.

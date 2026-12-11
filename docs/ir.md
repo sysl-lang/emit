@@ -161,7 +161,7 @@ Two things are, by that rule, **not** undefined:
   it is a recursion limit, so the run is inconclusive (`interpreter.md`).
 
 **Decided (Claude, 2026-12-10, D14):** the list, the rule that it is exhaustive, and the two
-exclusions above. **Decided (director, 2026-12-10, D83):** item 8, which extends the list; the list
+exclusions above. **Decided (director, 2026-12-10, D87):** item 8, which extends the list; the list
 stays exhaustive.
 
 ## Operations
@@ -290,7 +290,7 @@ poison: `wrap` and `poison` give poison, a `flag` mode (which never traps) gives
 poison flag, and `div.*.poison` and `rem.*.poison` give poison for a poison operand as for a zero
 divisor. A zero divisor with no poison operand traps in the `trap` mode.
 
-**Decided (director, 2026-12-10, D83):** poison in a checked operation, above; it supersedes D79,
+**Decided (director, 2026-12-10, D87):** poison in a checked operation, above; it supersedes D83,
 which let a `trap` mode give poison.
 
 All of these apply elementwise to vectors (see Vectors).
