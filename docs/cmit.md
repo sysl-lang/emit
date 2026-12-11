@@ -8,6 +8,49 @@ does not have yet: **lowering** a checked translation unit to an EMIT IR module 
 **Decided (Claude, 2026-12-10, D46):** the lowering described on this page, with the bit-field rule
 below (D13); the reasons are in the decision log, [`decisions.md`](decisions.md).
 
+## The `cmit` command
+
+```
+sysl build -p driver          writes driver/cmit
+driver/cmit hello.c -o hello  a native arm64 macOS executable
+```
+
+`cmit` compiles each `.c` input with cmit and EMIT's AArch64 backend, writes Mach-O objects with EMIT's
+own encoder, and links them, with any `.o`, `.a`, `-l` and `-L` in the order given, through `clang -arch
+arm64` (D37, D185). **Decided (Claude, 2026-12-11, D186–D190).**
+
+| option | what it does |
+|---|---|
+| *(none)* | link an executable: `a.out`, or `-o <file>` |
+| `-c` | an object per C input: `<name>.o` in the current directory, or `-o` with one input |
+| `-S` | each C input's final machine code as **MIR text** (`mir 1 aarch64 final`), not assembler source (D188) |
+| `-E` | each C input's preprocessed tokens: a line break where a source line began, a space where there was white space, no line markers |
+| `--emit-ir` | each C input's EMIT IR |
+| `-o <file>` | the output's name; `-S`, `-E` and `--emit-ir` print to standard output without it |
+| `-I <dir>` | search `<dir>` for `#include`, in order, before cmit's own headers |
+| `-D <name>[=<value>]`, `-U <name>` | define (to 1 when no value is given) or undefine, in order |
+| `-L <dir>`, `-l <name>` | passed to the linker in place |
+| `--target <name>` | `aarch64-darwin`, the one target (`--version` lists them) |
+| `--version`, `--help` | print and exit 0 |
+
+An operand may be joined to its flag (`-oout`, `-DN=1`, `-Iinc`). Two of `-c`, `-S`, `-E`,
+`--emit-ir` together, `-o` twice, `-o` with several inputs and a per-input product, a link input with
+a product that links nothing, an unknown option, a missing operand, a missing file, a directory and an
+input that is not `.c`, `.o` or `.a` are each refused as `cmit: error: <why>` (D189). A compile
+diagnostic is one line, `file:line:col: error: message`. The exit status is 0, 1 for a refusal or a
+compile error, or the linker's own status, its messages passed through.
+
+### Headers
+
+`#include <stdio.h>` reads **cmit's own headers**, compiled into the binary and found under the
+directory `<cmit>` after every `-I` (D187): `stddef.h`, `stdbool.h`, `stdint.h`, `limits.h`, `stdio.h`,
+`stdlib.h` and `string.h`, written for libSystem on arm64; the tests link every function they declare.
+The SDK's own headers are not read: they need clang's extensions (`__attribute__`, `__asm` labels,
+nullability, `__has_include`) and its predefined architecture macros. Not there yet: `stdarg.h` and the
+`v…printf` family (variadic definitions are not lowered), `math.h`, `float.h` and the `double`
+functions of `stdlib.h` (floating point is not lowered), and `ctype.h`, `errno.h`, `assert.h`,
+`time.h`, `signal.h`, `setjmp.h`, `locale.h`, `wchar.h`, `iso646.h`.
+
 ## Where lowering sits
 
 ```

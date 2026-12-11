@@ -2697,3 +2697,97 @@ hand-written Mach-O reader as the only check*: it would share the writer's misun
 tools are the oracle (`obj`'s own reader pins the layout, Apple's confirms it).
 **Revisit when:** a second target runs natively or under an emulator; the driver's link step then
 follows the target's os.
+
+## D186. The `cmit` command: a binary of `driver`, choosing its target through one `Backend` seam
+*2026-12-11 · `cmit.md` § The `cmit` command; D129*
+
+**Decision:** the command is `driver/bin/cmit.sysl`, a binary of the `driver` package whose whole body is
+`exit(cmit_main(args))`; everything it does is `driver.cmit_main`. The dynamic seam of D129 (3) is built
+now: `trait Backend` in `backend` (`id`, `object`, `machine_text`), implemented by `a64.A64Darwin`, and
+`TargetId` as data (`Arch`, `Os`, `Abi` enums). The driver's `registered()` is the explicit list of
+targets, each a backend with cmit's `Target` and the headers for it; the first is the default.
+`--target <name>` is matched by comparing the typed text with each listed id's `name()`
+(`aarch64-darwin`); nothing parses a target string, and any other text is refused naming the list.
+**Alternatives:** *A workspace member of its own (`cmitc/`)* — one more manifest for a three-line
+program, while `driver` already owns `os` and the link. *A triple (`arm64-apple-macosx11.0`) parsed into
+parts* (clang's `-target`) — a parser, its aliases and its normalisation are where clang's driver
+grows its bugs, and a misspelling becomes a guess. *The registry in `backend`* — it would import every
+target, which D129 forbids.
+**Why:** the seam is where D129 put it, and a second target is one more `push` in `registered()`. A name
+compared against a list cannot be half-understood: it is a target, or the refusal says which ones are.
+
+## D187. cmit carries its own hosted headers, compiled into the binary
+*2026-12-11 · `cmit.md` § Headers*
+
+**Decision:** `#include <stdio.h>` reads cmit's own headers, held in `cmit/headers.sysl` and served
+from a directory named `<cmit>` that no file system has, searched after every `-I`. They are written
+in plain C for the libSystem ABI on arm64: `stddef.h`, `stdbool.h`, `stdint.h`, `limits.h`, `stdio.h`,
+`stdlib.h`, `string.h`. `FILE` is incomplete; `stdin`/`stdout`/`stderr` are libSystem's `__stdinp`,
+`__stdoutp`, `__stderrp`; constants are the SDK's values. A driver test takes the address of every
+function they declare and links it against libSystem, so a declaration of a name the library does not
+export fails the suite. The SDK's headers were probed: `cmit -E -I $(xcrun --show-sdk-path)/usr/include`
+on `#include <stdio.h>` stops in `sys/cdefs.h` on `#warning` and on `#error Unsupported architecture`
+(it wants `__arm64__`, `__GNUC__` and friends), before the parser would meet `__attribute__`, `__asm`
+labels, nullability qualifiers and `__builtin_va_list`.
+**Alternatives:** *Read the SDK, defining the extensions away* (`#define __attribute__(x)`,
+`#define __asm(x)`) — it silently drops the `__asm` symbol renames and availability, so a program would
+link against a symbol its declaration does not name; and every SDK update can add a construct.
+*Grow the clang dialect in cmit* — the right long-term reading of the SDK, and a large front-end piece
+of its own. *Headers on disk beside the binary* (clang's resource directory) — they can go missing or
+belong to another version; inside the binary they cannot.
+**Why:** a program using the standard library works today, with declarations whose every name is
+checked against the library it links. The SDK route stays open: when cmit reads clang's dialect,
+`<cmit>` keeps the freestanding headers (as clang keeps its own) and the hosted ones come from the SDK.
+**Revisit when:** cmit reads `__attribute__`, `__asm` labels and `__has_include`, or a program needs a
+header these do not cover (`stdarg.h` waits for `va_list` in lowering; `math.h`, `float.h` for floats).
+
+## D188. `-S` prints final MIR, not assembler source
+*2026-12-11 · `cmit.md` § The `cmit` command*
+
+**Decision:** `-S` prints each input's final A64 MIR (`mir 1 aarch64 final`: registers allocated,
+frames laid out, each instruction with its C line and column) — the text the encoder reads, which
+`a64.final_text` makes and `Backend.machine_text` answers. It is not assembler source and the help says
+so; the object comes from EMIT's own encoder, never from an assembler.
+**Alternatives:** *Apple `as` syntax* — a second printer of everything the encoder knows (directives,
+relocation operators, data), whose only reader would be a tool EMIT does not use. *Leave `-S` out* —
+the final code is what a user asking for `-S` wants to read.
+**Why:** it shows exactly the code that is encoded, with its source places, with no second
+representation to keep in step.
+**Revisit when:** someone needs to assemble EMIT's output with another toolchain.
+
+## D189. The command line: one product, text to standard output, refusals instead of guesses
+*2026-12-11 · `cmit.md` § The `cmit` command*
+
+**Decision:** (1) **A run makes one kind of product**: an executable (the default), or one per C input
+of `-c` (object), `-S` (final MIR), `-E` (tokens) or `--emit-ir` (IR). Two of those flags together are
+refused (`'-c' and '-S' ask for different outputs; give one`); the same one twice is one. (2) **A text
+product goes to standard output unless `-o` names a file; an object goes to a file** (`<name>.o` in the
+current directory, `-o` with one input), an executable to `a.out` or `-o`. (3) **`-o` with several
+inputs and a per-input product is refused**, and so is `-o` twice. (4) **Link inputs keep their order**:
+`.o`, `.a`, `-l` and `-L` go to the linker where they stood, each C input's object in its place; given
+with a product that links nothing, each is refused rather than ignored. (5) An input that is not `.c`,
+`.o` or `.a`, a missing file and a directory are refused before anything is compiled. (6) Every input is
+compiled and every error reported before the link is skipped. (7) **Diagnostics are one line each**,
+`file:line:col: severity: message` at the place `#line` presumes; the driver's own are `cmit: error:
+…`. (8) **The exit status is 0, 1 for a refusal or a compile error, or the linker's own status**, with
+the linker's standard error passed through unchanged. (9) `-D name[=value]` and `-U name` become
+`#define`/`#undef` lines of `<command line>`, in order; each operand flag takes its operand joined or
+as the next argument.
+**Alternatives:** gcc's and clang's drivers take the last of `-c`/`-S`/`-E`, write `-S` to a file but
+`-E` to standard output, ignore `-l` under `-c` with a warning, and warn of an unused `.o` — each a
+guess the user learns of late or never.
+**Why:** a command line either means one thing or is refused saying why; one rule for where text goes.
+
+## D190. The command's tests fork a process that runs `cmit_main`
+*2026-12-11 · `cmit.md` § The `cmit` command*
+
+**Decision:** each test forks (`sysl.process.fork`); the child moves to the test's own directory,
+points descriptors 1 and 2 at two files (`dup2`), runs `cmit_main` — the whole of `bin/cmit.sysl` — and
+ends with `exit_now` of its status. The parent asserts the status and both streams exactly, then runs
+what was built.
+**Alternatives:** *Run `driver/cmit` as built by `sysl build`* — `sysl test` does not build it, so a
+test would run a stale binary or start a nested build of the tree under test. *Call `cmit_main`
+in the test's own process* — the status, the streams and the current directory would be the test
+runner's.
+**Why:** a real process with real descriptors, exit status and directory, running the code the binary
+runs, with no build inside a test.

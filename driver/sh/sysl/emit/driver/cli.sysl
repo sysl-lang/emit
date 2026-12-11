@@ -1,0 +1,445 @@
+module sh.sysl.emit.driver
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{exists, is_dir, read_bytes, write_bytes, write_text, temp_dir, remove_dir_all}
+import sysl.text.{from_utf8_lossy, str_builder}
+import sh.sysl.parsing.{Report, SourceSet}
+import sh.sysl.emit.ir.{Module, print_module}
+import sh.sysl.emit.backend.{Backend}
+import sh.sysl.emit.a64.{A64Darwin}
+import sh.sysl.emit.cmit.{FileReader, MemoryFiles, Target, Kind, Token, LowerOptions, Lowered, darwin_arm64, darwin_headers,
+                          include_dir, preprocess, check_file, lower}
+
+// `cmit`, the command-line C compiler (D186–D190): C source in, a native executable, an object, or one
+// of the texts the stages between make, out. `bin/cmit.sysl` is this module's `cmit_main` and nothing
+// else, so the tests run exactly what the executable runs.
+
+val cmit_version = "0.1.0"
+
+// What a run makes: an executable, or each input's object, final machine code, preprocessed tokens or
+// IR. Every product but the executable is made one per input.
+enum Stop
+    Link
+    Object
+    Machine
+    Tokens
+    Ir
+end Stop
+
+// One input, in the place the command line gave it.
+enum Item
+    // A C source file, compiled.
+    CSource(path: string)
+    // What the linker takes as it was written: an object, an archive, `-l<name>` or `-L<dir>`.
+    Linked(arg: string)
+end Item
+
+// What a command line asks for.
+struct Options
+    stop: Stop
+    // The flag that chose `stop`, or "" for a link.
+    stop_flag: string
+    out: Option[string]
+    items: Buf[Item]
+    dirs: Buf[string]
+    // The `-D` and `-U` lines, in order, read as the file `<command line>`.
+    defines: string
+    // `--target`'s name; none for the first registered target.
+    target: Option[string]
+    help: bool
+    version: bool
+end Options
+
+// A target the driver can compile for, with what cmit reads for it (D129 (3), D186).
+struct Registered
+    backend: &Backend
+    c: Target
+    headers: MemoryFiles
+
+// The targets this driver links: an explicit list, the first the default.
+registered() -> Buf[Registered]
+    var r: Buf[Registered] = buf()
+
+    r.push(Registered(A64Darwin(), darwin_arm64(), darwin_headers()))
+    r
+end registered
+
+// The names of every registered target, comma-separated.
+private target_names(r: Buf[Registered]) -> string
+    var b = str_builder()
+
+    for i in 0..<r.len()
+        if i > 0 then b.push(", ")
+
+        b.push(r[i].backend.id().name())
+
+    b.finish()
+end target_names
+
+val help_text = raw"""
+    usage: cmit [options] <file>...
+
+    Compiles C to a native executable, linking with the system's linker.
+
+    inputs:
+      <file>.c            C source, compiled
+      <file>.o, <file>.a  an object or archive, linked as given
+
+    what to make (one of them; a link when none is given):
+      -c                  an object for each C input (<name>.o, or -o)
+      -S                  EMIT's final machine code (MIR text) for each C input
+      -E                  the preprocessed tokens of each C input
+      --emit-ir           the EMIT IR of each C input
+      -o <file>           the output's name (a.out for a link); text goes to standard output without it
+
+    preprocessing:
+      -I <dir>            search <dir> for #include files, before cmit's own headers
+      -D <name>[=<value>] define a macro (to 1 when no value is given)
+      -U <name>           undefine a macro
+
+    linking:
+      -L <dir>            search <dir> for -l libraries
+      -l <name>           link the library <name>
+
+      --target <name>     the target to compile for (the default is the first of --version's list)
+      --version           the version and the targets
+      --help              this text
+    """
+
+// The file name `path` ends with.
+private base_name(path: string) -> string
+    val b = path.bytes
+    var i = b.len
+
+    while i > 0 && b[i - 1] != u8('/')
+        i -= 1
+
+    from_utf8_lossy(b[i..<b.len])
+end base_name
+
+// `path`'s name with its extension, if any, replaced by `ext`.
+private with_ext(path: string, ext: string) -> string
+    val name = base_name(path).bytes
+    var i = name.len
+
+    while i > 0 && name[i - 1] != u8('.')
+        i -= 1
+
+    if i == 0 then from_utf8_lossy(name) + ext else from_utf8_lossy(name[0..<i - 1]) + ext
+end with_ext
+
+// Which of the flags that choose a product `a` is, if any.
+private stop_of(a: string) -> Option[Stop] = a match
+    "-c" -> Some(Object)
+    "-S" -> Some(Machine)
+    "-E" -> Some(Tokens)
+    "--emit-ir" -> Some(Ir)
+    _ -> None
+
+// The flags that take an operand, and what each operand is.
+private operand_of(flag: string) -> Option[string] = flag match
+    "-o" -> Some("a file name")
+    "-I" -> Some("a directory")
+    "-D" -> Some("a macro name")
+    "-U" -> Some("a macro name")
+    "-L" -> Some("a directory")
+    "-l" -> Some("a library name")
+    "--target" -> Some("a target name")
+    _ -> None
+
+// The command line `args` (the program's name not among them) read, or the refusal's message.
+parse_args(args: []const string) -> Result[Options, string]
+    var o = Options(Link, "", None, buf(), buf(), "", None, false, false)
+    var defines = str_builder()
+    var i = 0
+
+    while i < args.len
+        val a = args[i]
+
+        i += 1
+
+        stop_of(a) match
+            Some(s) ->
+                if o.stop_flag != "" && o.stop_flag != a then
+                    return Err(s"'${o.stop_flag}' and '${a}' ask for different outputs; give one")
+
+                o.stop = s
+                o.stop_flag = a
+                continue
+            None -> ()
+
+        if a == "--help" then
+            o.help = true
+            continue
+
+        if a == "--version" then
+            o.version = true
+            continue
+
+        if a.starts_with("--target=") then
+            o.target = Some(from_utf8_lossy(a.bytes[9..<a.bytes.len]))
+            continue
+
+        // A flag with its operand, the next argument or joined to it (`-o out`, `-oout`).
+        var flag = ""
+        var value = ""
+
+        if a == "--target" || (a.bytes.len == 2 && operand_of(a).is_some()) then
+            if i >= args.len then return Err(s"'${a}' needs ${operand_of(a).unwrap()}")
+
+            flag = a
+            value = args[i]
+            i += 1
+        else if a.bytes.len > 2 && a.bytes[0] == u8('-') && a.bytes[1] != u8('-') && operand_of(from_utf8_lossy(a.bytes[0..<2])).is_some() then
+            flag = from_utf8_lossy(a.bytes[0..<2])
+            value = from_utf8_lossy(a.bytes[2..<a.bytes.len])
+
+        if flag != "" then
+            flag match
+                "-o" ->
+                    if o.out.is_some() then return Err("'-o' is given twice")
+
+                    o.out = Some(value)
+                "-I" -> o.dirs.push(value)
+                "-D" ->
+                    value.index_of_byte(u8('=')) match
+                        Some(k) ->
+                            if k == 0 then return Err(s"'-D${value}' names no macro")
+
+                            defines.push(s"#define ${from_utf8_lossy(value.bytes[0..<k])} ${from_utf8_lossy(value.bytes[k + 1..<value.bytes.len])}\n")
+                        None -> defines.push(s"#define ${value} 1\n")
+                "-U" -> defines.push(s"#undef ${value}\n")
+                "-L" -> o.items.push(Linked("-L" + value))
+                "-l" -> o.items.push(Linked("-l" + value))
+                _ -> o.target = Some(value)
+            continue
+
+        if a.starts_with("-") && a != "-" then return Err(s"unknown option '${a}'; 'cmit --help' lists the options")
+
+        if a.ends_with(".c") then
+            o.items.push(CSource(a))
+        else if a.ends_with(".o") || a.ends_with(".a") then
+            o.items.push(Linked(a))
+        else
+            return Err(s"'${a}' is neither C source (.c) nor something to link (.o, .a)")
+
+    o.defines = defines.finish()
+    Ok(o)
+end parse_args
+
+// What `cmit` does with `args`, the program's name not among them: it writes to standard output and
+// standard error, and answers the exit status — 0, 1 for a refusal or a compile error, or the linker's
+// own status when the link fails.
+cmit_main(args: []const string) -> int
+    val o = parse_args(args) match
+        Ok(v) -> v
+        Err(e) -> return fail(e)
+
+    if o.help then
+        prints(help_text)
+        return 0
+
+    val targets = registered()
+
+    if o.version then
+        prints(s"cmit ${cmit_version} (EMIT)\ntargets: ${target_names(targets)}\n")
+        return 0
+
+    var chosen = 0
+
+    o.target match
+        Some(want) ->
+            var found = false
+
+            for k in 0..<targets.len()
+                if targets[k].backend.id().name() == want then
+                    chosen = k
+                    found = true
+
+            if !found then return fail(s"no target '${want}'; the targets are: ${target_names(targets)}")
+        None -> ()
+
+    var sources = 0
+    var inputs = 0
+
+    for it in o.items
+        it match
+            CSource(p) ->
+                sources += 1
+                inputs += 1
+                if !readable(p) then return fail(unreadable(p))
+            Linked(a) ->
+                if !a.starts_with("-") then
+                    inputs += 1
+                    if !readable(a) then return fail(unreadable(a))
+
+                if o.stop != Link then
+                    return fail(s"'${a}' is for the link, and '${o.stop_flag}' links nothing")
+
+    if inputs == 0 then return fail("no input files")
+
+    if o.stop != Link && sources > 1 && o.out.is_some() then
+        return fail(s"'-o' names one file, but '${o.stop_flag}' makes one for each of the ${sources} inputs")
+
+    run(o, targets[chosen])
+end cmit_main
+
+// `cmit: error: <message>` on standard error; the status a refusal exits with.
+private fail(message: string) -> int
+    eprints(s"cmit: error: ${message}\n")
+    1
+
+private readable(path: string) -> bool = exists(path) && !is_dir(path)
+
+private unreadable(path: string) -> string = if is_dir(path) then s"'${path}' is a directory, not a file" else s"cannot read '${path}': no such file"
+
+// Files from the disk, and cmit's own headers under `include_dir`.
+struct CliReader
+    headers: MemoryFiles
+
+impl FileReader for CliReader
+    read(self, path: string) -> Option[string]
+        if path.starts_with(include_dir + "/") then return self.headers.read(path)
+
+        if is_dir(path) then return None
+
+        read_bytes(path) match
+            Ok(b) -> Some(from_utf8_lossy(b))
+            Err(_) -> None
+    end read
+
+// Each diagnostic of `r` as `file:line:col: severity: message`, one a line, at the place `#line` presumes.
+diagnostic_lines(r: Report, set: SourceSet) -> string
+    var b = str_builder()
+
+    for i in 0..<r.len()
+        val d = r.at(i)
+        val at = set.presumed(d.span.start) match
+            Some(p) -> s"${p.name}:${p.line}:${p.col}"
+            None -> "cmit"
+
+        b.push(s"${at}: ${d.severity}: ${d.message}\n")
+
+    b.finish()
+end diagnostic_lines
+
+// Tokens as `-E` writes them: a line break where a source line began, a space where white space was.
+private token_text(pre_tokens: Buf[Token]) -> string
+    var b = str_builder()
+    var first = true
+
+    for t in pre_tokens
+        if t.kind == Kind.End then break
+
+        if !first then
+            if t.bol then b.push("\n") else if t.space then b.push(" ")
+
+        b.push(t.text)
+        first = false
+
+    if !first then b.push("\n")
+
+    b.finish()
+end token_text
+
+// A text product: to standard output, or to the file `-o` names.
+private emit_text(o: Options, text: string) -> bool
+    o.out match
+        Some(p) ->
+            write_text(p, text) match
+                Ok(_) -> true
+                Err(e) ->
+                    fail(s"cannot write '${p}': ${e}")
+                    false
+        None ->
+            prints(text)
+            true
+
+// The run itself, once the command line is known to be whole.
+private run(o: Options, t: Registered) -> int
+    var r = CliReader(t.headers)
+    var dirs: Buf[string] = buf()
+
+    for d in o.dirs
+        dirs.push(d)
+
+    dirs.push(include_dir)
+
+    var dir = ""
+
+    if o.stop == Link then
+        temp_dir("cmit-") match
+            Ok(d) -> dir = d
+            Err(e) -> return fail(s"cannot make a directory for the objects: ${e}")
+
+    var failed = false
+    var link_items: Buf[string] = buf()
+    var used: Buf[string] = buf()
+    var n = 0
+
+    for it in o.items
+        it match
+            Linked(a) -> link_items.push(a)
+            CSource(p) ->
+                n += 1
+
+                if o.stop == Tokens then
+                    val pre = preprocess(&r, p, dirs, o.defines, t.c)
+
+                    eprints(diagnostic_lines(pre.report, pre.sources.set))
+
+                    if pre.report.has_errors() then failed = true else if !emit_text(o, token_text(pre.tokens)) then return 1
+
+                    continue
+
+                val l = lower(check_file(&r, p, dirs, o.defines, t.c), LowerOptions())
+
+                eprints(diagnostic_lines(l.report, l.checked.parsed.sources.set))
+
+                if !l.ok() then
+                    failed = true
+                    continue
+
+                o.stop match
+                    Ir -> if !emit_text(o, print_module(l.m)) then return 1
+                    Machine ->
+                        t.backend.machine_text(l.m) match
+                            Ok(text) -> if !emit_text(o, text) then return 1
+                            Err(e) ->
+                                eprints(s"${p}: error: ${e}\n")
+                                failed = true
+                    _ ->
+                        // A link's objects are named as `-c` would name them, so the linker's messages name
+                        // the user's files; a second input of one name gets its number before it.
+                        var name = with_ext(p, ".o")
+
+                        if used.contains(name) then name = s"${n}-${name}"
+
+                        used.push(name)
+
+                        val path = if o.stop == Object then o.out.unwrap_or(name) else s"${dir}/${name}"
+
+                        t.backend.object(l.m) match
+                            Ok(bytes) ->
+                                write_bytes(path, bytes.view()) match
+                                    Ok(_) -> link_items.push(path)
+                                    Err(e) ->
+                                        fail(s"cannot write '${path}': ${e}")
+                                        failed = true
+                            Err(e) ->
+                                eprints(s"${p}: error: ${e}\n")
+                                failed = true
+
+    var code = if failed then 1 else 0
+
+    if o.stop == Link && !failed then
+        run_linker(link_items.view(), o.out.unwrap_or("a.out")) match
+            Ok(l) -> eprints(l.said)
+            Err(f) ->
+                eprints(f.said)
+                code = f.code
+
+    if dir != "" then remove_dir_all(dir).unwrap()
+
+    code
+end run
