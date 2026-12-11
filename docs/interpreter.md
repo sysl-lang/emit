@@ -114,6 +114,16 @@ An undefined-behaviour report for memory names the operation's role, the allocat
 An `extern` global has an address but no bytes, so reading or writing one is an error, not an
 outcome.
 
+**Decided (Claude, 2026-12-10, D113):** a global of a layout is one allocation of its layout's size, at
+the stricter of the layout's alignment and the global's own. Every byte starts as zero (`ir.md §
+Functions, globals and attributes`: a byte no piece names is zero, so `{}` is all zeros), not poison,
+and each piece is then written: a byte string's bytes at its offset, a constant over its store size
+(⌈N/8⌉ bytes, little-endian, an `i13` as two bytes with the bits above 13 zero), a float as its bit
+pattern, a pointer constant as pointer fragments with the provenance of its target, which may be a
+global defined later or a function. A poison constant leaves its bytes poison. A constant layout
+global is read-only as any constant global is; an `extern` one, with no pieces, has no bytes. A
+piece of a type not interpreted yet (a vector) ends the run as an error naming the global.
+
 ## Undefined behaviour and traps
 
 The run ends with one of: the function's results, a **trap** (with its location and kind), or an

@@ -1650,3 +1650,17 @@ functions. Calls through unprototyped declarations are lowered (cmit.md), throug
 from the promoted arguments and the function's address.
 **Alternatives:** *Lowering a placeholder silently* — a module that verifies but means something else.
 **Why:** the thin slice needs none of them, and each refusal is a test that turns into a feature.
+
+## D113. How the interpreter lays out a global of a layout
+*2026-12-10 · `interpreter.md` § Memory; `interp/…/machine.sysl`*
+
+**Decision:** a global of a layout is one allocation of its layout's size at the stricter of the
+layout's and the global's own alignment. Its bytes start as zero, not poison; each piece is then
+written (byte strings as they are, constants little-endian over ⌈N/8⌉ bytes, floats as bit patterns,
+pointers as fragments with their target's provenance, poison as poison bytes). An `extern` layout
+global has no bytes. A piece of a type not interpreted yet is a run error naming the global.
+**Alternatives:** *Poison for uncovered bytes* — contradicts `ir.md`, which says every byte no piece
+names is zero, and C's rule for a static object. *Only the global's own alignment* — a global declared
+with less alignment than its layout would make a layout's own access misaligned.
+**Why:** the interpreter must agree with the zeros compiled code finds in `.data`/`.bss`; the
+stricter alignment keeps every access the layout allows well aligned.
