@@ -1233,3 +1233,16 @@ struct { int x; };` silently, keeping the alignment of 4.
 bytes are still the anonymous member's, and §6.7.5p4 constrains every member being declared. b8cc's
 C2 already refuses the write. Clang's silence is a gap in its checks, not a layout rule: it lays the
 records out the same way.
+
+## D89. `wchar_t` is `int` on Darwin, so `_Generic` cannot tell them apart
+*2026-12-10 · `c17.md` § 2.1, row 2*
+
+**Decision:** § 2.1 row 2 no longer lists `wchar_t` against `int` among the distinct types a
+selection must keep apart. On Darwin arm64 `wchar_t` is a typedef of `int` (`__WCHAR_TYPE__` is
+`int`), so `_Generic(1, int: 1, __WCHAR_TYPE__: 2)` is refused for compatible types, and `L'a'`
+chooses an `int` association. The distinct pairs that are tested are `long` against `long long`,
+`unsigned long` against `unsigned long long`, `double` against `long double`, and `char` against
+`signed char` and `unsigned char`.
+**Alternatives:** *a distinct `wchar_t` type*, which is C++'s, not C's.
+**Why:** C defines `wchar_t` as a typedef of an integer type (§7.19p2), and clang gives these
+answers on this machine.
