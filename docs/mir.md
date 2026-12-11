@@ -62,7 +62,7 @@ same walk. The printer and the parser are still the IR's own; they are split whe
 is built.
 
 **Decided (user, 2026-12-10):** one shared skeleton for the IR and MIR. **Decided (Claude,
-2026-12-10, D4):** a level is a type parameter of it. **Decided (Claude, 2026-12-10, D52, D53):**
+2026-12-10, D4):** a level is a type parameter of it. **Decided (Claude, 2026-12-10, D75, D76):**
 the level trait's members, level-independent IDs, and how far the shared frameworks go. **Decided
 (Claude, 2026-12-10, D25):** this pipeline, and one MIR level per target for every stage.
 

@@ -111,6 +111,12 @@ interpreter, with exactly the IR's semantics: enough of libc for the C corpus (`
 `strlen` and the string functions, `exit`, `abort`), each checking its own preconditions as UB. A
 call to an unknown function is an error naming it.
 
+The `__atomic_*` ABI is among the host functions (`ir.md § Atomics`, D71). That covers the generic
+functions (`__atomic_load(n, p, ret, order)`, `__atomic_store`, `__atomic_exchange`,
+`__atomic_compare_exchange`) and the sized ones that a wide atomic lowers to. Each call is one
+indivisible `sync` step with its ordering, so race checking treats it as an atomic access of its
+`n` bytes.
+
 Once cmit lowers the corpus, the host functions shrink to a **small host interface** — write and read
 a stream, exit, allocate and free (an allocation's identity is interpreter state), the clock — and
 everything above it (`string.h`, `memcmp`, the `printf` family's formatting) becomes an **IR libc**:

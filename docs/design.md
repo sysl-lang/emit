@@ -153,7 +153,7 @@ open dialects.
 the verifier rules: the IR is `Func[IrLevel]`, AArch64's MIR `Func[A64]`. The IR and each target's
 MIR are then separated statically, code over the skeleton is monomorphised with no dispatch, and each
 target owns its operation type. It is not a variant of one operation enum. The trait's members and
-how far the shared frameworks go are D52 and D53 (`mir.md § Overview`).
+how far the shared frameworks go are D75 and D76 (`mir.md § Overview`).
 
 **Decided (Claude, 2026-12-10, D5):** graph regions arrive with the first e-graph work, not before.
 
@@ -197,7 +197,7 @@ the tools around them.
 
 | member | what it is |
 |---|---|
-| `cmit/` | the C99 front end (copied from Bitty8's `cc`), to grow a lowering into EMIT's IR |
+| `cmit/` | the C front end (copied from Bitty8's `cc`), aiming for C17, to grow a lowering into EMIT's IR |
 | *core members, to be named once the IR spec settles* | IR, verifier, interpreter, passes, MIR, targets, object writers |
 
 The specification is in `docs/`:
@@ -209,6 +209,7 @@ The specification is in `docs/`:
 | [`mir.md`](mir.md) | MIR and the back-end pipeline: legalisation, selection, allocation, frame, encoding |
 | [`aarch64.md`](aarch64.md) | the first target: Darwin AAPCS64, selection, frame, Mach-O |
 | [`cmit.md`](cmit.md) | lowering C to the IR |
+| [`c17.md`](c17.md) | cmit's C17 plan: every C11/C17 change, its design on EMIT, and the parts |
 | [`interpreter.md`](interpreter.md) | the reference interpreter, and what a comparison checks |
 | [`decisions.md`](decisions.md) | the log of Claude's design decisions, `D<n>`, for the user's review |
 

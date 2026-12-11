@@ -1,8 +1,9 @@
 # cmit — lowering C to EMIT IR
 
-cmit is EMIT's C99 front end. Its preprocessor, parser and checker came from Bitty8's `cc`; this
-page describes the part it does not have yet: **lowering** a checked translation unit to an EMIT IR
-module ([`ir.md`](ir.md)).
+cmit is EMIT's C front end, and it aims for **C17** (user, 2026-12-10). Its preprocessor, parser
+and checker came from Bitty8's `cc` and read C99 today. [`c17.md`](c17.md) inventories what C11 and
+C17 add, designs each addition for EMIT, and orders the work. This page describes the part cmit
+does not have yet: **lowering** a checked translation unit to an EMIT IR module ([`ir.md`](ir.md)).
 
 **Decided (Claude, 2026-12-10, D46):** the lowering described on this page, with the bit-field rule
 below (D13); the reasons are in the decision log, [`decisions.md`](decisions.md).
