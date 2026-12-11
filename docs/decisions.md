@@ -1664,3 +1664,54 @@ names is zero, and C's rule for a static object. *Only the global's own alignmen
 with less alignment than its layout would make a layout's own access misaligned.
 **Why:** the interpreter must agree with the zeros compiled code finds in `.data`/`.bss`; the
 stricter alignment keeps every access the layout allows well aligned.
+
+## D114. `u`, `U` and `u8` lower as constant arrays of their element size; `L` stays refused
+*2026-12-10 · `c17.md` § 3.5; `cmit/…/lower_init.sysl`*
+
+**Decision:** a `u8"…"` string is a constant internal global of `array N x i8`, a `u"…"` one of
+`array N x i16` aligned 2 and a `U"…"` one of `array N x i32` aligned 4, each with its terminating zero
+element; the element type is the target's `char16_t`/`char32_t`. Two literals are one global when
+their element size and bytes are the same. `L"…"` is still refused ("a wide string literal"): its
+units are 16-bit while Darwin's `wchar_t` is 32 bits wide, so the two disagree until `wchar_t`'s own
+encoding is decided.
+**Alternatives:** *Refuse all new kinds* — the layout and pieces machinery already carries them, so a
+refusal would be a feature left out for nothing. *Make `L` follow the target's `wchar_t`* — a change to
+the wide-string token's encoding, outside this part.
+**Why:** the lowering costs a few lines and every new kind is checked in the interpreter.
+
+## D115. Annex D by edition, and a UCN in a literal may name printable ASCII
+*2026-12-10 · `c17.md` row 13; `cmit/…/annex_d.sysl`, `literals.sysl`*
+
+**Decision:** an identifier's characters follow the edition: C99 its own Annex D table (digits may not
+begin one), C11 and C17 their D.1 ranges, the planes 1 to 14 each but their last two code points, and
+D.2's combining ranges (U+0300–036F, U+1DC0–1DFF, U+20D0–20FF, U+FE20–FE2F) as characters that may not
+begin one. The lexer reads the edition. cmit does not take the characters clang treats as white space
+inside an identifier (U+1680, U+180E, U+2000–200A, U+2028–2029, U+202F, U+205F, U+3000): they are
+refused as not allowed. In a character constant or string literal a universal character name may name
+printable ASCII (`A`), as clang accepts it; control characters, surrogates and values past
+U+10FFFF stay refused. In an identifier a UCN below U+00A0 is still refused.
+**Alternatives:** *Treat those characters as white space* — an extension no program needs and which
+makes `int  ;` mean nothing. *Keep refusing ASCII UCNs in literals* — clang's behaviour and C's
+use of `A` in a string make it the one more programs hit.
+**Why:** C11 changed the table, so a lexer with one table is wrong for one edition; the refusals stay
+exact.
+
+## D116. `__STDC_UTF_16__` and `__STDC_UTF_32__` are predefined and protected in every edition
+*2026-12-10 · `c17.md` row 12; `cmit/…/target.sysl`, `pp.sysl`*
+
+**Decision:** both are 1 in every edition, as clang defines them even under `-std=c99`; a program may
+neither define nor undefine them in any edition (they join `__STDC__` and `__STDC_VERSION__`, not the
+C11 conditional-feature macros that C99 programs may define). `__CHAR16_TYPE__` and `__CHAR32_TYPE__` name
+the target's types.
+**Alternatives:** *Define them from C11 on only* — clang's output differs under `-std=c99`.
+**Why:** a predefined macro that a program can redefine breaks the guarantee they state.
+
+## D117. Different prefixes in a concatenation are refused at the second prefix, each piece read as the joined one
+*2026-12-10 · `c17.md` row 10; `cmit/…/ctoken.sysl`*
+
+**Decision:** adjacent strings join under the first prefix any has (`u8` and no prefix join as plain);
+a literal with another prefix is refused with clang's "unsupported non-standard concatenation of
+string literals", at that literal, and the rest is read under the first. An unprefixed literal joined to
+a `u` or `U` one is read with that prefix, so its `\x` escapes are checked against the element's range.
+**Alternatives:** *Accept `L` with `u8`* as C11's implementation-defined case — clang refuses.
+**Why:** the oracle's behaviour is the one a user compares against.
