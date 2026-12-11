@@ -1,0 +1,110 @@
+module sh.sysl.emit.legal
+@tests
+
+// Memory (`convert.sysl`): a load or store of a width no single access moves becomes the table's
+// accesses, least significant first; a pointer offset, an address, a length and a fill byte are
+// extended or cut to the width their operation takes. Each program is legalised and run against the
+// original (`tests_diff.sysl`).
+
+// `@main(%a)` storing `%a` of type `ty` into a slot of 48 bytes at offset `off` with alignment
+// `align`, and loading it back.
+private round_trip(ty: string, align: u32, off: u32) -> string =
+    s"emit 1\nfunc @main(%a: ${ty}) -> ${ty} {\n    slot $$s : 48 align 16\n    %s = addr $$s\n    %p = ptr.add %s, i64 ${off}\n    store %a, %p, align ${align}\n    %x = load ${ty}, %p, align ${align}\n    ret %x\n}\n"
+
+// Every width round-trips through memory, unaligned and aligned, poison included.
+@test
+every_width_round_trips_through_memory()
+    val widths: [12]u32 = [1, 8, 13, 16, 24, 32, 40, 64, 65, 100, 128, 256]
+
+    for w in widths
+        val ty = s"i${w}"
+
+        for (align, off) in [(u32(1), u32(3)), (16, 0)]
+            val got = sweep(round_trip(ty, align, off), edges(w), 1)
+
+            assert_eq(s"${ty} align ${align}: ${got}", s"${ty} align ${align}: ${if w == 1 then "2/1/0/0" else if w > 128 then "14/1/0/0" else if w > 64 then "12/1/0/0" else "9/1/0/0"}")
+
+// The bits a store writes above the width are zero, so an `i13` read back as `i16` is the narrow value
+// zero-extended, whatever stray bits the register held (`ir.md § Memory`).
+@test
+a_narrow_store_writes_zero_above_the_width()
+    val text = s"emit 1\nfunc @main(%a: i13) -> i16 {\n    slot $$s : 2 align 2\n    %s = addr $$s\n    %w = add.wrap %a, i13 0\n    store %w, %s, align 2\n    %x = load i16, %s, align 2\n    ret %x\n}\n"
+
+    check_diff(text, [("-1", "ret i16 8191"), ("4096", "ret i16 4096")])
+
+    val big = s"emit 1\nfunc @main(%a: i65) -> i128 {\n    slot $$s : 16 align 16\n    %s = addr $$s\n    fill %s, i8 -1, i64 16, align 16\n    store %a, %s, align 16\n    %x = load i128, %s, align 16\n    ret %x\n}\n"
+
+    check_diff(big, [("-1", "ret i128 0xffffffffffffff01ffffffffffffffff"), ("0", "ret i128 0xffffffffffffff000000000000000000")])
+
+// The pieces an `i24` takes: an `i16` then an `i8`, each at its own offset and alignment.
+@test
+a_load_and_a_store_use_the_table_s_pieces()
+    val text = legalised(round_trip("i24", 4, 0))
+
+    assert(text.contains("load i16, %p, align 4"))
+    assert(text.contains("load i8, "))
+    assert(text.contains("store "))
+    assert(!text.contains("i24"))
+
+// An access whose bytes leave the allocation is undefined in the original, so anything is allowed;
+// the legalised run is checked to refine it, and an in-bounds one to agree.
+@test
+an_access_out_of_its_allocation_stays_undefined()
+    val text = s"emit 1\nfunc @main(%a: i24) -> i24 {\n    slot $$s : 3 align 4\n    %s = addr $$s\n    %p = ptr.add %s, i64 1\n    store %a, %p, align 1  #6:5\n    ret %a\n}\n"
+
+    check_diff(text, [("1", "UB 1 (out-of-provenance or dead access) at 6:5 in @main: store: 3 bytes at offset 1 leave $s in @main, which has 3")])
+
+// A volatile access must stay one access, so a width the table moves in several is refused; one
+// it moves at once is kept.
+@test
+a_volatile_access_needing_several_accesses_is_refused()
+    val load = (ty: string) -> s"emit 1\nfunc @main(%p: ptr) -> ${ty} {\n    %x = load.volatile ${ty}, %p, align 1\n    ret %x\n}\n"
+    val store = (ty: string) -> s"emit 1\nfunc @main(%p: ptr, %a: ${ty}) {\n    store.volatile %a, %p, align 1\n    ret\n}\n"
+
+    assert_eq(refusal(load("i24")), "@main: load: a volatile i24 takes 2 accesses on aarch64, and a volatile access must be one access")
+    assert_eq(refusal(store("i128")), "@main: store: a volatile i128 takes 2 accesses on aarch64, and a volatile access must be one access")
+    assert_eq(refusal(load("i13")), "")
+    assert_eq(refusal(store("i8")), "")
+
+// `ptr.add`'s offset is signed: a narrow or wide negative offset moves the pointer back.
+@test
+a_pointer_offset_is_read_signed()
+    val prog = (ty: string) -> s"emit 1\nfunc @main(%o: ${ty}) -> i8 {\n    slot $$s : 8 align 8\n    %s = addr $$s\n    fill %s, i8 7, i64 8, align 8\n    %m = ptr.add %s, i64 4\n    %p = ptr.add %m, %o\n    %x = load i8, %p, align 1\n    ret %x\n}\n"
+
+    check_diff(prog("i13"), [("-4", "ret i8 7"), ("3", "ret i8 7"), ("-5", "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: 1 byte at offset -1 leave $s in @main, which has 8")])
+    check_diff(prog("i100"), [("-4", "ret i8 7"), ("4", "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: 1 byte at offset 8 leave $s in @main, which has 8")])
+    check_diff(prog("i1"), [("1", "ret i8 7"), ("0", "ret i8 7")])
+
+// `ptr.with_addr` and `ptr.from_exposed` read their address unsigned, from a narrow register or a
+// wide integer's first limb.
+@test
+an_address_is_read_unsigned()
+    val with = (ty: string) -> s"emit 1\nfunc @main(%d: ${ty}) -> i8 {\n    slot $$s : 8 align 8\n    %s = addr $$s\n    fill %s, i8 3, i64 8, align 8\n    %a = ptr.addr %s\n    %t = trunc.wrap ${ty}, %a\n    %b = add.wrap %t, %d\n    %p = ptr.with_addr %s, %b\n    %x = load i8, %p, align 1\n    ret %x\n}\n"
+
+    check_diff(with("i40"), [("0", "ret i8 3"), ("7", "ret i8 3"), ("8", "UB 1 (out-of-provenance or dead access) at nowhere in @main: load: 1 byte at offset 8 leave $s in @main, which has 8")])
+
+    val wide = s"emit 1\nfunc @main(%d: i100) -> i8 {\n    slot $$s : 8 align 8\n    %s = addr $$s\n    fill %s, i8 3, i64 8, align 8\n    %e = ptr.expose %s\n    %t = ext.u i100, %e\n    %b = add.wrap %t, %d\n    %p = ptr.from_exposed ptr, %b\n    %x = load i8, %p, align 1\n    ret %x\n}\n"
+
+    check_diff(wide, [("0", "ret i8 3"), ("7", "ret i8 3")])
+
+// `alloca`'s size and `copy`'s length are counts, read unsigned; a wide count beyond the limb's range
+// fails as the original's does.
+@test
+a_length_is_read_unsigned_and_saturates()
+    val alloca = (ty: string) -> s"emit 1\nfunc @main(%n: ${ty}) -> i8 {\n    %p = alloca %n, align 1\n    store i8 5, %p, align 1\n    %x = load i8, %p, align 1\n    ret %x\n}\n"
+
+    check_diff(alloca("i8"), [("-1", "ret i8 5"), ("1", "ret i8 5"), ("0", "UB 1 (out-of-provenance or dead access) at nowhere in @main: store: 1 byte at offset 0 leave alloca #1 in @main, which has 0")])
+    check_diff(alloca("i13"), [("-1", "ret i8 5")])
+    check_diff(alloca("i128"), [("1", "ret i8 5"), ("0x10000000000000001", "inconclusive: the memory limit of 16777216 bytes was reached")])
+
+    val copy = (ty: string) -> s"emit 1\nfunc @main(%n: ${ty}) -> i8 {\n    slot $$a : 4 align 4\n    slot $$b : 4 align 4\n    %a = addr $$a\n    %b = addr $$b\n    store i32 0x01020304, %a, align 4\n    store i32 0, %b, align 4\n    copy %b, %a, %n, align 1\n    %x = load i8, %b, align 1\n    ret %x\n}\n"
+
+    check_diff(copy("i13"), [("1", "ret i8 4"), ("0", "ret i8 0"), ("-1", "UB 1 (out-of-provenance or dead access) at nowhere in @main: copy: its source: 8191 bytes at offset 0 leave $a in @main, which has 4")])
+    check_diff(copy("i128"), [("4", "ret i8 4"), ("0x10000000000000000", "UB 1 (out-of-provenance or dead access) at nowhere in @main: copy: its source: 18446744073709551615 bytes at offset 0 leave $a in @main, which has 4")])
+
+// `fill`'s byte is cut back to `i8` from a promoted register, and its length extended.
+@test
+a_fill_cuts_its_byte_and_extends_its_length()
+    val text = s"emit 1\nfunc @main(%c: i8, %n: i13) -> i32 {\n    slot $$s : 4 align 4\n    %s = addr $$s\n    store i32 0, %s, align 4\n    %d = add.wrap %c, i8 0\n    fill %s, %d, %n, align 1\n    %x = load i32, %s, align 4\n    ret %x\n}\n"
+
+    check_diff(text, [("-1, 2", "ret i32 65535"), ("1, 4", "ret i32 16843009"), ("1, 0", "ret i32 0")])

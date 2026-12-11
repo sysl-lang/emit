@@ -148,7 +148,8 @@ The IR's undefined behaviour is this list and nothing else. The interpreter dete
 6. A call whose signature does not match the callee's definition.
 7. Breaking a promise the IR states: a `noalias` parameter that aliases, a `nonnull` that is null, a
    `readonly` callee that writes, an `assume` whose condition is false, a `copy` (or `memcpy`) whose
-   source and destination overlap.
+   source and destination overlap, a runtime division (`__divti3` and its kin) given a zero divisor
+   or the signed MIN / −1 (D95).
 8. A poison operand of an operation in a `trap` mode: `add`, `sub`, `mul`, `neg` and `abs` in
    `trap.s`, `trap.u` or `trap.su`, `div.*.trap` and `rem.*.trap` (either operand), and `ftoi.*.trap`.
    Compiled code checks whatever bits the register holds, so it may trap or not, and the IR can

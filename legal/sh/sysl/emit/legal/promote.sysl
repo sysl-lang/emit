@@ -1,0 +1,327 @@
+module sh.sysl.emit.legal
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// Promotion (`docs/mir.md § Legalisation`): an integer narrower than a register is computed in the
+// narrowest register that holds it, whose bits above the width are unspecified (D96). An
+// operation that reads those bits extends its operands first — a comparison, a division, a right
+// shift, a shift's amount, a count — and an operation whose overflow is judged at the narrow width
+// works on operands moved to the top of the register, where the register's own check is exactly the
+// narrow one. An `i1` held as a condition is lifted into the narrowest register for the operations a
+// condition does not do (arithmetic, ordered comparisons, shifts, counts) and brought back as 0 or 1.
+
+// An operation's operands `xs`, judged by an `n`-bit integer, each in a `w`-bit register.
+struct Lifted
+    n: u32
+    w: u32
+    xs: Buf[ValueId]
+
+// The core of a promoted rewrite: operation `i` over its lifted operands gives the values of its
+// results.
+type Core = &Fn(*Legaliser, InstId, Lifted) -> Buf[ValueId]
+
+private one_of(v: ValueId) -> Buf[ValueId]
+    var out: Buf[ValueId] = buf()
+
+    out.push(v)
+    out
+
+private two_of(a: ValueId, b: ValueId) -> Buf[ValueId]
+    var out: Buf[ValueId] = buf()
+
+    out.push(a)
+    out.push(b)
+    out
+
+impl Legaliser
+    // Rewrites original operation `i`, judged by its first operand, with `core`. A condition operand
+    // is zero-extended into the narrowest register, and a result of the condition's type comes back
+    // as bit 0 of the register (`cmp.ne (and r, 1), 0`).
+    lifted(*self, i: InstId, core: Core) -> string
+        val t = self.arg_ty(i, 0)
+        val n = self.bits(t)
+        val h = self.hold(t)
+        val w = self.reg_of(h)
+        val cond = h == HBool
+        val nargs = self.src.inst_at(i).args_len
+        var xs: Buf[ValueId] = buf()
+
+        for k in 0..<nargs
+            val v = self.arg(i, k)[0]
+
+            xs.push(if cond then self.widen(false, v, w) else v)
+
+        val rs = core(self, i, Lifted(n, w, xs))
+
+        for k in 0..<rs.len()
+            var r = rs[k]
+
+            if cond && self.b.f.type_of(r) == self.ty(w) && self.src.type_of(self.src.inst_at(i).result(u32(k))) == t
+                r = self.bool_of(r, w)
+
+            self.bind_result(i, u32(k), one_of(r))
+
+        ""
+    end lifted
+
+    // `n`-bit amount `a` in a `w`-bit register, taken modulo `n`: a mask when `n` is a power of two,
+    // else an unsigned remainder by the constant `n`, which never divides by zero.
+    amount_mod(*self, a: ValueId, n: u32, w: u32) -> ValueId =
+        if n & (n - 1) == 0 then self.and(a, self.int(w, i64(n - 1)))
+        else self.b.div(DvRemU, DmPoison, self.zx(a, n, w), self.int(w, i64(n)))
+end Legaliser
+
+// -- the cores ------------------------------------------------------------------------------------
+
+// `add`, `sub`, `mul` in every mode. `wrap` needs no extension; the other modes move the operands to
+// the top of the register (a product only its first, the second extended by the sign judged), so the
+// register's overflow is the narrow one, and bring the result back down. `mul` in an `su` mode needs
+// a signed and an unsigned product, so it computes both flags and raises the trap itself.
+core_arith(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
+    val (n, w, xs) = (p.n, p.w, p.xs)
+    val op = c.src.inst_at(i).op
+    val (k, mode) = op match
+        OpArith(k, m) -> (k, m)
+        _ -> (ArAdd, OvWrap)
+
+    if mode == OvWrap then return one_of(c.b.arith(k, OvWrap, xs[0], xs[1]))
+
+    val s = ovf_sign(mode).unwrap()
+    val ta = c.up(xs[0], n, w)
+
+    if k == ArMul && s is SgSU
+        val (rs, fs) = c.b.arith_flag(ArMul, SgS, ta, c.sx(xs[1], n, w))
+        val (_, fu) = c.b.arith_flag(ArMul, SgU, ta, c.zx(xs[1], n, w))
+        val f = c.or(fs, fu)
+        val v = c.down(rs, n, w)
+
+        return mode match
+            OvTrap(_) ->
+                c.raise_ovf(op, f, w)
+                one_of(v)
+            OvPoison(_) -> one_of(c.b.select(f, c.poison(w), v))
+            _ -> two_of(v, f)
+
+    val tb = if k != ArMul then c.up(xs[1], n, w) else s match
+        SgS -> c.sx(xs[1], n, w)
+        _ -> c.zx(xs[1], n, w)
+
+    mode match
+        OvFlag(_) ->
+            val (r, f) = c.b.arith_flag(k, s, ta, tb)
+
+            two_of(c.down(r, n, w), f)
+        _ -> one_of(c.down(c.b.arith(k, mode, ta, tb), n, w))
+end core_arith
+
+// `neg` in every mode: at the top of the register, `neg.s` overflows for the narrow minimum and
+// `neg.u` for anything but zero, as the narrow ones do.
+core_neg(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
+    val (n, w, xs) = (p.n, p.w, p.xs)
+    val mode = c.src.inst_at(i).op match
+        OpNeg(m) -> m
+        _ -> OvWrap
+
+    if mode == OvWrap then return one_of(c.b.neg(OvWrap, xs[0]))
+
+    val t = c.up(xs[0], n, w)
+
+    mode match
+        OvFlag(s) ->
+            val (r, f) = c.b.neg_flag(s, t)
+
+            two_of(c.down(r, n, w), f)
+        _ -> one_of(c.down(c.b.neg(mode, t), n, w))
+
+// `abs` in every mode, at the top of the register: it reads the sign, so `wrap` moves it up too.
+core_abs(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
+    val (n, w, xs) = (p.n, p.w, p.xs)
+    val mode = c.src.inst_at(i).op match
+        OpAbs(m) -> m
+        _ -> OvWrap
+    val t = c.up(xs[0], n, w)
+
+    mode match
+        OvFlag(_) ->
+            val (r, f) = c.b.abs_flag(t)
+
+            two_of(c.down(r, n, w), f)
+        _ -> one_of(c.down(c.b.abs(mode, t), n, w))
+
+// `div` and `rem`: the operands extended by the division's sign, so a zero divisor is zero in the
+// register too. A signed narrow MIN / −1 does not overflow the register, so it is detected: the
+// `trap` mode raises it with the same operation (`MIN / −1` in the register), the `poison` mode
+// selects poison.
+core_div(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
+    val (n, w, xs) = (p.n, p.w, p.xs)
+    val (k, mode) = c.src.inst_at(i).op match
+        OpDiv(k, m) -> (k, m)
+        _ -> (DvDivU, DmTrap)
+
+    if k == DvDivU || k == DvRemU then return one_of(c.b.div(k, mode, c.zx(xs[0], n, w), c.zx(xs[1], n, w)))
+
+    val a = c.sx(xs[0], n, w)
+    val b = c.sx(xs[1], n, w)
+    val o = c.and(c.b.cmp(CcEq, a, c.int(w, -(i64(1) << i64(n - 1)))), c.b.cmp(CcEq, b, c.int(w, -1)))
+
+    mode match
+        DmTrap ->
+            c.raise_div_ovf(k, o, w)
+            one_of(c.b.div(k, DmTrap, a, b))
+        DmPoison -> one_of(c.b.select(o, c.poison(w), c.b.div(k, DmPoison, a, b)))
+end core_div
+
+// `shl`, `shr.s`, `shr.u`: the amount is the narrow one (zero-extended, then taken modulo `n` or
+// checked against it), and a right shift extends the value first so the right bits come down.
+core_shift(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
+    val (n, w, xs) = (p.n, p.w, p.xs)
+    val (k, mode) = c.src.inst_at(i).op match
+        OpShift(k, m) -> (k, m)
+        _ -> (ShShl, AmMod)
+    val x = k match
+        ShShl -> xs[0]
+        ShShrS -> c.sx(xs[0], n, w)
+        ShShrU -> c.zx(xs[0], n, w)
+
+    mode match
+        AmMod -> one_of(c.b.shift(k, AmMod, x, c.amount_mod(xs[1], n, w)))
+        AmPoison ->
+            val a = c.zx(xs[1], n, w)
+            val r = c.b.shift(k, AmMod, x, a)
+
+            one_of(c.b.select(c.b.cmp(CcUge, a, c.int(w, i64(n))), c.poison(w), r))
+end core_shift
+
+// `rotl`, `rotr`: two shifts of the zero-extended value by the amount modulo `n` and by `n` minus it,
+// joined; neither shift reaches the register's width.
+core_rotate(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
+    val (n, w, xs) = (p.n, p.w, p.xs)
+    val left = c.src.inst_at(i).op == OpCount(CtRotl)
+    val x = c.zx(xs[0], n, w)
+    val a = c.amount_mod(xs[1], n, w)
+    val back = c.b.sub(OvWrap, c.int(w, i64(n)), a)
+    val (s1, s2) = if left then (ShShl, ShShrU) else (ShShrU, ShShl)
+
+    one_of(c.or(c.b.shift(s1, AmMod, x, a), c.b.shift(s2, AmMod, x, back)))
+
+// `clz`, `ctz`, `popcnt`, `bswap`, `bitrev`: `clz` counts the zero-extended value and drops the
+// register's extra zeros; `ctz` sets the bit just above the width, so zero counts `n`; `bswap` and
+// `bitrev` reverse the whole register and bring the narrow value back down.
+core_count(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
+    val (n, w, xs) = (p.n, p.w, p.xs)
+    val k = c.src.inst_at(i).op match
+        OpCount(k) -> k
+        _ -> CtPopcnt
+
+    one_of(k match
+        CtClz -> c.b.sub(OvWrap, c.b.count(CtClz, c.zx(xs[0], n, w)), c.int(w, i64(w - n)))
+        CtCtz -> c.b.count(CtCtz, c.or(xs[0], c.word(w, u64(1) << u64(n))))
+        CtPopcnt -> c.b.count(CtPopcnt, c.zx(xs[0], n, w))
+        _ -> c.down(c.b.count(k, xs[0]), n, w))
+
+// `min` and `max`, on operands extended by their sign.
+core_min_max(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
+    val (n, w, xs) = (p.n, p.w, p.xs)
+    val k = c.src.inst_at(i).op match
+        OpMinMax(k) -> k
+        _ -> MmMinU
+    val signed = k == MmMinS || k == MmMaxS
+
+    one_of(c.b.min_max(k, c.ext_low(xs[0], n, w, signed), c.ext_low(xs[1], n, w, signed)))
+
+// A comparison, on operands extended by its sign (zero for `eq` and `ne`).
+core_cmp(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
+    val (n, w, xs) = (p.n, p.w, p.xs)
+    val cc = c.src.inst_at(i).op match
+        OpCmp(cc) -> cc
+        _ -> CcEq
+    val signed = cc match
+        CcSlt -> true
+        CcSle -> true
+        CcSgt -> true
+        CcSge -> true
+        _ -> false
+
+    one_of(c.b.cmp(cc, c.ext_low(xs[0], n, w, signed), c.ext_low(xs[1], n, w, signed)))
+
+// -- the patterns ---------------------------------------------------------------------------------
+
+p_arith(c: *Legaliser, i: InstId) -> string = c.lifted(i, core_arith)
+p_neg(c: *Legaliser, i: InstId) -> string = c.lifted(i, core_neg)
+p_abs(c: *Legaliser, i: InstId) -> string = c.lifted(i, core_abs)
+p_div(c: *Legaliser, i: InstId) -> string = c.lifted(i, core_div)
+p_shift(c: *Legaliser, i: InstId) -> string = c.lifted(i, core_shift)
+p_rotate(c: *Legaliser, i: InstId) -> string = c.lifted(i, core_rotate)
+p_count(c: *Legaliser, i: InstId) -> string = c.lifted(i, core_count)
+p_min_max(c: *Legaliser, i: InstId) -> string = c.lifted(i, core_min_max)
+p_cmp(c: *Legaliser, i: InstId) -> string = c.lifted(i, core_cmp)
+
+// `switch` on a promoted selector: the selector zero-extended, and each case its constant at the
+// register's width, zero-extended as every promoted constant is.
+p_switch(c: *Legaliser, i: InstId) -> string
+    val t = c.arg_ty(i, 0)
+    val n = c.bits(t)
+    val w = c.reg_of(c.hold(t))
+    val nd = c.src.inst_at(i)
+    var args: Buf[ValueId] = buf()
+
+    args.push(c.zx(c.one(c.src.arg(i, 0)), n, w))
+
+    for k in 1..<nd.args_len
+        args.push(c.one(c.src.arg(i, k)))
+
+    val (succs, keep) = switch_succs(c, i)
+
+    c.b.f.inst(c.b.cur, OpSwitch, args.view(), [], succs.view(), 0, "", c.b.loc)
+    ""
+end p_switch
+
+// The new successors of original terminator `i`, each with its arguments mapped, and the buffers that
+// hold those arguments, which must outlive the successors' views.
+private switch_succs(c: *Legaliser, i: InstId) -> (Buf[(BlockId, []const ValueId)], Buf[Buf[ValueId]])
+    val nd = c.src.inst_at(i)
+    var succs: Buf[(BlockId, []const ValueId)] = buf()
+    var keep: Buf[Buf[ValueId]] = buf()
+
+    for k in 0..<nd.succ_len
+        val s = c.src.succ(i, k)
+        var sa: Buf[ValueId] = buf()
+
+        for v in c.src.succ_args(s)
+            sa.extend(c.get(v).view())
+
+        keep.push(sa)
+        succs.push((BlockId(c.blocks[s.block.ix()]), sa.view()))
+
+    (succs, keep)
+
+// `switch` on an expanded selector, which no instruction takes: a chain of `br.if`s, one a case in
+// the original's order, each comparing the selector's limbs (its top one cut to the width) with the
+// case's, the last falling through to the default. A poison selector decides at the first `br.if`,
+// undefined behaviour as the original's switch was.
+x_switch(c: *Legaliser, i: InstId) -> string
+    val t = c.arg_ty(i, 0)
+    val n = c.bits(t)
+    val h = c.hold(t)
+    val nd = c.src.inst_at(i)
+    val sel = c.canon(c.arg(i, 0), n, h, false)
+    val (succs, keep) = switch_succs(c, i)
+    val (dflt, dargs) = succs[0]
+
+    for k in 1..<nd.args_len
+        val (target, targs) = succs[usize(k)]
+        val eq = c.limbs_eq(sel, c.arg(i, k))
+
+        if k + 1 == nd.args_len
+            c.b.br_if(eq, target, targs, dflt, dargs)
+        else
+            val next = c.b.new_block([], "")
+
+            c.b.br_if(eq, target, targs, next, [])
+            c.b.at(next)
+
+    if nd.args_len == 1 then c.b.br(dflt, dargs)
+
+    ""
+end x_switch

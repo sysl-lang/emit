@@ -1,0 +1,292 @@
+module sh.sysl.emit.legal
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// The patterns that move a value between holds, whatever they are: `ext` and `trunc` between any two
+// widths, `load` and `store` of any width as accesses the target makes, and the integers that become
+// an address or a count of bytes.
+
+impl Legaliser
+    // The register width `vs`, held as `h`, sits in, and its low value: a legal, condition or promoted
+    // value as it is, an expanded one's first limb.
+    low(self, vs: Buf[ValueId], h: Hold) -> (ValueId, u32) = h match
+        HExpand(_) -> (vs[0], self.t.limb())
+        HLegal -> (vs[0], self.bits(self.b.f.type_of(vs[0])))
+        _ -> (vs[0], self.reg_of(h))
+
+    // The pieces a `bytes`-byte access is made of, each `(offset, bytes)`, least significant first:
+    // the widest access the table has that fits what is left, so a limb is never split across two.
+    pieces(self, bytes: u64) -> Buf[(u64, u64)]
+        var out: Buf[(u64, u64)] = buf()
+        var at: u64 = 0
+
+        while at < bytes
+            var take: u64 = 0
+
+            for w in self.t.mem
+                if u64(w) / 8 <= bytes - at then take = u64(w) / 8
+
+            out.push((at, take))
+            at += take
+
+        out
+
+    // The address `off` bytes past `p`.
+    offset(*self, p: ValueId, off: u64) -> ValueId = if off == 0 then p else self.b.ptr_add(false, p, self.int(64, i64(off)))
+end Legaliser
+
+// The alignment an access `off` bytes into one aligned to `align` may state.
+align_at(align: u32, off: u64) -> u32
+    if off == 0 then return align
+
+    var a: u64 = 1
+
+    while off % (a * 2) == 0 && a * 2 <= u64(align)
+        a = a * 2
+
+    u32(a)
+
+// `ext.s` and `ext.u` from any width to any wider one: within registers, the value's low bits
+// extended in its register and the register widened; into limbs, the canonical limbs extended.
+p_ext(c: *Legaliser, i: InstId) -> string
+    val (signed, to) = c.src.inst_at(i).op match
+        OpExt(s, t) -> (s, t)
+        _ -> (false, c.arg_ty(i, 0))
+    val t = c.arg_ty(i, 0)
+    val n = c.bits(t)
+    val hs = c.hold(t)
+    val xs = c.arg(i, 0)
+
+    c.hold(to) match
+        HExpand(k) -> c.bind_result(i, 0, c.extend_to(c.canon(xs, n, hs, signed), k, signed))
+        ht ->
+            val wt = ht match
+                HPromote(r) -> r
+                _ -> c.bits(to)
+            val x = hs match
+                HPromote(r) -> c.ext_low(xs[0], n, r, signed)
+                _ -> xs[0]
+            var out: Buf[ValueId] = buf()
+
+            out.push(c.widen(signed, x, wt))
+            c.bind_result(i, 0, out)
+
+    ""
+end p_ext
+
+// `trunc` from any width to any narrower one. The value is the low bits: the first limbs, a register
+// cut to a narrower one, or bit 0 for an `i1`. The `poison` modes check that the value extended from
+// the narrow width (by its sign) is the value itself, limb by limb, and select poison where not.
+p_trunc(c: *Legaliser, i: InstId) -> string
+    val (mode, to) = c.src.inst_at(i).op match
+        OpTrunc(m, t) -> (m, t)
+        _ -> (TrWrap, c.arg_ty(i, 0))
+    val t = c.arg_ty(i, 0)
+    val n = c.bits(t)
+    val tn = c.bits(to)
+    val hs = c.hold(t)
+    val xs = c.arg(i, 0)
+    var r: Buf[ValueId] = buf()
+
+    c.hold(to) match
+        HExpand(k) ->
+            for j in 0..<k
+                r.push(xs[usize(j)])
+        HBool ->
+            val (v, w) = c.low(xs, hs)
+
+            r.push(c.bool_of(v, w))
+        ht ->
+            val (v, _) = c.low(xs, hs)
+            val wt = ht match
+                HPromote(x) -> x
+                _ -> tn
+
+            r.push(c.narrow(v, wt))
+
+    if mode == TrWrap
+        c.bind_result(i, 0, r)
+        return ""
+
+    val signed = mode == TrPoisonS
+    val fits = hs match
+        HExpand(_) ->
+            val l = c.t.limb()
+            val ls = c.canon(xs, n, hs, signed)
+            val jt = (tn - 1) / l
+            val e = c.ext_low(ls[usize(jt)], tn - l * jt, l, signed)
+            var ok = c.b.cmp(CcEq, ls[usize(jt)], e)
+            val fill = if signed then c.sar_by(e, l, l - 1) else c.int(l, 0)
+
+            for j in usize(jt) + 1..<ls.len()
+                ok = c.and(ok, c.b.cmp(CcEq, ls[j], fill))
+
+            ok
+        _ ->
+            val (v, w) = c.low(xs, hs)
+            val a = c.ext_low(v, n, w, signed)
+
+            c.b.cmp(CcEq, a, c.ext_low(a, tn, w, signed))
+    var out: Buf[ValueId] = buf()
+
+    for x in r
+        out.push(c.b.select(fits, x, c.b.poison(c.b.f.type_of(x))))
+
+    c.bind_result(i, 0, out)
+    ""
+end p_trunc
+
+// `load` of a width no single access moves: the pieces the table's accesses make, each loaded,
+// zero-extended, shifted to its place and joined into the register or limb it belongs to. A byte or
+// half is loaded as `i8` or `i16` and extended at once, the shape `ldrb`/`ldrh` select. A volatile
+// load must stay one access, so one that needs several is refused.
+p_load(c: *Legaliser, i: InstId) -> string
+    val (ty, align, volatile) = c.src.inst_at(i).op match
+        OpLoad(t, a, v) -> (t, a, v)
+        _ -> (c.arg_ty(i, 0), 1, false)
+    val n = c.bits(ty)
+    val h = c.hold(ty)
+    val p = c.one(c.src.arg(i, 0))
+    val ps = c.pieces((u64(n) + 7) / 8)
+
+    if volatile && ps.len() > 1 then return c.refuse(i, s"a volatile ${type_text(c.m, ty)} takes ${ps.len()} accesses on ${c.t.name}, and a volatile access must be one access")
+
+    val (k, w) = h match
+        HExpand(k) -> (k, c.t.limb())
+        _ -> (u32(1), c.reg_of(h))
+    var acc: Buf[Option[ValueId]] = buf()
+
+    for _ in 0..<k
+        acc.push(None)
+
+    for (off, bytes) in ps
+        val x = c.b.load(c.ty(u32(bytes * 8)), c.offset(p, off), align_at(align, off), volatile)
+        val j = off * 8 / u64(w)
+        val placed = c.shl_by(c.widen(false, x, w), w, u32(off * 8 - j * u64(w)))
+
+        acc[usize(j)] = acc[usize(j)] match
+            Some(y) -> Some(c.or(y, placed))
+            None -> Some(placed)
+
+    var out: Buf[ValueId] = buf()
+
+    for a in acc
+        out.push(a.unwrap())
+
+    if h == HBool then out[0] = c.bool_of(out[0], w)
+
+    c.bind_result(i, 0, out)
+    ""
+end p_load
+
+// `store` of a width no single access moves: the value zero-extended from its width (the bits above it
+// in the last byte are written as zero), cut into the table's pieces, each shifted down from its place
+// and stored, least significant first. A piece narrower than the register is stored as `i8` or `i16`
+// cut from it, the shape `strb`/`strh` select. A volatile store needing several accesses is refused.
+p_store(c: *Legaliser, i: InstId) -> string
+    val (align, volatile) = c.src.inst_at(i).op match
+        OpStore(a, v) -> (a, v)
+        _ -> (1, false)
+    val ty = c.arg_ty(i, 0)
+    val n = c.bits(ty)
+    val h = c.hold(ty)
+    val p = c.one(c.src.arg(i, 1))
+    val ps = c.pieces((u64(n) + 7) / 8)
+
+    if volatile && ps.len() > 1 then return c.refuse(i, s"a volatile ${type_text(c.m, ty)} takes ${ps.len()} accesses on ${c.t.name}, and a volatile access must be one access")
+
+    val vs =c.at_boundary(c.arg(i, 0), ty)
+    val w = h match
+        HExpand(_) -> c.t.limb()
+        _ -> c.reg_of(h)
+    val parts = if h == HBool then
+        var one: Buf[ValueId] = buf()
+
+        one.push(c.widen(false, vs[0], w))
+        one
+    else vs
+
+    for (off, bytes) in ps
+        val j = off * 8 / u64(w)
+        val piece = c.shr_by(parts[usize(j)], w, u32(off * 8 - j * u64(w)))
+
+        c.b.store(c.narrow(piece, u32(bytes * 8)), c.offset(p, off), align_at(align, off), volatile)
+
+    ""
+end p_store
+
+// The integer of `ptr.add` (a signed offset), `ptr.with_addr` and `ptr.from_exposed` (an address,
+// unsigned): extended from its width to the pointer's, or its first limb, which holds every bit an
+// address has.
+p_address(c: *Legaliser, i: InstId) -> string
+    val nd = c.src.inst_at(i)
+    val k: u32 = nd.op match
+        OpPtrFromExposed(_) -> 0
+        _ -> 1
+    val t = c.arg_ty(i, k)
+    val signed = nd.op is OpPtrAdd(_)
+    val a = c.canon(c.arg(i, k), c.bits(t), c.hold(t), signed)[0]
+    val pb = c.m.ptr_bits
+    val x = c.narrow(a, pb)
+    var out: Buf[ValueId] = buf()
+
+    nd.op match
+        OpPtrAdd(inb) -> out.push(c.b.ptr_add(inb, c.one(c.src.arg(i, 0)), x))
+        OpPtrWithAddr -> out.push(c.b.ptr_with_addr(c.one(c.src.arg(i, 0)), x))
+        OpPtrFromExposed(to) -> out.push(c.b.ptr_from_exposed(to, x))
+        _ -> ()
+
+    c.bind_result(i, 0, out)
+    ""
+end p_address
+
+impl Legaliser
+    // Count of bytes `vs`, an integer of type `t`, zero-extended to the limb. An expanded count above
+    // the limb's range saturates to its maximum, a count no allocation or access can have either, so
+    // the operation fails as the original's would.
+    length(*self, i: InstId, vs: Buf[ValueId], t: TypeId) -> Result[ValueId, string]
+        val h = self.hold(t)
+        val ls = self.canon(vs, self.bits(t), h, false)
+
+        if ls.len() == 1 then return Ok(ls[0])
+
+        var high: Buf[ValueId] = buf()
+
+        for j in 1..<ls.len()
+            high.push(ls[j])
+
+        Ok(self.b.select(self.limbs_zero(high), ls[0], self.int(self.t.limb(), -1)))
+end Legaliser
+
+// `alloca`'s size and `copy`'s length, zero-extended to the limb.
+p_length(c: *Legaliser, i: InstId) -> string
+    val nd = c.src.inst_at(i)
+    val k: u32 = if nd.op is OpAlloca(_) then 0 else 2
+    val len = c.length(i, c.arg(i, k), c.arg_ty(i, k)) match
+        Ok(v) -> v
+        Err(e) -> return e
+
+    nd.op match
+        OpAlloca(a) ->
+            var out: Buf[ValueId] = buf()
+
+            out.push(c.b.alloca(len, a))
+            c.bind_result(i, 0, out)
+        OpCopy(a, ov) -> c.b.copy(c.one(c.src.arg(i, 0)), c.one(c.src.arg(i, 1)), len, a, ov)
+        _ -> ()
+
+    ""
+
+// `fill`: its `i8` byte cut back to `i8` from its register, the shape `memset`'s argument or `strb`
+// take, and its length zero-extended.
+p_fill(c: *Legaliser, i: InstId) -> string
+    val a = c.src.inst_at(i).op match
+        OpFill(a) -> a
+        _ -> 1
+    val len = c.length(i, c.arg(i, 2), c.arg_ty(i, 2)) match
+        Ok(v) -> v
+        Err(e) -> return e
+
+    c.b.fill(c.one(c.src.arg(i, 0)), c.narrow(c.one(c.src.arg(i, 1)), 8), len, a)
+    ""

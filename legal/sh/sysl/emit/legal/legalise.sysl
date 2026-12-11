@@ -1,0 +1,597 @@
+module sh.sysl.emit.legal
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// Legalisation (`docs/mir.md § Legalisation`): every function of a module is rewritten, IR to IR, so
+// that every value has a type the target holds in a register and every operation is one its
+// selection rules cover. The pass walks each function in dominance order, names each operation by
+// a key (its family and the class of the type it is judged by), and lets the pattern for that key
+// write its replacement; an operation with no pattern is copied with its operands mapped.
+//
+// A legalised function refines the original: the same results, the same traps with the same kind,
+// operation and location, and the same writes; it is more defined only where the original gave
+// poison or was undefined. Every operation it writes keeps the original's location, and an
+// operation that may trap is written as an operation that traps the same way (`raise_ovf`), never
+// as a `trap`, so the kind and the operation's name survive.
+
+// The families of operations a key names.
+enum Family
+    FaArith
+    FaNeg
+    FaAbs
+    FaDiv
+    FaBit
+    FaNot
+    FaShift
+    FaRotate
+    FaCount
+    FaMinMax
+    FaCmp
+    FaSelect
+    FaExt
+    FaTrunc
+    FaFreeze
+    FaLoad
+    FaStore
+    // `ptr.add`, `ptr.with_addr` and `ptr.from_exposed`: an integer that becomes an address.
+    FaAddress
+    // `alloca`'s size and `copy`'s length: a count of bytes.
+    FaLength
+    // `fill`, whose byte is an `i8` and whose length is a count of bytes.
+    FaFill
+    FaSwitch
+    // Everything that only passes values along: calls, returns, branches, structured operations,
+    // pointers, memory operations with no integer operand.
+    FaPlain
+
+// A legalisation pattern's key: the family, and the class of the type the operation is judged by.
+struct Key derives Eq
+    family: Family
+    class: Class
+
+// The context a legalisation pattern runs in: the module, the table, the function being rewritten
+// and the one being written, and what each original value became.
+struct Legaliser
+    m: &Module
+    t: LegalTable
+    src: &Function
+    // Writes the new function; its location is the original operation's.
+    b: Builder
+    // The values each original value became, by `ValueId`: one for a legal or promoted value, a limb
+    // each for an expanded one; empty until it is defined.
+    vals: Buf[Buf[ValueId]]
+    // The new block for each original block, by `BlockId`, or `NO_ID`.
+    blocks: Buf[u32]
+    // The new region for each original region, by `RegionId`, or `NO_ID`.
+    regions: Buf[u32]
+    // The new signature of each of the module's functions, by `FuncId`.
+    sigs: Buf[SigId]
+    pats: Patterns[Legaliser, Key]
+
+    // -- types ------------------------------------------------------------------------------------
+
+    // The integer type of `bits` bits.
+    ty(*self, bits: u32) -> TypeId = self.m.int(bits)
+
+    // How the target holds a value of type `t`: a pointer as it is, an integer by the table.
+    hold(self, t: TypeId) -> Hold = self.m.type_at(t) match
+        TInt(n) -> self.t.hold(n)
+        _ -> HLegal
+
+    // The width of integer type `t`.
+    bits(self, t: TypeId) -> u32 = self.m.int_bits(t)
+
+    // The register a promoted or condition value is computed in.
+    reg_of(self, h: Hold) -> u32 = h match
+        HPromote(r) -> r
+        _ -> self.t.regs[0]
+
+    // -- values -----------------------------------------------------------------------------------
+
+    // What original value `v` became.
+    get(*self, v: ValueId) -> Buf[ValueId]
+        val have = self.vals[v.ix()]
+
+        if !have.is_empty() then return have
+
+        val made = self.src.value_at(v).def match
+            DConst(c) -> self.constant(c)
+            _ -> have
+
+        self.vals[v.ix()] = made
+        made
+
+    // The one value original `v` became (a legal, condition or promoted value).
+    one(*self, v: ValueId) -> ValueId = self.get(v)[0]
+
+    // Operand `k` of original operation `i`, as what it became.
+    arg(*self, i: InstId, k: u32) -> Buf[ValueId] = self.get(self.src.arg(i, k))
+
+    // The type of operand `k` of original operation `i`.
+    arg_ty(self, i: InstId, k: u32) -> TypeId = self.src.type_of(self.src.arg(i, k))
+
+    // Records that original value `v` became `to`, naming each after it.
+    bind(*self, v: ValueId, to: Buf[ValueId])
+        val name = self.src.value_at(v).name
+
+        if name != ""
+            for x in to
+                if self.b.f.value_at(x).name == "" && !(self.b.f.value_at(x).def is DConst(_)) then self.b.f.name_value(x, name)
+
+        self.vals[v.ix()] = to
+
+    // Binds result `k` of original operation `i` to `to`.
+    bind_result(*self, i: InstId, k: u32, to: Buf[ValueId]) = self.bind(self.src.inst_at(i).result(k), to)
+
+    // Original module constant `c`, as the constants it becomes: an integer's words at its register's
+    // width or as limbs, poison as poison of each, anything else as it is.
+    constant(*self, c: ConstId) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+        val t = const_type(self.m.const_at(c))
+
+        self.hold(t) match
+            HLegal -> out.push(self.b.constant(c))
+            HBool -> out.push(self.b.constant(c))
+            HPromote(r) -> self.m.const_at(c) match
+                CInt(_, w) -> out.push(self.word(r, w[0]))
+                _ -> out.push(self.b.poison(self.ty(r)))
+            HExpand(k) -> self.m.const_at(c) match
+                CInt(_, w) ->
+                    for j in 0..<k
+                        out.push(self.word(self.t.limb(), w[usize(j)]))
+                _ ->
+                    for _ in 0..<k
+                        out.push(self.b.poison(self.ty(self.t.limb())))
+
+        out
+    end constant
+
+    // The constant `bits` bits wide holding `x`, cut to the width.
+    word(*self, bits: u32, x: u64) -> ValueId
+        var w: Buf[u64] = buf()
+
+        w.push(x)
+        mask_top(w, bits)
+        self.b.constant(self.m.constant(CInt(self.ty(bits), w)))
+
+    // The constant `bits` bits wide holding `v`, wrapped.
+    int(*self, bits: u32, v: i64) -> ValueId = self.b.int(bits, v)
+
+    // -- writing ----------------------------------------------------------------------------------
+
+    // A new operation `op` over `args` with results of types `results`, at the current position.
+    emit(*self, op: Op, args: []const ValueId, results: []const TypeId) -> InstId =
+        self.b.f.inst(self.b.cur, op, args, results, [], 0, "", self.b.loc)
+
+    // A new operation `op` over `args` with one result of type `ty`.
+    emit1(*self, op: Op, args: []const ValueId, ty: TypeId) -> ValueId = self.b.f.inst_at(self.emit(op, args, [ty])).result(0)
+
+    // -- the walk ---------------------------------------------------------------------------------
+
+    // Writes original region `sr` into the new region `dr`; the new entry block is `entry` when it is
+    // already made (the function's body), else it is made here.
+    region(*self, sr: RegionId, dr: RegionId, entry: Option[BlockId]) -> string
+        self.regions[sr.ix()] = u32(dr)
+
+        val order = self.reachable(sr)
+        val sreg = self.src.region_at(sr)
+
+        // Every reachable block is made first, in the original order, so a branch may name a block
+        // written after it.
+        for sb in sreg.blocks
+            if !self.reached(order, sb) then continue
+
+            val ts = self.param_types(sb) match
+                Ok(ts) -> ts
+                Err(e) -> return e
+            val made = if sb == sreg.entry() then entry else None
+            val db = made match
+                Some(e) -> e
+                None -> self.b.f.block(dr, ts.view(), self.src.block_at(sb).name)
+
+            self.blocks[sb.ix()] = u32(db)
+
+            val blk = self.src.block_at(sb)
+            var params: Buf[ValueId] = buf()
+            val dblk = self.b.f.block_at(db)
+
+            for p in 0..<dblk.nparams
+                params.push(dblk.param(p))
+
+            var at = 0
+
+            for p in 0..<blk.nparams
+                val v = blk.param(p)
+                val n = self.width_of(self.src.type_of(v))
+                var mine: Buf[ValueId] = buf()
+
+                for _ in 0..<n
+                    mine.push(params[at])
+                    at += 1
+
+                self.bind(v, mine)
+        end for
+
+        // Then each block's operations, in reverse postorder, so every operand is written first.
+        for sb in order
+            self.b.at(BlockId(self.blocks[sb.ix()]))
+
+            for i in self.src.block_at(sb).insts
+                val e = self.inst(i)
+
+                if e != "" then return e
+
+        ""
+    end region
+
+    // How many values a value of type `t` becomes.
+    width_of(self, t: TypeId) -> u32 = self.hold(t) match
+        HExpand(k) -> k
+        _ -> 1
+
+    // The new parameter types of original block `b`.
+    param_types(*self, b: BlockId) -> Result[Buf[TypeId], string]
+        val blk = self.src.block_at(b)
+        var ts: Buf[TypeId] = buf()
+
+        for p in 0..<blk.nparams
+            val t = self.src.type_of(blk.param(p))
+            val e = self.legal_types(t, ts)
+
+            if e != "" then return Err(s"@${self.src.name}: block ^${blk.name}: ${e}")
+
+        Ok(ts)
+
+    // Appends the types a value of type `t` becomes to `out`, or answers why it cannot become any.
+    legal_types(*self, t: TypeId, out: Buf[TypeId]) -> string
+        val e = outside(self.m, t)
+
+        if e != "" then return e
+
+        self.hold(t) match
+            HPromote(r) -> out.push(self.ty(r))
+            HExpand(k) ->
+                for _ in 0..<k
+                    out.push(self.ty(self.t.limb()))
+            _ -> out.push(t)
+
+        ""
+
+    // The blocks of region `r` reachable from its entry, in reverse postorder.
+    reachable(self, r: RegionId) -> Buf[BlockId]
+        var post: Buf[BlockId] = buf()
+        var seen: Buf[bool] = buf()
+        var stack: Buf[(BlockId, u32)] = buf()
+
+        for _ in 0..<self.src.blocks.len()
+            seen.push(false)
+
+        val e = self.src.region_at(r).entry()
+
+        seen[e.ix()] = true
+        stack.push((e, 0))
+
+        while !stack.is_empty()
+            val (b, k) = stack[stack.len() - 1]
+            val succs = self.successors(b)
+
+            if usize(k) < succs.len()
+                stack[stack.len() - 1] = (b, k + 1)
+
+                val s = succs[usize(k)]
+
+                if !seen[s.ix()]
+                    seen[s.ix()] = true
+                    stack.push((s, 0))
+            else
+                stack.pop()
+                post.push(b)
+
+        var order: Buf[BlockId] = buf()
+
+        for k in 0..<post.len()
+            order.push(post[post.len() - 1 - k])
+
+        order
+    end reachable
+
+    // The blocks original block `b`'s terminator may branch to.
+    successors(self, b: BlockId) -> Buf[BlockId]
+        var out: Buf[BlockId] = buf()
+
+        self.src.last(b) match
+            Some(i) ->
+                val n = self.src.inst_at(i)
+
+                for k in 0..<n.succ_len
+                    out.push(self.src.succ(i, k).block)
+            None -> ()
+
+        out
+
+    reached(self, order: Buf[BlockId], b: BlockId) -> bool
+        for x in order
+            if x == b then return true
+
+        false
+
+    // Rewrites original operation `i` at the end of the current block.
+    inst(*self, i: InstId) -> string
+        val n = self.src.inst_at(i)
+
+        self.b.loc = n.loc
+
+        val bad = self.unheld(i)
+
+        if bad != "" then return bad
+
+        apply(self.pats, self, self.key(i), i, copy_plain)
+
+    // Why original operation `i` cannot be legalised, if a type it touches is not held yet.
+    unheld(self, i: InstId) -> string
+        val n = self.src.inst_at(i)
+
+        for k in 0..<n.args_len
+            val e = outside(self.m, self.arg_ty(i, k))
+
+            if e != "" then return self.refuse(i, e)
+
+        for k in 0..<n.nresults
+            val e = outside(self.m, self.src.type_of(n.result(k)))
+
+            if e != "" then return self.refuse(i, e)
+
+        n.op match
+            OpFBin(_, _) -> self.refuse(i, OUTSIDE)
+            OpFUn(_, _) -> self.refuse(i, OUTSIDE)
+            OpFma(_) -> self.refuse(i, OUTSIDE)
+            OpFCmp(_, _) -> self.refuse(i, OUTSIDE)
+            OpFExt(_, _) -> self.refuse(i, OUTSIDE)
+            OpFTrunc(_, _) -> self.refuse(i, OUTSIDE)
+            OpFToI(_, _, _, _) -> self.refuse(i, OUTSIDE)
+            OpIToF(_, _, _) -> self.refuse(i, OUTSIDE)
+            OpBitcast(_) -> self.refuse(i, OUTSIDE)
+            _ -> ""
+    end unheld
+
+    // The refusal of original operation `i` for `why`: `@f: add: …`.
+    refuse(self, i: InstId, why: string) -> string = s"@${self.src.name}: ${op_word(self.src.inst_at(i).op)}: ${why}"
+
+    // The key original operation `i` is rewritten by.
+    key(self, i: InstId) -> Key
+        val op = self.src.inst_at(i).op
+        val a0 = (f: Family) -> Key(f, self.class_at(i, 0))
+
+        op match
+            OpArith(_, _) -> a0(FaArith)
+            OpNeg(_) -> a0(FaNeg)
+            OpAbs(_) -> a0(FaAbs)
+            OpDiv(_, _) -> a0(FaDiv)
+            OpBit(_) -> a0(FaBit)
+            OpNot -> a0(FaNot)
+            OpShift(_, _) -> a0(FaShift)
+            OpCount(k) -> if k == CtRotl || k == CtRotr then a0(FaRotate) else a0(FaCount)
+            OpMinMax(_) -> a0(FaMinMax)
+            OpCmp(_) -> a0(FaCmp)
+            OpSelect -> Key(FaSelect, self.class_at(i, 1))
+            OpExt(_, to) -> Key(FaExt, wider(self.class_at(i, 0), class_of(self.hold(to))))
+            OpTrunc(_, to) -> Key(FaTrunc, wider(self.class_at(i, 0), class_of(self.hold(to))))
+            OpFreeze -> a0(FaFreeze)
+            OpLoad(t, _, _) -> Key(FaLoad, class_of(self.hold(t)))
+            OpStore(_, _) -> a0(FaStore)
+            OpPtrAdd(_) -> Key(FaAddress, self.class_at(i, 1))
+            OpPtrWithAddr -> Key(FaAddress, self.class_at(i, 1))
+            OpPtrFromExposed(_) -> a0(FaAddress)
+            OpAlloca(_) -> a0(FaLength)
+            OpCopy(_, _) -> Key(FaLength, self.class_at(i, 2))
+            OpFill(_) -> Key(FaFill, KPromote)
+            OpSwitch -> a0(FaSwitch)
+            _ -> Key(FaPlain, KLegal)
+    end key
+
+    // The class of operand `k` of original operation `i`.
+    class_at(self, i: InstId, k: u32) -> Class = class_of(self.hold(self.arg_ty(i, k)))
+end Legaliser
+
+// The larger of two classes.
+wider(a: Class, b: Class) -> Class = if class_rank(a) >= class_rank(b) then a else b
+
+val NO_ID: u32 = 0xffffffff
+
+// The refusal of an operation on floats, or of a `bitcast`, which only floats and vectors take: the
+// pass legalises integers and pointers (D100).
+val OUTSIDE: string = "the pass legalises integers and pointers; floating point is outside it"
+
+// Why a value of type `t` is outside what the pass legalises ("" when it is inside): floats and
+// vectors (D100).
+outside(m: &Module, t: TypeId) -> string = m.type_at(t) match
+    TFloat(_) -> s"the pass legalises integers and pointers; ${type_text(m, t)} is outside it"
+    TVec(_, _) -> s"the pass legalises integers and pointers; ${type_text(m, t)} is outside it"
+    _ -> ""
+
+// -- the pass -------------------------------------------------------------------------------------
+
+// Legalises every function of `m` for the target `t` described, in place: each function is replaced
+// by its legalised copy, with a signature of legal types, and the runtime routines it calls are
+// declared. Answers "" or the first refusal; a refused module is left as it was, its functions and
+// declarations untouched, but for the types, constants and signatures it interned.
+legalise(m: &Module, t: LegalTable) -> string
+    val n = m.funcs.len()
+    var sigs: Buf[SigId] = buf()
+
+    for k in 0..<n
+        val f = m.funcs[k]
+
+        legal_sig(m, t, f.sig) match
+            Ok(s) -> sigs.push(s)
+            Err(e) -> return s"@${f.name}: its signature: ${e}"
+
+    val pats = legal_patterns()
+    var out: Buf[&Function] = buf()
+
+    for k in 0..<n
+        legalise_func(m, t, pats, sigs, k) match
+            Ok(g) -> out.push(g)
+            Err(e) ->
+                // The runtime routines declared for the functions before it go with them.
+                while m.funcs.len() > n
+                    m.funcs.pop()
+
+                return e
+
+    for k in 0..<n
+        m.funcs[k] = out[k]
+
+    ""
+end legalise
+
+// Signature `s` with every type replaced by what it becomes.
+legal_sig(m: &Module, t: LegalTable, s: SigId) -> Result[SigId, string]
+    val sig = m.sig_at(s)
+    var ps: Buf[TypeId] = buf()
+    var rs: Buf[TypeId] = buf()
+
+    for p in sig.params
+        val e = held_types(m, t, p, ps)
+
+        if e != "" then return Err(e)
+
+    for r in sig.results
+        val e = held_types(m, t, r, rs)
+
+        if e != "" then return Err(e)
+
+    Ok(m.sig(ps.view(), rs.view(), sig.variadic, sig.cc))
+end legal_sig
+
+// Appends to `out` the types a value of type `ty` becomes under table `t`.
+held_types(m: &Module, t: LegalTable, ty: TypeId, out: Buf[TypeId]) -> string
+    val e = outside(m, ty)
+
+    if e != "" then return e
+
+    m.type_at(ty) match
+        TInt(n) -> t.hold(n) match
+            HPromote(r) -> out.push(m.int(r))
+            HExpand(k) ->
+                for _ in 0..<k
+                    out.push(m.int(t.limb()))
+            _ -> out.push(ty)
+        _ -> out.push(ty)
+
+    ""
+
+// The legalised copy of function `f`.
+private legalise_func(m: &Module, t: LegalTable, pats: Patterns[Legaliser, Key], sigs: Buf[SigId], k: usize) -> Result[&Function, string]
+    val f = m.funcs[k]
+    val s = sigs[k]
+    val g = new_function(f.name, s, f.linkage, m.sig_at(s).params.view())
+
+    g.effects = f.effects
+    g.file = f.file
+
+    for l in 1..<f.locs.len()
+        val at = f.locs[l]
+
+        g.loc(at.file, at.line, at.col)
+
+    for sl in f.slots
+        g.slot(sl.name, sl.size, sl.align)
+
+    if !f.is_defined() then return Ok(g)
+
+    var vals: Buf[Buf[ValueId]] = buf()
+    var blocks: Buf[u32] = buf()
+    var regions: Buf[u32] = buf()
+
+    for _ in 0..<f.values.len()
+        vals.push(buf())
+
+    for _ in 0..<f.blocks.len()
+        blocks.push(NO_ID)
+
+    for _ in 0..<f.regions.len()
+        regions.push(NO_ID)
+
+    var c = Legaliser(m, t, f, Builder(m, g, g.entry(), NOWHERE), vals, blocks, regions, sigs, pats)
+    val e = c.region(f.body(), g.body(), Some(g.entry()))
+
+    if e != "" then Err(e) else Ok(g)
+end legalise_func
+
+// -- the default ----------------------------------------------------------------------------------
+
+// Copies original operation `i` with each operand, result and branch argument replaced by what it
+// becomes, and its regions written in turn. A call's arguments and a return's values are a boundary:
+// a promoted value crosses it zero-extended to its register, an expanded one with its top limb
+// zero-extended (D98), and a receiver assumes neither.
+copy_plain(c: *Legaliser, i: InstId) -> string
+    val n = c.src.inst_at(i)
+    val boundary = n.op match
+        OpCall(_) -> true
+        OpTailCall(_) -> true
+        OpCallIndirect(_) -> true
+        OpRet -> true
+        _ -> false
+    var args: Buf[ValueId] = buf()
+
+    for k in 0..<n.args_len
+        val v = c.src.arg(i, k)
+        val t = c.src.type_of(v)
+        val got = c.get(v)
+
+        if boundary then args.extend(c.at_boundary(got, t).view()) else args.extend(got.view())
+
+    var results: Buf[TypeId] = buf()
+
+    for k in 0..<n.nresults
+        c.legal_types(c.src.type_of(n.result(k)), results)
+
+    var succs: Buf[(BlockId, []const ValueId)] = buf()
+    var keep: Buf[Buf[ValueId]] = buf()
+
+    for k in 0..<n.succ_len
+        val s = c.src.succ(i, k)
+        var sa: Buf[ValueId] = buf()
+
+        for v in c.src.succ_args(s)
+            sa.extend(c.get(v).view())
+
+        keep.push(sa)
+        succs.push((BlockId(c.blocks[s.block.ix()]), sa.view()))
+
+    val op = n.op match
+        OpCallIndirect(s) ->
+            val ls = legal_sig(c.m, c.t, s) match
+                Ok(ls) -> ls
+                Err(e) -> return c.refuse(i, e)
+
+            OpCallIndirect(ls)
+        OpBreak(r) -> OpBreak(RegionId(c.regions[r.ix()]))
+        OpContinue(r) -> OpContinue(RegionId(c.regions[r.ix()]))
+        op -> op
+    val label = if n.nregions > 0 then c.src.region_at(n.region(0)).label else ""
+    val j = c.b.f.inst(c.b.cur, op, args.view(), results.view(), succs.view(), n.nregions, label, c.b.loc)
+    var at = 0
+
+    for k in 0..<n.nresults
+        val w = c.width_of(c.src.type_of(n.result(k)))
+        var mine: Buf[ValueId] = buf()
+
+        for _ in 0..<w
+            mine.push(c.b.f.inst_at(j).result(at))
+            at += 1
+
+        c.bind_result(i, k, mine)
+
+    val here = c.b.cur
+
+    for k in 0..<n.nregions
+        val e = c.region(n.region(k), c.b.f.inst_at(j).region(k), None)
+
+        if e != "" then return e
+
+    c.b.at(here)
+    ""
+end copy_plain

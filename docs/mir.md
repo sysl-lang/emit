@@ -99,6 +99,34 @@ over N limbs) are named `__emitrt_…`.
 never traps; EMIT's own runtime library (`emitrt`, in sysl and assembly, shipped with EMIT) for the
 calls. **Decided (Claude, 2026-12-10, D27):** the established symbol names, as above.
 
+The pass is the member `legal/` (module `sh.sysl.emit.legal`). It covers integers and pointers; an
+operation on floats or vectors is refused by name until their rows of the table exist. Its rules:
+
+- **The table is data** (`LegalTable`): register widths (the widest is the limb), the widths one
+  access moves, whether `i1` is a condition, the widest division an instruction does and a runtime
+  call covers, and the routines' names. AArch64's: `i32` and `i64`; accesses of 8, 16, 32 and 64
+  bits; `i1` a condition; `sdiv`/`udiv` to 64 bits, compiler-rt to 128. Rewrites are a pattern table
+  keyed by an operation's family and the class of the type it is judged by, one pattern a key; the
+  engine is shared with selection and peepholes. **Decided (Claude, 2026-12-10, D100).**
+- **Promotion** leaves the bits above the width unspecified; an operation that reads them extends
+  first, and a narrow overflow is checked with the operands at the top of the register. **Decided
+  (Claude, 2026-12-10, D96).** Expansion uses 64-bit limbs, least significant first, the top limb's
+  spare bits unspecified the same way. **Decided (Claude, 2026-12-10, D97).**
+- **Calls and returns** pass a promoted value zero-extended and an expanded one with its top limb
+  zero-extended; a receiver assumes neither until the IR's `zext`/`sext` marks say so. **Decided
+  (Claude, 2026-12-10, D98).**
+- **Division** of 65 to 128 bits calls compiler-rt with each `i128` as two `i64` limbs, after the
+  zero divisor and MIN / −1 are checked and the operands frozen, so the routine never sees what it
+  leaves undefined (D95). Wider division is not a call into `emitrt` but a shift-and-subtract `loop`
+  over the limbs, which needs no runtime and suits a target with no divide at all; when `emitrt`
+  ships an N-limb routine, the table moves wide division to it. **Decided (Claude, 2026-12-10,
+  D95, D99).** This replaces "`div`/`rem` a call into EMIT's runtime" in the table above for widths
+  above 128 bits.
+- **After legalisation** every value is `i32`, `i64`, a pointer or a condition `i1`, with `i8` and
+  `i16` only as a load feeding `ext` or a `trunc.wrap` feeding a store or a fill; `legal_errors`
+  checks it. A `volatile` access the table cannot move in one is refused, since a volatile access is
+  one access; a wide length saturates. **Decided (Claude, 2026-12-10, D101).**
+
 ## Selection
 
 Selection turns legal IR into MIR on virtual registers.

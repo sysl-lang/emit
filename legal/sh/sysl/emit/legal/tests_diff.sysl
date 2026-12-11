@@ -1,0 +1,367 @@
+module sh.sysl.emit.legal
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{str_builder}
+import sh.sysl.emit.ir.*
+import sh.sysl.emit.interp.{run_func, run_text, default_options, Outcome, EReturned, EUndefined, EError, IVal}
+
+// The differential check every legalisation test runs through (`docs/interpreter.md § What a
+// comparison checks`): a module is parsed twice, one copy legalised for AArch64, verified and checked
+// to hold only legal types, and both copies' `@main` run on the same arguments. The legalised entry
+// takes each argument as its hold says — a promoted one zero-extended in its register, an expanded
+// one as zero-extended limbs — and its results are read back the same way, so they must come back
+// with the bits above the width zero. The legalised run must refine the original: the same outcome
+// written the same way (results, a trap's kind, operation and location, the output), except that a
+// poison result may come back as anything and undefined behaviour permits anything.
+
+// The value `text` writes, for type `ty`: `-1`, `0x1ffff`, `poison`.
+private value(ty: string, text: string) -> IVal
+    val src = if text == "poison" then s"poison ${ty}" else s"${ty} ${text}"
+    val o = run_text(s"emit 1\nfunc @main() -> ${ty} {\n    ret ${src}\n}\n", default_options())
+
+    o.end match
+        EReturned(vs) -> vs[0]
+        _ -> panic(s"cannot read ${ty} ${text}: ${o.text()}")
+
+// What `v`, of original type `t`, is passed as to the legalised function.
+private passed(m: &Module, t: TypeId, v: IVal, out: Buf[IVal])
+    val n = m.int_bits(t)
+
+    if n == 0
+        out.push(v)
+        return
+
+    aarch64_table().hold(n) match
+        HPromote(r) ->
+            var w: Buf[u64] = buf()
+
+            w.push(if v.poison then 0 else v.w[0])
+            out.push(IVal(r, v.poison, w, false, 0))
+        HExpand(k) ->
+            for j in 0..<k
+                var w: Buf[u64] = buf()
+
+                w.push(if v.poison || usize(j) >= v.w.len() then 0 else v.w[usize(j)])
+                out.push(IVal(64, v.poison, w, false, 0))
+        _ -> out.push(v)
+
+// The original results of types `ts`, read back from the legalised values `ws`, or why they cannot be.
+private read_back(m: &Module, ts: Buf[TypeId], ws: Buf[IVal]) -> Result[Buf[IVal], string]
+    var out: Buf[IVal] = buf()
+    var at: usize = 0
+
+    for t in ts
+        val n = m.int_bits(t)
+        val (k, r) = if n == 0 then (u32(1), u32(0)) else aarch64_table().hold(n) match
+            HPromote(r) -> (u32(1), r)
+            HExpand(k) -> (k, u32(64))
+            _ -> (u32(1), u32(0))
+
+        if r == 0
+            out.push(ws[at])
+            at += 1
+            continue
+
+        var words: Buf[u64] = buf()
+        var poison = false
+
+        for j in 0..<usize(k)
+            val x = ws[at + j]
+
+            if x.poison then poison = true
+
+            words.push(x.w[0])
+
+        at += usize(k)
+
+        if poison
+            var zs: Buf[u64] = buf()
+
+            for _ in 0..<words.len()
+                zs.push(0)
+
+            out.push(IVal(n, true, zs, false, 0))
+            continue
+
+        val top = n - 64 * (k - 1)
+
+        if top < 64 && (words[words.len() - 1] >> u64(top)) != 0
+            return Err(s"a result of ${type_text(m, t)} came back with the bits above its width set")
+
+        out.push(IVal(n, false, words, false, 0))
+
+    Ok(out)
+end read_back
+
+// Whether outcome `got` refines `want`, or why not.
+private refines(want: Outcome, got: Outcome) -> string
+    if want.end is EUndefined(_, _, _) then return ""
+
+    if want.output_text() != got.output_text() then return s"wrote ${got.output_text()}"
+
+    want.end match
+        EReturned(vs) -> got.end match
+            EReturned(ws) ->
+                if vs.len() != ws.len() then return got.text()
+
+                for k in 0..<vs.len()
+                    if vs[k].poison then continue
+
+                    if vs[k].poison != ws[k].poison || vs[k].bits != ws[k].bits then return got.text()
+
+                    for j in 0..<vs[k].w.len()
+                        if vs[k].w[j] != ws[k].w[j] then return got.text()
+
+                ""
+            _ -> got.text()
+        _ -> if want.text() == got.text() then "" else got.text()
+
+// Legalises `text` for AArch64 and runs `@main` on each case's arguments (written as `value` reads
+// them, separated by ", "; "" for none) in both modules. Answers a line a case: the arguments and the
+// original's outcome, followed by ` ≠ ` and the legalised outcome where it does not refine it. A
+// module that does not legalise, verify, or hold only legal types answers why instead.
+diff(text: string, cases: []const string) -> string
+    val m = parse_module(text, 64).unwrap()
+    val lm = parse_module(text, 64).unwrap()
+    val bad = verify_text(m)
+
+    if bad != "" then return s"the original does not verify: ${bad}"
+
+    val e = legalise(lm, aarch64_table())
+
+    if e != "" then return s"refused: ${e}"
+
+    val v = verify_text(lm)
+
+    if v != "" then return s"the legalised module does not verify: ${v}\n${print_module(lm)}"
+
+    val l = legal_errors(lm, aarch64_table())
+
+    if l != "" then return s"the legalised module is not legal: ${l}\n${print_module(lm)}"
+
+    var f = m.funcs[0]
+
+    for x in m.funcs
+        if x.name == "main" then f = x
+
+    val sig = m.sig_at(f.sig)
+    var b = str_builder()
+    var first = true
+
+    for c in cases
+        var args: Buf[IVal] = buf()
+        var largs: Buf[IVal] = buf()
+
+        if c != ""
+            val parts = c.split(", ")
+
+            for k in 0..<parts.len
+                val t = sig.params[k]
+                val x = value(type_text(m, t), parts[k])
+
+                args.push(x)
+                passed(m, t, x, largs)
+
+        val want = run_func(m, "main", args, default_options())
+        val got = run_func(lm, "main", largs, default_options())
+        val back = got.end match
+            EReturned(ws) -> read_back(m, sig.results, ws) match
+                Ok(vs) -> Outcome(got.output, EReturned(vs), got.places)
+                Err(why) -> Outcome(got.output, EError(why), got.places)
+            _ -> got
+        val why = refines(want, back)
+
+        if !first then b.push("\n")
+
+        first = false
+        b.push(if c == "" then want.text() else s"${c}: ${want.text()}")
+
+        if why != "" then b.push(s" ≠ ${why}")
+
+    b.finish()
+end diff
+
+// `diff` over many cases, each line of the answer against the case's expected outcome, so a failure
+// names its case.
+check_diff(text: string, cases: []const (string, string))
+    var ins: Buf[string] = buf()
+
+    for (c, _) in cases
+        ins.push(c)
+
+    val got = diff(text, ins.view())
+    val lines = got.split("\n")
+
+    if lines.len != cases.len
+        assert_eq(got, "one line per case")
+        return
+
+    for k in 0..<cases.len
+        val (c, want) = cases[k]
+
+        assert_eq(lines[k], if c == "" then want else s"${c}: ${want}")
+
+// The edge values of an `n`-bit integer, as `value` reads them: 0, 1, 2, −1, −2, the signed minimum and
+// maximum and one inside each, and beyond 64 bits the values either side of the first limb's carry
+// (2⁶⁴ − 1, 2⁶⁴, 2⁶⁴ + 1), and of the last limb's for widths of three limbs and more; poison last.
+edges(n: u32) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    if n == 1
+        out.push("0")
+        out.push("1")
+        out.push("poison")
+        return out
+
+    val k = usize((n + 63) / 64)
+    val words = (lo: u64, rest: u64, top: u64) ->
+        var w: Buf[u64] = buf()
+
+        w.push(lo)
+
+        for _ in 1..<k
+            w.push(rest)
+
+        if k > 1 then w[k - 1] = top
+
+        mask_top(w, n)
+        int_text(n, w)
+    val sign = if n % 64 == 0 then u64(1) << 63 else u64(1) << u64(n % 64 - 1)
+
+    out.push("0")
+    out.push("1")
+    out.push("2")
+    out.push("-1")
+    out.push("-2")
+    out.push(words(if k == 1 then sign else 0, 0, sign))
+    out.push(words(if k == 1 then sign + 1 else 1, 0, sign))
+    out.push(words(if k == 1 then sign - 1 else ~u64(0), ~u64(0), sign - 1))
+    out.push(words(if k == 1 then sign - 2 else ~u64(0) - 1, ~u64(0), sign - 1))
+
+    if n > 64
+        out.push("0xffffffffffffffff")
+        out.push("0x10000000000000000")
+        out.push("0x10000000000000001")
+
+    if n > 128
+        out.push("0xffffffffffffffffffffffffffffffff")
+        out.push("0x100000000000000000000000000000000")
+
+    out.push("poison")
+    out
+end edges
+
+// `text`'s `@main` over every case `vals` makes — each value alone when `arity` is 1, every pair when
+// it is 2 — through `diff`. Answers the lines that do not refine, or when all do, how many of the
+// original's runs returned, returned poison, trapped and were undefined: `60/9/8/4`.
+sweep(text: string, vals: Buf[string], arity: u32) -> string
+    var cases: Buf[string] = buf()
+
+    for a in vals
+        if arity == 1
+            cases.push(a)
+        else
+            for b in vals
+                cases.push(s"${a}, ${b}")
+
+    val got = diff(text, cases.view())
+    val lines = got.split("\n")
+
+    if lines.len != cases.len() then return got
+
+    var bad = str_builder()
+    var (r, p, t, u, o) = (0, 0, 0, 0, 0)
+
+    for line in lines
+        if line.contains(" ≠ ")
+            bad.push(line)
+            bad.push("\n")
+        else if line.contains(": ret") && line.contains("poison")
+            p += 1
+        else if line.contains(": ret")
+            r += 1
+        else if line.contains(": trap")
+            t += 1
+        else if line.contains(": UB")
+            u += 1
+        else
+            o += 1
+            bad.push(line)
+            bad.push("\n")
+
+    val b = bad.finish()
+
+    if b != "" then b else s"${r}/${p}/${t}/${u}"
+end sweep
+
+// The program `make` writes for each type of `widths`, swept over that width's edges: one line,
+// `label: i8 61/39/0/0, i13 …`, or the first width's mismatches.
+across(label: string, make: &Fn(string) -> string, arity: u32, widths: []const u32) -> string
+    var b = str_builder()
+
+    b.push(s"${label}:")
+
+    for k in 0..<widths.len
+        val w = widths[k]
+        val r = sweep(make(s"i${w}"), edges(w), arity)
+
+        if r.contains("\n") || r.contains(" ") then return s"${label} i${w}:\n${r}"
+
+        b.push(if k == 0 then " " else ", ")
+        b.push(s"i${w} ${r}")
+
+    b.finish()
+
+// The lines `across` gives for each of `labels`, joined.
+lines(labels: []const string, make: &Fn(string, string) -> string, arity: u32, widths: []const u32) -> string
+    var b = str_builder()
+
+    for k in 0..<labels.len
+        val op = labels[k]
+
+        if k > 0 then b.push("\n")
+
+        b.push(across(op, (ty: string) -> make(op, ty), arity, widths))
+
+    b.finish()
+
+// -- programs ----------------------------------------------------------------------------------------
+
+// `@main(%a, %b)` returning `op %a, %b` of type `ty`, at 2:5.
+bin(op: string, ty: string) -> string = s"emit 1\nfunc @main(%a: ${ty}, %b: ${ty}) -> ${ty} {\n    %r = ${op} %a, %b  #2:5\n    ret %r\n}\n"
+
+// The same for a `flag` mode, returning the value and the flag.
+binf(op: string, ty: string) -> string = s"emit 1\nfunc @main(%a: ${ty}, %b: ${ty}) -> (${ty}, i1) {\n    %r, %f = ${op} %a, %b  #2:5\n    ret %r, %f\n}\n"
+
+// `@main(%a)` returning `op %a`.
+un(op: string, ty: string) -> string = s"emit 1\nfunc @main(%a: ${ty}) -> ${ty} {\n    %r = ${op} %a  #2:5\n    ret %r\n}\n"
+
+// The same for a `flag` mode.
+unf(op: string, ty: string) -> string = s"emit 1\nfunc @main(%a: ${ty}) -> (${ty}, i1) {\n    %r, %f = ${op} %a  #2:5\n    ret %r, %f\n}\n"
+
+// `@main(%a, %b)` returning the `i1` of `op %a, %b`.
+pred(op: string, ty: string) -> string = s"emit 1\nfunc @main(%a: ${ty}, %b: ${ty}) -> i1 {\n    %r = ${op} %a, %b  #2:5\n    ret %r\n}\n"
+
+// `@main(%a)` returning `op to, %a` (an `ext` or `trunc`).
+conv(op: string, from: string, to: string) -> string = s"emit 1\nfunc @main(%a: ${from}) -> ${to} {\n    %r = ${op} ${to}, %a  #2:5\n    ret %r\n}\n"
+
+// The legalised text of `text`, or why there is none.
+legalised(text: string) -> string
+    val m = parse_module(text, 64).unwrap()
+    val e = legalise(m, aarch64_table())
+
+    if e != "" then return s"refused: ${e}"
+
+    val v = verify_text(m)
+
+    if v != "" then return s"does not verify: ${v}"
+
+    val l = legal_errors(m, aarch64_table())
+
+    if l != "" then return s"not legal: ${l}"
+
+    print_module(m)
+
+// The refusal legalising `text` gives.
+refusal(text: string) -> string = legalise(parse_module(text, 64).unwrap(), aarch64_table())

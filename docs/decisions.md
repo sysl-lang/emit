@@ -1352,3 +1352,147 @@ with the value; nothing is lost that exposure would have to stand in for.
 **Why:** it is the one place an address escapes its provenance without an operation saying so, which
 is LLVM's provenance-bug class; the cost is that dead integer loads need a proof to delete, which
 mem2reg and store-to-load forwarding already have.
+
+## D95. Wide division up to 128 bits calls compiler-rt, which never sees what it leaves undefined
+*2026-12-10 · `mir.md` § Legalisation; `ir.md` § Undefined behaviour (item 7); `interpreter.md` §
+Calls out of the module; `legal/…/expand.sysl`, `table.sysl`; `interp/…/machine.sysl`*
+
+**Decision:** A `div`/`rem` of 65 to 128 bits becomes a call to `__divti3`, `__udivti3`, `__modti3`
+or `__umodti3`, declared with each `i128` as two `i64` limbs, least significant first —
+`(i64, i64, i64, i64) -> (i64, i64)`, AAPCS64's own passing of `__int128` — and its operands extended
+to 128 bits as the operation's signedness says. Before the call the legalised code checks the zero
+divisor and the original width's MIN / −1 on the operands as they are: the `trap` mode raises each
+with a 64-bit division of the same kind that traps just then, so the trap keeps its kind, operation
+and location; the `poison` mode selects poison. The call gets frozen operands and a divisor of one in
+place of a bad one, so the routine never sees poison, zero or an overflow. The interpreter hosts the
+four routines under both signatures, the C one with `i128`s and the limb one, and treats a zero
+divisor or MIN / −1 reaching them as undefined behaviour (item 7, a broken promise), as compiler-rt
+leaves it.
+**Alternatives:** *The routines trap in the interpreter* — compiler-rt promises no trap (and an
+AArch64 `udiv` by zero gives 0 rather than trapping), so a legaliser that let a zero through would
+pass the differential test while compiled code returned garbage. *An `i128` signature in the legalised module* —
+`i128` is not a type AArch64 holds, so the declaration itself would be illegal. *EMIT's own routine*
+— D27 already chose the established names, and Darwin's libraries supply these.
+**Why:** the checks are cheap next to the call, and making the host's undefined behaviour exactly
+compiler-rt's is what lets the interpreter catch a legaliser that leaves a check out.
+
+## D96. A promoted value's bits above its width are unspecified
+*2026-12-10 · `mir.md` § Legalisation; `legal/…/promote.sysl`*
+
+**Decision:** An integer narrower than a register (`i8`, `i13`, `i40`) lives in the narrowest
+register that holds it (`w` or `x`), and the bits above its width are unspecified: an operation that
+leaves garbage there (`add.wrap`, `shl`, `not`, a `mul`) does not clean it up. An operation that reads
+those bits extends its operands first — a comparison, a division, a right shift, a shift's amount,
+a count, `min`/`max`, `ext`, a `switch`, an address — as its signedness says. An operation whose
+overflow is judged at the narrow width (`add.trap.s` on `i13`) works on operands shifted to the top of
+the register, where the register's own overflow is exactly the narrow one, and shifts the result back
+down. Those bits are never poison unless the value is.
+**Alternatives:** *Keep every promoted value zero- or sign-extended* (an invariant, as LLVM's
+`ZExtPromotedInteger`/`SExtPromotedInteger` each enforce per use) — every `add.wrap` pays a mask to
+keep it, and most of those masks are dead. *Extend only at the boundary of a basic block* — the walk
+would have to know which values cross one; nothing here needs to.
+**Why:** the extensions land exactly where a narrow width shows, and AArch64 has the instructions for
+them for free (`sxtb`, `uxth`, an extending compare `cmp w0, w1, sxth`, `ubfx`), so selection folds
+most of them away.
+
+## D97. An expanded integer is register-width limbs, least significant first
+*2026-12-10 · `mir.md` § Legalisation; `legal/…/expand.sysl`*
+
+**Decision:** An integer wider than the widest register is held in ⌈N / 64⌉ limbs of 64 bits, least
+significant first, the top limb's bits above the width unspecified as a promoted value's are (D96).
+`add`/`sub` are carry and borrow chains of flag operations, `mul` a schoolbook product of 64 × 64 →
+128-bit partial products, comparisons run from the top limb down, shifts move whole limbs and then
+bits, and every overflow is judged at the original width from the top limbs or from the product's
+bits above the width; a trap is raised by the original operation over operands chosen to trap just
+then. A call's or a return's value is the limbs in order, as AAPCS64 passes `__int128` in a register
+pair.
+**Alternatives:** *Halving* (LLVM's `ExpandIntegerResult` splits an `i256` into two `i128`s and
+legalises again) — it walks the type down a power of two at a time, so an `i100` is first an `i128`
+and then two `i64`s with a ragged top; the limb count is known at once, and one level of rewriting is
+easier to check. *Byte limbs on every target* — wastes the register.
+**Why:** the shape a limb loop wants is the shape selection wants; the top limb's unspecified bits
+follow the promoted rule, so there is one rule, not two.
+
+## D98. Values cross a call or a return with zero above their width, and a receiver assumes nothing
+*2026-12-10 · `mir.md` § Legalisation; `legal/…/emit.sysl` (`at_boundary`)*
+
+**Decision:** A promoted value passed to a call, a tail call or an indirect call, or returned, is
+zero-extended to its register first; an expanded one has its top limb zero-extended. The receiver —
+the callee reading a parameter, the caller reading a result — still treats the bits above the width
+as unspecified (D96). The signature's types become registers and limbs. When the IR's `zext`/`sext`
+marks on narrow parameters (`ir.md` § Calls) are implemented, a marked parameter is extended as its
+mark says and a receiver may rely on it, as Darwin's convention lets a callee rely on its caller's
+`sxtb`; until then nothing is marked, and nothing is assumed.
+**Alternatives:** *Pass the register as it is* — a C callee compiled by clang relies on Darwin's
+caller-side extension, so EMIT code calling it would break. *Sign-extend* — `ext.u` would then cost a
+mask at every callee; zero is right for every unsigned type and for `bool`, and C's signed types will
+name `sext`. *Assume the extension in the receiver* — sound only once both sides are EMIT's or the
+mark says so.
+**Why:** a caller that extends and a callee that does not assume is correct against every caller and
+callee, EMIT's or clang's; the cost is one extension per narrow argument, which Darwin pays anyway.
+
+## D99. Division above the runtime's width is a shift-and-subtract loop over the limbs
+*2026-12-10 · `mir.md` § Legalisation; `legal/…/expand.sysl` (`divide_loop`), `table.sysl`*
+
+**Decision:** A `div`/`rem` wider than the table's runtime limit (128 bits on AArch64) is legalised
+in place to a structured `loop` over the limbs: the dividend's magnitude is shifted into a remainder
+one bit a turn, the divisor's magnitude subtracted wherever it fits and that choice shifted into the
+quotient, once for each bit of the limbs, after which the quotient takes the operands' sign and the
+remainder the dividend's. The zero divisor and MIN / −1 are checked first and the operands frozen and
+replaced as for the call (D95), so the loop decides only on its counter. No width is refused.
+**Alternatives:** *Refuse* — `design.md` makes every width legal and every operation lowered for every
+target; a refusal is a hole in that. *A trap for widths with no routine* — D26 forbids legalisation
+inventing traps. *Call an `__emitrt_` N-limb routine* (D27's name for it) — it does not exist yet on
+any platform, so the program would not link; when `emitrt` ships it, raising the table's limit or
+adding a row for it moves wide division to the call without touching the pattern. *Knuth's
+algorithm D inline* — far more code for an operation this rare, and each step needs a 128 / 64
+division AArch64 does not have.
+**Why:** it is correct by construction for every width, self-contained (no runtime, no new host
+function, checked by the interpreter like any IR), and the same loop is what a target with no
+divide instruction at all (`design.md`'s first-class small targets) needs for every width.
+
+## D100. Legalisation's legal set is a table, its rewrites a keyed pattern table, and the engine is
+shared
+*2026-12-10 · `design.md` § What EMIT takes from MLIR (item 4); `mir.md` § Legalisation;
+`legal/…/table.sysl`, `engine.sysl`, `patterns.sysl`*
+
+**Decision:** A target's legal set is data, a `LegalTable`: its register widths (the widest is the
+limb), the widths one access moves, whether `i1` is held as a condition, the widest division an
+instruction does and a runtime call covers, and the routines' names. Every hold the pass needs —
+legal, condition, promoted to a register, expanded into limbs — is answered by the table and nothing
+else. Rewrites are a pattern table from a **key** (here an operation's family and the class of the
+type it is judged by) to one pattern; a key with a second pattern is refused by name, so the order
+patterns are added in never decides anything; an operation whose key has none is copied with its
+operands mapped. The engine (`Patterns[C, K]`, `apply`) knows nothing about legalisation, so
+selection and peepholes reuse it with their own keys and contexts. The pass covers integers and
+pointers; an operation on floats or vectors, or a value of their type, is refused by the exact
+message `the pass legalises integers and pointers; f32 is outside it`.
+**Alternatives:** *MLIR's dialect conversion* — patterns with benefits, tried in order, legality by
+callback; the result depends on which pattern wins a tie, and "illegal after conversion" is found at
+run time. *LLVM's `TargetLowering` action tables* (`setOperationAction(ISD::SDIV, MVT::i128,
+LibCall)`) — a table per (operation, type), but the actions are interpreted by a legaliser full of
+target hooks, so the description and the code drift apart.
+**Why:** one pattern per key makes the rewrite a function, which is what a reviewer can check and a
+test can cover key by key; the table keeps every target fact in one place, so a second target is a
+second table.
+
+## D101. Bytes and halves only at memory, `i1` as a condition, and a volatile access stays one
+*2026-12-10 · `mir.md` § Legalisation; `legal/…/convert.sysl`, `check.sysl`*
+
+**Decision:** After legalisation every value is a register width (`i32`, `i64`), a pointer, or an
+`i1` a condition does (comparisons give it; `br.if`, `if`, `select`, logic, `freeze`, block arguments,
+calls and `ext` take it). The one other integer is a width one access moves (`i8`, `i16`), and only in
+the shapes selection makes `ldrb`/`strb` of: a `load` used only by `ext`, or a `trunc.wrap` used only
+as a stored value or a fill's byte. A load or store of any other width becomes the table's accesses,
+least significant first, each at its offset's alignment; a store writes zero above the width
+(`ir.md` § Memory). A `volatile` access the table cannot move in one access is refused — `ir.md`
+makes a volatile access always one access of the stated width — with the message `a volatile i24
+takes 2 accesses on aarch64, and a volatile access must be one access`. A length (`alloca`, `copy`,
+`fill`) is read unsigned; an expanded one above the limb's range saturates to the limb's maximum, a
+count no allocation or access can have, so the operation fails as the original's would.
+`legal_errors` checks all of this and is run on every legalised module the tests make.
+**Alternatives:** *Promote `i1` like any narrow width* — every condition would round-trip through a
+register and a compare. *Split a volatile access* — breaks its one guarantee, silently. *Cut a wide
+length to its low limb* — turns 2⁶⁴ + 4 bytes into 4, a defined program out of an undefined one.
+**Why:** the legal set says exactly what selection must cover, and `legal_errors` makes that a
+checked promise rather than a convention.

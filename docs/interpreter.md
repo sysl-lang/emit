@@ -179,6 +179,13 @@ refused size leaves `p` alive. `memcmp` gives the difference of the first differ
 unsigned bytes. `memcpy` and friends check their accesses as `copy` and `fill` do, with the
 function's name in the report (`@memcpy's source: …`).
 
+**Provided (D95):** compiler-rt's `i128` divisions `__divti3`, `__udivti3`, `__modti3` and
+`__umodti3`, the calls legalisation makes. Each is taken with C's signature, `(i128, i128) -> i128`,
+or with legalisation's, each `i128` two `i64` limbs least significant first, `(i64, i64, i64, i64) ->
+(i64, i64)`, and gives its result the same way. A zero divisor, or `__divti3`/`__modti3` on the signed
+minimum and −1, is undefined behaviour (item 7, `@__udivti3's divisor is zero`, `@__divti3
+overflows: MIN / -1`), since compiler-rt leaves both undefined.
+
 The `__atomic_*` ABI is among the host functions (`ir.md § Atomics`, D71). That covers the generic
 functions (`__atomic_load(n, p, ret, order)`, `__atomic_store`, `__atomic_exchange`,
 `__atomic_compare_exchange`) and the sized ones that a wide atomic lowers to. Each call is one

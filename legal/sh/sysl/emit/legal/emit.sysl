@@ -1,0 +1,181 @@
+module sh.sysl.emit.legal
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// The pieces every legalisation pattern writes with: extensions of a promoted value's low bits,
+// shifts that put a narrow value at the top of a register (where a register-width overflow check is
+// exactly the narrow one), the operations that trap exactly when a computed condition holds, and the
+// canonical limbs of any held value.
+
+// The `bits`-bit mask of the low `n` bits.
+low_mask(n: u32) -> u64 = if n >= 64 then ~u64(0) else (u64(1) << u64(n)) - 1
+
+// The signed minimum and maximum of `w` bits, as words.
+min_signed(w: u32) -> u64 = u64(1) << u64(w - 1)
+max_signed(w: u32) -> u64 = min_signed(w) - 1
+
+impl Legaliser
+    // -- operations at a register's width ---------------------------------------------------------
+
+    and(*self, a: ValueId, b: ValueId) -> ValueId = self.b.bit(BwAnd, a, b)
+    or(*self, a: ValueId, b: ValueId) -> ValueId = self.b.bit(BwOr, a, b)
+    xor(*self, a: ValueId, b: ValueId) -> ValueId = self.b.bit(BwXor, a, b)
+
+    // `a` shifted by a constant `s` (taken modulo the width, as `.mod` does).
+    shl_by(*self, a: ValueId, w: u32, s: u32) -> ValueId = if s == 0 then a else self.b.shift(ShShl, AmMod, a, self.int(w, i64(s)))
+    shr_by(*self, a: ValueId, w: u32, s: u32) -> ValueId = if s == 0 then a else self.b.shift(ShShrU, AmMod, a, self.int(w, i64(s)))
+    sar_by(*self, a: ValueId, w: u32, s: u32) -> ValueId = if s == 0 then a else self.b.shift(ShShrS, AmMod, a, self.int(w, i64(s)))
+
+    // The low `n` bits of `w`-bit `v`, zero-extended.
+    zx(*self, v: ValueId, n: u32, w: u32) -> ValueId = if n >= w then v else self.and(v, self.word(w, low_mask(n)))
+
+    // The low `n` bits of `w`-bit `v`, sign-extended.
+    sx(*self, v: ValueId, n: u32, w: u32) -> ValueId = if n >= w then v else self.sar_by(self.shl_by(v, w, w - n), w, w - n)
+
+    // The low `n` bits of `w`-bit `v`, extended as `signed` says.
+    ext_low(*self, v: ValueId, n: u32, w: u32, signed: bool) -> ValueId = if signed then self.sx(v, n, w) else self.zx(v, n, w)
+
+    // The low `n` bits of `w`-bit `v` moved to the top, the rest zero: a `w`-bit add, subtract,
+    // negate or absolute value of such values overflows exactly when the `n`-bit one does.
+    up(*self, v: ValueId, n: u32, w: u32) -> ValueId = self.shl_by(v, w, w - n)
+
+    // The top `n` bits of `w`-bit `v` moved back down, zero-extended.
+    down(*self, v: ValueId, n: u32, w: u32) -> ValueId = self.shr_by(v, w, w - n)
+
+    // `v` widened to `to` bits by `ext`, or as it is when it is that wide.
+    widen(*self, signed: bool, v: ValueId, to: u32) -> ValueId =
+        if self.b.f.type_of(v) == self.ty(to) then v else self.b.ext(signed, self.ty(to), v)
+
+    // `v` cut to `to` bits by `trunc.wrap`, or as it is when it is that wide.
+    narrow(*self, v: ValueId, to: u32) -> ValueId = if self.b.f.type_of(v) == self.ty(to) then v else self.b.trunc(TrWrap, self.ty(to), v)
+
+    // The `i1` of bit 0 of `w`-bit `v`.
+    bool_of(*self, v: ValueId, w: u32) -> ValueId = self.b.cmp(CcNe, self.and(v, self.int(w, 1)), self.int(w, 0))
+
+    // Poison of `w` bits.
+    poison(*self, w: u32) -> ValueId = self.b.poison(self.ty(w))
+
+    // Whether `w`-bit `v` is zero.
+    is_zero(*self, v: ValueId, w: u32) -> ValueId = self.b.cmp(CcEq, v, self.int(w, 0))
+
+    // -- traps ------------------------------------------------------------------------------------
+
+    // Writes the `w`-bit operation that traps exactly as `op` (a `trap` mode of `add`, `sub`, `mul`,
+    // `neg` or `abs`) would when the `i1` `f` is 1, and does nothing when it is 0: the overflow is
+    // computed, then re-raised by the same operation over operands chosen to overflow just then
+    // (`add.trap.s MAX, f`, `sub.trap.u 0, f`, `mul.trap.su MIN, f + 1`, `neg.trap.s f << (w − 1)`).
+    // The trap keeps its kind and the operation's name; a poison `f` is a poison operand, which is
+    // undefined behaviour as the original's was.
+    raise_ovf(*self, op: Op, f: ValueId, w: u32)
+        val one = self.widen(false, f, w)
+
+        op match
+            OpArith(ArAdd, OvTrap(s)) ->
+                val base = s match
+                    SgS -> max_signed(w)
+                    _ -> ~u64(0)
+
+                self.b.add(OvTrap(s), self.word(w, base), one)
+            OpArith(ArSub, OvTrap(s)) ->
+                val base = s match
+                    SgS -> min_signed(w)
+                    _ -> 0
+
+                self.b.sub(OvTrap(s), self.word(w, base), one)
+            OpArith(ArMul, OvTrap(s)) -> self.b.mul(OvTrap(s), self.word(w, min_signed(w)), self.b.add(OvWrap, one, self.int(w, 1)))
+            OpNeg(OvTrap(s)) -> s match
+                SgS -> self.b.neg(OvTrap(s), self.shl_by(one, w, w - 1))
+                _ -> self.b.neg(OvTrap(s), one)
+            OpAbs(OvTrap(s)) -> self.b.abs(OvTrap(s), self.shl_by(one, w, w - 1))
+            _ -> ()
+    end raise_ovf
+
+    // Writes the `w`-bit division `k` in the `trap` mode that traps (division by zero) exactly when
+    // the `i1` `z` is 1: `1 / (z ? 0 : 1)`.
+    raise_div0(*self, k: DivKind, z: ValueId, w: u32) = self.b.div(k, DmTrap, self.int(w, 1), self.b.select(z, self.int(w, 0), self.int(w, 1)))
+
+    // Writes the `w`-bit signed division `k` in the `trap` mode that traps (division overflow) exactly
+    // when the `i1` `o` is 1: `MIN / (o ? −1 : 1)`.
+    raise_div_ovf(*self, k: DivKind, o: ValueId, w: u32) =
+        self.b.div(k, DmTrap, self.word(w, min_signed(w)), self.b.select(o, self.int(w, -1), self.int(w, 1)))
+
+    // -- boundaries -------------------------------------------------------------------------------
+
+    // Values `vs`, of original type `t`, as they cross a call or a return: a promoted value
+    // zero-extended to its register, an expanded one with its top limb zero-extended.
+    at_boundary(*self, vs: Buf[ValueId], t: TypeId) -> Buf[ValueId]
+        val n = self.bits(t)
+
+        self.hold(t) match
+            HPromote(r) ->
+                var out: Buf[ValueId] = buf()
+
+                out.push(self.zx(vs[0], n, r))
+                out
+            HExpand(k) ->
+                var out: Buf[ValueId] = buf()
+                val l = self.t.limb()
+
+                for j in 0..<k - 1
+                    out.push(vs[usize(j)])
+
+                out.push(self.zx(vs[usize(k - 1)], n - l * (k - 1), l))
+                out
+            _ -> vs
+
+    // -- limbs ------------------------------------------------------------------------------------
+
+    // The limbs of `vs`, an `n`-bit value held as `h`, each the limb width, the last extended from the
+    // value's top as `signed` says: the value exactly, at a whole number of limbs.
+    canon(*self, vs: Buf[ValueId], n: u32, h: Hold, signed: bool) -> Buf[ValueId]
+        val l = self.t.limb()
+        var out: Buf[ValueId] = buf()
+
+        h match
+            HBool -> out.push(self.widen(signed, vs[0], l))
+            HLegal -> out.push(self.widen(signed, vs[0], l))
+            HPromote(r) -> out.push(self.widen(signed, self.ext_low(vs[0], n, r, signed), l))
+            HExpand(k) ->
+                for j in 0..<k - 1
+                    out.push(vs[usize(j)])
+
+                out.push(self.ext_low(vs[usize(k - 1)], n - l * (k - 1), l, signed))
+
+        out
+    end canon
+
+    // `ls`, canonical limbs of a value extended as `signed` says, extended to `k` limbs.
+    extend_to(*self, ls: Buf[ValueId], k: u32, signed: bool) -> Buf[ValueId]
+        val l = self.t.limb()
+        var out: Buf[ValueId] = buf()
+
+        out.extend(ls.view())
+
+        if usize(k) > ls.len()
+            val fill = if signed then self.sar_by(ls[ls.len() - 1], l, l - 1) else self.int(l, 0)
+
+            while out.len() < usize(k)
+                out.push(fill)
+
+        out
+
+    // The `i1` that is 1 when limbs `a` and `b` are equal, limb by limb.
+    limbs_eq(*self, a: Buf[ValueId], b: Buf[ValueId]) -> ValueId
+        val l = self.t.limb()
+        var d = self.xor(a[0], b[0])
+
+        for j in 1..<a.len()
+            d = self.or(d, self.xor(a[j], b[j]))
+
+        self.is_zero(d, l)
+
+    // The `i1` that is 1 when every limb of `a` is zero.
+    limbs_zero(*self, a: Buf[ValueId]) -> ValueId
+        var d = a[0]
+
+        for j in 1..<a.len()
+            d = self.or(d, a[j])
+
+        self.is_zero(d, self.t.limb())
+end Legaliser

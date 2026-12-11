@@ -1,0 +1,923 @@
+module sh.sysl.emit.legal
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// Expansion (`docs/mir.md § Legalisation`): an integer wider than the widest register is held in
+// limbs of that width, least significant first, the last one's bits above the width unspecified
+// (D97). Each operation is written over the limbs: carry and borrow chains, a schoolbook product,
+// comparisons from the top limb down, shifts that move whole limbs and then bits, and a division up
+// to the table's limit as a call into the runtime, above it as a loop. An overflow is judged at the original
+// width, from the top bit of the top limbs or from the bits a product has above the width, and a trap
+// is raised by the original operation over operands chosen to trap just then (`raise_ovf`).
+
+impl Legaliser
+    // The limb width, the limb count and the bits in the top limb of an `n`-bit expanded integer.
+    shape(self, n: u32) -> (u32, u32, u32)
+        val l = self.t.limb()
+        val k = (n + l - 1) / l
+
+        (l, k, n - l * (k - 1))
+
+    // `k` zero limbs.
+    zeros(*self, k: u32) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+
+        for _ in 0..<k
+            out.push(self.int(self.t.limb(), 0))
+
+        out
+
+    // -- add and subtract -------------------------------------------------------------------------
+
+    // The limbs below the top of `a` ± `b` and the carry (or borrow) into the top limb.
+    chain(*self, k: Arith, a: Buf[ValueId], b: Buf[ValueId]) -> (Buf[ValueId], ValueId)
+        var out: Buf[ValueId] = buf()
+        var carry: Option[ValueId] = None
+
+        for j in 0..<a.len() - 1
+            val (r, c1) = self.b.arith_flag(k, SgU, a[j], b[j])
+
+            carry match
+                None ->
+                    out.push(r)
+                    carry = Some(c1)
+                Some(cin) ->
+                    val (r2, c2) = self.b.arith_flag(k, SgU, r, self.widen(false, cin, self.t.limb()))
+
+                    out.push(r2)
+                    carry = Some(self.or(c1, c2))
+
+        (out, carry.unwrap())
+
+    // Bit `t − 1` of limb `x`, as an `i1`.
+    bit_at(*self, x: ValueId, t: u32) -> ValueId = self.b.cmp(CcSlt, self.up(x, t, self.t.limb()), self.int(self.t.limb(), 0))
+
+    // `a` ± `b` (`n` bits, as limbs) in `mode`, a trap raised as `raise` would raise it: the limbs, and
+    // for a `flag` mode the flag after them. The sum is the carry chain's; its overflows are read off
+    // the top bit of the operands' and the result's top limbs, as a full adder's are: signed when the
+    // operands' signs agree (for `sub`, differ) and the result's differs from the first's; unsigned
+    // when the top bit carries out (`a·b | (a|b)·¬r`) or borrows (`¬a·b | (¬a|b)·r`).
+    add_sub(*self, k: Arith, mode: Ovf, raise: Op, a: Buf[ValueId], b: Buf[ValueId], n: u32) -> Buf[ValueId]
+        val (l, kk, t) = self.shape(n)
+        val (lo, carry) = self.chain(k, a, b)
+        val at = usize(kk - 1)
+        val x = a[at]
+        val y = b[at]
+        val r = self.b.arith(k, OvWrap, self.b.arith(k, OvWrap, x, y), self.widen(false, carry, l))
+        var out: Buf[ValueId] = buf()
+
+        out.extend(lo.view())
+        out.push(r)
+
+        if mode == OvWrap then return out
+
+        val add = k == ArAdd
+        val signed = () -> self.bit_at(if add then self.and(self.xor(x, r), self.xor(y, r)) else self.and(self.xor(x, y), self.xor(x, r)), t)
+        val unsigned = () ->
+            val nx = if add then x else self.b.bit_not(x)
+            val other = if add then self.b.bit_not(r) else r
+
+            self.bit_at(self.or(self.and(nx, y), self.and(self.or(nx, y), other)), t)
+        val f = ovf_sign(mode).unwrap() match
+            SgS -> signed()
+            SgU -> unsigned()
+            SgSU -> self.or(signed(), unsigned())
+
+        self.by_mode(mode, raise, out, f)
+    end add_sub
+
+    // Limbs `vs` of a result whose overflow is `f`, in `mode`: as they are for `wrap`, after the trap
+    // `raise` raises for `trap`, poison where `f` for `poison`, and with `f` after them for `flag`.
+    by_mode(*self, mode: Ovf, raise: Op, vs: Buf[ValueId], f: ValueId) -> Buf[ValueId] = mode match
+        OvWrap -> vs
+        OvTrap(_) ->
+            self.raise_ovf(raise, f, self.t.limb())
+            vs
+        OvPoison(_) ->
+            var out: Buf[ValueId] = buf()
+
+            for v in vs
+                out.push(self.b.select(f, self.poison(self.t.limb()), v))
+
+            out
+        OvFlag(_) ->
+            var out: Buf[ValueId] = buf()
+
+            out.extend(vs.view())
+            out.push(f)
+            out
+
+    // -- multiply ---------------------------------------------------------------------------------
+
+    // The full product of limbs `x` and `y`, low and high, from their halves: four products that
+    // cannot overflow, and their middle sums.
+    mul_full(*self, x: ValueId, y: ValueId) -> (ValueId, ValueId)
+        val l = self.t.limb()
+        val h = l / 2
+        val m = self.word(l, low_mask(h))
+        val x0 = self.and(x, m)
+        val x1 = self.shr_by(x, l, h)
+        val y0 = self.and(y, m)
+        val y1 = self.shr_by(y, l, h)
+        val p00 = self.b.mul(OvWrap, x0, y0)
+        val p01 = self.b.mul(OvWrap, x0, y1)
+        val p10 = self.b.mul(OvWrap, x1, y0)
+        val p11 = self.b.mul(OvWrap, x1, y1)
+        val mid = self.b.add(OvWrap, self.b.add(OvWrap, self.shr_by(p00, l, h), self.and(p01, m)), self.and(p10, m))
+        val lo = self.b.mul(OvWrap, x, y)
+        val hi = self.b.add(OvWrap, self.b.add(OvWrap, self.b.add(OvWrap, p11, self.shr_by(p01, l, h)), self.shr_by(p10, l, h)),
+            self.shr_by(mid, l, h))
+
+        (lo, hi)
+    end mul_full
+
+    // The low `k` limbs of the product of limbs `a` and `b` (each at least `k` long), by rows: each
+    // limb product added into the running sum with its carries, the last limb of each row wrapped.
+    mul_limbs(*self, a: Buf[ValueId], b: Buf[ValueId], k: u32) -> Buf[ValueId]
+        val l = self.t.limb()
+        var r: Buf[Option[ValueId]] = buf()
+
+        for _ in 0..<k
+            r.push(None)
+
+        for i in 0..<k
+            var carry: Option[ValueId] = None
+
+            for j in 0..<k - i
+                val at = usize(i + j)
+
+                if i + j == k - 1
+                    var x = self.b.mul(OvWrap, a[usize(i)], b[usize(j)])
+
+                    r[at] match
+                        Some(y) -> x = self.b.add(OvWrap, y, x)
+                        None -> ()
+
+                    carry match
+                        Some(cy) -> x = self.b.add(OvWrap, x, cy)
+                        None -> ()
+
+                    r[at] = Some(x)
+                else
+                    val (lo, hi0) = self.mul_full(a[usize(i)], b[usize(j)])
+                    var hi = hi0
+                    var s = lo
+
+                    r[at] match
+                        Some(y) ->
+                            val (s1, c1) = self.b.arith_flag(ArAdd, SgU, y, lo)
+
+                            s = s1
+                            hi = self.b.add(OvWrap, hi, self.widen(false, c1, l))
+                        None -> ()
+
+                    carry match
+                        Some(cy) ->
+                            val (s2, c2) = self.b.arith_flag(ArAdd, SgU, s, cy)
+
+                            s = s2
+                            hi = self.b.add(OvWrap, hi, self.widen(false, c2, l))
+                        None -> ()
+
+                    r[at] = Some(s)
+                    carry = Some(hi)
+        end for
+
+        var out: Buf[ValueId] = buf()
+
+        for x in r
+            out.push(x.unwrap())
+
+        out
+    end mul_limbs
+
+    // Whether the `n`-bit product limbs `p` (twice the operand's limbs, from operands extended by
+    // `signed`) do not fit back in `n` bits: some bit above them differs from the extension.
+    product_overflows(*self, p: Buf[ValueId], n: u32, signed: bool) -> ValueId
+        val (l, k, t) = self.shape(n)
+        val e = self.ext_low(p[usize(k - 1)], t, l, signed)
+        var ok = self.b.cmp(CcEq, p[usize(k - 1)], e)
+        val fill = if signed then self.sar_by(e, l, l - 1) else self.int(l, 0)
+
+        for j in usize(k)..<p.len()
+            ok = self.and(ok, self.b.cmp(CcEq, p[j], fill))
+
+        self.b.bit_not(ok)
+
+    // -- compare ----------------------------------------------------------------------------------
+
+    // Comparison `cc` of `n`-bit limbs `a` and `b`: equality as the or of every limb's difference (the
+    // top one's cut to the width); an order from the top limb down, the top judged by `cc`'s sign and
+    // every other limb unsigned.
+    cmp_limbs(*self, cc: Cc, a: Buf[ValueId], b: Buf[ValueId], n: u32) -> ValueId
+        val (l, k, t) = self.shape(n)
+        val at = usize(k - 1)
+
+        cc match
+            CcEq ->
+                return self.is_zero(self.diff(a, b, t), l)
+            CcNe ->
+                return self.b.cmp(CcNe, self.diff(a, b, t), self.int(l, 0))
+            _ -> ()
+
+        val signed = cc match
+            CcSlt -> true
+            CcSle -> true
+            CcSgt -> true
+            CcSge -> true
+            _ -> false
+        val ua = self.canon(a, n, HExpand(k), signed)
+        val ub = self.canon(b, n, HExpand(k), signed)
+        var r = self.b.cmp(unsigned_cc(cc), ua[0], ub[0])
+
+        for j in 1..<usize(k)
+            val ccj = if j == at then cc else unsigned_cc(cc)
+
+            r = self.b.select(self.b.cmp(CcEq, ua[j], ub[j]), r, self.b.cmp(ccj, ua[j], ub[j]))
+
+        r
+    end cmp_limbs
+
+    // The or of every limb of `a` xor `b`, the top one's cut to its `t` bits.
+    diff(*self, a: Buf[ValueId], b: Buf[ValueId], t: u32) -> ValueId
+        val l = self.t.limb()
+        val at = a.len() - 1
+        var d = self.zx(self.xor(a[at], b[at]), t, l)
+
+        for j in 0..<at
+            d = self.or(d, self.xor(a[j], b[j]))
+
+        d
+
+    // -- shifts -----------------------------------------------------------------------------------
+
+    // `n`-bit amount limbs `a` taken modulo `n`, as one limb: a mask when `n` is a power of two;
+    // otherwise each limb's remainder folded in from the top, `r = (r·(2^l mod n) + aⱼ mod n) mod n`,
+    // which stays below n² and never overflows a limb.
+    limbs_mod(*self, a: Buf[ValueId], n: u32) -> ValueId
+        val (l, k, t) = self.shape(n)
+
+        if n & (n - 1) == 0 then return self.and(a[0], self.int(l, i64(n - 1)))
+
+        val rem = (x: ValueId) -> self.b.div(DvRemU, DmPoison, x, self.int(l, i64(n)))
+        val c = u64((u128(1) << 64) % u128(n))
+        var r = rem(self.zx(a[usize(k - 1)], t, l))
+
+        for jj in 0..<usize(k - 1)
+            val j = usize(k - 2) - jj
+
+            r = rem(self.b.add(OvWrap, self.b.mul(OvWrap, r, self.word(l, c)), rem(a[j])))
+
+        r
+
+    // Limbs `x` (canonical: the top extended as `fill` says) shifted by `kind` by the limb `s`, below
+    // the width: whole limbs moved by `s / l` through a chain of selects, then the bits by `s mod l`,
+    // each limb taking the bits its neighbour shifts out (`(y >> 1) >> (l − 1 − b)`, which is zero
+    // for `b = 0`).
+    shift_limbs(*self, kind: ShiftKind, x: Buf[ValueId], s: ValueId) -> Buf[ValueId]
+        val l = self.t.limb()
+        val k = x.len()
+        val q = self.shr_by(s, l, 6)
+        val bits = self.and(s, self.int(l, i64(l - 1)))
+        val back = self.b.sub(OvWrap, self.int(l, i64(l - 1)), bits)
+        val fill = if kind == ShShrS then self.sar_by(x[k - 1], l, l - 1) else self.int(l, 0)
+        var y: Buf[ValueId] = buf()
+
+        for j in 0..<k
+            var acc = fill
+
+            for mm in 0..<k
+                val m = k - 1 - mm
+                val from: Option[usize] = if kind == ShShl then (if j >= m then Some(j - m) else None) else (if j + m < k then Some(j + m) else None)
+                val v = from match
+                    Some(f) -> x[f]
+                    None -> fill
+
+                acc = if m == 0 then self.b.select(self.is_zero(q, l), v, acc) else self.b.select(self.b.cmp(CcEq, q, self.int(l, i64(m))), v, acc)
+
+            y.push(acc)
+
+        var out: Buf[ValueId] = buf()
+
+        for j in 0..<k
+            if kind == ShShl
+                val mine = self.b.shift(ShShl, AmMod, y[j], bits)
+
+                out.push(if j == 0 then mine else self.or(mine, self.b.shift(ShShrU, AmMod, self.shr_by(y[j - 1], l, 1), back)))
+            else if j == k - 1
+                out.push(self.b.shift(kind, AmMod, y[j], bits))
+            else
+                val mine = self.b.shift(ShShrU, AmMod, y[j], bits)
+
+                out.push(self.or(mine, self.b.shift(ShShl, AmMod, self.shl_by(y[j + 1], l, 1), back)))
+
+        out
+    end shift_limbs
+
+    // Limbs `x` shifted right (unsigned) by the constant `s` bits.
+    shr_const(*self, x: Buf[ValueId], s: u32) -> Buf[ValueId]
+        val l = self.t.limb()
+        val k = x.len()
+        val q = usize(s / l)
+        val r = s % l
+        var out: Buf[ValueId] = buf()
+
+        for j in 0..<k
+            val at = (i: usize) -> if i < k then x[i] else self.int(l, 0)
+            val lo = self.shr_by(at(j + q), l, r)
+
+            out.push(if r == 0 || j + q + 1 >= k then lo else self.or(lo, self.shl_by(at(j + q + 1), l, l - r)))
+
+        out
+end Legaliser
+
+// The unsigned comparison an ordered one makes of the limbs below the top.
+unsigned_cc(cc: Cc) -> Cc = cc match
+    CcSlt -> CcUlt
+    CcSle -> CcUle
+    CcSgt -> CcUgt
+    CcSge -> CcUge
+    _ -> cc
+
+// -- the patterns ---------------------------------------------------------------------------------
+
+// Binds the limbs `vs` of original operation `i`'s results: each result's limbs in turn, and a flag
+// result as the one value after them.
+private bind_limbs(c: *Legaliser, i: InstId, vs: Buf[ValueId])
+    val nd = c.src.inst_at(i)
+    var at: usize = 0
+
+    for k in 0..<nd.nresults
+        val w = usize(c.width_of(c.src.type_of(nd.result(k))))
+        var mine: Buf[ValueId] = buf()
+
+        for j in 0..<w
+            mine.push(vs[at + j])
+
+        at += w
+        c.bind_result(i, k, mine)
+
+// An operation done limb by limb: `and`, `or`, `xor`, `not`, `select` (on one condition) and the
+// bitwise half of anything; each limb's operation is the original's at the limb's width.
+x_limbwise(c: *Legaliser, i: InstId) -> string
+    val nd = c.src.inst_at(i)
+    val sel = nd.op == OpSelect
+    val first: u32 = if sel then 1 else 0
+    val k = usize(c.width_of(c.arg_ty(i, first)))
+    var out: Buf[ValueId] = buf()
+
+    for j in 0..<k
+        var args: Buf[ValueId] = buf()
+
+        if sel then args.push(c.one(c.src.arg(i, 0)))
+
+        for a in first..<nd.args_len
+            args.push(c.arg(i, a)[j])
+
+        out.push(c.emit1(nd.op, args.view(), c.ty(c.t.limb())))
+
+    bind_limbs(c, i, out)
+    ""
+
+// `freeze`: a limb of a poison value may be defined, since a value is poison when any of its limbs
+// is, so every limb is first joined with the poison of all (`x | ((a | b | …) & 0)`) and then frozen:
+// a poison value is frozen whole, a defined one is unchanged.
+x_freeze(c: *Legaliser, i: InstId) -> string
+    val xs = c.arg(i, 0)
+    val l = c.t.limb()
+    var all = xs[0]
+
+    for j in 1..<xs.len()
+        all = c.or(all, xs[j])
+
+    val z = c.and(all, c.int(l, 0))
+    var out: Buf[ValueId] = buf()
+
+    for x in xs
+        out.push(c.b.freeze(c.or(x, z)))
+
+    bind_limbs(c, i, out)
+    ""
+
+// `add` and `sub` in every mode.
+x_arith(c: *Legaliser, i: InstId) -> string
+    val op = c.src.inst_at(i).op
+    val n = c.bits(c.arg_ty(i, 0))
+    val a = c.arg(i, 0)
+    val b = c.arg(i, 1)
+
+    op match
+        OpArith(ArMul, mode) -> bind_limbs(c, i, x_mul(c, mode, op, a, b, n))
+        OpArith(k, mode) -> bind_limbs(c, i, c.add_sub(k, mode, op, a, b, n))
+        _ -> ()
+
+    ""
+
+// `mul`: the low limbs of the product in `wrap`; in the other modes the product of the operands
+// extended to twice the limbs, by each sign the mode judges, whose bits above the width must be the
+// extension of the result for it to fit.
+private x_mul(c: *Legaliser, mode: Ovf, op: Op, a: Buf[ValueId], b: Buf[ValueId], n: u32) -> Buf[ValueId]
+    val (_, k, _) = c.shape(n)
+
+    if mode == OvWrap then return c.mul_limbs(a, b, k)
+
+    val h = HExpand(k)
+    val product = (signed: bool) -> c.mul_limbs(c.extend_to(c.canon(a, n, h, signed), 2 * k, signed), c.extend_to(c.canon(b, n, h, signed), 2 * k, signed), 2 * k)
+    val (p, f) = ovf_sign(mode).unwrap() match
+        SgS ->
+            val p = product(true)
+
+            (p, c.product_overflows(p, n, true))
+        SgU ->
+            val p = product(false)
+
+            (p, c.product_overflows(p, n, false))
+        SgSU ->
+            val ps = product(true)
+            val pu = product(false)
+
+            (ps, c.or(c.product_overflows(ps, n, true), c.product_overflows(pu, n, false)))
+    var low: Buf[ValueId] = buf()
+
+    for j in 0..<usize(k)
+        low.push(p[j])
+
+    c.by_mode(mode, op, low, f)
+end x_mul
+
+// `neg` as `0 − a`, whose signed and unsigned overflows are `neg.s`'s and `neg.u`'s.
+x_neg(c: *Legaliser, i: InstId) -> string
+    val op = c.src.inst_at(i).op
+    val mode = op match
+        OpNeg(m) -> m
+        _ -> OvWrap
+    val n = c.bits(c.arg_ty(i, 0))
+    val (_, k, _) = c.shape(n)
+
+    bind_limbs(c, i, c.add_sub(ArSub, mode, op, c.zeros(k), c.arg(i, 0), n))
+    ""
+
+// `abs` as a select of the value and its negation by the sign; it overflows where `neg.s` does, for
+// the minimum.
+x_abs(c: *Legaliser, i: InstId) -> string
+    val op = c.src.inst_at(i).op
+    val mode = op match
+        OpAbs(m) -> m
+        _ -> OvWrap
+    val n = c.bits(c.arg_ty(i, 0))
+    val (l, k, t) = c.shape(n)
+    val a = c.arg(i, 0)
+    val ng = c.add_sub(ArSub, OvFlag(SgS), OpNeg(OvFlag(SgS)), c.zeros(k), a, n)
+    val sign = c.b.cmp(CcSlt, c.up(a[usize(k - 1)], t, l), c.int(l, 0))
+    var r: Buf[ValueId] = buf()
+
+    for j in 0..<usize(k)
+        r.push(c.b.select(sign, ng[j], a[j]))
+
+    bind_limbs(c, i, c.by_mode(mode, op, r, ng[usize(k)]))
+    ""
+
+// `div` and `rem`: up to the table's limit a call into the runtime (`__udivti3` and its kin) on the
+// operands extended to two limbs (D95), above it a shift-and-subtract loop over the limbs (D99). The
+// zero divisor and the narrow MIN / −1 are found first, on the operands as they are: the `trap` mode
+// raises them with the original operation at the limb's width, the `poison` mode selects poison. The
+// call or the loop gets frozen operands and a divisor of one in their place, so it never sees poison,
+// zero, or an overflow, which the runtime does not define.
+x_div(c: *Legaliser, i: InstId) -> string
+    val (k, mode) = c.src.inst_at(i).op match
+        OpDiv(k, m) -> (k, m)
+        _ -> (DvDivU, DmTrap)
+    val t = c.arg_ty(i, 0)
+    val n = c.bits(t)
+    val by_call = n <= c.t.div_call
+    val l = c.t.limb()
+    val (_, kk, _) = c.shape(n)
+    val signed = k == DvDivS || k == DvRemS
+    val two = if by_call then c.t.div_call / l else kk
+    val h = HExpand(kk)
+    val a = c.extend_to(c.canon(c.arg(i, 0), n, h, signed), two, signed)
+    val b = c.extend_to(c.canon(c.arg(i, 1), n, h, signed), two, signed)
+    var fa: Buf[ValueId] = buf()
+    var fb: Buf[ValueId] = buf()
+
+    for x in a
+        fa.push(c.b.freeze(x))
+
+    for x in b
+        fb.push(c.b.freeze(x))
+
+    val ovf = (xa: Buf[ValueId], xb: Buf[ValueId]) -> c.and(c.limbs_eq(xa, c.min_limbs(n, two)), c.limbs_eq(xb, c.ones(two)))
+    val z = c.limbs_zero(b)
+    val o: Option[ValueId] = if signed then Some(ovf(a, b)) else None
+
+    if mode == DmTrap
+        c.raise_div0(k, z, l)
+
+        o match
+            Some(x) -> c.raise_div_ovf(k, x, l)
+            None -> ()
+
+    var bad = c.limbs_zero(fb)
+
+    if signed then bad = c.or(bad, ovf(fa, fb))
+
+    var sb: Buf[ValueId] = buf()
+
+    for j in 0..<fb.len()
+        sb.push(c.b.select(bad, c.int(l, if j == 0 then 1 else 0), fb[j]))
+
+    var got: Buf[ValueId] = buf()
+
+    if by_call
+        val f = c.runtime(k) match
+            Ok(f) -> f
+            Err(e) -> return c.refuse(i, e)
+        var args: Buf[ValueId] = buf()
+        var rts: Buf[TypeId] = buf()
+
+        args.extend(fa.view())
+        args.extend(sb.view())
+
+        for _ in 0..<two
+            rts.push(c.ty(l))
+
+        val call = c.emit(OpCall(f), args.view(), rts.view())
+
+        for j in 0..<two
+            got.push(c.b.f.inst_at(call).result(j))
+    else
+        got = c.divide_loop(fa, sb, signed, k == DvRemS || k == DvRemU)
+
+    var out: Buf[ValueId] = buf()
+    val fail = o match
+        Some(x) -> c.or(z, x)
+        None -> z
+
+    for j in 0..<usize(kk)
+        out.push(if mode == DmPoison then c.b.select(fail, c.poison(l), got[j]) else got[j])
+
+    bind_limbs(c, i, out)
+    ""
+end x_div
+
+impl Legaliser
+    // `a` − `b`, limbs of one count: the difference's limbs, and the borrow out of the top one.
+    sub_borrow(*self, a: Buf[ValueId], b: Buf[ValueId]) -> (Buf[ValueId], ValueId)
+        val l = self.t.limb()
+        var out: Buf[ValueId] = buf()
+        var borrow: Option[ValueId] = None
+
+        for j in 0..<a.len()
+            val (r, b1) = self.b.arith_flag(ArSub, SgU, a[j], b[j])
+
+            borrow match
+                None ->
+                    out.push(r)
+                    borrow = Some(b1)
+                Some(bin) ->
+                    val (r2, b2) = self.b.arith_flag(ArSub, SgU, r, self.widen(false, bin, l))
+
+                    out.push(r2)
+                    borrow = Some(self.or(b1, b2))
+
+        (out, borrow.unwrap())
+
+    // `a` shifted left by one bit, limbs of one count, `low` (a limb holding 0 or 1) shifted in.
+    shl_one(*self, a: Buf[ValueId], low: ValueId) -> Buf[ValueId]
+        val l = self.t.limb()
+        var out: Buf[ValueId] = buf()
+
+        for j in 0..<a.len()
+            val inn = if j == 0 then low else self.shr_by(a[j - 1], l, l - 1)
+
+            out.push(self.or(self.shl_by(a[j], l, 1), inn))
+
+        out
+
+    // `a` negated when the `i1` `s` is 1, limbs of one count, in their own width.
+    negate_if(*self, s: ValueId, a: Buf[ValueId]) -> Buf[ValueId]
+        val (ng, _) = self.sub_borrow(self.zeros(u32(a.len())), a)
+        var out: Buf[ValueId] = buf()
+
+        for j in 0..<a.len()
+            out.push(self.b.select(s, ng[j], a[j]))
+
+        out
+
+    // The quotient (or, when `rem`, the remainder) of canonical limbs `a` by `b`, extended as `signed`
+    // says, `b` never zero and never −1 under the signed minimum: a `loop` that shifts the dividend's
+    // magnitude into a remainder one bit a turn, subtracts the divisor's magnitude wherever it fits and
+    // shifts that choice into the quotient, once for every bit of the limbs, then gives the quotient the
+    // operands' sign and the remainder the dividend's. Nothing in the loop decides on an operand, so the
+    // loop's turns do not depend on the values divided (D99).
+    divide_loop(*self, a: Buf[ValueId], b: Buf[ValueId], signed: bool, rem: bool) -> Buf[ValueId]
+        val l = self.t.limb()
+        val k = a.len()
+        val lt = self.ty(l)
+        val sa = if signed then Some(self.b.cmp(CcSlt, a[k - 1], self.int(l, 0))) else None
+        val sbn = if signed then Some(self.b.cmp(CcSlt, b[k - 1], self.int(l, 0))) else None
+        val ua = sa match
+            Some(s) -> self.negate_if(s, a)
+            None -> a
+        val ub = sbn match
+            Some(s) -> self.negate_if(s, b)
+            None -> b
+
+        // The divisor with a zero limb on top, as wide as a remainder one bit past the limbs.
+        var wb: Buf[ValueId] = buf()
+
+        wb.extend(ub.view())
+        wb.push(self.int(l, 0))
+
+        // Carried: the turns left, the dividend still to shift out, the remainder (one limb more),
+        // and the quotient.
+        var inits: Buf[ValueId] = buf()
+        var rts: Buf[TypeId] = buf()
+
+        inits.push(self.int(l, i64(l) * i64(k)))
+        inits.extend(ua.view())
+
+        for _ in 0..<k + 1
+            inits.push(self.int(l, 0))
+
+        for _ in 0..<k
+            inits.push(self.int(l, 0))
+
+        for _ in 0..<2 * k
+            rts.push(lt)
+
+        val outer = self.b.cur
+        val lp = self.b.loop_op("", inits.view(), rts.view())
+        val region = self.b.region_of(lp, 0)
+        val head = self.b.entry_of(lp, 0)
+
+        self.b.at(head)
+
+        val hb = self.b.f.block_at(head)
+        val p = (j: usize) -> hb.param(u32(j))
+        val turns = p(0)
+        var xa: Buf[ValueId] = buf()
+        var xr: Buf[ValueId] = buf()
+        var xq: Buf[ValueId] = buf()
+
+        for j in 0..<k
+            xa.push(p(1 + j))
+
+        for j in 0..<k + 1
+            xr.push(p(1 + k + j))
+
+        for j in 0..<k
+            xq.push(p(2 + 2 * k + j))
+
+        val top = self.shr_by(xa[k - 1], l, l - 1)
+        val na = self.shl_one(xa, self.int(l, 0))
+        val sr = self.shl_one(xr, top)
+        val (d, borrow) = self.sub_borrow(sr, wb)
+        var nr: Buf[ValueId] = buf()
+
+        for j in 0..<k + 1
+            nr.push(self.b.select(borrow, sr[j], d[j]))
+
+        val nq = self.shl_one(xq, self.xor(self.widen(false, borrow, l), self.int(l, 1)))
+        val left = self.b.sub(OvWrap, turns, self.int(l, 1))
+        val done = self.is_zero(left, l)
+        val stop = self.b.new_block([], "")
+        val again = self.b.new_block([], "")
+
+        self.b.br_if(done, stop, [], again, [])
+        self.b.at(stop)
+
+        var res: Buf[ValueId] = buf()
+
+        res.extend(nq.view())
+
+        for j in 0..<k
+            res.push(nr[j])
+
+        self.b.break_to(region, res.view())
+        self.b.at(again)
+
+        var next: Buf[ValueId] = buf()
+
+        next.push(left)
+        next.extend(na.view())
+        next.extend(nr.view())
+        next.extend(nq.view())
+        self.b.continue_to(region, next.view())
+        self.b.at(outer)
+
+        var q: Buf[ValueId] = buf()
+        var r: Buf[ValueId] = buf()
+
+        for j in 0..<k
+            q.push(self.b.result(lp, u32(j)))
+            r.push(self.b.result(lp, u32(k + j)))
+
+        if !signed then return if rem then r else q
+
+        if rem then self.negate_if(sa.unwrap(), r) else self.negate_if(self.xor(sa.unwrap(), sbn.unwrap()), q)
+    end divide_loop
+end Legaliser
+
+impl Legaliser
+    // The limbs of the `n`-bit signed minimum, extended to `k` limbs.
+    min_limbs(*self, n: u32, k: u32) -> Buf[ValueId]
+        val l = self.t.limb()
+        val top = n - 1
+        var out: Buf[ValueId] = buf()
+
+        for j in 0..<k
+            val lo = j * l
+
+            out.push(self.word(l, if top >= lo + l then 0 else if top < lo then ~u64(0) else ~u64(0) << u64(top - lo)))
+
+        out
+
+    // `k` limbs of all ones.
+    ones(*self, k: u32) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+
+        for _ in 0..<k
+            out.push(self.int(self.t.limb(), -1))
+
+        out
+
+    // The function the runtime's division `k` is, declared when the module has none, refused when the
+    // module declares it with another signature.
+    runtime(*self, k: DivKind) -> Result[FuncId, string]
+        val name = self.t.div_name(k)
+        val l = self.ty(self.t.limb())
+        var ps: Buf[TypeId] = buf()
+        var rs: Buf[TypeId] = buf()
+        val two = self.t.div_call / self.t.limb()
+
+        for _ in 0..<2 * two
+            ps.push(l)
+
+        for _ in 0..<two
+            rs.push(l)
+
+        val s = self.m.sig(ps.view(), rs.view(), false, CvC)
+
+        for x in 0..<self.m.funcs.len()
+            if self.m.funcs[x].name == name
+                val has = if x < self.sigs.len() then self.sigs[x] else self.m.funcs[x].sig
+
+                if has != s then return Err(s"@${name} is declared ${sig_text(self.m, has)}, and the runtime's is ${sig_text(self.m, s)}")
+
+                return Ok(FuncId(u32(x)))
+
+        Ok(self.m.func(name, s, LkExport))
+end Legaliser
+
+// `shl`, `shr.s`, `shr.u`: the amount taken modulo the width (or checked against it, poison above),
+// the value made canonical for a right shift, then whole limbs and bits moved.
+x_shift(c: *Legaliser, i: InstId) -> string
+    val (kind, mode) = c.src.inst_at(i).op match
+        OpShift(k, m) -> (k, m)
+        _ -> (ShShl, AmMod)
+    val t = c.arg_ty(i, 0)
+    val n = c.bits(t)
+    val (l, k, _) = c.shape(n)
+    val h = HExpand(k)
+    val amt = c.arg(i, 1)
+    val x = kind match
+        ShShl -> c.arg(i, 0)
+        ShShrS -> c.canon(c.arg(i, 0), n, h, true)
+        ShShrU -> c.canon(c.arg(i, 0), n, h, false)
+
+    if mode == AmMod
+        bind_limbs(c, i, c.shift_limbs(kind, x, c.limbs_mod(amt, n)))
+        return ""
+
+    val ua = c.canon(amt, n, h, false)
+    var big = c.b.cmp(CcUge, ua[0], c.int(l, i64(n)))
+
+    for j in 1..<ua.len()
+        big = c.or(big, c.b.cmp(CcNe, ua[j], c.int(l, 0)))
+
+    val r = c.shift_limbs(kind, x, c.b.select(big, c.int(l, 0), ua[0]))
+    var out: Buf[ValueId] = buf()
+
+    for v in r
+        out.push(c.b.select(big, c.poison(l), v))
+
+    bind_limbs(c, i, out)
+    ""
+end x_shift
+
+// `rotl`, `rotr`: the zero-extended value shifted both ways by the amount modulo the width and by the
+// width minus it (zero when the amount is), joined.
+x_rotate(c: *Legaliser, i: InstId) -> string
+    val left = c.src.inst_at(i).op == OpCount(CtRotl)
+    val n = c.bits(c.arg_ty(i, 0))
+    val (l, k, _) = c.shape(n)
+    val x = c.canon(c.arg(i, 0), n, HExpand(k), false)
+    val a = c.limbs_mod(c.arg(i, 1), n)
+    val back = c.b.select(c.is_zero(a, l), c.int(l, 0), c.b.sub(OvWrap, c.int(l, i64(n)), a))
+    val (s1, s2) = if left then (ShShl, ShShrU) else (ShShrU, ShShl)
+    val p = c.shift_limbs(s1, x, a)
+    val q = c.shift_limbs(s2, x, back)
+    var out: Buf[ValueId] = buf()
+
+    for j in 0..<p.len()
+        out.push(c.or(p[j], q[j]))
+
+    bind_limbs(c, i, out)
+    ""
+end x_rotate
+
+// `clz`, `ctz`, `popcnt`, `bswap`, `bitrev` over the zero-extended limbs. A count is folded limb by
+// limb (a zero limb adds the limb width to the count past it) into the first limb of the result;
+// `bswap` and `bitrev` reverse each limb and their order, then shift the value down to the width.
+x_count(c: *Legaliser, i: InstId) -> string
+    val kind = c.src.inst_at(i).op match
+        OpCount(k) -> k
+        _ -> CtPopcnt
+    val n = c.bits(c.arg_ty(i, 0))
+    val (l, k, t) = c.shape(n)
+    val x = c.canon(c.arg(i, 0), n, HExpand(k), false)
+    val kk = usize(k)
+    val wl = c.int(l, i64(l))
+
+    val first = kind match
+        CtClz ->
+            var v = c.b.count(CtClz, x[0])
+
+            for j in 1..<kk
+                v = c.b.select(c.is_zero(x[j], l), c.b.add(OvWrap, v, wl), c.b.count(CtClz, x[j]))
+
+            Some(c.b.sub(OvWrap, v, c.int(l, i64(l - t))))
+        CtCtz ->
+            val top = if t < l then c.or(x[kk - 1], c.word(l, u64(1) << u64(t))) else x[kk - 1]
+            var v = c.b.count(CtCtz, top)
+
+            for jj in 1..<kk
+                val j = kk - 1 - jj
+
+                v = c.b.select(c.is_zero(x[j], l), c.b.add(OvWrap, v, wl), c.b.count(CtCtz, x[j]))
+
+            Some(v)
+        CtPopcnt ->
+            var v = c.b.count(CtPopcnt, x[0])
+
+            for j in 1..<kk
+                v = c.b.add(OvWrap, v, c.b.count(CtPopcnt, x[j]))
+
+            Some(v)
+        _ -> None
+
+    first match
+        Some(v) ->
+            var out: Buf[ValueId] = buf()
+
+            out.push(v)
+
+            for _ in 1..<kk
+                out.push(c.int(l, 0))
+
+            bind_limbs(c, i, out)
+        None ->
+            var rev: Buf[ValueId] = buf()
+
+            for j in 0..<kk
+                rev.push(c.b.count(kind, x[kk - 1 - j]))
+
+            bind_limbs(c, i, c.shr_const(rev, l * k - n))
+
+    ""
+end x_count
+
+// `min` and `max`: the comparison over the limbs, and a select of each limb.
+x_min_max(c: *Legaliser, i: InstId) -> string
+    val kind = c.src.inst_at(i).op match
+        OpMinMax(k) -> k
+        _ -> MmMinU
+    val cc = kind match
+        MmMinS -> CcSlt
+        MmMinU -> CcUlt
+        MmMaxS -> CcSgt
+        MmMaxU -> CcUgt
+    val n = c.bits(c.arg_ty(i, 0))
+    val a = c.arg(i, 0)
+    val b = c.arg(i, 1)
+    val pick = c.cmp_limbs(cc, a, b, n)
+    var out: Buf[ValueId] = buf()
+
+    for j in 0..<a.len()
+        out.push(c.b.select(pick, a[j], b[j]))
+
+    bind_limbs(c, i, out)
+    ""
+
+// A comparison over the limbs.
+x_cmp(c: *Legaliser, i: InstId) -> string
+    val cc = c.src.inst_at(i).op match
+        OpCmp(cc) -> cc
+        _ -> CcEq
+    var out: Buf[ValueId] = buf()
+
+    out.push(c.cmp_limbs(cc, c.arg(i, 0), c.arg(i, 1), c.bits(c.arg_ty(i, 0))))
+    c.bind_result(i, 0, out)
+    ""
