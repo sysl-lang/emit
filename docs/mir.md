@@ -275,12 +275,27 @@ it cannot satisfy:
   call, so a 128-bit vector live across a call is clobbered like a scratch register and must be in
   memory or a different register; the spiller sees the call's clobber mask per unit.
 - **A cyclic parallel copy with no free register** (every register in the class live) is broken
-  through a spill slot; integer cycles of two may use three `eor`s instead.
+  through a spill slot (D136; the `eor` swap of two integers is not used).
 
 The post-allocation verifier checks unit overlap (two live values never share a unit), that no
 value whose units a call clobbers is live across it, and tied and early-clobber constraints. Tests:
 a `<4 x f32>` live across a call on Darwin must not be left in `v8`; a rotation of every argument
 register at a call with every other register live must go through the stack.
+
+**Decided (Claude, 2026-12-11, D130–D140), as built.** The allocator is `backend/`'s, written once over a
+`Target` (D130). **Spilling** is MIN with a store at each spilled value's definition and a fresh reload
+before every later use, so no value is defined twice and nothing needs SSA repair (D131); reloads are
+loads, not rematerialised (D140). A function with calls splits each bank into the registers a call
+keeps, for values live across one, and the rest (D132). **Fixed registers** are parallel copies at the
+operation, a copy after a fixed result that is live across a later call, and a copy before a tied
+operand that is still live (D133). **Assignment** walks the dominator tree with hints; copies whose two
+sides share a register are deleted (D134). **Leaving SSA** keeps the block parameters: the arguments are
+the results of copies, in the parameters' registers, on split edges where a branch has other targets;
+the handoff itself moves nothing (D135). Cycles go through a free register, else a fresh slot (D136),
+and spill slots are frame objects with symbolic offsets (D137). The allocated stage is the selected
+function with a table of registers; its checker and interpreter are physical (D138); and `arg` may be
+followed by a copy or a spill store (D139). The post-allocation checker's rules, with the messages
+they give, are in `backend/check.sysl`.
 
 The flags register (NZCV on AArch64) is not allocated. Selection only emits a flags use in the same
 block as its def, with no flags-writing instruction between; the verifier checks it, and

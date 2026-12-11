@@ -1935,6 +1935,181 @@ needs it and nowhere else. Structured identity and one datalayout leave a single
 **Revisit when:** a second target is built and the `Target` trait shows a hook that most targets
 leave empty, or when a tool must load targets as plugins.
 
+## D130. The shared back-end member is `backend`; its `Target` trait is the part allocation reads
+*2026-12-11 · `mir.md` § SSA in MIR, and register allocation; `backends.md` § Roles and the closed set of hooks*
+
+**Decision:** The shared member D129 names is `backend/` (module `sh.sysl.emit.backend`). It depends on
+`ir` only and imports no target. Its `Target` trait holds only what the allocator and the checker of
+allocated code read: the associated `Level`; the banks and each value's bank; the allocatable,
+callee-saved, reserved and call-clobbered registers per bank; which operations are calls; the fixed
+registers of an operation's operands and results; the one tied operand; and the roles copy, spill,
+reload and jump (D158) as functions from types to an operation. A64 implements it (`A64T`) in `a64/`.
+Registers are numbers within a bank; a value occupies one. This is the minimal form of what the target
+description (D150) will derive, so the description replaces the implementation and not the callers.
+**Alternatives:** *Put the allocator in each target* — the duplication D129 was written to prevent.
+*Wait for the description* — the allocator would then be written against a design not yet built, and
+the trait's gaps (the fixed registers, the tied operand) would be found late. *Virtual register-info
+objects* — dispatch in the allocator's inner loops (D129).
+**Why:** the allocator is written once, monomorphised per target, and tested through A64 and through a
+second small implementation of the same trait with four caller-saved registers and one callee-saved
+(`A64Tiny`, tests only), which makes pressure of exactly k, k+1 and well over k small enough to write.
+**Revisit when:** the description (D150) is built; or a target has values of several register units
+(Bitty8's pairs, D162), which the one-register-per-value rule here does not count.
+
+## D131. Spilling is MIN with per-use reloads, stores at definition, and no SSA repair
+*2026-12-11 · `mir.md` § SSA in MIR, and register allocation*
+
+**Decision:** The spiller walks each block forward with the set W of values in registers and evicts, where
+a part of the file is full, the value whose next use is farthest (Braun and Hack's MIN; distances are
+global and a loop exit adds a weight of 1000 per level). A value that leaves W is stored **once, right after
+its definition** (a block parameter's at the top of its block), and every later use reads a **fresh
+reload made just before it**, which dies at that operation. A reload is not kept in W. So a value is never
+defined twice and no SSA reconstruction (block parameters added to existing blocks) is needed. W on
+entry to a block holds the parameters and the live-in values every already-walked predecessor ended
+with, nearest use first; a back edge that ends without a value its header assumed bans the value from
+the header's W, and the function is walked again until nothing is banned. A block with more parameters
+than registers is refused (`^h has more parameters than its registers hold`).
+**Alternatives:** *Braun–Hack's coupling code with SSA reconstruction* — reloads on edges define a
+value a second time, which needs phis in blocks that already have parameters; the skeleton keeps a
+block's parameters contiguous, so that is an edit to `ir` for a gain the loop benchmark cannot yet
+show. *Spill everywhere (one decision per value)* — simplest, but a value spilled for the whole
+function even where registers are free. *Linear scan* (D31).
+**Why:** per-point decisions as MIN makes them, with the repair left out: the cost is a reload per use
+instead of one for a run of uses, and a store at the definition even on paths that never evict.
+**Revisit when:** the benchmark corpus shows reloads of one value in consecutive operations, or stores
+on paths that never spill, that keeping a reload in W or sinking the store would remove.
+
+## D132. A function with calls splits each bank into the registers a call keeps and the ones it destroys
+*2026-12-11 · `mir.md` § SSA in MIR, and register allocation*
+
+**Decision:** In a function with a call, a value live across a call (in the function as selected) is
+allocated from the registers the call does not destroy, every other value from the rest; each part is
+counted and spilled for separately, so the greedy walk over the dominator tree cannot meet a value
+whose only free registers are the wrong ones (list colouring is not chordal-safe). A value keeps its
+part even where its pieces after spilling no longer cross a call. A function with no call uses the whole
+file for every value.
+**Alternatives:** *One pool, greedy, preferring caller-saved for short values* — fails when callee-saved
+registers fill with short values and a long one finds none (the case was constructed, not observed).
+*Spill everything live across a call* — what the first Cranelift register allocator did; slow code.
+*Live-range splitting around calls* (D32) — the right answer and not built.
+**Why:** correct by construction, and what a call costs is visible in the code: a value kept across a
+call is in `x19`–`x28` or in memory.
+**Revisit when:** D32's trigger fires: with splitting, a value could use caller-saved registers
+between calls and the partition could go.
+
+## D133. Fixed registers: parallel copies at the operation, an isolating copy after a fixed result
+*2026-12-11 · `mir.md` § SSA in MIR, and register allocation*
+
+**Decision:** An operand a register is fixed for (a call's argument, a return's value) is moved at the
+operation by one **parallel copy** into new values that live in the fixed registers and die at the
+operation; a source already in its fixed register is left. A result born in a fixed register that is live
+across a later call gets a copy after the operation, in a callee-saved register, and every other use
+reads the copy (done before spilling, so the spiller sees the final values). A tied operand
+(`movk`'s) that is still live after the operation is copied first, into the result's register. A fixed
+register the target does not allocate is refused (`` `bl` wants operand 4 in x4, which is not
+allocatable ``).
+**Alternatives:** *Constrain each operand in the assignment walk, evicting what holds a register* —
+needs undoing assignments, which the dominator walk avoids. *Copies for every fixed operand, left to
+coalescing* (D31 as written) — correct but the arguments of one call are one parallel copy, which
+must be sequenced as a whole to be correct.
+**Why:** the copies are emitted once, where the registers are known, and are minimal by construction.
+**Revisit when:** a target has fixed operands in an operation that reads them over several cycles
+(early-clobber results), which this trait does not describe.
+
+## D134. Assignment prefers the hinted register; coalescing deletes copies that ended in one register
+*2026-12-11 · `mir.md` § SSA in MIR, and register allocation*
+
+**Decision:** Each definition takes the register of the value it is paired with (a copy's other side,
+a branch argument and its parameter) if that is free and in its part, else the first free one in the
+target's order. After assignment and edge lowering every copy whose source and result share a register
+and a type is deleted and its result read as the source. There is no recolouring pass.
+**Alternatives:** *Recolouring within the k-colourable space* (D31's third step) — improves results; not
+built. *Biased colouring by affinity weights* — needs profile data.
+**Why:** hints remove the copies that cost nothing to remove, in the same walk.
+**Revisit when:** copies remain in loops the benchmark corpus shows a recolouring would remove.
+
+## D135. Leaving SSA keeps the block parameters: a branch's arguments are the copies' results, in the parameters' registers
+*2026-12-11 · `mir.md` § SSA in MIR, and register allocation*
+
+**Decision:** After allocation a function is still SSA: each branch argument that is not already in its
+parameter's register is the result of a copy, placed before the branch, in a new block on the edge
+when the branch has other targets (a critical edge), with its register that of the parameter. The
+**handoff of an argument to its parameter moves nothing**: the checker requires the same register,
+and the interpreter of allocated code does not move arguments. Cycles of copies are broken through a free
+register, and when none is free through a spill slot.
+**Alternatives:** *Remove parameters and arguments and write the moves as plain copies* — the same code,
+but a value then has several definitions and the skeleton's verifier no longer applies to the allocated
+stage. *Split every critical edge first* — more blocks than the edges that need a copy.
+**Why:** the one verifier and one printer work at every stage, and an allocation that forgot a move is
+caught by the interpreter, not hidden by it.
+**Revisit when:** the frame pass or the encoder prefers explicit moves to arguments.
+
+## D136. A parallel copy is sequenced by readiness, then through a scratch register, then through a slot
+*2026-12-11 · `mir.md` § SSA in MIR, and register allocation*
+
+**Decision:** A move is emitted when no pending move still reads its destination. When every pending
+destination is read (cycles), a register of the bank that nothing live, no source and no destination
+occupies breaks the first cycle by a copy; with none free, the value the first cycle's move overwrites is
+stored to a **fresh spill slot** (`swapN`) and its move later reloads it. Integer swaps by `eor` are not
+used.
+**Alternatives:** *Three `eor`s for a swap of two* (`mir.md` as written) — no extra register, but a
+dependency chain and only integers; the slot path already covers the case it was for. *A reserved scratch
+register* — a register lost everywhere to a rare case.
+**Why:** a scratch is almost always free, and the slot path is correct with every register live.
+**Revisit when:** the slot path appears in the benchmark corpus.
+
+## D137. Spill slots are frame objects, one per spilled value, never shared; offsets are the frame pass's
+*2026-12-11 · `mir.md` § The frame*
+
+**Decision:** Every value that leaves W gets a slot of its type's size (`spillN`, N its value number),
+every cycle through memory its own (`swapN`), added to the function's slots and addressed `$slot + 0`,
+so the frame pass lays them out like any slot. They are not shared between values whose lives do not
+overlap.
+**Alternatives:** *Colour the slots* — the frame pass can do it from the same liveness; it is its job.
+**Why:** the allocator makes no frame decision.
+**Revisit when:** the frame pass is built (it may colour slots).
+
+## D138. The allocated stage is the selected function and a table of registers; its interpreter is physical
+*2026-12-11 · `mir.md` § SSA in MIR, and register allocation; `interpreter.md`*
+
+**Decision:** The allocator rewrites the selected `Func[A64]` in place and answers `Assignment` (a
+register per value; the numbers of spill and swap slots). `AllocModule` pairs the module with the tables;
+the text writes each value as its register (`%x19:gpr64`). The checker (`backend/check.sysl`, with the
+level's own rules first) refuses: a defined value with no register, in a register the target does not
+allocate, two live values in one register of a bank, a fixed operand or result in another register, a
+value live across a call in a register it destroys, a tied operand in another register than the result,
+and a branch argument in another register than its parameter. The interpreter of allocated code keeps
+the 256 registers in one file per call, starting as garbage; a call overwrites `x0`–`x17`; a callee's
+file is its own, which models its saving the callee-saved registers; branches move nothing.
+**Alternatives:** *A second level `A64R` with a physical type* — duplicates the level's rules.
+**Why:** one level, one printer, one verifier, and every missed move or clobber is a wrong answer in a
+differential test.
+**Revisit when:** the frame pass needs the stage to carry more than registers.
+
+## D139. `arg` may be followed by a copy or a spill store, and still precede only `arg`s
+*2026-12-11 · `mir.md` § The verifier, for MIR*
+
+**Decision:** The rule that `arg` is only at the top of the entry now accepts a `copy` or a `str`
+between the `arg`s (`follows an operation that is not an `arg`, a `copy` or a `str``), since the copy
+that moves an argument into a callee-saved register, and the store that spills it, sit beside its `arg`.
+**Alternatives:** *Move those after the last `arg`* — a generic pass would need to know which
+operations are entry pseudo-ops; *a stage-dependent rule* — the level's check has no stage.
+**Why:** the weaker rule still refuses an arithmetic operation among the `arg`s.
+**Revisit when:** the checker is given the stage.
+
+## D140. What allocation does not do yet
+*2026-12-11 · `mir.md` § SSA in MIR, and register allocation*
+
+**Decision:** Refused or deferred, each with its trigger: rematerialisation of constants and frame
+addresses (reloads are loads); values of several register units and floating-point classes (the
+`fpr` class has no bank, and a value of it is refused: `value 0 is of a class no register bank holds`);
+live-range splitting beyond what spilling gives (D32); recolouring (D134); sharing a reload between
+uses; a function with regions (flattening is a precondition: `register allocation takes a flat
+function`); the frame, prologue and epilogue.
+**Alternatives:** *Build them now* — the slice and the differential tests do not need them.
+**Why:** the allocator is correct without them and each is an optimisation or a later pass.
+**Revisit when:** the benchmark corpus names the first one that matters.
+
 ## D150. One target description in sysl data, read by shared code written once
 *2026-12-11 · `backends.md` § The target description, § What is derived*
 

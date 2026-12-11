@@ -1,0 +1,158 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{Func, Level, BlockId, InstId, ValueId, LocId, SlotId}
+
+// What assignment knows while it works: each value's register and bank, the register each bank's
+// registers hold now, the value each value would like to share a register with, and the last
+// operation of the current block to read each value.
+struct Asg
+    cls: Classes
+    reg: Buf[PReg]
+    bank: Buf[u32]
+    // `occ[bank][r]`: the value held in register `r` now, or -1.
+    occ: Buf[Buf[i64]]
+    hint: Buf[i64]
+    last: Buf[i64]
+    // The spill slots made for parallel copies.
+    slots: u32
+
+// One move of a parallel copy: the value `src` goes into register `dst`, as a value of the type `like`
+// has.
+struct Move
+    dst: PReg
+    src: usize
+    like: usize
+
+// Makes the tables cover the values `f` has now.
+grow[T: Target](f: &Func[T::L], c: *Asg)
+    while c.reg.len() < f.values.len()
+        val v = c.reg.len()
+
+        c.reg.push(NOREG)
+        c.bank.push(T.bank_of(f.values[v].ty))
+        c.hint.push(-1)
+        c.last.push(-1)
+
+// Gives value `v` register `r`, and makes it the holder.
+setReg(c: *Asg, v: usize, r: PReg)
+    c.reg[v] = r
+    c.occ[usize(c.bank[v])][usize(r)] = i64(v)
+
+// Frees register `r` of value `v` if `v` still holds it.
+release(c: *Asg, v: usize)
+    val r = c.reg[v]
+
+    if r != NOREG && c.occ[usize(c.bank[v])][usize(r)] == i64(v) then c.occ[usize(c.bank[v])][usize(r)] = -1
+
+// Makes `moves` happen at the end of block `b` as if all at once, in operations that read each source before
+// anything overwrites it. `busy[bank][r]` says which registers hold something that must survive. The
+// value each move delivers, in order: the operation's result, or the source itself where it already is in
+// its register. A cycle is broken through a free register if there is one, else through a spill slot.
+parallelCopy[T: Target](f: &Func[T::L], c: *Asg, b: BlockId, moves: Buf[Move], busy: Buf[Buf[bool]], loc: LocId) -> Result[Buf[ValueId], string]
+    val n = moves.len()
+    var out: Buf[ValueId] = buf()
+    var done: Buf[bool] = buf()
+    var via: Buf[bool] = buf()
+    var from: Buf[PReg] = buf()
+    var src: Buf[usize] = buf()
+    var slot: Buf[SlotId] = buf()
+    var left = n
+
+    for m in 0..<n
+        out.push(ValueId(u32(moves[m].src)))
+        via.push(false)
+        from.push(c.reg[moves[m].src])
+        src.push(moves[m].src)
+        slot.push(SlotId(0))
+
+        if c.reg[moves[m].src] == moves[m].dst
+            done.push(true)
+            left -= 1
+        else
+            done.push(false)
+
+    while left > 0
+        var moved = false
+
+        for m in 0..<n
+            if done[m] then continue
+
+            var blocked = false
+
+            for o in 0..<n
+                if o != m && !done[o] && !via[o] && c.bank[moves[o].like] == c.bank[moves[m].like] && from[o] == moves[m].dst then blocked = true
+
+            if blocked then continue
+
+            val ty = f.type_of(ValueId(u32(moves[m].like)))
+            var args: Buf[ValueId] = buf()
+
+            if !via[m] then args.push(ValueId(u32(src[m])))
+
+            val op = if via[m] then T.reload_op(ty, slot[m]) else T.copy_op(ty, f.type_of(ValueId(u32(src[m]))))
+            val t = makeValue(f, b, op, args, ty, loc)
+
+            grow[T](f, c)
+            c.reg[t.ix()] = moves[m].dst
+            out[m] = t
+            done[m] = true
+            left -= 1
+            moved = true
+
+        if moved then continue
+
+        // Every pending move's destination is read by another: a cycle. Free a register of the first.
+        var m0 = 0
+
+        while done[m0]
+            m0 += 1
+
+        val bk = usize(c.bank[moves[m0].like])
+        var scratch = NOREG
+
+        for r in T.allocatable(u32(bk))
+            if busy[bk][usize(r)] then continue
+
+            var used = false
+
+            for o in 0..<n
+                if !done[o] && (moves[o].dst == r || (!via[o] && from[o] == r)) then used = true
+
+            if !used && scratch == NOREG then scratch = r
+
+        if scratch != NOREG
+            val sty = f.type_of(ValueId(u32(src[m0])))
+            var args: Buf[ValueId] = buf()
+
+            args.push(ValueId(u32(src[m0])))
+
+            val t = makeValue(f, b, T.copy_op(sty, sty), args, sty, loc)
+
+            grow[T](f, c)
+            c.reg[t.ix()] = scratch
+            src[m0] = t.ix()
+            from[m0] = scratch
+        else
+            // No register is free: the value a cycle's move reads from `dst` goes to memory.
+            var m1 = n
+
+            for o in 0..<n
+                if m1 == n && !done[o] && !via[o] && o != m0 && c.bank[moves[o].like] == c.bank[moves[m0].like] && from[o] == moves[m0].dst then m1 = o
+
+            if m1 == n
+                for o in 0..<n
+                    if m1 == n && !done[o] && !via[o] && from[o] == moves[m0].dst then m1 = o
+
+            val sty = f.type_of(ValueId(u32(src[m1])))
+            val s = f.slot(s"swap${c.slots}", u64(T.slot_bytes(sty)), T.slot_bytes(sty))
+            var args: Buf[ValueId] = buf()
+
+            c.slots += 1
+            args.push(ValueId(u32(src[m1])))
+            makeEffect(f, b, T.spill_op(sty, s), args, loc)
+            slot[m1] = s
+            via[m1] = true
+
+    Ok(out)
+end parallelCopy

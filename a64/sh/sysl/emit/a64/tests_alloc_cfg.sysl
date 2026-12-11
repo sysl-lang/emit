@@ -1,0 +1,179 @@
+module sh.sysl.emit.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{BlockId}
+import sh.sysl.emit.backend.{cfg_of, liveness, distances, nextUse, FAR, EXIT_WEIGHT}
+
+// The analyses allocation reads, on a loop and on a diamond.
+
+private val LOOP = raw"""
+    emit 1
+    func @main(%n: i32) -> i32 {
+        br ^h(i32 0, i32 0)
+        ^h(%i: i32, %s: i32):
+        %c = cmp.slt %i, %n
+        br.if %c, ^b, ^x
+        ^b:
+        %s2 = add.wrap %s, %i
+        %i2 = add.wrap %i, i32 1
+        br ^h(%i2, %s2)
+        ^x:
+        ret %s
+    }
+    """
+
+private val DIAMOND = raw"""
+    emit 1
+    func @main(%a: i32) -> i32 {
+        %c = cmp.slt %a, i32 0
+        br.if %c, ^l, ^r
+        ^l:
+        br ^j(i32 1)
+        ^r:
+        br ^j(i32 2)
+        ^j(%z: i32):
+        ret %z
+    }
+    """
+
+// The index of the block called `name`.
+private block(f: &MFunc, name: string) -> usize
+    for k in 0..<f.blocks.len()
+        if f.blocks[k].name == name then return k
+
+    999999
+
+@test
+cfg_a_loop()
+    val f = compile_text(LOOP).funcs[0]
+    val cfg = cfg_of(f)
+    val h = block(f, "h")
+    val b = block(f, "b")
+    val x = block(f, "x")
+
+    assert_eq(cfg.rpo.len(), 4)
+    assert_eq(cfg.rpo[0], f.entry().ix())
+    assert_eq(cfg.preds[h].len(), 2)
+    assert_eq(cfg.succs[h].len(), 2)
+    assert_eq(cfg.idom[h], i64(f.entry().ix()))
+    assert_eq(cfg.idom[b], i64(h))
+    assert_eq(cfg.idom[x], i64(h))
+    assert_eq(cfg.idom[f.entry().ix()], -1)
+    assert_eq(cfg.depth[f.entry().ix()], 0)
+    assert_eq(cfg.depth[h], 1)
+    assert_eq(cfg.depth[b], 1)
+    assert_eq(cfg.depth[x], 0)
+    assert_eq(cfg.kids[h].len(), 2)
+
+@test
+cfg_a_diamond()
+    val f = compile_text(DIAMOND).funcs[0]
+    val cfg = cfg_of(f)
+    val j = block(f, "j")
+
+    assert_eq(cfg.rpo.len(), 4)
+    assert_eq(cfg.preds[j].len(), 2)
+    assert_eq(cfg.idom[j], i64(f.entry().ix()))
+    assert_eq(cfg.depth[j], 0)
+    assert_eq(cfg.kids[f.entry().ix()].len(), 3)
+
+@test
+cfg_an_unreachable_block_is_left_out()
+    val f = compile_text(DIAMOND).funcs[0]
+
+    f.block(f.body(), [], "orphan")
+
+    val cfg = cfg_of(f)
+
+    assert_eq(cfg.rpo.len(), 4)
+    assert_eq(cfg.index[block(f, "orphan")], -1)
+    assert_eq(cfg.idom[block(f, "orphan")], -1)
+
+@test
+live_what_a_loop_holds()
+    val f = compile_text(LOOP).funcs[0]
+    val cfg = cfg_of(f)
+    val live = liveness(f, cfg)
+    val h = block(f, "h")
+    val x = block(f, "x")
+    val n = f.param(0).ix()
+
+    // The argument is live into the header and the body, not into the exit.
+    var arg = 999999
+
+    for i in f.insts
+        if mword(i.op) == "arg" then arg = i.result(0).ix()
+
+    assert(live.live_in[h][arg])
+    assert(live.live_in[block(f, "b")][arg])
+    assert(!live.live_in[x][arg])
+    assert(!live.live_out[x][arg])
+    assert(live.live_out[f.entry().ix()][arg])
+    assert(n == n)
+
+@test
+live_a_parameter_is_not_live_into_its_block()
+    val f = compile_text(LOOP).funcs[0]
+    val live = liveness(f, cfg_of(f))
+    val h = block(f, "h")
+    val p = f.blocks[h].param(0).ix()
+
+    assert(!live.live_in[h][p])
+    assert(live.live_out[h][p])
+
+@test
+next_use_distances_count_instructions_and_weigh_loop_exits()
+    val f = compile_text(LOOP).funcs[0]
+    val cfg = cfg_of(f)
+    val live = liveness(f, cfg)
+    val dist = distances(f, cfg, live)
+    val h = block(f, "h")
+    val x = block(f, "x")
+    var arg = 999999
+
+    for i in f.insts
+        if mword(i.op) == "arg" then arg = i.result(0).ix()
+
+    // `cmp %i, %n` is the first operation of the header: the argument is read at distance 1.
+    assert_eq(dist[h][arg], 1)
+
+    // The parameter `%s` is read on leaving the loop: its use in `^x` is behind one loop exit.
+    val s = f.blocks[h].param(1).ix()
+
+    assert_eq(dist[h][s], FAR)
+    // The header's operations, then the body's first read of `%s`: no loop exit is crossed.
+    assert_eq(nextUse(f, cfg, live, dist, h, -1, s), 5)
+    assert_eq(nextUse(f, cfg, live, dist, x, -1, s), 1)
+    assert_eq(nextUse(f, cfg, live, dist, x, -1, arg), FAR)
+
+@test
+next_use_a_value_used_only_after_a_loop_is_far_by_the_exit_weight()
+    val text = raw"""
+        emit 1
+        func @main(%n: i32, %p: i32) -> i32 {
+            br ^h(i32 0)
+            ^h(%i: i32):
+            %c = cmp.slt %i, %n
+            br.if %c, ^b, ^x
+            ^b:
+            %i2 = add.wrap %i, i32 1
+            br ^h(%i2)
+            ^x:
+            ret %p
+        }
+        """
+    val f = compile_text(text).funcs[0]
+    val cfg = cfg_of(f)
+    val live = liveness(f, cfg)
+    val dist = distances(f, cfg, live)
+    var p = 999999
+
+    for i in f.insts
+        if mword(i.op) == "arg" then p = i.result(0).ix()
+
+    // `%p` is the second `arg`.
+    for i in f.insts
+        if mword(i.op) == "arg" && i.result(0).ix() != p then p = i.result(0).ix()
+
+    assert_eq(dist[block(f, "h")][p], u32(EXIT_WEIGHT + 4))

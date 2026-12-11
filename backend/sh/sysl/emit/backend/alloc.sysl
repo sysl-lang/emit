@@ -1,0 +1,230 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{Func, Level, BlockId, InstId, ValueId, SlotId, NOWHERE}
+
+// The register allocator, written once over a target (D31, D130). `allocate` rewrites `f` in place —
+// spill stores and reloads, copies for fixed registers, copies on edges — and answers which physical
+// register each value holds. The spill slots it makes are frame objects whose offsets the frame pass gives.
+
+// What allocation decided.
+struct Assignment
+    // The register of each value, by value; `NOREG` for a value of an unreachable block.
+    reg: Buf[PReg]
+    // How many spill slots were made for values that did not fit, and for cycles of copies.
+    spills: u32
+    swaps: u32
+
+// A copy after each fixed-register result that is live across a call, and every other read of that
+// result made a read of the copy: the result stays in its fixed register for an instant, and the copy is
+// the value that lives in a callee-saved one. Whether anything changed.
+private isolateFixedDefs[T: Target](f: &Func[T::L], cfg: Cfg, across: Buf[bool]) -> bool
+    var redirect: Buf[i64] = buf()
+    var skip: Buf[usize] = buf()
+
+    for _ in 0..<f.values.len()
+        redirect.push(-1)
+
+    for b in cfg.rpo
+        val bid = BlockId(u32(b))
+        val old = takeBlock(f, bid)
+
+        for i in old
+            keep(f, bid, i)
+
+            val n = f.inst_at(i)
+            val fd = T.fixed_defs(n.op, n.nresults)
+
+            for r in 0..<n.nresults
+                if usize(r) >= fd.len() || fd[usize(r)] == NOREG then continue
+
+                val v = n.result(r)
+
+                if !across[v.ix()] then continue
+
+                var args: Buf[ValueId] = buf()
+
+                args.push(v)
+
+                val ty = f.type_of(v)
+                val c = makeValue(f, bid, T.copy_op(ty, ty), args, ty, n.loc)
+
+                redirect[v.ix()] = i64(c.ix())
+                skip.push(usize(f.inst_at(InstId(u32(f.insts.len() - 1))).args_at))
+
+    if skip.len() == 0 then return false
+
+    for idx in 0..<f.operands.len()
+        val v = f.operands[idx].ix()
+
+        if v >= redirect.len() || redirect[v] < 0 then continue
+
+        var kept = false
+
+        for s in skip
+            if s == idx then kept = true
+
+        if !kept then f.operands[idx] = ValueId(u32(redirect[v]))
+
+    true
+end isolateFixedDefs
+
+// Makes the plan: a slot for each value that leaves W, a store after its definition, and a reload before
+// each read that finds it gone.
+private applySpills[T: Target](f: &Func[T::L], c: *Spill) -> u32
+    val nv = f.values.len()
+    var slot_of: Buf[u32] = buf()
+    var made: u32 = 0
+
+    for v in 0..<nv
+        if c.spilled[v]
+            val ty = f.values[v].ty
+            val bytes = T.slot_bytes(ty)
+
+            slot_of.push(u32(f.slot(s"spill${v}", u64(bytes), bytes)))
+            made += 1
+        else
+            slot_of.push(FAR)
+
+    for b in c.cfg.rpo
+        val bid = BlockId(u32(b))
+        val old = takeBlock(f, bid)
+        val blk = f.block_at(bid)
+
+        for k in 0..<blk.nparams
+            val p = blk.param(k)
+
+            if c.spilled[p.ix()]
+                var args: Buf[ValueId] = buf()
+
+                args.push(p)
+                makeEffect(f, bid, T.spill_op(f.type_of(p), SlotId(slot_of[p.ix()])), args, NOWHERE)
+
+        for i in old
+            val n = f.inst_at(i)
+
+            for u in c.reloads[i.ix()]
+                val ty = f.values[u].ty
+                var none: Buf[ValueId] = buf()
+                val t = makeValue(f, bid, T.reload_op(ty, SlotId(slot_of[u])), none, ty, n.loc)
+
+                replaceIn(f, i, ValueId(u32(u)), t)
+
+            keep(f, bid, i)
+
+            for r in 0..<n.nresults
+                val v = n.result(r)
+
+                if v.ix() < nv && c.spilled[v.ix()]
+                    var args: Buf[ValueId] = buf()
+
+                    args.push(v)
+                    makeEffect(f, bid, T.spill_op(f.type_of(v), SlotId(slot_of[v.ix()])), args, n.loc)
+
+    made
+end applySpills
+
+// Deletes each copy whose two sides ended in one register, reading its source where its result was.
+private coalesce[T: Target](f: &Func[T::L], c: *Asg, cfg: Cfg)
+    var alias: Buf[i64] = buf()
+    var gone: Buf[bool] = buf()
+
+    for _ in 0..<f.values.len()
+        alias.push(-1)
+
+    for _ in 0..<f.insts.len()
+        gone.push(false)
+
+    var any = false
+
+    for b in cfg.rpo
+        for i in f.block_at(BlockId(u32(b))).insts
+            val n = f.inst_at(i)
+
+            if !T.is_copy(n.op) || n.nresults != 1 || n.args_len != 1 then continue
+
+            val r = n.result(0)
+            val a = f.arg(i, 0)
+
+            if c.reg[r.ix()] == c.reg[a.ix()] && f.type_of(r) == f.type_of(a)
+                alias[r.ix()] = i64(a.ix())
+                gone[i.ix()] = true
+                any = true
+
+    if !any then return
+
+    for idx in 0..<f.operands.len()
+        var v = f.operands[idx].ix()
+
+        while alias[v] >= 0
+            v = usize(alias[v])
+
+        f.operands[idx] = ValueId(u32(v))
+
+    for b in cfg.rpo
+        val bid = BlockId(u32(b))
+
+        for i in takeBlock(f, bid)
+            if !gone[i.ix()] then keep(f, bid, i)
+
+// Allocates registers for `f`, a flat function of the target's level; the assignment, or the first thing
+// that could not be allocated.
+allocate[T: Target](f: &Func[T::L]) -> Result[Assignment, string]
+    var none: Buf[PReg] = buf()
+
+    for _ in 0..<f.values.len()
+        none.push(NOREG)
+
+    if f.regions.len() != 1 then return Err(s"@${f.name}: register allocation takes a flat function, and this one has regions")
+
+    if !f.is_defined() then return Ok(Assignment(none, 0, 0))
+
+    val cfg = cfg_of(f)
+    var live = liveness(f, cfg)
+    var cls = classesOf[T](f, cfg, live)?
+
+    if isolateFixedDefs[T](f, cfg, cls.across)
+        live = liveness(f, cfg)
+        cls = classesOf[T](f, cfg, live)?
+
+    var sp = newSpill(f, cls, cfg, live)
+    val e = planSpills(f, &sp)
+
+    if e != "" then return Err(e)
+
+    val spills = applySpills[T](f, &sp)
+
+    live = liveness(f, cfg)
+
+    // A value keeps the part it was spilled under, even where its pieces no longer cross a call: the
+    // plan counted it there. Reloads are read at once, so they are not live across anything.
+    while cls.bank.len() < f.values.len()
+        cls.bank.push(T.bank_of(f.values[cls.bank.len()].ty))
+        cls.across.push(false)
+
+    var occ: Buf[Buf[i64]] = buf()
+
+    for _ in 0..<T.banks()
+        var row: Buf[i64] = buf()
+
+        for _ in 0..<256
+            row.push(-1)
+
+        occ.push(row)
+
+    var asg = Asg(cls, buf(), buf(), occ, buf(), buf(), 0)
+
+    grow[T](f, &asg)
+    buildHints[T](f, &asg)
+
+    val a = assignAll[T](f, &asg, cfg, live)
+
+    if a != "" then return Err(a)
+
+    val l = lowerEdges[T](f, &asg, cfg, live)
+
+    if l != "" then return Err(l)
+
+    coalesce[T](f, &asg, cfg)
+    Ok(Assignment(asg.reg, spills, asg.slots))
+end allocate

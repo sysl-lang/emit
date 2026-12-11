@@ -51,6 +51,16 @@ private struct Mach
     globals: Buf[u64]
     sp: u64
     steps: u64
+    // The register of each value of each function of `mm`, when the code is allocated.
+    regs: Buf[Buf[PReg]]
+    alloc: bool
+
+    // The registers of function `f`.
+    regs_of(self, f: &MFunc) -> Buf[PReg]
+        for k in 0..<self.mm.funcs.len()
+            if self.mm.funcs[k].name == f.name then return self.regs[k]
+
+        buf()
 
     check(self, a: u64, n: u64) -> string =
         if a < MEM_BASE || a + n > MEM_BASE + MEM_SIZE then s"an access of ${n} bytes at ${hex(a)} is outside memory" else ""
@@ -143,10 +153,12 @@ private struct Mach
         r
 
     body(*self, f: &MFunc, inr: Buf[u64], in_area: u64, out_area: u64, slots: Buf[u64]) -> Result[Buf[u64], MEnd]
+        // The values by id, or, once allocated, the 256 registers, which hold garbage until written.
+        val rg = if self.alloc then self.regs_of(f) else buf()
         var vals: Buf[u64] = buf()
 
-        for _ in 0..<f.values.len()
-            vals.push(0)
+        for _ in 0..<(if self.alloc then 256 else f.values.len())
+            vals.push(if self.alloc then GARBAGE else 0)
 
         var flags: u8 = 0
         var b = f.entry()
@@ -164,7 +176,7 @@ private struct Mach
                 var av: Buf[u64] = buf()
 
                 for x in a
-                    av.push(vals[x.ix()])
+                    av.push(vals[loc(rg, self.alloc, x.ix())])
 
                 var out: Option[u64] = None
 
@@ -264,11 +276,15 @@ private struct Mach
 
                         val got = self.call(name, r9, out_area)?
 
+                        if self.alloc
+                            for r in 0..<18
+                                vals[r] = GARBAGE
+
                         for k in 0..<results.len()
                             val res = n.result(u32(k))
                             val v = got[usize(results[k])]
 
-                            vals[res.ix()] = if f.type_of(res) == RcGpr64 then v else v & 0xffffffff
+                            vals[loc(rg, self.alloc, res.ix())] = if f.type_of(res) == RcGpr64 then v else v & 0xffffffff
 
                         // A call leaves the flags unspecified.
                         flags = 0
@@ -283,15 +299,15 @@ private struct Mach
 
                         return Ok(ret)
                     MBrk(k) -> return Err(MTrapped(k, f.name, mloc_text(self.mm.m, f, n.loc)))
-                    MB -> next = Some(jump(f, i, 0, vals))
-                    MBcond(c) -> next = Some(jump(f, i, if cond_holds(c, flags) then 0 else 1, vals))
-                    MCb(nz, sz) -> next = Some(jump(f, i, if (low(av[0], sz_bits(sz)) != 0) == nz then 0 else 1, vals))
+                    MB -> next = Some(jump(f, i, 0, vals, !self.alloc))
+                    MBcond(c) -> next = Some(jump(f, i, if cond_holds(c, flags) then 0 else 1, vals, !self.alloc))
+                    MCb(nz, sz) -> next = Some(jump(f, i, if (low(av[0], sz_bits(sz)) != 0) == nz then 0 else 1, vals, !self.alloc))
 
                 out match
                     Some(v) ->
                         val res = n.result(0)
 
-                        vals[res.ix()] = if f.type_of(res) == RcGpr64 then v else v & 0xffffffff
+                        vals[loc(rg, self.alloc, res.ix())] = if f.type_of(res) == RcGpr64 then v else v & 0xffffffff
                     None -> ()
 
             b = next match
@@ -310,11 +326,20 @@ private frame_at(fr: FrameRef, off: i64, in_area: u64, out_area: u64, slots: Buf
     FrIn -> offset_addr(in_area, off)
     FrOut -> offset_addr(out_area, off)
 
-// Passes branch `i`'s target `k` its arguments, and answers the block.
-private jump(f: &MFunc, i: InstId, k: u32, vals: Buf[u64]) -> BlockId
+// The index in `vals` of value `v`: its own, or its register's once allocated.
+private loc(rg: Buf[PReg], alloc: bool, v: usize) -> usize = if alloc then usize(rg[v]) else v
+
+val GARBAGE: u64 = 0xdeadbeefdeadbeef
+
+// Passes branch `i`'s target `k` its arguments, and answers the block; allocated code passes none, since
+// each argument is already in its parameter's register.
+private jump(f: &MFunc, i: InstId, k: u32, vals: Buf[u64], moves: bool) -> BlockId
     val s = f.succ(i, k)
     val blk = f.block_at(s.block)
     var got: Buf[u64] = buf()
+
+    if !moves then return s.block
+
 
     for a in f.succ_args(s)
         got.push(vals[a.ix()])
@@ -447,7 +472,16 @@ private put_const(mach: Mach, m: &Module, at: u64, c: Const)
         _ -> ()
 
 // Runs selected function `name` of `mm` with `args` in `x0`, `x1`, …, as a C caller would.
-run_mir(mm: MirModule, name: string, args: []const u64) -> MEnd
+run_mir(mm: MirModule, name: string, args: []const u64) -> MEnd = run_with(mm, buf(), false, name, args)
+
+// Runs allocated function `name` of `am` as `run_mir` does selected code, but in physical registers: a
+// value is read from the register the allocator gave it, a branch moves nothing (its arguments must
+// already be in their parameters' registers), a call leaves `x0`–`x17` unspecified, and a function starts
+// with every register unspecified, so a value kept where the convention does not keep it, or read before
+// it is written, gives a wrong answer.
+run_alloc(am: AllocModule, name: string, args: []const u64) -> MEnd = run_with(am.mm, am.regs, true, name, args)
+
+private run_with(mm: MirModule, regs: Buf[Buf[PReg]], alloc: bool, name: string, args: []const u64) -> MEnd
     val m = mm.m
     var mem: Buf[u8] = buf()
 
@@ -467,7 +501,7 @@ run_mir(mm: MirModule, name: string, args: []const u64) -> MEnd
         addrs.push(at)
         at += if size == 0 then 1 else size
 
-    var mach = Mach(mm, mem, addrs, MEM_BASE + MEM_SIZE, 0)
+    var mach = Mach(mm, mem, addrs, MEM_BASE + MEM_SIZE, 0, regs, alloc)
 
     for k in 0..<m.globals.len()
         val g = m.globals[k]
@@ -496,4 +530,4 @@ run_mir(mm: MirModule, name: string, args: []const u64) -> MEnd
             Ok(rs) -> MReturned(rs)
             Err(e) -> e
         None -> MError(s"there is no function @${name}")
-end run_mir
+end run_with

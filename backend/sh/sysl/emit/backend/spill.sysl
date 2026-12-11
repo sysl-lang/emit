@@ -1,0 +1,257 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{Func, Level, BlockId, InstId, ValueId}
+
+// The spiller (D31, D130): Braun and Hack's MIN walk. Each block is walked forward with the set W of
+// values held in registers; where a part of the file is full the value whose next use is farthest leaves
+// W. A value that leaves W is stored once, right after its definition, and every later use reads a fresh
+// reload made just before it, so no value ever has two definitions and no SSA repair is needed. A
+// block's W on entry holds only values every already-walked predecessor ended with; a back edge that
+// breaks that bans the value from the header's W and the function is walked again.
+
+struct Spill
+    cls: Classes
+    cfg: Cfg
+    live: Live
+    dist: Buf[Buf[u32]]
+    // The plan: the values each operation reloads before it (by operation), and the values that need a
+    // spill slot (by value).
+    reloads: Buf[Buf[usize]]
+    spilled: Buf[bool]
+    // Values barred from a block's W on entry, by block.
+    banned: Buf[Buf[bool]]
+    // Per block, the values in W on entry (parameters excluded) and at exit.
+    w_in: Buf[Buf[bool]]
+    w_out: Buf[Buf[bool]]
+    visited: Buf[bool]
+    // The walk's W: a set and its members, and how many of each part it holds.
+    inw: Buf[bool]
+    members: Buf[usize]
+    cnt: Buf[u32]
+
+private falses(n: usize) -> Buf[bool]
+    var out: Buf[bool] = buf()
+
+    for _ in 0..<n
+        out.push(false)
+
+    out
+
+newSpill[L: Level](f: &Func[L], cls: Classes, cfg: Cfg, live: Live) -> Spill
+    val nb = f.blocks.len()
+    val nv = f.values.len()
+    var banned: Buf[Buf[bool]] = buf()
+    var w_in: Buf[Buf[bool]] = buf()
+    var w_out: Buf[Buf[bool]] = buf()
+    var cnt: Buf[u32] = buf()
+
+    for _ in 0..<nb
+        banned.push(falses(nv))
+        w_in.push(falses(nv))
+        w_out.push(falses(nv))
+
+    for _ in 0..<cls.parts.len()
+        cnt.push(0)
+
+    Spill(cls, cfg, live, distances(f, cfg, live), buf(), falses(nv), banned, w_in, w_out, falses(nb), falses(nv), buf(), cnt)
+
+// W's membership, kept in step.
+private add(c: *Spill, v: usize)
+    c.inw[v] = true
+    c.members.push(v)
+    c.cnt[c.cls.key(v)] += 1
+
+private drop(c: *Spill, v: usize)
+    if !c.inw[v] then return
+
+    c.inw[v] = false
+    c.cnt[c.cls.key(v)] -= 1
+
+    for k in 0..<c.members.len()
+        if c.members[k] == v
+            c.members.swap_remove(k)
+            return
+
+// Removes from W, and marks for a slot, the member of part `key` outside `keep` whose next use after
+// position `j` of block `b` is farthest. False when there is none.
+private evict[L: Level](f: &Func[L], c: *Spill, b: usize, j: i64, key: usize, keep: Buf[usize]) -> bool
+    var best: i64 = -1
+    var far: u32 = 0
+
+    for v in c.members
+        if c.cls.key(v) != key then continue
+
+        var kept = false
+
+        for u in keep
+            if u == v then kept = true
+
+        if kept then continue
+
+        val d = nextUse(f, c.cfg, c.live, c.dist, b, j, v)
+
+        if best < 0 || d > far
+            best = i64(v)
+            far = d
+
+    if best < 0 then return false
+
+    c.spilled[usize(best)] = true
+    drop(c, usize(best))
+    true
+
+// Walks block `b`; the first thing that cannot be allocated, said, or "".
+private walk[L: Level](f: &Func[L], c: *Spill, b: usize) -> string
+    for v in c.members
+        c.inw[v] = false
+
+    c.members.clear()
+
+    for k in 0..<c.cnt.len()
+        c.cnt[k] = 0
+
+    for v in 0..<c.w_in[b].len()
+        c.w_in[b][v] = false
+        c.w_out[b][v] = false
+
+    val blk = f.block_at(BlockId(u32(b)))
+
+    if b != f.entry().ix()
+        for k in 0..<blk.nparams
+            val p = blk.param(k).ix()
+
+            if c.cnt[c.cls.key(p)] >= c.cls.cap(c.cls.key(p))
+                return s"@${f.name}: ^${blk.name} has more parameters than its registers hold"
+
+            add(c, p)
+
+        // The live-in values every walked predecessor kept, nearest use first.
+        var cands: Buf[usize] = buf()
+
+        for v in 0..<c.w_in[b].len()
+            if !c.live.live_in[b][v] || c.banned[b][v] then continue
+
+            var ok = true
+
+            for p in c.cfg.preds[b]
+                if c.visited[p] && !c.w_out[p][v] then ok = false
+
+            if ok then cands.push(v)
+
+        var sorted: Buf[usize] = buf()
+
+        for v in cands
+            var at = sorted.len()
+
+            while at > 0 && c.dist[b][sorted[at - 1]] > c.dist[b][v]
+                at -= 1
+
+            sorted.insert(at, v)
+
+        for v in sorted
+            if c.cnt[c.cls.key(v)] < c.cls.cap(c.cls.key(v))
+                add(c, v)
+                c.w_in[b][v] = true
+
+        // A parameter nothing reads leaves W at once.
+        for k in 0..<blk.nparams
+            val p = blk.param(k).ix()
+
+            if nextUse(f, c.cfg, c.live, c.dist, b, -1, p) >= FAR then drop(c, p)
+
+    for j in 0..<blk.insts.len()
+        val i = blk.insts[j]
+        val n = f.inst_at(i)
+        val at = i64(j)
+        var uses: Buf[usize] = buf()
+
+        for u in usesOf(f, i)
+            var seen = false
+
+            for x in uses
+                if x == u then seen = true
+
+            if !seen then uses.push(u)
+
+        // Reloads: an operand not in W is read from its slot into a short-lived register of the first
+        // part of its bank, which the instruction's end frees.
+        var temps: Buf[usize] = buf()
+
+        for u in uses
+            if c.inw[u] then continue
+
+            val key = usize(c.cls.bank[u]) * 2
+
+            while c.cnt[key] >= c.cls.cap(key)
+                if !evict(f, c, b, at - 1, key, uses)
+                    return s"@${f.name}: an operation reads more values than part ${key} of the register file holds"
+
+            c.cnt[key] += 1
+            temps.push(key)
+            c.reloads[i.ix()].push(u)
+            c.spilled[u] = true
+
+        for u in uses
+            if c.inw[u] && nextUse(f, c.cfg, c.live, c.dist, b, at, u) >= FAR then drop(c, u)
+
+        for key in temps
+            c.cnt[key] -= 1
+
+        for r in 0..<n.nresults
+            val v = n.result(r).ix()
+            val key = c.cls.key(v)
+
+            while c.cnt[key] >= c.cls.cap(key)
+                if !evict(f, c, b, at, key, buf())
+                    return s"@${f.name}: part ${key} of the register file has no register for a result"
+
+            add(c, v)
+
+        for r in 0..<n.nresults
+            val v = n.result(r).ix()
+
+            if nextUse(f, c.cfg, c.live, c.dist, b, at, v) >= FAR then drop(c, v)
+
+    for v in c.members
+        c.w_out[b][v] = true
+
+    ""
+end walk
+
+// Plans every spill and reload of `f`; the first thing that cannot be allocated, said, or "".
+planSpills[L: Level](f: &Func[L], c: *Spill) -> string
+    loop
+        c.reloads.clear()
+
+        for _ in 0..<f.insts.len()
+            c.reloads.push(buf())
+
+        for v in 0..<f.values.len()
+            c.spilled[v] = false
+
+        for b in 0..<f.blocks.len()
+            c.visited[b] = false
+
+        for b in c.cfg.rpo
+            val e = walk(f, c, b)
+
+            if e != "" then return e
+
+            c.visited[b] = true
+
+        var again = false
+
+        for b in c.cfg.rpo
+            if b == f.entry().ix() then continue
+
+            for v in 0..<f.values.len()
+                if !c.w_in[b][v] then continue
+
+                for p in c.cfg.preds[b]
+                    if c.cfg.index[p] >= 0 && !c.w_out[p][v]
+                        c.banned[b][v] = true
+                        again = true
+
+        if !again then return ""
+end planSpills

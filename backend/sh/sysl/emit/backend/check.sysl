@@ -1,0 +1,194 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{Func, Level, BlockId, InstId, ValueId}
+
+// The checker of allocated code (`docs/mir.md § The verifier, for MIR`): every value that is defined
+// holds a register the target allocates; no two values live at one point hold one register; each fixed
+// register is met; nothing live across a call sits in a register the call destroys; a tied operand is
+// the result's register; and a branch argument is in its parameter's register. It reads the function
+// and the assignment and trusts nothing the allocator kept.
+
+// Whether register `r` is among `xs`.
+holds(xs: Buf[PReg], r: PReg) -> bool
+    for x in xs
+        if x == r then return true
+
+    false
+
+private note(out: Buf[string], m: string)
+    for x in out
+        if x == m then return
+
+    out.push(m)
+
+// The problems of `f` under assignment `reg`, one a line, or an empty list.
+checkAllocation[T: Target](f: &Func[T::L], reg: Buf[PReg]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    if !f.is_defined() then return out
+
+    val cfg = cfg_of(f)
+    val live = liveness(f, cfg)
+    val head = s"@${f.name}: "
+
+    // Where a register is a value's.
+    for b in cfg.rpo
+        val bid = BlockId(u32(b))
+        val blk = f.block_at(bid)
+        val at = head + "^" + blk.name + ": "
+        var vals: Buf[usize] = buf()
+
+        for k in 0..<blk.nparams
+            vals.push(blk.param(k).ix())
+
+        for i in blk.insts
+            val n = f.inst_at(i)
+
+            for k in 0..<n.nresults
+                vals.push(n.result(k).ix())
+
+        for v in vals
+            val r = if v < reg.len() then reg[v] else NOREG
+            val bk = T.bank_of(f.values[v].ty)
+
+            if r == NOREG
+                note(out, at + s"value ${v} has no physical register")
+            elif !holds(T.allocatable(bk), r)
+                note(out, at + s"value ${v} is in ${T.reg_name(f.values[v].ty, r)}, which is not allocatable")
+
+        // The values live at each point, from the exit upward.
+        var cur: Buf[usize] = buf()
+
+        for v in 0..<live.live_out[b].len()
+            if live.live_out[b][v] then cur.push(v)
+
+        for v in cur
+            clash[T](f, reg, out, at, cur, v)
+
+        val is = blk.insts
+        var k = is.len()
+
+        while k > 0
+            k -= 1
+
+            val i = is[k]
+            val n = f.inst_at(i)
+            val w = T.op_word(n.op)
+
+            for r in 0..<n.nresults
+                val v = n.result(r).ix()
+
+                for r2 in 0..<r
+                    pair[T](f, reg, out, at, n.result(r2).ix(), v)
+
+                for u in cur
+                    if u != v then pair[T](f, reg, out, at, u, v)
+
+            for r in 0..<n.nresults
+                remove(cur, n.result(r).ix())
+
+            if T.is_call(n.op)
+                for u in cur
+                    val bk = T.bank_of(f.values[u].ty)
+
+                    if u < reg.len() && holds(T.call_clobbered(bk), reg[u])
+                        note(out, at + s"value ${u} is live across `${w}`, which destroys ${T.reg_name(f.values[u].ty, reg[u])}")
+
+            val fu = T.fixed_uses(n.op, n.args_len)
+            val fd = T.fixed_defs(n.op, n.nresults)
+
+            for q in 0..<n.args_len
+                if usize(q) < fu.len() && fu[usize(q)] != NOREG
+                    val v = f.arg(i, q).ix()
+
+                    if v < reg.len() && reg[v] != NOREG && reg[v] != fu[usize(q)]
+                        note(out, at + s"operand ${q} of `${w}` is in ${T.reg_name(f.values[v].ty, reg[v])}, not ${T.reg_name(f.values[v].ty, fu[usize(q)])}")
+
+            for q in 0..<n.nresults
+                if usize(q) < fd.len() && fd[usize(q)] != NOREG
+                    val v = n.result(q).ix()
+
+                    if v < reg.len() && reg[v] != NOREG && reg[v] != fd[usize(q)]
+                        note(out, at + s"result ${q} of `${w}` is in ${T.reg_name(f.values[v].ty, reg[v])}, not ${T.reg_name(f.values[v].ty, fd[usize(q)])}")
+
+            val tied = T.tied_use(n.op)
+
+            if tied >= 0 && n.nresults == 1
+                val a = f.arg(i, u32(tied)).ix()
+                val v = n.result(0).ix()
+
+                if a < reg.len() && v < reg.len() && reg[a] != NOREG && reg[v] != NOREG && reg[a] != reg[v]
+                    note(out, at + s"operand ${tied} of `${w}` is in ${T.reg_name(f.values[a].ty, reg[a])}, but it is tied to the result in ${T.reg_name(f.values[v].ty, reg[v])}")
+
+            for u in usesOf(f, i)
+                var present = false
+
+                for x in cur
+                    if x == u then present = true
+
+                if !present
+                    cur.push(u)
+                    clash[T](f, reg, out, at, cur, u)
+
+        // The parameters are live from the top, with what came in.
+        for k in 0..<blk.nparams
+            val p = blk.param(k).ix()
+
+            for u in cur
+                if u != p then pair[T](f, reg, out, at, u, p)
+
+            for k2 in 0..<k
+                pair[T](f, reg, out, at, blk.param(k2).ix(), p)
+
+        // A branch's arguments are in its parameters' registers.
+        f.last(bid) match
+            Some(t) ->
+                val n = f.inst_at(t)
+
+                for s in 0..<n.succ_len
+                    val sc = f.succ(t, s)
+                    val sb = f.block_at(sc.block)
+                    val args = f.succ_args(sc)
+
+                    for j in 0..<sb.nparams
+                        val a = args[usize(j)].ix()
+                        val p = sb.param(j).ix()
+
+                        if a < reg.len() && p < reg.len() && reg[a] != NOREG && reg[p] != NOREG && reg[a] != reg[p]
+                            note(out, at + s"argument ${j} for ^${sb.name} is in ${T.reg_name(f.values[a].ty, reg[a])}, but the parameter is in ${T.reg_name(f.values[p].ty, reg[p])}")
+            None -> ()
+
+    out
+end checkAllocation
+
+private remove(xs: Buf[usize], v: usize)
+    for k in 0..<xs.len()
+        if xs[k] == v
+            xs.swap_remove(k)
+            return
+
+// Reports `v` against every other live value.
+private clash[T: Target](f: &Func[T::L], reg: Buf[PReg], out: Buf[string], at: string, cur: Buf[usize], v: usize)
+    for u in cur
+        if u != v then pair[T](f, reg, out, at, u, v)
+
+// Reports values `a` and `b` if they are in one register of one bank.
+private pair[T: Target](f: &Func[T::L], reg: Buf[PReg], out: Buf[string], at: string, a: usize, b: usize)
+    if a >= reg.len() || b >= reg.len() || reg[a] == NOREG || reg[a] != reg[b] then return
+
+    if T.bank_of(f.values[a].ty) != T.bank_of(f.values[b].ty) then return
+
+    val lo = if a < b then a else b
+    val hi = if a < b then b else a
+
+    note(out, at + s"values ${lo} and ${hi} are both live in ${T.reg_name(f.values[lo].ty, reg[lo])}")
+
+// `checkAllocation`'s lines as one text.
+allocationText[T: Target](f: &Func[T::L], reg: Buf[PReg]) -> string
+    var s = ""
+
+    for m in checkAllocation[T](f, reg)
+        s = if s == "" then m else s + "\n" + m
+
+    s

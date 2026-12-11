@@ -1,0 +1,349 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{Func, Level, BlockId, InstId, ValueId, RegionId}
+
+// Assignment (D31, D130): with the pressure of each part of the register file at most its size at every
+// point, walking the dominator tree and giving each definition a free register of its part never fails.
+// A value prefers the register of the value it is copied from or to (a copy, or a branch argument and
+// its parameter), so the copy between them is the one `coalesce` deletes. Fixed registers are met by
+// parallel copies emitted at the operation that wants them.
+
+// Hints pair each copy's two sides and each branch argument with its parameter.
+buildHints[T: Target](f: &Func[T::L], c: *Asg)
+    for i in f.insts
+        if T.is_copy(i.op) && i.nresults == 1 && i.args_len == 1
+            val d = i.result(0).ix()
+            val s = f.operands[usize(i.args_at)].ix()
+
+            if c.hint[d] < 0 then c.hint[d] = i64(s)
+
+            if c.hint[s] < 0 then c.hint[s] = i64(d)
+
+        for k in 0..<i.succ_len
+            val t = f.succs[usize(i.succ_at + k)]
+            val blk = f.block_at(t.block)
+
+            for j in 0..<blk.nparams
+                val a = f.operands[usize(t.args_at + j)].ix()
+                val p = blk.param(j).ix()
+
+                if c.hint[a] < 0 then c.hint[a] = i64(p)
+
+                if c.hint[p] < 0 then c.hint[p] = i64(a)
+
+// A free register of `v`'s part, the hinted one if it is free.
+private choose[T: Target](f: &Func[T::L], c: *Asg, v: usize) -> Result[PReg, string]
+    val part = c.cls.parts[c.cls.key(v)]
+    val bk = usize(c.bank[v])
+
+    if c.hint[v] >= 0 && c.reg[usize(c.hint[v])] != NOREG
+        val h = c.reg[usize(c.hint[v])]
+
+        for r in part
+            if r == h && c.occ[bk][usize(r)] < 0 then return Ok(r)
+
+    for r in part
+        if c.occ[bk][usize(r)] < 0 then return Ok(r)
+
+    Err(s"@${f.name}: no register of its part of the file is free for value ${v}")
+
+// Whether value `u` is read for the last time by operation `j` of its block.
+private dies(c: *Asg, lo: Buf[bool], u: usize, j: usize) -> bool = c.last[u] == i64(j) && !(u < lo.len() && lo[u])
+
+private regName[T: Target](f: &Func[T::L], c: *Asg, v: usize, r: PReg) -> string = T.reg_name(f.values[v].ty, r)
+
+// Assigns block `b`: its parameters, then each operation's operands and results, in order.
+assignBlock[T: Target](f: &Func[T::L], c: *Asg, live: Live, b: usize) -> string
+    val bid = BlockId(u32(b))
+
+    for bk in 0..<c.occ.len()
+        for r in 0..<256
+            c.occ[bk][r] = -1
+
+    for v in 0..<live.live_in[b].len()
+        if !live.live_in[b][v] then continue
+
+        if c.reg[v] == NOREG then return s"@${f.name}: value ${v} is live into ^${f.block_at(bid).name} before it is defined"
+
+        c.occ[usize(c.bank[v])][usize(c.reg[v])] = i64(v)
+
+    val lo = live.live_out[b]
+    val old = takeBlock(f, bid)
+    var touched: Buf[usize] = buf()
+
+    for j in 0..<old.len()
+        for u in usesOf(f, old[j])
+            c.last[u] = i64(j)
+            touched.push(u)
+
+    val blk = f.block_at(bid)
+
+    for k in 0..<blk.nparams
+        val p = blk.param(k).ix()
+        val r = choose[T](f, c, p) match
+            Ok(r) -> r
+            Err(e) -> return e
+
+        setReg(c, p, r)
+
+    for k in 0..<blk.nparams
+        val p = blk.param(k).ix()
+
+        if c.last[p] < 0 && !lo[p] then release(c, p)
+
+    for j in 0..<old.len()
+        val e = assignInst[T](f, c, lo, bid, old[j], j)
+
+        if e != "" then return e
+
+        keep(f, bid, old[j])
+
+    for u in touched
+        c.last[u] = -1
+
+    ""
+end assignBlock
+
+private assignInst[T: Target](f: &Func[T::L], c: *Asg, lo: Buf[bool], b: BlockId, i: InstId, j: usize) -> string
+    val n = f.inst_at(i)
+    val fu = T.fixed_uses(n.op, n.args_len)
+    val fd = T.fixed_defs(n.op, n.nresults)
+    val tied = T.tied_use(n.op)
+    var uses: Buf[usize] = buf()
+
+    for u in usesOf(f, i)
+        var seen = false
+
+        for x in uses
+            if x == u then seen = true
+
+        if !seen then uses.push(u)
+
+    var temps: Buf[usize] = buf()
+
+    // A fixed register the target does not allocate cannot be met.
+    for k in 0..<n.args_len
+        if usize(k) < fu.len() && fu[usize(k)] != NOREG
+            val v = f.arg(i, k).ix()
+
+            if !holds(T.allocatable(c.bank[v]), fu[usize(k)])
+                return s"@${f.name}: `${T.op_word(n.op)}` wants operand ${k} in ${regName[T](f, c, v, fu[usize(k)])}, which is not allocatable"
+
+    for r in 0..<n.nresults
+        if usize(r) < fd.len() && fd[usize(r)] != NOREG
+            val v = n.result(r).ix()
+
+            if !holds(T.allocatable(c.bank[v]), fd[usize(r)])
+                return s"@${f.name}: `${T.op_word(n.op)}` gives result ${r} in ${regName[T](f, c, v, fd[usize(r)])}, which is not allocatable"
+
+    // Operands a register is fixed for, as one parallel copy.
+    var moves: Buf[Move] = buf()
+    var at: Buf[u32] = buf()
+
+    for k in 0..<n.args_len
+        if usize(k) < fu.len() && fu[usize(k)] != NOREG
+            val a = f.arg(i, k).ix()
+
+            moves.push(Move(fu[usize(k)], a, a))
+            at.push(k)
+
+    if moves.len() > 0
+        var busy: Buf[Buf[bool]] = buf()
+
+        for bk in 0..<c.occ.len()
+            var row: Buf[bool] = buf()
+
+            for r in 0..<256
+                row.push(c.occ[bk][r] >= 0)
+
+            busy.push(row)
+
+        for m in moves
+            val o = c.occ[usize(c.bank[m.like])][usize(m.dst)]
+
+            if o >= 0 && o != i64(m.src) && !dies(c, lo, usize(o), j)
+                return s"@${f.name}: ${T.reg_name(f.values[m.like].ty, m.dst)} is fixed by an operation, and a value that outlives it is held there"
+
+        val made = parallelCopy[T](f, c, b, moves, busy, n.loc) match
+            Ok(x) -> x
+            Err(e) -> return e
+
+        for m in 0..<moves.len()
+            if made[m].ix() != moves[m].src
+                setOperand(f, i, at[m], made[m])
+                c.occ[usize(c.bank[made[m].ix()])][usize(moves[m].dst)] = i64(made[m].ix())
+                temps.push(made[m].ix())
+
+    // A tied operand shares the result's register: it must die here, or be copied first.
+    var forced = NOREG
+
+    if tied >= 0 && n.nresults == 1
+        val q = f.arg(i, u32(tied)).ix()
+
+        if dies(c, lo, q, j)
+            forced = c.reg[q]
+        else
+            val r = choose[T](f, c, n.result(0).ix()) match
+                Ok(r) -> r
+                Err(e) -> return e
+
+            var args: Buf[ValueId] = buf()
+
+            args.push(ValueId(u32(q)))
+
+            val t = makeValue(f, b, T.copy_op(f.values[q].ty, f.values[q].ty), args, f.values[q].ty, n.loc)
+
+            grow[T](f, c)
+            c.reg[t.ix()] = r
+            c.occ[usize(c.bank[t.ix()])][usize(r)] = i64(t.ix())
+            setOperand(f, i, u32(tied), t)
+            temps.push(t.ix())
+            forced = r
+
+    for u in uses
+        if dies(c, lo, u, j) then release(c, u)
+
+    for t in temps
+        release(c, t)
+
+    for r in 0..<n.nresults
+        val v = n.result(r).ix()
+        var reg = NOREG
+
+        if r == 0 && forced != NOREG
+            reg = forced
+        elif usize(r) < fd.len() && fd[usize(r)] != NOREG
+            reg = fd[usize(r)]
+
+            if c.occ[usize(c.bank[v])][usize(reg)] >= 0
+                return s"@${f.name}: ${regName[T](f, c, v, reg)} is fixed for a result, and a value that outlives the operation is held there"
+        else
+            reg = choose[T](f, c, v) match
+                Ok(x) -> x
+                Err(e) -> return e
+
+        setReg(c, v, reg)
+
+    for r in 0..<n.nresults
+        val v = n.result(r).ix()
+
+        if c.last[v] < 0 && !(v < lo.len() && lo[v]) then release(c, v)
+
+    ""
+end assignInst
+
+// Visits the blocks in dominator-tree preorder.
+assignAll[T: Target](f: &Func[T::L], c: *Asg, cfg: Cfg, live: Live) -> string
+    var stack: Buf[usize] = buf()
+
+    stack.push(f.entry().ix())
+
+    while stack.len() > 0
+        val b = stack[stack.len() - 1]
+
+        stack.pop()
+
+        val e = assignBlock[T](f, c, live, b)
+
+        if e != "" then return e
+
+        for k in cfg.kids[b]
+            stack.push(k)
+
+    ""
+
+// Turns each branch argument into a copy into its parameter's register, in the predecessor, or in a new
+// block on the edge where the predecessor has other targets.
+lowerEdges[T: Target](f: &Func[T::L], c: *Asg, cfg: Cfg, live: Live) -> string
+    for p in cfg.rpo
+        val pid = BlockId(u32(p))
+        val t = f.last(pid) match
+            Some(x) -> x
+            None -> continue
+
+        val n = f.inst_at(t)
+
+        for k in 0..<n.succ_len
+            val s = f.succ(t, k)
+            val sb = f.block_at(s.block)
+
+            if sb.nparams == 0 then continue
+
+            var args: Buf[ValueId] = buf()
+
+            for a in f.succ_args(s)
+                args.push(a)
+
+            var moves: Buf[Move] = buf()
+            var col: Buf[u32] = buf()
+
+            for j in 0..<sb.nparams
+                val a = args[usize(j)].ix()
+                val prm = sb.param(j).ix()
+
+                if c.reg[a] != c.reg[prm]
+                    moves.push(Move(c.reg[prm], a, prm))
+                    col.push(j)
+
+            if moves.len() == 0 then continue
+
+            var busy: Buf[Buf[bool]] = buf()
+
+            for bk in 0..<c.occ.len()
+                var row: Buf[bool] = buf()
+
+                for r in 0..<256
+                    row.push(false)
+
+                busy.push(row)
+
+            for v in 0..<live.live_in[s.block.ix()].len()
+                if live.live_in[s.block.ix()][v] then busy[usize(c.bank[v])][usize(c.reg[v])] = true
+
+            for j in 0..<sb.nparams
+                busy[usize(c.bank[args[usize(j)].ix()])][usize(c.reg[args[usize(j)].ix()])] = true
+                busy[usize(c.bank[sb.param(j).ix()])][usize(c.reg[sb.param(j).ix()])] = true
+
+            var fresh: Buf[ValueId] = buf()
+
+            for a in args
+                fresh.push(a)
+
+            if n.succ_len > 1
+                var none: Buf[T::L::Ty] = buf()
+
+                val e = f.block(RegionId(0), none.view(), "edge")
+                val made = parallelCopy[T](f, c, e, moves, busy, n.loc) match
+                    Ok(x) -> x
+                    Err(m) -> return m
+
+                for m in 0..<moves.len()
+                    fresh[usize(col[m])] = made[m]
+
+                var targets: Buf[(BlockId, []const ValueId)] = buf()
+                var nres: Buf[T::L::Ty] = buf()
+                var noargs: Buf[ValueId] = buf()
+
+                targets.push((s.block, fresh.view()))
+                f.inst(e, T.jump_op(), noargs.view(), nres.view(), targets.view(), 0, "", n.loc)
+                retarget(f, t, k, e)
+            else
+                val old = takeBlock(f, pid)
+
+                for x in 0..<old.len() - 1
+                    keep(f, pid, old[x])
+
+                val made = parallelCopy[T](f, c, pid, moves, busy, n.loc) match
+                    Ok(x) -> x
+                    Err(m) -> return m
+
+                keep(f, pid, old[old.len() - 1])
+
+                for m in 0..<moves.len()
+                    fresh[usize(col[m])] = made[m]
+
+                setSuccArgs(f, t, k, fresh)
+
+    ""
+end lowerEdges
