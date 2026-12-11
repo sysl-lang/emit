@@ -1934,3 +1934,243 @@ and the compiler refuses a missing hook; one dynamic seam keeps run-time selecti
 needs it and nowhere else. Structured identity and one datalayout leave a single place for each fact.
 **Revisit when:** a second target is built and the `Target` trait shows a hook that most targets
 leave empty, or when a tool must load targets as plugins.
+
+## D150. One target description in sysl data, read by shared code written once
+*2026-12-11 · `backends.md` § The target description, § What is derived*
+
+**Decision:** Each target is one `TargetDesc` value, built from module-level `val`s and helper
+functions in its own member. Each instruction's operands, constraints, encoding, syntax and semantics
+are stated there and nowhere else. The encoder, the decoder and disassembler, the printer, the
+assembly parser, the MIR verifier, the MIR interpreter step and a simulator of encoded bytes are
+shared code written once, which reads the description. Derived tables such as the decode tree fold at
+sysl compile time. There is no separate generator.
+**Alternatives:** *A TableGen-like DSL plus hand-written code* (LLVM): the facts are split across two
+languages and drift. *Hand-written facets per target* (A64 today): `madd` is stated five times.
+*A generator that emits sysl from the data*: a build step and generated code to review. It stays the
+fallback if interpreting the description proves slow.
+**Why:** a fact stated once can't disagree with itself. Encoding as OR-ed fields is as fast read from
+data as generated, and sysl's compile-time folding gives TableGen's precomputation without a second
+tool.
+**Revisit when:** measurement shows the folded description slows the build, or the encoder shows up
+in a profile.
+
+## D151. An instruction form is an enum variant with finite parameters; immediates are operands
+*2026-12-11 · `backends.md` § Instructions*
+
+**Decision:** A form is a variant of the target's op enum, and its parameters are finite enums only
+(size, kind, condition). Immediates, shift amounts and labels are operands. `describe(op) -> Desc` is
+an exhaustive `match`, so a form with no description does not compile, and the forms can be
+enumerated for every check.
+**Alternatives:** *A table indexed by integer IDs* (LLVM opcodes): loses exhaustiveness and type
+safety in hand-written code. *Immediates as parameters* (A64's `MMovz(sz, imm, shift)` today): the
+form set is unbounded, so overlap and round-trip checks can't visit it.
+**Why:** the sysl compiler then checks totality for free, and the description checks can visit every
+form.
+**Revisit when:** sysl's lack of a derived variant list forces a hand-kept list. That is a Rule 9
+report before it is built.
+
+## D152. Instruction semantics as data, in the IR's own operations plus a few machine primitives
+*2026-12-11 · `backends.md` § The semantic vocabulary*
+
+**Decision:** Each form carries a list of effects. The expressions are the IR's own bit-vector
+operations, under `ir.md`'s definitions. The machine primitives are register read and write (each
+register class states what a write does to the rest of the register), named flags, memory load and
+store, branches, `trap`, `call`/`ret` (handed to the shared machine model), `unspec`, and `let`. The
+semantics is total: no poison and no undefined behaviour. What the architecture leaves unspecified is
+`unspec`, read as any value.
+**Alternatives:** *No semantics* (LLVM's MC layer): no derived interpreter and nothing to check
+selection against. *Full Sail or ASL*: complete, but large, slow to check, and in a vocabulary
+foreign to the IR. *GCC RTL*: semantics beside the pattern, but a second language.
+**Why:** a vocabulary shared with the IR makes an instruction and the IR it implements comparable term
+by term, and makes the interpreter and the simulator derived rather than written.
+**Revisit when:** a target needs vector or floating semantics that the IR's operations don't name.
+The vocabulary then grows with the IR, never on its own.
+
+## D153. Selection rules and peepholes are checked by running them on templates, in three tiers
+*2026-12-11 · `backends.md` § Checking selection and peepholes; refines D28/D120's "proof as quality"*
+
+**Decision:** Rules stay as sysl functions (D120). For each key and each side-condition class, the
+rule runs on the smallest IR fragment with that key. The output MIR's semantics, taken from the
+description, must refine the IR's: poison or undefined behaviour in the IR permits anything, only the
+low bits count (D96), and every `unspec` choice must agree. There are three tiers: boundary values in
+every `sysl test`; exhaustive inputs at widths ≤ 8 in every `sysl test`; SMT later, offline. Peepholes
+are checked the same way, MIR against MIR.
+**Alternatives:** *A rule DSL so rules can be analysed statically* (ISLE): a second language for
+something that running the rule already exposes. *Differential tests only* (D128 today): they see only
+the programs someone wrote. *SMT only*: slow and a dependency in every test run.
+**Why:** VeriISLE and Alive2 show that checking lowering against semantics finds real bugs, and running
+rules on templates gets most of that without a DSL or a solver.
+**Revisit when:** BURS covering arrives and rules become patterns, so they can be checked
+symbolically without running them.
+
+## D154. The description is checked when the compiler is tested, by one shared `verify_target`
+*2026-12-11 · `backends.md` § Checks on the description itself*
+
+**Decision:** The shared back-end member provides `verify_target[T]()`, and each target's tests call
+it. It checks:
+
+- every legal (op, type) has a rule under every named CPU's features;
+- rules emit only instructions available under their features;
+- no two encodings overlap, and every bit is accounted for;
+- encode/decode and print/parse round-trip for every form × operand boundary;
+- one past every range is refused;
+- the register file and the roles are consistent;
+- the CC is complete;
+- every form has semantics;
+- there are no dead forms.
+
+Each defect is refused with an exact message.
+**Alternatives:** *Run-time assertions* (LLVM's "Cannot select", `llvm_unreachable`): the user finds
+the gap. *TableGen-time checks*: cover only what TableGen sees, not the C++ half.
+**Why:** each of these defects is decidable from the description alone, so none should reach a user
+compile.
+**Revisit when:** a check becomes too slow for every test run. It then moves to the release gate, and
+it is never dropped.
+
+## D155. Encodings as manual-style bit patterns with field transforms; units for variable length
+*2026-12-11 · `backends.md` § Encoding*
+
+**Decision:** An encoding is a bit-pattern string drawn as the architecture manual draws it. Its
+fields are bound through transforms (`reg`, `imm`, `scaled`, `pcrel`, `split`, `neg`, a named
+predicate). A variable-length ISA uses a sequence of units. Short and long forms link with
+`relaxes_to`. The decoder is a decision tree built from masks.
+**Alternatives:** *Field lists with explicit offsets* (LLVM's `Inst{31-21} = …`): correct, but harder
+to compare with the manual. *Hand-written encoders* (most JITs): no decoder, no overlap check.
+**Why:** a pattern that matches the manual's drawing can be reviewed against it line by line, and the
+same data gives the encoder, the decoder and the overlap check.
+**Revisit when:** x86 is built and the unit model proves insufficient for its prefixes.
+
+## D156. Assembly syntax as templates, aliases as entries with a preference
+*2026-12-11 · `backends.md` § Assembly syntax*
+
+**Decision:** The syntax is a template of literal text and operand holes. The printer and the parser
+both use it. Aliases (`mov`, `cmp`, `cset`) are their own entries with a condition and a `preferred`
+flag. Per-format operand-modifier spellings are a table.
+**Alternatives:** *LLVM's AsmString plus hand-written AsmParser and InstPrinter C++*: three sources.
+*Printer only*: no parser, so the round trip can't be checked.
+**Why:** one template gives print → parse → equal for every form, and a checkable preferred
+disassembly.
+**Revisit when:** a target's syntax needs context the template can't carry.
+
+## D157. Calling conventions as rule lists read by one classifier; front ends never classify
+*2026-12-11 · `backends.md` § Calling conventions*
+
+**Decision:** A CC is an ordered list of rules. Each rule's condition is over the type class, size,
+alignment, position, attributes and whether the argument is variadic. Its action is one of `reg`,
+`regs`, `stack`, `indirect`, `split`, `promote` and `shadow`. The C aggregate rules are a fixed set of
+classifier primitives (`hfa`, `eightbytes`, `size_le`, `has_unaligned`). One generic classifier gives
+D124's `Boundary`. Front ends lower structs to layouts and do no ABI. `classify_override` is the
+escape hatch, and each use of it is logged.
+**Alternatives:** *LLVM CC TableGen plus the C ABI in every front end*: N copies of the aggregate
+rules, and mismatches between them. *A hand-written classifier per target* (A64's `abi.sysl` today):
+works, but can't be checked for completeness.
+**Why:** EMIT owns the ABI (D129), so it should exist once, as data that the completeness check can
+visit.
+**Revisit when:** a convention (Win64 variadic, x86-32 `thiscall`) needs a primitive outside the set.
+
+## D158. Generic passes ask for instructions by role; the target hooks are a closed list of nine
+*2026-12-11 · `backends.md` § Roles and the closed set of hooks*
+
+**Decision:** Copy, spill, reload, jump, branch, calls, return, stack adjust, constant load and frame
+address are **roles**: data mapping to a form and its operands. What can't be data is one of nine
+hooks:
+
+- `materialize`
+- `expand_pseudo`
+- `frame`
+- `classify_override`
+- `legalize_custom`
+- `peephole_custom`
+- `fixup_apply`
+- `object_extras`
+- `operand_predicate`
+
+Every hook but the last has a working default. Adding a hook is a decision of its own.
+**Alternatives:** *LLVM's TargetLowering, TargetInstrInfo and TargetRegisterInfo*: hundreds of virtual
+hooks, no stated minimum, and defaults that hide bugs. *Everything as data*: constant
+materialisation and frames have target judgement that data would encode badly.
+**Why:** a closed list tells a new target exactly what it may write, and roles let the shared passes
+and the checks reason about the target without calling into it.
+**Revisit when:** two targets need the same new hook.
+
+## D159. Features are a typed set with implications; forms, rules and legality declare what they require
+*2026-12-11 · `backends.md` § Features and subtargets*
+
+**Decision:** Each target has `enum Feature` and a `FeatureSet` bitset. Implications are data. A CPU
+is a named set. Forms, rules, legal entries and aliases carry `requires`. The legal table is computed
+per set. `abi` features can't vary per function, and a mismatch is refused at verify time.
+**Alternatives:** *Feature strings* (LLVM): typos found at run time. *Separate subtarget classes*:
+duplication across CPUs.
+**Why:** legality and selection read the same set, so they can't disagree. The coverage check runs per
+named CPU.
+**Revisit when:** a target has so many features (x86) that per-CPU coverage checking is slow.
+
+## D160. Scheduling and cost data are optional and absent until measured
+*2026-12-11 · `backends.md` § Scheduling and cost*
+
+**Decision:** Without a model, size comes exactly from the encoding, cost defaults to 1, and no
+latency-driven pass runs. A model, when added, is a per-form latency, resource and throughput table
+per CPU, importable from uops.info and `llvm-mca` data.
+**Alternatives:** *A mandatory model* (LLVM's SchedMachineModel for every target): a large burden at
+bring-up for little benefit until a scheduler exists.
+**Why:** LLVM's model shape is adequate, so matching it is right. Making it optional is the
+improvement, and it is consistent with D35.
+**Revisit when:** a scheduler or BURS covering needs latencies.
+
+## D161. Fixup kinds as data; relocations as a per-format table; the format follows the os
+*2026-12-11 · `backends.md` § Assembler and objects*
+
+**Decision:** A fixup kind is a field, a transform, a range and an overflow policy. Fixups resolved
+locally use the encoder's own field code. Unresolved ones map through `reloc(format, kind)`. The os
+picks the format: Mach-O for darwin, ELF, or the flat image (D37) for `none`. The checks require every
+fixup kind to have a relocation in each supported format, or to be marked `local_only`.
+**Alternatives:** *LLVM's per-target `AsmBackend::applyFixup` and `ObjectWriter::getRelocType` C++*:
+the field layout is stated a second time, by hand.
+**Why:** the field already knows how to place a value, so applying a fixup is encoding, and the
+format writers stay instruction-blind (D36).
+**Revisit when:** a relocation needs more than one field (some x86 TLS sequences, linker relaxation on
+RISC-V).
+
+## D162. The register file in register units, sub-registers and class write semantics
+*2026-12-11 · `backends.md` § Register file, § Small and odd targets*
+
+**Decision:** Registers are sets of units. Classes are sets of registers, each with a width and a
+write semantics. Sub-registers are named. Pairs (Bitty8's 16-bit pointers) are registers of two
+units. Reserved and callee-saved registers come from the CC and the platform, not the ISA.
+**Alternatives:** *Alias lists* (older LLVM, GCC): quadratic and error-prone. *A special pair
+mechanism for 8-bit targets*: a special case where none is needed.
+**Why:** register units are one of LLVM's good designs: interference is exact and cheap. Keeping them,
+in one value whose consistency is checked, is right.
+**Revisit when:** a target's register file can't be described in units (banked or windowed registers).
+
+## D163. A seven-rung bring-up ladder, and A64 migrates in eight steps
+*2026-12-11 · `backends.md` § The bring-up ladder, § Migrating the A64 member*
+
+**Decision:** A target climbs these rungs in order, and the conformance suite reports the highest one
+reached:
+
+1. the description verifies;
+2. encoding matches a reference assembler, recorded as expected values;
+3. selection covers the legal table and passes the semantic check;
+4. allocation;
+5. the frame;
+6. the slice runs, natively, on an emulator, or in the derived simulator;
+7. conformance.
+
+A64 migrates in eight steps, each one proving the derived facet equal to the hand-written one before
+deleting it:
+
+1. shared types and checks, with a toy target;
+2. immediates move to operands;
+3. operands and syntax;
+4. semantics;
+5. the rule check;
+6. encodings, checked against `llvm-mc`;
+7. the CC as data;
+8. roles and hooks.
+
+**Alternatives:** *A big-bang rewrite of A64*: no green state in between. *Bring-up by porting an
+existing backend* (LLVM's usual path): copies its mistakes.
+**Why:** each rung is testable without the next one, and rungs 1–3 need no hardware, so a target can
+be correct in selection before anything runs.
+**Revisit when:** the second target (Bitty8) climbs the ladder and a rung proves misplaced.

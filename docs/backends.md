@@ -1,0 +1,418 @@
+# EMIT — writing a backend
+
+This page is the guide for a person or an agent adding a target to EMIT, and the specification of the
+**target description** that a backend mostly consists of. It builds on D129: one workspace member per
+target, a `Target` trait with an associated `Level`, one dynamic `Backend` seam, structured target
+identity, and one conformance suite. The pipeline the description feeds is in [`mir.md`](mir.md); the
+first target is in [`aarch64.md`](aarch64.md). Decisions made here are D150–D163 in
+[`decisions.md`](decisions.md).
+
+## The shape in one paragraph
+
+A backend is **one description, in sysl data**, plus **a small, closed set of hooks** for what can't be
+data. For every machine instruction, the description states its operands and constraints, its encoding,
+its assembly syntax and its **semantics**, in a vocabulary built from the IR's own operations. Shared
+code that is written once reads the description to get the encoder, the decoder and disassembler, the
+printer, the assembly parser, the MIR interpreter's step, and an instruction-level simulator of
+encoded bytes. Because both sides of every selection rule and every peephole have semantics, `sysl test`
+checks them against the IR's semantics. When the compiler is built and tested, the description itself
+is also checked for coverage, overlap, round trips, register-file consistency and calling-convention
+completeness. Anything wrong with a backend shows up in its own test run, not in a user's compile.
+
+## Where LLVM falls short, and what EMIT does instead
+
+| LLVM | the problem | EMIT |
+|---|---|---|
+| TableGen holds encodings, operand lists and asm strings. Patterns are partly in `.td` and partly in hand-written `ISelLowering`/`ISelDAGToDAG` C++. Semantics live only in the selector. | The facts are split across a DSL and C++, so they drift. The MC layer never knows what an instruction does. | One description in sysl, the same language as the compiler (D150). Semantics is a field of the instruction (D152). |
+| Patterns are unverified. Alive2 checks the IR optimiser, not instruction selection. | Miscompiles in selection are found by fuzzing or by users. | Every rule and peephole is checked against IR semantics on boundary values in `sysl test`, exhaustively at small widths, and later by SMT (D153). |
+| "Cannot select" is a run-time crash. | Coverage is discovered by users. | Every legal (op, type) key has a rule, checked at test time (D154). |
+| Calling conventions: CC TableGen for registers, and the C ABI's aggregate rules re-implemented in clang, in rustc, and in each front end. | N copies of the ABI, and mismatches between them. | One CC description, one generic classifier, and front ends do no ABI (D157). |
+| `TargetLowering`, `TargetInstrInfo` and `TargetRegisterInfo` have hundreds of virtual hooks. | No one knows which hooks a new target must override. Defaults hide bugs. | A closed list of roles (data) and about ten hooks, each with a stated default (D158). |
+| Subtarget features are strings (`"+neon,-fp-armv8"`). | Typos are found at run time. | Features are a typed set with implications as data. Rules and instructions declare what they require (D159). |
+| A separate disassembler and asm parser, each partly hand-written. | They round-trip only where someone wrote a test. | Both are derived from the same fields and templates, and the round trip is checked for every instruction (D155, D156). |
+
+## The target description
+
+A target member holds one value of the shared type `TargetDesc[T]`, built by module-level `val`s and
+helper functions (all of which fold at sysl compile time, so derived tables such as the decode tree
+are computed when the compiler is built, as TableGen's generator is, without a second tool):
+
+| part | what it states | section |
+|---|---|---|
+| `id` | arch, os, abi, typed features (D129) | — |
+| `layout` | the data layout: sizes, alignments, endianness, pointer width. cmit reads it (D129). | — |
+| `features` | the feature enum, implications, named CPUs | Features |
+| `regs` | register units, registers, classes, sub-registers, write semantics | Register file |
+| `instrs` | one `Desc` per instruction form | Instructions |
+| `roles` | which instruction does copy, spill, reload, jump, call, return, stack adjust | Roles and hooks |
+| `legal` | the `LegalTable` and its pattern rewrites (D99, D100), per feature set | — |
+| `rules` | the selection rules (D120) and the optional peepholes | Checking selection |
+| `ccs` | the calling conventions | Calling conventions |
+| `fixups`, `formats` | fixup kinds, and their relocation in each object format | Assembler and objects |
+| `sched` | optional: latency, throughput, size and cost | Scheduling |
+
+The `Target` trait from D129 hands this value to the shared passes, together with the closed hooks.
+The trait has no other methods.
+
+## Instructions
+
+An instruction **form** is a variant of the target's op enum, for example `MMadd(sz: Sz)` or
+`MAlu(k: AluKind, sz: Sz)`. An op's parameters are **finite enums only** (size, kind, condition,
+extend). Immediates, shift amounts and labels are operands, not parameters, so the set of forms can be
+enumerated and every check below can visit all of them (D151). The description is a total function:
+
+```
+describe(op: MOp) -> Desc = op match
+    MMadd(sz) -> desc(
+        syntax("madd {d}, {n}, {m}, {a}"),
+        operands(def("d", gpr(sz)), use("n", gpr(sz)), use("m", gpr(sz)), use("a", gpr(sz))),
+        encoding("s0011011000mmmmm0aaaaannnnnddddd", field('s', sf(sz))),
+        sem(set("d", add(mul(r("n"), r("m")), r("a")))))
+    ...
+```
+
+(This sketch shows the shape. The exact constructors are fixed when the code is built.) Because `match`
+is exhaustive, an instruction with no description is a compile error.
+
+### Operands and constraints
+
+Each operand is a `def`, `use` or `usedef`. Its kind is one of the following:
+
+- a register of a class;
+- an immediate with a range, a scale and a signedness (`imm(0..4095)`, `simm(-256..255)`,
+  `uimm(0..4095, scale 8)`);
+- a logical-immediate predicate (A64's bitmask immediates): a named predicate with its encode and decode
+  functions, one of the few places where a function rather than plain data is needed;
+- a label or symbol that a fixup kind can resolve;
+- a condition;
+- a memory operand, which is a composite of the above with its addressing mode named.
+
+The constraints are data: `tied(def, use)` (two-address machines, and accumulators), `fixed(reg)` (a
+`div` into one register, Bitty8's accumulator), `early_clobber`, and implicit defs and uses (the flags,
+or a call's clobber set taken from the CC). The allocator reads only these. It never asks a hook about
+an instruction.
+
+### Encoding
+
+An encoding is a **bit pattern string** written as the architecture manual draws it. Each character is
+`0`, `1`, or the letter of a field. Fields are bound to operands or parameters through a transform:
+`reg`, `imm`, `scaled(k)`, `pcrel(k)`, `split(hi, lo)` (ADR's immhi:immlo), `neg`, or a named
+predicate's encoder. The rules are:
+
+- Every bit is fixed or belongs to a field. A don't-care bit has to be declared as such.
+- For a variable-length ISA, an encoding is a **sequence of units**, each with its own pattern: x86's
+  prefixes, opcode, ModRM, SIB, displacement and immediate. The forms that differ by ModRM shape are
+  separate forms, chosen by operand kind.
+- Short and long variants (x86 `jmp rel8`/`rel32`, a Thumb branch) name each other with
+  `relaxes_to`. Branch relaxation (D129, shared) reads only that link and the fixup range.
+
+The encoder is generic: OR the fixed bits with each field's transformed value. The **decoder** is a
+decision tree built from every form's mask and value, the same algorithm as LLVM's
+`FixedLenDecoderEmitter`, but folded from the same data rather than generated into C++. The
+disassembler is the decoder followed by the printer.
+
+### Assembly syntax
+
+The syntax is a **template**: literal text plus `{operand}` holes, each printed by its operand kind's
+printer (`x3`/`w3` from the register's class, `#imm`, `[xn, #off]!`). The **assembly parser** matches
+the same template. **Aliases** are entries of their own: `mov xd, xm` = `orr xd, xzr, xm`, `cmp` = `subs
+xzr, …`, `cset` = `csinc` with an inverted condition. Each alias has a condition and a `preferred` flag
+that the printer obeys, which is the ARM ARM's "preferred disassembly" made checkable. A target
+dialect (Apple's `@PAGE` against ELF's `:lo12:`) is a per-format table of operand-modifier spellings.
+
+### Semantics
+
+Each form has a `sem`: a list of **effects** over its operands and machine state. Pseudos that
+expand after allocation have semantics too, so the interpreter runs them before they are expanded.
+The vocabulary is next.
+
+### What is derived
+
+| artifact | derived from | written by hand today in A64 |
+|---|---|---|
+| mnemonic and printer | syntax, operand kinds | `ops.sysl` (`op_name`), `print.sysl` |
+| operand count, classes, flag use | operands, implicit defs | `ops.sysl` (`op_operands`, `op_rule`) |
+| MIR verifier | operands | `level.sysl` |
+| MIR interpreter step | semantics | `run.sysl`'s match over every op |
+| encoder, decoder, disassembler | encoding, syntax | not yet written |
+| assembly parser | syntax, aliases | not yet written |
+| simulator of encoded bytes | decoder + semantics | none |
+| size of an instruction | encoding | none |
+
+Today a single op such as `madd` is stated five times, in `ops.sysl` (the variant, its name, its typing
+rule, its operand count) and in `run.sysl` (its step). After migration it is stated once.
+
+## The semantic vocabulary
+
+Semantics uses **the IR's own operations** on fixed-width bit-vectors, under the IR's definitions in
+[`ir.md`](ir.md): `add`, `sub`, `mul`, `udiv`, `sdiv`, the shifts, `and`/`or`/`xor`, `icmp`,
+`select`, `trunc`/`zext`/`sext`, `concat`/`extract`, `clz`/`ctz`/`popcnt`/`bswap`/`bitrev`. On top of
+them comes a small set of machine primitives (D152):
+
+| primitive | meaning |
+|---|---|
+| `r(op)`, `set(op, e)` | read or write a register operand at its class's width. The class states what a write does to the rest of the register (A64 `w`: zero to 64 bits; x86 8-bit: keep the rest; a register pair: both halves). |
+| `flag(name)`, `set_flag(name, e)` | named 1-bit state such as NZCV, a carry or a zero flag. A target's flags are declared once with the register file. |
+| `load(w, addr)`, `store(w, addr, e)` | memory, in the layout's endianness |
+| `pc`, `branch(target)`, `branch_if(c, target)` | control flow |
+| `trap(kind)` | `brk`, `udf`, or an x86 `#DE` on division |
+| `call(target)`, `ret` | handed to the shared machine model, which applies the CC (D124, D128) |
+| `unspec(w)` | a result the architecture leaves unspecified: any value, chosen nondeterministically |
+| `let x = e` | naming a value, so a large expression is not repeated |
+
+Machine semantics is **total**: a machine instruction has no poison and no undefined behaviour. Where
+the architecture leaves something unspecified (x86 `bsf` of zero, flags after `mul`), it says `unspec`,
+and every check treats that as "any value", so a rule is right only if it is right for all of them.
+This is the Sail/ASL view of an ISA, cut down to what a code generator needs. A vocabulary as large as
+ASL's would make the checks slow and the descriptions long. A vocabulary built from the IR's operations
+makes an instruction and the IR it implements comparable term by term.
+
+## Checking selection and peepholes
+
+Selection rules stay as D120 has them: sysl functions keyed by data. They need no rule DSL to be
+checked, because they are checked by **running them** (D153):
+
+1. For each rule key (family, type class) and each side-condition class the rule distinguishes
+   (immediate fits or not, a fold applies or not), build the **template**: the smallest IR fragment
+   with that key, whose inputs are fresh values.
+2. Run the rule on it. The output is a MIR sequence whose meaning comes from the description.
+3. Compare the IR fragment, under `ir.md`'s semantics, with the MIR sequence, under the description's,
+   as **refinement**: when the IR result is poison or undefined behaviour, the machine may do anything.
+   Bits above a value's width are unspecified (D96), so only the low bits are compared. Every `unspec`
+   choice must give the same low bits.
+
+Three ways of making the comparison, from cheapest to strongest:
+
+| tier | how | when |
+|---|---|---|
+| boundary | 0, 1, −1, min, max, each one past, each power of two and its neighbours, the width's edges, plus seeded random values | every `sysl test`, for every rule |
+| exhaustive | every input at widths ≤ 8 (one binary op is 65 536 pairs), which covers `i1`, `i8` and all of Bitty8's native arithmetic | every `sysl test` |
+| SMT | both sides as bit-vector terms, refinement checked by a solver, the method of VeriISLE and Alive2 | a later member, offline, before a release |
+
+A peephole is MIR to MIR, so both of its sides come from the description, and it is checked the same
+way. The MIR interpreter of D128 becomes a **derived** artifact, so a new target gets the oracle for
+free. The shared conformance suite (D129) remains the end-to-end check.
+
+## Checks on the description itself
+
+`verify_target[T]()` lives in the shared back-end member. Each target's own tests call it, so it runs
+when the compiler is tested, never when a user compiles (D154). It refuses each defect with an exact
+message naming the form, the key or the register:
+
+| check | what it proves |
+|---|---|
+| **legal coverage**: every (op, type) the `LegalTable` admits, under every named CPU's feature set, has a selection rule whose `requires` is within that set | "Cannot select" cannot happen |
+| **rule output**: every instruction a rule's template emits exists under the rule's features | no rule emits an instruction the subtarget lacks |
+| **encoding overlap**: for every pair of forms, `(v1 ^ v2) & m1 & m2 ≠ 0`, unless one is a declared alias or a subset-priority pair | the decoder is unambiguous |
+| **encoding completeness**: every bit is fixed, a field, or a declared don't-care; field widths fit their operand ranges | no silent truncation |
+| **round trip**: for every form × every operand boundary (each register of the class, immediate min, max, 0, ±1, each scale edge, each fixup range edge), encode → decode → equal, and print → parse → equal, and alias printing → parse → the same encoding | encoder, decoder, printer and parser agree |
+| **out of range**: one past every immediate range is refused by the encoder and by the parser, each with its message | no wrap-around |
+| **register file**: units cover every register; sub-registers compose; every class is non-empty and has an encoding for each member; allocatable ∩ reserved = ∅; callee-saved ⊆ registers; every operand class has an allocatable register; every `fixed` register is in its operand's class | the allocator's assumptions |
+| **roles**: every required role is filled; copy is defined between every pair of classes a CC or a rule can make meet | allocation and the frame never ask for something absent |
+| **calling convention**: every IR type that can cross a boundary classifies under every CC, for arguments and results, named and variadic; every register a CC assigns is in a class that can hold that type; callee-saved and clobbered partition the allocatable set | the boundary is total |
+| **semantics**: every form has semantics, or a declared `opaque` with a reason (the system registers, barriers); every expression is width-correct | the interpreter and the checks reach every form |
+| **dead forms**: every form is reached by a rule, a role, a hook or an alias, or is marked `asm_only` | no description rots unused |
+
+## Register file
+
+The register file is described in **register units**, the leaves that can alias: A64's `x3`/`w3`
+share a unit, and on x86 `ax` has the units of `al` and `ah`. Registers are sets of units. Classes are
+sets of registers with a width and a write semantics. Sub-registers are named (`lo`, `hi`, `w`)
+(D162). This is LLVM's register-unit design, one of its good ones, kept here because unit-based
+interference is exact and fast. LLVM still spreads the description across `.td` files and
+`TargetRegisterInfo` C++. Here it is one value, and its consistency is one check.
+
+Reserved registers (A64 `x18` on Darwin, `x29`, `sp`) and callee-saved ones are not in the register
+file. They come from the CC and the platform, because they are facts about the platform, not the ISA.
+
+## Calling conventions
+
+A CC is a list of **rules**, read by one generic classifier in the shared member (D157). A rule's
+condition is over the argument's IR type class, size, alignment, position, its signature attributes
+(D103, D125: `sext`/`zext`, `sret`, `byval`) and whether it is variadic. Its action is one of:
+
+- `reg(pool)`: take the next register of a pool;
+- `regs(pool, n)`: take n registers, contiguous or not;
+- `stack(size, align)`;
+- `indirect`: pass a pointer to a copy;
+- `split(parts)`: by an aggregate classifier;
+- `promote(w)`;
+- `shadow(pool)`: Win64's homing slots, or SysV's paired GPR and FPR counters.
+
+The C ABI's aggregate classification is provided as a **small fixed set of classifier primitives**
+that the rules call: `hfa(max)` for AAPCS64 homogeneous floating aggregates, `eightbytes` for the
+SysV x86-64 INTEGER/SSE/MEMORY classes, `size_le(n)`, and `has_unaligned`. Those primitives are the
+only ABI code in EMIT. Front ends lower a C struct to an IR layout (D102) and **never classify**: EMIT
+owns the ABI (D129), so cmit, and any future front end, gets AAPCS64, Darwin's variadics (D40) and SysV
+right by construction. That is where LLVM is weakest: CC TableGen does registers, and every front end
+re-implements the aggregate rules.
+
+The classifier's result is the `Boundary` of D124, used by caller, callee, return and the interpreter
+alike. A convention the rules can't express gets the `classify_override` hook (default: none). Using
+it is a sign that a primitive is missing, so the decision log records it.
+
+## Roles and the closed set of hooks
+
+Generic passes ask for instructions by **role**, and the description answers with a form and an
+operand mapping (D158): `copy(class → class)`, `spill(class)`, `reload(class)`, `jump`,
+`branch(cond)`, `call_direct`, `call_indirect`, `ret`, `sp_adjust(imm)`, `load_imm(class)`,
+`frame_addr`. A role is data, and the description checks verify that the required ones are filled.
+
+What can't be data is a **hook**. This is the whole list. Adding one is a design change with its own
+decision.
+
+| hook | what it does | default |
+|---|---|---|
+| `materialize(value, class)` | the sequence that puts a constant in a register (A64 `movz`/`movk`/`orr`) | load from a constant pool using `load_imm` |
+| `expand_pseudo(instr)` | turns a pseudo into real forms after allocation | none: a target with no pseudos needs none, and a pseudo with no expansion is refused by the checks |
+| `frame(frame) -> (prologue, epilogue)` | anything beyond the generic frame (D33): A64's `stp` pairing, red zones, stack probes | the generic frame built from `spill`, `reload` and `sp_adjust` |
+| `classify_override(arg)` | a convention the CC rules can't express | none |
+| `legalize_custom(key)` | a rewrite the pattern table can't express (D100) | none |
+| `peephole_custom(window)` | a peephole that is not a data rule | none |
+| `fixup_apply(kind, bytes, value)` | a relocation the field transforms can't express | the generic applier |
+| `object_extras(format)` | per-target object content (Mach-O `LC_BUILD_VERSION`, ELF attributes sections) | none |
+| `operand_predicate(name)` | encode or decode for a named immediate predicate (bitmask immediates) | required only when the description names one |
+
+Every hook other than the predicates has a working default, so a new target writes none until its
+code needs one. Selection rules (D120) are not hooks. They are the rule table.
+
+## Features and subtargets
+
+A target declares `enum Feature` and gets `FeatureSet`, a bitset over it (D159). Implications are data
+(`Sve2 → Sve → Fp`). A named CPU is a feature set and, optionally, a scheduling model. A form, a rule,
+a legal-table entry and an alias each carry `requires: FeatureSet` (empty by default). The legal table
+is computed for the active set, `legal(features)`, so legality and selection never disagree about
+what a subtarget has.
+
+A feature is marked `abi` when it changes a convention (hard against soft float, a register width).
+Per-function features, which are attributes on a function as in clang's `target("…")`, may add only
+non-`abi` features, and a mismatch is refused when the function is verified, not at link time. The
+target id parses a feature name once, in the driver, into the enum.
+
+## Scheduling and cost
+
+Scheduling data is **optional and absent until measured** (D160, consistent with D35). Without it:
+
+- an instruction's **size** is exact, taken from its encoding;
+- its **cost** is 1 by default, or what the form states;
+- latency is unknown, and no pass that needs it runs.
+
+When a scheduler is built, a CPU's model is a table per form: latency, the units it uses, and its
+throughput. It is the same data `llvm-mca` and uops.info record, so it can be imported rather than
+transcribed. The BURS covering D120 defers to reads only `cost` and `size`. Matching LLVM's machine
+model here is right: a per-form latency and resource table is the established and adequate design,
+and the improvement worth having is that it is optional.
+
+## Assembler and objects
+
+A **fixup kind** is data (D161): the field it fills, a transform (`abs`, `pcrel`, `page`, `pageoff`,
+`scaled(k)`), its range, and whether overflow is an error or a relaxation. A fixup within one section
+is resolved by the generic applier, which is the encoder's own field code. One that is not becomes a
+relocation through the per-format table `reloc(format, kind)`. The object writers stay target-neutral
+(D36): Mach-O (D44) and ELF know relocations by the numbers this table gives them, never by
+instruction.
+
+The object format follows from the target id's os: `darwin` → Mach-O, `linux`/`none-elf` → ELF, and
+`none` → the **flat image** of D37, for Bitty8 and other bare targets, through the flat-image locator.
+A target lists the formats it supports. The checks require every fixup kind to have a relocation in
+each supported format, or to be marked `local_only`, in which case one left unresolved is refused at
+assembly with its symbol named.
+
+## Small and odd targets
+
+Bitty8 is an 8-bit machine with 16-bit pointers and few registers. It needs no special case anywhere
+in the shared code, because every fact that makes it odd is a field of the description:
+
+| oddity | where the description says it |
+|---|---|
+| 8-bit registers, 16-bit pointers | `layout` (pointer width 16) and register classes of width 8; a 16-bit pointer class made of register **pairs**, which are registers of two units with `lo`/`hi` sub-registers |
+| arithmetic only at 8 bits | the `LegalTable` admits `i8` (and `i16` only where pair instructions exist); wider values are expanded into limbs by legalisation (D97, D99) |
+| an accumulator | operand constraints: `fixed(A)` and `tied(def, use)`; the allocator already honours both |
+| carry chains | a `C` flag declared with the register file; `adc`'s semantics reads it; the limb expansion selects to `add`/`adc` through ordinary rules |
+| few registers | the register-file check requires every operand class to have an allocatable register; the CC may pass everything on the stack, which is a rule list like any other |
+| no OS, no object format | the `none` os and the flat image |
+| no hardware at hand | the derived simulator runs encoded bytes from the description; Bitty8's existing emulator then becomes a second, independent oracle |
+
+The exhaustive tier of the selection check covers all of Bitty8's native arithmetic, so on Bitty8 a
+selection rule is proved correct by enumeration, without a solver. The register-unit model also covers
+x86's partial registers and RISC-V's compressed register subset (`c.*` forms over `x8–x15` are a
+class), so the odd cases of the large targets need no special treatment either.
+
+## The bring-up ladder
+
+A new target climbs these rungs in order, and each rung's tests stay in the target's suite. The
+conformance suite reports the highest rung a target has reached (D163).
+
+| rung | milestone | the tests that prove it |
+|---|---|---|
+| 1 | **the description verifies** | `verify_target[T]()` green: register file, encodings, roles, semantics widths, CC completeness, features |
+| 2 | **encoding is right** | every form × operand boundary checked against a **reference** assembler or disassembler (`llvm-mc --show-encoding`, binutils `objdump`, Bitty8's own assembler) as a test oracle; the outputs are recorded as expected values, so the suite does not need the tool installed to run; also the round trips of rung 1 |
+| 3 | **selection covers the legal table** | legal coverage green; every rule passes the boundary and exhaustive tiers; the MIR interpreter (derived) runs the selection tests |
+| 4 | **allocation** | the allocated MIR runs in the same interpreter with the same results; the constraint tests: tied, fixed, early clobber, a class with one register |
+| 5 | **the frame** | prologue and epilogue tests per CC: callee-saved sets, alignment, large frames, variadics, the stack-protector check (D43) |
+| 6 | **the slice runs** | the thin slice is encoded, written in the target's object format, linked or located, and run natively, on an emulator (QEMU, Bitty8's emulator), or in the derived simulator |
+| 7 | **conformance** | the shared conformance suite (D129) green on every interpreter and execution path the target has |
+
+Rungs 1–3 need neither hardware nor an emulator, so a target can be correct in selection before
+anything is run.
+
+## Migrating the A64 member
+
+A64 today states each fact by hand in several places (`ops.sysl`, `print.sysl`, `level.sysl`,
+`run.sysl`) and has no encoder. The migration is ordered so that every step keeps the current tests
+green and adds the description's tests beside them. No step is big-bang.
+
+1. **Build the shared description types and `verify_target`** in the shared back-end member, together
+   with a toy target in its tests (four registers, five forms) that proves each check refuses its
+   defect with its message.
+2. **Move immediates from op parameters to operands** (`MMovz(sz, imm, shift)` → `MMovz(sz)` with
+   operands), so the forms are enumerable (D151). This is a refactor, and the existing tests are its gate.
+3. **Write `describe` for A64**, with operands, constraints and syntax first. Derive `op_name`,
+   `op_operands` and `op_rule` from it, and assert they equal the hand-written ones for every form
+   before deleting the hand-written ones. Then derive the printer the same way against `print.sysl`.
+4. **Add semantics** to each form and derive the interpreter step. Run every existing D128 test through
+   both `run.sysl` and the derived step, and require identical results before retiring `run.sysl`'s
+   op match. The machine model (memory, frame slots, calls) stays shared code.
+5. **Turn on the selection check** (D153) for the 52 rules (D120). Any rule it refutes is a bug, fixed
+   in the same piece of work.
+6. **Add encodings**, checked against `llvm-mc` on this machine as the rung-2 oracle. Derive the
+   encoder, the decoder and the parser. This is where A64 gains its first encoder, written once.
+7. **Write the CC as data** in place of `abi.sysl`'s classifier, compared against the existing
+   `Boundary` results for every signature in the tests (D124, D40).
+8. **Roles and hooks**: `materialize` from `select.sysl`'s constant code, `frame` when the frame pass
+   lands, and nothing else unless something needs it.
+
+After step 8, A64 stands at rung 3. Rungs 4–7 follow the allocator, the frame and the Mach-O writer as
+`mir.md` plans them. The remaining hand-written A64 code consists of its rules, `materialize`, the
+bitmask-immediate predicate and `frame`.
+
+## Where EMIT matches LLVM, and why
+
+- **Register units, MC-layer separation and target-neutral object writers** are LLVM's good designs.
+  They are kept as they are (D36, D162).
+- **Scheduling models** have LLVM's shape, because that shape is adequate. Making them optional is the
+  improvement.
+- **Branch relaxation** is a fixed point over sizes, as in LLVM's `MCAssembler`. There is no better
+  algorithm for it worth the complexity.
+- **A decision-tree decoder** is the standard algorithm. Deriving it from the encoding data, rather
+  than from a second description, is the improvement.
+
+## Prior art
+
+| source | taken |
+|---|---|
+| GCC machine descriptions | RTL templates are semantics in the description. GCC put meaning beside the pattern, which LLVM's MC layer gave up. |
+| Sail, ARM ASL | ISA semantics as checkable data. The vocabulary here is a small subset of it, built from IR operations. |
+| Cranelift ISLE, Crocus, VeriISLE | rules checked against both semantics. VeriISLE found real bugs in production lowering rules. |
+| Alive2 | refinement with poison and undefined behaviour as the correctness relation |
+| MLIR, PDL | patterns as inspectable data keyed by op; the rule keys of D100 and D120 |
+| LLVM TableGen | the bit-pattern encoding and the decoder emitter, kept, but from one source in the compiler's own language |
+| LLVM CC TableGen, the SysV and AAPCS64 ABI documents | the CC actions; the aggregate primitives are the ABI documents' own algorithms |
+| uops.info, `llvm-mca` | the shape and source of scheduling data |
+
+## Open
+
+- Whether sysl can derive the list of an enum's variants. If it can't, `verify_target` needs a
+  hand-kept `all_forms()`, which is the kind of workaround Rule 9 says to report first.
+- How large a description folds at sysl compile time without slowing the build. Measure it at
+  migration step 3.

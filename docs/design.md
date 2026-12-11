@@ -201,6 +201,9 @@ no virtual calls in hot loops. The only run-time choice is a `Backend` interface
 identity is structured data (arch, os, abi, typed features), not a triple string. cmit will take C
 sizes from the target's data layout. One conformance suite runs against every target.
 
+How a backend is written, meaning the target description with semantics, the checks run on it, the
+CC as data, the closed hooks and the bring-up ladder, is in [`backends.md`](backends.md) (D150–D163).
+
 ## The repository
 
 A workspace (`sysl.hocon`): the back end's members, the front end it is developed against, and
@@ -218,6 +221,7 @@ The specification is in `docs/`:
 | [`design.md`](design.md) | this page: the reasons and the shape |
 | [`ir.md`](ir.md) | the IR: types, values, operations, semantics, text form, verifier |
 | [`mir.md`](mir.md) | MIR and the back-end pipeline: legalisation, selection, allocation, frame, encoding |
+| [`backends.md`](backends.md) | how a backend is written: the target description, its checks, CC as data, hooks, bring-up |
 | [`aarch64.md`](aarch64.md) | the first target: Darwin AAPCS64, selection, frame, Mach-O |
 | [`cmit.md`](cmit.md) | lowering C to the IR |
 | [`c17.md`](c17.md) | cmit's C17 plan: every C11/C17 change, its design on EMIT, and the parts |
