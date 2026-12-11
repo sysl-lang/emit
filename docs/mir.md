@@ -32,6 +32,14 @@ object file (Mach-O, ELF)
 One data structure serves every stage; a function records the stage it is in, and the verifier knows
 what each stage permits. There is no third representation between selection and encoding.
 
+**Every compile checks itself** (D194–D196). The object path verifies the IR it is handed, and after
+each stage runs that stage's checkers before the next stage reads its code: legalised IR — the IR
+verifier, then the legality checker; flattened IR — the IR verifier; selected MIR — the MIR verifier;
+allocated MIR — the MIR verifier, then the allocation checker; final MIR — the MIR verifier, the final
+register checker, then the frame checker. The first checker to refuse stops compilation with an
+internal error naming the checker, the stage and each function's lines. `CodegenOptions.verify`
+(`cmit --no-verify`) turns them off; they are on by default.
+
 **MIR is not a second container.** The IR and MIR share one function skeleton (`design.md § What
 EMIT takes from MLIR`): arenas and typed IDs, blocks with parameters, regions, locations, use
 lists, and the frameworks for printing, parsing, verifying and running passes. MIR is a **level**
@@ -377,8 +385,11 @@ At each stage, for every instruction: the opcode's operand kinds and register cl
 immediate fits its encoding; tied and early-clobber constraints hold. In SSA stages, each virtual
 register is defined once and dominates its uses. After allocation: no virtual register remains, no
 two live values share a physical register, a call's clobbered registers are dead across it, and
-the flags rule above holds. After the frame pass: every frame operand is resolved, and the stack
-pointer is aligned at every call.
+the flags rule above holds. After the frame pass: every frame operand is resolved, and each distance
+from the stack pointer fits the instruction that reads it (the frame checker, D194). That the stack
+pointer is 16-aligned at every call is the frame layout's guarantee — its areas are rounded to the
+target's stack alignment — and not yet a check of its own; the interpreter of final code, like the machine, refuses an `sp`
+that is not 16-aligned where it is a base register.
 
 ## Text form
 

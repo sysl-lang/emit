@@ -172,6 +172,10 @@ threads.
 
 - **The verifier comes before any optimisation.** It checks dominance, types, terminators, use-def
   consistency and, on MIR, register constraints and target legality. It can run after every pass.
+- **Compilation runs its own checkers, by default** (D194, D195). The object path checks the IR it is
+  handed and what each stage makes — the IR verifier, the legality checker, the MIR verifier, the
+  allocation checker, the final register and frame checks — and a refusal is an internal error, a bug
+  in EMIT reported at compile time rather than a binary that crashes. `--no-verify` turns them off.
 - **The reference interpreter is the specification.** It executes IR (poison and provenance
   included); every pass is tested by running programs before and after it.
 - **Differential testing**: C programs through cmit → EMIT, against the same programs through host

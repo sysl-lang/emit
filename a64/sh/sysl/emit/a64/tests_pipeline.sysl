@@ -1,0 +1,336 @@
+module sh.sysl.emit.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.checksum.{crc32}
+import sh.sysl.emit.ir.{Module, Function, parse_module, OpRet, OpYield, SlotId}
+import sh.sysl.emit.backend.{Backend, CodegenOptions}
+
+// The object path's checkers (D194–D196): each one, wired in after its stage, refuses a fault planted
+// in what that stage made, by its exact message; a refusal stops the pipeline; the checkers can be
+// turned off; and a clean program compiles to the same bytes either way.
+
+private type Hook = &Fn(Stage, MirModule, Buf[Buf[PReg]])
+
+private val HEAD = "internal error (a bug in EMIT, not in the program): the "
+
+private val RET0 = "emit 1\nfunc @main() -> i32 export {\n    ret i32 0\n}\n"
+
+private val TWO = "emit 1\nfunc @f() -> i32 {\n    ret i32 0\n}\nfunc @main() -> i32 export {\n    ret i32 1\n}\n"
+
+private val SLOT = "emit 1\nfunc @main(%a: i64) -> i64 export {\n    slot $s : 8 align 8\n    %p = addr $s\n    store %a, %p, align 8\n" +
+    "    %q = addr $s\n    %v = load i64, %q, align 8\n    ret %v\n}\n"
+
+private add2() -> string = func_text("%a: i32, %b: i32", "i32", "%r = add.wrap %a, %b\nret %r")
+
+// `text` compiled to an object under `c`: "written", or the refusal.
+private object_under(text: string, c: Checks) -> string = macho_object_with(parse_module(text, 64).unwrap(), c) match
+    Ok(_) -> "written"
+    Err(e) -> e
+
+// The same with every checker on and `h` given each stage's code.
+private refused_with(text: string, h: Hook) -> string = object_under(text, Checks(true, Some(h)))
+
+// The first `ret` of each function of `m` made a `yield`, which no block of a function body may end in.
+private ret_to_yield(m: &Module)
+    for f in m.funcs
+        for k in 0..<f.insts.len()
+            if f.insts[k].op is OpRet
+                var n = f.insts[k]
+
+                n.op = OpYield
+                f.insts[k] = n
+                break
+
+// The first operation written `word` of each function of `mm` made `op`.
+private set_op(mm: MirModule, word: string, op: MOp)
+    for f in mm.funcs
+        for k in 0..<f.insts.len()
+            if mword(f.insts[k].op) == word
+                var n = f.insts[k]
+
+                n.op = op
+                f.insts[k] = n
+                break
+
+// The result of the first operation written `word` of each function of `mm` put in register `r`.
+private put(mm: MirModule, regs: Buf[Buf[PReg]], word: string, r: PReg)
+    for k in 0..<mm.funcs.len()
+        for i in mm.funcs[k].insts
+            if mword(i.op) == word
+                var row = regs[k]
+
+                row[i.result(0).ix()] = r
+                break
+
+// Each `str` of each function of `mm` that addresses `sp` made to address slot 0 again, as if the frame
+// pass had left it.
+private unframe(mm: MirModule)
+    for f in mm.funcs
+        for k in 0..<f.insts.len()
+            f.insts[k].op match
+                MStr(a, AmFrame(FrSp, d)) ->
+                    var n = f.insts[k]
+
+                    n.op = MStr(a, AmFrame(FrSlot(SlotId(0)), d))
+                    f.insts[k] = n
+                _ -> ()
+
+// A `movz.w` shifted by 32, which only a 64-bit move may be.
+private val BAD_MOVZ = MMovz(SzW, 0, 32)
+
+// -- each checker, after its stage ------------------------------------------------------------------------
+
+@test
+pipe_the_ir_verifier_refuses_the_input()
+    val got = object_under("emit 1\nfunc @main() -> i64 export {\n    %a = add.wrap %b, i64 1\n    %b = add.wrap i64 1, i64 2\n    ret %a\n}\n", checked())
+
+    assert_eq(got, HEAD + "IR verifier refuses the input IR:\n@main: add: the definition of %b does not dominate this use")
+
+@test
+pipe_the_ir_verifier_refuses_the_legalised_ir()
+    val got = refused_with(RET0, (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) -> if s == StLegalised then ret_to_yield(mm.m))
+
+    assert_eq(got, HEAD + "IR verifier refuses the legalised IR:\n@main: yield: is outside any region")
+
+@test
+pipe_the_legality_checker_refuses_the_legalised_ir()
+    // The function as it was handed over, put back once legalisation has replaced it: well formed, but
+    // its `i8` values are ones AArch64 does not hold.
+    val kept: Buf[&Function] = buf()
+    val got = refused_with(func_text("%a: i8, %b: i8", "i8", "%r = add.wrap %a, %b\nret %r"), (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) -> s match
+        StInput -> kept.push(mm.m.funcs[0])
+        StLegalised -> mm.m.funcs[0] = kept[0]
+        _ -> ())
+
+    assert_eq(got, HEAD + "legality checker refuses the legalised IR:\n@main: %0 is i8, which aarch64 does not hold\n@main: %1 is i8, which aarch64 does not hold\n" +
+        "@main: %2 is i8, which aarch64 does not hold")
+
+@test
+pipe_the_ir_verifier_refuses_the_flattened_ir()
+    val got = refused_with(RET0, (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) -> if s == StFlattened then ret_to_yield(mm.m))
+
+    assert_eq(got, HEAD + "IR verifier refuses the flattened IR:\n@main: yield: is outside any region")
+
+@test
+pipe_the_mir_verifier_refuses_the_selected_mir()
+    val got = refused_with(RET0, (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) -> if s == StSelected then set_op(mm, "movz.w", BAD_MOVZ))
+
+    assert_eq(got, HEAD + "MIR verifier refuses the selected MIR:\n@main: movz.w: shifts by 32, not 0 or 16")
+
+@test
+pipe_the_mir_verifier_refuses_the_allocated_mir()
+    val got = refused_with(RET0, (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) -> if s == StAllocated then set_op(mm, "movz.w", BAD_MOVZ))
+
+    assert_eq(got, HEAD + "MIR verifier refuses the allocated MIR:\n@main: movz.w: shifts by 32, not 0 or 16")
+
+@test
+pipe_the_allocation_checker_refuses_the_allocated_mir()
+    val got = refused_with(add2(), (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) -> if s == StAllocated then put(mm, r, "add.w", 5))
+
+    assert_eq(got, HEAD + "allocation checker refuses the allocated MIR:\n@main: ^entry: operand 0 of `ret` is in w5, not w0")
+
+@test
+pipe_the_mir_verifier_refuses_the_final_mir()
+    val got = refused_with(RET0, (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) -> if s == StFinal then set_op(mm, "movz.w", BAD_MOVZ))
+
+    assert_eq(got, HEAD + "MIR verifier refuses the final MIR:\n@main: movz.w: shifts by 32, not 0 or 16")
+
+@test
+pipe_the_final_register_checker_refuses_the_final_mir()
+    val got = refused_with(add2(), (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) -> if s == StFinal then put(mm, r, "add.w", 5))
+
+    assert_eq(got, HEAD + "final register checker refuses the final MIR:\n@main: ^entry: operand 0 of `ret` is in w5, not w0")
+
+@test
+pipe_the_frame_checker_refuses_the_final_mir()
+    val got = refused_with(SLOT, (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) -> if s == StFinal then unframe(mm))
+
+    assert_eq(got, HEAD + "frame checker refuses the final MIR:\n@main: str.x: still addresses slot s, which has no distance from sp")
+
+// -- what a refusal holds and stops -----------------------------------------------------------------------
+
+@test
+pipe_every_function_s_lines_are_reported_in_order()
+    val got = refused_with(TWO, (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) -> if s == StSelected then set_op(mm, "movz.w", BAD_MOVZ))
+
+    assert_eq(got, HEAD + "MIR verifier refuses the selected MIR:\n@f: movz.w: shifts by 32, not 0 or 16\n@main: movz.w: shifts by 32, not 0 or 16")
+
+@test
+pipe_only_the_first_refusing_checker_of_a_stage_is_reported()
+    // The move breaks the MIR verifier's rules and the register the allocation checker's; the verifier
+    // runs first, and its refusal is the one reported.
+    val got = refused_with(RET0, (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) ->
+        if s == StAllocated
+            set_op(mm, "movz.w", BAD_MOVZ)
+            put(mm, r, "movz.w", 5))
+
+    assert_eq(got, HEAD + "MIR verifier refuses the allocated MIR:\n@main: movz.w: shifts by 32, not 0 or 16")
+
+@test
+pipe_the_stages_run_in_order_each_with_its_code()
+    val seen: Buf[string] = buf()
+    val got = refused_with(RET0, (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) -> seen.push(s"${stage_code(s)} ${mm.funcs.len()} ${r.len()}"))
+
+    assert_eq(got, "written")
+    assert_eq(seen.len(), 6)
+    assert_eq(seen[0], "the input IR 0 0")
+    assert_eq(seen[1], "the legalised IR 0 0")
+    assert_eq(seen[2], "the flattened IR 0 0")
+    assert_eq(seen[3], "the selected MIR 1 0")
+    assert_eq(seen[4], "the allocated MIR 1 1")
+    assert_eq(seen[5], "the final MIR 1 1")
+
+@test
+pipe_a_refusal_stops_the_stages_after_it()
+    val seen: Buf[Stage] = buf()
+    val got = refused_with(RET0, (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) ->
+        seen.push(s)
+        if s == StSelected then set_op(mm, "movz.w", BAD_MOVZ))
+
+    assert(got.starts_with(HEAD + "MIR verifier refuses the selected MIR:"))
+    assert_eq(seen.len(), 4)
+    assert(seen[3] == StSelected)
+
+@test
+pipe_the_input_is_checked_before_the_convention_s_refusal()
+    // Both malformed and wider than the convention places: the verifier speaks first.
+    val got = object_under("emit 1\nfunc @main(%a: i128) -> i128 export {\n    ret %b\n    %b = add.wrap %a, %a\n}\n", checked())
+
+    assert(got.starts_with(HEAD + "IR verifier refuses the input IR:\n"))
+
+@test
+pipe_a_module_of_declarations_only_passes_every_check()
+    assert_eq(object_under("emit 1\ndecl @g(i64) -> i64\n", checked()), "written")
+
+@test
+pipe_a_stage_s_own_refusal_is_not_an_internal_error()
+    assert_eq(object_under("emit 1\nfunc @main(%a: i128) -> i128 export {\n    ret %a\n}\n", checked()),
+        "@main: its signature passes i128, and an integer wider than 64 bits is not placed by the convention yet")
+
+// -- the pieces ------------------------------------------------------------------------------------------
+
+@test
+pipe_each_stage_s_code_by_name()
+    assert_eq(stage_code(StInput), "the input IR")
+    assert_eq(stage_code(StLegalised), "the legalised IR")
+    assert_eq(stage_code(StFlattened), "the flattened IR")
+    assert_eq(stage_code(StSelected), "the selected MIR")
+    assert_eq(stage_code(StAllocated), "the allocated MIR")
+    assert_eq(stage_code(StFinal), "the final MIR")
+
+@test
+pipe_a_refusal_with_no_lines_is_none()
+    assert_eq(refusal(StFinal, "frame checker", ""), "")
+    assert_eq(refusal(StInput, "IR verifier", "@f: x\n@g: y"), HEAD + "IR verifier refuses the input IR:\n@f: x\n@g: y")
+
+@test
+pipe_checked_and_unchecked()
+    assert(checked().verify)
+    assert(checked().tamper.is_none())
+    assert(!unchecked().verify)
+    assert(unchecked().tamper.is_none())
+
+@test
+pipe_a_clean_stage_has_no_errors()
+    val m = parse_module(add2(), 64).unwrap()
+    val fm = final_with(m, unchecked()).unwrap()
+
+    assert_eq(stage_errors(StInput, MirModule(m, buf()), buf()), "")
+    assert_eq(stage_errors(StFinal, fm.mm, fm.regs), "")
+
+// -- every entry point of the object path checks ----------------------------------------------------------
+
+private val MALFORMED = "emit 1\nfunc @main() -> i64 export {\n    %a = add.wrap %b, i64 1\n    %b = add.wrap i64 1, i64 2\n    ret %a\n}\n"
+
+private val MALFORMED_SAYS = HEAD + "IR verifier refuses the input IR:\n@main: add: the definition of %b does not dominate this use"
+
+@test
+pipe_compile_object_checks()
+    val got = compile_object(parse_module(MALFORMED, 64).unwrap()) match
+        Ok(_) -> "written"
+        Err(e) -> e
+
+    assert_eq(got, MALFORMED_SAYS)
+
+@test
+pipe_macho_object_checks()
+    val got = macho_object(parse_module(MALFORMED, 64).unwrap()) match
+        Ok(_) -> "written"
+        Err(e) -> e
+
+    assert_eq(got, MALFORMED_SAYS)
+
+@test
+pipe_final_text_checks()
+    val got = final_text(parse_module(MALFORMED, 64).unwrap()) match
+        Ok(t) -> t
+        Err(e) -> e
+
+    assert_eq(got, MALFORMED_SAYS)
+
+@test
+pipe_the_backend_checks_by_default()
+    val b: &Backend = A64Darwin()
+    val o = b.object(parse_module(MALFORMED, 64).unwrap(), CodegenOptions()) match
+        Ok(_) -> "written"
+        Err(e) -> e
+    val t = b.machine_text(parse_module(MALFORMED, 64).unwrap(), CodegenOptions()) match
+        Ok(_) -> "printed"
+        Err(e) -> e
+
+    assert(CodegenOptions().verify)
+    assert_eq(o, MALFORMED_SAYS)
+    assert_eq(t, MALFORMED_SAYS)
+
+// -- the opt-out ------------------------------------------------------------------------------------------
+
+@test
+pipe_unchecked_lets_a_planted_fault_through()
+    val h = (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) -> if s == StAllocated then put(mm, r, "add.w", 5)
+
+    assert_eq(object_under(add2(), Checks(false, Some(h))), "written")
+    assert(object_under(add2(), Checks(true, Some(h))).starts_with(HEAD + "allocation checker"))
+
+@test
+pipe_the_backend_without_verify_checks_nothing()
+    val b: &Backend = A64Darwin()
+    val off = CodegenOptions(verify = false)
+
+    // A well-formed module is compiled as with the checks; the stages' own refusals still come through.
+    assert(b.object(parse_module(RET0, 64).unwrap(), off).unwrap().view() == macho_object(parse_module(RET0, 64).unwrap()).unwrap().view())
+    assert_eq(b.machine_text(parse_module(RET0, 64).unwrap(), off).unwrap(), final_text(parse_module(RET0, 64).unwrap()).unwrap())
+
+    val refused = b.object(parse_module("emit 1\nfunc @main(%a: i128) -> i128 export {\n    ret %a\n}\n", 64).unwrap(), off) match
+        Ok(_) -> "written"
+        Err(e) -> e
+
+    assert_eq(refused, "@main: its signature passes i128, and an integer wider than 64 bits is not placed by the convention yet")
+
+@test
+pipe_the_backend_without_verify_does_not_check_the_input()
+    val b: &Backend = A64Darwin()
+    val off = CodegenOptions(verify = false)
+    val o = b.object(parse_module(MALFORMED, 64).unwrap(), off) match
+        Ok(_) -> "written"
+        Err(e) -> e
+    val t = b.machine_text(parse_module(MALFORMED, 64).unwrap(), off) match
+        Ok(_) -> "printed"
+        Err(e) -> e
+
+    assert(o != MALFORMED_SAYS)
+    assert(t != MALFORMED_SAYS)
+
+// -- a clean program, byte for byte -----------------------------------------------------------------------
+
+private val CALLS = "emit 1\nglobal @n : i64 = i64 3, align 8\ndecl @g(i64) -> i64\nfunc @main() -> i64 export {\n    %a = load i64, ptr.add(@n, i64 8), align 8\n    %r = call @g(%a)\n    ret %r\n}\n"
+
+@test
+pipe_a_clean_program_compiles_to_the_same_bytes_checked_or_not()
+    val on = macho_object_with(parse_module(CALLS, 64).unwrap(), checked()).unwrap()
+    val off = macho_object_with(parse_module(CALLS, 64).unwrap(), unchecked()).unwrap()
+
+    assert(on.view() == off.view())
+    // The object as the unchecked path wrote it before the checkers were wired in.
+    assert_eq(on.len(), 536)
+    assert_eq(crc32(on.view()), 512358688)

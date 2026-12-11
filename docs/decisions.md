@@ -2846,3 +2846,70 @@ the address when no register is free* — reachable only on a target with almost
 refusal is honest and testable.
 **Why:** the fix sits where the hazard is — the one place fixed operands are met — and holds for any
 target and any operation with a mix of fixed and unfixed operands.
+
+## D194. The object path runs every checker after the stage it checks; a refusal is an internal error
+*2026-12-11 · `mir.md` § Overview, `design.md` § Correctness first*
+
+**Decision:** `compile_object`, `macho_object`, `final_text` and the `Backend` seam compile through one
+pipeline (`a64/pipeline.sysl`) that checks six points: the **input IR** (the IR verifier), the
+**legalised IR** (the IR verifier, then the legality checker `legal_errors`), the **flattened IR** (the
+IR verifier), the **selected MIR** (the MIR verifier at level A64), the **allocated MIR** (the MIR
+verifier, then the allocation checker `checkAllocation`), and the **final MIR** (the MIR verifier, the
+final register checker `checkFinal`, then the frame checker `final_offsets`). Within a stage the
+checkers run in that order and the first that refuses is reported, every line of it, every function;
+a refusal stops the pipeline. The error reads `internal error (a bug in EMIT, not in the program): the
+<checker> refuses <the stage's code>:` and then the checker's own lines, each of which already names
+its function (`@main: …`). A stage's own refusal (an `i128` at a boundary, a frame beyond reach) is not
+an internal error and keeps its wording. `compile` (selected MIR, used by the selection tests) stays
+unchecked: those tests run the verifier themselves and assert on its text.
+**Before:** no checker ran on the object path. The allocation bug of D193 was one the allocation
+checker reports, yet it reached a binary and crashed with SIGBUS.
+**Alternatives:** *Check only at the end (final MIR)* — cheaper, but a fault is reported stages after
+the pass that made it, in terms of code the pass never saw. *Check inside each pass* — every pass
+would repeat the plumbing, and a pass's test could not separate its output from its check. *Report
+every checker's lines at once* — a later checker reading code an earlier one refused reports
+consequences, not causes. *Call the input IR's refusal a user error* — EMIT's only front end is
+cmit, so malformed IR is EMIT's bug; a library user handing over unverified IR reads the same text
+and knows which side made the module.
+**Why:** a checker that does not run catches nothing. Checking after each stage names the pass at
+fault, and saying "internal error" tells a user it is not their program, which a crashing binary
+never does. LLVM keeps its MachineVerifier behind `-verify-machineinstrs` and clang passes
+`-disable-llvm-verifier` in release builds, so a back-end bug ships as a miscompile. Cranelift's
+`enable_verifier` setting is on by default but checks only its IR, and its register-allocation checker
+is a fuzzing option. EMIT checks every level it has, the allocation included, on every compile.
+
+## D195. The checkers are on by default; `--no-verify` turns them off
+*2026-12-11 · `cmit.md` § The `cmit` command, `backend.sysl`*
+
+**Decision:** `CodegenOptions { verify: bool = true }` travels through the `Backend` seam
+(`object(m, o)`, `machine_text(m, o)`), and `cmit --no-verify` sets it false. Off, the pipeline runs the
+same stages with no checks, and writes the same bytes as on for a program that passes them.
+**Measured** (a generated C program of 150 functions with loops, switches, calls and struct access,
+debug build, mean of five compiles after a warm-up): the back end takes 73 ms unchecked and 117 ms
+checked, +61%. Per stage: input IR 3.2 ms, legalised 3.5, flattened 3.7, selected 3.2, allocated
+13.7, final 13.8 — the two register checks dominate, as each recomputes liveness. An `-O2` build
+measured the same (72 → 117 ms). Per function that is about 0.3 ms, beside a link and a run that each
+cost tens of milliseconds in every cmit run test.
+**Alternatives:** *Always on, no opt-out* — a checker with a false positive would then block a
+correct program with no way past it but a new release. *Off by default, on in tests* (LLVM's
+`-verify-machineinstrs`) — the bug of D193 is exactly what that misses: the tests passed, a user's
+program crashed. *A per-checker switch* — nobody needs to keep the cheap IR check while dropping the
+expensive one yet; one switch, until a measurement says otherwise.
+**Why:** while EMIT is young, a wrong binary costs far more than 0.3 ms a function. On by default
+means every user and every test is a checker run, and the switch is there for measuring the cost and
+for getting past a checker's own bug. Revisit when the back end has an optimiser whose cost the
+checks are measured against.
+
+## D196. A test plants a fault through a hook on the pipeline, not by breaking code
+*2026-12-11 · `a64/pipeline.sysl`*
+
+**Decision:** `Checks` carries `tamper: Option[&Fn(Stage, MirModule, Buf[Buf[PReg]])]`, called with
+each stage's code after the stage and before its checkers. An IR stage passes the module with no
+functions selected and no registers. Production passes `None` (`checked()`); a test passes a closure
+that rewrites one operation or one register, and asserts the checker's exact refusal through
+`macho_object_with`.
+**Alternatives:** *Build bad MIR by hand and call the checker* — tests the checker, not that the
+pipeline calls it; un-wiring it would leave such a test green. *A test-only build flag* — sysl has no
+cheaper seam than a value, and an `Option` that is `None` costs one branch a stage.
+**Why:** the property under test is "the object path runs this checker after this stage", and only a
+fault planted inside the object path can show it. Each test fails when its checker is un-wired.

@@ -31,6 +31,7 @@ arm64` (D37, D185). **Decided (Claude, 2026-12-11, D186–D190).**
 | `-D <name>[=<value>]`, `-U <name>` | define (to 1 when no value is given) or undefine, in order |
 | `-L <dir>`, `-l <name>` | passed to the linker in place |
 | `--target <name>` | `aarch64-darwin`, the one target (`--version` lists them) |
+| `--no-verify` | skip the checks EMIT runs on its own work after each stage (D194, D195); the same bytes for a program that passes them |
 | `--version`, `--help` | print and exit 0 |
 
 An operand may be joined to its flag (`-oout`, `-DN=1`, `-Iinc`). Two of `-c`, `-S`, `-E`,
@@ -38,7 +39,9 @@ An operand may be joined to its flag (`-oout`, `-DN=1`, `-Iinc`). Two of `-c`, `
 a product that links nothing, an unknown option, a missing operand, a missing file, a directory and an
 input that is not `.c`, `.o` or `.a` are each refused as `cmit: error: <why>` (D189). A compile
 diagnostic is one line, `file:line:col: error: message`. The exit status is 0, 1 for a refusal or a
-compile error, or the linker's own status, its messages passed through.
+compile error, or the linker's own status, its messages passed through. A checker's refusal is
+`file: error: internal error (a bug in EMIT, not in the program): the <checker> refuses <stage's
+code>:` followed by its lines, and exits 1 like a compile error (D194).
 
 ### Headers
 

@@ -1,0 +1,146 @@
+module sh.sysl.emit.a64
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{str_builder}
+import sh.sysl.emit.ir.{Module, verify_text}
+import sh.sysl.emit.legal.{legalise, aarch64_table, flatten, legal_errors}
+import sh.sysl.emit.backend.{allocationText, finalText}
+
+// The object path's stages, each followed by the checkers of what it made (`docs/mir.md § Overview`,
+// D194–D196). A checker that refuses is a bug in EMIT — the front end that made the IR or a pass after
+// it — never in the program being compiled, and the error says so.
+
+// A point of the pipeline whose code is checked: the IR as it was handed over, then what each stage made.
+enum Stage
+    StInput
+    StLegalised
+    StFlattened
+    StSelected
+    StAllocated
+    StFinal
+end Stage
+
+// The code at stage `s`, as an error names it.
+stage_code(s: Stage) -> string = s match
+    StInput -> "the input IR"
+    StLegalised -> "the legalised IR"
+    StFlattened -> "the flattened IR"
+    StSelected -> "the selected MIR"
+    StAllocated -> "the allocated MIR"
+    StFinal -> "the final MIR"
+
+// How the object path runs its checkers (D195).
+struct Checks
+    // Whether each stage's checkers run.
+    verify: bool
+    // A test's hand on the pipeline: called with what each stage made, before its checkers read it, so a
+    // test can plant the fault a checker exists to catch. The IR stages pass the module with no
+    // functions selected and no registers.
+    tamper: Option[&Fn(Stage, MirModule, Buf[Buf[PReg]])]
+
+// Every checker on, nothing tampered: what the object path runs.
+checked() -> Checks = Checks(true, None)
+
+// No checker: the stages alone.
+unchecked() -> Checks = Checks(false, None)
+
+// The error of `checker` refusing the code at stage `s` with `lines`, or "" when `lines` is "".
+refusal(s: Stage, checker: string, lines: string) -> string
+    if lines == "" then return ""
+
+    s"internal error (a bug in EMIT, not in the program): the ${checker} refuses ${stage_code(s)}:\n${lines}"
+
+// `a` and `b`, one a line, either of them possibly "".
+private joined(a: string, b: string) -> string = if a == "" then b else if b == "" then a else a + "\n" + b
+
+// Each function's `check(k)` of `mm`, one a line.
+private per_func(mm: MirModule, check: &Fn(usize) -> string) -> string
+    var out = ""
+
+    for k in 0..<mm.funcs.len()
+        out = joined(out, check(k))
+
+    out
+
+// The first refusal of the checkers of stage `s` over `mm` and `regs`, in the order they run, or "".
+stage_errors(s: Stage, mm: MirModule, regs: Buf[Buf[PReg]]) -> string
+    val m = mm.m
+    val mir = () -> refusal(s, "MIR verifier", per_func(mm, (k: usize) -> verify_mir(m, mm.funcs[k])))
+
+    s match
+        StInput -> refusal(s, "IR verifier", verify_text(m))
+        StLegalised ->
+            val v = refusal(s, "IR verifier", verify_text(m))
+
+            if v != "" then v else refusal(s, "legality checker", legal_errors(m, aarch64_table()))
+        StFlattened -> refusal(s, "IR verifier", verify_text(m))
+        StSelected -> mir()
+        StAllocated ->
+            val v = mir()
+
+            if v != "" then v else refusal(s, "allocation checker", per_func(mm, (k: usize) -> allocationText[A64T](mm.funcs[k], regs[k])))
+        StFinal ->
+            val v = mir()
+
+            if v != "" then return v
+
+            val r = refusal(s, "final register checker", per_func(mm, (k: usize) -> finalText[A64T](mm.funcs[k], regs[k])))
+
+            if r != "" then r else refusal(s, "frame checker", per_func(mm, (k: usize) -> final_offsets(mm.funcs[k])))
+end stage_errors
+
+// Stage `s` done: `c`'s tamper, then, when `c` verifies, the stage's checkers. The first refusal, or "".
+private passed(s: Stage, mm: MirModule, regs: Buf[Buf[PReg]], c: Checks) -> string
+    c.tamper match
+        Some(t) -> t(s, mm, regs)
+        None -> ()
+
+    if c.verify then stage_errors(s, mm, regs) else ""
+
+// Module `m` compiled for AArch64, in place, to selected MIR: checked as it was handed over, checked
+// for what the convention cannot place yet, legalised, flattened, then selected, each stage's output
+// checked under `c`.
+compile_with(m: &Module, c: Checks) -> Result[MirModule, string]
+    val none: Buf[Buf[PReg]] = buf()
+    val ir = MirModule(m, buf())
+    var e = passed(StInput, ir, none, c)
+
+    if e != "" then return Err(e)
+
+    e = boundary_widths(m)
+
+    if e != "" then return Err(e)
+
+    e = legalise(m, aarch64_table())
+
+    if e != "" then return Err(e)
+
+    e = passed(StLegalised, ir, none, c)
+
+    if e != "" then return Err(e)
+
+    flatten(m)
+    e = passed(StFlattened, ir, none, c)
+
+    if e != "" then return Err(e)
+
+    val mm = select_module(m)?
+
+    e = passed(StSelected, mm, none, c)
+
+    if e != "" then Err(e) else Ok(mm)
+end compile_with
+
+// Module `m` compiled, in place, to final MIR — registers allocated, frames laid out — each stage's
+// output checked under `c`.
+final_with(m: &Module, c: Checks) -> Result[FinalModule, string]
+    val am = allocate_module(compile_with(m, c)?)?
+    var e = passed(StAllocated, am.mm, am.regs, c)
+
+    if e != "" then return Err(e)
+
+    val fm = finalize_module(am)?
+
+    e = passed(StFinal, fm.mm, fm.regs, c)
+
+    if e != "" then Err(e) else Ok(fm)
