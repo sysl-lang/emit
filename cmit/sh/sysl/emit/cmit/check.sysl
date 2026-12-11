@@ -47,6 +47,14 @@ struct Sym
     // A function some file-scope declaration of which lacks `inline` or says `extern`: its definition
     // here is an external one (§6.7.4p7).
     external_def: bool = false
+    // A function some declaration of which says `_Noreturn` (C11 §6.7.4p8).
+    noreturn_seen: bool = false
+    // An object: where the first alignment specifier of any declaration of it was written, and where
+    // the declaration with an initializer names it, with whether that one has an alignment specifier
+    // (§6.7.5p7, `align_on_definition`).
+    aligned_at: Option[Span] = None
+    init_at: Option[Span] = None
+    init_aligned: bool = false
 
     // A function with external linkage every file-scope declaration of which so far says `inline` and
     // none `extern`: its definition is an inline definition, which provides no external definition and
@@ -371,11 +379,23 @@ impl Checker
 
         for i in 0..<ms.len()
             val md = ms[i]
+
+            md.assertion match
+                Some(a) ->
+                    self.static_assert(a)
+                    continue
+                None -> ()
+
             val base = self.specs_type(md.specs, md.items.is_empty())
+            val aligned = self.alignment_specified(md.specs)
 
             if md.items.is_empty() then
                 md.specs.base match
-                    Record(_, "", _) -> self.err(md.span, "an unnamed struct or union member is not C99: give it a name")
+                    Record(_, "", _) ->
+                        if self.tables.target.std == CStd.C99 then
+                            self.err(md.span, "an unnamed struct or union member is not C99: give it a name")
+                        else
+                            self.err(md.span, "anonymous structures and unions are not supported yet")
                     // An enumeration's constants alone, as clang lets them be declared here.
                     EnumType("", _) -> ()
                     _ -> self.warn(md.specs.span, "declaration does not declare anything")
@@ -416,6 +436,9 @@ impl Checker
 
                 item.width match
                     Some(w) ->
+                        // C11 §6.7.5p2; clang's text.
+                        if aligned then self.err(md.specs.aligns[0].span, "'_Alignas' attribute cannot be applied to a bit-field")
+
                         width = self.bit_width(dd, w)
 
                         if width.is_none() then continue
@@ -707,6 +730,12 @@ impl Checker
     // -- declarations -----------------------------------------------------------------------------
 
     declaration(*self, d: Declaration, file_scope: bool)
+        d.assertion match
+            Some(a) ->
+                self.static_assert(a)
+                return
+            None -> ()
+
         val storage = d.specs.storage
         val base = self.specs_type(d.specs, d.items.is_empty())
 
@@ -717,6 +746,24 @@ impl Checker
         if d.specs.inline && (storage == "typedef" || d.items.is_empty()) then
             self.err(d.specs.inline_span, "'inline' can only appear on functions")
 
+        // `_Noreturn` the same (C11 §6.7.4p8); clang's text.
+        var noreturn_refused = false
+
+        if d.specs.noreturn && (storage == "typedef" || d.items.is_empty()) then
+            self.err(d.specs.noreturn_span, "'_Noreturn' can only appear on functions")
+            noreturn_refused = true
+
+        val aligned = self.alignment_specified(d.specs)
+
+        // C11 §6.7.5p2; clang's texts, at the first alignment specifier.
+        if aligned then
+            val at = d.specs.aligns[0].span
+
+            if storage == "typedef" then
+                self.err(at, "'_Alignas' attribute only applies to variables and fields")
+            elif storage == "register" then
+                self.err(at, "'_Alignas' attribute cannot be applied to a variable with 'register' storage class")
+
         if d.items.is_empty() then self.declares_no_declarator(d.specs)
 
         for i in 0..<d.items.len()
@@ -726,6 +773,13 @@ impl Checker
 
             if d.specs.inline && storage != "typedef" && !is_func(dd.ty) then
                 self.err(d.specs.span, s"'inline' on '${dd.name}', which is not a function")
+
+            if d.specs.noreturn && !noreturn_refused && !is_func(dd.ty) then
+                self.err(d.specs.noreturn_span, "'_Noreturn' can only appear on functions")
+                noreturn_refused = true
+
+            if aligned && storage != "typedef" && is_func(dd.ty) then
+                self.err(d.specs.aligns[0].span, "'_Alignas' attribute only applies to variables and fields")
 
             if file_scope && dd.folded then
                 self.warn(dd.span, "variable length array folded to constant array as an extension")
@@ -755,8 +809,19 @@ impl Checker
                     Some(init) -> self.err(init.span, s"the function '${dd.name}' cannot have an initializer")
                     None -> ()
             else
-                declared = Some(self.object_decl(dd, storage, file_scope, item.init, d.specs.storage_span,
-                    first_size(item.decl).unwrap_or(dd.span)))
+                val idx = self.object_decl(dd, storage, file_scope, item.init, d.specs.storage_span,
+                    first_size(item.decl).unwrap_or(dd.span))
+
+                if idx < self.syms.len() then
+                    self.align_on_definition(self.syms[idx], dd.span, aligned, item.init.is_some() || storage != "extern")
+
+                    if aligned && self.syms[idx].aligned_at.is_none() then self.syms[idx].aligned_at = Some(d.specs.aligns[0].span)
+
+                    if item.init.is_some() then
+                        self.syms[idx].init_at = Some(dd.span)
+                        self.syms[idx].init_aligned = aligned
+
+                declared = Some(idx)
 
             // A block-scope identifier of variably modified type: the sizes its declarator reads are
             // evaluated where it is declared, and no jump may enter its scope.
@@ -768,6 +833,66 @@ impl Checker
                         self.vm_count += 1
                 None -> ()
     end declaration
+
+    // `_Static_assert` (C11 §6.7.10): its expression an integer constant expression, and the
+    // declaration an error when it is 0, which quotes the message (p2) as clang words it.
+    static_assert(*self, a: StaticAssert)
+        self.constant(a.cond, "the expression of a '_Static_assert'") match
+            Some(0) ->
+                val message = a.message match
+                    Some(m) -> m.kind match
+                        StrLit(bytes, wide) -> literal_text(bytes.view(), wide)
+                        _ -> ""
+                    None -> ""
+
+                self.err(a.cond.span, s"static assertion failed: ${message}")
+            _ -> ()
+    end static_assert
+
+    // A declaration at `at` of the object `s`, its earlier declarations already merged into `s`, with
+    // (`aligned`) or without an alignment specifier, and a definition (`defines`: tentative or with an
+    // initializer) or not. The definition of an object some declaration of which has an alignment
+    // specifier must have one (C11 §6.7.5p7), judged as clang judges it, once per declaration: one
+    // without, defining an object an earlier declaration aligned, is the error; one with, after a
+    // definition with an initializer that had none, makes that definition the error. A tentative
+    // definition before a declaration with one is not.
+    private align_on_definition(*self, s: &Sym, at: Span, aligned: bool, defines: bool)
+        val e = "'_Alignas' must be specified on definition if it is specified on any declaration"
+
+        if aligned then
+            s.init_at match
+                Some(def) -> if !s.init_aligned then self.err(def, e)
+                None -> ()
+        elif defines && s.aligned_at.is_some() then
+            self.err(at, e)
+    end align_on_definition
+
+    // Whether the specifiers `s` hold an alignment specifier, each checked (C11 §6.7.5): of a type, a
+    // complete object type; of an expression, an integer constant expression that is 0, which
+    // specifies nothing (p6), or a power of two (§6.2.8p4). Every alignment of the target is 1, so
+    // `_Alignof(max_align_t)` is 1 and any larger one is extended (§6.2.8p3), which cmit honours only
+    // once its layouts have real alignment (`docs/c17.md` § 3.1, part 2); nor can a type's be stricter
+    // than 1, so no specifier asks for less than its object's (§6.7.5p4).
+    private alignment_specified(*self, s: Specs) -> bool
+        for a in s.aligns
+            a.ty match
+                Some(tn) ->
+                    val _ = self.alignment_of(self.type_name(tn), "_Alignas", tn.span)
+                None -> ()
+
+            a.value match
+                Some(e) ->
+                    self.constant(e, "an alignment") match
+                        Some(n) ->
+                            if n < 0 || (n & (n - 1)) != 0 then
+                                self.err(a.span, "requested alignment is not a power of 2")
+                            elif n > 1 then
+                                self.err(a.span, s"an alignment of ${n} bytes is not supported yet: every object is aligned to 1")
+                        None -> ()
+                None -> ()
+
+        !s.aligns.is_empty()
+    end alignment_specified
 
     // A declaration of specifiers `s` alone must declare a tag or an enumeration's constants
     // (§6.7p2); a storage class or a qualifier then says nothing. clang's warnings: at the declaration,
@@ -819,7 +944,12 @@ impl Checker
         if !file_scope && storage == "static" then
             self.err(dd.span, s"the function '${dd.name}' is declared in a block, so it cannot be 'static'")
 
-        if specs.inline && dd.name == "main" then self.err(specs.inline_span, "'main' is not allowed to be declared inline")
+        // In a hosted unit `main` takes no function specifier (§6.7.4p4); a freestanding one's `main` is
+        // an ordinary function (§5.1.2.1), as clang's `-ffreestanding` has it.
+        if self.tables.target.hosted && dd.name == "main" then
+            if specs.inline then self.err(specs.inline_span, "'main' is not allowed to be declared inline")
+
+            if specs.noreturn then self.err(specs.noreturn_span, "'main' is not allowed to be declared _Noreturn")
 
         val linkage = self.linkage_of(dd.name, storage, file_scope, true)
         val ty = if defined then self.old_style_type(dd) else dd.ty
@@ -828,6 +958,8 @@ impl Checker
 
         if idx < self.syms.len() && self.syms[idx].kind == SymKind.Function then
             if specs.inline then self.syms[idx].inline_seen = true
+
+            if specs.noreturn then self.syms[idx].noreturn_seen = true
 
             if file_scope && (!specs.inline || storage == "extern") then self.syms[idx].external_def = true
 
@@ -981,7 +1113,16 @@ impl Checker
 
                 if o.linkage == Linkage.NoLinkage || s.linkage == Linkage.NoLinkage || o.kind != s.kind then
                     if o.kind == SymKind.Typedef && s.kind == SymKind.Typedef then
-                        self.err(s.span, s"redefinition of the typedef '${s.name}'")
+                        // From C11 a typedef may be redefined as the same type, unless it is variably
+                        // modified (§6.7p3); clang's texts, the earlier type the latest definition's.
+                        if self.tables.target.std == CStd.C99 then
+                            self.err(s.span, s"redefinition of the typedef '${s.name}'")
+                        elif is_vm(s.ty) || is_vm(o.ty) then
+                            self.err(s.span, s"redefinition of typedef for variably-modified type '${self.show(s.ty)}'")
+                        elif !is_error(o.ty) && !is_error(s.ty) && !self.tables.same_type(o.ty, s.ty) then
+                            self.err(s.span, s"typedef redefinition with different types ('${self.show(s.ty)}' vs '${self.show(o.ty)}')")
+                        else
+                            o.ty = s.ty
                     else
                         self.err(s.span, s"'${s.name}' is already declared in this scope")
 
@@ -1043,6 +1184,10 @@ impl Checker
 
     func_def(*self, f: FuncDef)
         val base = self.specs_type(f.specs, false)
+
+        if self.alignment_specified(f.specs) then
+            self.err(f.specs.aligns[0].span, "'_Alignas' attribute only applies to variables and fields")
+
         val dd = self.declarator(f.decl, base, false)
 
         if !is_func(dd.ty) then return
@@ -1106,6 +1251,13 @@ impl Checker
         f.body.kind match
             Compound(items) -> self.block_items(items)
             _ -> self.statement(f.body)
+
+        // A `_Noreturn` function whose end can be reached (C11 §6.7.4p8 makes returning undefined):
+        // clang's warning, at the closing brace. The code is what it would be without the specifier.
+        val me = self.func.unwrap()
+
+        if me < self.syms.len() && self.syms[me].noreturn_seen && self.completes(f.body, true) then
+            self.warn(Span(f.body.span.end - 1, f.body.span.end), "function declared 'noreturn' should not return")
 
         for i in 0..<self.gotos.len()
             if !contains(self.labels.view(), self.gotos[i]) then

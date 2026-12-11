@@ -973,3 +973,17 @@ classifies exactly as `_Complex T` does (D73).
 it. Its shape is fixed now: a word on the layout, read only by the classifier.
 **Revisit when:** an x86-64 target is started. SysV passes `long double _Complex` (class
 COMPLEX_X87) unlike a struct of two `long double`s.
+
+## D77. `_Alignas` on the definition is judged per declaration, as clang does
+*2026-12-10 · `c17.md` § 2.1, row 4*
+
+**Decision:** §6.7.5p7 is checked at each declaration of an object as it merges with the earlier
+ones. A definition without an alignment specifier — tentative or with an initializer — after a
+declaration with one is the error, at that definition. A declaration with one after a definition
+with an initializer that had none makes that definition the error. A tentative definition before
+it does not. Each offending declaration draws its own error, in clang's wording.
+**Alternatives:** *One check at the end of the unit against "the" definition* — the one with an
+initializer, or else the last tentative one — is b8cc's C1. It is silent on `_Alignas(1) char i =
+1; char i;`, which clang refuses, and reports one error where clang reports two.
+**Why:** cmit's diagnostics follow clang's words and places, and the per-declaration rule is what
+clang's `mergeAlignedAttrs` does; probing clang 21 settles every case in the tests.
