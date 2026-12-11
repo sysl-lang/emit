@@ -1,0 +1,357 @@
+module sh.sysl.emit.interp
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+import sh.sysl.emit.ir.*
+
+// The machine (`docs/interpreter.md § How it runs`): it walks a verified module's arenas directly.
+// Nothing recurses: each call is a frame on the machine's own stack, and each structured region
+// entered is a cursor on its frame's, so neither the IR's call depth nor its region nesting reaches
+// the host's stack, and a `tail call` replaces its frame, running in constant space.
+
+// How a run is made.
+struct Options
+    // The function run, by name without its `@`.
+    entry: string
+    // A `freeze` of poison picks zero unless this is set; then it picks a value from the seeded
+    // generator.
+    freeze_random: bool
+    seed: u64
+    // The operations a run may execute, and the frames it may hold, before it is inconclusive.
+    max_steps: u64
+    max_depth: u32
+
+// `@main`, `freeze` picking zero, a billion steps and ten thousand frames.
+default_options() -> Options = Options("main", false, 0, 1000000000, 10000)
+
+// A place in a function: the next operation to run is operation `at` of `block`. An operation that
+// owns regions stays the place while they run, and its results are set when they leave it.
+private struct Cursor
+    block: BlockId
+    at: u32
+
+// A call in progress: its function, a value per `ValueId`, and a cursor per region it is inside, the
+// innermost last.
+private struct Frame
+    f: &Function
+    vals: Buf[IVal]
+    cur: Buf[Cursor]
+
+// What leaving a call gives the machine: values to hand back, or the end of the run.
+private enum Back
+    BVals(vs: Buf[IVal])
+    BEnd(e: End)
+
+private struct Machine
+    m: &Module
+    opts: Options
+    frames: Buf[Frame]
+    out: Buf[u8]
+    rng: Rng
+    steps: u64
+    // Each module constant as a value, by `ConstId`.
+    consts: Buf[IVal]
+
+    // A frame for `f` with `args` as its parameters.
+    new_frame(self, f: &Function, args: Buf[IVal]) -> Frame
+        var vals: Buf[IVal] = buf()
+
+        for k in 0..<f.values.len()
+            vals.push(f.values[k].def match
+                DConst(c) -> self.consts[c.ix()]
+                _ -> OTHER_VAL)
+
+        for k in 0..<args.len()
+            vals[f.param(u32(k)).ix()] = args[k]
+
+        var cur: Buf[Cursor] = buf()
+
+        cur.push(Cursor(f.entry(), 0))
+        Frame(f, vals, cur)
+    end new_frame
+
+    // Where operation `i` of `fr` is.
+    where(self, fr: Frame, i: InstId) -> Where
+        val n = fr.f.inst_at(i)
+
+        Where(fr.f.name, op_name(n.op), loc_text(self.m, fr.f, n.loc))
+
+    private values(self, fr: Frame, ids: []const ValueId) -> Buf[IVal]
+        var vs: Buf[IVal] = buf()
+
+        for v in ids
+            vs.push(fr.vals[v.ix()])
+
+        vs
+
+    // Sets the results of the operation `fr`'s innermost cursor is at to `vs`, and moves past it.
+    private finish(self, fr: Frame, vs: Buf[IVal])
+        val top = fr.cur.len() - 1
+        val c = fr.cur[top]
+        val i = fr.f.block_at(c.block).insts[usize(c.at)]
+        val n = fr.f.inst_at(i)
+
+        for k in 0..<vs.len()
+            fr.vals[n.result(u32(k)).ix()] = vs[k]
+
+        fr.cur[top] = Cursor(c.block, c.at + 1)
+
+    // Gives block `b`'s parameters `vs` and makes it the innermost cursor's place.
+    private enter(self, fr: Frame, b: BlockId, vs: Buf[IVal])
+        val blk = fr.f.block_at(b)
+
+        for k in 0..<vs.len()
+            fr.vals[blk.param(u32(k)).ix()] = vs[k]
+
+        fr.cur[fr.cur.len() - 1] = Cursor(b, 0)
+
+    // Starts running region `r` of `fr`, its entry's parameters `vs`.
+    private open(self, fr: Frame, r: RegionId, vs: Buf[IVal])
+        fr.cur.push(Cursor(fr.f.region_at(r).entry(), 0))
+        self.enter(fr, fr.f.region_at(r).entry(), vs)
+
+    // Takes the target of branch `i`'s successor `k`, passing its arguments.
+    private jump(self, fr: Frame, i: InstId, k: u32)
+        val s = fr.f.succ(i, k)
+
+        self.enter(fr, s.block, self.values(fr, fr.f.succ_args(s)))
+
+    // Leaves every region up to and including `r`, and gives the operation holding it `vs`.
+    private leave(self, fr: Frame, r: RegionId, vs: Buf[IVal])
+        loop
+            val c = fr.cur[fr.cur.len() - 1]
+
+            fr.cur.truncate(fr.cur.len() - 1)
+
+            if fr.f.block_at(c.block).region == r then break
+
+        self.finish(fr, vs)
+
+    // Goes back to the head of loop region `r` with `vs` as its parameters.
+    private repeat(self, fr: Frame, r: RegionId, vs: Buf[IVal])
+        while fr.f.block_at(fr.cur[fr.cur.len() - 1].block).region != r
+            fr.cur.truncate(fr.cur.len() - 1)
+
+        self.enter(fr, fr.f.region_at(r).entry(), vs)
+
+    // Ends the innermost call with results `vs`: the caller gets them, or the run ends with them.
+    private give_back(*self, vs: Buf[IVal]) -> Option[End]
+        self.frames.truncate(self.frames.len() - 1)
+
+        if self.frames.is_empty() then return Some(EReturned(vs))
+
+        self.finish(self.frames[self.frames.len() - 1], vs)
+        None
+
+    // What `freeze` gives for `x`: `x` itself, or for poison zero or a seeded random value.
+    private freeze(*self, x: IVal) -> IVal
+        if !x.poison then return x
+
+        if !self.opts.freeze_random then return int_val(x.bits, zeros(x.bits))
+
+        var w: Buf[u64] = buf()
+
+        for _ in 0..<nwords(x.bits)
+            w.push(self.rng.next_u64())
+
+        mask_top(w, x.bits)
+        int_val(x.bits, w)
+
+    // Calls host function `g` (`docs/interpreter.md § Calls out of the module`) from operation `i`.
+    private host(*self, fr: Frame, i: InstId, g: &Function, args: Buf[IVal]) -> Back
+        val at = self.where(fr, i)
+        val want = host_sig(g.name)
+
+        if want == "" then return BEnd(EError(s"@${g.name} has no body and is not a host function this interpreter provides; ${at.loc} in @${at.func}"))
+
+        val got = sig_text(self.m, g.sig)
+
+        if got != want then return BEnd(EUndefined(6, s"@${g.name} is declared ${got}, but the host's is ${want}", at))
+
+        for k in 0..<args.len()
+            if args[k].poison then return BEnd(EUndefined(3, s"argument ${k} of @${g.name} is poison", at))
+
+        g.name match
+            "putchar" ->
+                val c = args[0].w[0] & 255
+
+                self.out.push(u8(c))
+
+                var vs: Buf[IVal] = buf()
+
+                vs.push(int_val(32, of_u64(32, c)))
+                BVals(vs)
+            _ -> BEnd(EExited(i32.wrap(u32.wrap(args[0].w[0]))))
+    end host
+
+    // Runs operation `i` of `fr`; the end of the run, if it ends here.
+    private step(*self, fr: Frame, i: InstId) -> Option[End]
+        val n = fr.f.inst_at(i)
+        val ids = fr.f.args(i)
+        val args = self.values(fr, ids)
+
+        for k in 0..<args.len()
+            if args[k].bits == 0
+                val at = self.where(fr, i)
+
+                return Some(EError(s"`${at.op}` of ${type_text(self.m, fr.f.type_of(ids[k]))} is not interpreted yet; ${at.loc} in @${at.func}"))
+
+        n.op match
+            OpIf ->
+                if args[0].poison then return Some(EUndefined(3, "its condition is poison", self.where(fr, i)))
+
+                if bit(args[0].w, 0) then self.open(fr, n.region(0), buf())
+                else if n.nregions == 2 then self.open(fr, n.region(1), buf())
+                else self.finish(fr, buf())
+            OpLoop -> self.open(fr, n.region(0), args)
+            OpBlock -> self.open(fr, n.region(0), buf())
+            OpYield ->
+                fr.cur.truncate(fr.cur.len() - 1)
+                self.finish(fr, args)
+            OpBreak(r) -> self.leave(fr, r, args)
+            OpContinue(r) -> self.repeat(fr, r, args)
+            OpBr -> self.jump(fr, i, 0)
+            OpBrIf ->
+                if args[0].poison then return Some(EUndefined(3, "its condition is poison", self.where(fr, i)))
+
+                self.jump(fr, i, if bit(args[0].w, 0) then 0 else 1)
+            OpSwitch ->
+                if args[0].poison then return Some(EUndefined(3, "its selector is poison", self.where(fr, i)))
+
+                var k: u32 = 0
+
+                for c in 1..<args.len()
+                    if k == 0 && same(args[0].w, args[c].w) then k = u32(c)
+
+                self.jump(fr, i, k)
+            OpRet -> return self.give_back(args)
+            OpTrap -> return Some(ETrapped("trap", self.where(fr, i)))
+            OpUnreachable -> return Some(EUndefined(5, "reached", self.where(fr, i)))
+            OpCall(callee) ->
+                val g = self.m.func_at(callee)
+
+                if g.is_defined()
+                    if self.frames.len() >= usize(self.opts.max_depth)
+                        return Some(EInconclusive(s"the call-depth limit of ${self.opts.max_depth} frames was reached"))
+
+                    self.frames.push(self.new_frame(g, args))
+                else
+                    self.host(fr, i, g, args) match
+                        BVals(vs) -> self.finish(fr, vs)
+                        BEnd(e) -> return Some(e)
+            OpTailCall(callee) ->
+                val g = self.m.func_at(callee)
+
+                if g.is_defined()
+                    self.frames[self.frames.len() - 1] = self.new_frame(g, args)
+                else
+                    return self.host(fr, i, g, args) match
+                        BVals(vs) -> self.give_back(vs)
+                        BEnd(e) -> Some(e)
+            OpFreeze -> self.finish(fr, one_val(self.freeze(args[0])))
+            op ->
+                val to = op match
+                    OpExt(_, t) -> self.m.int_bits(t)
+                    OpTrunc(_, t) -> self.m.int_bits(t)
+                    _ -> 0
+
+                eval_int(op, args, to) match
+                    RVals(vs) -> self.finish(fr, vs)
+                    RTrap(kind) -> return Some(ETrapped(kind, self.where(fr, i)))
+                    RUb(item, detail) -> return Some(EUndefined(item, detail, self.where(fr, i)))
+                    RNotYet(what) ->
+                        val at = self.where(fr, i)
+
+                        return Some(EError(s"${what}; ${at.loc} in @${at.func}"))
+
+        None
+    end step
+
+    // Runs until the program ends or a limit is reached.
+    run(*self) -> End
+        loop
+            val fr = self.frames[self.frames.len() - 1]
+            val c = fr.cur[fr.cur.len() - 1]
+            val i = fr.f.block_at(c.block).insts[usize(c.at)]
+
+            if self.steps == self.opts.max_steps then return EInconclusive(s"the step limit of ${self.opts.max_steps} operations was reached")
+
+            self.steps += 1
+
+            self.step(fr, i) match
+                Some(e) -> return e
+                None -> ()
+end Machine
+
+private one_val(v: IVal) -> Buf[IVal]
+    var vs: Buf[IVal] = buf()
+
+    vs.push(v)
+    vs
+
+// The signature the host gives function `name`, as `sig_text` writes it, or "" when it gives none.
+host_sig(name: string) -> string = name match
+    "putchar" -> "(i32) -> i32"
+    "exit" -> "(i32)"
+    _ -> ""
+
+// Location `l` of `f`: `3:5`, `"f.c":3:5` when it names a file, or `nowhere`.
+loc_text(m: &Module, f: &Function, l: LocId) -> string
+    if l == NOWHERE then return "nowhere"
+
+    val at = f.loc_at(l)
+
+    if usize(at.file) < m.files.len() then s"\"${m.files[usize(at.file)]}\":${at.line}:${at.col}" else s"${at.line}:${at.col}"
+
+// The value of constant `c`: an integer or integer poison, or a value of another type.
+private const_val(m: &Module, c: Const) -> IVal = c match
+    CInt(t, ws) -> int_val(m.int_bits(t), ws)
+    CPoison(t) -> if m.int_bits(t) > 0 then poison_val(m.int_bits(t)) else OTHER_VAL
+    _ -> OTHER_VAL
+
+// Runs function `name` of the verified module `m` with `args` as its parameters.
+run_func(m: &Module, name: string, args: Buf[IVal], opts: Options) -> Outcome
+    var found: Option[&Function] = None
+
+    for k in 0..<m.funcs.len()
+        if m.funcs[k].name == name then found = Some(m.funcs[k])
+
+    val f = found match
+        Some(f) -> f
+        None -> return Outcome(buf(), EError(s"there is no function @${name}"))
+
+    if !f.is_defined() then return Outcome(buf(), EError(s"@${name} has no body"))
+
+    val params = m.sig_at(f.sig).params
+
+    if params.len() != args.len() then return Outcome(buf(), EError(s"@${name} takes ${params.len()} parameters, and ${args.len()} were given"))
+
+    for k in 0..<params.len()
+        if m.int_bits(params[k]) == 0
+            return Outcome(buf(), EError(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, which is not interpreted yet"))
+
+        if m.int_bits(params[k]) != args[k].bits
+            return Outcome(buf(), EError(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, and the argument is i${args[k].bits}"))
+
+    var consts: Buf[IVal] = buf()
+
+    for k in 0..<m.consts.len()
+        consts.push(const_val(m, m.consts[k]))
+
+    var mc = Machine(m, opts, buf(), buf(), rng(opts.seed, 0), 0, consts)
+
+    mc.frames.push(mc.new_frame(f, args))
+
+    val e = mc.run()
+
+    Outcome(mc.out, e)
+end run_func
+
+// `emit run`: parses `text`, verifies it, and runs its entry function with no arguments.
+run_text(text: string, opts: Options) -> Outcome = parse_module(text, 64) match
+    Err(d) -> Outcome(buf(), EError(s"the text does not parse: ${d.message}"))
+    Ok(m) ->
+        val errors = verify_text(m)
+
+        if errors != "" then Outcome(buf(), EError(s"the module does not verify: ${errors}"))
+        else run_func(m, opts.entry, buf(), opts)

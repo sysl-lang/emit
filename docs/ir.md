@@ -275,6 +275,15 @@ meaning one spelling, so they are refused:
 | `trunc.wrap T` `trunc.poison.s T` `trunc.poison.u T` | narrow to T; the poison forms give poison if the value does not fit |
 | `freeze` | see Poison |
 
+**Poison in a checked operation.** An operation in a `trap` mode traps on its operands' values, and
+poison has none, so a poison operand gives a poison result and no trap; in a `flag` mode both results
+are poison. A division differs in two places: a poison divisor in the `trap` mode is undefined
+behaviour (Poison and freeze), and a zero divisor traps whatever the dividend, poison included,
+because there every value of the dividend traps. A poison dividend over −1 gives poison. The spec was
+silent here until the interpreter had to choose.
+
+**Decided (Claude, 2026-12-10, D79):** poison in a checked operation, above.
+
 All of these apply elementwise to vectors (see Vectors).
 
 ### Vectors
