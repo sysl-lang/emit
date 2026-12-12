@@ -21,6 +21,17 @@ private inverse(cc: ir.Cc) -> ir.Cc = cc match
     ir.CcUle -> ir.CcUgt
     ir.CcUgt -> ir.CcUle
 
+// The float predicate true exactly when `p` is false, for the six a C comparison makes: an ordered
+// one's opposite is unordered.
+private finverse(p: ir.FPred) -> ir.FPred = p match
+    ir.FpOeq -> ir.FpUne
+    ir.FpUne -> ir.FpOeq
+    ir.FpOlt -> ir.FpUge
+    ir.FpOle -> ir.FpUgt
+    ir.FpOgt -> ir.FpUle
+    ir.FpOge -> ir.FpUlt
+    _ -> p
+
 private is_comparison(op: string) -> bool = op == "<" || op == ">" || op == "<=" || op == ">=" || op == "==" || op == "!="
 
 private is_shift(op: string) -> bool = op == "<<" || op == ">>" || op == "<<=" || op == ">>="
@@ -55,9 +66,94 @@ impl Lowerer
 
         if is_record(t) then return V(self.b.null_ptr(), t)
 
-        val ty = if is_scalar(t) && !is_floating(t) then self.value_type(t, Span(0, 0)) else self.m.int(32)
+        val ty = if is_scalar(t) then self.value_type(t, Span(0, 0)) else self.m.int(32)
 
         V(self.b.poison(ty), t)
+
+    // -- floating constants -----------------------------------------------------------------------
+
+    // The value of the floating arithmetic constant `e`, if the checker folded one: held as the
+    // checker holds it, a `real` its type's format has exactly.
+    fvalue_of(self, e: Expr) -> Option[real] = self.c.typed_of(e) match
+        Some(t) -> if is_floating(t.ty) then t.fval else None
+        None -> None
+
+    // Whether the checker gave `e` a constant value, integer or floating.
+    folded(self, e: Expr) -> bool = self.value_of(e).is_some() || self.fvalue_of(e).is_some()
+
+    // Whether the floating C type `t` is binary32 on the target.
+    single(self, t: CType) -> bool = self.t.single(float_kind(t))
+
+    // The IR constant of floating C type `t` whose value is `x`: its bits in the type's format.
+    float_const(*self, t: CType, x: real) -> ir.ConstId
+        var ws: Buf[u64] = buf()
+
+        ws.push(float_bits(self.single(t), x))
+        self.m.constant(ir.CFloat(self.value_type(t, Span(0, 0)), ws))
+
+    float_value(*self, t: CType, x: real) -> ir.ValueId = self.b.constant(self.float_const(t, x))
+
+    // The value of `v` when it is a constant of floating C type `t`.
+    const_float(self, v: ir.ValueId, t: CType) -> Option[real] = self.b.f.value_at(v).def match
+        ir.DConst(c) -> self.m.const_at(c) match
+            ir.CFloat(_, ws) -> Some(if self.single(t) then real(f32.from_bits(u32(ws[0]))) else real.from_bits(ws[0]))
+            _ -> None
+        _ -> None
+
+    // The value of `v` when it is a constant of integer C type `t`, read by `t`'s sign.
+    const_int(*self, v: ir.ValueId, t: CType) -> Option[i64]
+        val have = self.m.int_bits(self.b.type_of(v))
+        val w = self.const_word(v) match
+            Some(w) -> w
+            None -> return None
+
+        if have == 0 || have > 64 then return None
+
+        Some(if self.signed(t) && have > 1 && have < 64 then i64.wrap(w << u64(64 - have)) >> i64(64 - have) else i64.wrap(w))
+    end const_int
+
+    // A conversion to or from a floating type (§6.3.1.2, §6.3.1.4, §6.3.1.5), `rne ignore`:
+    //
+    // - floating to `_Bool` is `fcmp.une` against zero, so a NaN, which is not zero, is 1;
+    // - floating to an integer is `ftoi`, signed by the integer type and to its own width, which
+    //   truncates toward zero; a value whose truncation the type does not hold, an infinity or a NaN
+    //   is undefined in C (§6.3.1.4p1) — poison, or a trap under `-fcheck` (D380);
+    // - an integer to floating is `itof`, signed by the integer type, rounded to nearest even; a
+    //   `_Bool`'s `i1` is unsigned;
+    // - between two floating types `fext` or `ftrunc`, and nothing between two of one format
+    //   (`double` and `long double` on Darwin).
+    //
+    // A constant operand becoming a floating value is converted here, as the checker folds it, not
+    // by an operation.
+    float_conv(*self, x: V, to: CType) -> ir.ValueId
+        val env = ir.fp_default()
+
+        if !is_floating(x.ty)
+            if !is_integer(x.ty) then return self.placeholder(to).v
+
+            self.const_int(x.v, x.ty) match
+                Some(n) -> return self.float_value(to, float_of_int(self.t, self.tables.int_kind(x.ty), n, self.single(to)))
+                None -> ()
+
+            return self.b.itof(self.signed(x.ty) && !(x.ty.kind is TInt(Bool)), self.value_type(to, Span(0, 0)), env, x.v)
+
+        if to.kind is TInt(Bool) then return self.b.fcmp(ir.FpUne, env, x.v, self.float_value(x.ty, 0.0))
+
+        if is_floating(to)
+            val (have, want) = (self.single(x.ty), self.single(to))
+
+            if have == want then return x.v
+
+            self.const_float(x.v, x.ty) match
+                Some(c) -> return self.float_value(to, convert_float_value(have, want, c))
+                None -> ()
+
+            return if want then self.b.ftrunc(self.value_type(to, Span(0, 0)), env, x.v) else self.b.fext(self.value_type(to, Span(0, 0)), env, x.v)
+
+        if !is_integer(to) then return self.placeholder(to).v
+
+        self.b.ftoi(self.signed(to), if self.opts.check then ir.FiTrap else ir.FiPoison, self.value_type(to, Span(0, 0)), env, x.v)
+    end float_conv
 
     // A fresh stack slot for `t`'s bytes, and its address.
     temp(*self, t: CType) -> ir.ValueId = self.b.addr(self.b.f.slot("", self.size_of(t), self.align_of(t)))
@@ -75,14 +171,12 @@ impl Lowerer
 
     // `x` converted to C type `to` (§6.3): integers extended by their sign or wrapped; a test against
     // zero for `_Bool`; a pointer's address exposed when it becomes an integer, and an integer's address
-    // given exposed provenance when it becomes a pointer, except a null pointer constant.
+    // given exposed provenance when it becomes a pointer, except a null pointer constant; a floating
+    // operand or result as `float_conv` has it.
     conv(*self, x: V, to: CType, at: Span) -> ir.ValueId
         if is_void(to) || x.v == NO_VALUE then return NO_VALUE
 
-        if is_floating(to) || is_floating(x.ty)
-            self.nyi(at, "floating point")
-
-            return self.placeholder(to).v
+        if is_floating(to) || is_floating(x.ty) then return self.float_conv(x, to)
 
         if is_record(to) then return x.v
 
@@ -165,13 +259,17 @@ impl Lowerer
             Some(v) -> return V(self.int_value(unqual(ty), v), unqual(ty))
             None -> ()
 
+        // A floating constant, and an arithmetic constant expression the checker folded in its type's
+        // format (§6.6p8), is its value.
+        self.fvalue_of(e) match
+            Some(x) -> return V(self.float_value(unqual(ty), x), unqual(ty))
+            None -> ()
+
         e.kind match
             Name(_) -> self.load_value(self.lv(e), e.span)
             IntLit(_, _) -> self.placeholder(ty)
             CharLit(_, _) -> self.placeholder(ty)
-            FloatLit(_) ->
-                self.nyi(e.span, "floating point")
-                self.placeholder(ty)
+            FloatLit(_) -> self.placeholder(ty)
             StrLit(_, _) -> self.load_value(self.lv(e), e.span)
             Unary(op, x) -> self.unary(op, x, e)
             Postfix(op, x) -> self.incdec(op, x, false, e)
@@ -481,7 +579,7 @@ impl Lowerer
 
         loop
             val more = inner.kind match
-                Unary(o, y) -> (o == "+" || o == "-" || o == "~") && !is_error(self.type_of(inner)) && self.value_of(inner).is_none()
+                Unary(o, y) -> (o == "+" || o == "-" || o == "~") && !is_error(self.type_of(inner)) && !self.folded(inner)
                 _ -> false
 
             if !more then break
@@ -510,9 +608,10 @@ impl Lowerer
 
         self.at(e.span.start)
 
-        if is_floating(v.ty) then return v
-
         if op == "+" then return v
+
+        // `fneg` flips the sign bit and nothing else: of a zero, an infinity and a NaN too.
+        if is_floating(v.ty) then return V(self.b.fun(ir.FuNeg, ir.fp_default(), v.v), v.ty)
 
         if op == "~" then return V(self.b.bit_not(v.v), v.ty)
 
@@ -622,7 +721,7 @@ impl Lowerer
             Binary(op, _, _) ->
                 if op == "&&" || op == "||" || is_comparison(op) then return false
 
-                !is_error(self.type_of(x)) && self.value_of(x).is_none()
+                !is_error(self.type_of(x)) && !self.folded(x)
             _ -> false
 
     // The value of the binary operator `e`, walking a left-leaning chain (`a + b + c + …`, `a, b, …`)
@@ -685,14 +784,17 @@ impl Lowerer
 
         if is_ptr(b.ty) then return V(self.step(b.v, a, pointee(b.ty), false, at), b.ty)
 
-        if is_floating(a.ty) || is_floating(b.ty)
-            self.nyi(at, "floating point")
-
-            return self.placeholder(ty)
-
         val ct = self.tables.common(a.ty, b.ty)
         val x = self.conv(a, ct, at)
         val y = self.conv(b, ct, at)
+
+        // Floating arithmetic is done in the common type's own format (`FLT_EVAL_METHOD` 0): `float`
+        // meeting `float` is `f32` arithmetic, rounded to nearest even at each step, with no
+        // permission to contract a product into a sum (D381).
+        if is_floating(ct)
+            val k = if op == "+" then ir.FbAdd elif op == "-" then ir.FbSub elif op == "*" then ir.FbMul else ir.FbDiv
+
+            return V(self.b.fbin(k, ir.fp_default(), x, y), ct)
 
         V(self.arith(op, x, y, ct), ct)
     end arith_of
@@ -716,10 +818,9 @@ impl Lowerer
 
         self.at(e.span.start)
 
-        if is_floating(v.ty)
-            self.nyi(e.span, "floating point")
-
-            return self.b.int(1, 0)
+        // A floating value is true unless it compares equal to zero: a NaN is true, and so is its `!`
+        // false.
+        if is_floating(v.ty) then return self.b.fcmp(if want then ir.FpUne else ir.FpOeq, ir.fp_default(), v.v, self.float_value(v.ty, 0.0))
 
         val zero = if is_ptr(v.ty) then self.b.null_ptr() else self.int_value(v.ty, 0)
 
@@ -743,9 +844,20 @@ impl Lowerer
             x = self.conv(a, if is_ptr(a.ty) then a.ty else b.ty, e.span)
             y = self.conv(b, if is_ptr(b.ty) then b.ty else a.ty, e.span)
         elif is_floating(a.ty) || is_floating(b.ty)
-            self.nyi(e.span, "floating point")
+            // In the common floating type, ordered: false when either is a NaN, but `!=`, which is
+            // true. The opposite test is the unordered opposite, so `!(a < b)` is true for a NaN.
+            val ct = self.tables.common(a.ty, b.ty)
+            val p = if op == "==" then ir.FpOeq
+                elif op == "!=" then ir.FpUne
+                elif op == "<" then ir.FpOlt
+                elif op == "<=" then ir.FpOle
+                elif op == ">" then ir.FpOgt
+                else ir.FpOge
 
-            return self.b.int(1, 0)
+            x = self.conv(a, ct, e.span)
+            y = self.conv(b, ct, e.span)
+
+            return self.b.fcmp(if want then p else finverse(p), ir.fp_default(), x, y)
         else
             val ct = self.tables.common(a.ty, b.ty)
 
@@ -902,7 +1014,8 @@ impl Lowerer
     // `va_arg(ap, T)`: the next argument of the list `ap` names, read as what the caller passed — T's
     // default argument promotion (§6.5.2.2p6) — and converted to T, so a promotable T (which C
     // leaves undefined, and the checker warns of) reads its promotion's low bits, as on every
-    // little-endian target. A struct or union is refused by name.
+    // little-endian target; a `float` the low four bytes of the `double` passed. A struct or union is
+    // refused by name.
     va_arg(*self, ap: Expr, e: Expr) -> V
         val t = unqual(self.type_of(e))
 
@@ -916,6 +1029,13 @@ impl Lowerer
         self.at(e.span.start)
 
         val v = self.b.va_arg(self.value_type(pt, e.span), list)
+
+        // A `float` read where a `double` was passed takes the low four bytes of the `double`, as
+        // its bits, the way clang's code reads the slot on a little-endian target (D382).
+        if is_floating(t) && self.single(t) && !self.single(pt)
+            val low = self.b.trunc(ir.TrWrap, self.m.int(32), self.b.bitcast(self.m.int(64), v))
+
+            return V(self.b.bitcast(self.value_type(t, e.span), low), t)
 
         V(self.conv(V(v, pt), t, e.span), t)
 
