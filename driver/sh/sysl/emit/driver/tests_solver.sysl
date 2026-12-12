@@ -1,0 +1,163 @@
+module sh.sysl.emit.driver
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{temp_dir, remove_dir_all, write_text}
+import sysl.text.{str_builder, split}
+import sysl.process.{capture}
+import sh.sysl.emit.ir.*
+import sh.sysl.emit.opt.{Rule, Term, XVar, XConst, XLit, XOp, rule, rule_table, rule_queries, prove, SOLVER_HEADER, SOLVER_WIDTHS}
+
+// The solver tier of the optimiser's rule proofs (`docs/optimizer.md § What is proved`, D347): every
+// rule the table records as solver-proved is proved here by z3, at every assignment of the solver's
+// widths, and the queries are held to the interpreter at the widths the exhaustive tier covers.
+
+// The solver's answer to each query of `qs`, in order: `unsat`, `sat`, `unknown`, or what went wrong.
+private answers(qs: Buf[string]) -> Buf[string]
+    val dir = temp_dir("emit-solver-").unwrap()
+    var text = str_builder()
+    var out: Buf[string] = buf()
+
+    text.push(SOLVER_HEADER)
+
+    for q in qs
+        text.push(q)
+
+    write_text(dir + "/rules.smt2", text.finish()).unwrap()
+
+    capture("z3", ["-smt2", dir + "/rules.smt2"], stderr = true, timeout = 900000) match
+        Ok(got) ->
+            for line in split(got.text, "\n")
+                if line != "" then out.push(line)
+        Err(e) -> out.push(s"the solver tier needs z3 on PATH: ${e}")
+
+    remove_dir_all(dir).unwrap()
+    out
+
+// Each rule of `rules` with the solver's verdict over `among`: `proved` when every query is `unsat`,
+// else the first other answer; a line a rule.
+private verdicts(rules: Buf[Rule], among: []const u32) -> Buf[string]
+    var qs: Buf[string] = buf()
+    var counts: Buf[usize] = buf()
+    var out: Buf[string] = buf()
+
+    for r in rules
+        val mine = rule_queries(r, among)
+
+        counts.push(mine.len())
+
+        for q in mine
+            qs.push(q)
+
+    val got = answers(qs)
+
+    if got.len() != qs.len() then
+        out.push(s"${qs.len()} queries, ${got.len()} answers: ${if got.is_empty() then "" else got[0]}")
+        return out
+
+    var at: usize = 0
+
+    for k in 0..<rules.len()
+        var verdict = if counts[k] == 0 then "no query" else "proved"
+
+        for _ in 0..<counts[k]
+            if got[at] != "unsat" && verdict == "proved" then verdict = got[at]
+
+            at += 1
+
+        out.push(verdict)
+
+    out
+end verdicts
+
+// The solver's widths up to `max`.
+private upto(max: u32) -> Buf[u32]
+    var out: Buf[u32] = buf()
+
+    for w in SOLVER_WIDTHS
+        if w <= max then out.push(w)
+
+    out
+
+private bad_rules() -> Buf[Rule]
+    var out: Buf[Rule] = buf()
+    val add = OpArith(ArAdd, OvWrap)
+
+    // A wrong constant, a dropped condition, a right side that is less defined, a swapped signedness.
+    out.push(rule("x + 1 => x", two(add, XVar(0), XLit(1)), XVar(0), 1))
+    out.push(rule("x * C => x << ctz C", two(OpArith(ArMul, OvWrap), XVar(0), XConst(1)), two(OpShift(ShShl, AmMod), XVar(0), one(OpCount(CtCtz), XConst(1))), 2))
+    out.push(rule("add.wrap => add.poison.s", two(add, XVar(0), XVar(1)), two(OpArith(ArAdd, OvPoison(SgS)), XVar(0), XVar(1)), 2))
+    out.push(rule("div.s x, 2 => x >> 1", two(OpDiv(DvDivS, DmPoison), XVar(0), XLit(2)), two(OpShift(ShShrS, AmMod), XVar(0), XLit(1)), 1))
+    out.push(rule("select c, x, y => x", three(OpSelect, XVar(1), XVar(0), XVar(2)), XVar(0), 3))
+    out
+
+private one(op: Op, a: Term) -> Term
+    var ts: Buf[Term] = buf()
+
+    ts.push(a)
+    XOp(op, ts)
+
+private two(op: Op, a: Term, b: Term) -> Term
+    var ts: Buf[Term] = buf()
+
+    ts.push(a)
+    ts.push(b)
+    XOp(op, ts)
+
+private three(op: Op, a: Term, b: Term, c: Term) -> Term
+    var ts: Buf[Term] = buf()
+
+    ts.push(a)
+    ts.push(b)
+    ts.push(c)
+    XOp(op, ts)
+
+// Every rule is proved by the solver at every width it records, in one run of the solver.
+@test
+solver_every_recorded_proof_is_proved()
+    val t = rule_table()
+    var wide: Buf[Rule] = buf()
+    var narrow: Buf[Rule] = buf()
+    var out = ""
+
+    for r in t
+        if r.solver == 64 then wide.push(r) else narrow.push(r)
+
+    val v = verdicts(wide, SOLVER_WIDTHS)
+
+    for k in 0..<v.len()
+        if v[k] != "proved" then out = out + s"${if k < wide.len() then wide[k].name else ""}: ${v[k]}\n"
+
+    assert_eq(out, "")
+    assert_eq(v.len(), 86)
+    assert_eq(narrow.len(), 2)
+
+    for r in narrow
+        assert_eq(r.solver, 32)
+
+    assert_eq(verdicts(narrow, upto(32).view()).join(","), "proved,proved")
+
+// The solver refuses what the exhaustive tier refuses.
+@test
+solver_a_wrong_rule_is_refused()
+    val bad = bad_rules()
+
+    for r in bad
+        assert(prove(r).refusal != "")
+
+    assert_eq(verdicts(bad, [8, 1]).join(","), "sat,sat,sat,sat,sat")
+    assert_eq(verdicts(bad, [64, 1]).join(","), "sat,sat,sat,sat,sat")
+
+// The queries mean what the interpreter means: at the exhaustive tier's widths the solver proves
+// every rule of the table, as `prove` does.
+@test
+solver_the_queries_agree_with_the_interpreter_at_small_widths()
+    val t = rule_table()
+    val v = verdicts(t, [1, 2, 3, 4, 5])
+    var out = ""
+
+    for k in 0..<v.len()
+        if v[k] != "proved" then out = out + s"${if k < t.len() then t[k].name else ""}: ${v[k]}\n"
+
+    assert_eq(out, "")
+    assert_eq(v.len(), 88)
