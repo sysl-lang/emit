@@ -303,8 +303,9 @@ type and rounded to it.
   function's `...` or to a function called without a prototype is promoted to `double` (`fext`);
   an old-style definition's `float` parameter arrives as a `double` and is narrowed on entry
   (`ftrunc`, D198) unless an earlier prototype said `float`. `va_arg(ap, double)` is `va.arg f64`.
-  A struct holding floats is passed `byval` and returned `sret` as any struct is; the AArch64 back
-  end refuses a homogeneous float aggregate by name until it passes one in registers.
+  A struct holding floats is passed `byval` and returned `sret` as any struct is, and the interpreter runs it; the AArch64 back
+  end refuses one by name (`a struct holding floating point is not selected yet`) until it passes
+  homogeneous float aggregates in registers, so the tests of those wait, quoting it.
 - **`<float.h>`** is every C17 macro over cmit's predefined `__FLT_*__`, `__DBL_*__` and
   `__LDBL_*__` names, which the target states. **`<math.h>`** declares each function of §7.12 in its
   three types for libSystem; `HUGE_VAL`, `INFINITY` and `NAN` are constant quotients; and the
@@ -317,7 +318,7 @@ type and rounded to it.
   function of `<math.h>` runs only on the machine.
 
 The run tests hold each program to the interpreter, to the interpreter at `-O1`, and to the machine
-at both levels; while the AArch64 back end refuses a program's floating point by name, the first two
+at both levels; where the AArch64 back end refuses a program's floating point by name, the first two
 are still held and the test is skipped quoting the refusal, so it goes live when the back end takes
 the program.
 
