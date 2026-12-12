@@ -1,0 +1,249 @@
+module sh.sysl.emit.bench
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{entries, is_dir, read_bytes, read_text, remove_dir_all, temp_dir, write_text}
+import sysl.process.{capture, fork, exit_now, spawn, InChild, InParent, ToPath}
+import sysl.slices.{sort}
+import sysl.time.{now, instant_text}
+import sysl.encoding.json.{to_json}
+import sh.sysl.emit.driver.{cmit_main}
+
+// The measuring (D199): each program compiled in every build, timed by the CPU time the kernel
+// accounts to the child (`wait_usage`); each object's `__text` read by `size -m`; each executable
+// linked by clang and run; and the failures collected rather than stopping the run, so one broken
+// program does not hide the rest.
+
+// How long any one child may take, in milliseconds, before it is stopped and counted a failure.
+private val child_timeout = 600000
+
+// The CPU microseconds of a child started from `program` with `args`, its standard output to
+// `out_path` (none: inherited), or why it failed, the child named `label`.
+private timed(program: string, args: []const string, out_path: Option[string], label: string) -> Result[long, string]
+    val started = out_path match
+        Some(p) -> spawn(program, args, timeout = child_timeout, stdout = ToPath(p))
+        None -> spawn(program, args, timeout = child_timeout)
+
+    val child = started match
+        Ok(c) -> c
+        Err(e) -> return Err(s"cannot start ${label}: ${e}")
+
+    child.wait_usage() match
+        Ok((st, u)) -> if st.ok() then Ok(u.cpu().us) else Err(s"${label} ${st}")
+        Err(e) -> Err(s"${label}: ${e}")
+end timed
+
+// The CPU microseconds of `cmit_main(args)` run in a child of this process, or why it failed. A child
+// rather than a call: the compile starts from the state a `cmit` run starts from, and its time is the
+// kernel's account of that process alone.
+private timed_cmit(args: []const string) -> Result[long, string]
+    flush()
+
+    fork() match
+        Ok(InChild) -> exit_now(cmit_main(args))
+        Ok(InParent(child)) -> child.wait_usage() match
+            Ok((st, u)) -> if st.ok() then Ok(u.cpu().us) else Err(s"cmit ${st}")
+            Err(e) -> Err(s"cmit: ${e}")
+        Err(e) -> Err(s"cannot fork for cmit: ${e}")
+end timed_cmit
+
+// Build `b` of `src` compiled to `obj`: its CPU microseconds, or why it failed.
+private compile_once(b: Build, src: string, obj: string) -> Result[long, string]
+    val (program, args) = compile_command(b, src, obj)
+
+    if program == "cmit" then timed_cmit(args.view()) else timed(program, args.view(), None, program)
+end compile_once
+
+// `program` with `args` run to the end: its standard output, or its status and what it said.
+private tool(program: string, args: []const string) -> Result[string, string] = capture(program, args, stderr = true, timeout = child_timeout) match
+    Ok(out) ->
+        if out.status.ok() then
+            Ok(out.text)
+        else
+            val err = out.err match
+                Some(e) -> e.trim_end()
+                None -> ""
+
+            Err(s"${program} ${out.status}: ${err}")
+    Err(e) -> Err(s"cannot start ${program}: ${e}")
+
+// One build of program `name`, its source `src`, its files beginning `stem`: compiled `warmup + runs`
+// times, measured, and, if the build runs, linked and run as many times. A failure is pushed onto
+// `failures` and ends the build's measuring there.
+private measure_build(o: Options, b: Build, name: string, src: string, stem: string, failures: *Buf[string]) -> Measured
+    var m = Measured(build_name(b), None, None, None, None)
+    val obj = stem + ".o"
+    val exe = stem + ".exe"
+    val out = stem + ".out"
+    var times: Buf[long] = buf()
+
+    for i in 0..<o.warmup + o.runs
+        compile_once(b, src, obj) match
+            Ok(us) -> if i >= o.warmup then times.push(us)
+            Err(e) ->
+                failures.push(s"${name}: ${m.build}: the compile failed: ${e}")
+                return m
+
+    m.compile_us = median(times.view())
+
+    tool("size", ["-m", obj]) match
+        Ok(t) -> text_size(t) match
+            Ok(n) -> m.text_bytes = Some(n)
+            Err(e) -> failures.push(s"${name}: ${m.build}: ${e}")
+        Err(e) -> failures.push(s"${name}: ${m.build}: ${e}")
+
+    if !build_runs(b) then return m
+
+    tool("clang", ["-arch", "arm64", "-o", exe, obj]) match
+        Ok(_) -> ()
+        Err(e) ->
+            failures.push(s"${name}: ${m.build}: the link failed: ${e}")
+            return m
+
+    var args: Buf[string] = buf()
+
+    o.arg match
+        Some(a) -> args.push(a)
+        None -> ()
+
+    times.clear()
+
+    for i in 0..<o.warmup + o.runs
+        val us = timed(exe, args.view(), Some(out), "the program") match
+            Ok(t) -> t
+            Err(e) ->
+                failures.push(s"${name}: ${m.build}: the run failed: ${e}")
+                return m
+
+        val text = read_text(out).unwrap()
+
+        m.output match
+            Some(first) ->
+                if text != first then
+                    failures.push(s"${name}: ${m.build}: run ${i + 1} printed '${text.trim_end()}', but run 1 printed '${first.trim_end()}'")
+                    return m
+            None -> m.output = Some(text)
+
+        if i >= o.warmup then times.push(us)
+
+    m.run_us = median(times.view())
+    m
+end measure_build
+
+// Every build of program `name` in `dir`, its files in `work`; the failures pushed onto `failures`:
+// each build's own, an EMIT object that `--no-verify` changes, and every output that differs.
+measure_program(o: Options, dir: string, name: string, work: string, failures: *Buf[string]) -> ProgramResult
+    val src = dir + "/" + name + ".c"
+    var ms: Buf[Measured] = buf()
+
+    for b in builds()
+        ms.push(measure_build(o, b, name, src, work + "/" + name + "." + build_file(b), failures))
+
+    val checked = work + "/" + name + "." + build_file(Emit) + ".o"
+    val unchecked = work + "/" + name + "." + build_file(EmitNoVerify) + ".o"
+
+    if ms[0].compile_us.is_some() && ms[1].compile_us.is_some() then
+        verify_failure(name, read_bytes(checked).unwrap(), read_bytes(unchecked).unwrap()) match
+            Some(f) -> failures.push(f)
+            None -> ()
+
+    for f in output_failures(name, ms.view())
+        failures.push(f)
+
+    ProgramResult(name, ms)
+end measure_program
+
+// The programs among a directory's `entries`: each `.c` file's name without `.c`, sorted, since a
+// directory lists its names in no order.
+c_programs(entries: []const string) -> Buf[string]
+    var names: Buf[string] = buf()
+
+    for e in entries
+        if e.ends_with(".c") && e.len > 2 then names.push(e[0..<e.len - 2])
+
+    sort(names.view_mut())
+    names
+end c_programs
+
+// The names of the programs of `dir` (its `.c` files, without `.c`), in order; only those of `only`
+// when it names any, each of which must be there.
+program_names(dir: string, only: []const string) -> Result[Buf[string], string]
+    if !is_dir(dir) then return Err(s"'${dir}' is not a directory of C programs")
+
+    val names = c_programs(entries(dir).unwrap().view())
+
+    if only.len == 0 then return Ok(names)
+
+    var chosen: Buf[string] = buf()
+
+    for want in only
+        var found = false
+
+        for n in names
+            if n == want then found = true
+
+        if !found then return Err(s"no program '${want}' in '${dir}'")
+
+        chosen.push(want)
+
+    Ok(chosen)
+end program_names
+
+// The machine, as `sysctl` names its model and its processor.
+private machine() -> string
+    val model = tool("sysctl", ["-n", "hw.model"]).unwrap_or("unknown model").trim()
+    val chip = tool("sysctl", ["-n", "machdep.cpu.brand_string"]).unwrap_or("unknown processor").trim()
+
+    s"${model}, ${chip}"
+end machine
+
+// A benchmark run as `o` asks, each program's progress on standard error; or why it could not start.
+run_bench(o: Options) -> Result[Report, string]
+    val names = program_names(o.programs, o.only.view())?
+    val work = temp_dir("emit-bench-").unwrap()
+    var programs: Buf[ProgramResult] = buf()
+    var failures: Buf[string] = buf()
+
+    for n in names
+        eprintln(s"emit-bench: ${n}")
+        programs.push(measure_program(o, o.programs, n, work, &failures))
+
+    remove_dir_all(work).unwrap()
+    Ok(Report(machine(), instant_text(now()), o.runs, o.warmup, o.arg, programs, failures))
+end run_bench
+
+// What `emit-bench` does with `args`, the program's name not among them: the report on standard
+// output, and the exit status — 0, 1 when anything failed, 2 for a refusal.
+bench_main(args: []string) -> int
+    val o = parse_options(args) match
+        Ok(v) -> v
+        Err(e) ->
+            eprints(s"emit-bench: error: ${e}\n")
+            return 2
+
+    if o.help then
+        prints(help_text)
+        return 0
+
+    val r = run_bench(o) match
+        Ok(v) -> v
+        Err(e) ->
+            eprints(s"emit-bench: error: ${e}\n")
+            return 2
+
+    prints(render(r))
+
+    o.json match
+        Some(p) -> write_text(p, to_json(r).unwrap() + "\n").unwrap()
+        None -> ()
+
+    if r.failures.len() > 0 then
+        eprints(s"emit-bench: FAILED: ${r.failures.len()} failure(s)\n")
+
+        for f in r.failures
+            eprints(s"  ${f}\n")
+
+    exit_status(r)
+end bench_main
+
+// The status a run with report `r` exits with: 0, or 1 when anything failed.
+exit_status(r: Report) -> int = if r.failures.len() == 0 then 0 else 1

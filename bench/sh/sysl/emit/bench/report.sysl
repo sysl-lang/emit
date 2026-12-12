@@ -1,0 +1,252 @@
+module sh.sysl.emit.bench
+
+import sysl.buf.{Buf, buf}
+import sysl.codec.{Codec}
+import sysl.slices.{sort}
+import sysl.text.{parse_long, str_builder}
+import sysl.math.Float
+
+// What a benchmark run found, and the text it is shown as (D199, D200): the results as data, the
+// statistics over them, the checks of one program's outputs against each other, and the Markdown
+// tables. Nothing here starts a process, so every line of it is tested with exact values.
+
+// One way of compiling a program.
+enum Build derives Eq
+    // cmit, EMIT's checkers on (D195).
+    Emit
+    // cmit with `--no-verify`: compiled and measured, never run; its object must be EMIT's own.
+    EmitNoVerify
+    // clang at `-O<level>`.
+    Clang(level: int)
+end Build
+
+// The builds, in the order they are measured and shown.
+builds() -> Buf[Build]
+    var b: Buf[Build] = buf()
+
+    b.push(Emit)
+    b.push(EmitNoVerify)
+    b.push(Clang(0))
+    b.push(Clang(1))
+    b.push(Clang(2))
+    b
+end builds
+
+// The build's name, as the tables and the failures show it.
+build_name(b: Build) -> string = b match
+    Emit -> "emit"
+    EmitNoVerify -> "emit --no-verify"
+    Clang(l) -> s"clang -O${l}"
+
+// The build's part of a file name: `emit`, `emit-nv`, `O0`.
+build_file(b: Build) -> string = b match
+    Emit -> "emit"
+    EmitNoVerify -> "emit-nv"
+    Clang(l) -> s"O${l}"
+
+// Whether the build's executable is linked and run.
+build_runs(b: Build) -> bool = b != EmitNoVerify
+
+// The build every other build's output is held to.
+val reference_build = "clang -O0"
+
+// The command that compiles `src` to the object `obj` in build `b`: the program, then its arguments.
+// `cmit` is not started as a program but run as `cmit_main` in a child of the harness (D199).
+compile_command(b: Build, src: string, obj: string) -> (string, Buf[string])
+    var a: Buf[string] = buf()
+
+    b match
+        Emit -> ()
+        EmitNoVerify -> a.push("--no-verify")
+        Clang(l) ->
+            a.extend(["-arch", "arm64", s"-O${l}", "-w"])
+
+    a.extend(["-c", src, "-o", obj])
+    (if b == Emit || b == EmitNoVerify then "cmit" else "clang", a)
+end compile_command
+
+// What one build of one program measured. Times are microseconds of CPU, user and system, of the
+// child; each is the median of the timed repetitions. A measure the build never reached is none.
+struct Measured derives Codec, Eq
+    build: string
+    compile_us: Option[long]
+    text_bytes: Option[long]
+    run_us: Option[long]
+    // What the first timed run printed.
+    output: Option[string]
+end Measured
+
+// One program's builds, in `builds()` order.
+struct ProgramResult derives Codec, Eq
+    program: string
+    builds: Buf[Measured]
+
+// A whole run: where and how it was measured, every program, and every failure found.
+struct Report derives Codec, Eq
+    machine: string
+    date: string
+    runs: int
+    warmup: int
+    arg: Option[string]
+    programs: Buf[ProgramResult]
+    failures: Buf[string]
+end Report
+
+// The measure of build `name` in `p`, or none when `p` has no such build.
+measured(p: ProgramResult, name: string) -> Option[Measured]
+    for m in p.builds
+        if m.build == name then return Some(m)
+
+    None
+end measured
+
+// The median of `xs`: the middle value of an odd count, the mean of the middle two of an even count
+// rounded down (taken as the lower plus half the gap, so two of the largest do not overflow), and
+// none of none.
+median(xs: []const long) -> Option[long]
+    if xs.len == 0 then return None
+
+    var s: Buf[long] = buf()
+
+    s.extend(xs)
+    sort(s.view_mut())
+
+    val m = s.len() / 2
+
+    if s.len() % 2 == 1 then Some(s[m]) else Some(s[m - 1] + (s[m] - s[m - 1]) / 2)
+end median
+
+// The failure of program `name` when `--no-verify` changed EMIT's object: the checkers must only
+// check (D195), so the two objects are the same bytes.
+verify_failure(name: string, checked: []const u8, unchecked: []const u8) -> Option[string] =
+    if checked == unchecked then None else Some(s"${name}: emit --no-verify wrote a different object from emit")
+
+// The size of the `__TEXT,__text` section in `size -m`'s report on one object, or why it has none.
+text_size(report: string) -> Result[long, string]
+    val key = "Section (__TEXT, __text):"
+
+    for line in report.lines()
+        val l = line.trim()
+
+        if l.starts_with(key) then
+            return parse_long(l[key.len..].trim()) match
+                Ok(n) -> Ok(n)
+                Err(_) -> Err(s"size's __text line '${l}' does not end in a byte count")
+
+    Err("size's report has no __TEXT,__text section")
+end text_size
+
+// The failures among one program's outputs: every build that ran and printed something other than
+// the reference build printed. Without a reference output, the first build that printed is the
+// reference.
+output_failures(program: string, ms: []const Measured) -> Buf[string]
+    var refs: Option[Measured] = None
+
+    for m in ms
+        if m.build == reference_build && m.output.is_some() then refs = Some(m)
+
+    if refs.is_none() then
+        for m in ms
+            if refs.is_none() && m.output.is_some() then refs = Some(m)
+
+    var out: Buf[string] = buf()
+
+    refs match
+        None -> ()
+        Some(r) ->
+            val want = r.output.unwrap()
+
+            for m in ms
+                m.output match
+                    Some(got) ->
+                        if got != want then
+                            out.push(s"${program}: ${m.build} printed '${got.trim_end()}', but ${r.build} printed '${want.trim_end()}'")
+                    None -> ()
+    out
+end output_failures
+
+// Microseconds as milliseconds to a tenth, rounded half up: `1234567` is `1234.6`.
+ms_text(us: long) -> string
+    val tenths = (us + 50) / 100
+
+    s"${tenths / 10}.${tenths % 10}"
+
+// `a / b` to two places, or none where either is missing or `b` is zero.
+ratio(a: Option[long], b: Option[long]) -> Option[real]
+    if a.is_none() || b.is_none() || b.unwrap() == 0 then return None
+
+    Some(real(a.unwrap()) / real(b.unwrap()))
+end ratio
+
+// A ratio to two places, `-` for none.
+ratio_text(r: Option[real]) -> string = r match
+    Some(x) -> f"$x%.2f"
+    None -> "-"
+
+// The geometric mean of the ratios that are there, or none when none is: the summary of a column of
+// ratios, where an arithmetic mean would let one large ratio outweigh the rest.
+geomean(rs: []const Option[real]) -> Option[real]
+    var sum = 0.0
+    var n = 0
+
+    for r in rs
+        r match
+            Some(x) ->
+                if x > 0.0 then
+                    sum += x.ln()
+                    n += 1
+            None -> ()
+
+    if n == 0 then None else Some((sum / real(n)).exp())
+end geomean
+
+// A Markdown table: `header` over `rows`, every column padded to its widest cell (three at least), the
+// columns `right` marks aligned right and the rest left. Each row must have one cell for each column.
+markdown_table(header: []const string, right: []const bool, rows: []const Buf[string]) -> Result[string, string]
+    if right.len != header.len then return Err(s"the table has ${header.len} columns, but ${right.len} alignments")
+
+    var widths: Buf[usize] = buf()
+
+    for h in header
+        widths.push(if h.len > 3 then h.len else 3)
+
+    for i in 0..<rows.len
+        if rows[i].len() != header.len then
+            return Err(s"row ${i + 1} has ${rows[i].len()} cells, but the table has ${header.len} columns")
+
+        for c in 0..<header.len
+            if rows[i][c].len > widths[c] then widths[c] = rows[i][c].len
+
+    var out = str_builder()
+
+    out.push(table_line(header, right, widths.view()))
+
+    var rule: Buf[string] = buf()
+
+    for c in 0..<header.len
+        val dashes = "-".repeat(widths[c] + 1)
+
+        rule.push(if right[c] then dashes + ":" else ":" + dashes)
+
+    out.push("|" + rule.join("|") + "|\n")
+
+    for r in rows
+        out.push(table_line(r.view(), right, widths.view()))
+
+    Ok(out.finish())
+end markdown_table
+
+// One row of a table: each cell padded to its column's width on the side its alignment says.
+private table_line(cells: []const string, right: []const bool, widths: []const usize) -> string
+    var out = str_builder()
+
+    out.push("|")
+
+    for c in 0..<cells.len
+        val pad = " ".repeat(widths[c] - cells[c].len)
+
+        out.push(if right[c] then s" ${pad}${cells[c]} |" else s" ${cells[c]}${pad} |")
+
+    out.push("\n")
+    out.finish()
+end table_line
