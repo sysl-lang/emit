@@ -2929,3 +2929,21 @@ names too* — refused: `stem(".c")` is `.c` by the dotfile rule, where clang na
 the driver keeps its own two-line `with_ext`, which follows clang.
 **Why:** path surgery is general machinery, and the library's answers are the file system's. Each
 moved edge has a test in `tests_pp.sysl`.
+
+## D210. cmit lowers an old-style definition as clang does: promoted parameters, `_Bool` by truncation, extra and missing arguments accepted
+*2026-12-11 · `cmit/lower_stmt.sysl`, `cmit/lower_expr.sysl` · Decided (Claude, 2026-12-11, D210)*
+
+**Decision:** an old-style definition's IR function takes each parameter as its promotion (the type
+the checker already gives the function); on entry each is converted to the declared type into its
+slot, an integer by `conv`, a `_Bool` by keeping the low bit (`trunc` to one bit), so `bo(2)` is
+false. A call whose callee's type lists parameters without a prototype converts each argument to that
+promotion as by assignment; arguments past the list are default-promoted. A call with a different
+argument count from the definition's is accepted with the checker's warning and lowered as written
+(C leaves it undefined, §6.5.2.2p6; clang does the same).
+**Alternatives:** *Convert a `_Bool` as §6.3.1.2 does (nonzero is 1)* — the C-conformant reading of
+"converted on entry", but it disagrees with every clang-built program the tests were captured from;
+a program relying on either is relying on undefined behaviour at the call's other side. *Refuse a
+count mismatch* — stricter than the compiler cmit is held against, and the checker already warns.
+**Why:** the oracle for cmit is clang's observable behaviour, and the test values come from it.
+
+
