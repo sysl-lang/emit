@@ -3,7 +3,7 @@ module sh.sysl.emit.a64
 import sysl.buf.{Buf, buf}
 import sysl.math.max
 import sh.sysl.emit.ir.{Module, SigId, TypeId, LayoutId, PAttr, PaNone, PaSext, PaZext, PaSextFrom, PaZextFrom, PaByval, PaSret, TInt, TPtr,
-    TFloat, TVec, F32, F64, LElem, LeType, LeLayout, ShStruct, ShArray, type_text}
+    TFloat, TVec, F32, F64, FloatFormat, LElem, LeType, LeLayout, ShStruct, ShArray, type_text}
 
 // Darwin's calling convention for `cc c` (`docs/aarch64.md § The calling convention`, D40), as the one
 // classifier `docs/mir.md § The MIR data model` asks for: a signature's **boundary** says where each
@@ -19,17 +19,22 @@ import sh.sysl.emit.ir.{Module, SigId, TypeId, LayoutId, PAttr, PaNone, PaSext, 
 //   and alignment** (Darwin: a `char` takes one byte, not eight);
 // - floats go in `v0`–`v7` in order, counted apart from the integers, then on the stack the same way
 //   (Darwin: an `f32` takes four bytes at four-byte alignment);
-// - a `byval` struct of 16 bytes or fewer goes in as many `x` registers as its eightbytes; if too few
-//   are left it goes on the stack whole, 8-aligned, and **closes the bank**, so no later integer takes
-//   a register; a larger one is copied by the caller and passed by its address;
-// - an `sret` struct of 16 bytes or fewer comes back in `x0`/`x1`; a larger one is written through the
+// - a `byval` struct that is a **homogeneous floating aggregate** (`hfa`: one to four `f32`s, or one to
+//   four `f64`s, and nothing else) goes a member to a `v` register; if too few are left it goes on the
+//   stack whole, at its own size and alignment (Darwin), and **closes the bank**, so no later float
+//   takes a register;
+// - any other `byval` struct of 16 bytes or fewer, one mixing floats with integers included, goes in as
+//   many `x` registers as its eightbytes; if too few are left it goes on the stack whole, 8-aligned,
+//   and closes its bank the same way; a larger one is copied by the caller and passed by its address;
+// - an `sret` struct that is a homogeneous floating aggregate comes back a member to a register in
+//   `v0`–`v3`; any other of 16 bytes or fewer in `x0`/`x1`; a larger one is written through the
 //   address the caller passes in `x8`;
 // - every **variadic** argument goes on the stack (Darwin), floats included, in a slot of at least 8
 //   bytes;
 // - results come back in `x0`, `x1`, … and `v0`, `v1`, …, each file counted apart, up to eight in all.
 //
-// A struct holding floating point is a homogeneous aggregate, which travels in `v` registers, or a
-// mixed one; neither is placed yet, so it is refused.
+// A struct holding a vector or a float of another format (`f16`, `f128`) is refused by name: its
+// members would travel in registers no value of that type is placed in yet.
 
 // How one parameter travels.
 enum Pass derives Eq
@@ -44,8 +49,13 @@ enum Pass derives Eq
     // A `byval` struct over 16 bytes: the address of the caller's copy, in a register or on the stack.
     PsRefReg(r: PReg)
     PsRefStack(off: u32)
+    // A `byval` homogeneous floating aggregate: its members, `bytes` bytes each, in the registers `regs`.
+    PsHfa(regs: Buf[PReg], bytes: u32)
     // The `sret` destination of a struct of `size` ≤ 16 bytes, which comes back in `x0` (and `x1`).
     PsSretRegs(size: u64)
+    // The `sret` destination of a homogeneous floating aggregate of `n` members, `bytes` bytes each,
+    // which comes back in `v0`, `v1`, … .
+    PsSretHfa(n: u32, bytes: u32)
     // The `sret` destination of a larger struct, passed in `x8`.
     PsSretPtr
 
@@ -63,18 +73,78 @@ struct Boundary
 
 private align_up(x: u32, a: u32) -> u32 = (x + a - 1) / a * a
 
-// Whether layout `l` holds a float or a vector anywhere.
-private has_float(m: &Module, l: LayoutId) -> bool = m.layout_at(l).shape match
-    ShStruct(fs) ->
-        for f in fs
-            if elem_float(m, f.elem) then return true
+// The scalar elements of a layout, nested structs and arrays opened (AAPCS64 § 5.9.5): the one float
+// type every element so far has, the distinct offsets they start at (a union-shaped layout's
+// overlapping fields count once), whether anything else was met, and the first type the convention
+// places in no register yet.
+private struct Flat
+    base: Option[FloatFormat]
+    offs: Buf[u64]
+    mixed: bool
+    unplaced: Option[TypeId]
 
-        false
-    ShArray(_, e) -> elem_float(m, e)
+    elem(*self, m: &Module, e: LElem, at: u64) -> unit
+        val t = e match
+            LeType(t) -> t
+            LeLayout(l) -> return self.layout(m, l, at)
 
-private elem_float(m: &Module, e: LElem) -> bool = e match
-    LeType(t) -> m.type_at(t) is TFloat(_) || m.type_at(t) is TVec(_, _)
-    LeLayout(l) -> has_float(m, l)
+        m.type_at(t) match
+            TFloat(f) ->
+                if f != F32 && f != F64
+                    if self.unplaced.is_none() then self.unplaced = Some(t)
+                else
+                    self.base match
+                        Some(b) -> if b != f then self.mixed = true
+                        None -> self.base = Some(f)
+
+                    if !self.offs.contains(at) then self.offs.push(at)
+            TVec(_, _) -> if self.unplaced.is_none() then self.unplaced = Some(t)
+            _ -> self.mixed = true
+    end elem
+
+    layout(*self, m: &Module, l: LayoutId, at: u64) -> unit
+        m.layout_at(l).shape match
+            ShStruct(fs) ->
+                for f in fs
+                    self.elem(m, f.elem, at + f.offset)
+            ShArray(n, e) ->
+                val step = m.elem_size(e)
+
+                // An array of more than four elements that take room cannot be homogeneous, and one of
+                // elements that take none adds nothing however long it is: five steps tell either.
+                for k in 0..<(if n < 5 then n else 5)
+                    self.elem(m, e, at + k * step)
+    end layout
+end Flat
+
+private flat(m: &Module, l: LayoutId) -> Flat
+    var f = Flat(None, buf(), false, None)
+
+    f.layout(m, l, 0)
+    f
+
+// Whether layout `l` is a homogeneous floating aggregate: its members' count (1 to 4) and the bytes of
+// each (4 for `f32`, 8 for `f64`). Every scalar element is the one float type, and the members tile
+// the layout with no padding; an empty struct among them is no element (checked against clang:
+// `struct { struct {} e; float a, b; }` travels in `s0`, `s1`).
+hfa(m: &Module, l: LayoutId) -> Option[(u32, u32)]
+    val f = flat(m, l)
+
+    if f.mixed || f.unplaced.is_some() then return None
+
+    val bytes: u32 = f.base match
+        Some(b) -> if b == F32 then 4 else 8
+        None -> return None
+    val n = f.offs.len()
+
+    if n > 4 || u64(n) * u64(bytes) != m.layout_at(l).size then return None
+
+    Some((u32(n), bytes))
+
+// Why a struct of layout `l` cannot cross the boundary, after `does` (`passes`, `returns`), or "".
+private unplaced(m: &Module, l: LayoutId, does: string) -> string = flat(m, l).unplaced match
+    Some(t) -> s"${does} `%${m.layout_at(l).name}` by value, and a struct holding `${type_text(m, t)}` is not placed"
+    None -> ""
 
 // The bytes a value of type `t` with attribute `a` takes on the stack: its C size.
 private natural(m: &Module, t: TypeId, a: PAttr) -> Result[u32, string]
@@ -135,7 +205,26 @@ private struct Classifier
     byval(*self, l: LayoutId) -> Result[Pass, string]
         val lay = self.m.layout_at(l)
 
-        if has_float(self.m, l) then return Err(s"passes `%${lay.name}` by value, and a struct holding floating point is not selected yet")
+        val why = unplaced(self.m, l, "passes")
+
+        if why != "" then return Err(why)
+
+        hfa(self.m, l) match
+            Some((n, bytes)) ->
+                if self.nsrn + n <= 8
+                    var regs: Buf[PReg] = buf()
+
+                    for _ in 0..<n
+                        regs.push(self.next_freg().unwrap())
+
+                    return Ok(PsHfa(regs, bytes))
+
+                // Too few registers: the aggregate goes on the stack whole, at its own size and
+                // alignment, and the bank closes behind it.
+                self.nsrn = 8
+
+                return Ok(PsStackCopy(self.stack(u32(lay.size), lay.align), lay.size))
+            None -> ()
 
         if lay.size > 16
             return Ok(self.next_reg() match
@@ -171,15 +260,23 @@ classify(m: &Module, s: SigId, extra: []const TypeId) -> Result[Boundary, string
         val p = sig.attr(k) match
             PaSret(l) ->
                 val lay = m.layout_at(l)
+                val why = unplaced(m, l, "returns")
 
-                if has_float(m, l) then return Err(s"returns `%${lay.name}`, and a struct holding floating point is not selected yet")
+                if why != "" then return Err(why)
 
-                if lay.size <= 16
-                    for j in 0..<(lay.size + 7) / 8
-                        results.push(PReg(j))
+                hfa(m, l) match
+                    Some((n, bytes)) ->
+                        for j in 0..<n
+                            results.push(V0 + PReg(j))
 
-                    PsSretRegs(lay.size)
-                else PsSretPtr
+                        PsSretHfa(n, bytes)
+                    None ->
+                        if lay.size <= 16
+                            for j in 0..<(lay.size + 7) / 8
+                                results.push(PReg(j))
+
+                            PsSretRegs(lay.size)
+                        else PsSretPtr
             PaByval(l) -> c.byval(l)?
             a -> c.value(t, a)?
 

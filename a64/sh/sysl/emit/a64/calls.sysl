@@ -36,6 +36,10 @@ pieces(n: u64) -> Buf[(u64, u32)]
 
 private align8(n: u64) -> u64 = (n + 7) / 8 * 8
 
+// How a member of a homogeneous floating aggregate, `bytes` wide, is loaded and stored, the width of the
+// load, and the class of the register that holds it.
+private member(bytes: u32) -> (Access, Sz, RegClass) = if bytes == 4 then (AcFS, SzW, RcFpr32) else (AcFD, SzX, RcFpr64)
+
 // The load of a stack parameter of `bytes` bytes into a register of size `sz`. Darwin's caller stores only
 // the C width (`docs/aarch64.md § The calling convention`), so a `sext from` parameter narrower than its
 // register is sign-extended by the load (`ldrsb`, `ldrsh`, `ldrsw`); any other is zero-extended.
@@ -131,6 +135,9 @@ impl Selector
                 PsSplit(rs, _) ->
                     for r in rs
                         got.push(self.emit1(MArg(r), [], RcGpr64))
+                PsHfa(rs, bytes) ->
+                    for r in rs
+                        got.push(self.emit1(MArg(r), [], member(bytes).2))
                 PsRefReg(r) -> got.push(self.emit1(MArg(r), [], RcGpr64))
                 PsSretPtr -> got.push(self.emit1(MArg(X8), [], RcGpr64))
                 _ -> ()
@@ -158,11 +165,25 @@ impl Selector
                         self.emit0(MStr(AcX, AmFrame(FrSlot(s), i64(8 * j))), [got[j]])
 
                     self.emit1(MFrameAddr(FrSlot(s), 0), [], RcGpr64)
+                PsHfa(_, bytes) ->
+                    val got = regs[usize(k)]
+                    val s = self.f.slot("byval", u64(bytes) * u64(got.len()), bytes)
+
+                    for j in 0..<got.len()
+                        self.emit0(MStr(member(bytes).0, AmFrame(FrSlot(s), i64(bytes) * i64(j))), [got[j]])
+
+                    self.emit1(MFrameAddr(FrSlot(s), 0), [], RcGpr64)
                 PsSretRegs(size) ->
                     val s = self.f.slot("sret", align8(size), 8)
 
                     self.sret_slot = Some(s)
                     self.sret_size = size
+                    self.emit1(MFrameAddr(FrSlot(s), 0), [], RcGpr64)
+                PsSretHfa(n, bytes) ->
+                    val s = self.f.slot("sret", u64(n) * u64(bytes), bytes)
+
+                    self.sret_slot = Some(s)
+                    self.sret_size = u64(n) * u64(bytes)
                     self.emit1(MFrameAddr(FrSlot(s), 0), [], RcGpr64)
 
             self.bind(p, r)
@@ -171,16 +192,22 @@ impl Selector
     end prologue
 
     // `ret`, its values in the registers the boundary names; an `sret` struct built in the slot comes
-    // back an eightbyte a register.
+    // back an eightbyte a register, a homogeneous floating aggregate a member a register.
     ret(*self, i: InstId) -> string
         var vals: Buf[ValueId] = buf()
 
         self.sret_slot match
-            Some(s) ->
-                for j in 0..<(self.sret_size + 7) / 8
-                    val n = if self.sret_size - 8 * j >= 8 then 8 else u32(self.sret_size - 8 * j)
+            Some(s) -> self.own.params[0] match
+                PsSretHfa(n, bytes) ->
+                    val (acc, sz, cls) = member(bytes)
 
-                    vals.push(self.load_bytes(BFrame(FrSlot(s), 0), i64(8 * j), n))
+                    for j in 0..<n
+                        vals.push(self.emit1(MLdr(acc, sz, AmFrame(FrSlot(s), i64(bytes) * i64(j))), [], cls))
+                _ ->
+                    for j in 0..<(self.sret_size + 7) / 8
+                        val n = if self.sret_size - 8 * j >= 8 then 8 else u32(self.sret_size - 8 * j)
+
+                        vals.push(self.load_bytes(BFrame(FrSlot(s), 0), i64(8 * j), n))
             None -> vals = self.regs(self.src.args(i))
 
         self.emit0(MRet(self.own.results), vals.view())
@@ -208,6 +235,9 @@ impl Selector
         var stores: Buf[(ValueId, u32, u32)] = buf()
         var dst: Option[ValueId] = None
         var dst_size: u64 = 0
+        // The bytes of each member an `sret` aggregate comes back in: 8 for eightbytes in `x0`/`x1`, a
+        // float's size for a homogeneous floating aggregate in `v0`, `v1`, … .
+        var dst_float: u32 = 0
 
         if callee == CeReg then ops.push(self.reg(self.arg(i, 0)))
 
@@ -233,6 +263,15 @@ impl Selector
 
                         ops.push(self.load_bytes(BReg(p), i64(8 * j), if left >= 8 then 8 else u32(left)))
                         regs.push(rs[j])
+                PsHfa(rs, bytes) ->
+                    val p = self.reg(v)
+                    val (acc, sz, cls) = member(bytes)
+
+                    for j in 0..<rs.len()
+                        val (mode, at) = self.at(BReg(p), i64(bytes) * i64(j))
+
+                        ops.push(self.emit1(MLdr(acc, sz, mode), at.view(), cls))
+                        regs.push(rs[j])
                 PsStackCopy(off, size) -> self.move_bytes(BFrame(FrOut, i64(off)), BReg(self.reg(v)), size)
                 PsRefReg(r) ->
                     ops.push(self.copy_out(i, first + u32(k)))
@@ -241,6 +280,10 @@ impl Selector
                 PsSretRegs(size) ->
                     dst = Some(self.reg(v))
                     dst_size = size
+                PsSretHfa(n, bytes) ->
+                    dst = Some(self.reg(v))
+                    dst_size = u64(n) * u64(bytes)
+                    dst_float = bytes
                 PsSretPtr ->
                     ops.push(self.reg(v))
                     regs.push(X8)
@@ -255,7 +298,7 @@ impl Selector
 
         if dst.is_some()
             for _ in b.results
-                classes.push(RcGpr64)
+                classes.push(if dst_float == 0 then RcGpr64 else member(dst_float).2)
         else
             for k in 0..<n.nresults
                 classes.push(self.rc(self.rty(i, k)))
@@ -265,9 +308,19 @@ impl Selector
         dst match
             Some(d) ->
                 for k in 0..<b.results.len()
-                    val left = dst_size - u64(8 * k)
+                    val x = self.f.inst_at(j).result(u32(k))
 
-                    self.store_bytes(self.f.inst_at(j).result(u32(k)), BReg(d), i64(8 * k), if left >= 8 then 8 else u32(left))
+                    if dst_float != 0
+                        val (mode, at) = self.at(BReg(d), i64(dst_float) * i64(k))
+                        var all: Buf[ValueId] = buf()
+
+                        all.push(x)
+                        all.extend(at.view())
+                        self.emit0(MStr(member(dst_float).0, mode), all.view())
+                    else
+                        val left = dst_size - u64(8 * k)
+
+                        self.store_bytes(x, BReg(d), i64(8 * k), if left >= 8 then 8 else u32(left))
             None ->
                 for k in 0..<n.nresults
                     self.bind_result(i, k, self.f.inst_at(j).result(k))
