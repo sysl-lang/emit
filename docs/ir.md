@@ -393,9 +393,24 @@ change only the sign bit.
 NaN may result; the non-arithmetic operations keep it. **Decided (Claude, 2026-12-10, D2):** the
 2019 minimum and maximum operations, with −0 below +0.
 
+`frem` is the truncated remainder, C's `fmod`: its result has the dividend's sign, is smaller in
+magnitude than the divisor, and is exact, so it never rounds. `ftoi` truncates toward zero whatever
+its rounding mode says; a value is in range when its truncation is a value of the integer type (so
+`-0.5` is in range for `ftoi.u`), and NaN and the infinities never are. Out of range, `sat` gives
+the nearest end of the range and 0 for a NaN, `trap` traps, and `poison` gives poison. `itof`
+rounds by its mode, and an integer past the format's largest finite value gives an infinity under
+`rne`. The operations that are exact — `fneg`, `fabs`, `frem`, `fext`, the comparisons, and the
+four minimum and maximum operations — do not read their rounding mode.
+
+**Decided (Claude, 2026-12-11, D305):** `frem` is `fmod`. **Decided (Claude, 2026-12-11, D306):**
+`ftoi` truncates, and its range is judged on the truncation.
+
 **Assumptions** may be added: `nnan` and `ninf` (a NaN or infinite operand or result is poison) and
 `nsz` (the sign of a zero result is unspecified). **Permissions** may be added: `reassoc`,
 `contract`, `arcp`, `afn` — these license rewrites and do not change what the interpreter computes.
+An assumption applies to every float operand and to a float result of every float operation, the
+sign operations, comparisons and conversions included; where the result is not a float (`fcmp`,
+`ftoi`) it is poison when an operand breaks the assumption (**Decided (Claude, 2026-12-11, D307)**).
 
 ### Pointers and provenance
 

@@ -1,0 +1,258 @@
+module sh.sysl.emit.interp
+
+import sysl.buf.{Buf, buf}
+import sysl.math.{Float, MulAdd}
+import sh.sysl.emit.ir.*
+
+// What one floating-point operation gives (`docs/ir.md § Floating point`), for `f32` and `f64`. A
+// float is its IEEE bits. The operations that round — `fadd`, `fsub`, `fmul`, `fdiv`, `fsqrt`, `fma`,
+// `ftrunc` — are computed by the host's own arithmetic in the format's precision, rounding to nearest
+// with ties to even, so a result is bit for bit what IEEE 754 names. `itof` and `ftoi` work on the
+// bits, so an integer of any width converts exactly. An arithmetic NaN result is the canonical quiet
+// NaN; `fneg`, `fabs` and `bitcast` change at most the sign bit and keep a payload.
+
+// The sign bit of an `n`-bit format.
+sign_bit(n: u32) -> u64 = u64(1) << u64(n - 1)
+
+// The width of an `n`-bit format's fraction field: one less than its precision.
+frac_bits(n: u32) -> u32 = if n == 32 then 23 else 52
+
+// An `n`-bit format's exponent field, all ones.
+exp_ones(n: u32) -> u64 = if n == 32 then 0xff else 0x7ff
+
+// The canonical quiet NaN of an `n`-bit format: positive, with only the quiet bit set.
+canonical_nan(n: u32) -> u64 = (exp_ones(n) << u64(frac_bits(n))) | (u64(1) << u64(frac_bits(n) - 1))
+
+private exp_field(n: u32, a: u64) -> u64 = (a >> u64(frac_bits(n))) & exp_ones(n)
+
+private frac_field(n: u32, a: u64) -> u64 = a & ((u64(1) << u64(frac_bits(n))) - 1)
+
+// Whether the `n`-bit float `a` is a NaN, quiet or signalling.
+nan_bits(n: u32, a: u64) -> bool = exp_field(n, a) == exp_ones(n) && frac_field(n, a) != 0
+
+// Whether the `n`-bit float `a` is an infinity.
+inf_bits(n: u32, a: u64) -> bool = exp_field(n, a) == exp_ones(n) && frac_field(n, a) == 0
+
+private single(a: u64) -> f32 = f32.from_bits(u32.wrap(a))
+
+// The `n`-bit float `a` as an `f64`, which holds every `f32` exactly and in the same order.
+private wide(n: u32, a: u64) -> f64 = if n == 32 then f64(single(a)) else f64.from_bits(a)
+
+// `r`, or the canonical NaN when `r` is a NaN: what an arithmetic operation gives.
+private quiet(n: u32, r: u64) -> u64 = if nan_bits(n, r) then canonical_nan(n) else r
+
+// Whether `a` breaks an assumption of `env`: a NaN under `nnan`, an infinity under `ninf`.
+private broken(env: FpEnv, n: u32, a: u64) -> bool =
+    (env.flags & FP_NNAN != 0 && nan_bits(n, a)) || (env.flags & FP_NINF != 0 && inf_bits(n, a))
+
+// The `n`-bit float result `r`, or poison when it breaks an assumption of `env`.
+private finish(env: FpEnv, n: u32, r: u64) -> Res = one(if broken(env, n, r) then poison_float(n) else float_val(n, of_u64(n, r)))
+
+private arith32(k: FBin, x: f32, y: f32) -> f32 = k match
+    FbAdd -> x + y
+    FbSub -> x - y
+    FbMul -> x * y
+    FbDiv -> x / y
+    _ -> x.fmod(y)
+
+private arith64(k: FBin, x: f64, y: f64) -> f64 = k match
+    FbAdd -> x + y
+    FbSub -> x - y
+    FbMul -> x * y
+    FbDiv -> x / y
+    _ -> x.fmod(y)
+
+// `fmin`, `fmax`, `fminnum` or `fmaxnum` of `a` and `b`: IEEE 754-2019's `minimum`, `maximum`,
+// `minimumNumber` and `maximumNumber`. A NaN operand makes the first two a NaN, and the other two
+// give the operand that is a number; −0 orders below +0.
+private pick(k: FBin, n: u32, a: u64, b: u64) -> u64
+    val an = nan_bits(n, a)
+    val bn = nan_bits(n, b)
+    val number = k == FbMinNum || k == FbMaxNum
+
+    if an || bn
+        if number && !an then return a
+
+        if number && !bn then return b
+
+        return canonical_nan(n)
+
+    val x = wide(n, a)
+    val y = wide(n, b)
+    val least = k == FbMin || k == FbMinNum
+
+    if x < y then return if least then a else b
+
+    if y < x then return if least then b else a
+
+    if least == (a & sign_bit(n) != 0) then a else b
+end pick
+
+// Predicate `p` of `x` and `y`, of which one is a NaN when `un`.
+private fcmp(p: FPred, x: f64, y: f64, un: bool) -> bool = p match
+    FpOeq -> x == y
+    FpOne -> x < y || x > y
+    FpOlt -> x < y
+    FpOle -> x <= y
+    FpOgt -> x > y
+    FpOge -> x >= y
+    FpOrd -> !un
+    FpUeq -> un || x == y
+    FpUne -> un || x != y
+    FpUlt -> un || x < y
+    FpUle -> un || x <= y
+    FpUgt -> un || x > y
+    FpUge -> un || x >= y
+    FpUno -> un
+
+// `ftoi`: the float `x` truncated toward zero as an `m`-bit integer, signed or not. A NaN, an
+// infinity, or a value whose truncation the integer does not hold is out of range, and `mode` says
+// what that gives: the nearest end of the range and zero for a NaN, a trap, or poison.
+private ftoi(signed: bool, mode: FtoiMode, env: FpEnv, x: IVal, m: u32) -> Res
+    if x.poison then return if mode == FiTrap then RUb(8, "operand 0 is poison") else one(poison_val(m))
+
+    val n = x.bits
+    val a = x.w[0]
+
+    if broken(env, n, a) then return one(poison_val(m))
+
+    val fb = frac_bits(n)
+    val e = exp_field(n, a)
+    val minus = a & sign_bit(n) != 0
+    val nan = nan_bits(n, a)
+    val special = e == exp_ones(n)
+    val mant = if e == 0 then frac_field(n, a) else frac_field(n, a) | (u64(1) << u64(fb))
+    // The value is `mant · 2^exp`, and its integer part `whole · 2^up`.
+    val exp = i32(if e == 0 then 1 else e) - (if n == 32 then 127 else 1023) - i32(fb)
+    val whole = if exp >= 0 then mant else if exp <= -64 then 0 else mant >> u64(-exp)
+    val up: u32 = if exp > 0 then u32(exp) else 0
+
+    if !special && whole == 0 then return one(int_val(m, zeros(m)))
+
+    val len = 64 - whole.leading_zeros() + up
+    val power = whole & (whole - 1) == 0
+    val fits = !special && (if signed then len < m || (minus && power && len == m) else !minus && len <= m)
+
+    if fits
+        val low = of_u64(m, whole)
+        val mag = if up == 0 then low else shl(low, m, up)
+
+        return one(int_val(m, if minus then neg(mag, m) else mag))
+
+    mode match
+        FiTrap -> RTrap("conversion")
+        FiPoison -> one(poison_val(m))
+        FiSat -> one(int_val(m,
+            if nan then zeros(m)
+            else if minus then (if signed then min_signed(m) else zeros(m))
+            else if signed then max_signed(m) else ones(m)))
+end ftoi
+
+// `itof`: the bits of the `to`-bit float nearest the integer `x`, signed or not, ties to even; an
+// integer past the format's largest finite value gives an infinity.
+private itof(signed: bool, x: IVal, to: u32) -> u64
+    val n = x.bits
+    val minus = signed && negative(x.w, n)
+    val mag = if minus then neg(x.w, n) else x.w
+
+    if is_zero(mag) then return 0
+
+    val p = frac_bits(to) + 1
+    val len = n - clz(mag, n)
+    var e = len - 1
+    var top: u64 = 0
+
+    if len <= p
+        top = mag[0] << u64(p - len)
+    else
+        val cut = len - p
+
+        top = lshr(mag, n, cut)[0] & ((u64(1) << u64(p)) - 1)
+
+        if bit(mag, cut - 1) && (ctz(mag, n) < cut - 1 || top & 1 == 1)
+            top += 1
+
+            if top == u64(1) << u64(p)
+                top >>= 1
+                e += 1
+
+    val sign = if minus then sign_bit(to) else 0
+    val emax: u32 = if to == 32 then 127 else 1023
+
+    if e > emax then return sign | (exp_ones(to) << u64(p - 1))
+
+    sign | (u64(e + emax) << u64(p - 1)) | (top & ((u64(1) << u64(p - 1)) - 1))
+end itof
+
+// Whether `op` rounds its result, so that its rounding mode matters: the others are exact.
+private rounds(op: Op) -> bool = op match
+    OpFBin(k, _) -> k == FbAdd || k == FbSub || k == FbMul || k == FbDiv
+    OpFUn(k, _) -> k == FuSqrt
+    OpFma(_) -> true
+    OpFTrunc(_, _) -> true
+    OpIToF(_, _, _) -> true
+    _ -> false
+
+// What float operation `op` over `args` gives; `to` is the width of the type a conversion or a
+// `bitcast` gives. Poison in gives poison out; an operand or a result that breaks `nnan` or `ninf`
+// gives poison; an operation that rounds is run in `rne` and in `dyn` (the interpreter's environment
+// is always the default one) and refused by name in another mode.
+eval_float(op: Op, args: Buf[IVal], to: u32) -> Res
+    val x = args[0]
+    val env = op match
+        OpFBin(_, e) -> e
+        OpFUn(_, e) -> e
+        OpFma(e) -> e
+        OpFCmp(_, e) -> e
+        OpFExt(_, e) -> e
+        OpFTrunc(_, e) -> e
+        OpFToI(_, _, _, e) -> e
+        OpIToF(_, _, e) -> e
+        _ -> fp_default()
+
+    if rounds(op) && env.round != RnNearestEven && env.round != RnDynamic
+        return RNotYet(s"`${op_word(op)}.${round_name(env.round)}` is not interpreted: the interpreter rounds to nearest, ties to even")
+
+    op match
+        OpBitcast(_) -> return one(if x.poison then poison_float(to) else float_val(to, copy_of(x.w)))
+        OpFToI(signed, mode, _, _) -> return ftoi(signed, mode, env, x, to)
+        OpIToF(signed, _, _) -> return if x.poison then one(poison_float(to)) else finish(env, to, itof(signed, x, to))
+        _ -> ()
+
+    val n = x.bits
+
+    for k in 0..<args.len()
+        if args[k].poison || broken(env, n, args[k].w[0])
+            return one(op match
+                OpFCmp(_, _) -> poison_val(1)
+                OpFExt(_, _) -> poison_float(to)
+                OpFTrunc(_, _) -> poison_float(to)
+                _ -> poison_float(n))
+
+    val a = x.w[0]
+
+    op match
+        OpFCmp(p, _) ->
+            val b = args[1].w[0]
+
+            one(bool_val(fcmp(p, wide(n, a), wide(n, b), nan_bits(n, a) || nan_bits(n, b))))
+        OpFUn(k, _) -> k match
+            FuNeg -> finish(env, n, a ^ sign_bit(n))
+            FuAbs -> finish(env, n, a & ~sign_bit(n))
+            FuSqrt -> finish(env, n, quiet(n, if n == 32 then u64(single(a).sqrt().bits()) else f64.from_bits(a).sqrt().bits()))
+        OpFBin(k, _) ->
+            val b = args[1].w[0]
+
+            if k == FbMin || k == FbMax || k == FbMinNum || k == FbMaxNum then finish(env, n, pick(k, n, a, b))
+            else if n == 32 then finish(env, n, quiet(n, u64(arith32(k, single(a), single(b)).bits())))
+            else finish(env, n, quiet(n, arith64(k, f64.from_bits(a), f64.from_bits(b)).bits()))
+        OpFma(_) ->
+            val b = args[1].w[0]
+            val c = args[2].w[0]
+
+            if n == 32 then finish(env, n, quiet(n, u64(single(a).mul_add(single(b), single(c)).bits())))
+            else finish(env, n, quiet(n, f64.from_bits(a).mul_add(f64.from_bits(b), f64.from_bits(c)).bits()))
+        OpFExt(_, _) -> finish(env, to, quiet(to, f64(single(a)).bits()))
+        OpFTrunc(_, _) -> finish(env, to, quiet(to, u64(f32(f64.from_bits(a)).bits())))
+        _ -> RNotYet(s"`${op_name(op)}` is not interpreted yet")
+end eval_float
