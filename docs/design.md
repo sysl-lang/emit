@@ -55,6 +55,9 @@ front end (cmit, later sysl, …)
   shares its skeleton with the IR (What EMIT takes from MLIR, below).
 - **No high-level IR above the IR.** Aggregates stay memory layouts; structured control flow is in
   the IR itself (below), not in a layer of its own.
+- **The optimiser** ([`optimizer.md`](optimizer.md)): an acyclic e-graph over the IR's pure
+  operations on its effect skeleton, with rules that are proved data and selection done as
+  extraction over the same graph (D250, D258).
 
 **Decided (user, 2026-12-06): structured control flow is in the IR from the start.** A function body
 may hold structured regions (`if`, `loop`, `block` with exits) beside plain blocks; a front end that
@@ -156,6 +159,8 @@ target owns its operation type. It is not a variant of one operation enum. The t
 how far the shared frameworks go are D75 and D76 (`mir.md § Overview`).
 
 **Decided (Claude, 2026-12-10, D5):** graph regions arrive with the first e-graph work, not before.
+**Decided (Claude, 2026-12-11, D252):** the e-graph mid-end ([`optimizer.md`](optimizer.md)) holds
+its graph in the session and not in the IR, so the kind stays reserved and unbuilt.
 
 ## Storage
 

@@ -191,7 +191,10 @@ the target's quality measure (the covering superseded by D120). **Decided (Claud
 e-graph extraction over the whole function for now, but a rule's pattern is written over IR
 operations and their descriptors, never over tree-only structure, so the same rules could drive
 extraction later; revisited once the e-graph mid-end exists and tree cuts at multi-use values are
-measured to cost code.
+measured to cost code. **Decided (Claude, 2026-12-11, D258):** that design is
+[`optimizer.md`](optimizer.md) `§ Selection is extraction`: at `-O1` and above, selection is
+extraction over the optimiser's graph with the same rule table, and this section's selector is the
+same matcher reading the IR directly at `-O0`. It supersedes D29.
 
 ## The MIR data model
 
