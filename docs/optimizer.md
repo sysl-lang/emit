@@ -220,6 +220,18 @@ and it is tagged with the scope's block so elaboration never places the alternat
 is how a bounds check dominated by a loop's own exit test disappears, and how a `trap`-mode
 addition becomes a `poison`-mode one, without a separate range-propagation pass.
 
+**Decided (Claude, 2026-12-12, D401):** three kinds of fact are built, each general — by value,
+made with the value or by the build's walk, asked for by flow node — and each with one reader so
+far, the loop phase: a **range** (signed and unsigned bounds of an integer of 64 bits or fewer:
+constants, extensions, unions), **scoped truths** (the condition of every `if` and `br.if`, known
+in what each side alone reaches; `holds` answers a comparison from a truth in any of its four
+forms, from folding, or from the two ranges), and **recurrences** (§ (c)). A scoped truth keeps
+the bound as a value of the graph — `%i < %n`, not an interval — because that is what a loop's
+limit is; this replaces "the range of `%i` narrows in that arm" as written above. Known bits,
+"not poison", "not null", alignment, pointer bases, `assume`, and unions valid only in a scope
+are not built: no rule reads a fact yet, and the loop phase's unions hold through their whole
+loop.
+
 ### What the e-graph does not do
 
 **Decided (Claude, 2026-12-11, D257):** changes to control flow are **skeleton passes**:
@@ -554,49 +566,96 @@ loops from dominators; an irreducible cycle is not a loop to the optimiser and i
 recurrence is a *fact on a value*: "in loop L this value is `{a, +, b}`", with `a` and `b`
 themselves values of the graph that are invariant in L. Recurrences are found for loop parameters
 whose back-edge argument is the parameter plus an invariant, and are propagated through `add`,
-`sub`, `mul` by an invariant, `shl` by a constant, `ext` and `ptr.add` by the ordinary fact
-machinery; their arithmetic creates ordinary nodes, simplified by the ordinary rules. LLVM's SCEV
-is a second expression language with its own folder, its own cache and its own invalidation bugs;
-its expander then emits code that no cost model has seen.
+`sub`, `mul` by an invariant, `shl` by a constant, `ext`, `trunc` and `ptr.add` by the ordinary
+fact machinery; their arithmetic creates ordinary nodes, simplified by the ordinary rules. LLVM's
+SCEV is a second expression language with its own folder, its own cache and its own invalidation
+bugs; its expander then emits code that no cost model has seen.
+
+**Decided (Claude, 2026-12-12, D400):** `rotate` is a skeleton pass between `promote` and
+`egraph`. A `loop` region whose entry starts with a pure test and a bare `break` is written as
+the test on the first values (the **guard**), then the loop with the test at each `continue`.
+After it, what is hoisted runs only when the body does, and every way round the loop is dominated
+by "the test did not leave", which is where a counter's range and an exit's trip count are read
+from. It does not by itself save a branch per trip: the flattened latch is still a conditional
+branch past a jump, and making that one branch is block layout, in the back end.
+
+**Decided (Claude, 2026-12-12, D402):** a recurrence is stated in **wrapping arithmetic**: on the
+n-th arrival at the loop's head the value is `a + n·b` modulo its width wherever it is not poison.
+This page said only "`{a, +, b}`"; the wording matters because an added parameter must *refine*
+the value it stands for, and a parameter stepped in the original's own `poison` mode would be
+poison where the original was merely unused. Two flags say what does not wrap:
 
 - **No-wrap comes from the modes.** A recurrence stepped by `add.poison.s` or by a `trap` mode does
-  not wrap by its own definition; one stepped by `add.wrap` needs a range fact. This is the
-  information a C `int` index carries and that makes `ext.s` of an index disappear.
-- **Trip counts** come from the exit comparison and the recurrence, as a value or a range.
-- **Strength reduction adds alternatives, it does not replace.** For a value `{a, +, b}` used in
-  the loop, the phase adds a new loop parameter with that recurrence and unions it with the
-  original. For `load i32, (ptr.add %base, (mul.wrap %i, i64 4))` the graph then holds the
-  scaled-index form and the pointer-bump form, and extraction prices both with the target's
-  addressing modes. LLVM's loop strength reduction asks `TargetTransformInfo` to guess those.
+  not wrap by its own definition; one stepped by `add.wrap` needs a range fact, and gets one where
+  every way round is dominated by a test that bounds the counter — directly, or through the guard
+  and the latch of a rotated loop. This is the information a C `int` index carries and that makes
+  `ext.s` of an index disappear: `ext.s` carries a recurrence on only where it does not wrap as
+  signed, `ext.u` only where it does not as unsigned.
+- **Trip counts** come from the exit comparison and the recurrence (D403): for a counter stepping
+  by 1 or -1 toward an invariant limit, the arrival on which the test leaves is a value —
+  `limit - start` — with a constant bound from the two ranges. A test with no such count (another
+  step, a loose comparison with a value) is left where it is.
+- **Strength reduction adds alternatives, it does not replace** — and **(D404) it adds them only
+  for what the choice takes.** This page had the phase add a parameter and a union for *every*
+  recurrence used in the loop and let extraction price them all. Built, the recurrence fact is the
+  alternative: it costs nothing to hold, and a parameter, its step and its union are made only for
+  a candidate the per-loop choice takes. The reason is the next bullet: extraction prices one value
+  at a time and a parameter is a leaf, so it cannot see what a parameter costs or what it frees.
 - **Choosing the set of induction variables** is a per-loop search over the candidates (which
-  parameters to keep, whether the exit test moves to a new one), costed by the extractor's own
-  function. Greedy per-value extraction cannot see that the original counter dies only when
-  *every* use moves, so this choice is made per loop, before extraction, with the same costs.
+  parameters to keep, whether the exit test moves to a new one), costed by counting the nodes
+  extraction would write in the loop, with the target's address forms free (`Costs`: base plus
+  an offset, base plus a value scaled by the size read). It is greedy: the cheapest strictly cheaper
+  reading — one candidate, with or without an exit's test moved to it — until none is cheaper, to
+  at most four parameters. For `load i32, (ptr.add %base, (shl %i, 2))` the graph then holds the
+  scaled-index form, and on a target without it the pointer-bump form. LLVM's loop strength
+  reduction asks `TargetTransformInfo` to guess those.
+- **The original counter dies only when every use moves (D406).** A head parameter with a
+  recurrence is kept going round only while something other than its own step reads it; one that
+  nothing reads is not written, with what it started as and what stepped it. A moved test is
+  `cmp.eq` of the new parameter with its value on the last arrival, computed once before the loop.
 - **Hoisting** is elaboration's placement rule and needs nothing else, once `rotate` has given
   each loop a preheader that runs only when the body does.
 
-On `ir.md`'s own example, the loop phase finds `%i = {0, +, 1}` and so `%q = {%p, +, 8}`, and
-adds a parameter `%q` carrying it. The body below is the pointer-bump alternative; the original
-`ptr.add.inbounds %p, (mul.wrap %i, i64 8)` stays in the graph beside it as the scaled-index one:
+**What holds a loop union (D405).** A rule's union is proved by the two tiers; a recurrence union
+joins a node to a new leaf and cannot be. Its soundness is the induction over arrivals above, and
+it is checked twice: the audit, in every checked compile, derives the node's recurrence again and
+holds the parameter's start and step to it; and the tests' class-consistency samples step every
+loop parameter through the interpreter and compare an added parameter with the node it stands for
+on that arrival. An exit union is audited the same way and is otherwise held by its three-line
+argument and the cmit corpus, which runs at `-O1` in the interpreter.
+
+On `ir.md`'s own example, the loop phase finds `%i = {0, +, 1}` and so `%q = {%p, +, 8}`. With no
+address form for nothing it adds a parameter carrying it, and the scaled index is not written:
 
 ```
-%r = loop (%i = i64 0, %acc = i64 0, %q = ptr %p) -> i64 {
+%r = loop 'l (%i = i64 0, %acc = i64 0, %0 = %p) -> i64 {
     %done = cmp.uge %i, %n
-    if %done { break %acc }
-    %x = load i64, %q, align 8
+    if %done { break 'l %acc }
+    %x = load i64, %0, align 8
     %acc2 = add.trap.s %acc, %x
     %i2 = add.wrap %i, i64 1
-    %q2 = ptr.add.inbounds %q, i64 8
-    continue %i2, %acc2, %q2
+    %1 = ptr.add %0, i64 8
+    continue 'l %i2, %acc2, %1
 }
 ```
 
-On AArch64 the scaled-index load costs the same as the plain one and saves the bump, so
-extraction keeps `%i` and drops `%q`; on a target with no indexed addressing it does the reverse
-and then moves the exit test to `%q`.
+On AArch64 the scaled-index load costs the same as the plain one and saves the bump, so the choice
+keeps `%i` and adds nothing. On a target with no indexed addressing it adds `%0`, and where the
+trip count is bounded — a C `int` counter — it then moves the exit test to `%0` and `%i` is gone;
+here the counter is 64 bits against an unknown limit, a pointer stepped by 8 could come round to
+the same address before 2^64 trips, and the test stays.
 
-Effect: row offsets and `i * n` leave matmul's inner loop; sieve's and bytes's index arithmetic
-becomes pointer steps or scaled indices.
+**Built (D400–D406), in `opt/`'s `rotate.sysl` and `recur.sysl`:** `rotate`; ranges, scoped truths
+and recurrences as facts; trip counts; the choice, with the target's address forms; dropped
+parameters; the audit and the samples.
+
+**Not built, each sound to leave out:** the facts § Facts lists beyond these three, and scoped
+unions (D401); a recurrence whose step is computed in the loop, an unsigned count down, and
+anything of higher degree (D402); trip counts for steps other than ±1 and for loose tests against
+a value, and exits of plain-block loops (D403); rotation of plain-block cycles and of tests with
+effects (D400); block layout that makes a rotated latch one branch.
+
+MEASURED
 
 ### (d) Selection by extraction
 

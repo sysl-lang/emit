@@ -4053,12 +4053,13 @@ extraction price them, with a per-loop search for the set. How is that built so 
 die, without growing the graph by every candidate?
 **Decision:** the **recurrence fact is the alternative**; a parameter exists only for a candidate
 the choice takes. After a first extraction, for each loop from the innermost out:
-- **cost** of the loop = one for each needed node that changes in it and sits in no inner loop,
-  plus one for each added parameter's step, plus one for a moved test. An address the target
-  forms for nothing costs nothing: `ptr.add` used only as the address of loads and stores, with a
-  constant offset (`displaced`), a value (`indexed`), or a value shifted by the size read
-  (`scaled`, the shift free too when every user is such an address). The three flags are `Costs`,
-  handed to the session by the target's pipeline; AArch64 sets all three, `opt`'s default is none.
+- **cost** of the loop = one for each needed node that changes in it, plus one for each added
+  parameter's step, plus one for a moved test. An address the target forms for nothing costs
+  nothing: `ptr.add` used only as the address of loads and stores, with any offset (`indexed`),
+  or with a value shifted by the size read (`scaled`, the shift free too when every user is such
+  an address). The two flags are `Costs`, handed to the session by the target's pipeline; AArch64
+  sets both, `opt`'s default is neither. (A third flag for base-plus-constant alone was built and
+  removed: no loop could be made to choose differently by it.)
   A head parameter with a recurrence costs its step only while something else reads it.
 - **candidates** = the loop's needed nodes with a recurrence in it (at most 24).
 - **search** = greedy: try each candidate alone and with each exit's test moved to it (and a test
