@@ -4214,3 +4214,179 @@ recognised library call is the optimiser's business (`afn`), not the front end's
 **Why:** the classification operations exist in the IR exactly (none rounds, none reads a NaN's
 payload), so the macros cost one or two operations and behave the same in the interpreter and on
 every target.
+
+## D440. cmit offers Annex G's imaginary types
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D440) · supersedes the refusal in D63*
+
+**Question:** C17 makes `_Imaginary` a keyword and Annex G gives it three types. Clang and GCC
+offer none, and D63 refused them. Does cmit have them?
+**Decision:** yes: `float _Imaginary`, `double _Imaginary` and `long double _Imaginary`, each one
+value of its real type's format, with §G.4's conversions and §G.5's operator tables — a sum of
+imaginaries is imaginary, their product and quotient real, a real times an imaginary imaginary, a
+real plus an imaginary complex. `I` is `_Imaginary_I` (§7.3.1p4).
+**Alternatives:** *Refuse them, as clang does* — the user asked for every optional part of C17, and
+without the type `x + y*I` multiplies a zero real part by `y`, so an infinite `y` puts a NaN in the
+real part; clang needs `__builtin_complex` and a brace-pair extension to write `CMPLX` at all.
+*Parse the type and treat it as complex with a zero real part* — the zero is exactly what Annex G's
+tables exist to avoid.
+**Why:** an imaginary type costs one float and a domain tag in the checker, and it makes complex
+construction exact in the language itself: `CMPLX` is the standard's own expression, and the
+header needs no extension.
+
+## D441. A complex number is two SSA values, and two scalar arguments at a call; `byval` only where one register is left
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D441) · refines D60*
+
+**Question:** D60 made a complex value a pair of SSA scalars in lowering and `struct { T, T }` in
+signatures (`byval`, `sret`). The AArch64 back end does not pass a struct of floats yet. How does
+a complex number cross a call?
+**Decision:** a complex result is two results; a complex parameter is two parameters, the real
+part first. That is exactly where AAPCS64's homogeneous-aggregate rule puts the pair — two
+floating registers, or two stack slots at the parts' own size once the registers are gone — in
+every case but one: when exactly one floating register is left, the convention passes the
+aggregate on the stack whole and closes the bank (§6.8.2 C.2–C.3). In that case, and only then,
+the parameter is `byval %complex.fN`. cmit counts the registers the earlier arguments take
+(`FloatRegs`): 1 for a real or imaginary float, 2 for a complex number, a struct's or union's
+floating members when it is a homogeneous aggregate of one format and at most four members, and
+all that are left when such an aggregate does not fit. `Target.float_arg_regs` is the count (8 on
+Darwin arm64; 0 on Bitty8, where nothing is ever passed whole).
+**Alternatives:** *`byval`/`sret` always, as D60 said* — right by construction, but every complex
+call on the machine would wait for the back end's aggregate support, and a result would go through
+memory in the IR. *Two scalars always* — wrong in the one-register case, silently: the real part
+would ride in `v7`. *A complex marker on a scalar pair in the IR signature* — a new IR concept for
+one front end; D74 already found the layout sufficient.
+**Why:** the pair is the aggregate wherever the convention does not look at it as a whole, so the
+common case needs nothing from the back end and keeps both parts in SSA values. The cost is that
+cmit knows one number about the target's convention; clang's front end knows the whole of it.
+When the back end passes homogeneous aggregates the `byval` case and a struct holding a complex
+number go live by themselves — their tests wait, quoting the refusal.
+
+## D442. `z * w` and `z / w` are Annex G's algorithms, written in C and compiled into the unit
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D442) · supersedes D62 and D61's `CX_LIMITED_RANGE`*
+
+**Question:** complex multiplication and division must give §G.5.1's infinities and zeros. D61
+chose clang's shape (the product inline with a call when both parts are NaN, the quotient a call)
+and D62 put the callee in libSystem for the machine and in a C copy for the interpreter. Where do
+the functions live?
+**Decision:** in the unit. `complex_rt.sysl` holds their C text — §G.5.1's two examples,
+`__cmit_cmul` and `__cmit_cdiv`, with a `copysign`, a `logb` and a `scalbn` on the value's bits —
+once for both formats; a unit that multiplies or divides complex numbers gets the functions it
+called lowered into its own module as internal functions. The product stays inline with the
+NaN-guarded call (D61). `#pragma STDC CX_LIMITED_RANGE` is dropped: it is a permission, and one
+arithmetic for every program is worth more than the instructions it would save.
+**Alternatives:** *libSystem's `__muldc3`/`__divdc3` on the machine* (D62, clang) — the interpreter
+cannot run them, so the interpreter and the machine would run different code, and they do differ:
+libSystem's are built with floating-point contraction and fuse `a*c + b*d`, so
+`(1e300 + 1e300i) / (1e300 + 1e300i)` is `1 - 1.2e-17i` there and exactly `1 + 0i` unfused. *Host
+functions in the interpreter* — a third implementation to hold equal. *Building the algorithm with
+the IR builder* — some 150 operations written by hand where 60 lines of C say it. *A runtime
+library (`emitrt`)* — a build, a link step and an ABI for four functions.
+**Why:** the interpreter is the reference the machine is held to (D191), so both must run the same
+operations; a function in the module is visible to the optimiser, inlinable, and needs nothing at
+link time; and writing it in C has cmit compile its own runtime. Where cmit's quotient differs
+from a clang-built program's it is by libSystem's contraction, and cmit's is the value compiler-rt's
+source gives when built as written: the tests' oracle is that source built with
+`-ffp-contract=off`.
+
+## D443. `~`, `++`, `--` and the relational operators refuse a complex or imaginary operand
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D443)*
+
+**Question:** GNU C reads `~z` as the conjugate and clang takes `z++`; ISO C has neither, and gives
+`<` no meaning for a complex number. Which does cmit follow?
+**Decision:** the standard: `~` needs an integer (§6.5.3.3p1), `++` and `--` a real or pointer
+type (§6.5.2.4p1, §6.5.3.1p1), `< <= > >=` real operands (§6.5.8p2) — an imaginary operand is not
+real either. Each is refused by name. The conjugate is `conj`, a builtin in line.
+**Alternatives:** *GNU's `~`* — an operator whose meaning changes with its operand's domain, for
+something `conj` says. *Ordering imaginaries by their value* — Annex G does not.
+**Why:** each is a constraint, and a program that needs the extension says so in a diagnostic
+rather than computing something a conforming compiler would not.
+
+## D444. `I` is the builtin `__builtin_imaginary_i`; `CMPLX` is the standard's expression; no GNU complex extensions
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D444) · supersedes D64*
+
+**Question:** `<complex.h>` must define `_Imaginary_I`, `_Complex_I`, `I` and `CMPLX` as constant
+expressions. D64 planned GNU's `1.0iF` constants and clang's brace-pair initializer, to read the
+SDK's header. What does cmit's own header use?
+**Decision:** one builtin, `__builtin_imaginary_i`: a constant of type `float _Imaginary` whose
+value is 1. `_Imaginary_I` is it, `I` is `_Imaginary_I`, `_Complex_I` is it cast to
+`float _Complex`, and `CMPLX(x, y)` is §7.3.9.3's `((double complex)((double)(x) + _Imaginary_I *
+(double)(y)))`. Lowering makes a product with the constant 1 no operation, so the expression is
+the pair `(x, y)`. GNU imaginary constants, brace-pair complex initializers, `__builtin_complex`,
+`__real__` and `__imag__` are not accepted.
+**Alternatives:** *The `i` suffix* — in GNU C `1.0i` is complex, so with an imaginary type the same
+spelling would have another type than in every other compiler. *`__builtin_complex`* — needed
+only where `x + I*y` is inexact, which here it is not.
+**Why:** cmit ships its own headers (D187), so nothing forces the SDK's spellings, and the
+imaginary type lets the standard's text be the implementation.
+
+## D445. A complex number in a variadic call's variable part, and `va_arg` of one, are refused for now
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D445)*
+
+**Question:** on Darwin a variadic complex argument goes to the stack as the aggregate it is — 16
+bytes for `double _Complex`, one 8-byte slot holding both floats for `float _Complex`. The IR's
+variadic arguments are scalars. Does cmit pass the parts?
+**Decision:** no: `cmit cannot lower a complex number passed to a variadic function yet`, and the
+same for `va_arg`, as for a struct. Both wait on the IR's `va.arg %L` and `byval` in the variable
+part (D69).
+**Alternatives:** *Two `f64` arguments for `double _Complex`* — the right bytes on Darwin, where
+each takes a slot, and wrong under AAPCS64 proper, where a variadic aggregate may ride in
+registers. *A `float _Complex` packed into an `i64`* — a front end forging a slot's bytes.
+**Why:** the IR's signature is written in C terms so that the target lays it out (D40); encoding
+Darwin's stack in the front end would have to be undone for the next target. An imaginary value is
+a scalar and passes.
+
+## D446. The checker folds complex constants with the steps lowering emits
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D446)*
+
+**Question:** a static initializer of complex type is an arithmetic constant expression (§6.6p8).
+How is `(1 + 2*I) / (3 - 4*I)` evaluated at compile time?
+**Decision:** `check_complex.sysl` folds `+ - * /` over the operands' domains exactly as
+`lower_complex.sysl` emits them: each step rounded in the operands' format, a real or imaginary
+operand supplying one part, and §G.5.1's product and quotient in sysl with `sysl.math`'s `ilogb`
+and `scalbln`. A constant carries its real part and, when its type is complex, its imaginary part.
+**Alternatives:** *Fold only `+` and `-`* — a quotient could not initialize a static object.
+*Run the C helper in the interpreter at compile time* — the checker would depend on lowering.
+**Why:** a constant must equal what the program would compute (D191's rule, at compile time), so
+the folder mirrors the lowering; tests print both for the same expressions, special values
+included.
+
+## D447. A `float _Imaginary` argument is promoted to `double _Imaginary`
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D447)*
+
+**Question:** the default argument promotions name `float` (§6.5.2.2p6); Annex G does not say what
+a `float _Imaginary` becomes in a variadic call or a call without a prototype.
+**Decision:** a `double _Imaginary`, and `va_arg(ap, float _Imaginary)` draws clang's
+promotable-type warning. A `float _Complex` is not promoted (the paragraph does not name it, and
+its ABI is its own).
+**Alternatives:** *No promotion* — a `float` in the variable part, which no convention has.
+**Why:** an imaginary value travels as its one float does, and a `float` there travels as a
+`double`.
+
+## D448. `<tgmath.h>` is generic selections; an imaginary argument counts as complex
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D448)*
+
+**Question:** §7.25's sixty macros choose a function by their arguments' types. How does cmit's
+header choose, and what of §G.7's rules for imaginary arguments?
+**Decision:** each macro is a `_Generic` over the sum of a typed zero for each generic argument
+(`__cmit_tg`): the usual arithmetic conversions of the zeros give §7.25p3's type — `float` only
+when every argument is, `double` for an integer, complex when any is. An imaginary argument's zero
+is the complex one of its real type, so `cos(I * y)` calls `ccos`.
+**Alternatives:** *A compiler builtin per macro* (GCC's `__builtin_tgmath`) — sixty names in the
+compiler for what C11 can say. *§G.7's table* (`cos` of an imaginary is the real `cosh`) — a second
+selection per macro for a result that differs only in type.
+**Why:** `_Generic` is the feature C11 added for this; the value is right, and Annex G is not
+claimed (D449).
+
+## D449. `__STDC_IEC_559_COMPLEX__` is not defined; `__STDC_NO_COMPLEX__` is gone
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D449) · keeps D63's first half*
+
+**Question:** cmit has the imaginary types and §G.5's arithmetic. Does it claim Annex G?
+**Decision:** no. `__STDC_NO_COMPLEX__` is no longer defined, since the types and `<complex.h>`
+are there; `__STDC_IEC_559_COMPLEX__` stays undefined.
+**Alternatives:** *Define it as 1* — the macro promises the whole annex: the floating-point
+exceptions its operators raise (cmit's operations are `ignore`, D381, and Annex F is not claimed),
+§G.6's special values for all 66 library functions (libSystem's to meet, unaudited), and §G.7's
+`<tgmath.h>` (D448).
+**Why:** a feature macro is a promise to programs that test it. What cmit does meet — the types,
+the conversions, the operator tables, the infinities of `*` and `/` — it does without the macro.
+**Revisit when:** Annex F is claimed for EMIT's float lowering and libSystem's complex functions
+are audited against §G.6.

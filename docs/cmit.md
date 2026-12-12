@@ -49,12 +49,11 @@ code>:` followed by its lines, and exits 1 like a compile error (D194).
 directory `<cmit>` after every `-I` (D187): `stddef.h`, `stdbool.h`, `stdint.h`, `limits.h`, `stdio.h`
 (with the `v…printf` family), `stdlib.h` (with `atof` and the `strto` functions of the floating types),
 `string.h`, `stdarg.h` (Darwin's `va_list`, a `char *`, and the four macros over cmit's
-`__builtin_va_*`, D220), `float.h` and `math.h` (§ Floating point), written for libSystem on arm64;
-the tests link every function they declare.
+`__builtin_va_*`, D220), `float.h` and `math.h` (§ Floating point), `complex.h` and `tgmath.h`
+(§ Complex numbers), written for libSystem on arm64; the tests link every function they declare.
 The SDK's own headers are not read: they need clang's extensions (`__attribute__`, `__asm` labels,
 nullability, `__has_include`) and its predefined architecture macros. Not there yet: `ctype.h`,
-`errno.h`, `assert.h`, `time.h`, `signal.h`, `setjmp.h`, `locale.h`, `wchar.h`, `iso646.h`, `fenv.h`,
-`complex.h`, `tgmath.h`.
+`errno.h`, `assert.h`, `time.h`, `signal.h`, `setjmp.h`, `locale.h`, `wchar.h`, `iso646.h`, `fenv.h`.
 
 ## Where lowering sits
 
@@ -322,14 +321,110 @@ at both levels; where the AArch64 back end refuses a program's floating point by
 are still held and the test is skipped quoting the refusal, so it goes live when the back end takes
 the program.
 
+## Complex numbers
+
+**Decided (Claude, 2026-12-12, D440–D449).** cmit has C17's complex types, `float _Complex`,
+`double _Complex` and `long double _Complex`, and Annex G's imaginary types, `float _Imaginary`,
+`double _Imaginary` and `long double _Imaginary` (D440). `__STDC_NO_COMPLEX__` is not defined.
+`__STDC_IEC_559_COMPLEX__` is not defined either: it promises all of Annex G, whose floating-point
+exceptions cmit's `ignore` environment does not keep and whose library rules are libSystem's to
+meet (D449). Clang and GCC have no imaginary type; everything below that names one is cmit's alone.
+
+**Types.** `_Complex` or `_Imaginary` goes with `float`, `double` or `long double`, in any order
+among the specifiers; alone, or with anything else, it is `'… ' is not a type` (clang assumes
+`double` for a lone `_Complex`, with a warning; C has no such default). A complex type is two of
+its real type, real part first, with the real type's alignment; an imaginary type is one. The six
+are distinct types, and `long double _Complex` is not `double _Complex` though they share a format.
+
+**In the IR there is no complex type** (D60). A complex value is two IR values, its real and
+imaginary parts, each an `f32` or `f64`; an imaginary value is one. In memory a complex object is
+the layout `%complex.f64 = struct { f64 @0, f64 @8 }` (`%complex.f32` for `float`), read and
+written a part at a time.
+
+| C | IR |
+|---|---|
+| `z + w`, `z - w` | `fadd` or `fsub` on each part |
+| `x + z`, `z - x`, `x - z` (x real) | the operation on the real part; the imaginary part itself, or `fneg` of it when `z` is subtracted |
+| `x * z`, `z * x`, `z / x` | two `fmul` or `fdiv` — the real operand is never made complex (§G.5) |
+| `a * b`, `a / b` (a, b imaginary) | `fneg (fmul a, b)`; `fdiv a, b` — a real result |
+| `x * a`, `a / x`; `x / a` | `fmul`, `fdiv` — imaginary; `fneg (fdiv x, a)` |
+| `a * z`; `z / a` | `(fneg (fmul a, z.im), fmul a, z.re)`; `(fdiv z.im, a, fneg (fdiv z.re, a))` |
+| `x + a`, `x - a` | the pair `(x, a)`, `(x, fneg a)`: no arithmetic |
+| `z * w` | the four `fmul`s, an `fsub` and an `fadd`; then `if` both are NaN (`fcmp.uno` each, `and`), `call @__cmit_cmul_d(a, b, c, d)` |
+| `z / w`, `x / w`, `a / w` | `call @__cmit_cdiv_d(a, b, c, d)`, a part the dividend lacks `f64 0` |
+| unary `-`, `+` | `fneg` on each part; the value itself |
+| `z == w` / `z != w` | `fcmp.oeq` on each part, `and` / `fcmp.une` on each, `or`; a part an operand lacks is compared with zero |
+| `z` as a condition, `(_Bool)z` / `!z` | `fcmp.une` with zero on each part, `or` / `fcmp.oeq` on each, `and`: a NaN part is true |
+| to a complex type | each part converted; a part the operand lacks is `+0` (§6.3.1.7, §G.4.3) |
+| complex to real or integer | the real part converted, the imaginary part discarded |
+| imaginary to real, to integer; real to imaginary | `+0`; 0; `+0` (§G.4.2) |
+| complex to imaginary | the imaginary part |
+
+- **`I` is `_Imaginary_I`**, the builtin `__builtin_imaginary_i`, a constant 1 of type
+  `float _Imaginary` (D444). A multiplication by the constant 1 is no operation, so `x + I * y` is
+  exactly the pair `(x, y)` — for an infinite, NaN or negative-zero `y` too — and that is what
+  `CMPLX(x, y)` is defined as (§7.3.9.3). Clang's `I` is the complex `(0, 1)`, so its
+  `1 + INFINITY * I` has a NaN real part (`0 × ∞`) where cmit's is 1; `-I` is `(+0, -1)` here
+  and `(-0, -1)` there.
+- **`z * w` and `z / w` are §G.5.1's example algorithms**: an infinite operand gives an infinite
+  product though the plain formula gives NaNs, a product that overflowed is infinite, a non-NaN
+  dividend over zero is infinite, and a finite dividend over an infinite divisor is zero; the divisor
+  is scaled by a power of two, so a quotient of huge or tiny operands does not overflow or underflow
+  on the way. **The two functions are C, compiled into the unit that uses them** as internal
+  functions (`__cmit_cmul_f`, `__cmit_cmul_d`, `__cmit_cdiv_f`, `__cmit_cdiv_d`, and the `__cmit_sign`,
+  `__cmit_logb` and `__cmit_scalb` they call; `complex_rt.sysl`), so the interpreter runs the same
+  arithmetic as the machine and the program needs no runtime library for it (D442). Clang calls
+  compiler-rt's `__muldc3` and `__divdc3` in libSystem, which are the same algorithms; but
+  libSystem's are built with contraction, and fuse `a*c + b*d`, so a quotient there can differ from
+  cmit's in its last bit — `(1e300 + 1e300i) / (1e300 + 1e300i)` is exactly `1 + 0i` here and
+  `1 - 1.2e-17i` from libSystem. cmit's value is compiler-rt's source built without contraction,
+  which is what the tests hold it to.
+- **`#pragma STDC CX_LIMITED_RANGE ON`** is read and dropped: it permits the plain formulas
+  (§7.3.4) and cmit does not take the permission.
+- **Refused**, each a constraint of the standard: `<` `<=` `>` `>=` with a complex or imaginary
+  operand (`'<' needs real operands`, §6.5.8p2); `++` and `--` (`needs a real or pointer type`,
+  §6.5.2.4p1 — clang takes them as an extension); `~`, which is not GNU's conjugate (D443); `%`, the
+  shifts and the bitwise operators; a cast to or from a pointer; `__builtin_isnan` and its kin.
+- **Constants.** The checker folds complex and imaginary constant expressions in the operands'
+  format with the same steps lowering emits — the same `+0`s, the same un-widened operands, and
+  §G.5.1's product and quotient written in sysl (`check_complex.sysl`, with `sysl.math`'s `ilogb`
+  and `scalbln`) — so a static initializer holds the value the expression would compute (D446). A
+  static complex object's initializer is its two parts.
+- **Calls** (D441). A complex result is two results (`d0` and `d1`, or `s0` and `s1`). A complex
+  parameter is two parameters, real part first — which is where AAPCS64 puts the homogeneous
+  aggregate a complex number is: in two floating registers, or in two stack slots once the registers
+  are gone. One case differs: with **one** register left the convention sends the pair to the stack
+  whole and leaves the register empty, and there cmit declares the parameter `byval %complex.f64`.
+  cmit counts the registers earlier arguments took to tell — one for a real or imaginary floating
+  argument, two for a complex one, a struct's or union's floating members when it is a homogeneous
+  aggregate of at most four (`FloatRegs`, `homogeneous`); `Target.float_arg_regs` is 8 on Darwin
+  arm64. The AArch64 back end refuses a `byval` of floats by name until it passes homogeneous
+  aggregates, as it does a struct holding a complex number, so the tests of those two wait, quoting
+  it. An imaginary parameter or result is its one float; in a variadic function's variable part a
+  `float _Imaginary` is passed as a `double _Imaginary` (D447). **A complex number in the variable
+  part, or read by `va_arg`, is refused** (`cmit cannot lower a complex number passed to a variadic
+  function yet`): it waits, as a struct does, on `va.arg` of a layout (D445).
+- **`__builtin_creal`, `__builtin_cimag` and `__builtin_conj`**, each with an `f` and an `l` form
+  (clang's names): the argument converted to the complex type, then one part, or both with the
+  imaginary part's sign flipped; constants when their argument is.
+- **`<complex.h>`** declares the 66 functions of §7.3 for libSystem, defines `complex`,
+  `imaginary`, `_Imaginary_I`, `_Complex_I` (the unit as a `float _Complex`), `I`, `CMPLX`,
+  `CMPLXF` and `CMPLXL`, and makes `creal`, `cimag` and `conj` macros over the builtins as well as
+  functions, so a program that only takes a complex number apart runs in the interpreter. The
+  interpreter hosts no function of `<complex.h>`: a program calling `cabs`, `cexp`, `csqrt` or
+  another runs only on the machine, and its interpreted run stops with `@cabs has no body and is
+  not a host function this interpreter provides`. **`<tgmath.h>`** defines the 60 type-generic
+  macros of §7.25 as generic selections; an imaginary argument is taken as the complex one of its
+  type, not by §G.7's finer rule (D448).
+
 ## Not lowered yet
 
 Each of these is refused at its place with `cmit cannot lower <what> yet` (D112):
-wide string literals, a struct passed to a variadic
-function, a struct or union read by `va_arg` (both wait on a call's variadic arguments carrying
-`byval`, `ir.md § Calls`), an integer converted to a pointer in a static initializer, and a `case`
-label inside a nested statement of a structured
-function. `_Atomic`, `_Thread_local` and `_Complex` are refused by the parser before lowering.
+wide string literals, a struct or a complex number passed to a variadic
+function, a struct, a union or a complex number read by `va_arg` (all wait on a call's variadic
+arguments carrying `byval`, `ir.md § Calls`), an integer converted to a pointer in a static
+initializer, and a `case` label inside a nested statement of a structured
+function. `_Atomic` and `_Thread_local` are refused by the parser before lowering.
 
 ## Testing
 
