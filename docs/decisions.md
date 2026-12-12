@@ -3544,17 +3544,16 @@ is how a folder and an interpreter come to disagree (LLVM's `ConstantFold` again
 way and `interp` needs only `ir`.
 **Why:** one definition of what `div.s.poison` of constants is.
 
-## D341. This landing's graph holds pure one-result operations; loads, facts and `trap`-mode merging wait
+## D341. This landing's graph holds pure one-result operations; facts and partitions of memory wait
 *2026-12-11 · `optimizer.md` § (b) · Decided (Claude, 2026-12-11, D341)*
 
 **Decision:** a node is an operation with no effect, one result and no region, of a kind listed in
-`graph_kind`. Everything else is skeleton and its results are leaves: loads and stores (memory
-versions, D254, are not built), `trap` modes (not merged with a dominating twin), `flag` modes (two
-results), `freeze` (a choice; never merged here, which D255 allows but does not require), and any
-operation added to the IR that the list does not name. Facts (D256) are not computed, so the only
-side conditions are over matched constants and types. A float operation is a node unless its
-rounding mode is `dyn`, which reads state a call may change.
-**Alternatives:** *Everything in § The architecture at once* — memory versions and scoped facts are
+`graph_kind`. Everything else is skeleton and its results are leaves: stores and calls, `flag` modes
+(two results), and any operation added to the IR that the list does not name. Loads, `trap` modes
+and `freeze` are skeleton too, pinned as D348 says. Facts (D256) are not computed, so the only side
+conditions are over matched constants and types. A float operation is a node unless its rounding
+mode is `dyn`, which reads state a call may change; no rule names a float operation.
+**Alternatives:** *Everything in § The architecture at once* — scoped facts and alias partitions are
 each a design's worth of tests; the core is measured first, as (b) itself says of selection.
 **Why:** each part left out is sound to leave out: a leaf is the most conservative thing a value
 can be. **Spec change:** `optimizer.md § (b)` lists what is built and what is not.
@@ -3573,20 +3572,17 @@ the prover would have to trust. *Hand-written matchers* — D260 forbids them.
 **Why:** the session and the prover then read exactly the same data, and the only semantics either
 uses is the interpreter's.
 
-## D343. The exhaustive tier lands; no rule claims the solver tier, so rules fire to `i8` only
+## D343. A rule fires where every type it touches is proved: within the exhaustive tier, or all at solver widths
 *2026-12-11 · `optimizer.md` § What is proved · Decided (Claude, 2026-12-11, D343)*
 
 **Decision:** `prove(rule)` checks refinement at every assignment from `i1` to `i8` (`i4` with three
-variables), poison included, in every `sysl test`. `Rule.solver` records a solver proof at 1, 8, 16,
-32 and 64 bits and is `false` for every rule: the solver tier is not built, so a rule fires only
-where every type it touches is within the exhaustive tier. Folding, hash-consing and placement are
-not rules and work at every width. 128 bits leaves the solver's list until a proof at it exists.
-**Alternatives:** *Fire at 32 and 64 bits on the strength of the small widths* — the page forbids it,
-rightly: `x * C ⇒ x << ctz C` and the `ext` chains hold at every width, but "it held to `i8`" is not
-why. *Hold the landing for the solver* — the engine is measurable without it.
-**Why:** the proof and the use cannot drift apart. **What it costs:** on C programs, whose types are
-`i32` and `i64`, the 88 rules do not fire yet; the solver tier is the next item and turns them on by
-flipping recorded flags, with no change to the engine.
+variables), poison included, in every `sysl test`. `Rule.solver` is the widest solver width the rule
+is proved at (D347). A match fires when the type of the root, of every variable and of every `ext`
+or `trunc` in it is an integer, and either all are within the exhaustive tier or all are solver
+widths up to the rule's. Folding, hash-consing and placement are not rules and work at every width.
+**Alternatives:** *Fire at 32 and 64 bits on the strength of the small widths* — the page forbids
+it, rightly. *Mix the tiers in one match* (`i3` extended to `i32`) — no proof was run at that pair.
+**Why:** the proof and the use cannot drift apart.
 
 ## D344. Extraction counts one a node, a constant nothing, and a tie goes to the refinement
 *2026-12-11 · `optimizer.md` § Extraction and elaboration · Decided (Claude, 2026-12-11, D344)*
@@ -3626,3 +3622,61 @@ is speculated; A64's divide does not fault, and a target whose divide does must 
 a constant after a value, otherwise by age. The written operation keeps that order.
 **Alternatives:** *Order by age alone* — `add 40, %a` stays as written and misses a target's
 immediate form. **Why:** one key for both orders, and the order selection wants.
+
+## D347. The solver tier is z3 over SMT-LIB written from the rule data, at 1, 8, 16, 32 and 64 bits
+*2026-12-12 · `optimizer.md` § What is proved · Decided (Claude, 2026-12-12, D347)*
+
+**Decision:** `rule_queries` writes a rule, at each assignment of solver widths to its variables and
+named types, as a quantifier-free bit-vector query: each term a value and a poison bit, an overflow
+as "the result at twice the width is not the extension of the result". `unsat` is the proof. The
+driver's tests run z3 once over every query of the table in every `sysl test` and require each rule
+to be proved up to the width it records; they require z3 to refuse five wrong rules; and they run
+the same queries at `i1`–`i5`, where the answer must be the interpreter's. Each rule records its
+widest proved width: 64 for 86 rules, 32 for `div.u.poison x, C` and `rem.u.poison x, C` by a
+power of two, which z3 does not settle at 64 bits in a minute. The widths are 1, 8, 16, 32, 64:
+`i1` because every comparison and `select` has one; 128 is dropped until something proves at it.
+**Alternatives:** *`sysl prove` through Why3*, as the page said — a WhyML program per rule is a
+third statement of the semantics between the rule and the solver, and Why3 adds nothing to a
+quantifier-free bit-vector goal. *A gate before a release only* — a rule added between releases
+would fire unproved; the run costs under a minute. *A generic proof for all widths* — still wanted
+for odd widths, and it does not replace this.
+**Why:** the solver sees exactly the data the session matches. The encoding is a second statement
+of the operations, so it is tested against the first. **Costs:** `sysl test` of `driver` needs
+`z3` on `PATH` and fails without it. **Spec change:** `optimizer.md § What is proved`.
+
+## D348. Pinned operations are twins by dominance; memory has one partition and a version per straight path
+*2026-12-12 · `optimizer.md` § Memory and effects · Decided (Claude, 2026-12-12, D348)*
+
+**Decision:** loads, `trap`-mode operations and `freeze` stay in the skeleton at their own place
+(D255). The build keeps, per key, the last such operation met — its **site**. A later operation of
+the same key whose site's flow node dominates it is not written and takes the site's value. The
+key of a `trap`-mode operation is its operation and operands; of a `freeze`, its operand; of a
+load that is not volatile, its type, its address and the **version** of memory. There is one
+partition. A version is a number: a flow node with one predecessor starts at that predecessor's
+last version, any other node at a new one, and an operation that may write memory, synchronise, or
+change what is exposed (a load apart) makes a new one. A store that is not volatile is then the
+site of a load of its value's type at its address, at the version it made.
+**Alternatives:** *Loads as free nodes with a version operand, placed by elaboration* (D254 as
+written) — needs "anticipated or dereferenceable" at every candidate place; a twin by dominance
+never moves a load, so it needs neither. *Version parameters where paths meet* — they find a load
+that is redundant on every path into a join; that and partitions (D265) are (g)'s, and slot into
+the same key.
+**Why:** it is the part of D254/D255 that is right without alias analysis, and it is small: nothing
+moves, so nothing can fault or trap where it did not. **Spec change:** `optimizer.md § (b)`.
+
+## D349. The union audit runs in every checked compile; class consistency runs in the tests
+*2026-12-12 · `optimizer.md` § Correctness · Decided (Claude, 2026-12-12, D349)*
+
+**Decision:** `Session.audit` checks that every operand is older than its user, that a union joins
+two values of one type, and that applying the union's rule again to the node at the bottom of its
+chain gives the union's refinement. The `egraph` pass runs it before writing each function when the
+pipeline verifies (`optimise_with(…, verify, …)`), and its refusal is an internal error naming the
+function. `Session.consistent(n)` evaluates every union's two sides through the interpreter on `n`
+sampled assignments of the integer leaves (0, 1, −1, the least value and poison among them) and is
+run by the optimiser's tests on every session they build. A rule whose right side contains its own
+left side cannot be audited this way and is refused by the audit; the table has none, and such a
+rule can never be picked, being dearer than what it rewrites.
+**Alternatives:** *Class consistency in every compile* — it runs the interpreter per union per
+sample; the page puts it in a test build.
+**Why:** each catches a different bug at the union where it happened: the audit a wrong
+construction, consistency a wrong rule or a union seen from the wrong side.

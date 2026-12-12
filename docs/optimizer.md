@@ -353,15 +353,15 @@ Three proof tiers, the same three as selection rules have (D153), and a rule sta
 | tier | how | proves the rule for |
 |---|---|---|
 | exhaustive | every input, poison included, at every width from `i1` to `i8` (`i4` for rules of three or more variables), run through the interpreter's own operation semantics | those widths |
-| solver | both sides as bit-vector terms with a poison bit each, refinement checked through `sysl prove` (Why3 to an SMT solver), at 16, 32, 64 and 128 bits | those widths |
+| solver | both sides as bit-vector terms with a poison bit each, refinement checked by z3 on SMT-LIB written from the rule (**Decided (Claude, 2026-12-12, D347)**; this row said `sysl prove` through Why3, which would put a third statement of the semantics between the rule and the solver), at 1, 8, 16, 32 and 64 bits | those widths, up to the widest the rule records |
 | generic | a proof over integers modulo 2ᴺ with N a variable, for the rules that are ring or lattice identities | every width |
 
-**A rule fires only at a width it is proved for.** A rule with tiers one and two fires at `i1`–`i8`
-and the four solver widths, which is every width legal IR has on current targets; an `i13` or an
-`i100` before legalisation gets only generic rules. That costs little — odd widths are rare and
-are legalised to proved widths — and it means the proof and the use cannot drift apart. The
-exhaustive tier runs in every `sysl test`; the solver tier is a gate before a release and its
-results are recorded per rule, so the table can say `proved: exhaustive, solver(16,32,64,128)`.
+**A rule fires only at a width it is proved for** (D343): every type a match touches is within the
+exhaustive tier, or every one is a solver width the rule records. That is every width legal IR has
+on current targets but 128; an `i13` or an `i100` before legalisation gets no rule until the generic
+tier exists. That costs little — odd widths are rare and are legalised to proved widths — and it
+means the proof and the use cannot drift apart. Both tiers run in every `sysl test`; the solver's
+needs `z3` on `PATH`.
 
 ### Why EMIT's modes make this cleaner than LLVM's history
 
@@ -507,28 +507,37 @@ forwarding. Extraction is to IR at this step, through the existing legaliser and
 core is measured before selection changes. Global addresses and stride constants stop being
 rebuilt (cause 2, first half).
 
-**Built so far (D340–D346), in `opt/`'s `graph.sysl` and `rules.sysl`, as the pass `egraph` after
-`promote` at `-O1`, ending the checked stage `StRewritten`:**
+**Built (D340–D349), in `opt/`'s `graph.sysl`, `rules.sysl` and `smt.sysl`, as the pass `egraph`
+after `promote` at `-O1`, ending the checked stage `StRewritten`:**
 
 - the session over pure, one-result operations: hash-consing with one key for both orders of a
   commutative operation (D346), constants folded through the interpreter's `eval_int` at every width
-  (D340), directed unions made by one constructor, the counted limits, and an `audit` that every
-  operand is older than its user;
+  (D340), directed unions made by one constructor, and the counted limits;
+- pinned operations (D348): a load, a `trap`-mode operation or a `freeze` that a dominating twin
+  makes redundant takes its value; memory has one partition with a version per straight path, and a
+  load of what was just stored is the stored value;
 - extraction at unit cost, ties to the refinement (D344);
 - placement at the latest point of least loop depth between a node's operands and its users
   (D345): common subexpressions are written once above their users, values sink into the one path
-  that uses them, and loop-invariant values leave loops. The page said hoisting waits for `rotate`;
+  that uses them, and loop-invariant values leave loops. This page said hoisting waits for `rotate`;
   it does not need to, because a pure node cannot trap, and the cost without a guarded preheader is
   one operation per entry to the loop;
-- rules as one term language (D342) and the exhaustive tier of the prover, run on all 88 rules of
-  the table in every `sysl test`.
+- rules as one term language (D342), 88 of them, each proved by the exhaustive tier in every
+  `sysl test` and by the solver tier at the widths it records (D343, D347);
+- the union audit in every checked compile and class consistency in the tests (D349); a test that
+  every rule fires, and one that the table reversed writes the same number of operations.
 
-**Not built yet, each sound to leave out (D341, D343):** the solver tier, so *no rule fires above
-`i8`* and on C code the gain so far is hash-consing, folding and placement; memory versions and
-store-to-load forwarding; facts, scoped facts and the rules that read them; merging a `trap`-mode
-operation or a `freeze` with a dominating twin; dropping the dead arm of a branch on a constant; a
-target's cost table; class-consistency checking, the union audit by rule, the fuzzer and the
-shuffled-table test of § Correctness.
+**Not built, each sound to leave out (D341):** facts, scoped facts and the known-bits and range
+rules that read them; partitions of memory and version parameters at joins; signed division by a
+power of two; dropping the dead arm of a branch on a constant (a skeleton change); a target's cost
+table and frequency beyond loop depth; the fuzzer; a generic-tier proof for odd widths. A global's
+address and a wide immediate are constants of the IR, not operations, so the selector still
+rebuilds them at each use inside a loop: that half of cause 2 is selection's, in (d).
+
+**Measured** (`bench.md`'s method, twelve kernels, M5 Pro): run time against clang -O2 is 3.66× at
+`-O0` and 1.73× at `-O1` (1.79× with promotion alone); matmul goes from 2.57× to 2.14× and its
+inner loop from 24 MIR operations to 16; code size at `-O1` is 1.01× clang -O2's; compiling at
+`-O1` takes 1.13× the time of `-O0`, against a contract of 2×.
 
 ### (c) Loops
 
