@@ -49,12 +49,15 @@ does not compile yet (floating point, VLAs, K&R definitions, variadic definition
 
 ## What it measures
 
-Each program is built five ways. Every build compiles to an object first (`-c`), so the size is the
+Each program is built six ways. Every build compiles to an object first (`-c`), so the size is the
 code that gets linked:
 
 - **emit**: cmit with its checkers on (D195).
 - **emit --no-verify**: compile time only. Its object must be byte-for-byte emit's, because the
   checkers only check. A difference is a failure, and so it is never run.
+- **emit -O1**: cmit at `-O1`, checkers on: the optimiser's passes before the back end
+  (`optimizer.md § Opt levels`). The run tables show `emit -O1 / -O2`, and the compile table
+  `-O1 / emit`, the ratio the compile-time contract bounds at 2.
 - **clang -O0, -O1, -O2**: `clang -arch arm64 -O<n> -w -c`.
 
 The columns:

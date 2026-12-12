@@ -1,0 +1,291 @@
+module sh.sysl.emit.opt
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// The solver tier (`docs/optimizer.md § What is proved`, D347): a rule at one assignment of widths as
+// an SMT-LIB query over bit-vectors, each term a value and a poison bit. The query asks for an
+// assignment where the conditions hold, the left side is not poison, and the right side is poison or
+// another value; a rule is proved at those widths when the solver answers `unsat`.
+//
+// This file is a second statement of what the operations mean, which is what a solver proof is. It is
+// held to the first: the same queries at the exhaustive tier's widths must get the answer the
+// interpreter's own semantics gave.
+
+// A term as the solver sees it: its value, whether it is poison, and its width; `bad` where its types
+// do not fit together or an operation has no encoding here.
+private struct Sm
+    bad: bool
+    v: string
+    p: string
+    w: u32
+
+private no() -> Sm = Sm(true, "", "", 0)
+
+// Each variable's width, the width of each `SLOT_TO` slot, and of the left side.
+private struct Widths
+    vars: Buf[u32]
+    tos: Buf[u32]
+    root: u32
+
+    of(self, slot: u32) -> u32 = if slot == SLOT_ROOT then self.root else if slot >= SLOT_TO then self.tos[usize(slot - SLOT_TO)] else self.vars[usize(slot)]
+
+// The `w`-bit constant `v`, sign-extended from 64 bits, in binary.
+private bv(v: i64, w: u32) -> string
+    var out = ""
+
+    for k in 0..<w
+        val bit = if k >= 63 then (v >> 63) & 1 else (v >> i64(k)) & 1
+
+        out = (if bit == 1 then "1" else "0") + out
+
+    "#b" + out
+
+// The least signed value of `w` bits.
+private lowest(w: u32) -> string
+    var out = "#b1"
+
+    for _ in 1..<w
+        out = out + "0"
+
+    out
+
+private either(a: string, b: string) -> string = if a == "false" then b else if b == "false" then a else s"(or ${a} ${b})"
+
+// `x` extended by `by` bits, as signed or not.
+private wider(x: string, by: u32, signed: bool) -> string = s"((_ ${if signed then "sign_extend" else "zero_extend"} ${by}) ${x})"
+
+// Whether `op` of `a` and `b`, both `w` bits, overflows read as signed or as unsigned: the result at
+// twice the width is not the extension of the result at `w`.
+private overflows(op: string, a: string, b: string, w: u32, signed: bool) -> string =
+    s"(distinct (${op} ${wider(a, w, signed)} ${wider(b, w, signed)}) ${wider(s"(${op} ${a} ${b})", w, signed)})"
+
+// How many of `a`'s `w` bits are set, and how many zeros are below its lowest set bit, as `w` bits.
+private popcount(a: string, w: u32) -> string
+    var out = bv(0, w)
+
+    for k in 0..<w
+        val bit = s"((_ extract ${k} ${k}) ${a})"
+
+        out = s"(bvadd ${out} ${if w == 1 then bit else wider(bit, w - 1, false)})"
+
+    out
+
+private trailing(a: string, w: u32) -> string
+    var out = bv(i64(w), w)
+    var k = w
+
+    while k > 0
+        k -= 1
+        out = s"(ite (= ((_ extract ${k} ${k}) ${a}) #b1) ${bv(i64(k), w)} ${out})"
+
+    out
+
+private cc_smt(cc: Cc) -> string = cc match
+    CcEq -> "="
+    CcNe -> "distinct"
+    CcSlt -> "bvslt"
+    CcSle -> "bvsle"
+    CcSgt -> "bvsgt"
+    CcSge -> "bvsge"
+    CcUlt -> "bvult"
+    CcUle -> "bvule"
+    CcUgt -> "bvugt"
+    CcUge -> "bvuge"
+
+// `op` over `xs`, where the verifier would take the types; `to` is the width an `ext` or `trunc` names.
+private encoded(op: Op, xs: Buf[Sm], to: u32) -> Sm
+    val a = xs[0]
+    val w = a.w
+    var poison = "false"
+
+    for x in xs
+        poison = either(poison, x.p)
+
+    op match
+        OpArith(k, m) ->
+            if xs.len() != 2 || xs[1].w != w then return no()
+
+            val name = k match
+                ArAdd -> "bvadd"
+                ArSub -> "bvsub"
+                ArMul -> "bvmul"
+            val b = xs[1].v
+            val on = m match
+                OvWrap -> "false"
+                OvPoison(s) -> s match
+                    SgS -> overflows(name, a.v, b, w, true)
+                    SgU -> overflows(name, a.v, b, w, false)
+                    SgSU -> either(overflows(name, a.v, b, w, true), overflows(name, a.v, b, w, false))
+                _ -> ""
+
+            if on == "" then no() else Sm(false, s"(${name} ${a.v} ${b})", either(poison, on), w)
+        OpNeg(m) -> if m == OvWrap then Sm(false, s"(bvneg ${a.v})", poison, w) else no()
+        OpNot -> Sm(false, s"(bvnot ${a.v})", poison, w)
+        OpBit(k) ->
+            if xs.len() != 2 || xs[1].w != w then return no()
+
+            val name = k match
+                BwAnd -> "bvand"
+                BwOr -> "bvor"
+                BwXor -> "bvxor"
+
+            Sm(false, s"(${name} ${a.v} ${xs[1].v})", poison, w)
+        OpShift(k, m) ->
+            if xs.len() != 2 || xs[1].w != w then return no()
+
+            val name = k match
+                ShShl -> "bvshl"
+                ShShrS -> "bvashr"
+                ShShrU -> "bvlshr"
+            val b = xs[1].v
+            // The amount is taken modulo the width, which fits in a value of that width.
+            val amount = s"(bvurem ${b} ${bv(i64(w), w)})"
+            val over = s"(bvuge ${b} ${bv(i64(w), w)})"
+
+            Sm(false, s"(${name} ${a.v} ${amount})", if m == AmPoison then either(poison, over) else poison, w)
+        OpDiv(k, m) ->
+            if xs.len() != 2 || xs[1].w != w || m != DmPoison then return no()
+
+            val b = xs[1].v
+            val signed = k == DvDivS || k == DvRemS
+            val name = k match
+                DvDivS -> "bvsdiv"
+                DvDivU -> "bvudiv"
+                DvRemS -> "bvsrem"
+                DvRemU -> "bvurem"
+            val zero = s"(= ${b} ${bv(0, w)})"
+            val min = s"(and (= ${a.v} ${lowest(w)}) (= ${b} ${bv(-1, w)}))"
+
+            Sm(false, s"(${name} ${a.v} ${b})", either(poison, if signed then either(zero, min) else zero), w)
+        OpCount(k) -> k match
+            CtPopcnt -> Sm(false, popcount(a.v, w), poison, w)
+            CtCtz -> Sm(false, trailing(a.v, w), poison, w)
+            _ -> no()
+        OpCmp(cc) ->
+            if xs.len() != 2 || xs[1].w != w then return no()
+
+            Sm(false, s"(ite (${cc_smt(cc)} ${a.v} ${xs[1].v}) #b1 #b0)", poison, 1)
+        OpSelect ->
+            if w != 1 || xs[1].w != xs[2].w then return no()
+
+            val c = s"(= ${a.v} #b1)"
+
+            Sm(false, s"(ite ${c} ${xs[1].v} ${xs[2].v})", either(a.p, s"(ite ${c} ${xs[1].p} ${xs[2].p})"), xs[1].w)
+        OpExt(signed, _) -> if to > w then Sm(false, wider(a.v, to - w, signed), poison, to) else no()
+        OpTrunc(m, _) -> if to < w && m == TrWrap then Sm(false, s"((_ extract ${to - 1} 0) ${a.v})", poison, to) else no()
+        _ -> no()
+end encoded
+
+private term(t: Term, e: Widths, consts: u32, want: u32) -> Sm = t match
+    XVar(k) -> Sm(false, s"x${k}", if consts & (u32(1) << k) != 0 then "false" else s"p${k}", e.vars[usize(k)])
+    XConst(k) -> Sm(false, s"x${k}", "false", e.vars[usize(k)])
+    XLit(v) -> if want == 0 then no() else Sm(false, bv(v, want), "false", want)
+    XOp(op, ts) ->
+        var xs: Buf[Sm] = buf()
+        var w: u32 = 0
+
+        for k in 0..<ts.len()
+            if term_is_lit(ts[k]) then xs.push(no())
+            else
+                val x = term(ts[k], e, consts, 0)
+
+                if x.bad then return no()
+
+                xs.push(x)
+
+                if w == 0 && !(op == OpSelect && k == 0) then w = x.w
+
+        for k in 0..<ts.len()
+            if term_is_lit(ts[k])
+                val x = term(ts[k], e, consts, if op == OpSelect && k == 0 then 1 else w)
+
+                if x.bad then return no()
+
+                xs[k] = x
+
+        val slot = op_slot(op)
+
+        encoded(op, xs, if slot == NONE then 0 else e.of(slot))
+end term
+
+// The query for rule `r` with its variables and then its `SLOT_TO` slots at `widths`, between `(push)`
+// and `(pop)`, or "" where the rule's types do not fit at those widths or an operation of it has no
+// encoding. `unsat` is a proof at those widths.
+rule_query(r: Rule, widths: Buf[u32]) -> string
+    val n = usize(r.vars)
+    val consts = rule_consts(r)
+    var e = Widths(buf(), buf(), 0)
+
+    for k in 0..<n
+        e.vars.push(widths[k])
+
+    for k in n..<widths.len()
+        e.tos.push(widths[k])
+
+    val l = term(r.lhs, e, consts, 0)
+
+    if l.bad then return ""
+
+    e.root = l.w
+
+    val x = term(r.rhs, e, consts, l.w)
+
+    if x.bad || x.w != l.w then return ""
+
+    var out = "(push)\n"
+
+    for k in 0..<n
+        out = out + s"(declare-const x${k} (_ BitVec ${widths[k]}))\n(declare-const p${k} Bool)\n"
+
+    for c in r.conds
+        c match
+            CTrue(t) ->
+                val v = term(t, e, consts, 0)
+
+                if v.bad || v.w != 1 then return ""
+
+                out = out + s"(assert (and (not ${v.p}) (= ${v.v} #b1)))\n"
+            CNarrower(a, b) -> if e.of(a) >= e.of(b) then return ""
+            CSame(a, b) -> if e.of(a) != e.of(b) then return ""
+
+    out + s"(assert (not ${l.p}))\n(assert (or ${x.p} (distinct ${l.v} ${x.v})))\n(check-sat)\n(pop)\n"
+end rule_query
+
+// Every query of rule `r` over `among`: each assignment of one of those widths to each variable and
+// each named type at which the rule's types fit.
+rule_queries(r: Rule, among: []const u32) -> Buf[string]
+    val digits = usize(r.vars + r.tos)
+    var at: Buf[usize] = buf()
+    var out: Buf[string] = buf()
+
+    for _ in 0..<digits
+        at.push(0)
+
+    loop
+        var widths: Buf[u32] = buf()
+
+        for d in 0..<digits
+            widths.push(among[at[d]])
+
+        val q = rule_query(r, widths)
+
+        if q != "" then out.push(q)
+
+        var d: usize = 0
+
+        while d < digits
+            if at[d] + 1 < among.len
+                at[d] = at[d] + 1
+                break
+
+            at[d] = 0
+            d += 1
+
+        if d == digits then break
+
+    out
+end rule_queries
+
+// What goes before the queries of one solver run: bit-vectors only, and a limit on each answer.
+val SOLVER_HEADER: string = "(set-logic QF_BV)\n(set-option :timeout 60000)\n"
