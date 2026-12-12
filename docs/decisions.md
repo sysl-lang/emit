@@ -3431,3 +3431,124 @@ at a use instead of spilling. `freeze` never has one. **Proposed change** to `mi
 **Alternatives:** *The allocator rediscovers rematerialisable values* — it sees instructions, not
 purity. *Limit hoisting instead* — gives up LICM's gains to avoid its one cost.
 **Why:** hoisting lengthens live ranges; the session knows which of them are cheap to redo.
+
+## D300. The interpreter's floats: IEEE bits in the integer words, with a float mark
+*2026-12-11 · `interpreter.md` § Values · Decided (Claude, 2026-12-11, D300)*
+
+**Question:** how does the interpreter hold an `f32` or an `f64`?
+**Decision:** as its IEEE bits in the words an integer of that width uses, with the poison flag and
+one more flag saying it is a float. Loads, stores, `select`, `freeze`, block arguments, calls and
+`bitcast` therefore move a float without looking at it, and a NaN's payload cannot change by being
+held. A float is written as the IR's constant syntax writes one (`f64 0.5`, `f32 0x7fc00000`).
+**Alternatives:** *A host `f64` per value* — a signalling NaN is quietened by some host moves, and
+`f32` would be held in the wrong precision. *A separate value type* — every operation that only
+moves a value would grow a second arm.
+**Why:** the spec's rule that non-arithmetic operations keep a payload exactly (D1) becomes true by
+construction rather than by care.
+
+## D301. Rounding operations are the host's own; `itof` and `ftoi` are computed on the bits
+*2026-12-11 · `interpreter.md` § Values · Decided (Claude, 2026-12-11, D301)*
+
+**Question:** what computes a float result?
+**Decision:** `fadd`, `fsub`, `fmul`, `fdiv`, `fsqrt`, `fma` and `ftrunc` run as sysl's `f32` and
+`f64` arithmetic, each in its own format (never an `f32` operation in `f64`), so the result is the
+correctly rounded one the machine gives. `frem`, `fext`, the comparisons and the four
+minimum/maximum operations are exact and are also the host's or plain bit tests. `itof` and `ftoi`
+are written out on the bits — find the top bit, round to nearest even with a sticky bit; shift the
+significand and compare lengths — because their integer is of any width.
+**Alternatives:** *A software float for everything* — needed for directed rounding and for `f16`,
+`bf16` and `f128` (D303, D304), and a second implementation to prove against the first for no gain
+at `rne`. *Convert wide integers through sysl's own `iN` conversions* — the width is a run-time
+number here, not a type.
+**Why:** IEEE 754 fixes these results to the bit, so the host's unit is an oracle, not an
+approximation; the two conversions are short enough to check by hand and by their boundary tests.
+
+## D302. An arithmetic NaN result is the canonical quiet NaN; `--nan=random` waits
+*2026-12-11 · `interpreter.md` § What a comparison checks · Decided (Claude, 2026-12-11, D302)*
+
+**Question:** which of the quiet NaNs D1 allows does the interpreter give?
+**Decision:** always the canonical one (positive, only the quiet bit), for every arithmetic
+operation: the four basic ones, `frem`, `fsqrt`, `fma`, `fext`, `ftrunc`, and `fmin`/`fmax` and
+`fminnum`/`fmaxnum` when they give a NaN. The host's NaN (the first operand's, quietened) is
+replaced, so a run does not depend on the machine the interpreter runs on. The seeded random NaN of
+`--nan=random` is not built: it needs a field in `Options`, which every front end constructs.
+**Alternatives:** *Keep the host's NaN* — makes the reference depend on the host's architecture.
+**Why:** a reference has one answer per input; a differential run against native code compares
+NaN results as a set (any quiet NaN), which is `interpreter.md`'s rule already.
+
+## D303. Only `rne` rounds in the interpreter; `dyn` and `observe` run in the default environment
+*2026-12-11 · `ir.md` § Floating point; `interpreter.md` § Values · Decided (Claude, 2026-12-11, D303)*
+
+**Question:** what does the interpreter do with an operation's rounding mode and exception mode?
+**Decision:** the mode is data on the operation and is read per operation; there is no global
+state. An operation that rounds (`fadd`, `fsub`, `fmul`, `fdiv`, `fsqrt`, `fma`, `ftrunc`, `itof`)
+runs in `rne`, and in `dyn` because no operation or host function of the interpreter changes the
+dynamic mode, so it is always the default. In `rtz`, `rup`, `rdn` or `rna` it is refused by name
+(`` `fadd.rtz` is not interpreted: the interpreter rounds to nearest, ties to even ``). An exact
+operation runs in every mode. `observe` computes the same value: the flags it would write have no
+reader in the interpreter.
+**Alternatives:** *Change the host's rounding mode around each operation* — global state in the
+interpreter's own process, and `rna` does not exist in hardware. *Derive directed results from the
+`rne` result and an error-free transformation* — exact for most inputs but wrong at underflow
+without more care than this item has; it is the route to take when the modes are built.
+**Why:** a refusal by name is safe; a silently wrong rounding in the reference is the worst
+failure a reference can have.
+
+## D304. `f16`, `bf16` and `f128` are not interpreted
+*2026-12-11 · `interpreter.md` § Values · Decided (Claude, 2026-12-11, D304)*
+
+**Question:** which float formats does the interpreter run?
+**Decision:** `f32` and `f64`. A value of `f16`, `bf16` or `f128` keeps width 0 (D82), so an
+operation reading one is refused by name, and an operation that would make one (`fext`, `ftrunc`,
+`itof`, `bitcast`, `load`) is refused as `` `fext` to f128 is not interpreted yet ``.
+**Alternatives:** *Run them on sysl's own `f16`, `bf16` and `f128`* — possible, but `fma` at
+`f16` through `f32` rounds twice, and no back end runs them yet to compare with.
+**Why:** the formats arrive with the first target that needs them, with their own boundary tests.
+
+## D305. `frem` is the truncated remainder
+*2026-12-11 · `ir.md` § Floating point · Decided (Claude, 2026-12-11, D305)*
+
+**Question:** `frem` was listed and never defined: IEEE 754's `remainder` (quotient rounded to
+nearest) or C's `fmod` (quotient truncated)?
+**Decision:** `fmod`: the result has the dividend's sign and a magnitude below the divisor's, and
+is always exact, so `frem` does not read its rounding mode. `x frem 0` and `∞ frem y` are NaN;
+`x frem ∞` is `x`.
+**Alternatives:** *IEEE `remainder`* — what no source language's `%` means; it can be added as an
+operation of its own.
+**Why:** matching LLVM is right here because every front end's `%` on floats is `fmod`.
+
+## D306. `ftoi` truncates toward zero whatever its mode; out of range is judged on the truncation
+*2026-12-11 · `ir.md` § Floating point · Decided (Claude, 2026-12-11, D306)*
+
+**Question:** which values are in range for `ftoi`, and does its rounding mode apply?
+**Decision:** `ftoi` truncates toward zero and ignores its environment's rounding mode. A value is
+in range when its truncation is a value of the integer type, so `-0.5` is in range for `ftoi.u`
+(0), `-2147483648.5` for `ftoi.s` to `i32`, and `255.9` for `ftoi.u` to `i8`; NaN and the
+infinities never are. Out of range, `sat` gives the nearest end (0 for a NaN), `poison` gives
+poison, and `trap` traps with the kind `conversion`. A poison operand in `trap` mode is undefined
+behaviour item 8, as for every `trap` mode (D87).
+**Alternatives:** *Round by the mode* — a rounding conversion is a different instruction on every
+target and a different function in every language; it belongs in an operation of its own
+(`fround` then `ftoi`). *LLVM's `fptosi`* — poison only, so a front end wanting Rust's or Java's
+saturation writes three compares and two selects that the back end must recognise again.
+**Why:** the three modes are the three behaviours languages specify (saturate, check, assume), and
+AArch64's `fcvtzs` is exactly `sat`.
+
+## D307. `nnan` and `ninf` are checked on every float operand and on a float result
+*2026-12-11 · `ir.md` § Floating point · Decided (Claude, 2026-12-11, D307)*
+
+**Question:** which operations do the assumptions apply to?
+**Decision:** every float operation, `fneg`, `fabs`, the comparisons and the conversions included:
+a float operand that breaks the assumption, or a float result that does, makes the result poison
+(an `i1` for `fcmp`, the integer for `ftoi` — in every `ftoi` mode, `trap` included, since the
+assumption speaks before the conversion does). `nsz` and the four permissions change nothing the
+interpreter computes: it gives the IEEE zero, which is one of the results `nsz` allows.
+**Why:** one rule for every operation; an assumption that exempted some would have to list them.
+
+## D308. What remains refused for floats below the interpreter
+*2026-12-11 · `aarch64.md`; `mir.md` · Decided (Claude, 2026-12-11, D308)*
+
+**Decision:** legalisation, selection and the AArch64 back end still refuse floating point by
+name; their refusals are unchanged by the interpreter's work and are the next item's list.
+**Why:** the interpreter is the reference every later stage is compared with, so it lands first
+and alone.

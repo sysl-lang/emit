@@ -39,8 +39,8 @@ an outcome the source could have had. Equality is the special case for runs with
   freeze into two fails (it adds them), and swapping the operands of an `fadd` passes although the
   NaN it gives may change.
 - **NaN results** (`ir.md § Floating point`, D1): an arithmetic operation whose result is a NaN gives
-  the canonical quiet NaN (positive, only the quiet bit set in the payload) by default, and a seeded
-  random quiet NaN under `--nan=random`. A program whose outcome differs between the two depends on
+  the canonical quiet NaN (positive, only the quiet bit set in the payload). A seeded random quiet
+  NaN under `--nan=random` is designed and not built (D302). A program whose outcome differs between the two depends on
   an unspecified choice, and its comparison runs under set inclusion. Native code is compared the
   same way: AArch64's NaN (the first NaN operand's, quietened) is one allowed outcome. `fneg`,
   `fabs`, `bitcast`, `select`, loads and stores keep the payload exactly and make no choice.
@@ -55,7 +55,8 @@ into a loop.
 | IR value | interpreter value |
 |---|---|
 | `iN` | its bits (one `u64` per 64, as the module's constants are held) and a poison flag |
-| float | its IEEE bits and a poison flag; arithmetic in the format's own precision and rounding mode, including `f16`, `bf16` and `f128` in software; a NaN result by the rule above |
+| `f32`, `f64` | its IEEE bits in an integer's words, a poison flag and a float mark; arithmetic in the format's own precision, rounding to nearest with ties to even; a NaN result by the rule above |
+| `f16`, `bf16`, `f128` | not interpreted: an operation reading or making one is refused by name |
 | `ptr` | an address, a provenance (an allocation, or none, or "wildcard over the exposed set" for `ptr.from_exposed` before it is resolved), and a poison flag |
 | vector | one of the above per lane |
 
@@ -66,8 +67,17 @@ is drawn from `sysl.rand`'s generator seeded with `--seed`, a 64-bit draw per wo
 word first, cut to the width.
 
 **Decided (Claude, 2026-12-10, D82):** an integer is its words, as a constant's, and one poison flag;
-a poison value's words are zero. A value of a type not interpreted yet (floats and vectors, for now)
-has width 0, and an operation reading one is refused by name. **Decided (Claude, 2026-12-10, D90):**
+a poison value's words are zero. A value of a type not interpreted (`f16`, `bf16`, `f128` and vectors)
+has width 0, and an operation reading one is refused by name. **Decided (Claude, 2026-12-11,
+D300–D304):** an `f32` or `f64` is its bits in the same words with a float mark, so every operation
+that only moves a value keeps a NaN's payload; the rounding operations are the host's own arithmetic
+in the value's format, and `itof` and `ftoi` are computed on the bits for an integer of any width; an
+arithmetic NaN result is always the canonical quiet NaN (the earlier text's host-dependent choice and
+its `--nan=random` are not built); a rounding operation runs in `rne` and in `dyn` — nothing in the
+interpreter changes the dynamic mode — and is refused by name in `rtz`, `rup`, `rdn` and `rna`
+(`` `fadd.rtz` is not interpreted: the interpreter rounds to nearest, ties to even ``), while an
+exact operation runs in every mode; `observe` computes the same value, its flags having no reader.
+A `ftoi.*.trap` out of range ends the run as `trap (conversion)`. **Decided (Claude, 2026-12-10, D90):**
 a pointer is its address in the same words, the target's pointer width (8 to 64 bits, whole bytes),
 and its provenance, an allocation or none; `ptr.from_exposed` resolves at the cast (D91), so no
 wildcard is held. `freeze` of a poison pointer gives an address with no provenance (`null`, or a
@@ -157,7 +167,7 @@ exit 3
 trap (overflow) at "f.c":3:9 in @main: add.trap.s
 UB 3 (poison at a decision) at 4:5 in @main: br.if: its condition is poison
 inconclusive: the call-depth limit of 10000 frames was reached
-error: `load` of f64 is not interpreted yet; 2:3 in @main
+error: `load` of f128 is not interpreted yet; 2:3 in @main
 ```
 
 An **error** is not an outcome of the program: the text did not parse or verify, there was no entry
