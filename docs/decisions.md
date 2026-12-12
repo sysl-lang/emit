@@ -3758,3 +3758,108 @@ the interpreter does not run `f128` (D304), so there would be nothing to compare
 *Promote `f16` to `f32`* — double rounding in `fma` and `fsqrt` needs its own proof.
 **Why:** the same boundary as the interpreter's (D304): a format arrives everywhere at once, with
 its boundary tests.
+
+## D380. A floating value converted to an integer that cannot hold it is poison; under `-fcheck` it traps
+*2026-12-12 · `cmit.md` § Floating point · Decided (Claude, 2026-12-12, D380)*
+
+**Question:** C leaves a floating-to-integer conversion undefined when the truncated value is not
+one the integer type holds, and for an infinity or a NaN (§6.3.1.4p1). The IR has `ftoi` in three
+modes, `sat`, `trap` and `poison`. Which does cmit emit?
+**Decision:** `ftoi.s.poison` or `ftoi.u.poison` to the integer type's own width (`i8` for a
+`char`, so the range judged is the C type's), and `ftoi.….trap` under `-fcheck`, trapping at the
+conversion's place. A conversion to `_Bool` is `fcmp.une` against zero and has no range. `-fwrapv`
+changes nothing here: it is about integer overflow. A constant the checker folds (`(int)1e10` as an
+arithmetic constant) keeps the checker's saturated value, which is one of the outcomes undefined
+behaviour allows and what the machine's `fcvtzs` gives.
+**Alternatives:** *`sat` always* — what AArch64's `fcvtzs` does, so the instruction would be the
+whole conversion; but it would promise a value C does not, stop the optimiser from using what C
+allows, and silence the interpreter on a program that relies on it, where every other undefined
+arithmetic result in cmit is poison (`cmit.md` § Arithmetic). *`trap` always* — a compare and a
+branch on every conversion in unchecked code. *Convert to `int` and truncate for a narrow type*,
+as clang's code does — `(unsigned char)300.0` would then be 44 in the interpreter and undefined in
+C; converting to the type's own width makes `-fcheck` report exactly the C rule.
+**Why:** the same line as D322 and the table of § Arithmetic: undefined behaviour is poison, and
+`-fcheck` turns each case into a trap at its source location.
+
+## D381. cmit's floating operations are `rne ignore` and never `contract`; the `STDC` pragmas are dropped
+*2026-12-12 · `cmit.md` § Floating point · Decided (Claude, 2026-12-12, D381)*
+
+**Question:** `cmit.md` said `#pragma STDC FENV_ACCESS ON` switches operations to `dyn observe`
+and that `FP_CONTRACT ON`, the default as in clang, adds `contract`. Neither was built: the
+preprocessor drops every `#pragma`. What do floating operations carry?
+**Decision:** every operation cmit emits is `rne ignore` with no permission flag. `FP_CONTRACT` is
+off and stays off whatever the pragma says — C lets an implementation contract or not
+(§6.5p8), and the pragma only *allows* it — and `FENV_ACCESS ON` is not honoured: cmit has no
+`<fenv.h>`, and a program that changes the rounding mode or reads the flags is outside what it
+translates. `FLT_ROUNDS` is 1. The spec page now says this.
+**Alternatives:** *`contract` by default, as clang on arm64* — the machine would fuse `a * b + c`
+into `fmadd`, rounding once, while the interpreter rounds twice (a permission does not change
+what it computes, `ir.md`), and every run test holds the machine to the interpreter (D191); it is
+also the default that makes clang's results differ between targets and optimisation levels, which
+is the kind of mistake this project is meant to avoid. *Parse the pragmas now* — the scoping
+rules of §7.6.1 and §7.12.2 need the pragma to reach the parser as a token, and the interpreter
+runs `dyn` and `observe` in the default environment anyway (D303), so nothing could be tested.
+**Why:** one result for a C expression on every target and at every level is worth more than a
+fused multiply nobody asked for; a program that wants one calls `fma`.
+
+## D382. `va_arg(ap, float)` reads the low four bytes of the `double` that was passed
+*2026-12-12 · `cmit.md` § Functions, calls, globals · Decided (Claude, 2026-12-12, D382)*
+
+**Question:** a `float` is passed to `...` as a `double`, so `va_arg(ap, float)` is undefined
+(§7.16.1.1p2); the checker warns. cmit's rule for a promotable type is "read the promotion, take
+its low bits" (D220). What are a `float`'s low bits?
+**Decision:** `va.arg f64`, then `bitcast i64`, `trunc.wrap i32`, `bitcast f32`: the low four
+bytes of the slot, as a `float`'s bits. That is what clang's code reads on arm64-apple-macos (the
+list steps eight bytes and loads four), so the ported test prints what clang's program printed.
+**Alternatives:** *Convert the `double` to `float`* (`ftrunc`) — friendlier, and b8cc's answer,
+but it is not what "the promotion's low bits" means for any other type and not what the host
+does. *`va.arg f32`* — would leave the slot's size to each back end.
+**Why:** one rule for every promotable type, stated in IR, the same in the interpreter and on the
+machine.
+
+## D383. A NaN's sign across `float` and `double` is not promised; cmit folds the conversion to the canonical NaN
+*2026-12-12 · `cmit.md` § Floating point · Decided (Claude, 2026-12-12, D383)*
+
+**Question:** `static double d = -NAN;` with a `float` NaN: clang on arm64 prints a negative NaN,
+because the machine's `fcvt` keeps the sign; the IR leaves an arithmetic NaN's sign open (D1) and
+the interpreter's `fext` gives the canonical one (D302). What does cmit's constant folder give, and
+what do the tests hold?
+**Decision:** the checker folds a conversion between the formats as the interpreter computes it:
+a NaN becomes the canonical quiet NaN. Within one format nothing is converted and `fneg` flips the
+sign, so `-NAN` stays negative in a `float`, and a `double` NaN in a `double` or a `long double`.
+The ported test (`ff_a_nan_keeps_its_sign_where_the_format_does_not_change`) now makes its
+`double`s from a `double` NaN; b8cc's program converted the `float` one, and its expected line
+was what clang's `fcvt` gave.
+**Alternatives:** *Fold as AArch64 does* — the folded constant would then differ from the same
+conversion run in the interpreter, and from a RISC-V machine, whose `fcvt.d.s` gives the
+canonical NaN. *Make the interpreter's `fext` keep the sign* — that narrows D302 for one target's
+habit, and `fadd` of a NaN would still differ.
+**Why:** a program that reads the sign of a NaN it converted is reading something no target
+agrees on; the fold and the reference agree, and the test asserts only what is promised.
+
+## D384. `<math.h>`'s classification macros and quiet comparisons are builtins; the infinities and the NaN are constant quotients
+*2026-12-12 · `cmit.md` § Floating point · Decided (Claude, 2026-12-12, D384)*
+
+**Question:** `isnan`, `isinf`, `isfinite`, `isnormal`, `signbit`, `fpclassify` and `isgreater` …
+`isunordered` must be macros that take any real floating type, examine the value in that type,
+and evaluate the argument once. How does cmit's `<math.h>` define them, and `INFINITY`, `NAN` and
+`HUGE_VAL`?
+**Decision:** twelve builtins under clang's names — `__builtin_isnan`, `__builtin_isinf`,
+`__builtin_isfinite`, `__builtin_isnormal`, `__builtin_signbit`, `__builtin_fpclassify` (clang's
+six-argument form) and the six comparisons — checked by name and lowered to IR: `fcmp.uno x, x`;
+`fabs` compared with the infinity (`oeq`, `one`) and with the smallest normal; the sign bit read
+by `bitcast` and `cmp.slt`; `select`s for `fpclassify`; `fcmp.ogt` `oge` `olt` `ole` `one` `uno`
+in the common type. A classification builtin refuses a non-floating argument in clang's words;
+the header's macro passes an integer as a `double` through `_Generic`, which evaluates nothing
+twice. `HUGE_VAL`, `HUGE_VALF`, `HUGE_VALL` and `INFINITY` are `1.0 / 0.0` in their types and `NAN`
+is `0.0f / 0.0f`, which the checker folds to the constant. The interpreter also hosts `fabs` and
+`fabsf` (the IR's `fabs`, which is libSystem's too).
+**Alternatives:** *Macros over comparisons* (`((x) != (x))`) — evaluate the argument twice.
+*`static inline` helpers in the header* — every program including `<math.h>` would carry them,
+and a `float` routed through a `double` helper has its NaN's sign changed by `fext`.
+*`__builtin_inff()` and `__builtin_nanf("")`* — more builtins for values a constant expression
+already states. *Lowering `fabs`, `sqrt` and their kin as IR operations when called* — a
+recognised library call is the optimiser's business (`afn`), not the front end's.
+**Why:** the classification operations exist in the IR exactly (none rounds, none reads a NaN's
+payload), so the macros cost one or two operations and behave the same in the interpreter and on
+every target.

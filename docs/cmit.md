@@ -47,13 +47,14 @@ code>:` followed by its lines, and exits 1 like a compile error (D194).
 
 `#include <stdio.h>` reads **cmit's own headers**, compiled into the binary and found under the
 directory `<cmit>` after every `-I` (D187): `stddef.h`, `stdbool.h`, `stdint.h`, `limits.h`, `stdio.h`
-(with the `v…printf` family), `stdlib.h`, `string.h` and `stdarg.h` (Darwin's `va_list`, a `char *`,
-and the four macros over cmit's `__builtin_va_*`, D220), written for libSystem on arm64; the tests link
-every function they declare.
+(with the `v…printf` family), `stdlib.h` (with `atof` and the `strto` functions of the floating types),
+`string.h`, `stdarg.h` (Darwin's `va_list`, a `char *`, and the four macros over cmit's
+`__builtin_va_*`, D220), `float.h` and `math.h` (§ Floating point), written for libSystem on arm64;
+the tests link every function they declare.
 The SDK's own headers are not read: they need clang's extensions (`__attribute__`, `__asm` labels,
-nullability, `__has_include`) and its predefined architecture macros. Not there yet: `math.h`, `float.h` and the `double`
-functions of `stdlib.h` (floating point is not lowered), and `ctype.h`, `errno.h`, `assert.h`,
-`time.h`, `signal.h`, `setjmp.h`, `locale.h`, `wchar.h`, `iso646.h`.
+nullability, `__has_include`) and its predefined architecture macros. Not there yet: `ctype.h`,
+`errno.h`, `assert.h`, `time.h`, `signal.h`, `setjmp.h`, `locale.h`, `wchar.h`, `iso646.h`, `fenv.h`,
+`complex.h`, `tgmath.h`.
 
 ## Where lowering sits
 
@@ -120,9 +121,10 @@ for an unsigned type beside a signed one — so `long long` and `unsigned long l
 `add.flag.s`, the result wrapped to `*r`'s type, and the answer true when either the flag or the
 wrapping lost something (D106).
 
-Floating point is `rne ignore` by default (C's `FENV_ACCESS OFF`); `#pragma STDC FENV_ACCESS ON`
-switches the operations in its scope to `dyn observe`. `FP_CONTRACT ON` (the default, as clang's)
-adds `contract` to the operations of one expression.
+Floating-point arithmetic has no undefined behaviour of its own — division by zero, overflow and an
+invalid operation give an infinity or a NaN (Annex F) — so `-fcheck` adds nothing to it; the one
+undefined conversion, a floating value to an integer type that does not hold it, is in § Floating
+point.
 
 ## Pointers
 
@@ -191,7 +193,8 @@ A function whose end is reached returns: nothing from a `void` function or throu
 - A function's signature comes from its prototype; `...` makes it variadic; `va_start`, `va_arg`,
   `va_copy` and `va_end` become the IR's `va.*` operations on the address of the `va_list` object
   (D220). `va_arg(ap, T)` reads T's default argument promotion — what the caller passed — and
-  converts it to T, so a promotable T (undefined by C, and warned of) reads its promotion's low bits.
+  converts it to T, so a promotable T (undefined by C, and warned of) reads its promotion's low bits;
+  `va_arg(ap, float)` reads the low four bytes of the `double` passed, as a `float`'s bits (D382).
 - A struct parameter is `byval L`; a struct result is `sret L`. EMIT decides how it travels. The
   caller passes a `byval` argument as the address of a copy it made in a slot, so the callee may
   change its parameter; it passes a slot for an `sret` result, and `return` copies into the
@@ -201,8 +204,10 @@ A function whose end is reached returns: nothing from a `void` function or throu
   calling convention`).
 - A call through an unprototyped declaration builds its signature at the call from the promoted
   argument types (C99 § 6.5.2.2).
-- `static` storage becomes `global`, with `internal` linkage unless `extern`-visible; `_Thread_local`
-  is `thread_local`; tentative definitions are `common` only under `-fcommon`.
+- `static` storage becomes `global`, with `internal` linkage unless `extern`-visible; tentative
+  definitions are `common` only under `-fcommon`. `_Thread_local` will be the IR's `thread_local`;
+  today the parser refuses it (`'_Thread_local' is not supported yet`, § Not lowered yet), so no
+  global cmit makes is one.
 - Static initialisers are IR constants: integers, floats, string bytes, `null`, and address-plus-offset
   (`&arr[3]`, `&s.f`). An aggregate's are its layout's pieces, the bits of the bit-fields sharing
   bytes gathered into one run of bytes; a later initializer replaces one it overlaps (§6.7.8p19).
@@ -254,9 +259,71 @@ The spec once said one `stack.save`/`stack.restore` pair around the declaring bl
 for each array replaces it, because a `goto` back to a label between two arrays of one block ends
 the second's life and not the first's (D320).
 
+## Floating point
+
+**Decided (Claude, 2026-12-12, D380–D384).** `float` is `f32`; `double` and `long double` are `f64`
+on Darwin arm64 — `long double` a type of its own with `double`'s format, so a conversion between
+the two is no operation. `FLT_EVAL_METHOD` is 0: every operation is done in its operands' common
+type and rounded to it.
+
+| C | IR |
+|---|---|
+| `+ - * /` | `fadd` `fsub` `fmul` `fdiv` in the common type (`float` meeting `float` is `f32`) |
+| unary `-`, `+` | `fneg`; the value itself |
+| `<` `<=` `>` `>=` `==` | `fcmp.olt` `ole` `ogt` `oge` `oeq`: false when an operand is a NaN |
+| `!=` | `fcmp.une`: true when an operand is a NaN |
+| a value as a condition, `&&`, `\|\|`, `?:`, `(_Bool)x` | `fcmp.une x, 0`, so a NaN is true; `!x` is `fcmp.oeq x, 0`, and a negated comparison is the unordered opposite (`!(a < b)` is `fcmp.uge`) |
+| integer → floating | `itof.s` or `itof.u` by the integer's type, from its own width (`_Bool`'s `i1` unsigned) |
+| floating → integer | `ftoi.s.poison` or `ftoi.u.poison` to the integer's own width; `ftoi.….trap` under `-fcheck` |
+| `float` ↔ `double` | `fext`, `ftrunc` |
+| `x += y`, `++`, `--` | the operation in the common type, converted back to `x`'s type; `++` adds the constant 1 of the type |
+
+- **Every operation is `rne ignore`, and none carries `contract`** (D381). `#pragma STDC
+  FENV_ACCESS` and `FP_CONTRACT` are read and dropped: a program that changes the rounding mode or
+  reads the status flags is outside what cmit translates, and a product in a sum is two operations
+  rounded twice, on every target. This page once said `FENV_ACCESS ON` became `dyn observe` and
+  that `FP_CONTRACT ON` was the default; neither was built, and contraction by default would let
+  the machine's result differ from the interpreter's, which the tests hold equal (D191).
+- **A floating value converted to an integer type that cannot hold its truncation** — or an
+  infinity, or a NaN — is undefined in C (§6.3.1.4p1). It is poison, as every other undefined
+  arithmetic result is, and under `-fcheck` it traps where the conversion is written (D380). The
+  truncation decides: `-0.5` converts to an unsigned 0. A conversion to `_Bool` is a comparison and
+  has no range.
+- **Constants.** A floating constant is rounded once to its type, to nearest, ties to even, from
+  its decimal or hexadecimal spelling (sysl's `parse_f32` and `parse_real`); past the range it is an
+  infinity and below it a zero, each with clang's warning. The checker folds an arithmetic constant
+  expression in its type's format, and lowering reads the folded value; a constant operand's
+  conversion to a floating type is done by lowering with the same functions, so `float f = 1;`
+  stores `f32 1`. A static initializer is the constant converted to the object's type the same way.
+- **A NaN.** An operation that makes one makes some quiet NaN (`ir.md` § Floating point); `fneg`
+  flips only the sign, so `-NAN` keeps it in its own format. Across the two formats the sign is
+  not promised: cmit folds the conversion to the canonical NaN, as the interpreter computes
+  `fext`, where an AArch64 `fcvt` keeps the sign (D383).
+- **Calls.** A floating parameter or result is its IR type. A `float` argument to a variadic
+  function's `...` or to a function called without a prototype is promoted to `double` (`fext`);
+  an old-style definition's `float` parameter arrives as a `double` and is narrowed on entry
+  (`ftrunc`, D198) unless an earlier prototype said `float`. `va_arg(ap, double)` is `va.arg f64`.
+  A struct holding floats is passed `byval` and returned `sret` as any struct is; the AArch64 back
+  end refuses a homogeneous float aggregate by name until it passes one in registers.
+- **`<float.h>`** is every C17 macro over cmit's predefined `__FLT_*__`, `__DBL_*__` and
+  `__LDBL_*__` names, which the target states. **`<math.h>`** declares each function of §7.12 in its
+  three types for libSystem; `HUGE_VAL`, `INFINITY` and `NAN` are constant quotients; and the
+  classification macros and quiet comparisons are builtins, clang's by name — `__builtin_isnan`
+  (`fcmp.uno x, x`), `__builtin_isinf` and `__builtin_isfinite` (`fabs` against the infinity),
+  `__builtin_isnormal`, `__builtin_signbit` (the sign bit of the value's bits),
+  `__builtin_fpclassify` (selects), and `__builtin_isgreater` … `__builtin_isunordered` — each
+  evaluating its argument once, in the argument's own type, an integer as a `double` (D384). The
+  interpreter hosts `sqrt`, `fmod` and `fabs` and their `f` forms; a program calling another
+  function of `<math.h>` runs only on the machine.
+
+The run tests hold each program to the interpreter, to the interpreter at `-O1`, and to the machine
+at both levels; while the AArch64 back end refuses a program's floating point by name, the first two
+are still held and the test is skipped quoting the refusal, so it goes live when the back end takes
+the program.
+
 ## Not lowered yet
 
-Each of these is refused at its place with `cmit cannot lower <what> yet` (D112): floating point,
+Each of these is refused at its place with `cmit cannot lower <what> yet` (D112):
 wide string literals, a struct passed to a variadic
 function, a struct or union read by `va_arg` (both wait on a call's variadic arguments carrying
 `byval`, `ir.md § Calls`), an integer converted to a pointer in a static initializer, and a `case`
