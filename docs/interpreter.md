@@ -219,6 +219,20 @@ functions (`__atomic_load(n, p, ret, order)`, `__atomic_store`, `__atomic_exchan
 indivisible `sync` step with its ordering, so race checking treats it as an atomic access of its
 `n` bytes.
 
+**Provided (D486):** the four generic functions, with `size_t` the pointer's width and the orders
+`i32`: `(i64, ptr, ptr, i32)` for `__atomic_load` and `__atomic_store`, `(i64, ptr, ptr, ptr, i32)`
+for `__atomic_exchange`, and `(i64, ptr, ptr, ptr, i32, i32) -> i1` for `__atomic_compare_exchange`.
+Each moves its `n` bytes whole, poison and fragments included, checking them as `memcpy` does; an
+order outside C's 0–5 is a broken promise (item 7, `@__atomic_load's ordering 6 is not one of C's
+memory orders`). The compare-exchange compares byte by byte, a poison byte equal only to a poison
+byte (D483). The sized functions are not provided: no target EMIT has yet calls them (D486).
+
+**As built (D482):** with one thread, every atomic operation is the plain access of its bytes, a
+read-modify-write and a `cmpxchg` check the bytes are writable even when they store nothing, a fence
+does nothing, and `cmpxchg.weak` never fails spuriously. Threads, the seeded schedule, the vector
+clocks, and the race and mixed-size checks are not built; they arrive with the first concurrent
+program in the corpus.
+
 Once cmit lowers the corpus, the host functions shrink to a **small host interface** — write and read
 a stream, exit, allocate and free (an allocation's identity is interpreter state), the clock — and
 everything above it (`string.h`, `memcmp`, the `printf` family's formatting) becomes an **IR libc**:

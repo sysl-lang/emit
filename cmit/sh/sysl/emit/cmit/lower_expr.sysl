@@ -68,6 +68,8 @@ impl Lowerer
 
         val ty = if is_scalar(t) then self.value_type(t, Span(0, 0)) else self.m.int(32)
 
+        if is_complex(t) then return V(self.b.poison(ty), t, self.b.poison(ty))
+
         V(self.b.poison(ty), t)
 
     // -- floating constants -----------------------------------------------------------------------
@@ -79,7 +81,7 @@ impl Lowerer
         None -> None
 
     // Whether the checker gave `e` a constant value, integer or floating.
-    folded(self, e: Expr) -> bool = self.value_of(e).is_some() || self.fvalue_of(e).is_some()
+    folded(self, e: Expr) -> bool = self.value_of(e).is_some() || self.fvalue_of(e).is_some() || self.cvalue_of(e).is_some()
 
     // Whether the floating C type `t` is binary32 on the target.
     single(self, t: CType) -> bool = self.t.single(float_kind(t))
@@ -169,11 +171,25 @@ impl Lowerer
 
     // -- conversions ----------------------------------------------------------------------------
 
-    // `x` converted to C type `to` (§6.3): integers extended by their sign or wrapped; a test against
-    // zero for `_Bool`; a pointer's address exposed when it becomes an integer, and an integer's address
-    // given exposed provenance when it becomes a pointer, except a null pointer constant; a floating
-    // operand or result as `float_conv` has it.
-    conv(*self, x: V, to: CType, at: Span) -> ir.ValueId
+    // `x` converted to C type `to` (§6.3): its one value, or the real part when `to` is complex
+    // (`conv_v` gives both).
+    conv(*self, x: V, to: CType, at: Span) -> ir.ValueId = self.conv_v(x, to, at).v
+
+    // `x` converted to C type `to` (§6.3), a complex or imaginary type on either side included
+    // (`complex_conv`).
+    conv_v(*self, x: V, to: CType, at: Span) -> V
+        if is_void(to) || x.v == NO_VALUE then return V(NO_VALUE, to)
+
+        if is_complex(to) || is_imaginary(to) || is_complex(x.ty) || is_imaginary(x.ty) then return self.complex_conv(x, to, at)
+
+        V(self.scalar_conv(x, to, at), to)
+    end conv_v
+
+    // `x` converted to C type `to`, neither complex nor imaginary: integers extended by their sign or
+    // wrapped; a test against zero for `_Bool`; a pointer's address exposed when it becomes an integer,
+    // and an integer's address given exposed provenance when it becomes a pointer, except a null pointer
+    // constant; a floating operand or result as `float_conv` has it.
+    scalar_conv(*self, x: V, to: CType, at: Span) -> ir.ValueId
         if is_void(to) || x.v == NO_VALUE then return NO_VALUE
 
         if is_floating(to) || is_floating(x.ty) then return self.float_conv(x, to)
@@ -203,7 +219,7 @@ impl Lowerer
         if from_ptr then return self.resize(self.b.ptr_expose(x.v), false, bits)
 
         self.resize(x.v, self.signed(x.ty), bits)
-    end conv
+    end scalar_conv
 
     // The bits of `v` when it is an integer constant of at most 64 bits, above its width zero.
     const_word(self, v: ir.ValueId) -> Option[u64] = self.b.f.value_at(v).def match
@@ -265,6 +281,11 @@ impl Lowerer
             Some(x) -> return V(self.float_value(unqual(ty), x), unqual(ty))
             None -> ()
 
+        // A complex or imaginary constant is its parts.
+        self.cvalue_of(e) match
+            Some(c) -> return self.complex_constant(unqual(ty), c)
+            None -> ()
+
         e.kind match
             Name(_) -> self.load_value(self.lv(e), e.span)
             IntLit(_, _) -> self.placeholder(ty)
@@ -276,15 +297,7 @@ impl Lowerer
             Binary(op, l, r) -> self.binary(op, l, r, e)
             Assign(op, t, v) -> self.assign(op, t, v, e)
             Cond(c, y, n) -> self.conditional(c, y, n, e)
-            Cast(_, x) ->
-                // A variably modified type name's sizes are evaluated with the cast (§6.7.6.2p5).
-                self.eval_type_name(e)
-
-                val x0 = self.rv(x)
-
-                self.at(e.span.start)
-
-                if is_void(ty) then V(NO_VALUE, ty) else V(self.conv(x0, unqual(ty), e.span), unqual(ty))
+            Cast(_, _) -> self.cast_chain(e)
             // Not a constant, so of a variable-length array type: the operand is evaluated, and the
             // size is read as the program runs (§6.5.3.4p2).
             SizeofExpr(x) ->
@@ -310,6 +323,44 @@ impl Lowerer
             _ -> self.placeholder(ty)
     end rv
 
+    // The value of the cast `e`. A cast of a cast of a cast … is walked with a stack of this
+    // function's own, so its depth costs no host stack: each type name's sizes are evaluated on the
+    // way in (a variably modified one's are evaluated with its cast, §6.7.6.2p5), the innermost
+    // operand next, and each conversion on the way out.
+    cast_chain(*self, e: Expr) -> V
+        var chain: Buf[Expr] = buf()
+        var inner = e
+        var acc = V(NO_VALUE, t_void())
+
+        loop
+            chain.push(inner)
+            self.eval_type_name(inner)
+
+            val x = inner.kind match
+                Cast(_, y) -> y
+                _ -> inner
+            val more = (x.kind is Cast(_, _)) && !is_error(self.type_of(x)) && !self.folded(x)
+
+            if !more
+                acc = self.rv(x)
+                break
+
+            self.at(x.span.start)
+            inner = x
+
+        var k = chain.len()
+
+        while k > 0
+            k -= 1
+
+            val ty = self.type_of(chain[k])
+
+            self.at(chain[k].span.start)
+            acc = if is_void(ty) then V(NO_VALUE, ty) else self.conv_v(acc, unqual(ty), chain[k].span)
+
+        acc
+    end cast_chain
+
     // What reading the lvalue `x` gives: an array its first element's address, a function its own, a
     // struct or union the address of its bytes, a bit-field its value promoted by its width, any other
     // object its value.
@@ -323,6 +374,8 @@ impl Lowerer
         if is_record(t) then return V(x.addr, unqual(t))
 
         if is_error(t) then return self.placeholder(t_int())
+
+        if is_complex(t) then return self.load_complex(x, at)
 
         x.bf match
             Some(bf) ->
@@ -570,7 +623,7 @@ impl Lowerer
 
             self.at(e.span.start)
 
-            return V(self.b.ext(false, self.m.int(32), t), ty)
+            return V(self.b.ext(false, self.value_type(t_int(), e.span), t), ty)
 
         // A chain of `+`, `-` and `~` is walked with a stack of this function's own, so its length
         // costs no host stack: the innermost operand first, then each operator outward.
@@ -610,8 +663,11 @@ impl Lowerer
 
         if op == "+" then return v
 
-        // `fneg` flips the sign bit and nothing else: of a zero, an infinity and a NaN too.
-        if is_floating(v.ty) then return V(self.b.fun(ir.FuNeg, ir.fp_default(), v.v), v.ty)
+        // `fneg` flips the sign bit and nothing else: of a zero, an infinity and a NaN too; of each
+        // part of a complex number.
+        if is_complex(v.ty) then return V(self.b.fun(ir.FuNeg, ir.fp_default(), v.v), v.ty, self.b.fun(ir.FuNeg, ir.fp_default(), v.im))
+
+        if is_fp(v.ty) then return V(self.b.fun(ir.FuNeg, ir.fp_default(), v.v), v.ty)
 
         if op == "~" then return V(self.b.bit_not(v.v), v.ty)
 
@@ -702,7 +758,7 @@ impl Lowerer
 
             self.at(where)
 
-            return V(self.b.ext(false, self.m.int(32), t), ty)
+            return V(self.b.ext(false, self.value_type(t_int(), e.span), t), ty)
 
         val a = self.rv(l)
         val b = self.rv(r)
@@ -784,6 +840,8 @@ impl Lowerer
 
         if is_ptr(b.ty) then return V(self.step(b.v, a, pointee(b.ty), false, at), b.ty)
 
+        if !is_real(a.ty) || !is_real(b.ty) then return self.complex_arith(op, a, b, at)
+
         val ct = self.tables.common(a.ty, b.ty)
         val x = self.conv(a, ct, at)
         val y = self.conv(b, ct, at)
@@ -801,10 +859,23 @@ impl Lowerer
 
     // `e` as a condition: an `i1` that is `want` exactly when C's test of it is true. A comparison
     // compares, `!` inverts and `&&` and `||` short-circuit; anything else is compared with zero.
-    test(*self, e: Expr, want: bool) -> ir.ValueId
+    test(*self, e0: Expr, want0: bool) -> ir.ValueId
+        var e = e0
+        var want = want0
+
+        // A chain of `!` flips what is wanted, one operator at a time, with no host stack.
+        loop
+            val under = e.kind match
+                Unary(op, x) -> if op == "!" && self.value_of(e).is_none() then Some(x) else None
+                _ -> None
+
+            under match
+                Some(x) ->
+                    e = x
+                    want = !want
+                None -> break
+
         e.kind match
-            Unary(op, x) ->
-                if op == "!" && self.value_of(e).is_none() then return self.test(x, !want)
             Binary(op, l, r) ->
                 if self.value_of(e).is_none() && is_comparison(op)
                     return self.compare(op, l, r, e, want)
@@ -821,6 +892,8 @@ impl Lowerer
         // A floating value is true unless it compares equal to zero: a NaN is true, and so is its `!`
         // false.
         if is_floating(v.ty) then return self.b.fcmp(if want then ir.FpUne else ir.FpOeq, ir.fp_default(), v.v, self.float_value(v.ty, 0.0))
+
+        if is_fp(v.ty) then return self.complex_truth(v, want)
 
         val zero = if is_ptr(v.ty) then self.b.null_ptr() else self.int_value(v.ty, 0)
 
@@ -843,6 +916,8 @@ impl Lowerer
         if is_ptr(a.ty) || is_ptr(b.ty)
             x = self.conv(a, if is_ptr(a.ty) then a.ty else b.ty, e.span)
             y = self.conv(b, if is_ptr(b.ty) then b.ty else a.ty, e.span)
+        elif !is_ptr(a.ty) && !is_ptr(b.ty) && (!is_real(a.ty) || !is_real(b.ty))
+            return self.complex_equal(a, b, (op == "==") == want, e.span)
         elif is_floating(a.ty) || is_floating(b.ty)
             // In the common floating type, ordered: false when either is a NaN, but `!=`, which is
             // true. The opposite test is the unordered opposite, so `!(a < b)` is true for a NaN.
@@ -913,6 +988,9 @@ impl Lowerer
         elif !is_void(ty)
             results.push(self.value_type(ty, e.span))
 
+            // A complex number is both its parts.
+            if is_complex(ty) then results.push(self.value_type(ty, e.span))
+
         val here = self.b.cur
         val i = self.b.if_op(t, results.view(), true)
         var k: u32 = 0
@@ -924,13 +1002,20 @@ impl Lowerer
 
             self.at(e.span.start)
 
-            if results.is_empty() then self.b.yields([]) else self.b.yields([self.conv(v, ty, e.span)])
+            if results.is_empty()
+                self.b.yields([])
+            else
+                val r = self.conv_v(v, ty, e.span)
+
+                if is_complex(ty) then self.b.yields([r.v, r.im]) else self.b.yields([r.v])
 
             k += 1
 
         self.b.at(here)
 
-        if results.is_empty() then V(NO_VALUE, ty) else V(self.b.result(i, 0), ty)
+        if results.is_empty() then V(NO_VALUE, ty)
+        elif is_complex(ty) then V(self.b.result(i, 0), ty, self.b.result(i, 1))
+        else V(self.b.result(i, 0), ty)
     end conditional
 
     // `=` or a compound assignment: the value stored, as the left operand then holds it.
@@ -949,7 +1034,7 @@ impl Lowerer
 
                 return V(x.addr, t)
 
-            return self.stored(x, self.conv(v, t, e.span), e.span)
+            return self.store_v(x, self.conv_v(v, t, e.span), e.span)
 
         val old = self.load_value(x, e.span)
         val r = self.rv(value)
@@ -959,7 +1044,7 @@ impl Lowerer
         val bop = base_op(op)
         val res = if is_shift(op) then self.shift(bop, old, r, e.span, where) else self.arith_of(bop, old, r, t, e.span)
 
-        self.stored(x, self.conv(res, t, e.span), e.span)
+        self.store_v(x, self.conv_v(res, t, e.span), e.span)
     end assign
 
     // Stores `v`, of `x`'s type, to `x`, and gives the value it then holds, a bit-field's promoted.
@@ -1030,6 +1115,18 @@ impl Lowerer
             self.b.va_arg_into(self.layout_of(t, e.span), into, dst)
             return V(dst, t)
 
+        // A complex number in the variable part is passed as the aggregate of its parts (D445): it is
+        // copied out of the list as that layout, then its parts are loaded.
+        if is_complex(t)
+            val into = self.lv(ap).addr
+
+            self.at(e.span.start)
+
+            val dst = self.temp(t)
+
+            self.b.va_arg_into(self.complex_layout(t), into, dst)
+            return self.load_complex(LV(dst, t), e.span)
+
         val pt = self.tables.arg_promoted(t)
         val list = self.lv(ap).addr
 
@@ -1039,7 +1136,7 @@ impl Lowerer
 
         // A `float` read where a `double` was passed takes the low four bytes of the `double`, as
         // its bits, the way clang's code reads the slot on a little-endian target (D382).
-        if is_floating(t) && self.single(t) && !self.single(pt)
+        if is_fp(t) && self.single(t) && !self.single(pt)
             val low = self.b.trunc(ir.TrWrap, self.m.int(32), self.b.bitcast(self.m.int(64), v))
 
             return V(self.b.bitcast(self.value_type(t, e.span), low), t)
@@ -1054,6 +1151,10 @@ impl Lowerer
                 if is_overflow_builtin(n) then return self.overflow(n, args, e)
 
                 if is_float_builtin(n) then return self.classify(n, args, e)
+
+                complex_builtin(n) match
+                    Some((what, k)) -> return self.part_builtin(what, k, args[0], e)
+                    None -> ()
 
                 // `stdarg.h`'s macros: each list is named by its address, which the IR's `va.*`
                 // operations take (D220). `va_start`'s second argument only names the last parameter.
@@ -1102,8 +1203,9 @@ impl Lowerer
         // What each argument is passed as: a call through a declaration with no prototype passes
         // each promoted (§6.5.2.2p6), and its signature is made from them.
         var passed: Buf[CType] = buf()
-        // Whether a struct is among the arguments after a prototype's `...`: the call then says what it
-        // passes there, in a signature of its own that lists them (D420).
+        var regs = FloatRegs(self.t.float_arg_regs())
+        // Whether a struct or a complex number is among the arguments after a prototype's `...`: the
+        // call then says what it passes there, in a signature of its own that lists them (D420, D445).
         var listed = false
 
         for i in 0..<args.len()
@@ -1125,8 +1227,29 @@ impl Lowerer
 
                 self.b.copy(copy, v.v, self.b.int(self.m.ptr_bits, i64.wrap(self.size_of(pt))), self.align_of(pt), false)
                 ops.push(copy)
+
+                val _ = regs.takes(self.tables, pt)
+            elif is_complex(pt)
+                // Its two parts, or — where the convention passes the pair in memory whole, and
+                // after a prototype's `...`, where it is the aggregate of its parts (D445) — the
+                // address of a copy the call owns (`FloatRegs`).
+                val z = self.conv_v(v, pt, args[i].span)
+                val after_dots = proto && i >= params.len()
+
+                if after_dots then listed = true
+
+                if regs.takes(self.tables, pt) || after_dots
+                    val copy = self.temp(pt)
+
+                    self.store_v(LV(copy, pt), z, args[i].span)
+                    ops.push(copy)
+                else
+                    ops.push(z.v)
+                    ops.push(z.im)
             else
                 ops.push(self.conv(v, pt, args[i].span))
+
+                val _ = regs.takes(self.tables, pt)
 
         self.at(e.span.start)
 
@@ -1142,6 +1265,8 @@ impl Lowerer
         if is_void(ret) then return V(NO_VALUE, ret)
 
         if is_record(ret) then return V(dst, ret)
+
+        if is_complex(ret) then return V(self.b.result(inst, 0), ret, self.b.result(inst, 1))
 
         V(self.b.result(inst, 0), ret)
     end call
@@ -1218,7 +1343,7 @@ impl Lowerer
     end classify
 
     // The `i1` `t` as an `int`: 0 or 1.
-    truth_value(*self, t: ir.ValueId) -> V = V(self.b.ext(false, self.m.int(32), t), t_int())
+    truth_value(*self, t: ir.ValueId) -> V = V(self.b.ext(false, self.value_type(t_int(), Span(0, 0)), t), t_int())
 
     // `__builtin_add_overflow(a, b, r)` and its kin, as clang computes them: both operands extended to
     // the narrowest integer that holds every value of the three types — signed if any is, one bit

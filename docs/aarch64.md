@@ -237,7 +237,12 @@ The selection rules cover, among others:
 | `store.atomic release`, `seq_cst` | `stlr` |
 | `rmw.add` etc. | LSE: `ldadd`, `ldclr` (and with the complement), `ldeor`, `ldset`, `ldsmax`…, `swp`, with `a`/`l`/`al` for the ordering (checked: `seq_cst` fetch-add is `ldaddal`) |
 | `cmpxchg` | `cas` with its ordering suffix; `i128`: `casp` |
+| `load.atomic relaxed`, `store.atomic relaxed` | `ldr`, `str` (single-copy atomic when aligned) |
+| `rmw.sub`, `rmw.and` | `neg` then `ldadd`; `mvn` then `ldclr` |
+| `rmw.nand`, the float `rmw`s | a loop of `cas` (legalisation's) |
+| `load.atomic.pair`, `store.atomic.pair` | `ldp`, `stp`, with `dmb` for the ordering (D485) |
 | `fence` | `dmb ish` (`dmb ishld` for `acquire`) |
+| `fence.signal` | nothing |
 | `switch` | a compare tree, or a bounds check and a jump table; a switch that only maps values to constants becomes a table lookup in the optimiser, before selection |
 | `trap` | `brk #1` (checked) |
 
@@ -453,6 +458,21 @@ supply one of these, EMIT calls theirs by its established name, and `emitrt` sup
 generic `__atomic_*` functions in **libSystem**, and never to `emitrt`, so that a clang-compiled
 object touching the same atomic takes the same lock (`ir.md § Atomics`, D71). Everything up to 16
 bytes is inline: LSE, LSE2's single-copy-atomic `ldp`/`stp`, and `casp`.
+
+**Decided (Claude, 2026-12-12, D484):** legalisation writes every atomic over the integer of its
+bits (a float by `bitcast`), in the table's shape: a `w` or `x` register or a pointer as it is; a byte
+or half at its own width (`ldaddb`, `casb`); sixteen bytes as the `.pair` forms; above sixteen, the
+generic calls. `nand`, the float operations and every `rmw` of sixteen bytes become a loop of weak
+`cmpxchg` from a `relaxed` load; above sixteen bytes, every `rmw` but `xchg` (`__atomic_exchange`) is
+a loop over `__atomic_compare_exchange`. A volatile atomic that would become a loop or a call is
+refused. **Decided (Claude, 2026-12-12, D485):** selection is clang's mapping, word for word, but for
+a `seq_cst` sixteen-byte load, which is `dmb ish; ldp; dmb ishld` (clang omits the first barrier, so
+an earlier `seq_cst` `stlr` may pass the `ldp`); `casp` takes its pairs fixed in `x0`–`x3`, and counts
+as a call for allocation until the allocator can move a live-through value out of a fixed register
+(D488).
+**Decided (Claude, 2026-12-12, D486):** the generic calls take frame buffers and C's order numbers,
+`__atomic_compare_exchange` answers an `i1`, and the sized functions are never called, since every
+width up to sixteen bytes is inline here.
 
 C's `_Complex` `*` and `/` helpers (`__muldc3`, `__divdc3` and their `sc3` forms) also come from
 libSystem. `emitrt` carries C copies only for the interpreter and for targets without compiler-rt

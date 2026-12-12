@@ -553,12 +553,27 @@ C's `consume` is written `acquire`, as every compiler treats it.
 | `load.atomic O T, %p, align A` | an atomic load |
 | `store.atomic O %v, %p, align A` | an atomic store |
 | `rmw.OP O %p, %v, align A` | atomically replace `*p` with `*p OP %v`; the result is the old value. OP is `xchg`, `add`, `sub`, `and`, `or`, `xor`, `nand`, `min.s`, `min.u`, `max.s`, `max.u`, `fadd`, `fsub`, `fmin`, `fmax` |
-| `cmpxchg O_ok O_fail %p, %expected, %new, align A` | two results: the old value and an `i1` that is set when it equalled `%expected` and `%new` was stored. `O_fail` is no stronger than `O_ok` and is not `release` or `acq_rel`. `cmpxchg.weak` may fail spuriously |
+| `cmpxchg O_ok O_fail %p, %expected, %new, align A` | two results: the old value and an `i1` that is set when it equalled `%expected` and `%new` was stored. `O_fail` is not `release` or `acq_rel`, and may be stronger than `O_ok`. `cmpxchg.weak` may fail spuriously |
 | `fence O` | a fence; O is not `relaxed` |
-| `fence.signal O` | orders only with a signal handler on the same thread (C's `atomic_signal_fence`): a compiler barrier, no instruction |
+| `fence.signal O` | orders only with a signal handler on the same thread (C's `atomic_signal_fence`): a compiler barrier, no instruction; O is not `relaxed` |
+| `load.atomic.pair O T, %p, align A` | two results of integer type `T`: the halves of one atomic access of twice `T`'s bytes, the low half (at `%p`) first |
+| `store.atomic.pair O %lo, %hi, %p, align A` | one atomic store of two halves |
+| `cmpxchg.pair O_ok O_fail %p, %elo, %ehi, %nlo, %nhi, align A` | three results: the old halves and the `i1`, set when both halves equalled the expected ones |
 
-- An atomic access is of an integer, float or pointer type, its alignment is at least its size, and
-  its size is a power of two. Wider than the target's native atomic width is legal. The target
+The `.pair` forms are what legalisation writes for an atomic two registers wide (`ldp`/`stp` and
+`casp` on AArch64); a front end may write them too. Each takes `.volatile`, and `cmpxchg.pair` takes
+`.weak`, written after it (`cmpxchg.pair.weak.volatile`).
+
+**Decided (Claude, 2026-12-12, D481):** a failure ordering may be stronger than the success ordering
+(C++17's P0418); the rule C17 states bought an implementation nothing, since every target makes the
+combination, and refusing it only moved the strengthening into each front end.
+
+- An atomic access is of an integer, float or pointer type, its alignment is at least the bytes it
+  moves, and an integer is a power-of-two number of whole bytes (`i8`, `i16`, … `i256` and wider;
+  never `i1`, `i12`, `i24` or `i100`). **Decided (Claude, 2026-12-12, D480):** an odd width is
+  refused, not rounded up: rounding would make the access touch, and carry into, a byte the type does
+  not cover, and a front end already knows its container (clang lays `_Atomic _BitInt(24)` out in
+  four bytes). Wider than the target's native atomic width is legal. The target
   lowers such an access to a lock-free sequence if one exists. Otherwise it becomes a call into the
   **`__atomic_*` ABI**: the sized functions (`__atomic_load_16`, `__atomic_fetch_add_8`, …) up to
   16 bytes, and the generic ones (`__atomic_load(n, p, ret, order)`, …) above that.
@@ -581,15 +596,27 @@ C's `consume` is written `acquire`, as every compiler treats it.
   and/or `writes`. A `relaxed` load may still not be merged with another load, nor removed; it may be
   removed only if its result is unused and its address is known valid.
 - Comparison in `cmpxchg` is bitwise (a float `-0.0` does not match `+0.0`; a NaN matches itself
-  bit for bit).
+  bit for bit). **Decided (Claude, 2026-12-12, D483):** a poison expected value, or poison in the
+  memory compared, is a frozen value, so the comparison may go either way and is never undefined: a
+  `cmpxchg` loop compares a value read from memory with that memory, and an uninitialised object must
+  not make it undefined where the `rmw` it replaces is not.
 - Mixing atomic and non-atomic accesses to the same bytes is allowed when happens-before orders
   them (initialisation before publication is the common case). Mixing atomic accesses of different
-  sizes to overlapping bytes is undefined behaviour, a data race in the model's terms.
+  sizes to overlapping bytes is undefined behaviour when happens-before does not order them, a data
+  race in the model's terms. **Decided (Claude, 2026-12-12, D482):** accesses one thread sequences
+  never race, so a mix of sizes there (memory reused at another size, a union) is defined; the
+  earlier text made every mix undefined.
+- **Decided (Claude, 2026-12-12, D487):** every atomic and fence is pinned by its `sync` alone: no
+  pass needs a rule of its own for them, and an unused `relaxed` load stays until a pass proves its
+  address valid.
 
 The interpreter runs a program's threads one at a time, switching at `sync` operations, and checks
 each non-atomic access against the vector clocks happens-before gives, so a race is reported where it
 happens. It does not explore the weaker outcomes `relaxed` allows; a model checker for those is a
-separate, later tool.
+separate, later tool. **As built (D482):** the interpreter has no threads yet, so it runs every
+atomic as the access of its bytes, a fence as nothing, and `cmpxchg.weak` without spurious failure
+(one of the outcomes it allows); the schedule, the vector clocks and the race and mixed-size checks
+arrive with threads. The scope word of D18 is not built (Deferred, item 7).
 
 **Decided (Claude, 2026-12-10, D17):** C11's model and orderings (RC11), the operation list, float
 read-modify-writes, runtime calls for widths with no lock-free sequence, through the `__atomic_*`

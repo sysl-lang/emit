@@ -74,6 +74,14 @@ op_word(op: Op) -> string = op match
     OpAlloca(_) -> "alloca"
     OpCopy(_, _) -> "copy"
     OpFill(_) -> "fill"
+    OpLoadAtomic(_, _, _, _) -> "load.atomic"
+    OpStoreAtomic(_, _, _) -> "store.atomic"
+    OpRmw(k, _, _, _) -> "rmw." + rmw_name(k)
+    OpCmpxchg(_, _, _, _, _) -> "cmpxchg"
+    OpFence(_, signal) -> if signal then "fence.signal" else "fence"
+    OpLoadAtomicPair(_, _, _, _) -> "load.atomic.pair"
+    OpStoreAtomicPair(_, _, _) -> "store.atomic.pair"
+    OpCmpxchgPair(_, _, _, _, _) -> "cmpxchg.pair"
     OpStackSave -> "stack.save"
     OpStackRestore -> "stack.restore"
     OpVaStart -> "va.start"
@@ -252,6 +260,8 @@ private ir_refers(c: *Checker[IrLevel], i: InstId) -> string
         OpBitcast(to) -> Some(to)
         OpPtrFromExposed(to) -> Some(to)
         OpLoad(to, _, _) -> Some(to)
+        OpLoadAtomic(to, _, _, _) -> Some(to)
+        OpLoadAtomicPair(to, _, _, _) -> Some(to)
         OpVaArg(to) -> Some(to)
         _ -> None
 
@@ -330,6 +340,13 @@ private specific(c: *Checker[IrLevel], b: BlockId, i: InstId, a: []const ValueId
         OpAlloca(align) -> aligned(c, i, align)
         OpCopy(align, _) -> aligned(c, i, align)
         OpFill(align) -> aligned(c, i, align)
+        OpLoadAtomic(t, _, align, _) -> atomic_aligned(c, i, align, t, 1)
+        OpStoreAtomic(_, align, _) -> if ts.len > 0 then atomic_aligned(c, i, align, ts[0], 1)
+        OpRmw(_, _, align, _) -> if ts.len > 1 then atomic_aligned(c, i, align, ts[1], 1)
+        OpCmpxchg(_, _, _, align, _) -> if ts.len > 1 then atomic_aligned(c, i, align, ts[1], 1)
+        OpLoadAtomicPair(t, _, align, _) -> atomic_aligned(c, i, align, t, 2)
+        OpStoreAtomicPair(_, align, _) -> if ts.len > 0 then atomic_aligned(c, i, align, ts[0], 2)
+        OpCmpxchgPair(_, _, _, align, _) -> if ts.len > 1 then atomic_aligned(c, i, align, ts[1], 2)
         // Only a variadic function has arguments after its parameters to start a list over; a list
         // started elsewhere may still be read anywhere it is passed (a `vprintf`).
         OpVaStart -> if !c.env.sig_at(c.f.sig).variadic then c.fail(i, "is in a function that is not variadic")
@@ -339,6 +356,33 @@ end specific
 
 private aligned(c: *Checker[IrLevel], i: InstId, a: u32)
     if !is_power_of_two(a) then c.fail(i, s"alignment ${a} is not a power of two")
+
+// An atomic access's alignment, `a`, is a power of two and at least the bytes it moves: `parts`
+// values of type `t` (`docs/ir.md § Atomics and the memory model`).
+private atomic_aligned(c: *Checker[IrLevel], i: InstId, a: u32, t: TypeId, parts: u64)
+    if !is_power_of_two(a)
+        c.fail(i, s"alignment ${a} is not a power of two")
+        return
+
+    val bytes = parts * atomic_bytes(c.env, t)
+
+    // A type no atomic access has is refused once, by the operand rule.
+    if atomic_type(c.env, t) && u64(a) < bytes then c.fail(i, s"alignment ${a} is below the ${bytes} bytes it moves")
+
+// The bytes an access of scalar type `t` moves, or 0 for a vector.
+atomic_bytes(m: &Module, t: TypeId) -> u64 = m.type_at(t) match
+    TInt(n) -> (u64(n) + 7) / 8
+    TFloat(f) -> u64(float_bits(f)) / 8
+    TPtr(_) -> u64(m.ptr_bits) / 8
+    _ -> 0
+
+// Whether `t` is a type an atomic access may move: an integer, a float or a pointer of a power-of-two
+// number of whole bytes.
+atomic_type(m: &Module, t: TypeId) -> bool = m.type_at(t) match
+    TInt(n) -> n % 8 == 0 && is_power_of_two(n / 8)
+    TFloat(_) -> true
+    TPtr(_) -> true
+    _ -> false
 
 // An `if`'s or `block`'s regions' entries take no parameters.
 private no_entry_params(c: *Checker[IrLevel], i: InstId)
@@ -468,6 +512,46 @@ private struct Rules
     private retype(self, from: TypeId, to: TypeId, kind_ok: bool, kind: string) -> string =
         if kind_ok then self.same_lanes(from, to) else s"the target ${self.ty(to)} is not ${kind}"
 
+    // -- atomics ---------------------------------------------------------------------------------
+
+    // What is wrong with `t` as the type an atomic access moves.
+    private atomic(self, t: TypeId) -> string = self.m.type_at(t) match
+        TInt(_) -> if atomic_type(self.m, t) then "" else s"an atomic access moves a power-of-two number of whole bytes, and ${self.ty(t)} is not one"
+        TFloat(_) -> ""
+        TPtr(_) -> ""
+        _ -> s"an atomic access moves an integer, a float or a pointer, not ${self.ty(t)}"
+
+    // What is wrong with `t` as each half of a `.pair` access: an integer of a power-of-two number of
+    // whole bytes.
+    private half(self, t: TypeId) -> string =
+        if self.m.type_at(t) is TInt(_) then self.atomic(t) else s"each half of a pair is an integer, not ${self.ty(t)}"
+
+    // Operand `k` is of operand `j`'s type.
+    private like(self, ts: []const TypeId, k: usize, j: usize) -> string =
+        if ts[k] == ts[j] then "" else s"operand ${k} is ${self.ty(ts[k])}, not ${self.ty(ts[j])} like operand ${j}"
+
+    private loads(self, o: Ordering) -> string = if o == OrRelease || o == OrAcqRel then s"a load may not be `${ordering_name(o)}`" else ""
+
+    private stores(self, o: Ordering) -> string = if o == OrAcquire || o == OrAcqRel then s"a store may not be `${ordering_name(o)}`" else ""
+
+    // A `cmpxchg` that fails only loads, so its failure ordering is a load's.
+    private fails(self, o: Ordering) -> string =
+        if o == OrRelease || o == OrAcqRel then s"its failure ordering may not be `${ordering_name(o)}`: a failed exchange only loads" else ""
+
+    // What is wrong with `t` as the value `rmw.k` combines: a float for `fadd`, `fsub`, `fmin` and
+    // `fmax`, any atomic type for `xchg`, an integer for the rest.
+    private rmw_value(self, k: RmwOp, t: TypeId) -> string
+        val name = rmw_name(k)
+
+        if k == RwXchg then return self.atomic(t)
+
+        if rmw_float(k)
+            if !(self.m.type_at(t) is TFloat(_)) then return s"`rmw.${name}` takes a float, not ${self.ty(t)}"
+        else if !(self.m.type_at(t) is TInt(_))
+            return s"`rmw.${name}` takes an integer, not ${self.ty(t)}"
+
+        self.atomic(t)
+
     // What is wrong with `op`'s operands, of types `ts` (as many as `desc(op).operands` asks), or "".
     private rule(self, op: Op, ts: []const TypeId) -> string = op match
         OpArith(_, _) -> first(self.need_int(ts, 0), self.same(ts))
@@ -507,6 +591,17 @@ private struct Rules
         OpAlloca(_) -> self.need_scalar_int(ts, 0)
         OpCopy(_, _) -> first(self.need_scalar_ptr(ts, 0), first(self.need_scalar_ptr(ts, 1), self.need_scalar_int(ts, 2)))
         OpFill(_) -> first(self.need_scalar_ptr(ts, 0), first(self.need_type(ts, 1, self.m.int(8)), self.need_scalar_int(ts, 2)))
+        OpLoadAtomic(t, o, _, _) -> first(self.need_scalar_ptr(ts, 0), first(self.atomic(t), self.loads(o)))
+        OpStoreAtomic(o, _, _) -> first(self.need_scalar_ptr(ts, 1), first(self.atomic(ts[0]), self.stores(o)))
+        OpRmw(k, _, _, _) -> first(self.need_scalar_ptr(ts, 0), self.rmw_value(k, ts[1]))
+        OpCmpxchg(_, fail, _, _, _) ->
+            first(self.need_scalar_ptr(ts, 0), first(self.atomic(ts[1]), first(self.like(ts, 2, 1), self.fails(fail))))
+        OpFence(o, _) -> if o == OrRelaxed then "a fence may not be `relaxed`" else ""
+        OpLoadAtomicPair(t, o, _, _) -> first(self.need_scalar_ptr(ts, 0), first(self.half(t), self.loads(o)))
+        OpStoreAtomicPair(o, _, _) -> first(self.need_scalar_ptr(ts, 2), first(self.half(ts[0]), first(self.like(ts, 1, 0), self.stores(o))))
+        OpCmpxchgPair(_, fail, _, _, _) ->
+            first(self.need_scalar_ptr(ts, 0), first(self.half(ts[1]), first(self.like(ts, 2, 1), first(self.like(ts, 3, 1),
+                first(self.like(ts, 4, 1), self.fails(fail))))))
         OpStackRestore -> self.need_scalar_ptr(ts, 0)
         OpVaStart -> self.need_scalar_ptr(ts, 0)
         OpVaArg(_) -> self.need_scalar_ptr(ts, 0)

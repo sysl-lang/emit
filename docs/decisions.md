@@ -4564,6 +4564,185 @@ anyway; listing all of them is the rule with no case analysis.
 is `adr` and `blr`, not `bl`, since selection does not yet see that an indirect callee is a known
 function; that is a selection rule to add, and nothing in the IR stands in its way.
 
+## D440. cmit offers Annex G's imaginary types
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D440) · supersedes the refusal in D63*
+
+**Question:** C17 makes `_Imaginary` a keyword and Annex G gives it three types. Clang and GCC
+offer none, and D63 refused them. Does cmit have them?
+**Decision:** yes: `float _Imaginary`, `double _Imaginary` and `long double _Imaginary`, each one
+value of its real type's format, with §G.4's conversions and §G.5's operator tables — a sum of
+imaginaries is imaginary, their product and quotient real, a real times an imaginary imaginary, a
+real plus an imaginary complex. `I` is `_Imaginary_I` (§7.3.1p4).
+**Alternatives:** *Refuse them, as clang does* — the user asked for every optional part of C17, and
+without the type `x + y*I` multiplies a zero real part by `y`, so an infinite `y` puts a NaN in the
+real part; clang needs `__builtin_complex` and a brace-pair extension to write `CMPLX` at all.
+*Parse the type and treat it as complex with a zero real part* — the zero is exactly what Annex G's
+tables exist to avoid.
+**Why:** an imaginary type costs one float and a domain tag in the checker, and it makes complex
+construction exact in the language itself: `CMPLX` is the standard's own expression, and the
+header needs no extension.
+
+## D441. A complex number is two SSA values, and two scalar arguments at a call; `byval` only where one register is left
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D441) · refines D60*
+
+**Question:** D60 made a complex value a pair of SSA scalars in lowering and `struct { T, T }` in
+signatures (`byval`, `sret`). The AArch64 back end does not pass a struct of floats yet. How does
+a complex number cross a call?
+**Decision:** a complex result is two results; a complex parameter is two parameters, the real
+part first. That is exactly where AAPCS64's homogeneous-aggregate rule puts the pair — two
+floating registers, or two stack slots at the parts' own size once the registers are gone — in
+every case but one: when exactly one floating register is left, the convention passes the
+aggregate on the stack whole and closes the bank (§6.8.2 C.2–C.3). In that case, and only then,
+the parameter is `byval %complex.fN`. cmit counts the registers the earlier arguments take
+(`FloatRegs`): 1 for a real or imaginary float, 2 for a complex number, a struct's or union's
+floating members when it is a homogeneous aggregate of one format and at most four members, and
+all that are left when such an aggregate does not fit. `Target.float_arg_regs` is the count (8 on
+Darwin arm64; 0 on Bitty8, where nothing is ever passed whole).
+**Alternatives:** *`byval`/`sret` always, as D60 said* — right by construction, but every complex
+call on the machine would wait for the back end's aggregate support, and a result would go through
+memory in the IR. *Two scalars always* — wrong in the one-register case, silently: the real part
+would ride in `v7`. *A complex marker on a scalar pair in the IR signature* — a new IR concept for
+one front end; D74 already found the layout sufficient.
+**Why:** the pair is the aggregate wherever the convention does not look at it as a whole, so the
+common case needs nothing from the back end and keeps both parts in SSA values. The cost is that
+cmit knows one number about the target's convention; clang's front end knows the whole of it.
+When the back end passes homogeneous aggregates the `byval` case and a struct holding a complex
+number go live by themselves — their tests wait, quoting the refusal.
+
+## D442. `z * w` and `z / w` are Annex G's algorithms, written in C and compiled into the unit
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D442) · supersedes D62 and D61's `CX_LIMITED_RANGE`*
+
+**Question:** complex multiplication and division must give §G.5.1's infinities and zeros. D61
+chose clang's shape (the product inline with a call when both parts are NaN, the quotient a call)
+and D62 put the callee in libSystem for the machine and in a C copy for the interpreter. Where do
+the functions live?
+**Decision:** in the unit. `complex_rt.sysl` holds their C text — §G.5.1's two examples,
+`__cmit_cmul` and `__cmit_cdiv`, with a `copysign`, a `logb` and a `scalbn` on the value's bits —
+once for both formats; a unit that multiplies or divides complex numbers gets the functions it
+called lowered into its own module as internal functions. The product stays inline with the
+NaN-guarded call (D61). `#pragma STDC CX_LIMITED_RANGE` is dropped: it is a permission, and one
+arithmetic for every program is worth more than the instructions it would save.
+**Alternatives:** *libSystem's `__muldc3`/`__divdc3` on the machine* (D62, clang) — the interpreter
+cannot run them, so the interpreter and the machine would run different code, and they do differ:
+libSystem's are built with floating-point contraction and fuse `a*c + b*d`, so
+`(1e300 + 1e300i) / (1e300 + 1e300i)` is `1 - 1.2e-17i` there and exactly `1 + 0i` unfused. *Host
+functions in the interpreter* — a third implementation to hold equal. *Building the algorithm with
+the IR builder* — some 150 operations written by hand where 60 lines of C say it. *A runtime
+library (`emitrt`)* — a build, a link step and an ABI for four functions.
+**Why:** the interpreter is the reference the machine is held to (D191), so both must run the same
+operations; a function in the module is visible to the optimiser, inlinable, and needs nothing at
+link time; and writing it in C has cmit compile its own runtime. Where cmit's quotient differs
+from a clang-built program's it is by libSystem's contraction, and cmit's is the value compiler-rt's
+source gives when built as written: the tests' oracle is that source built with
+`-ffp-contract=off`.
+
+## D443. `~`, `++`, `--` and the relational operators refuse a complex or imaginary operand
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D443)*
+
+**Question:** GNU C reads `~z` as the conjugate and clang takes `z++`; ISO C has neither, and gives
+`<` no meaning for a complex number. Which does cmit follow?
+**Decision:** the standard: `~` needs an integer (§6.5.3.3p1), `++` and `--` a real or pointer
+type (§6.5.2.4p1, §6.5.3.1p1), `< <= > >=` real operands (§6.5.8p2) — an imaginary operand is not
+real either. Each is refused by name. The conjugate is `conj`, a builtin in line.
+**Alternatives:** *GNU's `~`* — an operator whose meaning changes with its operand's domain, for
+something `conj` says. *Ordering imaginaries by their value* — Annex G does not.
+**Why:** each is a constraint, and a program that needs the extension says so in a diagnostic
+rather than computing something a conforming compiler would not.
+
+## D444. `I` is the builtin `__builtin_imaginary_i`; `CMPLX` is the standard's expression; no GNU complex extensions
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D444) · supersedes D64*
+
+**Question:** `<complex.h>` must define `_Imaginary_I`, `_Complex_I`, `I` and `CMPLX` as constant
+expressions. D64 planned GNU's `1.0iF` constants and clang's brace-pair initializer, to read the
+SDK's header. What does cmit's own header use?
+**Decision:** one builtin, `__builtin_imaginary_i`: a constant of type `float _Imaginary` whose
+value is 1. `_Imaginary_I` is it, `I` is `_Imaginary_I`, `_Complex_I` is it cast to
+`float _Complex`, and `CMPLX(x, y)` is §7.3.9.3's `((double complex)((double)(x) + _Imaginary_I *
+(double)(y)))`. Lowering makes a product with the constant 1 no operation, so the expression is
+the pair `(x, y)`. GNU imaginary constants, brace-pair complex initializers, `__builtin_complex`,
+`__real__` and `__imag__` are not accepted.
+**Alternatives:** *The `i` suffix* — in GNU C `1.0i` is complex, so with an imaginary type the same
+spelling would have another type than in every other compiler. *`__builtin_complex`* — needed
+only where `x + I*y` is inexact, which here it is not.
+**Why:** cmit ships its own headers (D187), so nothing forces the SDK's spellings, and the
+imaginary type lets the standard's text be the implementation.
+
+## D445. A complex number after the `...` is passed, and read by `va_arg`, as the layout of its parts
+*2026-12-12 · `cmit.md` § Complex numbers; `cmit/lower_expr.sysl`, `lower.sysl` · Decided (Claude, 2026-12-12, D445)*
+
+**Question:** on Darwin a variadic complex argument goes to the stack as the aggregate it is — 16
+bytes for `double _Complex`, one 8-byte slot holding both floats for `float _Complex` — and under
+AAPCS64 proper it may ride in registers. Does cmit pass the parts?
+**Decision:** no: it passes the aggregate, exactly as a struct after the dots (D420, D424). The call
+lists every argument after the dots, a complex one `byval %complex.fN` (the address of a copy the
+call owns), and goes through the function's address; `va_arg(ap, T _Complex)` is `va.arg
+%complex.fN, %ap into` a temporary, whose two parts are then loaded into SSA values. The target
+places the layout (D421, D423), so cmit's caller and callee and clang's agree by construction.
+**Alternatives:** *Two `f64` arguments for `double _Complex`* — the right bytes on Darwin, where
+each takes a slot, and wrong under AAPCS64 proper. *A `float _Complex` packed into an `i64`* — a
+front end forging a slot's bytes. *Refuse it until the IR could say it* — what this entry first
+decided, while the variable part's arguments were scalars only.
+**Why:** the IR's signature is written in C terms so that the target lays it out (D40); encoding
+Darwin's stack in the front end would have to be undone for the next target. An imaginary value is
+a scalar and passes as one.
+
+## D446. The checker folds complex constants with the steps lowering emits
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D446)*
+
+**Question:** a static initializer of complex type is an arithmetic constant expression (§6.6p8).
+How is `(1 + 2*I) / (3 - 4*I)` evaluated at compile time?
+**Decision:** `check_complex.sysl` folds `+ - * /` over the operands' domains exactly as
+`lower_complex.sysl` emits them: each step rounded in the operands' format, a real or imaginary
+operand supplying one part, and §G.5.1's product and quotient in sysl with `sysl.math`'s `ilogb`
+and `scalbln`. A constant carries its real part and, when its type is complex, its imaginary part.
+**Alternatives:** *Fold only `+` and `-`* — a quotient could not initialize a static object.
+*Run the C helper in the interpreter at compile time* — the checker would depend on lowering.
+**Why:** a constant must equal what the program would compute (D191's rule, at compile time), so
+the folder mirrors the lowering; tests print both for the same expressions, special values
+included.
+
+## D447. A `float _Imaginary` argument is promoted to `double _Imaginary`
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D447)*
+
+**Question:** the default argument promotions name `float` (§6.5.2.2p6); Annex G does not say what
+a `float _Imaginary` becomes in a variadic call or a call without a prototype.
+**Decision:** a `double _Imaginary`, and `va_arg(ap, float _Imaginary)` draws clang's
+promotable-type warning. A `float _Complex` is not promoted (the paragraph does not name it, and
+its ABI is its own).
+**Alternatives:** *No promotion* — a `float` in the variable part, which no convention has.
+**Why:** an imaginary value travels as its one float does, and a `float` there travels as a
+`double`.
+
+## D448. `<tgmath.h>` is generic selections; an imaginary argument counts as complex
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D448)*
+
+**Question:** §7.25's sixty macros choose a function by their arguments' types. How does cmit's
+header choose, and what of §G.7's rules for imaginary arguments?
+**Decision:** each macro is a `_Generic` over the sum of a typed zero for each generic argument
+(`__cmit_tg`): the usual arithmetic conversions of the zeros give §7.25p3's type — `float` only
+when every argument is, `double` for an integer, complex when any is. An imaginary argument's zero
+is the complex one of its real type, so `cos(I * y)` calls `ccos`.
+**Alternatives:** *A compiler builtin per macro* (GCC's `__builtin_tgmath`) — sixty names in the
+compiler for what C11 can say. *§G.7's table* (`cos` of an imaginary is the real `cosh`) — a second
+selection per macro for a result that differs only in type.
+**Why:** `_Generic` is the feature C11 added for this; the value is right, and Annex G is not
+claimed (D449).
+
+## D449. `__STDC_IEC_559_COMPLEX__` is not defined; `__STDC_NO_COMPLEX__` is gone
+*2026-12-12 · `cmit.md` § Complex numbers · Decided (Claude, 2026-12-12, D449) · keeps D63's first half*
+
+**Question:** cmit has the imaginary types and §G.5's arithmetic. Does it claim Annex G?
+**Decision:** no. `__STDC_NO_COMPLEX__` is no longer defined, since the types and `<complex.h>`
+are there; `__STDC_IEC_559_COMPLEX__` stays undefined.
+**Alternatives:** *Define it as 1* — the macro promises the whole annex: the floating-point
+exceptions its operators raise (cmit's operations are `ignore`, D381, and Annex F is not claimed),
+§G.6's special values for all 66 library functions (libSystem's to meet, unaudited), and §G.7's
+`<tgmath.h>` (D448).
+**Why:** a feature macro is a promise to programs that test it. What cmit does meet — the types,
+the conversions, the operator tables, the infinities of `*` and `/` — it does without the macro.
+**Revisit when:** Annex F is claimed for EMIT's float lowering and libSystem's complex functions
+are audited against §G.6.
+
 ## D460. What is a partition of memory: a slot or an internal global whose address never escapes
 *2026-12-12 · `optimizer.md` § Memory and effects, § (g); `opt/memory.sysl` · Decided (Claude,
 2026-12-12, D460)*
@@ -4736,3 +4915,152 @@ strongest check, and the corpus at `-O1` already compares whole programs; the sa
 error in the offset arithmetic on values no corpus program happens to reach.
 **Why:** the samples run the graph's own operations, so they check the linear forms and the
 provenance reading against what the values are, not against a second copy of the same reasoning.
+
+## D480. An atomic moves a power-of-two number of whole bytes; odd widths are refused, not rounded
+*2026-12-12 · `ir.md` § Atomics and the memory model · Decided (Claude, 2026-12-12, D480)*
+
+**Question:** "Its size is a power of two" — of what, for `i1`, `i12`, `i24` or `i100`, whose store
+size is ⌈N/8⌉ bytes and whose top byte has bits above the width?
+**Decision:** an atomic access moves an integer of 8·2ᵏ bits, any float, or a pointer; the
+verifier refuses every other integer width (`an atomic access moves a power-of-two number of whole
+bytes, and `i24` is not one`). Its alignment is at least the bytes it moves. A front end with a
+`_BitInt(24)` atomic uses the integer of its container, as clang lays `_Atomic _BitInt(24)` out in
+four bytes.
+**Alternatives:** *Round up when the alignment allows* (`i24` at `align 4` as a 4-byte access) —
+the fourth byte may belong to a neighbour, so a store or a read-modify-write would race with it, and
+a carry out of bit 23 would land in it. *Store size with masking* (`i12` in two bytes, `ldaddh`
+fixed by a loop) — a `cmpxchg` loop where the target has one instruction, for a width no front end
+asks for.
+**Why:** an atomic is an object of the size the hardware moves at once; every width that is one is
+expressible, and the front end already knows the container. LLVM's rule is the same, and is right
+for the same reason.
+
+## D481. A failure ordering may be stronger than the success ordering
+*2026-12-12 · `ir.md` § Atomics and the memory model · Decided (Claude, 2026-12-12, D481) · changes D17's rule*
+
+**Question:** the spec said `cmpxchg`'s `O_fail` is "no stronger than `O_ok`". Keep the rule?
+**Decision:** no. `O_fail` may be any ordering a load may have (`relaxed`, `acquire`, `seq_cst`);
+it is still never `release` or `acq_rel` (`its failure ordering may not be `release`: a failed
+exchange only loads`). A target takes the instruction for the two together: AArch64's `cas`
+acquires when either ordering does and releases when the success ordering does.
+**Alternatives:** *C17's rule* — a constraint on the source language that an IR need not repeat:
+C++17 dropped it (P0418R2), and a C++ front end would have to strengthen `O_ok` itself.
+**Why:** the rule bought nothing an implementation needs: every target makes the combination, and
+refusing it only moves the strengthening into each front end.
+
+## D482. Mixed-size atomics race only when unordered; one thread cannot race
+*2026-12-12 · `ir.md` § Atomics and the memory model, `interpreter.md` § Threads · Decided (Claude, 2026-12-12, D482)*
+
+**Question:** the spec called every mix of atomic sizes on overlapping bytes undefined. Should the
+interpreter report one in a program of one thread?
+**Decision:** a mix of sizes is undefined only as a data race is: when happens-before does not order
+the two accesses. The interpreter runs one thread, so it never reports one, and detection waits for
+its threads, with the vector clocks D50's checker shares.
+**Alternatives:** *Always undefined, detected by recording each byte's atomic size* — rejects
+memory reused at another size (a heap block freed and taken again, a union written through one
+member and then another) where sequencing orders everything.
+**Why:** RC11 does not model mixed sizes, which is the reason to forbid them racing; it says nothing
+against accesses one thread sequences.
+
+## D483. `cmpxchg` compares poison as a frozen value
+*2026-12-12 · `ir.md` § Atomics and the memory model, `interpreter.md` · Decided (Claude, 2026-12-12, D483)*
+
+**Question:** what does `cmpxchg` do when the expected value, or the memory it reads, is poison?
+**Decision:** the comparison is of frozen values: either answer is allowed. The interpreter takes
+two poison sides as equal and one as unequal; the generic `__atomic_compare_exchange` it hosts
+compares byte by byte the same way. Neither is undefined behaviour.
+**Alternatives:** *Undefined, as a decision on poison* — a loop of `cmpxchg` reads the old value and
+compares it with the memory it came from, so an uninitialised object would make the loop undefined
+where the `rmw` it replaces is defined; legalisation could no longer refine. *A poison flag* — the
+loop's branch would decide on it.
+**Why:** the instruction compares whatever bits are there, which is what a frozen value models.
+
+## D484. Legalisation writes an atomic over its bits in one of four shapes, and loops what has no instruction
+*2026-12-12 · `ir.md` § Atomics and the memory model, `aarch64.md` § Atomics · Decided (Claude, 2026-12-12, D484)*
+
+**Question:** how does legalisation lower atomics whose type the target does not hold as it is, and
+read-modify-writes it has no instruction for?
+**Decision:** a float atomic is written over the integer of its bits (`bitcast` across), which keeps
+`cmpxchg`'s bitwise comparison exact. The integer, or a pointer, takes the table's shape: a register
+as it is; a byte or half at its own width, its operands cut from their registers and its old value
+extended (the shape `ldaddb` and `casb` select); two limbs as the IR's `.pair` forms; or, wider than
+the table's `atomic_bytes`, the generic `__atomic_*` functions (D486). An `rmw` the table's `rmw_ops`
+lacks — `nand`, the float ones, any on a pair, any but `xchg` on a call — is a `loop` of weak
+`cmpxchg` starting from a `relaxed` load, failing as the ordering's load half (`failure_of`). A
+volatile atomic that would become a loop or a call is refused, as a volatile access needing two is.
+The `.pair` forms are IR operations a front end may write too; legalisation keeps those whose halves
+are limbs and refuses the rest.
+**Alternatives:** *A separate atomic-expansion pass before legalisation* (LLVM's `AtomicExpand`) —
+a second whole-function rewriter for what four helpers inside legalisation do, and it would need its
+own copy of the limb arithmetic. *Calls to `__atomic_*_16`* — libSystem's are lock-free and would
+interoperate, but a call for what LSE2 does in one instruction.
+**Why:** one pass owns every type decision, and the shapes come from the table, so a second target
+is a second table (a toy table with 32-bit limbs and no `rmw` instructions is tested).
+
+## D485. AArch64's atomics: clang's mapping, with a leading barrier on a `seq_cst` pair load
+*2026-12-12 · `aarch64.md` § Atomics · Decided (Claude, 2026-12-12, D485)*
+
+**Question:** which instructions does each atomic and ordering select on the M1 baseline?
+**Decision:** a `relaxed` load or store is `ldr`/`str`; `acquire` loads by `ldapr`, `seq_cst` by
+`ldar`; a releasing store is `stlr`; an `rmw` is one LSE instruction with `a` for an acquiring and
+`l` for a releasing ordering, `sub` the `ldadd` of the negation and `and` the `ldclr` of the
+complement; `cmpxchg` is `cas` (acquiring if either ordering is) and then `cmp`/`cset`, a byte's or
+half's expected value masked first. Sixteen bytes are LSE2's `ldp`/`stp`: `acquire` adds `dmb
+ishld` after the load, `seq_cst` also `dmb ish` before it; a releasing store has `dmb ish` before,
+`seq_cst` one after too; `cmpxchg.pair` is `casp` with its pairs fixed in `x0`–`x3`. A fence is `dmb
+ishld` for `acquire`, `dmb ish` otherwise; `fence.signal` is nothing. Every word is checked against
+`clang -c -arch arm64`.
+**Alternatives:** *clang's `seq_cst` 16-byte load, `ldp; dmb ish`* — an earlier `seq_cst` store by
+`stlr` orders only with a later `ldar`, so the `ldp` may pass it, which breaks store-buffering's
+`seq_cst` guarantee; one barrier on a rare operation closes it. *`ldxp`/`stxp` loops* — not needed
+with LSE2 and LSE. *Allocator support for even-odd pairs* — fixed registers already exist (D133).
+**Why:** clang's mapping is the published RC11-to-Armv8 one, so code from both compilers on the
+same object agrees; the one departure only adds ordering.
+
+## D486. The generic `__atomic_*` calls: frame buffers, C's orders, an `i1` answer; no sized calls on Darwin
+*2026-12-12 · `aarch64.md` § Atomics, `interpreter.md` § Calls out of the module · Decided (Claude, 2026-12-12, D486)*
+
+**Question:** how does a wide atomic call libSystem, and which of the ABI's functions does it use?
+**Decision:** `__atomic_load(size_t n, ptr obj, ptr ret, i32 order)`, `__atomic_store`,
+`__atomic_exchange(n, obj, val, ret, order)` and `__atomic_compare_exchange(n, obj, expected,
+desired, success, failure) -> i1`, declared when the module has none and refused when it declares
+one otherwise. Their buffers are frame slots, the value in limbs; orders are C's numbers (0, 2, 3, 4,
+5). A read-modify-write other than `xchg` is a loop over the compare-exchange. The interpreter hosts
+the four, each one indivisible step, refusing an order outside 0–5 as a broken promise. The sized
+functions (`__atomic_load_16`) are not used: every width up to sixteen bytes is inline on this
+target, so none can arise.
+**Alternatives:** *`bool` as `i8`* — legalisation would promote it to `i32` and the host signature
+would no longer match; C's `bool` is 0 or 1, all an `i1` reads. *A private lock table* — refused by
+D71.
+**Why:** the same lock as clang's code, through the platform's own functions, with nothing EMIT
+invents.
+
+## D487. An atomic is pinned by its `sync`; the optimiser needs no rule of its own
+*2026-12-12 · `ir.md` § Effects, `optimizer.md` · Decided (Claude, 2026-12-12, D487)*
+
+**Question:** what must the e-graph and promotion do for atomics?
+**Decision:** nothing new. Every atomic and fence has `sync`, so each is on the effect skeleton, is
+no pure node, is no pinned load's twin, and makes a new version of memory: no load is merged with
+an atomic, forwarded from an atomic store, or merged or forwarded across one or a fence. A reading
+atomic also `exposes` as a load does, dropped where it reads pointers. An unused `relaxed` load is
+kept: removing one needs its address proved valid, which nothing proves yet. Promotion keeps every
+slot an atomic touches. Selection's atomics are `sync` at the MIR level too.
+**Alternatives:** *A `kind` check in the graph* — a second encoding of what the descriptor already
+says (`design.md § What EMIT takes from MLIR`).
+**Why:** the effect system was built so that a new operation's descriptor is all a pass reads.
+
+## D488. `casp` counts as a call for allocation, and generic-call buffers are aligned to a limb
+*2026-12-12 · `aarch64.md` § Atomics · Decided (Claude, 2026-12-12, D488)*
+
+**Question:** `casp` needs its pairs in even-odd registers, fixed at `x0`–`x3`; the allocator refuses
+an operation that fixes a register a value living across it occupies (`x0 is fixed by an operation,
+and a value that outlives it is held there`). And a generic call's buffer took the object's alignment,
+which above 16 the frame pass refuses.
+**Decision:** the target's `is_call` answers yes for `casp`, so nothing lives across one in a register
+a call destroys, and its fixed registers are always free. The buffers of the generic calls are frame
+slots aligned to a limb: the functions take any alignment.
+**Alternatives:** *Evicting a live-through value from a fixed register* — the allocator's own work
+(D140 lists what it does not do yet), not this item's. *`ldaxp`/`stlxp` loops* — no fixed registers,
+but a loop where LSE has one instruction.
+**Revisit when:** the allocator moves live-through values out of fixed registers; then `casp` is no
+call, and a function using it may be a leaf again.
