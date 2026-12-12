@@ -3657,6 +3657,224 @@ and the AArch64 back end still do, by name.
 **Superseded (2026-12-12, D362–D372):** selection and the AArch64 back end compute `f32` and `f64`;
 what they still refuse is a struct holding floats at a boundary and a directed rounding mode.
 
+## D320. cmit gives each variable-length array a mark of its own, and restores on every edge out of its scope
+*2026-12-11 · `cmit.md` § Variable-length arrays · Decided (Claude, 2026-12-11, D320)*
+
+**Decision:** a VLA's declaration is `stack.save`, then `alloca`. Lowering keeps the marks of the
+arrays in scope, outermost first. Each edge that leaves scopes restores the mark of the outermost
+array it leaves, which frees the inner ones too: the end of a compound statement or of a `for`,
+`break` and `continue` (to the depth the loop or `switch` was entered at), and a `goto` (to the depth
+at its label, which a scan of the body records before lowering, since a label may follow its
+`goto`). A `return` restores nothing. This refines D65, which put one pair around the block.
+**Alternatives:** *One mark per block, at its first VLA* (D65's wording, and what clang's scope
+cleanups amount to) is wrong for a `goto` back to a label that follows one array and precedes
+another: C ends the second array's life there (§6.2.4p7) and the first's not, and a block mark can
+only free both or neither — clang frees neither, so its stack grows on every pass. *Marks in slots
+rather than SSA values* is not needed: no jump may enter a VLA's scope (§6.8.6.1, §6.8.4.2, which the
+checker enforces), so a declaration dominates every point of its scope, in plain blocks too.
+*The checker's `label_vms`/`goto_vms`* count every variably modified identifier, typedefs and
+pointers too, and are per function while checking; lowering wants only arrays that hold storage.
+**Why:** a mark costs one `mov` from `sp`, and with one per array every C lifetime is exact, which
+the interpreter checks.
+
+## D321. A VLA size is evaluated once into a slot, as a `size_t` count, and every size is computed from the counts
+*2026-12-11 · `cmit.md` § Variable-length arrays · Decided (Claude, 2026-12-11, D321)*
+
+**Decision:** each size expression of a variably modified type is evaluated once, converted to
+`size_t` and stored in a slot of its own (`$vla`, `$vla.1`, …): at the declaration or typedef that
+writes it, in the order written; on entry for a parameter's, after every parameter is stored; with
+the cast or `sizeof` for a type name's. `sizeof`, indexing, pointer `+ - ++ -- += -=` and pointer
+difference over such a type load the counts and multiply. `sizeof` evaluates its operand exactly
+when the operand's type is a variable-length array; `sizeof(short (*)[n++])`, a pointer type, is a
+constant and evaluates nothing, as clang reads it. The outermost array of a parameter is a pointer,
+so its size is not evaluated. A slot read before any evaluation wrote it is poison.
+**Alternatives:** *The count as an SSA value* fails dominance where a conditional's composite type
+names the size its other arm evaluated. *The byte size of each array type in the slot* saves a
+multiply per use, but the sizes of one declarator are written outermost first and an outer array's
+byte size needs the inner ones evaluated before it; promotion and the optimiser fold the products.
+**Why:** it is the storage rule every other local follows (D263), so nothing new is needed
+downstream.
+
+## D322. A VLA size that is not greater than zero: `-fcheck` traps; otherwise zero is an empty array and a negative size wraps
+*2026-12-11 · `cmit.md` § Variable-length arrays · Decided (Claude, 2026-12-11, D322)*
+
+**Decision:** C leaves a size that is not greater than zero undefined (§6.7.6.2p5). Under `-fcheck`
+every evaluated size is tested where it is written and traps when it is zero or negative. Without
+`-fcheck` the size is converted to `size_t` unchecked: zero gives `alloca` of no bytes, which the IR
+defines (an allocation with an address and no storage), and `sizeof` 0; a negative size becomes a
+huge count, whose `alloca` exhausts the stack — the interpreter's memory limit, a fault natively.
+`-fcheck` also checks an index into a VLA against its evaluated count, as D48 does for a constant
+length.
+**Alternatives:** *Poison for a non-positive size* in plain mode needs a compare and a select at
+every declaration to reach an outcome no program may rely on anyway. *Trapping only on negative
+sizes* would let a zero-size array through the mode whose purpose is to catch what C forbids;
+UBSan's `vla-bound` draws the same line.
+**Why:** none of the ported programs declares an empty array; the plain mode costs nothing and the
+checked mode reports the C rule.
+
+## D323. The interpreter gives a returned call's addresses back when nothing it made lives on
+*2026-12-11 · `ir.md` § Memory; `interpreter.md` § Memory · Decided (Claude, 2026-12-11, D323)*
+
+**Decision:** when a call returns and no allocation made since it began is alive — its slots,
+`alloca`s and marks are dead, and it left nothing on the heap — the next allocation's address goes
+back to where it was when the call began. This extends D241 from `stack.restore` to `ret`.
+**Alternatives:** *Leaving it* makes `before == after` around a call print 0 in the interpreter and
+1 on every machine, and a native run is held to the interpreter's output (D191): a C program that
+checks a VLA inside a called function did not grow the stack could not be tested.
+**Why:** the same as D241: identity is by provenance, so the dead frame's storage is still caught.
+
+## D340. `opt` depends on `interp`: folding and every rule's proof use the interpreter's `eval_int`
+*2026-12-11 · `optimizer.md` § (b) · Decided (Claude, 2026-12-11, D340)*
+
+**Decision:** the optimiser imports the reference interpreter. An operation over integer constants
+is folded by calling `eval_int`, at every width, and is not a rule; the exhaustive prover evaluates
+both sides of a rule through the same function.
+**Alternatives:** *A folder of the optimiser's own* — a second definition of each operation, which
+is how a folder and an interpreter come to disagree (LLVM's `ConstantFold` against its
+`ExecutionEngine`). *Move `eval_int` into `ir/`* — possible later; the dependency is one line either
+way and `interp` needs only `ir`.
+**Why:** one definition of what `div.s.poison` of constants is.
+
+## D341. This landing's graph holds pure one-result operations; facts and partitions of memory wait
+*2026-12-11 · `optimizer.md` § (b) · Decided (Claude, 2026-12-11, D341)*
+
+**Decision:** a node is an operation with no effect, one result and no region, of a kind listed in
+`graph_kind`. Everything else is skeleton and its results are leaves: stores and calls, `flag` modes
+(two results), and any operation added to the IR that the list does not name. Loads, `trap` modes
+and `freeze` are skeleton too, pinned as D348 says. Facts (D256) are not computed, so the only side
+conditions are over matched constants and types. A float operation is a node unless its rounding
+mode is `dyn`, which reads state a call may change; no rule names a float operation.
+**Alternatives:** *Everything in § The architecture at once* — scoped facts and alias partitions are
+each a design's worth of tests; the core is measured first, as (b) itself says of selection.
+**Why:** each part left out is sound to leave out: a leaf is the most conservative thing a value
+can be. **Spec change:** `optimizer.md § (b)` lists what is built and what is not.
+
+## D342. Rules are one term language; conditions are terms that fold to `i1 1`; types are slots
+*2026-12-11 · `optimizer.md` § Rules as data · Decided (Claude, 2026-12-11, D342)*
+
+**Decision:** a `Rule` is a left `Term`, a right `Term` and conditions. A term is a variable, a
+constant variable, a literal or an operation. A computed constant (`log2 C`, `C + D`, `C − 1`) is
+written as an operation over constant variables (`ctz C`, `add.wrap C, D`) and folds when the
+replacement is built; a condition on constants (`is_pow2 C`) is a term that must fold to `i1 1`
+(`cmp.eq (popcnt C), 1`). The type an `ext` or `trunc` names is a numbered slot, with conditions
+"narrower than" and "same as" between slots.
+**Alternatives:** *A table of named helper functions* (`log2`, `is_pow2`) — each a second definition
+the prover would have to trust. *Hand-written matchers* — D260 forbids them.
+**Why:** the session and the prover then read exactly the same data, and the only semantics either
+uses is the interpreter's.
+
+## D343. A rule fires where every type it touches is proved: within the exhaustive tier, or all at solver widths
+*2026-12-11 · `optimizer.md` § What is proved · Decided (Claude, 2026-12-11, D343)*
+
+**Decision:** `prove(rule)` checks refinement at every assignment from `i1` to `i8` (`i4` with three
+variables), poison included, in every `sysl test`. `Rule.solver` is the widest solver width the rule
+is proved at (D347). A match fires when the type of the root, of every variable and of every `ext`
+or `trunc` in it is an integer, and either all are within the exhaustive tier or all are solver
+widths up to the rule's. Folding, hash-consing and placement are not rules and work at every width.
+**Alternatives:** *Fire at 32 and 64 bits on the strength of the small widths* — the page forbids
+it, rightly. *Mix the tiers in one match* (`i3` extended to `i32`) — no proof was run at that pair.
+**Why:** the proof and the use cannot drift apart.
+
+## D344. Extraction counts one a node, a constant nothing, and a tie goes to the refinement
+*2026-12-11 · `optimizer.md` § Extraction and elaboration · Decided (Claude, 2026-12-11, D344)*
+
+**Decision:** until a session is given a target's cost table (D259), a node costs 1, a leaf and a
+constant 0, and where a union's two sides cost the same the refinement is picked. Three rounds at
+most, nodes already needed free from the second.
+**Alternatives:** *A latency table in `opt/`* (multiply 3, divide 20) — a target's numbers in the
+member that imports no target. *A tie to the original* — strength reduction would never be picked
+at unit cost.
+**Why:** every rule in the table moves toward a normal or a cheaper form, so its direction is the
+best evidence there is when the costs say nothing.
+
+## D345. Placement is the latest point of least loop depth; hoisting falls out, before `rotate` exists
+*2026-12-11 · `optimizer.md` § Extraction and elaboration · Decided (Claude, 2026-12-11, D345)*
+
+**Decision:** a picked node goes to one flow node: start at the nearest common dominator of its
+users, walk up the dominator tree as far as the first node where its operands exist, and keep the
+latest node of the least loop depth. Inside that flow node it is written just before its first user
+there, or before the operation that ends the node. So a value used on two paths is written once
+above them, a value used on one path sinks into it, a value made before a loop is never moved into
+it, and a loop-invariant value leaves the loop. Frequency is loop depth alone until (h). A function
+with a cycle that is not a natural loop (D282) is left alone, since depth says nothing there.
+A value written inside a region is not seen after it, though every path to what follows a `block`
+passes through the block, so "dominates" here is the flow graph's dominance *and* the user being
+in the node's region or one inside it; pinned twins (D348) are held to the same.
+**Alternatives:** *Cranelift's elaboration at first use in a dominator walk* — it recomputes a value
+on a path through two sibling blocks. *The common dominator alone* — it sinks a value into a loop.
+*Wait for `rotate`* — without a guarded preheader a value used only past the exit test is computed
+once per entry to the loop where it might not have been at all; that is one pure operation per
+entry, never a trap, and it buys every invariant out of every loop now.
+**Why:** it is the page's own rule with the one frequency estimate that exists. **Consequence
+recorded:** a pure operation that is poison where a machine would fault (`div.*.poison` by zero)
+is speculated; A64's divide does not fault, and a target whose divide does must select it guarded.
+
+## D346. A commutative node's key has a constant second, then the older operand first
+*2026-12-11 · `optimizer.md` § The nodes · Decided (Claude, 2026-12-11, D346)*
+
+**Decision:** before the hash lookup the first two operands of a commutative operation are ordered:
+a constant after a value, otherwise by age. The written operation keeps that order.
+**Alternatives:** *Order by age alone* — `add 40, %a` stays as written and misses a target's
+immediate form. **Why:** one key for both orders, and the order selection wants.
+
+## D347. The solver tier is z3 over SMT-LIB written from the rule data, at 1, 8, 16, 32 and 64 bits
+*2026-12-12 · `optimizer.md` § What is proved · Decided (Claude, 2026-12-12, D347)*
+
+**Decision:** `rule_queries` writes a rule, at each assignment of solver widths to its variables and
+named types, as a quantifier-free bit-vector query: each term a value and a poison bit, an overflow
+as "the result at twice the width is not the extension of the result". `unsat` is the proof. The
+driver's tests run z3 once over every query of the table in every `sysl test` and require each rule
+to be proved up to the width it records; they require z3 to refuse five wrong rules; and they run
+the same queries at `i1`–`i5`, where the answer must be the interpreter's. Each rule records its
+widest proved width: 64 for 86 rules, 32 for `div.u.poison x, C` and `rem.u.poison x, C` by a
+power of two, which z3 does not settle at 64 bits in a minute. The widths are 1, 8, 16, 32, 64:
+`i1` because every comparison and `select` has one; 128 is dropped until something proves at it.
+**Alternatives:** *`sysl prove` through Why3*, as the page said — a WhyML program per rule is a
+third statement of the semantics between the rule and the solver, and Why3 adds nothing to a
+quantifier-free bit-vector goal. *A gate before a release only* — a rule added between releases
+would fire unproved; the run costs under a minute. *A generic proof for all widths* — still wanted
+for odd widths, and it does not replace this.
+**Why:** the solver sees exactly the data the session matches. The encoding is a second statement
+of the operations, so it is tested against the first. **Costs:** `sysl test` of `driver` needs
+`z3` on `PATH` and fails without it. **Spec change:** `optimizer.md § What is proved`.
+
+## D348. Pinned operations are twins by dominance; memory has one partition and a version per straight path
+*2026-12-12 · `optimizer.md` § Memory and effects · Decided (Claude, 2026-12-12, D348)*
+
+**Decision:** loads, `trap`-mode operations and `freeze` stay in the skeleton at their own place
+(D255). The build keeps, per key, the last such operation met — its **site**. A later operation of
+the same key whose site's flow node dominates it is not written and takes the site's value. The
+key of a `trap`-mode operation is its operation and operands; of a `freeze`, its operand; of a
+load that is not volatile, its type, its address and the **version** of memory. There is one
+partition. A version is a number: a flow node with one predecessor starts at that predecessor's
+last version, any other node at a new one, and an operation that may write memory, synchronise, or
+change what is exposed (a load apart) makes a new one. A store that is not volatile is then the
+site of a load of its value's type at its address, at the version it made.
+**Alternatives:** *Loads as free nodes with a version operand, placed by elaboration* (D254 as
+written) — needs "anticipated or dereferenceable" at every candidate place; a twin by dominance
+never moves a load, so it needs neither. *Version parameters where paths meet* — they find a load
+that is redundant on every path into a join; that and partitions (D265) are (g)'s, and slot into
+the same key.
+**Why:** it is the part of D254/D255 that is right without alias analysis, and it is small: nothing
+moves, so nothing can fault or trap where it did not. **Spec change:** `optimizer.md § (b)`.
+
+## D349. The union audit runs in every checked compile; class consistency runs in the tests
+*2026-12-12 · `optimizer.md` § Correctness · Decided (Claude, 2026-12-12, D349)*
+
+**Decision:** `Session.audit` checks that every operand is older than its user, that a union joins
+two values of one type, and that applying the union's rule again to the node at the bottom of its
+chain gives the union's refinement. The `egraph` pass runs it before writing each function when the
+pipeline verifies (`optimise_with(…, verify, …)`), and its refusal is an internal error naming the
+function. `Session.consistent(n)` evaluates every union's two sides through the interpreter on `n`
+sampled assignments of the integer leaves (0, 1, −1, the least value and poison among them) and is
+run by the optimiser's tests on every session they build. A rule whose right side contains its own
+left side cannot be audited this way and is refused by the audit; the table has none, and such a
+rule can never be picked, being dearer than what it rewrites.
+**Alternatives:** *Class consistency in every compile* — it runs the interpreter per union per
+sample; the page puts it in a test build.
+**Why:** each catches a different bug at the union where it happened: the audit a wrong
+construction, consistency a wrong rule or a union seen from the wrong side.
+
 ## D360. Legalisation holds `f32` and `f64` as they are; it lowers only `frem` and the narrow conversions
 *2026-12-12 · `mir.md` § Legalisation · Decided (Claude, 2026-12-12, D360)*
 
