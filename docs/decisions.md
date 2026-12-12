@@ -3652,6 +3652,8 @@ interpreter computes: it gives the IEEE zero, which is one of the results `nsz` 
 name; their refusals are unchanged by the interpreter's work and are the next item's list.
 **Why:** the interpreter is the reference every later stage is compared with, so it lands first
 and alone.
+**Superseded in part (2026-12-12, D360):** legalisation no longer refuses `f32` and `f64`. Selection
+and the AArch64 back end still do, by name.
 
 ## D320. cmit gives each variable-length array a mark of its own, and restores on every edge out of its scope
 *2026-12-11 · `cmit.md` § Variable-length arrays · Decided (Claude, 2026-12-11, D320)*
@@ -3718,3 +3720,41 @@ back to where it was when the call began. This extends D241 from `stack.restore`
 1 on every machine, and a native run is held to the interpreter's output (D191): a C program that
 checks a VLA inside a called function did not grow the stack could not be tested.
 **Why:** the same as D241: identity is by provenance, so the dead frame's storage is still caught.
+
+## D360. Legalisation holds `f32` and `f64` as they are; it lowers only `frem` and the narrow conversions
+*2026-12-12 · `mir.md` § Legalisation · Decided (Claude, 2026-12-12, D360)*
+
+**Question:** what does legalisation do with floating point on a target that computes it?
+**Decision:** the table lists the float widths the target computes (`LegalTable.floats`), and a
+value of a listed format is legal, so float operations are copied untouched with their environment.
+Three are rewritten. `frem` becomes a call of the C library's `fmod`/`fmodf` on frozen operands.
+`ftoi` to an integer narrower than a register becomes the conversion to the register's width plus
+the narrow limits in IR: `min`/`max` for `sat`, a re-raised `ftoi.trap` of a NaN for `trap` (judged
+on a frozen value and only for a finite operand when `nnan` or `ninf` could make the wide result
+poison), nothing for `poison`. `itof` from a narrow integer extends it first. `ftoi` to and `itof`
+from an integer wider than a register are refused by name: they are compiler-rt routines
+(`__fixdfti`, `__floattidf`) whose 128-bit halves cross the boundary a wide integer does not cross
+yet.
+**Alternatives:** *Leave narrow conversions to selection* — selection would need the original
+narrow type after promotion has erased it, or every target would repeat the clamp. *Lower `frem`
+in selection* — each target would declare the routine again; LLVM does it in its legaliser for the
+same reason. *An inline `frem`* (`x − trunc(x/y)·y`) — wrong whenever the quotient does not fit the
+significand; `fmod` is exact (D305). *Check the narrow `trap` range on the float* — the bounds
+`−2^(m−1) − 1` are not all representable in `f32`; the integer check after conversion is exact.
+**Why:** a target's selection then meets one conversion shape per register width, which is what
+its instructions are (`fcvtzs` saturates at 32 and 64 bits only), and the narrow semantics are
+written once, in IR, where the interpreter checks them against the original.
+
+## D361. `f16`, `bf16` and `f128` are refused by legalisation, by name
+*2026-12-12 · `mir.md` § Legalisation · Decided (Claude, 2026-12-12, D361)*
+
+**Question:** what happens to a float format the table does not list?
+**Decision:** it is refused wherever it appears — a signature, an operand, a result, a block
+parameter — as `the pass legalises integers, pointers, f32 and f64; f128 is outside it`. `bf16` is
+refused even by a table that listed 16 bits, since `f16` and `bf16` share a width and not a format.
+`legal_errors` names a value of such a format as it names an integer the table does not hold.
+**Alternatives:** *Soften `f128` now* (compiler-rt's `__addtf3` and its kin, `mir.md`'s table) —
+the interpreter does not run `f128` (D304), so there would be nothing to compare the calls with.
+*Promote `f16` to `f32`* — double rounding in `fma` and `fsqrt` needs its own proof.
+**Why:** the same boundary as the interpreter's (D304): a format arrives everywhere at once, with
+its boundary tests.

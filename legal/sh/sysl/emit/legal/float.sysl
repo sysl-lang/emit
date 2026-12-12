@@ -1,0 +1,129 @@
+module sh.sysl.emit.legal
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// Floating point in legalisation (`docs/mir.md § Legalisation`, D360). A float format the table lists
+// is held as it is, so every float operation passes through untouched but three: `ftoi` to an integer
+// the target does not hold and `itof` from one, which are brought to a register's width here so that
+// selection converts only between registers, and `frem`, which is the C library's `fmod`.
+
+// The words of the quiet NaN and of +0 of a float format `bits` bits wide.
+private nan_word(bits: u32) -> u64 = if bits == 32 then 0x7fc00000 else 0x7ff8000000000000
+
+impl Legaliser
+    // The constant of float type `t` whose bits are `w`.
+    float_const(*self, t: TypeId, w: u64) -> ValueId
+        var ws: Buf[u64] = buf()
+
+        ws.push(w)
+        self.b.constant(self.m.constant(CFloat(t, ws)))
+
+    // The C library's function `name` of signature `(t, t) -> t`, declared when the module has none,
+    // refused when the module declares it with another signature.
+    float_runtime(*self, name: string, t: TypeId) -> Result[FuncId, string]
+        val s = self.m.sig([t, t], [t], false, CvC)
+
+        for x in 0..<self.m.funcs.len()
+            if self.m.funcs[x].name == name
+                val has = if x < self.sigs.len() then self.sigs[x] else self.m.funcs[x].sig
+
+                if has != s then return Err(s"@${name} is declared ${sig_text(self.m, has)}, and the C library's is ${sig_text(self.m, s)}")
+
+                return Ok(FuncId(u32(x)))
+
+        Ok(self.m.func(name, s, LkExport))
+end Legaliser
+
+// `ftoi` to an integer narrower than a register, or to a condition: the conversion to the register's
+// width in the same mode, then the narrow type's own limits. `sat` clamps to them (a NaN is already 0);
+// `trap` re-raises the conversion's trap, by the same operation on a NaN, exactly when the register's
+// value is outside them; `poison` needs nothing, since a value the narrow type does not hold is
+// poison in the original. To an integer wider than a register it is a runtime routine, and refused.
+p_ftoi(c: *Legaliser, i: InstId) -> string
+    val (signed, mode, to, env) = c.src.inst_at(i).op match
+        OpFToI(s, m, t, e) -> (s, m, t, e)
+        _ -> (false, FiPoison, c.arg_ty(i, 0), fp_default())
+    val h = c.hold(to)
+
+    if h is HExpand(_)
+        return c.refuse(i, s"converts to ${type_text(c.m, to)}, and a conversion to an integer wider than a register is a runtime routine (`__fixdfti` and its kin), which is not called yet")
+
+    val m = c.bits(to)
+    val r = c.reg_of(h)
+    val x = c.one(c.src.arg(i, 0))
+    val wide = c.b.ftoi(signed, mode, c.ty(r), env, x)
+    val lo = c.word(r, ~u64(0) << u64(m - 1))
+    val hi = c.word(r, if signed then max_signed(m) else low_mask(m))
+    var got = wide
+
+    mode match
+        FiSat -> got = if signed then c.b.min_max(MmMinS, c.b.min_max(MmMaxS, wide, lo), hi) else c.b.min_max(MmMinU, wide, hi)
+        FiTrap ->
+            val ft = c.arg_ty(i, 0)
+            val fb = c.m.type_at(ft) match
+                TFloat(f) -> float_bits(f)
+                _ -> 64
+            // Under `nnan` or `ninf` the register's conversion is poison for a NaN or an infinity, and
+            // the original is poison there too, not a trap: the limits are then judged on a frozen
+            // value, and only for a finite operand (any other has already trapped or is poison).
+            val assumes = env.flags & (FP_NNAN | FP_NINF) != 0
+            val w = if assumes then c.b.freeze(wide) else wide
+            var out = if signed then c.or(c.b.cmp(CcSlt, w, lo), c.b.cmp(CcSgt, w, hi)) else c.b.cmp(CcUgt, w, hi)
+
+            if assumes
+                val inf = c.float_const(ft, if fb == 32 then 0x7f800000 else 0x7ff0000000000000)
+
+                out = c.and(out, c.b.fcmp(FpOlt, fp_default(), c.b.fun(FuAbs, fp_default(), x), inf))
+
+            // The default environment: under `nnan` a NaN operand would be poison, not a trap.
+            c.b.ftoi(signed, FiTrap, c.ty(r), fp_default(), c.b.select(out, c.float_const(ft, nan_word(fb)), c.float_const(ft, 0)))
+        FiPoison -> ()
+
+    var res: Buf[ValueId] = buf()
+
+    res.push(if h == HBool then c.bool_of(got, r) else got)
+    c.bind_result(i, 0, res)
+    ""
+end p_ftoi
+
+// `itof` from an integer narrower than a register, or from a condition: the integer extended to the
+// register as the conversion's sign says, then converted. From an integer wider than a register it is
+// a runtime routine, and refused.
+p_itof(c: *Legaliser, i: InstId) -> string
+    val (signed, to, env) = c.src.inst_at(i).op match
+        OpIToF(s, t, e) -> (s, t, e)
+        _ -> (false, c.arg_ty(i, 0), fp_default())
+    val t = c.arg_ty(i, 0)
+    val x = c.one(c.src.arg(i, 0))
+    val v = c.hold(t) match
+        HExpand(_) ->
+            return c.refuse(i, s"converts from ${type_text(c.m, t)}, and a conversion from an integer wider than a register is a runtime routine (`__floattidf` and its kin), which is not called yet")
+        HPromote(r) -> c.ext_low(x, c.bits(t), r, signed)
+        _ -> c.widen(signed, x, c.t.regs[0])
+    var res: Buf[ValueId] = buf()
+
+    res.push(c.b.itof(signed, to, env, v))
+    c.bind_result(i, 0, res)
+    ""
+end p_itof
+
+// `frem` is a call of the C library's `fmod` (`fmodf` for `f32`), which is the truncated remainder
+// exactly (D305). The operands are frozen: the original gives poison for a poison operand, and a call
+// must not be handed one.
+p_frem(c: *Legaliser, i: InstId) -> string
+    val t = c.arg_ty(i, 0)
+    val name = c.m.type_at(t) match
+        TFloat(F32) -> "fmodf"
+        _ -> "fmod"
+    val f = c.float_runtime(name, t) match
+        Ok(f) -> f
+        Err(e) -> return c.refuse(i, e)
+    val a = c.b.freeze(c.one(c.src.arg(i, 0)))
+    val b = c.b.freeze(c.one(c.src.arg(i, 1)))
+    var res: Buf[ValueId] = buf()
+
+    res.push(c.emit1(OpCall(f), [a, b], t))
+    c.bind_result(i, 0, res)
+    ""
+end p_frem
