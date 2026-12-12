@@ -1,0 +1,541 @@
+module sh.sysl.emit.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{SlotId}
+import sh.sysl.emit.backend.{Target, Frame, allocate, allocationText}
+
+// The floating-point register file through the shared allocator and the frame pass (D362): two banks
+// allocated side by side, values across calls in `d8`–`d15`, spills, parallel moves, the saves of the
+// callee-saved `d` registers in pairs, and each program run at every stage against the IR's interpreter.
+
+// A callee `@g` of two `f64`s and a `@main` over `params` whose body is `lines`.
+private with_fg(lines: string, params: string) -> string =
+    "emit 1\nfunc @g(%x: f64, %y: f64) -> f64 {\n    %r = fsub %x, %y\n    ret %r\n}\n" + s"func @main(${params}) -> f64 {\n" + lines + "}\n"
+
+// The text of `@main` alone in the module text `all`.
+private main_of(all: string) -> string
+    val parts = all.split("func @main")
+
+    if parts.len < 2 then all else "func @main" + parts[1]
+
+// A `@main` of one `f64` returning the sum of `n` distinct values all live at once, each made from it.
+private ffan(n: i32, ty: string) -> string
+    var lines = ""
+
+    for k in 1..n
+        lines = lines + s"%k${k} = itof.s ${ty}, i32 ${k}\n%v${k} = fmul %a, %k${k}\n"
+
+    lines = lines + "br ^sum\n^sum:\n"
+
+    var acc = "%v1"
+
+    for k in 2..n
+        lines = lines + s"%s${k} = fadd ${acc}, %v${k}\n"
+        acc = s"%s${k}"
+
+    lines = lines + s"ret ${acc}\n"
+    func_text(s"%a: ${ty}", ty, lines)
+
+// -- two banks --------------------------------------------------------------------------------------
+
+// Integers and floats are allocated apart: each takes its own file's first registers.
+@test
+falloc_the_two_files_are_allocated_side_by_side()
+    val text = func_text("%a: f64, %n: i64, %b: f64, %m: i64", "f64", "%s = add.wrap %n, %m\n%f = itof.s f64, %s\n%t = fadd %a, %b\n%r = fmul %t, %f\nret %r")
+
+    assert_eq(alloc_text(text), raw"""
+        mir 1 aarch64 allocated
+
+        func @main {
+            %d0:fpr64 = arg d0
+            %x0:gpr64 = arg x0
+            %d1:fpr64 = arg d1
+            %x1:gpr64 = arg x1
+            %d0:fpr64 = fadd.d %d0, %d1
+            %x0:gpr64 = add.x %x0, %x1
+            %d1:fpr64 = scvtf.d.x %x0
+            %d0:fpr64 = fmul.d %d0, %d1
+            ret d0: %d0
+        }
+        """)
+    runs(text, rows([0x3ff8000000000000, 5, 0x4000000000000000, 0xfffffffffffffffe, F64_INF, 1, 0x8000000000000000, 2], 4))
+
+// A float live across a call lives in a callee-saved `d` register, and a float in a caller-saved one is
+// moved there first.
+@test
+falloc_a_float_live_across_a_call_is_callee_saved()
+    val text = with_fg("    %t = fadd %a, f64 5\n    %r = call @g(%a, %b)\n    %s = fadd %r, %t\n    ret %s\n", "%a: f64, %b: f64")
+
+    assert_eq(main_of(alloc_text(text)), raw"""
+        func @main {
+            %d0:fpr64 = arg d0
+            %d8:fpr64 = copy %d0
+            %d1:fpr64 = arg d1
+            %d0:fpr64 = copy %d8
+            %d0:fpr64 = bl @g(d0: %d0, d1: %d1) -> d0
+            %d1:fpr64 = fmov.d 5
+            %d1:fpr64 = fadd.d %d8, %d1
+            %d0:fpr64 = fadd.d %d0, %d1
+            ret d0: %d0
+        }
+        """)
+    runs(text, cases2(first_of(f64_edges(), 9)))
+
+// An `f32` across a call is kept the same way, in the `s` view.
+@test
+falloc_an_f32_live_across_a_call()
+    val text = "emit 1\nfunc @g(%x: f32) -> f32 {\n    %r = fneg %x\n    ret %r\n}\nfunc @main(%a: f32, %b: f32) -> f32 {\n    %r = call @g(%a)\n    %s = fadd %r, %b\n    %t = fmul %s, %a\n    ret %t\n}\n"
+
+    assert(main_of(alloc_text(text)).contains("%s8:fpr32 = copy %s0\n"))
+    assert(main_of(alloc_text(text)).contains("%s9:fpr32 = copy %s1\n"))
+    runs(text, cases2(first_of(f32_edges(), 9)))
+
+// Integers and floats both across one call: each in its own file's callee-saved registers.
+@test
+falloc_integers_and_floats_across_one_call()
+    val text = with_fg("    %r = call @g(%a, %a)\n    %f = itof.s f64, %n\n    %s = fadd %r, %a\n    %t = fadd %s, %f\n    ret %t\n", "%a: f64, %n: i64")
+    val got = main_of(alloc_text(text))
+
+    assert(got.contains("%d8:fpr64 = copy %d0\n"))
+    assert(got.contains("%x19:gpr64 = copy %x0\n"))
+    runs(text, rows([0x3ff8000000000000, 7, 0xc004000000000000, 0xffffffffffffffff], 2))
+
+// Arguments passed the other way round: a cycle of two `d` registers, broken through a free one.
+@test
+falloc_float_call_arguments_swap()
+    val text = with_fg("    %r = call @g(%b, %a)\n    ret %r\n", "%a: f64, %b: f64")
+
+    assert_eq(main_of(alloc_text(text)), raw"""
+        func @main {
+            %d0:fpr64 = arg d0
+            %d1:fpr64 = arg d1
+            %d2:fpr64 = copy %d1
+            %d1:fpr64 = copy %d0
+            %d0:fpr64 = copy %d2
+            %d0:fpr64 = bl @g(d0: %d0, d1: %d1) -> d0
+            ret d0: %d0
+        }
+        """)
+    runs(text, cases2(first_of(f64_edges(), 9)))
+
+// A loop that swaps two floats each time round: the block parameters' parallel move is a cycle.
+private val FSWAP = raw"""
+    emit 1
+    func @main(%n: i32, %p: f64, %q: f64) -> f64 {
+        br ^h(i32 0, %p, %q)
+        ^h(%i: i32, %x: f64, %y: f64):
+        %c = cmp.slt %i, %n
+        br.if %c, ^b, ^out
+        ^b:
+        %i2 = add.wrap %i, i32 1
+        br ^h(%i2, %y, %x)
+        ^out:
+        %r = fsub %x, %y
+        ret %r
+    }
+    """
+
+@test
+falloc_a_parallel_move_swaps_two_float_registers()
+    val got = alloc_text(FSWAP)
+
+    // The edge back to the loop head moves `x` and `y` into each other's registers through a third.
+    assert(got.contains("    %d2:fpr64 = copy %d1\n    %d1:fpr64 = copy %d0\n    %d0:fpr64 = copy %d2\n"))
+    runs(FSWAP, rows([0, 0x3ff0000000000000, 0x4000000000000000, 1, 0x3ff0000000000000, 0x4000000000000000, 2, 0x3ff0000000000000, 0x4000000000000000, 5,
+        F64_INF, 0x8000000000000000], 3))
+
+// A float carried round a loop as a block parameter: a sum of `n` terms.
+@test
+falloc_a_float_is_a_loop_carried_block_parameter()
+    val text = raw"""
+        emit 1
+        func @main(%n: i32, %step: f64) -> f64 {
+            br ^h(i32 0, f64 0)
+            ^h(%i: i32, %s: f64):
+            %c = cmp.slt %i, %n
+            br.if %c, ^b, ^out
+            ^b:
+            %f = itof.s f64, %i
+            %t = fmul %f, %step
+            %s2 = fadd %s, %t
+            %i2 = add.wrap %i, i32 1
+            br ^h(%i2, %s2)
+            ^out:
+            ret %s
+        }
+        """
+
+    runs(text, rows([0, 0x3ff8000000000000, 1, 0x3ff8000000000000, 10, 0x3fb999999999999a, 100, 0xbfe0000000000000], 2))
+
+    val got = alloc_text(text)
+
+    assert(got.contains("^h(%w1:gpr32, %d1:fpr64):\n") || got.contains("^h(%w0:gpr32, %d1:fpr64):\n") || got.contains(":fpr64):\n"))
+
+// -- spills -----------------------------------------------------------------------------------------
+
+// More floats live at once than `v0`–`v31` hold: the rest live in spill slots of their own size.
+@test
+falloc_more_live_floats_than_registers_spill()
+    for ty in ["f64", "f32"]
+        val text = ffan(40, ty)
+        val a = allocate[A64T](compile_text(text).funcs[0]).unwrap()
+
+        assert(a.spills > 0)
+        assert_eq(a.swaps, 0)
+        runs(text, cases1(first_of(fedges(ty), 8)))
+
+    val got = alloc_text(ffan(40, "f64"))
+
+    assert(got.contains(" : 8 align 8\n"))
+    assert(got.contains("    str.d %d"))
+    assert(got.contains(":fpr64 = ldr.d [$spill"))
+
+    val narrow = alloc_text(ffan(40, "f32"))
+
+    assert(narrow.contains(" : 4 align 4\n"))
+    assert(narrow.contains("    str.s %s"))
+    assert(narrow.contains(":fpr32 = ldr.s [$spill"))
+
+    // A few fit with none.
+    assert_eq(allocate[A64T](compile_text(ffan(8, "f64")).funcs[0]).unwrap().spills, 0)
+
+// A small machine for the cases that need the float file to run out: `d0`–`d2` are destroyed by a call
+// and `d8` is the one float register a call keeps; the general file is `A64Tiny`'s.
+struct A64TinyF
+end A64TinyF
+
+private fregs_of(xs: []const u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    out.extend(xs)
+    out
+
+impl Target for A64TinyF
+    type L = A64
+
+    banks() -> u32 = 2
+    bank_of(t: RegClass) -> u32 = A64T.bank_of(t)
+    allocatable(bank: u32) -> Buf[u8] = if bank == 1 then fregs_of([64, 65, 66, 72]) else fregs_of([0, 1, 2, 3, 19])
+    callee_saved(bank: u32) -> Buf[u8] = if bank == 1 then fregs_of([72]) else fregs_of([19])
+    reserved(bank: u32) -> Buf[u8] = A64T.reserved(bank)
+    call_clobbered(bank: u32) -> Buf[u8] = if bank == 1 then fregs_of([64, 65, 66]) else fregs_of([0, 1, 2, 3])
+    reg_name(t: RegClass, r: u8) -> string = A64T.reg_name(t, r)
+    op_word(op: MOp) -> string = A64T.op_word(op)
+    is_call(op: MOp) -> bool = A64T.is_call(op)
+    moves_sp(op: MOp) -> bool = A64T.moves_sp(op)
+    fixed_uses(op: MOp, n: u32) -> Buf[u8] = A64T.fixed_uses(op, n)
+    fixed_defs(op: MOp, n: u32) -> Buf[u8] = A64T.fixed_defs(op, n)
+    tied_use(op: MOp) -> i32 = A64T.tied_use(op)
+    copy_op(dst: RegClass, src: RegClass) -> MOp = A64T.copy_op(dst, src)
+    spill_op(t: RegClass, s: SlotId) -> MOp = A64T.spill_op(t, s)
+    reload_op(t: RegClass, s: SlotId) -> MOp = A64T.reload_op(t, s)
+    slot_bytes(t: RegClass) -> u32 = A64T.slot_bytes(t)
+    jump_op() -> MOp = A64T.jump_op()
+    is_copy(op: MOp) -> bool = A64T.is_copy(op)
+    stack_align() -> u32 = A64T.stack_align()
+    frame_pointer() -> u8 = A64T.frame_pointer()
+    link_register() -> u8 = A64T.link_register()
+    frame_record() -> bool = A64T.frame_record()
+    red_zone() -> u32 = A64T.red_zone()
+    out_bytes(op: MOp) -> u32 = A64T.out_bytes(op)
+    scratch() -> u8 = A64T.scratch()
+    frame(f: &MFunc, reg: Buf[u8], fr: Frame) -> string = A64T.frame(f, reg, fr)
+end Target
+
+// `text` allocated for the small float machine: the module, its spill and swap slot counts for `@main`
+// (the last function), and what its checker says.
+private tinyf(text: string) -> (AllocModule, u32, u32, string)
+    val mm = compile_text(text)
+    var regs: Buf[Buf[PReg]] = buf()
+    var spills: u32 = 0
+    var swaps: u32 = 0
+
+    for f in mm.funcs
+        val a = allocate[A64TinyF](f).unwrap()
+
+        regs.push(a.reg)
+        spills = a.spills
+        swaps = a.swaps
+
+    val am = AllocModule(mm, regs)
+    var bad = ""
+
+    for k in 0..<mm.funcs.len()
+        bad = bad + verify_mir(mm.m, mm.funcs[k]) + allocationText[A64TinyF](mm.funcs[k], regs[k])
+
+    (am, spills, swaps, bad)
+
+// `@main` of `text` on `args`, selected and then allocated for the small float machine: "" when the two
+// runs answer the same.
+private tinyf_agrees(text: string, args: []const u64) -> string
+    val want = mend_text(run_mir(compile_text(text), "main", args))
+    val (am, _, _, bad) = tinyf(text)
+    val got = mend_text(run_alloc(am, "main", args))
+
+    if bad != "" then "verify: " + bad else if got == want then "" else s"${want} ≠ ${got}"
+
+// Two floats live across a call with one callee-saved float register: one is spilled round the call.
+@test
+falloc_tiny_two_floats_across_a_call_with_one_callee_saved_register()
+    val text = with_fg("    %r = call @g(%a, %b)\n    %s = fadd %r, %a\n    %t = fmul %s, %b\n    ret %t\n", "%a: f64, %b: f64")
+    val (am, spills, _, bad) = tinyf(text)
+
+    assert_eq(bad, "")
+    assert(spills > 0)
+    assert(main_of(print_alloc(am)).contains("str.d %d"))
+    assert(main_of(print_alloc(am)).contains(":fpr64 = ldr.d [$spill"))
+    assert_eq(tinyf_agrees(text, [0x3ff8000000000000, 0x4004000000000000]), "")
+    assert_eq(tinyf_agrees(text, [0xc000000000000000, 0x3fb999999999999a]), "")
+
+// Four floats live with three plain registers and no call: the fourth spills.
+@test
+falloc_tiny_more_floats_than_the_small_file()
+    val text = ffan(6, "f64")
+    val (_, spills, _, bad) = tinyf(text)
+
+    assert_eq(bad, "")
+    assert(spills > 0)
+    assert_eq(tinyf_agrees(text, [0x3ff8000000000000]), "")
+
+// A three-cycle of float block parameters with every register of the file busy: no free register, so
+// the cycle goes through a swap slot in memory.
+@test
+falloc_tiny_a_cycle_with_no_free_register_goes_through_memory()
+    val text = raw"""
+        emit 1
+        func @main(%n: i32, %p: f64, %q: f64, %u: f64) -> f64 {
+            %w = fadd %p, %q
+            br ^h(i32 0, %p, %q, %u, %w)
+            ^h(%i: i32, %x: f64, %y: f64, %z: f64, %k: f64):
+            %c = cmp.slt %i, %n
+            br.if %c, ^b, ^out
+            ^b:
+            %i2 = add.wrap %i, i32 1
+            br ^h(%i2, %y, %z, %x, %k)
+            ^out:
+            %r = fsub %x, %y
+            %r2 = fmul %r, %z
+            %r3 = fadd %r2, %k
+            ret %r3
+        }
+        """
+    val (am, _, swaps, bad) = tinyf(text)
+
+    assert_eq(bad, "")
+    assert_eq(swaps, 1)
+    assert(print_alloc(am).contains("slot $swap0 : 8 align 8\n"))
+    assert(print_alloc(am).contains("str.d %d"))
+
+    for n in [0, 1, 2, 3, 4]
+        assert_eq(tinyf_agrees(text, [u64(n), 0x3ff0000000000000, 0x4000000000000000, 0x4008000000000000]), "")
+
+    // On the full machine a register is free and the cycle needs no memory.
+    assert_eq(allocate[A64T](compile_text(text).funcs[0]).unwrap().swaps, 0)
+    runs(text, rows([3, 0x3ff0000000000000, 0x4000000000000000, 0x4008000000000000, 4, 0x3ff0000000000000, 0x4000000000000000, 0x4008000000000000], 4))
+
+// -- what allocation reports and the checker refuses --------------------------------------------------
+
+// The callee-saved `d` registers a function used are reported for the frame pass, with the `x` ones.
+@test
+falloc_reports_the_callee_saved_float_registers()
+    val text = with_fg("    %r = call @g(%a, %a)\n    %f = itof.s f64, %n\n    %s = fadd %r, %a\n    %t = fadd %s, %f\n    ret %t\n", "%a: f64, %n: i64")
+    val mm = compile_text(text)
+    val saved = allocate[A64T](mm.funcs[1]).unwrap().saved
+    var said = ""
+
+    for r in saved
+        said = said + s"${r} "
+
+    assert(said == "72 19 " || said == "19 72 ")
+    assert_eq(allocate[A64T](mm.funcs[0]).unwrap().saved.len(), 0)
+
+// The checker of allocated code knows the float file: a float in a general register, an integer in a
+// float one, a float left in a register a call destroys, two floats in one register.
+@test
+falloc_the_checker_refuses_a_misplaced_float()
+    val text = with_fg("    %r = call @g(%a, %b)\n    %s = fadd %r, %a\n    ret %s\n", "%a: f64, %b: f64")
+    val check = (from: PReg, to: PReg) ->
+        val am = allocated(text)
+        var row = am.regs[1]
+
+        for v in 0..<row.len()
+            if row[v] == from then row[v] = to
+
+        allocationText[A64T](am.mm.funcs[1], am.regs[1])
+
+    // `d8` holds `%a` across the call: in `d2` instead, the call destroys it.
+    assert(check(72, 66).contains("is live across `bl`, which destroys d2"))
+    // In `x3` it is in no register of its file.
+    assert(check(72, 3).contains("is in x3, which is not allocatable"))
+    // `d1` and `d0` made one register: two values live in it, and a fixed register missed.
+    assert(check(65, 64).contains("are both live in d0"))
+    assert(check(65, 64).contains("operand 1 of `bl` is in d0, not d1"))
+
+// The interpreter of allocated code leaves the float registers a call destroys unspecified after it:
+// `%a`, moved from `d8` into `d18` or `d2`, does not come back from the call, and the sum shows it; in
+// `d9`, which a callee keeps, it does.
+@test
+falloc_the_run_destroys_the_caller_saved_float_registers_at_a_call()
+    val text = with_fg("    %r = call @g(%a, %b)\n    %s = fadd %r, %a\n    ret %s\n", "%a: f64, %b: f64")
+    val ran = (to: PReg) ->
+        val am = allocated(text)
+        var row = am.regs[1]
+
+        for v in 0..<row.len()
+            if row[v] == 72 then row[v] = to
+
+        mend_text(run_alloc(am, "main", [0x3ff8000000000000, 0x4000000000000000]))
+
+    // (1.5 − 2) + 1.5 = 1.
+    assert_eq(ran(72), "ret 0, 0, 0, 0, 0, 0, 0, 0; v 0x3ff0000000000000, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0")
+    assert_eq(ran(73), "ret 0, 0, 0, 0, 0, 0, 0, 0; v 0x3ff0000000000000, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0")
+    assert_eq(ran(82), "ret 0, 0, 0, 0, 0, 0, 0, 0; v 0xdeadbeefdeadbeef, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0")
+    assert_eq(ran(66), "ret 0, 0, 0, 0, 0, 0, 0, 0; v 0xdeadbeefdeadbeef, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0")
+
+// -- the frame --------------------------------------------------------------------------------------
+
+// One callee-saved float register: a lone `str d8` that also moves `sp`, then the frame record.
+@test
+fframe_one_saved_float_register()
+    val text = with_fg("    %r = call @g(%a, %a)\n    %s = fadd %r, %a\n    ret %s\n", "%a: f64")
+
+    assert_eq(main_of(final_text(text)), raw"""
+        func @main {
+            str d8, [sp, -32]!
+            stp x29, x30, [sp, 16]
+            add.fp 16
+            %d0:fpr64 = arg d0
+            %d8:fpr64 = copy %d0
+            %d0:fpr64 = copy %d8
+            %d1:fpr64 = copy %d8
+            %d0:fpr64 = bl @g(d0: %d0, d1: %d1) -> d0
+            %d0:fpr64 = fadd.d %d0, %d8
+            ldp x29, x30, [sp, 16]
+            ldr d8, [sp], 32
+            ret d0: %d0
+        }
+        """)
+    runs(text, cases1(f64_edges()))
+
+// Two: a pair, `stp d8, d9`.
+@test
+fframe_a_pair_of_saved_float_registers()
+    val text = with_fg("    %r = call @g(%a, %b)\n    %s = fadd %r, %a\n    %t = fmul %s, %b\n    ret %t\n", "%a: f64, %b: f64")
+    val got = main_of(final_text(text))
+
+    assert(got.contains("    stp d8, d9, [sp, -32]!\n    stp x29, x30, [sp, 16]\n    add.fp 16\n"))
+    assert(got.contains("    ldp x29, x30, [sp, 16]\n    ldp d8, d9, [sp], 32\n    ret d0: "))
+    runs(text, cases2(first_of(f64_edges(), 9)))
+
+// An odd count of general registers before the float ones: `x19` and `d8` share sixteen bytes of the
+// save area and no instruction — a `str` each.
+@test
+fframe_a_general_and_a_float_register_are_saved_apart()
+    val text = with_fg("    %r = call @g(%a, %a)\n    %f = itof.s f64, %n\n    %s = fadd %r, %a\n    %t = fadd %s, %f\n    ret %t\n", "%a: f64, %n: i64")
+    val got = main_of(final_text(text))
+
+    assert(got.contains("    str x19, [sp, -32]!\n    str d8, [sp, 8]\n    stp x29, x30, [sp, 16]\n    add.fp 16\n"))
+    assert(got.contains("    ldp x29, x30, [sp, 16]\n    ldr d8, [sp, 8]\n    ldr x19, [sp], 32\n    ret d0: "))
+    runs(text, rows([0x3ff8000000000000, 7, 0xc004000000000000, 0xffffffffffffffff, F64_SNAN, 0], 2))
+
+// Three general registers and three float ones: a pair, the mixed place as two lone saves, a pair.
+@test
+fframe_mixed_save_areas()
+    val text = with_fg("    %r = call @g(%a, %b)\n    %f = itof.s f64, %n\n    %h = itof.s f64, %m\n    %j = itof.s f64, %o\n    %s = fadd %r, %a\n    %t = fadd %s, %b\n" +
+        "    %u = fadd %t, %c\n    %v = fadd %u, %f\n    %w = fadd %v, %h\n    %z = fadd %w, %j\n    ret %z\n", "%a: f64, %b: f64, %c: f64, %n: i64, %m: i64, %o: i64")
+    val got = main_of(final_text(text))
+
+    assert(got.contains("    stp x19, x20, [sp, -64]!\n    str x21, [sp, 16]\n    str d8, [sp, 24]\n    stp d9, d10, [sp, 32]\n    stp x29, x30, [sp, 48]\n    add.fp 48\n"))
+    assert(got.contains("    ldp x29, x30, [sp, 48]\n    ldr x21, [sp, 16]\n    ldr d8, [sp, 24]\n    ldp d9, d10, [sp, 32]\n    ldp x19, x20, [sp], 64\n    ret d0: "))
+    runs(text, rows([0x3ff8000000000000, 0x4000000000000000, 0xbff0000000000000, 7, 0xfffffffffffffff0, 3], 6))
+
+// Every callee-saved float register in use: nine floats across a call take `d8`–`d15` and a spill.
+@test
+fframe_every_callee_saved_float_register()
+    var params = ""
+    var lines = "    %r0 = call @g(%p1, %p2)\n"
+
+    for k in 1..8
+        params = params + (if k > 1 then ", " else "") + s"%p${k}: f64"
+        lines = lines + s"    %r${k} = fadd %r${k - 1}, %p${k}\n"
+
+    val text = with_fg(lines + "    ret %r8\n", params)
+    val got = main_of(final_text(text))
+
+    assert(got.contains("    stp d8, d9, [sp, -80]!\n    stp d10, d11, [sp, 16]\n    stp d12, d13, [sp, 32]\n    stp d14, d15, [sp, 48]\n    stp x29, x30, [sp, 64]\n    add.fp 64\n"))
+    assert(got.contains("    ldp x29, x30, [sp, 64]\n    ldp d10, d11, [sp, 16]\n    ldp d12, d13, [sp, 32]\n    ldp d14, d15, [sp, 48]\n    ldp d8, d9, [sp], 80\n"))
+    runs(text, rows([0x3ff0000000000000, 0x4000000000000000, 0x4008000000000000, 0x4010000000000000, 0x4014000000000000, 0x4018000000000000,
+        0x401c000000000000, 0x4020000000000000], 8))
+
+// A float spill slot is reached from `sp` like any other, and a leaf's floats need no frame.
+@test
+fframe_float_spill_slots_and_leaves()
+    val leaf = func_text("%a: f64, %b: f64", "f64", "%r = fadd %a, %b\nret %r")
+
+    assert_eq(main_of(final_text(leaf)), "func @main {\n    %d0:fpr64 = arg d0\n    %d1:fpr64 = arg d1\n    %d0:fpr64 = fadd.d %d0, %d1\n    ret d0: %d0\n}\n")
+
+    val got = final_text(ffan(40, "f64"))
+
+    assert(got.contains("str.d %d"))
+    assert(got.contains("[sp"))
+    assert(!got.contains("[$spill"))
+    runs(ffan(40, "f64"), cases1(first_of(f64_edges(), 8)))
+
+// The MIR interpreter of final code holds a function to the convention: a callee-saved `d` register that
+// comes back changed is an error, by name.
+@test
+fframe_the_run_catches_a_float_register_not_restored()
+    val text = with_fg("    %r = call @g(%a, %a)\n    %s = fadd %r, %a\n    ret %s\n", "%a: f64")
+    val fm = final_module(text).unwrap()
+
+    assert_eq(mend_text(run_final(fm, "main", [0x3ff8000000000000])), "ret 0, 0, 0, 0, 0, 0, 0, 0; v 0x3ff8000000000000, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0")
+
+    // The restore of `d8` made a restore of `d9`.
+    for f in fm.mm.funcs
+        for k in 0..<f.insts.len()
+            if f.insts[k].op == MLoadRegs(72, 255, 32, WbPost)
+                var n = f.insts[k]
+
+                n.op = MLoadRegs(73, 255, 32, WbPost)
+                f.insts[k] = n
+
+    assert_eq(mend_text(run_final(fm, "main", [0x3ff8000000000000])), "error: @main returns with d8 not restored")
+    assert_eq(verify_final(fm), "@main: ret: returns without restoring d8, which the prologue saved")
+
+// The frame checker (D370): a callee-saved register a value lives in must be saved by the prologue and
+// restored before each return — a `d` register and an `x` register alike.
+@test
+fframe_the_checker_refuses_an_unsaved_callee_saved_register()
+    val text = with_fg("    %r = call @g(%a, %a)\n    %s = fadd %r, %a\n    ret %s\n", "%a: f64")
+    val fm = final_module(text).unwrap()
+
+    assert_eq(verify_final(fm), "")
+
+    for f in fm.mm.funcs
+        for k in 0..<f.insts.len()
+            if f.insts[k].op == MSaveRegs(72, 255, -32, WbPre)
+                var n = f.insts[k]
+
+                n.op = MSaveRegs(73, 255, -32, WbPre)
+                f.insts[k] = n
+
+    assert_eq(verify_final(fm), "@main: a value lives in d8, which a callee keeps, and the prologue does not save it")
+
+    // The same for a general register.
+    val ints = "emit 1\nfunc @g(%x: i64) -> i64 {\n    ret %x\n}\nfunc @main(%a: i64) -> i64 {\n    %r = call @g(%a)\n    %s = add.wrap %r, %a\n    ret %s\n}\n"
+    val gm = final_module(ints).unwrap()
+
+    assert_eq(verify_final(gm), "")
+
+    for f in gm.mm.funcs
+        for k in 0..<f.insts.len()
+            if f.insts[k].op == MSaveRegs(19, 255, -32, WbPre)
+                var n = f.insts[k]
+
+                n.op = MSaveRegs(20, 255, -32, WbPre)
+                f.insts[k] = n
+
+    assert_eq(verify_final(gm), "@main: a value lives in x19, which a callee keeps, and the prologue does not save it")
+    // A function that keeps nothing owes nothing.
+    assert_eq(final_saves(gm.mm.funcs[0], gm.regs[0]), "")

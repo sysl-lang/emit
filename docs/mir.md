@@ -270,10 +270,23 @@ space beyond the fixed area), `ret`, `trap`, and `kill` (a value's last use, for
 
 **Decided (Claude, 2026-12-10, D30):** all of the above. MIR does not copy the IR's arena shape
 (`docs/ir.md § Storage`); it is that shape, at another level. **Decided (Claude, 2026-12-10, D118):**
-AArch64's level as built: classes `gpr32`/`gpr64` (views of one register) and `fpr` (declared); the
+AArch64's level as built: classes `gpr32`/`gpr64` (views of one register) and `fpr32`/`fpr64` (the
+`s` and `d` views of a floating-point register, D362); the
 descriptor's typing part gives the result's class, the operands' and the flags' use; the flags are no
 value, and a reader needs a setter before it in its block with no call between; the verifier checks
-classes, every immediate's encoding, `arg` placement, and the registers of returns and calls.
+classes, every immediate's encoding, `arg` placement, and the registers of returns and calls — a
+general class in a general register, a floating-point class in `d0`–`d7`.
+
+**Floating point at the A64 level** (D363, D364): one operation per instruction family with its format
+a field — `fadd.d`, `fsqrt.s`, `fmadd.d`, `fcmp.d`, `fccmp.d`, `fcsel.d`, `fcvt.d.s`, `scvtf.d.x`,
+`fcvtzs.w.d`, `fmov.d 1.5`, `fmov.d xzr`, `fmov.d.x`, `fmov.x.d` — the views named in the assembler's
+order, result first. A float is loaded and stored by the integer operations with a float access
+(`ldr.d`, `str.s`), so every addressing mode and the frame pass serve it. `fccmp` reads the flags and
+leaves flags, so a reader after it is satisfied by the `fcmp` before it. The physical registers are
+one numbering: 0–30 `x0`–`x30`, 31 `sp`, 32 `xzr`, 64–95 `v0`–`v31`. The MIR interpreter computes each
+float instruction as the architecture defines it, its NaNs included (D366), and the differential
+tests hold its results to the IR interpreter's bit for bit, except that an arithmetic NaN agrees
+with any quiet NaN.
 
 ## SSA in MIR, and register allocation
 
@@ -411,7 +424,9 @@ immediate fits its encoding; tied and early-clobber constraints hold. In SSA sta
 register is defined once and dominates its uses. After allocation: no virtual register remains, no
 two live values share a physical register, a call's clobbered registers are dead across it, and
 the flags rule above holds. After the frame pass: every frame operand is resolved, and each distance
-from the stack pointer fits the instruction that reads it (the frame checker, D194). That the stack
+from the stack pointer fits the instruction that reads it (the frame checker, D194); and each
+callee-saved register a value lives in, general or floating-point, is saved by the prologue and
+restored before every return (D370). That the stack
 pointer is 16-aligned at every call is the frame layout's guarantee — its areas are rounded to the
 target's stack alignment — and not yet a check of its own; the interpreter of final code, like the machine, refuses an `sp`
 that is not 16-aligned where it is a base register.

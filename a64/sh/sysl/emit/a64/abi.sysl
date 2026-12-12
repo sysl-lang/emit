@@ -3,30 +3,33 @@ module sh.sysl.emit.a64
 import sysl.buf.{Buf, buf}
 import sysl.math.max
 import sh.sysl.emit.ir.{Module, SigId, TypeId, LayoutId, PAttr, PaNone, PaSext, PaZext, PaSextFrom, PaZextFrom, PaByval, PaSret, TInt, TPtr,
-    TFloat, TVec, LElem, LeType, LeLayout, ShStruct, ShArray, type_text}
+    TFloat, TVec, F32, F64, LElem, LeType, LeLayout, ShStruct, ShArray, type_text}
 
 // Darwin's calling convention for `cc c` (`docs/aarch64.md § The calling convention`, D40), as the one
 // classifier `docs/mir.md § The MIR data model` asks for: a signature's **boundary** says where each
 // parameter and result travels, and function entry, calls and returns are all selected from it, so a
 // caller's and a callee's view of one signature cannot disagree.
 //
-// It classifies a legal signature: every value is `i32`, `i64`, a pointer or an `i1`, a narrow C
-// integer arrives already extended by legalisation and says its C width (`i32 sext from i8`), and a
-// struct is a `byval` or `sret` pointer with its layout. The rules, Apple's departures from the standard
-// AAPCS64 marked:
+// It classifies a legal signature: every value is `i32`, `i64`, a pointer, an `i1`, an `f32` or an
+// `f64`, a narrow C integer arrives already extended by legalisation and says its C width (`i32 sext
+// from i8`), and a struct is a `byval` or `sret` pointer with its layout. The rules, Apple's departures
+// from the standard AAPCS64 marked:
 //
 // - integers and pointers go in `x0`–`x7` in order, then on the stack **packed at their natural size
 //   and alignment** (Darwin: a `char` takes one byte, not eight);
+// - floats go in `v0`–`v7` in order, counted apart from the integers, then on the stack the same way
+//   (Darwin: an `f32` takes four bytes at four-byte alignment);
 // - a `byval` struct of 16 bytes or fewer goes in as many `x` registers as its eightbytes; if too few
 //   are left it goes on the stack whole, 8-aligned, and **closes the bank**, so no later integer takes
 //   a register; a larger one is copied by the caller and passed by its address;
 // - an `sret` struct of 16 bytes or fewer comes back in `x0`/`x1`; a larger one is written through the
 //   address the caller passes in `x8`;
-// - every **variadic** argument goes on the stack (Darwin), in a slot of at least 8 bytes;
-// - results come back in `x0`, `x1`, …, as many as there are, up to eight.
+// - every **variadic** argument goes on the stack (Darwin), floats included, in a slot of at least 8
+//   bytes;
+// - results come back in `x0`, `x1`, … and `v0`, `v1`, …, each file counted apart, up to eight in all.
 //
-// A struct holding floating point is a homogeneous aggregate or a mixed one, and floats are not
-// selected yet, so it is refused, as a float parameter is.
+// A struct holding floating point is a homogeneous aggregate, which travels in `v` registers, or a
+// mixed one; neither is placed yet, so it is refused.
 
 // How one parameter travels.
 enum Pass derives Eq
@@ -83,11 +86,17 @@ private natural(m: &Module, t: TypeId, a: PAttr) -> Result[u32, string]
     m.type_at(t) match
         TPtr(_) -> Ok(8)
         TInt(_) -> Ok(if c_bits <= 8 then 1 else if c_bits <= 16 then 2 else if c_bits <= 32 then 4 else 8)
-        _ -> Err(s"passes `${type_text(m, t)}`, and only integers and pointers are selected yet")
+        TFloat(F32) -> Ok(4)
+        TFloat(F64) -> Ok(8)
+        _ -> Err(s"passes `${type_text(m, t)}`, and only integers, pointers, `f32` and `f64` are placed")
+
+// Whether a value of type `t` travels in the floating-point registers.
+private in_fpr(m: &Module, t: TypeId) -> bool = m.type_at(t) is TFloat(_)
 
 private struct Classifier
     m: &Module
     ngrn: u32
+    nsrn: u32
     nsaa: u32
 
     // The next integer register, or none once the bank is used up or closed.
@@ -99,6 +108,15 @@ private struct Classifier
         self.ngrn += 1
         Some(r)
 
+    // The next floating-point register, or none once `v0`–`v7` are used up.
+    next_freg(*self) -> Option[PReg]
+        if self.nsrn >= 8 then return None
+
+        val r = V0 + PReg(self.nsrn)
+
+        self.nsrn += 1
+        Some(r)
+
     // `bytes` of stack at `align`.
     stack(*self, bytes: u32, align: u32) -> u32
         val off = align_up(self.nsaa, align)
@@ -108,8 +126,9 @@ private struct Classifier
 
     value(*self, t: TypeId, a: PAttr) -> Result[Pass, string]
         val n = natural(self.m, t, a)?
+        val r = if in_fpr(self.m, t) then self.next_freg() else self.next_reg()
 
-        Ok(self.next_reg() match
+        Ok(r match
             Some(r) -> PsReg(r)
             None -> PsStack(self.stack(n, n), n))
 
@@ -143,7 +162,7 @@ end Classifier
 // (none at an entry or a call of a fixed signature).
 classify(m: &Module, s: SigId, extra: []const TypeId) -> Result[Boundary, string]
     val sig = m.sig_at(s)
-    var c = Classifier(m, 0, 0)
+    var c = Classifier(m, 0, 0, 0)
     var params: Buf[Pass] = buf()
     var results: Buf[PReg] = buf()
 
@@ -176,12 +195,20 @@ classify(m: &Module, s: SigId, extra: []const TypeId) -> Result[Boundary, string
 
     if sig.results.len() > 8 then return Err(s"returns ${sig.results.len()} values, and eight registers carry results")
 
-    for k in 0..<sig.results.len()
-        val t = sig.results[k]
+    var ints: PReg = 0
+    var floats: PReg = 0
 
-        if !(m.type_at(t) is TInt(_)) && !(m.type_at(t) is TPtr(_)) then return Err(s"returns `${type_text(m, t)}`, and only integers and pointers are selected yet")
+    for t in sig.results
+        m.type_at(t) match
+            TFloat(f) ->
+                if f != F32 && f != F64 then return Err(s"returns `${type_text(m, t)}`, and only integers, pointers, `f32` and `f64` are placed")
 
-        results.push(PReg(k))
+                results.push(V0 + floats)
+                floats += 1
+            TVec(_, _) -> return Err(s"returns `${type_text(m, t)}`, and only integers, pointers, `f32` and `f64` are placed")
+            _ ->
+                results.push(ints)
+                ints += 1
 
     Ok(Boundary(params, results, align_up(c.nsaa, 16), va_at))
 end classify
