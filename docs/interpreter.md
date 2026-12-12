@@ -95,8 +95,10 @@ and small integers reach nothing. Globals are laid out first, in the module's or
 zero-byte allocation for each function's address; slots when their call starts; `alloca`s, heap
 allocations and marks when made. Each allocation leaves 16 bytes free before it and sits at a
 multiple of its alignment that is **never a multiple of twice it**, so an access stating more
-alignment than its allocation promises is misaligned from its first byte, whatever the run. An
-address is never reused, so every use after free is caught. A byte holds its value, a poison flag
+alignment than its allocation promises is misaligned from its first byte, whatever the run. A dead
+allocation keeps its identity, so every use after free is caught; its address is handed out again
+only as a machine's stack would: after a `stack.restore`, or a call's return, that leaves nothing
+made since the mark, or since the call began, alive (D241, D323). A byte holds its value, a poison flag
 and a fragment (the stored pointer's allocation and the byte's index in it); a pointer loaded keeps
 its provenance only when its bytes are one pointer's fragments, in order. A load of any other type
 exposes the allocation of every fragment among its bytes, poison or not (D94); a pointer load, a

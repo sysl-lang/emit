@@ -1,0 +1,213 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.parsing.Span
+import sh.sysl.emit.ir as ir
+
+// Variable-length arrays and variably modified types (`docs/cmit.md` § Variable-length arrays; C17
+// §6.7.6.2, §6.5.3.4, §6.2.4p7).
+//
+// Each size is evaluated once, where its declaration, typedef or type name is reached — a
+// parameter's on entry — and kept in a slot of its own as a `size_t` count (D321). Every size of a
+// variable-length array type, and every pointer step over one, is the product of those counts read
+// back. An array's storage is an `alloca` behind a mark of its own (`stack.save`), and every edge
+// that leaves the array's scope restores the outermost mark it leaves (D320).
+
+// The variable-length array sizes of `t` among `lo..<hi` of `TypeTables.dims`, outermost first: the
+// order they are written in. A size of a typedef's the type names was made before `lo`, and one of a
+// type name inside a size expression is in no array of `t`, so neither is here to be evaluated again.
+private own_dims(t: CType, lo: usize, hi: usize, out: *Buf[usize])
+    t.kind match
+        TArray(of, _, vla) ->
+            vla match
+                Some(i) -> if i >= lo && i < hi then out.push(i)
+                None -> ()
+
+            own_dims(of, lo, hi, out)
+        TPtr(to) -> own_dims(to, lo, hi, out)
+        _ -> ()
+end own_dims
+
+impl Lowerer
+    // -- sizes ----------------------------------------------------------------------------------
+
+    // The slot holding size `i` of `TypeTables.dims`, made the first time it is named. One read
+    // before it is written — a size no evaluation reached — is poison.
+    dim_slot(*self, i: usize) -> ir.SlotId
+        self.dim_slots.get(i) match
+            Some(s) -> return s
+            None -> ()
+
+        val st = t_int_of(self.t.size_type)
+        val s = self.b.f.slot(self.slot_name("vla"), self.size_of(st), self.align_of(st))
+
+        self.dim_slots.put(i, s)
+        s
+    end dim_slot
+
+    // The count size `i` was evaluated to, at the pointer's width.
+    dim_count(*self, i: usize) -> ir.ValueId
+        val st = t_int_of(self.t.size_type)
+        val n = self.b.load(self.value_type(st, Span(0, 0)), self.b.addr(self.dim_slot(i)), self.align_of(st), false)
+
+        self.resize(n, false, self.m.ptr_bits)
+
+    // Evaluates the size expression `e` into the slot of size `i`. Under `-fcheck` a size that is not
+    // greater than zero traps (§6.7.6.2p5, D322).
+    eval_dim(*self, i: usize, e: Expr)
+        val v = self.rv(e)
+
+        self.at(e.span.start)
+
+        if self.opts.check
+            self.trap_if(self.b.cmp(if self.signed(v.ty) then ir.CcSle else ir.CcEq, v.v, self.int_value(v.ty, 0)))
+
+        val st = t_int_of(self.t.size_type)
+
+        self.b.store(self.conv(v, st, e.span), self.b.addr(self.dim_slot(i)), self.align_of(st), false)
+    end eval_dim
+
+    // Evaluates the sizes of `t` among `lo..<hi`, in the order written. `[*]` has no expression, and
+    // no program reaches it.
+    eval_dims(*self, t: CType, lo: usize, hi: usize)
+        var ds: Buf[usize] = buf()
+
+        own_dims(t, lo, hi, &ds)
+
+        for i in ds
+            self.tables.dims[i].size match
+                Some(e) -> self.eval_dim(i, e)
+                None -> ()
+    end eval_dims
+
+    // The sizes the declarator of the object or typedef `idx` reads, where it is declared.
+    eval_decl_dims(*self, idx: usize)
+        self.c.checker.decl_dims.get(idx) match
+            Some(r) ->
+                val (lo, hi) = r
+
+                self.eval_dims(self.c.sym(idx).ty, lo, hi)
+            None -> ()
+
+    // The sizes a parameter of type `t` reads, on entry to its function: every one in the type, as a
+    // parameter's type names no typedef of a variably modified type (none is in scope at a definition).
+    eval_param_dims(*self, t: CType) = self.eval_dims(t, 0, self.tables.dims.len())
+
+    // The sizes the type name of `e` — a cast or a `sizeof` — reads, where `e` is evaluated.
+    eval_type_name(*self, e: Expr)
+        self.c.checker.type_names.get(e.kind) match
+            Some(r) ->
+                val (t, lo, hi) = r
+
+                self.eval_dims(t, lo, hi)
+            None -> ()
+
+    // The size in bytes of `t` at the pointer's width: a constant, or for a variable-length array
+    // type the product of its counts and its element's size, poison where that overflows.
+    dyn_size(*self, t: CType) -> ir.ValueId
+        val pb = self.m.ptr_bits
+
+        if !is_vla(t) then return self.b.int(pb, i64.wrap(self.size_of(t)))
+
+        t.kind match
+            TArray(of, len, vla) ->
+                val n = vla match
+                    Some(d) -> self.dim_count(d)
+                    None -> self.b.int(pb, i64.wrap(len.unwrap_or(0)))
+
+                if !is_vla(of) && self.size_of(of) == 1 then return n
+
+                self.b.mul(ir.OvPoison(ir.SgU), n, self.dyn_size(of))
+            _ -> self.b.int(pb, 0)
+    end dyn_size
+
+    // `p` moved `i` elements of type `elem`, backwards when `back`: by a size read as the program
+    // runs when `elem` is a variable-length array type, as `ptr_offset` does by a constant one.
+    step(*self, p: ir.ValueId, i: V, elem: CType, back: bool, at: Span) -> ir.ValueId
+        if !is_vla(elem) then return self.ptr_offset(p, i, self.size_of(elem), back, at)
+
+        val n = self.resize(self.conv(i, t_int_of(self.t.ptrdiff_type), at), true, self.m.ptr_bits)
+        val mode = ir.OvPoison(ir.SgS)
+        val scaled = self.b.mul(mode, n, self.dyn_size(elem))
+
+        self.b.ptr_add(true, p, if back then self.b.neg(mode, scaled) else scaled)
+    end step
+
+    // -- storage and scopes ---------------------------------------------------------------------
+
+    // The storage of the variable-length array `idx`, whose sizes are evaluated: a mark, then an
+    // `alloca` of its size. The mark is the array's own, so a jump back over the declaration alone
+    // gives back this array and the ones after it, and none before it.
+    vla_storage(*self, idx: usize) -> ir.ValueId
+        val s = self.c.sym(idx)
+
+        self.vlas.push(self.b.stack_save())
+        self.b.alloca(self.dyn_size(s.ty), self.object_align(s))
+    end vla_storage
+
+    // Gives back the storage of every array in scope past the first `depth`, which stay in scope: a
+    // jump's restore.
+    restore_to(*self, depth: usize)
+        if self.vlas.len() > depth then self.b.stack_restore(self.vlas[depth])
+
+    // The end of a scope that began with `depth` arrays in scope: its own are given back, where the
+    // end is reached, and are in scope no more.
+    leave_scope(*self, depth: usize)
+        if self.vlas.len() <= depth then return
+
+        if self.open then self.b.stack_restore(self.vlas[depth])
+
+        self.vlas.truncate(depth)
+    end leave_scope
+
+    // How many variable-length array objects `d` declares.
+    vla_objects(*self, d: Declaration) -> usize
+        if d.specs.storage == "typedef" || d.specs.storage == "extern" then return 0
+
+        var n: usize = 0
+
+        for item in d.items
+            self.c.sym_declared(item.decl) match
+                Some(i) ->
+                    val s = self.c.sym(i)
+
+                    if s.kind == SymKind.Object && is_vla(s.ty) then n += 1
+                None -> ()
+
+        n
+    end vla_objects
+
+    // Records how many arrays are in scope at each label of `s`, which begins with `depth` in scope:
+    // what a `goto` written before its label must know to restore.
+    scan_labels(*self, s: Stmt, depth: usize)
+        s.kind match
+            Compound(items) ->
+                var d = depth
+
+                for it in items
+                    it match
+                        BDecl(decl) -> d += self.vla_objects(decl)
+                        BStmt(x) -> self.scan_labels(x, d)
+            Labeled(l, b) ->
+                self.label_vlas.put(l, depth)
+                self.scan_labels(b, depth)
+            If(_, y, n) ->
+                self.scan_labels(y, depth)
+
+                n match
+                    Some(x) -> self.scan_labels(x, depth)
+                    None -> ()
+            For(init, _, _, b) ->
+                val d = init match
+                    InitDecl(decl) -> depth + self.vla_objects(decl)
+                    _ -> depth
+
+                self.scan_labels(b, d)
+            Switch(_, b) -> self.scan_labels(b, depth)
+            While(_, b) -> self.scan_labels(b, depth)
+            DoWhile(b, _) -> self.scan_labels(b, depth)
+            Case(_, b) -> self.scan_labels(b, depth)
+            Default(b) -> self.scan_labels(b, depth)
+            _ -> ()
+    end scan_labels
+end Lowerer

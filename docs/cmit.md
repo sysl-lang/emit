@@ -89,7 +89,7 @@ data layout cannot disagree. Bitty8's 16-bit-`int` target stays available, for E
 Every local variable gets a stack slot, and every use of it is a `load` or `store`, exactly as the
 C abstract machine describes it. EMIT's `mem2reg` turns the slots whose address does not escape into
 SSA values. Lowering stays simple, and the IR it produces is checked by the interpreter against the
-C semantics directly. A variable-length array is an `alloca`.
+C semantics directly. A variable-length array is an `alloca` (§ Variable-length arrays).
 
 ## Arithmetic, and what C's undefined behaviour becomes
 
@@ -224,10 +224,40 @@ pieces, and its address is an address constant. A designator naming a member fou
 anonymous struct or union designates that anonymous member and goes on inside it; the items after
 it fill the rest of that member and then what follows it.
 
+## Variable-length arrays
+
+**Decided (Claude, 2026-12-11, D320–D322).** A variably modified type's sizes are values of the
+running program (C17 §6.7.6.2):
+
+- **Each size is evaluated once**, converted to `size_t` and kept in a slot of its own (`$vla`,
+  `$vla.1`, …): where the declaration or typedef that writes it is reached, in the order written;
+  on entry to the function for a parameter's, once every parameter is in its slot; with the cast or
+  `sizeof` for a type name's. A parameter's outermost array is a pointer, and its size is not
+  evaluated.
+- **Every size and every pointer step is computed from those counts**: `sizeof`, indexing, pointer
+  `+`, `-`, `++`, `--`, `+=`, `-=` and the difference of two pointers load the counts and multiply
+  (`mul.poison.u` for a size, `mul.poison.s` for a step). `sizeof` evaluates its operand exactly
+  when the operand's type is a variable-length array (§6.5.3.4p2); a pointer to one is not, so
+  `sizeof(short (*)[n++])` is a constant and `n` stays.
+- **Storage is `stack.save`, then `alloca`**, a mark for each array. Every edge leaving an array's
+  scope restores the mark of the outermost array it leaves: the end of a compound statement or of a
+  `for` (whose first clause may declare one), each pass of a loop body therefore, `break`,
+  `continue`, and a `goto` — forward out of blocks, or back over the declaration in its own block,
+  after which the declaration evaluates its size and allocates again. A `return` restores nothing.
+  A `goto` into an array's scope is the checker's error, so each mark dominates its restores.
+- **A size that is not greater than zero** is undefined in C. Under `-fcheck` it traps where the
+  size is written, and an index into the array is checked against the evaluated count (D48).
+  Without `-fcheck` a size of zero is an array of no bytes and a negative one wraps to a count no
+  stack holds (D322).
+
+The spec once said one `stack.save`/`stack.restore` pair around the declaring block (D65). A mark
+for each array replaces it, because a `goto` back to a label between two arrays of one block ends
+the second's life and not the first's (D320).
+
 ## Not lowered yet
 
 Each of these is refused at its place with `cmit cannot lower <what> yet` (D112): floating point,
-variable-length arrays (and `sizeof` of one), wide string literals, a struct passed to a variadic
+wide string literals, a struct passed to a variadic
 function, a struct or union read by `va_arg` (both wait on a call's variadic arguments carrying
 `byval`, `ir.md § Calls`), an integer converted to a pointer in a static initializer, and a `case`
 label inside a nested statement of a structured

@@ -3431,3 +3431,69 @@ at a use instead of spilling. `freeze` never has one. **Proposed change** to `mi
 **Alternatives:** *The allocator rediscovers rematerialisable values* — it sees instructions, not
 purity. *Limit hoisting instead* — gives up LICM's gains to avoid its one cost.
 **Why:** hoisting lengthens live ranges; the session knows which of them are cheap to redo.
+
+## D320. cmit gives each variable-length array a mark of its own, and restores on every edge out of its scope
+*2026-12-11 · `cmit.md` § Variable-length arrays · Decided (Claude, 2026-12-11, D320)*
+
+**Decision:** a VLA's declaration is `stack.save`, then `alloca`. Lowering keeps the marks of the
+arrays in scope, outermost first. Each edge that leaves scopes restores the mark of the outermost
+array it leaves, which frees the inner ones too: the end of a compound statement or of a `for`,
+`break` and `continue` (to the depth the loop or `switch` was entered at), and a `goto` (to the depth
+at its label, which a scan of the body records before lowering, since a label may follow its
+`goto`). A `return` restores nothing. This refines D65, which put one pair around the block.
+**Alternatives:** *One mark per block, at its first VLA* (D65's wording, and what clang's scope
+cleanups amount to) is wrong for a `goto` back to a label that follows one array and precedes
+another: C ends the second array's life there (§6.2.4p7) and the first's not, and a block mark can
+only free both or neither — clang frees neither, so its stack grows on every pass. *Marks in slots
+rather than SSA values* is not needed: no jump may enter a VLA's scope (§6.8.6.1, §6.8.4.2, which the
+checker enforces), so a declaration dominates every point of its scope, in plain blocks too.
+*The checker's `label_vms`/`goto_vms`* count every variably modified identifier, typedefs and
+pointers too, and are per function while checking; lowering wants only arrays that hold storage.
+**Why:** a mark costs one `mov` from `sp`, and with one per array every C lifetime is exact, which
+the interpreter checks.
+
+## D321. A VLA size is evaluated once into a slot, as a `size_t` count, and every size is computed from the counts
+*2026-12-11 · `cmit.md` § Variable-length arrays · Decided (Claude, 2026-12-11, D321)*
+
+**Decision:** each size expression of a variably modified type is evaluated once, converted to
+`size_t` and stored in a slot of its own (`$vla`, `$vla.1`, …): at the declaration or typedef that
+writes it, in the order written; on entry for a parameter's, after every parameter is stored; with
+the cast or `sizeof` for a type name's. `sizeof`, indexing, pointer `+ - ++ -- += -=` and pointer
+difference over such a type load the counts and multiply. `sizeof` evaluates its operand exactly
+when the operand's type is a variable-length array; `sizeof(short (*)[n++])`, a pointer type, is a
+constant and evaluates nothing, as clang reads it. The outermost array of a parameter is a pointer,
+so its size is not evaluated. A slot read before any evaluation wrote it is poison.
+**Alternatives:** *The count as an SSA value* fails dominance where a conditional's composite type
+names the size its other arm evaluated. *The byte size of each array type in the slot* saves a
+multiply per use, but the sizes of one declarator are written outermost first and an outer array's
+byte size needs the inner ones evaluated before it; promotion and the optimiser fold the products.
+**Why:** it is the storage rule every other local follows (D263), so nothing new is needed
+downstream.
+
+## D322. A VLA size that is not greater than zero: `-fcheck` traps; otherwise zero is an empty array and a negative size wraps
+*2026-12-11 · `cmit.md` § Variable-length arrays · Decided (Claude, 2026-12-11, D322)*
+
+**Decision:** C leaves a size that is not greater than zero undefined (§6.7.6.2p5). Under `-fcheck`
+every evaluated size is tested where it is written and traps when it is zero or negative. Without
+`-fcheck` the size is converted to `size_t` unchecked: zero gives `alloca` of no bytes, which the IR
+defines (an allocation with an address and no storage), and `sizeof` 0; a negative size becomes a
+huge count, whose `alloca` exhausts the stack — the interpreter's memory limit, a fault natively.
+`-fcheck` also checks an index into a VLA against its evaluated count, as D48 does for a constant
+length.
+**Alternatives:** *Poison for a non-positive size* in plain mode needs a compare and a select at
+every declaration to reach an outcome no program may rely on anyway. *Trapping only on negative
+sizes* would let a zero-size array through the mode whose purpose is to catch what C forbids;
+UBSan's `vla-bound` draws the same line.
+**Why:** none of the ported programs declares an empty array; the plain mode costs nothing and the
+checked mode reports the C rule.
+
+## D323. The interpreter gives a returned call's addresses back when nothing it made lives on
+*2026-12-11 · `ir.md` § Memory; `interpreter.md` § Memory · Decided (Claude, 2026-12-11, D323)*
+
+**Decision:** when a call returns and no allocation made since it began is alive — its slots,
+`alloca`s and marks are dead, and it left nothing on the heap — the next allocation's address goes
+back to where it was when the call began. This extends D241 from `stack.restore` to `ret`.
+**Alternatives:** *Leaving it* makes `before == after` around a call print 0 in the interpreter and
+1 on every machine, and a native run is held to the interpreter's output (D191): a C program that
+checks a VLA inside a called function did not grow the stack could not be tested.
+**Why:** the same as D241: identity is by provenance, so the dead frame's storage is still caught.

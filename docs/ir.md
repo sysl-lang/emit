@@ -492,6 +492,8 @@ this: a VLA declared in a loop body dies at the end of each iteration (C17 §6.2
   alive, it also gives their addresses back, so storage freed on every pass of a loop lands where it
   did before, as on a machine; a pointer to the dead storage keeps its provenance and is still caught
   (D241). The AArch64 back end saves `sp` and moves it back (`aarch64.md § The frame`, D242).
+- A call that returns leaving nothing it made alive gives its addresses back the same way (D323), so
+  an address taken before a call and one taken after compare as they do on a machine.
 
 A front end restores on every edge that leaves the scope: a branch, a `break`, or a `goto` lowered
 as plain blocks. A `ret` or a `tail call` needs no restore.
