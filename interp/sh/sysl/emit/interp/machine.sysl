@@ -190,7 +190,7 @@ private struct Machine
 
         if x.ptr then return ptr_val(x.bits, if self.opts.freeze_random then self.rng.next_u64() & self.mem.top() else 0, 0)
 
-        if !self.opts.freeze_random then return int_val(x.bits, zeros(x.bits))
+        if !self.opts.freeze_random then return IVal(x.bits, false, zeros(x.bits), false, 0, x.fp)
 
         var w: Buf[u64] = buf()
 
@@ -198,7 +198,7 @@ private struct Machine
             w.push(self.rng.next_u64())
 
         mask_top(w, x.bits)
-        int_val(x.bits, w)
+        IVal(x.bits, false, w, false, 0, x.fp)
 
     // How result `r` of operation `i` of `fr` goes on: its values set, or the run's end.
     private settle(self, fr: Frame, i: InstId, r: Res) -> Option[End] = r match
@@ -332,6 +332,8 @@ private struct Machine
         val got = self.m.type_at(t) match
             TInt(n) -> self.mem.load(n, false, at, 1)
             TPtr(_) -> self.mem.load(self.pb(), true, at, 1)
+            TFloat(F32) -> floated(self.mem.load(32, false, at, 1))
+            TFloat(F64) -> floated(self.mem.load(64, false, at, 1))
             _ -> return RNotYet(s"`va.arg` of ${type_text(self.m, t)} is not interpreted yet")
 
         if !(got is RVals(_)) then return got
@@ -635,6 +637,8 @@ private struct Machine
         OpLoad(t, align, _) -> self.m.type_at(t) match
             TInt(n) -> self.mem.load(n, false, args[0], align)
             TPtr(_) -> self.mem.load(self.pb(), true, args[0], align)
+            TFloat(F32) -> floated(self.mem.load(32, false, args[0], align))
+            TFloat(F64) -> floated(self.mem.load(64, false, args[0], align))
             _ -> RNotYet(s"`${op_name(op)}` of ${type_text(self.m, t)} is not interpreted yet")
         OpStore(align, _) -> self.mem.store(args[0], args[1], align)
         OpCopy(align, overlap) ->
@@ -646,6 +650,18 @@ private struct Machine
             if args[0].poison then RUb(3, "its destination is poison")
             else if args[2].poison then RUb(3, "its length is poison")
             else self.mem.fill(args[0], args[1], length(args[2]), align, "its destination")
+        OpFExt(t, _) -> self.to_float(op, args, t)
+        OpFTrunc(t, _) -> self.to_float(op, args, t)
+        OpIToF(_, t, _) -> self.to_float(op, args, t)
+        OpFToI(_, _, t, _) -> eval_float(op, args, self.m.int_bits(t))
+        OpBitcast(t) -> self.m.type_at(t) match
+            TInt(_) -> one(as_int(args[0]))
+            TFloat(_) -> self.to_float(op, args, t)
+            _ -> RNotYet(s"`bitcast` to ${type_text(self.m, t)} is not interpreted yet")
+        OpFBin(_, _) -> eval_float(op, args, 0)
+        OpFUn(_, _) -> eval_float(op, args, 0)
+        OpFma(_) -> eval_float(op, args, 0)
+        OpFCmp(_, _) -> eval_float(op, args, 0)
         _ ->
             val to = op match
                 OpExt(_, t) -> self.m.int_bits(t)
@@ -654,6 +670,13 @@ private struct Machine
 
             eval_int(op, args, to)
     end eval
+
+    // What `op`, whose result is a float of type `t`, gives: `eval_float`'s answer for an `f32` or an
+    // `f64`, and a refusal by name for a format the interpreter does not run.
+    private to_float(self, op: Op, args: Buf[IVal], t: TypeId) -> Res = self.m.type_at(t) match
+        TFloat(F32) -> eval_float(op, args, 32)
+        TFloat(F64) -> eval_float(op, args, 64)
+        _ -> RNotYet(s"`${op_name(op)}` to ${type_text(self.m, t)} is not interpreted yet")
 
     // Runs operation `i` of `fr`; the end of the run, if it ends here.
     private step(*self, fr: Frame, i: InstId) -> Option[End]
@@ -739,13 +762,20 @@ private struct Machine
                 Some(e) -> return e
                 None -> ()
 
-    // The value of constant `c`: an integer, a pointer, poison of either, or a value of another type.
+    // The value of constant `c`: an integer, an `f32` or `f64`, a pointer, poison of any of them, or a
+    // value of another type.
     private const_val(self, c: Const) -> IVal = c match
         CInt(t, ws) -> int_val(self.m.int_bits(t), ws)
         CNull(_) -> ptr_val(self.pb(), 0, 0)
         CPoison(t) -> self.m.type_at(t) match
             TInt(n) -> poison_val(n)
             TPtr(_) -> poison_ptr(self.pb())
+            TFloat(F32) -> poison_float(32)
+            TFloat(F64) -> poison_float(64)
+            _ -> OTHER_VAL
+        CFloat(t, ws) -> self.m.type_at(t) match
+            TFloat(F32) -> float_val(32, ws)
+            TFloat(F64) -> float_val(64, ws)
             _ -> OTHER_VAL
         CAddr(_, sym, off) ->
             val k = sym match
@@ -753,7 +783,6 @@ private struct Machine
                 SymFunc(f) -> self.funcs[f.ix()]
 
             self.mem.moved(self.start(k), u64.wrap(off))
-        _ -> OTHER_VAL
 
     // The bytes constant `c` fills in memory, or none for a type not interpreted yet.
     private const_bytes(self, c: Const) -> Option[u64] = self.m.type_at(const_type(c)) match
@@ -921,7 +950,12 @@ private length(v: IVal) -> u64 = to_u64(v.w) match
     None -> ~u64(0)
 
 // How a value is written where a parameter's type is: `ptr`, `i8`.
-private arg_type(v: IVal) -> string = if v.ptr then "ptr" else s"i${v.bits}"
+private arg_type(v: IVal) -> string = type_name(v)
+
+// A loaded integer of 32 or 64 bits as the float of that width; any other answer unchanged.
+private floated(r: Res) -> Res = r match
+    RVals(vs) -> one(as_float(vs[0]))
+    _ -> r
 
 // Runs function `name` of the verified module `m` with `args` as its parameters.
 run_func(m: &Module, name: string, args: Buf[IVal], opts: Options) -> Outcome
@@ -945,12 +979,14 @@ run_func(m: &Module, name: string, args: Buf[IVal], opts: Options) -> Outcome
     if params.len() != args.len() then return Outcome(buf(), EError(s"@${name} takes ${params.len()} parameters, and ${args.len()} were given"), buf())
 
     for k in 0..<params.len()
-        val (bits, ptr) = m.type_at(params[k]) match
-            TInt(n) -> (n, false)
-            TPtr(_) -> (pb, true)
+        val (bits, ptr, fp) = m.type_at(params[k]) match
+            TInt(n) -> (n, false, false)
+            TPtr(_) -> (pb, true, false)
+            TFloat(F32) -> (u32(32), false, true)
+            TFloat(F64) -> (u32(64), false, true)
             _ -> return Outcome(buf(), EError(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, which is not interpreted yet"), buf())
 
-        if bits != args[k].bits || ptr != args[k].ptr
+        if bits != args[k].bits || ptr != args[k].ptr || fp != args[k].fp
             return Outcome(buf(), EError(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, and the argument is ${arg_type(args[k])}"), buf())
 
     var mc = Machine(m, opts, buf(), buf(), rng(opts.seed, 0), 0, buf(), new_memory(pb, opts.max_bytes), buf(), buf(), 0)
