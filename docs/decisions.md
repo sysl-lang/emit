@@ -3532,6 +3532,195 @@ something reads them; `-Os` is refused as an unknown level.
 *One stage for the whole optimiser* — a checker's refusal would not name the pass.
 **Why:** every option has a test that can fail. **Spec change:** `optimizer.md § Opt levels` says so.
 
+## D300. The interpreter's floats: IEEE bits in the integer words, with a float mark
+*2026-12-11 · `interpreter.md` § Values · Decided (Claude, 2026-12-11, D300)*
+
+**Question:** how does the interpreter hold an `f32` or an `f64`?
+**Decision:** as its IEEE bits in the words an integer of that width uses, with the poison flag and
+one more flag saying it is a float. Loads, stores, `select`, `freeze`, block arguments, calls and
+`bitcast` therefore move a float without looking at it, and a NaN's payload cannot change by being
+held. A float is written as the IR's constant syntax writes one (`f64 0.5`, `f32 0x7fc00000`).
+**Alternatives:** *A host `f64` per value* — a signalling NaN is quietened by some host moves, and
+`f32` would be held in the wrong precision. *A separate value type* — every operation that only
+moves a value would grow a second arm.
+**Why:** the spec's rule that non-arithmetic operations keep a payload exactly (D1) becomes true by
+construction rather than by care.
+
+## D301. Rounding operations are the host's own; `itof` and `ftoi` are computed on the bits
+*2026-12-11 · `interpreter.md` § Values · Decided (Claude, 2026-12-11, D301)*
+
+**Question:** what computes a float result?
+**Decision:** `fadd`, `fsub`, `fmul`, `fdiv`, `fsqrt`, `fma` and `ftrunc` run as sysl's `f32` and
+`f64` arithmetic, each in its own format (never an `f32` operation in `f64`), so the result is the
+correctly rounded one the machine gives. `frem`, `fext`, the comparisons and the four
+minimum/maximum operations are exact and are also the host's or plain bit tests. `itof` and `ftoi`
+are written out on the bits — find the top bit, round to nearest even with a sticky bit; shift the
+significand and compare lengths — because their integer is of any width.
+**Alternatives:** *A software float for everything* — needed for directed rounding and for `f16`,
+`bf16` and `f128` (D303, D304), and a second implementation to prove against the first for no gain
+at `rne`. *Convert wide integers through sysl's own `iN` conversions* — the width is a run-time
+number here, not a type.
+**Why:** IEEE 754 fixes these results to the bit, so the host's unit is an oracle, not an
+approximation; the two conversions are short enough to check by hand and by their boundary tests.
+
+## D302. An arithmetic NaN result is the canonical quiet NaN; `--nan=random` waits
+*2026-12-11 · `interpreter.md` § What a comparison checks · Decided (Claude, 2026-12-11, D302)*
+
+**Question:** which of the quiet NaNs D1 allows does the interpreter give?
+**Decision:** always the canonical one (positive, only the quiet bit), for every arithmetic
+operation: the four basic ones, `frem`, `fsqrt`, `fma`, `fext`, `ftrunc`, and `fmin`/`fmax` and
+`fminnum`/`fmaxnum` when they give a NaN. The host's NaN (the first operand's, quietened) is
+replaced, so a run does not depend on the machine the interpreter runs on. The seeded random NaN of
+`--nan=random` is not built: it needs a field in `Options`, which every front end constructs.
+**Alternatives:** *Keep the host's NaN* — makes the reference depend on the host's architecture.
+**Why:** a reference has one answer per input; a differential run against native code compares
+NaN results as a set (any quiet NaN), which is `interpreter.md`'s rule already.
+
+## D303. Only `rne` rounds in the interpreter; `dyn` and `observe` run in the default environment
+*2026-12-11 · `ir.md` § Floating point; `interpreter.md` § Values · Decided (Claude, 2026-12-11, D303)*
+
+**Question:** what does the interpreter do with an operation's rounding mode and exception mode?
+**Decision:** the mode is data on the operation and is read per operation; there is no global
+state. An operation that rounds (`fadd`, `fsub`, `fmul`, `fdiv`, `fsqrt`, `fma`, `ftrunc`, `itof`)
+runs in `rne`, and in `dyn` because no operation or host function of the interpreter changes the
+dynamic mode, so it is always the default. In `rtz`, `rup`, `rdn` or `rna` it is refused by name
+(`` `fadd.rtz` is not interpreted: the interpreter rounds to nearest, ties to even ``). An exact
+operation runs in every mode. `observe` computes the same value: the flags it would write have no
+reader in the interpreter.
+**Alternatives:** *Change the host's rounding mode around each operation* — global state in the
+interpreter's own process, and `rna` does not exist in hardware. *Derive directed results from the
+`rne` result and an error-free transformation* — exact for most inputs but wrong at underflow
+without more care than this item has; it is the route to take when the modes are built.
+**Why:** a refusal by name is safe; a silently wrong rounding in the reference is the worst
+failure a reference can have.
+
+## D304. `f16`, `bf16` and `f128` are not interpreted
+*2026-12-11 · `interpreter.md` § Values · Decided (Claude, 2026-12-11, D304)*
+
+**Question:** which float formats does the interpreter run?
+**Decision:** `f32` and `f64`. A value of `f16`, `bf16` or `f128` keeps width 0 (D82), so an
+operation reading one is refused by name, and an operation that would make one (`fext`, `ftrunc`,
+`itof`, `bitcast`, `load`) is refused as `` `fext` to f128 is not interpreted yet ``.
+**Alternatives:** *Run them on sysl's own `f16`, `bf16` and `f128`* — possible, but `fma` at
+`f16` through `f32` rounds twice, and no back end runs them yet to compare with.
+**Why:** the formats arrive with the first target that needs them, with their own boundary tests.
+
+## D305. `frem` is the truncated remainder
+*2026-12-11 · `ir.md` § Floating point · Decided (Claude, 2026-12-11, D305)*
+
+**Question:** `frem` was listed and never defined: IEEE 754's `remainder` (quotient rounded to
+nearest) or C's `fmod` (quotient truncated)?
+**Decision:** `fmod`: the result has the dividend's sign and a magnitude below the divisor's, and
+is always exact, so `frem` does not read its rounding mode. `x frem 0` and `∞ frem y` are NaN;
+`x frem ∞` is `x`.
+**Alternatives:** *IEEE `remainder`* — what no source language's `%` means; it can be added as an
+operation of its own.
+**Why:** matching LLVM is right here because every front end's `%` on floats is `fmod`.
+
+## D306. `ftoi` truncates toward zero whatever its mode; out of range is judged on the truncation
+*2026-12-11 · `ir.md` § Floating point · Decided (Claude, 2026-12-11, D306)*
+
+**Question:** which values are in range for `ftoi`, and does its rounding mode apply?
+**Decision:** `ftoi` truncates toward zero and ignores its environment's rounding mode. A value is
+in range when its truncation is a value of the integer type, so `-0.5` is in range for `ftoi.u`
+(0), `-2147483648.5` for `ftoi.s` to `i32`, and `255.9` for `ftoi.u` to `i8`; NaN and the
+infinities never are. Out of range, `sat` gives the nearest end (0 for a NaN), `poison` gives
+poison, and `trap` traps with the kind `conversion`. A poison operand in `trap` mode is undefined
+behaviour item 8, as for every `trap` mode (D87).
+**Alternatives:** *Round by the mode* — a rounding conversion is a different instruction on every
+target and a different function in every language; it belongs in an operation of its own
+(`fround` then `ftoi`). *LLVM's `fptosi`* — poison only, so a front end wanting Rust's or Java's
+saturation writes three compares and two selects that the back end must recognise again.
+**Why:** the three modes are the three behaviours languages specify (saturate, check, assume), and
+AArch64's `fcvtzs` is exactly `sat`.
+
+## D307. `nnan` and `ninf` are checked on every float operand and on a float result
+*2026-12-11 · `ir.md` § Floating point · Decided (Claude, 2026-12-11, D307)*
+
+**Question:** which operations do the assumptions apply to?
+**Decision:** every float operation, `fneg`, `fabs`, the comparisons and the conversions included:
+a float operand that breaks the assumption, or a float result that does, makes the result poison
+(an `i1` for `fcmp`, the integer for `ftoi` — in every `ftoi` mode, `trap` included, since the
+assumption speaks before the conversion does). `nsz` and the four permissions change nothing the
+interpreter computes: it gives the IEEE zero, which is one of the results `nsz` allows.
+**Why:** one rule for every operation; an assumption that exempted some would have to list them.
+
+## D308. What remains refused for floats below the interpreter
+*2026-12-11 · `aarch64.md`; `mir.md` · Decided (Claude, 2026-12-11, D308)*
+
+**Decision:** legalisation, selection and the AArch64 back end still refuse floating point by
+name; their refusals are unchanged by the interpreter's work and are the next item's list.
+**Why:** the interpreter is the reference every later stage is compared with, so it lands first
+and alone.
+**Superseded in part (2026-12-12, D360):** legalisation no longer refuses `f32` and `f64`. Selection
+and the AArch64 back end still do, by name.
+
+## D320. cmit gives each variable-length array a mark of its own, and restores on every edge out of its scope
+*2026-12-11 · `cmit.md` § Variable-length arrays · Decided (Claude, 2026-12-11, D320)*
+
+**Decision:** a VLA's declaration is `stack.save`, then `alloca`. Lowering keeps the marks of the
+arrays in scope, outermost first. Each edge that leaves scopes restores the mark of the outermost
+array it leaves, which frees the inner ones too: the end of a compound statement or of a `for`,
+`break` and `continue` (to the depth the loop or `switch` was entered at), and a `goto` (to the depth
+at its label, which a scan of the body records before lowering, since a label may follow its
+`goto`). A `return` restores nothing. This refines D65, which put one pair around the block.
+**Alternatives:** *One mark per block, at its first VLA* (D65's wording, and what clang's scope
+cleanups amount to) is wrong for a `goto` back to a label that follows one array and precedes
+another: C ends the second array's life there (§6.2.4p7) and the first's not, and a block mark can
+only free both or neither — clang frees neither, so its stack grows on every pass. *Marks in slots
+rather than SSA values* is not needed: no jump may enter a VLA's scope (§6.8.6.1, §6.8.4.2, which the
+checker enforces), so a declaration dominates every point of its scope, in plain blocks too.
+*The checker's `label_vms`/`goto_vms`* count every variably modified identifier, typedefs and
+pointers too, and are per function while checking; lowering wants only arrays that hold storage.
+**Why:** a mark costs one `mov` from `sp`, and with one per array every C lifetime is exact, which
+the interpreter checks.
+
+## D321. A VLA size is evaluated once into a slot, as a `size_t` count, and every size is computed from the counts
+*2026-12-11 · `cmit.md` § Variable-length arrays · Decided (Claude, 2026-12-11, D321)*
+
+**Decision:** each size expression of a variably modified type is evaluated once, converted to
+`size_t` and stored in a slot of its own (`$vla`, `$vla.1`, …): at the declaration or typedef that
+writes it, in the order written; on entry for a parameter's, after every parameter is stored; with
+the cast or `sizeof` for a type name's. `sizeof`, indexing, pointer `+ - ++ -- += -=` and pointer
+difference over such a type load the counts and multiply. `sizeof` evaluates its operand exactly
+when the operand's type is a variable-length array; `sizeof(short (*)[n++])`, a pointer type, is a
+constant and evaluates nothing, as clang reads it. The outermost array of a parameter is a pointer,
+so its size is not evaluated. A slot read before any evaluation wrote it is poison.
+**Alternatives:** *The count as an SSA value* fails dominance where a conditional's composite type
+names the size its other arm evaluated. *The byte size of each array type in the slot* saves a
+multiply per use, but the sizes of one declarator are written outermost first and an outer array's
+byte size needs the inner ones evaluated before it; promotion and the optimiser fold the products.
+**Why:** it is the storage rule every other local follows (D263), so nothing new is needed
+downstream.
+
+## D322. A VLA size that is not greater than zero: `-fcheck` traps; otherwise zero is an empty array and a negative size wraps
+*2026-12-11 · `cmit.md` § Variable-length arrays · Decided (Claude, 2026-12-11, D322)*
+
+**Decision:** C leaves a size that is not greater than zero undefined (§6.7.6.2p5). Under `-fcheck`
+every evaluated size is tested where it is written and traps when it is zero or negative. Without
+`-fcheck` the size is converted to `size_t` unchecked: zero gives `alloca` of no bytes, which the IR
+defines (an allocation with an address and no storage), and `sizeof` 0; a negative size becomes a
+huge count, whose `alloca` exhausts the stack — the interpreter's memory limit, a fault natively.
+`-fcheck` also checks an index into a VLA against its evaluated count, as D48 does for a constant
+length.
+**Alternatives:** *Poison for a non-positive size* in plain mode needs a compare and a select at
+every declaration to reach an outcome no program may rely on anyway. *Trapping only on negative
+sizes* would let a zero-size array through the mode whose purpose is to catch what C forbids;
+UBSan's `vla-bound` draws the same line.
+**Why:** none of the ported programs declares an empty array; the plain mode costs nothing and the
+checked mode reports the C rule.
+
+## D323. The interpreter gives a returned call's addresses back when nothing it made lives on
+*2026-12-11 · `ir.md` § Memory; `interpreter.md` § Memory · Decided (Claude, 2026-12-11, D323)*
+
+**Decision:** when a call returns and no allocation made since it began is alive — its slots,
+`alloca`s and marks are dead, and it left nothing on the heap — the next allocation's address goes
+back to where it was when the call began. This extends D241 from `stack.restore` to `ret`.
+**Alternatives:** *Leaving it* makes `before == after` around a call print 0 in the interpreter and
+1 on every machine, and a native run is held to the interpreter's output (D191): a C program that
+checks a VLA inside a called function did not grow the stack could not be tested.
+**Why:** the same as D241: identity is by provenance, so the dead frame's storage is still caught.
+
 ## D340. `opt` depends on `interp`: folding and every rule's proof use the interpreter's `eval_int`
 *2026-12-11 · `optimizer.md` § (b) · Decided (Claude, 2026-12-11, D340)*
 
@@ -3680,3 +3869,41 @@ rule can never be picked, being dearer than what it rewrites.
 sample; the page puts it in a test build.
 **Why:** each catches a different bug at the union where it happened: the audit a wrong
 construction, consistency a wrong rule or a union seen from the wrong side.
+
+## D360. Legalisation holds `f32` and `f64` as they are; it lowers only `frem` and the narrow conversions
+*2026-12-12 · `mir.md` § Legalisation · Decided (Claude, 2026-12-12, D360)*
+
+**Question:** what does legalisation do with floating point on a target that computes it?
+**Decision:** the table lists the float widths the target computes (`LegalTable.floats`), and a
+value of a listed format is legal, so float operations are copied untouched with their environment.
+Three are rewritten. `frem` becomes a call of the C library's `fmod`/`fmodf` on frozen operands.
+`ftoi` to an integer narrower than a register becomes the conversion to the register's width plus
+the narrow limits in IR: `min`/`max` for `sat`, a re-raised `ftoi.trap` of a NaN for `trap` (judged
+on a frozen value and only for a finite operand when `nnan` or `ninf` could make the wide result
+poison), nothing for `poison`. `itof` from a narrow integer extends it first. `ftoi` to and `itof`
+from an integer wider than a register are refused by name: they are compiler-rt routines
+(`__fixdfti`, `__floattidf`) whose 128-bit halves cross the boundary a wide integer does not cross
+yet.
+**Alternatives:** *Leave narrow conversions to selection* — selection would need the original
+narrow type after promotion has erased it, or every target would repeat the clamp. *Lower `frem`
+in selection* — each target would declare the routine again; LLVM does it in its legaliser for the
+same reason. *An inline `frem`* (`x − trunc(x/y)·y`) — wrong whenever the quotient does not fit the
+significand; `fmod` is exact (D305). *Check the narrow `trap` range on the float* — the bounds
+`−2^(m−1) − 1` are not all representable in `f32`; the integer check after conversion is exact.
+**Why:** a target's selection then meets one conversion shape per register width, which is what
+its instructions are (`fcvtzs` saturates at 32 and 64 bits only), and the narrow semantics are
+written once, in IR, where the interpreter checks them against the original.
+
+## D361. `f16`, `bf16` and `f128` are refused by legalisation, by name
+*2026-12-12 · `mir.md` § Legalisation · Decided (Claude, 2026-12-12, D361)*
+
+**Question:** what happens to a float format the table does not list?
+**Decision:** it is refused wherever it appears — a signature, an operand, a result, a block
+parameter — as `the pass legalises integers, pointers, f32 and f64; f128 is outside it`. `bf16` is
+refused even by a table that listed 16 bits, since `f16` and `bf16` share a width and not a format.
+`legal_errors` names a value of such a format as it names an integer the table does not hold.
+**Alternatives:** *Soften `f128` now* (compiler-rt's `__addtf3` and its kin, `mir.md`'s table) —
+the interpreter does not run `f128` (D304), so there would be nothing to compare the calls with.
+*Promote `f16` to `f32`* — double rounding in `fma` and `fsqrt` needs its own proof.
+**Why:** the same boundary as the interpreter's (D304): a format arrives everywhere at once, with
+its boundary tests.

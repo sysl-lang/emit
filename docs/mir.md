@@ -111,8 +111,30 @@ over N limbs) are named `__emitrt_…`.
 never traps; EMIT's own runtime library (`emitrt`, in sysl and assembly, shipped with EMIT) for the
 calls. **Decided (Claude, 2026-12-10, D27):** the established symbol names, as above.
 
-The pass is the member `legal/` (module `sh.sysl.emit.legal`). It covers integers and pointers; an
-operation on floats or vectors is refused by name until their rows of the table exist. Its rules:
+The pass is the member `legal/` (module `sh.sysl.emit.legal`). It covers integers, pointers and the
+float formats the table lists; a vector, and a float format the table does not list, are refused by
+name (`the pass legalises integers, pointers, f32 and f64; f128 is outside it`) until their rows of
+the table exist.
+
+**Floats.** The table lists the float widths the target computes in a register (`floats`: 32 and 64
+on AArch64). A value of a listed format is legal as it is, so every float operation is copied
+untouched, with its environment, but three:
+
+- **`frem`** is a call of the C library's `fmod` (`fmodf` for `f32`), declared as the runtime
+  divisions are and refused by name where the module declares it with another signature. Its operands
+  are frozen first: a poison operand gives poison in the original, and a call must not be handed one.
+- **`ftoi` to an integer narrower than a register** (a condition among them) is the conversion to
+  the register's width in the same mode, then the narrow type's limits: `sat` clamps to them with
+  `min`/`max`; `trap` re-raises the trap by the same operation on a NaN exactly when the register's
+  value is outside them, so its kind, name and place survive; `poison` adds nothing. Under `nnan` or
+  `ninf` the register's conversion may be poison where the original is poison too, so the limits are
+  judged on a frozen value and only for a finite operand.
+- **`itof` from an integer narrower than a register** extends it first, by the conversion's sign.
+
+Selection therefore converts only between a float register and a 32- or 64-bit one. `ftoi` to and
+`itof` from an integer wider than a register are runtime routines (`__fixdfti`, `__floattidf` and
+their kin) and are refused by name until they are called. **Decided (Claude, 2026-12-12, D360,
+D361).** Its rules:
 
 - **The table is data** (`LegalTable`): register widths (the widest is the limb), the widths one
   access moves, whether `i1` is a condition, the widest division an instruction does and a runtime

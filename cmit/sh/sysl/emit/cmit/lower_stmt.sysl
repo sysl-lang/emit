@@ -101,6 +101,11 @@ impl Lowerer
         self.jumps = Jumps(None, None, None, None)
         self.switch_blocks = None
         self.sret = NO_VALUE
+        self.dim_slots = map()
+        self.vlas = buf()
+        self.label_vlas = map()
+
+        if self.flat then self.scan_labels(f.body, 0)
 
         var k: u32 = 0
 
@@ -120,11 +125,16 @@ impl Lowerer
                 Some(i) -> i
                 None -> continue
             val pt = self.c.sym(idx).ty
-
-            if is_vla(pt) || is_vm(pt) then self.nyi(p.span, "a variable-length array")
+            // A later parameter's size expression names this one by its prototype-scope symbol.
+            val named = self.c.checker.proto_params.get(idx)
 
             if is_record(pt)
                 self.locals.put(idx, v)
+
+                named match
+                    Some(pi) -> self.locals.put(pi, v)
+                    None -> ()
+
                 continue
 
             self.at(p.span.start)
@@ -132,6 +142,10 @@ impl Lowerer
             val slot = self.b.f.slot(self.slot_name(pname), self.size_of(pt), self.align_of(pt))
 
             self.slots.put(idx, slot)
+
+            named match
+                Some(pi) -> self.slots.put(pi, slot)
+                None -> ()
             // An old-style definition's parameter arrives as its promotion (§6.9.1p10) and is converted
             // to the declared type on entry; a `_Bool` keeps the low bit, as clang's callee takes it (D198).
             val arrived = if proto then v
@@ -139,6 +153,14 @@ impl Lowerer
                 else self.conv(V(v, self.tables.arg_promoted(pt)), pt, p.span)
 
             self.store(LV(self.b.addr(slot), pt), arrived, p.span)
+
+        // The sizes the parameters' types read, once every parameter is in its slot (§6.9.1p10).
+        for p in params
+            self.c.sym_declared(p.decl) match
+                Some(i) ->
+                    self.at(p.span.start)
+                    self.eval_param_dims(self.c.sym(i).ty)
+                None -> ()
 
         f.body.kind match
             Compound(items) ->
@@ -168,9 +190,13 @@ impl Lowerer
         if !self.open && self.flat then self.reopen()
 
         if d.specs.storage == "typedef"
+            // A typedef of a variably modified type evaluates its sizes here, once (§6.7.8p3).
             for item in d.items
                 self.c.sym_declared(item.decl) match
-                    Some(i) -> if is_vm(self.c.sym(i).ty) then self.nyi(item.decl.span, "a variable-length array")
+                    Some(i) ->
+                        if self.open
+                            self.at(item.decl.span.start)
+                            self.eval_decl_dims(i)
                     None -> ()
 
             return
@@ -183,8 +209,13 @@ impl Lowerer
 
             if s.kind != SymKind.Object || d.specs.storage == "extern" then continue
 
+            if self.open
+                self.at(item.decl.span.start)
+                self.eval_decl_dims(idx)
+
             if is_vla(s.ty)
-                self.nyi(item.decl.span, "a variable-length array")
+                if self.open then self.locals.put(idx, self.vla_storage(idx))
+
                 continue
 
             if s.is_static
@@ -240,18 +271,33 @@ impl Lowerer
 
         s.kind match
             Compound(items) ->
+                val depth = self.vlas.len()
+
                 for it in items
                     self.block_item(it)
+
+                self.at(s.span.end - 1)
+                self.leave_scope(depth)
             ExprStmt(v) -> v match
                 Some(e) -> self.rv(e)
                 None -> ()
             If(t, y, n) -> if self.flat then self.flat_if(t, y, n, s) else self.if_stmt(t, y, n, s)
             While(t, body) -> if self.flat then self.flat_loop(None, Some(t), None, body, false, s) else self.loop_stmt(None, Some(t), None, body, "while", s)
             DoWhile(body, t) -> if self.flat then self.flat_loop(None, Some(t), None, body, true, s) else self.do_stmt(body, t, s)
-            For(init, t, step, body) -> if self.flat then self.flat_loop(Some(init), t, step, body, false, s) else self.loop_stmt(Some(init), t, step, body, "for", s)
+            For(init, t, step, body) ->
+                // A `for` is a scope of its own: an array its first clause declares lives until the loop is left.
+                val depth = self.vlas.len()
+
+                if self.flat then self.flat_loop(Some(init), t, step, body, false, s) else self.loop_stmt(Some(init), t, step, body, "for", s)
+
+                self.at(s.span.start)
+                self.leave_scope(depth)
             Switch(v, body) -> self.switch_stmt(v, body, s)
             Goto(l) ->
                 self.at(s.span.start)
+                // Out of the scope of every array the label is not in the scope of, back over a
+                // declaration too, which then allocates afresh (§6.2.4p7).
+                self.restore_to(self.label_vlas.get(l).unwrap_or(self.vlas.len()))
                 self.b.br(self.label_block(l), [])
                 self.open = false
             Continue -> self.jump(false, s)
@@ -288,6 +334,7 @@ impl Lowerer
     // `break` or `continue`: out of the region, or to the block, the innermost loop or `switch` gave.
     jump(*self, is_break: bool, s: Stmt)
         self.at(s.span.start)
+        self.restore_to(if is_break then self.jumps.brk_vlas else self.jumps.cont_vlas)
 
         if self.flat
             val t = if is_break then self.jumps.brk_block else self.jumps.cont_block
@@ -429,7 +476,7 @@ impl Lowerer
         val br = self.b.region_of(bo, 0)
         val saved = self.jumps
 
-        self.jumps = Jumps(Some(lr), Some(br), None, None)
+        self.jumps = Jumps(Some(lr), Some(br), None, None, self.vlas.len(), self.vlas.len())
         self.arm(self.b.entry_of(bo, 0), body, s)
         self.jumps = saved
         self.b.at(blk)
@@ -512,7 +559,7 @@ impl Lowerer
         val saved = self.jumps
         val saved_blocks = self.switch_blocks
 
-        self.jumps = Jumps(region, saved.cont, exit, saved.cont_block)
+        self.jumps = Jumps(region, saved.cont, exit, saved.cont_block, self.vlas.len(), saved.cont_vlas)
         self.switch_blocks = Some(sb)
         self.stmt(body)
         self.at(s.span.start)
@@ -633,7 +680,7 @@ impl Lowerer
         // The body.
         val saved = self.jumps
 
-        self.jumps = Jumps(None, None, Some(exit), Some(next))
+        self.jumps = Jumps(None, None, Some(exit), Some(next), self.vlas.len(), self.vlas.len())
         self.b.at(main)
         self.open = true
         self.stmt(body)
