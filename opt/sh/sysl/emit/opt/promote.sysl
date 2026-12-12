@@ -1,0 +1,564 @@
+module sh.sysl.emit.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sh.sysl.emit.ir.*
+
+// Promotion (`docs/optimizer.md § (a) Promotion`, D263): a stack slot whose address is only ever
+// loaded from and stored to, whole and at one type, becomes SSA values. Its loads become the value
+// last stored, its stores and its `addr` go, and where two paths bring different values a parameter
+// joins them: a plain block's parameter, a `loop`'s parameter, or a result of a structured operation.
+//
+// **Which slots.** Every use of a value made by `addr $s` must be the address of a `load` or of a
+// `store` that is not volatile, and all of them must read or write one type that fits the slot. An
+// address that is stored, passed to a call, offset, compared, handed to a block, or used by any other
+// operation — one this pass has never heard of included — keeps the slot in memory (D283).
+//
+// **Where parameters go.** On the function's flow graph (`flow.sysl`), a slot gets a parameter at each
+// node of the iterated dominance frontier of its stores where it is live — read on some path before
+// it is stored again. A structured operation also gets a result for a slot that is live after it and
+// whose value there was stored or joined inside it, even where one path alone leaves it and nothing
+// joins, because a value made inside a region is visible outside only as a result (D284).
+//
+// **Unwritten slots.** A slot read before any store reads `poison`, which is what fresh memory holds.
+//
+// **Unreached code.** The function is written again without what no path from its entry reaches: a
+// plain block nothing branches to, and what follows a structured operation that never falls out, where
+// an `unreachable` is left (D285). A function with no slot to promote is not rewritten at all.
+
+// What the scan of a function found about one slot.
+struct SlotUse
+    // Whether every use of its address is one promotion understands.
+    ok: bool
+    // Whether a load or a store has fixed its type, and the type.
+    typed: bool
+    ty: TypeId
+
+// By `ValueId`, the slot whose address the value is (the result of an `addr`), or `NONE`.
+private addresses(f: &Function) -> Buf[u32]
+    var of: Buf[u32] = buf_filled(f.values.len(), NONE)
+
+    for k in 0..<f.insts.len()
+        f.insts[k].op match
+            OpAddr(s) -> of[f.insts[k].result(0).ix()] = u32(s)
+            _ -> ()
+
+    of
+
+private refuse(uses: Buf[SlotUse], s: u32)
+    if s == NONE then return
+
+    var u = uses[usize(s)]
+
+    u.ok = false
+    uses[usize(s)] = u
+
+// An access of slot `s` at type `t`.
+private access(m: &Module, f: &Function, uses: Buf[SlotUse], s: u32, t: TypeId, volatile: bool)
+    var u = uses[usize(s)]
+
+    if volatile || m.store_size(t) > f.slots[usize(s)].size
+        u.ok = false
+    else if !u.typed
+        u.typed = true
+        u.ty = t
+    else if u.ty != t
+        u.ok = false
+
+    uses[usize(s)] = u
+
+// What each slot of `f` is used for, by `SlotId`.
+slot_uses(m: &Module, f: &Function) -> Buf[SlotUse]
+    var uses: Buf[SlotUse] = buf_filled(f.slots.len(), SlotUse(true, false, TypeId(0)))
+    val of = addresses(f)
+
+    for k in 0..<f.insts.len()
+        val i = InstId(u32(k))
+        val x = f.insts[k]
+
+        x.op match
+            OpAddr(_) -> ()
+            OpLoad(t, _, volatile) ->
+                val s = of[f.arg(i, 0).ix()]
+
+                if s != NONE then access(m, f, uses, s, t, volatile)
+            OpStore(_, volatile) ->
+                val v = f.arg(i, 0)
+                val s = of[f.arg(i, 1).ix()]
+
+                refuse(uses, of[v.ix()])
+
+                if s != NONE then access(m, f, uses, s, f.type_of(v), volatile)
+            _ ->
+                for a in f.args(i)
+                    refuse(uses, of[a.ix()])
+
+        for j in 0..<x.succ_len
+            for a in f.succ_args(f.succ(i, j))
+                refuse(uses, of[a.ix()])
+
+    uses
+end slot_uses
+
+// Whether node `n` is inside a region of operation `i`, however deep.
+private within(f: &Function, g: Flow, n: u32, i: InstId) -> bool
+    var r = f.block_at(g.nodes[usize(n)].block).region
+
+    loop
+        f.region_at(r).parent match
+            None -> return false
+            Some(p) ->
+                if p == i then return true
+
+                r = f.block_at(f.inst_at(p).block).region
+
+// For each node of `g`, the promoted slots (by promoted index, ascending) that get a parameter there.
+// `pof` gives, by `ValueId`, the promoted index of the slot a value is the address of; `count` is how
+// many slots are promoted.
+private place(f: &Function, g: Flow, d: DomTree, pof: Buf[u32], count: usize) -> Buf[Buf[u32]]
+    val df = frontiers(g, d)
+    var out: Buf[Buf[u32]] = buf()
+    // Per slot, the nodes that store to it, and the nodes that read it before storing to it.
+    var defs: Buf[Buf[u32]] = buf()
+    var reads: Buf[Buf[u32]] = buf()
+    var stored: Buf[u32] = buf_filled(count, NONE)
+    var read: Buf[u32] = buf_filled(count, NONE)
+
+    for _ in 0..<g.len()
+        out.push(buf())
+
+    for _ in 0..<count
+        defs.push(buf())
+        reads.push(buf())
+
+    for n in 0..<g.len()
+        val node = g.nodes[n]
+        val is = f.blocks[node.block.ix()].insts
+
+        for k in node.first..<node.last
+            val i = is[usize(k)]
+
+            f.inst_at(i).op match
+                OpLoad(_, _, _) ->
+                    val j = pof[f.arg(i, 0).ix()]
+
+                    if j != NONE && stored[usize(j)] != u32(n) && read[usize(j)] != u32(n)
+                        read[usize(j)] = u32(n)
+                        reads[usize(j)].push(u32(n))
+                OpStore(_, _) ->
+                    val j = pof[f.arg(i, 1).ix()]
+
+                    if j != NONE && stored[usize(j)] != u32(n)
+                        stored[usize(j)] = u32(n)
+                        defs[usize(j)].push(u32(n))
+                _ -> ()
+
+    // Each array is stamped with the slot being placed, so none is cleared between slots.
+    var live: Buf[u32] = buf_filled(g.len(), NONE)
+    var is_def: Buf[u32] = buf_filled(g.len(), NONE)
+    var has: Buf[u32] = buf_filled(g.len(), NONE)
+    var inside: Buf[u32] = buf_filled(f.insts.len(), NONE)
+    var site: Buf[u32] = buf_filled(g.len(), NONE)
+
+    for s in 0..<count
+        val j = u32(s)
+        var work: Buf[u32] = buf()
+
+        for n in defs[s]
+            is_def[usize(n)] = j
+
+        // Where the slot is live on entry: backwards from each read, stopping at a store.
+        for n in reads[s]
+            work.push(n)
+
+        while !work.is_empty()
+            val n = work[work.len() - 1]
+
+            work.pop()
+
+            if live[usize(n)] != j
+                live[usize(n)] = j
+
+                for p in g.preds[usize(n)]
+                    if is_def[usize(p)] != j && live[usize(p)] != j then work.push(p)
+
+        // The continuations of the structured operations around a store, each with its operation:
+        // where the slot may be owed a result.
+        var owed: Buf[(u32, u32)] = buf()
+
+        for n in defs[s]
+            if d.reached(n)
+                work.push(n)
+
+                var r = f.block_at(g.nodes[usize(n)].block).region
+                var climbing = true
+
+                while climbing
+                    f.region_at(r).parent match
+                        None -> climbing = false
+                        Some(i) ->
+                            if inside[i.ix()] == j
+                                climbing = false
+                            else
+                                val c = g.op_node[i.ix()] + 1
+
+                                inside[i.ix()] = j
+
+                                if d.reached(c) && live[usize(c)] == j then owed.push((c, u32(i)))
+
+                                r = f.block_at(f.inst_at(i).block).region
+
+        var settled = false
+
+        while !settled
+            settled = true
+
+            // Parameters on the iterated dominance frontier of the stores and of the parameters.
+            while !work.is_empty()
+                val n = work[work.len() - 1]
+
+                work.pop()
+
+                for y in df[usize(n)]
+                    if has[usize(y)] != j && live[usize(y)] == j
+                        has[usize(y)] = j
+                        out[usize(y)].push(j)
+                        work.push(y)
+
+            // Where the value each node ends with was made: the node itself when it stores or has a
+            // parameter, else where its immediate dominator's was.
+            for n in d.order
+                site[usize(n)] = if n == 0 || is_def[usize(n)] == j || has[usize(n)] == j then n else site[usize(d.idom[usize(n)])]
+
+            // A continuation whose value would be one made inside its operation takes it as a result.
+            for (c, i) in owed
+                if has[usize(c)] != j && within(f, g, site[usize(d.idom[usize(c)])], InstId(i))
+                    has[usize(c)] = j
+                    out[usize(c)].push(j)
+                    work.push(c)
+                    settled = false
+
+    out
+end place
+
+private struct Promoter
+    m: &Module
+    src: &Function
+    g: &Function
+    flow: Flow
+    dom: DomTree
+    // By node, the promoted slots with a parameter there.
+    params: Buf[Buf[u32]]
+    // By region, its blocks a path reaches, each after its dominators.
+    reach: Buf[Buf[BlockId]]
+    // By original `ValueId`, `BlockId` and `RegionId`, what each became.
+    vals: Buf[u32]
+    blocks: Buf[u32]
+    regions: Buf[u32]
+    // By original `ValueId`, the promoted index of the slot it is the address of.
+    pof: Buf[u32]
+    // By original `SlotId`, the slot a kept one became.
+    kept: Buf[u32]
+    // By promoted index: the slot's type, its name, and the value an unwritten one reads.
+    types: Buf[TypeId]
+    names: Buf[string]
+    poison: Buf[u32]
+    count: usize
+    // The value of each promoted slot at the end of each node written so far: `node * count + slot`.
+    outs: Buf[u32]
+    // The value of each promoted slot where the writing is.
+    cur: Buf[u32]
+    // The node being written, the block it is written to, and whether that block is finished.
+    node: u32
+    at: BlockId
+    done: bool
+
+    // What original value `v` became; a constant is made in the new function the first time.
+    value(*self, v: ValueId) -> ValueId
+        if self.vals[v.ix()] != NONE then return ValueId(self.vals[v.ix()])
+
+        val made = self.src.value_at(v).def match
+            DConst(c) -> self.g.constant(c, self.src.type_of(v))
+            _ -> panic(s"@${self.src.name}: value ${u32(v)} is used before it is defined")
+
+        self.vals[v.ix()] = u32(made)
+        made
+
+    values(*self, vs: []const ValueId) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+
+        for v in vs
+            out.push(self.value(v))
+
+        out
+
+    bind(*self, v: ValueId, to: ValueId)
+        val name = self.src.value_at(v).name
+
+        if name != "" then self.g.name_value(to, name)
+
+        self.vals[v.ix()] = u32(to)
+
+    // Node `n` starts: each slot holds what it held at the end of the node's immediate dominator, and
+    // at the function's entry what an unwritten slot reads.
+    begin(*self, n: u32)
+        self.node = n
+
+        for j in 0..<self.count
+            self.cur[j] = if n == 0 then self.poison[j] else self.outs[usize(self.dom.idom[usize(n)]) * self.count + j]
+
+    // The node being written ends: what each slot holds is kept for the nodes it dominates.
+    finish(*self)
+        for j in 0..<self.count
+            self.outs[usize(self.node) * self.count + j] = self.cur[j]
+
+    // The slots with a parameter at node `n` now hold those parameters, the values from `first` on.
+    adopt(*self, n: u32, first: ValueId)
+        val ps = self.params[usize(n)]
+
+        for k in 0..<ps.len()
+            val v = ValueId(u32(first) + u32(k))
+            val name = self.names[usize(ps[k])]
+
+            self.cur[usize(ps[k])] = u32(v)
+
+            if name != "" then self.g.name_value(v, name)
+
+    // Adds to `into` what an edge to node `n` passes for its slots' parameters.
+    carried(*self, n: u32, into: Buf[ValueId])
+        for j in self.params[usize(n)]
+            into.push(ValueId(self.cur[usize(j)]))
+
+    // Adds to `ts` the types of the slots' parameters at node `n`.
+    carried_types(self, n: u32, ts: Buf[TypeId])
+        for j in self.params[usize(n)]
+            ts.push(self.types[usize(j)])
+
+    // Writes original region `sr` as region `nr` of the new function.
+    region(*self, sr: RegionId, nr: RegionId)
+        val order = self.reach[sr.ix()]
+
+        self.regions[sr.ix()] = u32(nr)
+
+        for sb in order
+            val blk = self.src.block_at(sb)
+            var ts: Buf[TypeId] = buf()
+
+            for k in 0..<blk.nparams
+                ts.push(self.src.type_of(blk.param(k)))
+
+            self.carried_types(self.flow.first_node[sb.ix()], ts)
+
+            // The body's entry was made with the function, and no slot has a parameter there.
+            val db = if sb == self.src.entry() then self.g.entry() else self.g.block(nr, ts.view(), blk.name)
+
+            self.blocks[sb.ix()] = u32(db)
+
+            for k in 0..<blk.nparams
+                self.bind(blk.param(k), self.g.block_at(db).param(k))
+
+        for sb in order
+            val blk = self.src.block_at(sb)
+            val db = BlockId(self.blocks[sb.ix()])
+            var k: usize = 0
+
+            self.at = db
+            self.done = false
+            self.begin(self.flow.first_node[sb.ix()])
+            self.adopt(self.node, self.g.block_at(db).param(blk.nparams))
+
+            while !self.done && k < blk.insts.len()
+                self.inst(blk.insts[k])
+                k += 1
+    end region
+
+    // Writes original operation `i` at the end of the block being written.
+    inst(*self, i: InstId)
+        val x = self.src.inst_at(i)
+
+        x.op match
+            OpAddr(s) ->
+                if self.pof[x.result(0).ix()] == NONE
+                    val j = self.g.inst(self.at, OpAddr(SlotId(self.kept[s.ix()])), [], [self.src.type_of(x.result(0))], [], 0, "", x.loc)
+
+                    self.bind(x.result(0), self.g.inst_at(j).result(0))
+            OpLoad(_, _, _) ->
+                val j = self.pof[self.src.arg(i, 0).ix()]
+
+                if j != NONE then self.vals[x.result(0).ix()] = self.cur[usize(j)] else self.plain(i)
+            OpStore(_, _) ->
+                val j = self.pof[self.src.arg(i, 1).ix()]
+
+                if j != NONE then self.cur[usize(j)] = u32(self.value(self.src.arg(i, 0))) else self.plain(i)
+            OpIf -> self.structured(i)
+            OpLoop -> self.structured(i)
+            OpBlock -> self.structured(i)
+            OpYield -> self.leave(i, OpYield, self.flow.leave_of(self.src, self.src.block_at(x.block).region))
+            OpBreak(r) -> self.leave(i, OpBreak(RegionId(self.regions[r.ix()])), self.flow.leave_of(self.src, r))
+            OpContinue(r) -> self.leave(i, OpContinue(RegionId(self.regions[r.ix()])), self.flow.entry_of(self.src, r))
+            _ -> self.plain(i)
+    end inst
+
+    // An operation with nothing of a slot's in it: its operands and targets renamed, and each branch
+    // passing its target's slot parameters.
+    plain(*self, i: InstId)
+        val x = self.src.inst_at(i)
+        val args = self.values(self.src.args(i))
+        var succs: Buf[(BlockId, []const ValueId)] = buf()
+        var keep: Buf[Buf[ValueId]] = buf()
+        var ts: Buf[TypeId] = buf()
+
+        for k in 0..<x.succ_len
+            val s = self.src.succ(i, k)
+            var sa = self.values(self.src.succ_args(s))
+
+            self.carried(self.flow.first_node[s.block.ix()], sa)
+            keep.push(sa)
+            succs.push((BlockId(self.blocks[s.block.ix()]), sa.view()))
+
+        for k in 0..<x.nresults
+            ts.push(self.src.type_of(x.result(k)))
+
+        if x.succ_len != 0 then self.finish()
+
+        val j = self.g.inst(self.at, x.op, args.view(), ts.view(), succs.view(), 0, "", x.loc)
+
+        for k in 0..<x.nresults
+            self.bind(x.result(k), self.g.inst_at(j).result(k))
+    end plain
+
+    // A `yield`, `break` or `continue`, written as `op`, passing the slot parameters of node `to`.
+    leave(*self, i: InstId, op: Op, to: u32)
+        var args = self.values(self.src.args(i))
+
+        if to != NONE then self.carried(to, args)
+
+        self.finish()
+        self.g.inst(self.at, op, args.view(), [], [], 0, "", self.src.inst_at(i).loc)
+
+    // An `if`, `loop` or `block`: its regions written inside it, and its results joined by one for each
+    // slot with a parameter at its continuation.
+    structured(*self, i: InstId)
+        val x = self.src.inst_at(i)
+        val pre = self.node
+        val after = pre + 1
+        val at = self.at
+        val extra = self.params[usize(after)]
+        var ts: Buf[TypeId] = buf()
+        var args = self.values(self.src.args(i))
+        var nregions = x.nregions
+
+        for k in 0..<x.nresults
+            ts.push(self.src.type_of(x.result(k)))
+
+        self.carried_types(after, ts)
+
+        x.op match
+            OpLoop -> self.carried(self.flow.entry_of(self.src, x.region(0)), args)
+            // With no `else`, the slots' results on that path are what they held before the `if`.
+            OpIf -> if x.nregions == 1 && !extra.is_empty() then nregions = 2
+            _ -> ()
+
+        self.finish()
+
+        val j = self.g.inst(at, x.op, args.view(), ts.view(), [], nregions, self.src.region_at(x.region(0)).label, x.loc)
+
+        for k in 0..<x.nregions
+            self.region(x.region(k), self.g.inst_at(j).region(k))
+
+        if nregions != x.nregions
+            val eb = self.g.block(self.g.inst_at(j).region(1), [], "")
+            var held: Buf[ValueId] = buf()
+
+            for s in extra
+                held.push(ValueId(self.outs[usize(pre) * self.count + usize(s)]))
+
+            self.g.inst(eb, OpYield, held.view(), [], [], 0, "", x.loc)
+
+        self.at = at
+
+        if self.dom.reached(after)
+            self.done = false
+            self.begin(after)
+
+            for k in 0..<x.nresults
+                self.bind(x.result(k), self.g.inst_at(j).result(k))
+
+            self.adopt(after, self.g.inst_at(j).result(x.nresults))
+        else
+            // Nothing falls out of the operation, so nothing after it runs.
+            self.g.inst(at, OpUnreachable, [], [], [], 0, "", x.loc)
+            self.done = true
+    end structured
+end Promoter
+
+// Function `k` of `pm`'s module with its promotable slots made values, or `None` when it has none.
+promote_func(pm: &Manager, k: usize) -> Option[&Function]
+    val m = pm.m
+    val f = pm.func(k)
+
+    // A region-holding operation this pass does not know could do anything with a slot.
+    for x in f.insts
+        if x.nregions != 0 && !is_structured(x.op) then return None
+
+    val uses = slot_uses(m, f)
+    val g = new_function(f.name, f.sig, f.linkage, m.sig_at(f.sig).params.view())
+    var index: Buf[u32] = buf_filled(f.slots.len(), NONE)
+    var kept: Buf[u32] = buf_filled(f.slots.len(), NONE)
+    var types: Buf[TypeId] = buf()
+    var names: Buf[string] = buf()
+    var poison: Buf[u32] = buf()
+
+    for s in 0..<f.slots.len()
+        val sl = f.slots[s]
+
+        if uses[s].ok
+            index[s] = u32(types.len())
+            types.push(uses[s].ty)
+            names.push(sl.name)
+            poison.push(if uses[s].typed then u32(g.constant(m.poison(uses[s].ty), uses[s].ty)) else NONE)
+        else
+            kept[s] = u32(g.slot(sl.name, sl.size, sl.align))
+
+    val count = types.len()
+
+    if count == 0 then return None
+
+    g.effects = f.effects
+    g.file = f.file
+
+    for l in 1..<f.locs.len()
+        val at = f.locs[l]
+
+        g.loc(at.file, at.line, at.col)
+
+    val flow = pm.flow(k)
+    val dom = pm.dom(k)
+    val of = addresses(f)
+    var pof: Buf[u32] = buf_filled(f.values.len(), NONE)
+
+    for v in 0..<of.len()
+        if of[v] != NONE then pof[v] = index[usize(of[v])]
+
+    var reach: Buf[Buf[BlockId]] = buf()
+
+    for _ in 0..<f.regions.len()
+        reach.push(buf())
+
+    for n in dom.order
+        val node = flow.nodes[usize(n)]
+
+        if node.seg == 0 then reach[f.block_at(node.block).region.ix()].push(node.block)
+
+    var p = Promoter(m, f, g, flow, dom, place(f, flow, dom, pof, count), reach, buf_filled(f.values.len(), NONE),
+        buf_filled(f.blocks.len(), NONE), buf_filled(f.regions.len(), NONE), pof, kept, types, names, poison, count,
+        buf_filled(flow.len() * count, NONE), buf_filled(count, NONE), 0, g.entry(), false)
+
+    p.region(f.body(), g.body())
+    Some(g)
+end promote_func
+
+// Every function of `m` with its promotable slots made values, in place.
+promote(m: &Module)
+    val pm = manager(m)
+
+    run_pass(pm, "promote")

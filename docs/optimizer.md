@@ -463,7 +463,10 @@ inlining:
   freeze`).
 - Each range whose loads and stores agree on one type becomes SSA values, with block parameters
   placed on dominance frontiers; for structured regions those are the `loop` parameters and `if`
-  results.
+  results. Parameters are pruned by liveness. A structured operation also gets a result for a slot
+  whose value after it was stored or joined inside it, even where one path alone leaves it and
+  nothing joins: a value made inside a region is visible outside only as a result
+  (**Decided (Claude, 2026-12-11, D284)**).
 - A range that is read before any store yields `poison T`, which is what the IR says fresh memory
   holds. LLVM's `mem2reg` yields `undef` here, the value EMIT does not have.
 - A range read at a different type than it was written stays in memory, unless both are integers
@@ -473,6 +476,26 @@ inlining:
 Effect: this removes most of matmul's 25 instructions' loads and stores and is the largest single
 step; `-O0`-to-`-O1` gains from register promotion alone are commonly two to three times on loop
 kernels.
+
+**The analyses' graph. Decided (Claude, 2026-12-11, D280):** dominators, frontiers and the loop
+forest are computed on one flow graph whose nodes are *segments* of blocks — a run of operations
+ended by a structured operation or a terminator — so plain blocks and regions are one graph and
+each analysis is written once. **Decided (Claude, 2026-12-11, D282):** the loop forest is natural
+loops; an edge into a cycle with two entries is listed and makes no loop.
+
+**What is built. Decided (Claude, 2026-12-11, D283):** the first landing promotes a slot whose
+address is only loaded from and stored to, non-volatile, whole, at one type that fits it; every
+other use of the address, any operation the pass has no case for included, keeps the slot in
+memory. Splitting a slot into byte ranges, `copy`/`fill` of a range and the integer
+reinterpretations above are built on it next. **Decided (Claude, 2026-12-11, D285):** the rewritten
+function holds only what a path reaches, and a function with nothing to promote is not rewritten.
+
+**Measured (2026-12-11, the twelve kernels of `bench.md`, timed by hand: CPU time, median of five):**
+geometric mean against clang `-O2` 3.76× at `-O0` and **1.79×** at `-O1`, inside the 2.5× target;
+against clang `-O0`, 0.67×. Compile time at `-O1` is 1.01× `-O0`'s. matmul runs in 208 ms against
+649 ms; its inner loop keeps no local in memory and is 24 MIR operations an iteration (three of
+them jumps to the next block), two of them loads, against about 32 at `-O0`: what remains is the
+address arithmetic recomputed each iteration, which is (b) and (c)'s.
 
 ### (b) The e-graph core
 
@@ -576,7 +599,9 @@ benefit, and a growth budget for the unit.
 protocol**. The module phase schedules SCCs, independent ones in parallel; the function phase
 schedules functions (isolated regions, `design.md`). An analysis — dominators, the loop forest,
 memory versions — is a function from a `Func` to a value, cached with the function's modification
-count and recomputed when the count has moved. No pass declares what it preserves, so none can
+count and recomputed when the count has moved. The count is the manager's, one a function, and
+moves when a pass hands back a rewritten function, since passes write a new function and do not
+edit one in place (**Decided (Claude, 2026-12-11, D281)**). No pass declares what it preserves, so none can
 declare it wrongly, which is the standing bug of both LLVM pass managers. Interprocedural
 knowledge is **summaries as data**, computed callees-first and stored on the function: its
 inferred effect set (which the IR already has an attribute for), inferred parameter promises
@@ -764,6 +789,12 @@ form's cost and its size, and the growth budget; the graph and the rules are the
   hooks (`backends.md`, D158) does not grow.
 - The driver's `-O0`, `-O1`, `-O2` and `-Os` map onto those fields. `--emit=ir` at a level prints
   the IR after the last IR-producing stage, which is also the seam the differential tests use.
+- **Decided (Claude, 2026-12-11, D286):** what exists so far is `opt` alone, with cmit's `-O0`,
+  `-O1` and `-O2` (the last given counts) and `--emit-ir` at a level. `-O2` runs `-O1`'s passes
+  until its own exist; `prefer`, `profile` and `-Os` are added with the first thing that reads
+  them, and `-Os` is refused until then. Each optimiser pass ends a pipeline stage of its own
+  (`StPromoted`), checked like every other stage. cmit's run tests compile and run every program
+  at `-O1` as well, in the interpreter and natively.
 
 ## IR changes this design proposes
 
