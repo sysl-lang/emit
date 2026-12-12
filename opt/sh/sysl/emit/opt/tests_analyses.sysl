@@ -1,0 +1,551 @@
+module sh.sysl.emit.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// The flow graph, the dominator tree, the dominance frontiers and the loop forest (`flow.sysl`,
+// `dom.sysl`, `loops.sysl`), each as exact text for each shape of control.
+
+private val STRAIGHT = raw"""
+    emit 1
+
+    func @main(%a: i32) -> i32 {
+        %b = add.wrap %a, i32 1
+        ret %b
+    }
+    """
+
+private val DECLARED = raw"""
+    emit 1
+
+    decl @main(i32) -> i32
+    """
+
+private val DIAMOND = raw"""
+    emit 1
+
+    func @main(%a: i32) -> i32 {
+        %c = cmp.slt %a, i32 0
+        br.if %c, ^neg, ^pos
+    ^neg:
+        br ^join(i32 1)
+    ^pos:
+        br ^join(i32 2)
+    ^join(%r: i32):
+        ret %r
+    }
+    """
+
+private val COUNT = raw"""
+    emit 1
+
+    func @main(%n: i32) -> i32 {
+        br ^head(i32 0)
+    ^head(%i: i32):
+        %c = cmp.slt %i, %n
+        br.if %c, ^body, ^exit
+    ^body:
+        %j = add.wrap %i, i32 1
+        br ^head(%j)
+    ^exit:
+        ret %i
+    }
+    """
+
+private val SELF = raw"""
+    emit 1
+
+    func @main(%n: i32) -> i32 {
+        br ^spin(i32 0)
+    ^spin(%i: i32):
+        %j = add.wrap %i, i32 1
+        %c = cmp.slt %j, %n
+        br.if %c, ^spin(%j), ^exit
+    ^exit:
+        ret %j
+    }
+    """
+
+// Two loops, one inside the other, and a loop after them; the inner one has two back edges.
+private val NESTED = raw"""
+    emit 1
+
+    func @main(%n: i32) -> i32 {
+        br ^outer
+    ^outer:
+        br ^inner
+    ^inner:
+        %c = cmp.slt %n, i32 3
+        br.if %c, ^again, ^other
+    ^again:
+        br ^inner
+    ^other:
+        %d = cmp.slt %n, i32 5
+        br.if %d, ^inner, ^latch
+    ^latch:
+        %e = cmp.slt %n, i32 7
+        br.if %e, ^outer, ^tail
+    ^tail:
+        %g = cmp.slt %n, i32 9
+        br.if %g, ^tail, ^exit
+    ^exit:
+        ret %n
+    }
+    """
+
+// A cycle entered at both of its blocks: no natural loop.
+private val TWO_ENTRIES = raw"""
+    emit 1
+
+    func @main(%a: i1) -> i32 {
+        br.if %a, ^x, ^y
+    ^x:
+        br ^y
+    ^y:
+        br ^x
+    }
+    """
+
+private val DEAD = raw"""
+    emit 1
+
+    func @main(%a: i32) -> i32 {
+        ret %a
+    ^dead:
+        br ^deader
+    ^deader:
+        br ^dead
+    }
+    """
+
+private val SWITCH = raw"""
+    emit 1
+
+    func @main(%a: i32) -> i32 {
+        switch %a, ^other [0: ^zero, 7: ^seven, 9: ^zero]
+    ^zero:
+        ret i32 10
+    ^seven:
+        ret i32 17
+    ^other:
+        trap
+    }
+    """
+
+private val IF_ELSE = raw"""
+    emit 1
+
+    func @main(%a: i32) -> i32 {
+        %c = cmp.slt %a, i32 0
+        %r = if %c -> i32 {
+            yield i32 1
+        } else {
+            yield i32 2
+        }
+        ret %r
+    }
+    """
+
+private val IF_ALONE = raw"""
+    emit 1
+
+    func @main(%a: i32) -> i32 {
+        %c = cmp.slt %a, i32 0
+        if %c {
+            trap
+        }
+        ret %a
+    }
+    """
+
+private val LOOP = raw"""
+    emit 1
+
+    func @main(%n: i32) -> i32 {
+        %r = loop 'sum (%i = i32 0) -> i32 {
+            %c = cmp.slt %i, %n
+            if %c {
+                %j = add.wrap %i, i32 1
+                continue 'sum %j
+            }
+            break 'sum %i
+        }
+        ret %r
+    }
+    """
+
+// A loop nothing breaks out of: what follows it is unreached.
+private val FOREVER = raw"""
+    emit 1
+
+    func @main(%n: i32) -> i32 {
+        loop {
+            continue
+        }
+        ret %n
+    }
+    """
+
+// A block left from inside a second block, and two structured operations in one plain block.
+private val BLOCKS = raw"""
+    emit 1
+
+    func @main(%a: i32) -> i32 {
+        %c = cmp.slt %a, i32 0
+        %r = block 'out -> i32 {
+            %v = block -> i32 {
+                if %c {
+                    break 'out i32 100
+                }
+                yield i32 1
+            }
+            yield %v
+        }
+        %s = block -> i32 {
+            yield %r
+        }
+        ret %s
+    }
+    """
+
+// A loop region inside a loop region, with a plain-block diamond in the inner one.
+private val LOOP_IN_LOOP = raw"""
+    emit 1
+
+    func @main(%n: i32) -> i32 {
+        loop 'a {
+            loop 'b {
+                %c = cmp.slt %n, i32 3
+                br.if %c, ^left, ^right
+            ^left:
+                continue 'b
+            ^right:
+                %d = cmp.slt %n, i32 5
+                if %d {
+                    continue 'a
+                }
+                break 'b
+            }
+            %e = cmp.slt %n, i32 7
+            if %e {
+                break 'a
+            }
+            continue 'a
+        }
+        ret %n
+    }
+    """
+
+// -- the flow graph -----------------------------------------------------------------------------
+
+@test
+flow_of_a_straight_line_is_one_node()
+    assert_eq(flow_of_text(STRAIGHT), "entry")
+
+@test
+flow_of_a_declaration_is_one_node_with_no_operations()
+    val m = parsed(DECLARED)
+    val g = flow_of(subject(m))
+
+    assert_eq(flow_text(subject(m), g), "entry")
+    assert_eq(g.nodes[0].first, 0)
+    assert_eq(g.nodes[0].last, 0)
+
+@test
+flow_of_plain_branches_goes_to_each_target()
+    assert_eq(flow_of_text(DIAMOND), "entry -> neg, pos\nneg -> join\npos -> join\njoin")
+
+@test
+flow_of_a_plain_loop_has_its_back_edge()
+    assert_eq(flow_of_text(COUNT), "entry -> head\nhead -> body, exit\nbody -> head\nexit")
+
+@test
+flow_of_a_block_branching_to_itself()
+    assert_eq(flow_of_text(SELF), "entry -> spin\nspin -> spin, exit\nexit")
+
+// A switch naming one block twice has one edge to it.
+@test
+flow_of_a_switch_lists_each_target_once()
+    assert_eq(flow_of_text(SWITCH), "entry -> other, zero, seven\nzero\nseven\nother")
+
+@test
+flow_of_unreached_blocks_keeps_their_edges()
+    assert_eq(flow_of_text(DEAD), "entry\ndead -> deader\ndeader -> dead")
+
+// An `if` splits its block: the part before it goes to each arm, and each `yield` to the part after.
+@test
+flow_of_an_if_with_else()
+    assert_eq(flow_of_text(IF_ELSE), "entry -> b1, b2\nentry.1\nb1 -> entry.1\nb2 -> entry.1")
+
+// With no `else`, the false edge goes straight to the continuation; an arm that traps goes nowhere.
+@test
+flow_of_an_if_alone_falls_through()
+    assert_eq(flow_of_text(IF_ALONE), "entry -> b1, entry.1\nentry.1\nb1")
+
+@test
+flow_of_a_loop_region_with_break_and_continue()
+    assert_eq(flow_of_text(LOOP), "entry -> b1\nentry.1\nb1 -> b2, b1.1\nb1.1 -> entry.1\nb2 -> b1")
+
+@test
+flow_of_a_loop_never_left_has_no_edge_to_what_follows()
+    assert_eq(flow_of_text(FOREVER), "entry -> b1\nentry.1\nb1 -> b1")
+
+// `break 'out` from two regions down goes to the outer block's continuation; a block with two
+// structured operations is three nodes.
+@test
+flow_of_nested_blocks_and_three_segments()
+    assert_eq(flow_of_text(BLOCKS), "entry -> b1\nentry.1 -> b4\nentry.2\nb1 -> b2\nb1.1 -> entry.1\nb2 -> b3, b2.1\nb2.1 -> b1.1\nb3 -> entry.1\nb4 -> entry.2")
+
+@test
+flow_of_a_loop_in_a_loop()
+    assert_eq(flow_of_text(LOOP_IN_LOOP),
+        "entry -> b1\nentry.1\nb1 -> b2\nb1.1 -> b6, b1.2\nb1.2 -> b1\nb2 -> left, right\nleft -> b2\nright -> b5, right.1\nright.1 -> b1.1\nb5 -> b1\nb6 -> entry.1")
+
+// The node a structured operation ends and the one after it are how its edges are found.
+@test
+flow_records_each_structured_operation_and_each_block()
+    val m = parsed(LOOP)
+    val f = subject(m)
+    val g = flow_of(f)
+    val loop_op = f.blocks[0].insts[0]
+
+    assert_eq(g.len(), 5)
+    assert_eq(g.op_node[loop_op.ix()], 0)
+    assert_eq(g.first_node[0], 0)
+    assert_eq(g.first_node[1], 2)
+    assert_eq(g.first_node[2], 4)
+    assert_eq(g.entry_of(f, f.inst_at(loop_op).region(0)), 2)
+    assert_eq(g.leave_of(f, f.inst_at(loop_op).region(0)), 1)
+    assert_eq(g.leave_of(f, f.body()), NONE)
+    assert_eq(g.op_node[f.blocks[0].insts[1].ix()], NONE)
+    assert_eq(g.nodes[1].seg, 1)
+    assert_eq(g.nodes[1].first, 1)
+    assert_eq(g.nodes[1].last, 1)
+    assert_eq(node_names(f, g, g.preds[2]), "entry, b2")
+
+@test
+structured_operations_are_the_three_region_forms()
+    assert(is_structured(OpIf))
+    assert(is_structured(OpLoop))
+    assert(is_structured(OpBlock))
+    assert(!is_structured(OpBr))
+    assert(!is_structured(OpYield))
+    assert(!is_structured(OpSwitch))
+
+// -- dominators ---------------------------------------------------------------------------------
+
+@test
+dominators_of_a_straight_line()
+    assert_eq(dom_of_text(STRAIGHT), "entry")
+
+@test
+dominators_of_a_diamond_put_the_join_under_the_fork()
+    assert_eq(dom_of_text(DIAMOND), "entry\n  neg\n  pos\n  join")
+
+@test
+dominators_of_a_loop()
+    assert_eq(dom_of_text(COUNT), "entry\n  head\n    body\n    exit")
+
+@test
+dominators_of_a_self_loop()
+    assert_eq(dom_of_text(SELF), "entry\n  spin\n    exit")
+
+@test
+dominators_of_nested_loops()
+    assert_eq(dom_of_text(NESTED), "entry\n  outer\n    inner\n      again\n      other\n        latch\n          tail\n            exit")
+
+// Neither block of a cycle with two entries dominates the other.
+@test
+dominators_of_a_cycle_with_two_entries()
+    assert_eq(dom_of_text(TWO_ENTRIES), "entry\n  x\n  y")
+
+@test
+dominators_leave_unreached_nodes_out_of_the_tree()
+    assert_eq(dom_of_text(DEAD), "entry\nunreached: dead, deader")
+
+@test
+dominators_of_a_switch()
+    assert_eq(dom_of_text(SWITCH), "entry\n  zero\n  seven\n  other")
+
+@test
+dominators_of_an_if_with_else()
+    assert_eq(dom_of_text(IF_ELSE), "entry\n  entry.1\n  b1\n  b2")
+
+// The arm traps, so the only way to the continuation is the false edge.
+@test
+dominators_of_an_if_alone()
+    assert_eq(dom_of_text(IF_ALONE), "entry\n  entry.1\n  b1")
+
+// What follows the loop is dominated by the `break`, inside the loop.
+@test
+dominators_of_a_loop_region()
+    assert_eq(dom_of_text(LOOP), "entry\n  b1\n    b1.1\n      entry.1\n    b2")
+
+@test
+dominators_of_a_loop_never_left()
+    assert_eq(dom_of_text(FOREVER), "entry\n  b1\nunreached: entry.1")
+
+@test
+dominators_of_nested_blocks()
+    assert_eq(dom_of_text(BLOCKS), "entry\n  b1\n    b2\n      entry.1\n        b4\n          entry.2\n      b2.1\n        b1.1\n      b3")
+
+@test
+dominators_of_a_declaration()
+    assert_eq(dom_of_text(DECLARED), "entry")
+
+@test
+dominates_is_reflexive_follows_the_tree_and_knows_unreached_nodes()
+    val m = parsed(DEAD + "")
+    val d = dominators(flow_of(subject(m)))
+    val dm = parsed(DIAMOND)
+    val dd = dominators(flow_of(subject(dm)))
+
+    // entry 0, neg 1, pos 2, join 3
+    assert(dd.dominates(0, 0))
+    assert(dd.dominates(0, 3))
+    assert(dd.dominates(3, 3))
+    assert(!dd.dominates(1, 3))
+    assert(!dd.dominates(3, 0))
+    assert(!dd.dominates(1, 2))
+    assert_eq(dd.idom[0], 0)
+    assert_eq(dd.idom[3], 0)
+    assert_eq(dd.children(0).len(), 3)
+    assert_eq(dd.children(1).len(), 0)
+    // entry 0, dead 1, deader 2
+    assert(d.reached(0))
+    assert(!d.reached(1))
+    assert(d.dominates(1, 1))
+    assert(!d.dominates(0, 1))
+    assert(!d.dominates(1, 2))
+    assert(!d.dominates(1, 0))
+    assert_eq(d.idom[1], NONE)
+    assert_eq(d.number[2], NONE)
+    assert_eq(d.order.len(), 1)
+
+// Reverse postorder puts every node after its dominators.
+@test
+dominators_order_is_reverse_postorder()
+    val m = parsed(COUNT)
+    val f = subject(m)
+    val g = flow_of(f)
+
+    assert_eq(node_names(f, g, dominators(g).order), "entry, head, body, exit")
+
+// -- dominance frontiers ------------------------------------------------------------------------
+
+@test
+frontiers_of_a_straight_line_are_empty()
+    assert_eq(frontiers_of_text(STRAIGHT), "")
+
+@test
+frontiers_of_a_diamond_are_the_join()
+    assert_eq(frontiers_of_text(DIAMOND), "neg: join\npos: join")
+
+// A loop's head is in its own frontier and in its body's.
+@test
+frontiers_of_a_loop_are_its_head()
+    assert_eq(frontiers_of_text(COUNT), "head: head\nbody: head")
+
+@test
+frontiers_of_a_self_loop()
+    assert_eq(frontiers_of_text(SELF), "spin: spin")
+
+@test
+frontiers_of_nested_loops()
+    assert_eq(frontiers_of_text(NESTED), "outer: outer\ninner: outer, inner\nagain: inner\nother: outer, inner\nlatch: outer\ntail: tail")
+
+@test
+frontiers_of_a_cycle_with_two_entries()
+    assert_eq(frontiers_of_text(TWO_ENTRIES), "x: y\ny: x")
+
+@test
+frontiers_ignore_unreached_nodes()
+    assert_eq(frontiers_of_text(DEAD), "")
+
+@test
+frontiers_of_an_if_are_its_continuation()
+    assert_eq(frontiers_of_text(IF_ELSE), "b1: entry.1\nb2: entry.1")
+
+@test
+frontiers_of_a_loop_region()
+    assert_eq(frontiers_of_text(LOOP), "b1: b1\nb2: b1")
+
+@test
+frontiers_of_nested_blocks()
+    assert_eq(frontiers_of_text(BLOCKS), "b1.1: entry.1\nb2.1: entry.1\nb3: entry.1")
+
+// -- the loop forest ----------------------------------------------------------------------------
+
+@test
+loops_of_a_straight_line_are_none()
+    assert_eq(loops_of_text(STRAIGHT), "")
+
+@test
+loops_of_a_diamond_are_none()
+    assert_eq(loops_of_text(DIAMOND), "")
+
+@test
+loops_of_a_counting_loop()
+    assert_eq(loops_of_text(COUNT), "loop head: head, body")
+
+@test
+loops_of_a_block_branching_to_itself()
+    assert_eq(loops_of_text(SELF), "loop spin: spin")
+
+// Two back edges to one head are one loop; a loop after another is beside it, not inside.
+@test
+loops_of_nested_loops()
+    assert_eq(loops_of_text(NESTED), "loop outer: outer, inner, again, other, latch\n  loop inner: inner, again, other\nloop tail: tail")
+
+// `y` comes first in reverse postorder, so the edge from `x` back into it is the one named.
+@test
+loops_of_a_cycle_with_two_entries_name_the_edge_that_closes_it()
+    assert_eq(loops_of_text(TWO_ENTRIES), "irreducible: x -> y")
+
+@test
+loops_of_unreached_code_are_none()
+    assert_eq(loops_of_text(DEAD), "")
+
+@test
+loops_of_a_loop_region()
+    assert_eq(loops_of_text(LOOP), "loop b1: b1, b2")
+
+@test
+loops_of_a_loop_never_left()
+    assert_eq(loops_of_text(FOREVER), "loop b1: b1")
+
+// `continue 'a` from inside loop `'b` is a back edge of `'a`, so its node is in `'a` alone.
+@test
+loops_of_a_loop_in_a_loop()
+    assert_eq(loops_of_text(LOOP_IN_LOOP), "loop b1: b1, b1.1, b1.2, b2, left, right, right.1, b5\n  loop b2: b2, left")
+
+@test
+loops_of_a_declaration_are_none()
+    assert_eq(loops_of_text(DECLARED), "")
+
+@test
+loop_forest_records_parents_depths_and_innermost_loops()
+    val m = parsed(NESTED)
+    val g = flow_of(subject(m))
+    val lf = loop_forest(g, dominators(g))
+
+    // entry 0, outer 1, inner 2, again 3, other 4, latch 5, tail 6, exit 7
+    assert_eq(lf.loops.len(), 3)
+    assert_eq(lf.loops[0].head, 1)
+    assert_eq(lf.loops[0].parent, NONE)
+    assert_eq(lf.loops[0].depth, 1)
+    assert_eq(lf.loops[1].head, 2)
+    assert_eq(lf.loops[1].parent, 0)
+    assert_eq(lf.loops[1].depth, 2)
+    assert_eq(lf.loops[2].parent, NONE)
+    assert_eq(lf.innermost[0], NONE)
+    assert_eq(lf.innermost[1], 0)
+    assert_eq(lf.innermost[3], 1)
+    assert_eq(lf.innermost[5], 0)
+    assert_eq(lf.innermost[6], 2)
+    assert_eq(lf.depth_of(0), 0)
+    assert_eq(lf.depth_of(5), 1)
+    assert_eq(lf.depth_of(4), 2)
+    assert_eq(lf.depth_of(7), 0)
+    assert_eq(lf.irreducible.len(), 0)

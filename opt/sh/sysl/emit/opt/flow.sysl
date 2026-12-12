@@ -1,0 +1,156 @@
+module sh.sysl.emit.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sh.sysl.emit.ir.*
+
+// The flow graph of a function (`docs/optimizer.md § (a) Promotion`, D280): what control may do, with
+// structured regions and plain blocks in one graph, so every analysis is written once.
+//
+// A node is a **segment** of a block: a run of operations ended by a structured operation (`if`,
+// `loop`, `block`) or by the block's terminator. A block holding k structured operations is k + 1
+// nodes, numbered consecutively, so the node after a structured operation — its **continuation**,
+// where its results are defined — is the node of the operation plus one.
+//
+// - a segment ended by `if` goes to each arm's entry, and to the continuation when there is no `else`;
+// - one ended by `loop` or `block` goes to the region's entry;
+// - `yield` and `break` go to the continuation of the operation they leave, `continue` to the loop's
+//   entry;
+// - a plain branch goes to the first node of each target;
+// - `ret`, `trap`, `unreachable` and a tail call go nowhere.
+//
+// Node 0 is the function's entry.
+
+// No node, no index.
+val NONE: u32 = 0xffffffff
+
+struct Node
+    block: BlockId
+    // Which of its block's segments it is.
+    seg: u32
+    // Its plain operations are `first ..< last` of its block's list; `last` is the structured operation
+    // or terminator that ends it, or the list's length when the block has none.
+    first: u32
+    last: u32
+
+struct Flow
+    nodes: Buf[Node]
+    succs: Buf[Buf[u32]]
+    preds: Buf[Buf[u32]]
+    // The first node of each block, by `BlockId`.
+    first_node: Buf[u32]
+    // The node each structured operation ends, by `InstId`; `NONE` for any other operation.
+    op_node: Buf[u32]
+
+    len(self) -> usize = self.nodes.len()
+
+    // The first node of the entry of region `r`.
+    entry_of(self, f: &Function, r: RegionId) -> u32 = self.first_node[f.region_at(r).entry().ix()]
+
+    // The node where the results of the operation holding region `r` are defined, or `NONE` for the
+    // body.
+    leave_of(self, f: &Function, r: RegionId) -> u32 = f.region_at(r).parent match
+        Some(i) -> self.op_node[i.ix()] + 1
+        None -> NONE
+
+    private edge(*self, a: u32, b: u32)
+        for s in self.succs[usize(a)]
+            if s == b then return
+
+        self.succs[usize(a)].push(b)
+        self.preds[usize(b)].push(a)
+end Flow
+
+// Whether `op` holds regions this graph knows the meaning of.
+is_structured(op: Op) -> bool = op match
+    OpIf -> true
+    OpLoop -> true
+    OpBlock -> true
+    _ -> false
+
+// The flow graph of `f`.
+flow_of(f: &Function) -> Flow
+    var g = Flow(buf(), buf(), buf(), buf_filled(f.blocks.len(), NONE), buf_filled(f.insts.len(), NONE))
+
+    for b in 0..<f.blocks.len()
+        val is = f.blocks[b].insts
+        var seg: u32 = 0
+        var first: u32 = 0
+
+        g.first_node[b] = u32(g.nodes.len())
+
+        for k in 0..<is.len()
+            if is_structured(f.inst_at(is[k]).op)
+                g.op_node[is[k].ix()] = u32(g.nodes.len())
+                g.nodes.push(Node(BlockId(u32(b)), seg, first, u32(k)))
+                seg += 1
+                first = u32(k) + 1
+
+        val last = if is.is_empty() || first == u32(is.len()) then u32(is.len()) else u32(is.len()) - 1
+
+        g.nodes.push(Node(BlockId(u32(b)), seg, first, last))
+
+    for _ in 0..<g.nodes.len()
+        g.succs.push(buf())
+        g.preds.push(buf())
+
+    for n in 0..<g.nodes.len()
+        val node = g.nodes[n]
+        val is = f.blocks[node.block.ix()].insts
+
+        if usize(node.last) < is.len()
+            val i = is[usize(node.last)]
+            val x = f.inst_at(i)
+            val at = u32(n)
+
+            x.op match
+                OpIf ->
+                    g.edge(at, g.entry_of(f, x.region(0)))
+
+                    if x.nregions == 2 then g.edge(at, g.entry_of(f, x.region(1))) else g.edge(at, at + 1)
+                OpLoop -> g.edge(at, g.entry_of(f, x.region(0)))
+                OpBlock -> g.edge(at, g.entry_of(f, x.region(0)))
+                OpYield ->
+                    val to = g.leave_of(f, f.block_at(node.block).region)
+
+                    if to != NONE then g.edge(at, to)
+                OpBreak(r) ->
+                    val to = g.leave_of(f, r)
+
+                    if to != NONE then g.edge(at, to)
+                OpContinue(r) -> g.edge(at, g.entry_of(f, r))
+                _ ->
+                    for k in 0..<x.succ_len
+                        g.edge(at, g.first_node[f.succ(i, k).block.ix()])
+
+    g
+end flow_of
+
+// What node `n` of `f`'s graph is called: its block's name, or `b<id>` for a block with none, then
+// `.<segment>` for a segment after the first.
+node_name(f: &Function, g: Flow, n: u32) -> string
+    val node = g.nodes[usize(n)]
+    val name = f.block_at(node.block).name
+    val base = if name != "" then name else s"b${u32(node.block)}"
+
+    if node.seg == 0 then base else s"${base}.${node.seg}"
+
+// The nodes `ns` by name, joined by `, `.
+node_names(f: &Function, g: Flow, ns: Buf[u32]) -> string
+    var out = ""
+
+    for n in ns
+        out = if out == "" then node_name(f, g, n) else out + ", " + node_name(f, g, n)
+
+    out
+
+// The graph as text: a line a node, `name -> successors`, or the name alone for a node with none.
+flow_text(f: &Function, g: Flow) -> string
+    var out = ""
+
+    for n in 0..<g.nodes.len()
+        val name = node_name(f, g, u32(n))
+        val line = if g.succs[n].is_empty() then name else s"${name} -> ${node_names(f, g, g.succs[n])}"
+
+        out = if out == "" then line else out + "\n" + line
+
+    out
