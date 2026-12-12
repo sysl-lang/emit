@@ -671,8 +671,167 @@ private struct Machine
             "sqrtf" -> eval_float(OpFUn(FuSqrt, fp_default()), args, 0)
             "fabs" -> eval_float(OpFUn(FuAbs, fp_default()), args, 0)
             "fabsf" -> eval_float(OpFUn(FuAbs, fp_default()), args, 0)
+            "__atomic_load" -> self.generic_atomic(g.name, args)
+            "__atomic_store" -> self.generic_atomic(g.name, args)
+            "__atomic_exchange" -> self.generic_atomic(g.name, args)
+            "__atomic_compare_exchange" -> self.generic_atomic(g.name, args)
             _ -> self.strlen(args[0])
     end host
+
+    // -- atomics -----------------------------------------------------------------------------------
+
+    // The generic `__atomic_*` function `name` (`docs/interpreter.md § Calls out of the module`, D71)
+    // on `args`: `n` bytes moved whole between the object and the caller's buffers, each call one
+    // indivisible step. Its orderings are C's numbers, 0 (`relaxed`) to 5 (`seq_cst`); any other is
+    // a broken promise (item 7). `__atomic_compare_exchange` compares as `cmpxchg` does, byte by byte.
+    private generic_atomic(*self, name: string, args: Buf[IVal]) -> Res
+        val who = s"@${name}'s"
+        val first_order: usize = if name == "__atomic_load" || name == "__atomic_store" then 3 else 4
+
+        for k in first_order..<args.len()
+            val o = args[k].w[0]
+
+            if o > 5 then return RUb(7, s"${who} ordering ${o} is not one of C's memory orders")
+
+        val n = length(args[0])
+
+        name match
+            "__atomic_load" -> self.mem.copy(args[2], args[1], n, 1, false, who)
+            "__atomic_store" -> self.mem.copy(args[1], args[2], n, 1, false, who)
+            "__atomic_exchange" -> self.mem.copy(args[3], args[1], n, 1, false, who) match
+                RVals(_) -> self.mem.copy(args[1], args[2], n, 1, false, who)
+                r -> r
+            _ ->
+                val equal = self.same_bytes(args[1], args[2], n, who) match
+                    Ok(e) -> e
+                    Err(r) -> return r
+                val moved = if equal then self.mem.copy(args[1], args[3], n, 1, false, who) else self.mem.copy(args[2], args[1], n, 1, false, who)
+
+                moved match
+                    RVals(_) -> one(bool_val(equal))
+                    r -> r
+    end generic_atomic
+
+    // Whether the `n` bytes at `a` and at `b` compare equal as `cmpxchg` compares: byte by byte, a
+    // poison byte equal only to a poison byte.
+    private same_bytes(self, a: IVal, b: IVal, n: u64, who: string) -> Result[bool, Res]
+        if n == 0 then return Ok(true)
+
+        val (ka, oa) = self.mem.check(a, n, 1, false, s"${who} object") match
+            AOk(k, off) -> (k, off)
+            ABad(item, detail) -> return Err(RUb(item, detail))
+            ANotYet(what) -> return Err(RNotYet(what))
+        val (kb, ob) = self.mem.check(b, n, 1, false, s"${who} expected value") match
+            AOk(k, off) -> (k, off)
+            ABad(item, detail) -> return Err(RUb(item, detail))
+            ANotYet(what) -> return Err(RNotYet(what))
+        val x = self.mem.at(ka)
+        val y = self.mem.at(kb)
+
+        for j in 0..<n
+            val i = usize(oa + j)
+            val h = usize(ob + j)
+
+            if x.poisoned[i] || y.poisoned[h]
+                if !(x.poisoned[i] && y.poisoned[h]) then return Ok(false)
+            else if x.data[i] != y.data[h]
+                return Ok(false)
+
+        Ok(true)
+    end same_bytes
+
+    // The value of type `t` at `p`, read by `op` at alignment `align`: an integer, a pointer, or an
+    // `f32` or `f64`; any other type is refused by name.
+    private load_of(*self, op: Op, t: TypeId, p: IVal, align: u32) -> Res = self.m.type_at(t) match
+        TInt(n) -> self.mem.load(n, false, p, align)
+        TPtr(_) -> self.mem.load(self.pb(), true, p, align)
+        TFloat(F32) -> floated(self.mem.load(32, false, p, align))
+        TFloat(F64) -> floated(self.mem.load(64, false, p, align))
+        _ -> RNotYet(s"`${op_name(op)}` of ${type_text(self.m, t)} is not interpreted yet")
+
+    // The value at `p` of `v`'s type, at alignment `align`, after checking that `p` may also be written
+    // there: a read-modify-write and a `cmpxchg` write even when they store nothing new, as the
+    // instruction under them does.
+    private load_like(*self, v: IVal, p: IVal, align: u32) -> Res
+        self.mem.check(p, store_bytes(v.bits), align, true, "") match
+            ABad(item, detail) -> return RUb(item, detail)
+            ANotYet(what) -> return RNotYet(what)
+            AOk(_, _) -> ()
+
+        if v.fp then floated(self.mem.load(v.bits, false, p, align)) else self.mem.load(v.bits, v.ptr, p, align)
+
+    // `rmw.k` at `p` with `v`: the old value, which is replaced by `combine`'s answer.
+    private rmw(*self, k: RmwOp, p: IVal, v: IVal, align: u32) -> Res
+        val old = self.load_like(v, p, align) match
+            RVals(vs) -> vs[0]
+            r -> return r
+        val new = combine(k, old, v) match
+            RVals(vs) -> vs[0]
+            r -> return r
+
+        self.mem.store(new, p, align) match
+            RVals(_) -> one(old)
+            r -> r
+
+    // `cmpxchg` at `p`: the old value and whether its bits equal `expected`'s, in which case `new` is
+    // stored. A poison side of the comparison is a frozen value, so the comparison may go either way
+    // (`docs/ir.md § Atomics and the memory model`); this interpreter takes two poison sides as equal
+    // and one as unequal.
+    private cmpxchg(*self, p: IVal, expected: IVal, new: IVal, align: u32) -> Res
+        val old = self.load_like(expected, p, align) match
+            RVals(vs) -> vs[0]
+            r -> return r
+
+        if !same_value(old, expected) then return two(old, bool_val(false))
+
+        self.mem.store(new, p, align) match
+            RVals(_) -> two(old, bool_val(true))
+            r -> r
+
+    // The two `n`-bit halves at `p`, low first, read as one access of `2n` bits at alignment `align`.
+    private load_pair(*self, n: u32, p: IVal, align: u32) -> Res
+        val bytes = store_bytes(n)
+        val (k, off) = self.mem.check(p, 2 * bytes, align, false, "") match
+            AOk(k, off) -> (k, off)
+            ABad(item, detail) -> return RUb(item, detail)
+            ANotYet(what) -> return RNotYet(what)
+
+        self.mem.expose_fragments(k, off, 2 * bytes)
+        two(read_val(self.mem.at(k), off, n, bytes, false), read_val(self.mem.at(k), off + bytes, n, bytes, false))
+
+    // Stores halves `lo` and `hi` at `p` as one access at alignment `align`.
+    private store_pair(*self, lo: IVal, hi: IVal, p: IVal, align: u32) -> Res
+        val bytes = store_bytes(lo.bits)
+        val (k, off) = self.mem.check(p, 2 * bytes, align, true, "") match
+            AOk(k, off) -> (k, off)
+            ABad(item, detail) -> return RUb(item, detail)
+            ANotYet(what) -> return RNotYet(what)
+
+        write_val(self.mem.at(k), off, lo, bytes)
+        write_val(self.mem.at(k), off + bytes, hi, bytes)
+        RVals(buf())
+
+    // `cmpxchg.pair` over `args` (the address, the expected halves, the new halves): the old halves
+    // and whether both equal the expected ones, compared as `cmpxchg` compares.
+    private cmpxchg_pair(*self, args: Buf[IVal], align: u32) -> Res
+        val (k, off) = self.mem.check(args[0], 2 * store_bytes(args[1].bits), align, true, "") match
+            AOk(k, off) -> (k, off)
+            ABad(item, detail) -> return RUb(item, detail)
+            ANotYet(what) -> return RNotYet(what)
+        val (lo, hi) = self.load_pair(args[1].bits, args[0], align) match
+            RVals(vs) -> (vs[0], vs[1])
+            r -> return r
+        var out: Buf[IVal] = buf()
+
+        out.push(lo)
+        out.push(hi)
+
+        val equal = same_value(lo, args[1]) && same_value(hi, args[2])
+
+        if equal then self.store_pair(args[3], args[4], args[0], align)
+
+        out.push(bool_val(equal))
+        RVals(out)
 
     // -- operations --------------------------------------------------------------------------------
 
@@ -691,13 +850,18 @@ private struct Machine
         OpPtrWithAddr ->
             if args[0].poison || args[1].poison then one(poison_ptr(self.pb()))
             else one(ptr_val(self.pb(), self.low(args[1]), args[0].prov))
-        OpLoad(t, align, _) -> self.m.type_at(t) match
-            TInt(n) -> self.mem.load(n, false, args[0], align)
-            TPtr(_) -> self.mem.load(self.pb(), true, args[0], align)
-            TFloat(F32) -> floated(self.mem.load(32, false, args[0], align))
-            TFloat(F64) -> floated(self.mem.load(64, false, args[0], align))
-            _ -> RNotYet(s"`${op_name(op)}` of ${type_text(self.m, t)} is not interpreted yet")
+        OpLoad(t, align, _) -> self.load_of(op, t, args[0], align)
         OpStore(align, _) -> self.mem.store(args[0], args[1], align)
+        // One thread runs, so an atomic access is the plain access of its bytes and a fence orders
+        // nothing (`docs/interpreter.md § Threads`).
+        OpLoadAtomic(t, _, align, _) -> self.load_of(op, t, args[0], align)
+        OpStoreAtomic(_, align, _) -> self.mem.store(args[0], args[1], align)
+        OpRmw(k, _, align, _) -> self.rmw(k, args[0], args[1], align)
+        OpCmpxchg(_, _, _, align, _) -> self.cmpxchg(args[0], args[1], args[2], align)
+        OpFence(_, _) -> RVals(buf())
+        OpLoadAtomicPair(t, _, align, _) -> self.load_pair(self.m.int_bits(t), args[0], align)
+        OpStoreAtomicPair(_, align, _) -> self.store_pair(args[0], args[1], args[2], align)
+        OpCmpxchgPair(_, _, _, align, _) -> self.cmpxchg_pair(args, align)
         OpCopy(align, overlap) ->
             if args[0].poison then RUb(3, "its destination is poison")
             else if args[1].poison then RUb(3, "its source is poison")
@@ -924,6 +1088,42 @@ private struct Machine
     end lay_out
 end Machine
 
+// What `rmw.k` stores for old value `old` and operand `v`: `v` itself for `xchg`, the integer
+// operation of its name in `wrap` mode for the rest, `nand` as `not` of `and`, and the float operation
+// of its name in the default environment (`fmin` and `fmax` are IEEE's `minimum` and `maximum`, D2).
+combine(k: RmwOp, old: IVal, v: IVal) -> Res
+    var args: Buf[IVal] = buf()
+
+    args.push(old)
+    args.push(v)
+
+    k match
+        RwXchg -> one(v)
+        RwAdd -> eval_int(OpArith(ArAdd, OvWrap), args, 0)
+        RwSub -> eval_int(OpArith(ArSub, OvWrap), args, 0)
+        RwAnd -> eval_int(OpBit(BwAnd), args, 0)
+        RwOr -> eval_int(OpBit(BwOr), args, 0)
+        RwXor -> eval_int(OpBit(BwXor), args, 0)
+        RwNand -> eval_int(OpBit(BwAnd), args, 0) match
+            RVals(vs) -> eval_int(OpNot, vs, 0)
+            r -> r
+        RwMinS -> eval_int(OpMinMax(MmMinS), args, 0)
+        RwMinU -> eval_int(OpMinMax(MmMinU), args, 0)
+        RwMaxS -> eval_int(OpMinMax(MmMaxS), args, 0)
+        RwMaxU -> eval_int(OpMinMax(MmMaxU), args, 0)
+        RwFAdd -> eval_float(OpFBin(FbAdd, fp_default()), args, 0)
+        RwFSub -> eval_float(OpFBin(FbSub, fp_default()), args, 0)
+        RwFMin -> eval_float(OpFBin(FbMin, fp_default()), args, 0)
+        RwFMax -> eval_float(OpFBin(FbMax, fp_default()), args, 0)
+end combine
+
+// Whether `a` and `b` compare equal as `cmpxchg` compares: bit for bit (a pointer by its address), a
+// poison side frozen so that two poison sides are taken as equal and one as unequal.
+same_value(a: IVal, b: IVal) -> bool
+    if a.poison || b.poison then return a.poison && b.poison
+
+    same(a.w, b.w)
+
 private one_val(v: IVal) -> Buf[IVal]
     var vs: Buf[IVal] = buf()
 
@@ -951,6 +1151,10 @@ host_sig(name: string, pb: u32) -> string = name match
     "fabs" -> "(f64) -> f64"
     "fabsf" -> "(f32) -> f32"
     "__divti3" -> "(i128, i128) -> i128"
+    "__atomic_load" -> s"(i${pb}, ptr, ptr, i32)"
+    "__atomic_store" -> s"(i${pb}, ptr, ptr, i32)"
+    "__atomic_exchange" -> s"(i${pb}, ptr, ptr, ptr, i32)"
+    "__atomic_compare_exchange" -> s"(i${pb}, ptr, ptr, ptr, i32, i32) -> i1"
     "__udivti3" -> "(i128, i128) -> i128"
     "__modti3" -> "(i128, i128) -> i128"
     "__umodti3" -> "(i128, i128) -> i128"

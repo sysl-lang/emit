@@ -1,0 +1,314 @@
+module sh.sysl.emit.interp
+@tests
+
+import sh.sysl.emit.ir.{OpLoadAtomic, OpStoreAtomic, OpRmw, OpCmpxchg, OpFence, OpLoadAtomicPair, OpStoreAtomicPair, OpCmpxchgPair,
+    OrRelaxed, OrSeqCst, RwMinU, RwXchg, TypeId}
+
+// The atomic operations on one thread (`docs/interpreter.md § Threads`): each is the plain access of
+// its bytes, a read-modify-write gives the old value and stores the combination, `cmpxchg` compares
+// bit for bit, and the generic `__atomic_*` functions move whole objects.
+
+// `@main` with slot `$s` of 32 bytes at alignment 16 holding `init` of type `ty`, then `body`,
+// returning `results`.
+private with(ty: string, init: string, results: string, body: string) -> string =
+    run_main(results, s"    slot $$s : 32 align 32\n    %s = addr $$s\n    store ${ty} ${init}, %s, align 32\n${body}")
+
+// `rmw.op` of `v` on a slot holding `init`, both of type `ty`: the old value and what the slot then holds.
+private rmw(op: string, ty: string, init: string, v: string) -> string =
+    with(ty, init, s" -> (${ty}, ${ty})", s"    %o = rmw.${op} seq_cst %s, ${opnd(ty, v)}, align 32\n    %n = load ${ty}, %s, align 32\n    ret %o, %n")
+
+// `cmpxchg` of `e` for `n` on a slot holding `init`, all of type `ty`: the old value, whether it
+// stored, and what the slot then holds.
+private cas(ty: string, init: string, e: string, n: string) -> string =
+    with(ty, init, s" -> (${ty}, i1, ${ty})",
+        s"    %o, %k = cmpxchg seq_cst relaxed %s, ${opnd(ty, e)}, ${opnd(ty, n)}, align 32\n    %x = load ${ty}, %s, align 32\n    ret %o, %k, %x")
+
+@test
+atomic_operations_are_named_with_their_modes()
+    val t = TypeId(0)
+
+    check_all([
+        ("load", op_name(OpLoadAtomic(t, OrSeqCst, 4, false)), "load.atomic"),
+        ("load volatile", op_name(OpLoadAtomic(t, OrSeqCst, 4, true)), "load.atomic.volatile"),
+        ("store volatile", op_name(OpStoreAtomic(OrRelaxed, 4, true)), "store.atomic.volatile"),
+        ("rmw", op_name(OpRmw(RwMinU, OrRelaxed, 4, false)), "rmw.min.u"),
+        ("rmw volatile", op_name(OpRmw(RwXchg, OrRelaxed, 4, true)), "rmw.xchg.volatile"),
+        ("cmpxchg", op_name(OpCmpxchg(OrRelaxed, OrRelaxed, false, 4, false)), "cmpxchg"),
+        ("cmpxchg weak volatile", op_name(OpCmpxchg(OrRelaxed, OrRelaxed, true, 4, true)), "cmpxchg.weak.volatile"),
+        ("fence", op_name(OpFence(OrSeqCst, false)), "fence"),
+        ("fence.signal", op_name(OpFence(OrSeqCst, true)), "fence.signal"),
+        ("load pair", op_name(OpLoadAtomicPair(t, OrSeqCst, 16, true)), "load.atomic.pair.volatile"),
+        ("store pair", op_name(OpStoreAtomicPair(OrSeqCst, 16, false)), "store.atomic.pair"),
+        ("cmpxchg pair", op_name(OpCmpxchgPair(OrSeqCst, OrSeqCst, true, 16, false)), "cmpxchg.pair.weak"),
+    ])
+
+@test
+atomic_loads_and_stores_move_every_atomic_type()
+    val ld = (ty: string, a: string) -> with(ty, a, s" -> ${ty}", s"    %x = load.atomic acquire ${ty}, %s, align 32\n    ret %x")
+    val st = (ty: string, a: string) ->
+        run_main(s" -> ${ty}", s"    slot $$s : 32 align 32\n    %s = addr $$s\n    store.atomic release ${ty} ${a}, %s, align 32\n    %x = load ${ty}, %s, align 32\n    ret %x")
+
+    check_all([
+        ("i8", ld("i8", "-1"), "ret i8 -1"),
+        ("i16", ld("i16", "-300"), "ret i16 -300"),
+        ("i32", ld("i32", "7"), "ret i32 7"),
+        ("i64", ld("i64", "-9223372036854775808"), "ret i64 -9223372036854775808"),
+        ("i128", ld("i128", "-1"), "ret i128 0xffffffffffffffffffffffffffffffff"),
+        ("i256", ld("i256", "5"), "ret i256 0x5"),
+        ("f32", ld("f32", "1.5"), "ret f32 1.5"),
+        ("f64", ld("f64", "-0.0"), "ret f64 -0"),
+        ("store i8", st("i8", "-128"), "ret i8 -128"),
+        ("store i128", st("i128", "-2"), "ret i128 0xfffffffffffffffffffffffffffffffe"),
+        ("store f64", st("f64", "0.25"), "ret f64 0.25"),
+        ("store i256", st("i256", "-1"), "ret i256 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+    ])
+
+// A pointer survives an atomic store and load with its provenance, so the access through it is
+// defined, and an exchange of pointers does the same.
+@test
+atomic_a_pointer_keeps_its_provenance()
+    val text = s"    slot $$s : 8 align 8\n    slot $$t : 4 align 4\n    %s = addr $$s\n    %t = addr $$t\n    store i32 9, %t, align 4\n" +
+        "    store.atomic seq_cst %t, %s, align 8\n    %p = load.atomic seq_cst ptr, %s, align 8\n    %x = load i32, %p, align 4\n" +
+        "    %q = rmw.xchg relaxed %s, %t, align 8\n    %y = load i32, %q, align 4\n    %a = add.wrap %x, %y\n    ret %a"
+
+    assert_eq(run_main(" -> i32", text), "ret i32 18")
+
+// An integer load of a pointer's bytes exposes it, as `load` does, so `ptr.from_exposed` finds it.
+@test
+atomic_an_integer_load_of_a_pointer_exposes_it()
+    val text = s"    slot $$s : 8 align 8\n    slot $$t : 4 align 4\n    %s = addr $$s\n    %t = addr $$t\n    store i32 5, %t, align 4\n" +
+        "    store %t, %s, align 8\n    %i = load.atomic relaxed i64, %s, align 8\n    %p = ptr.from_exposed ptr, %i\n    %x = load i32, %p, align 4\n    ret %x"
+
+    assert_eq(run_main(" -> i32", text), "ret i32 5")
+
+@test
+atomic_each_integer_rmw_gives_the_old_value_and_stores_the_new()
+    check_all([
+        ("xchg", rmw("xchg", "i32", "3", "9"), "ret i32 3, i32 9"),
+        ("add", rmw("add", "i32", "3", "9"), "ret i32 3, i32 12"),
+        ("add wraps", rmw("add", "i8", "127", "1"), "ret i8 127, i8 -128"),
+        ("sub", rmw("sub", "i16", "3", "9"), "ret i16 3, i16 -6"),
+        ("and", rmw("and", "i64", "12", "10"), "ret i64 12, i64 8"),
+        ("or", rmw("or", "i64", "12", "10"), "ret i64 12, i64 14"),
+        ("xor", rmw("xor", "i64", "12", "10"), "ret i64 12, i64 6"),
+        ("nand", rmw("nand", "i8", "12", "10"), "ret i8 12, i8 -9"),
+        ("nand of ones", rmw("nand", "i32", "-1", "-1"), "ret i32 -1, i32 0"),
+        ("min.s", rmw("min.s", "i32", "1", "-1"), "ret i32 1, i32 -1"),
+        ("min.u", rmw("min.u", "i32", "1", "-1"), "ret i32 1, i32 1"),
+        ("max.s", rmw("max.s", "i32", "1", "-1"), "ret i32 1, i32 1"),
+        ("max.u", rmw("max.u", "i32", "1", "-1"), "ret i32 1, i32 -1"),
+        ("min.s at the minimum", rmw("min.s", "i64", "-9223372036854775808", "9223372036854775807"),
+            "ret i64 -9223372036854775808, i64 -9223372036854775808"),
+        ("max.u at the top", rmw("max.u", "i8", "-1", "0"), "ret i8 -1, i8 -1"),
+        ("add i128 carries", rmw("add", "i128", "0xffffffffffffffff", "1"), "ret i128 0xffffffffffffffff, i128 0x10000000000000000"),
+        ("sub i256 borrows", rmw("sub", "i256", "0", "1"),
+            "ret i256 0x0, i256 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+    ])
+
+@test
+atomic_each_float_rmw_computes_in_the_default_environment()
+    check_all([
+        ("fadd", rmw("fadd", "f64", "1.5", "2.25"), "ret f64 1.5, f64 3.75"),
+        ("fsub", rmw("fsub", "f32", "1.5", "2.25"), "ret f32 1.5, f32 -0.75"),
+        ("fadd rounds to even", rmw("fadd", "f32", "16777216.0", "1.0"), "ret f32 16777216, f32 16777216"),
+        ("fmin", rmw("fmin", "f64", "2.0", "-3.0"), "ret f64 2, f64 -3"),
+        ("fmax", rmw("fmax", "f64", "2.0", "-3.0"), "ret f64 2, f64 2"),
+        ("fmin orders -0 below +0", rmw("fmin", "f64", "0.0", "-0.0"), "ret f64 0, f64 -0"),
+        ("fmax orders +0 above -0", rmw("fmax", "f32", "-0.0", "0.0"), "ret f32 -0, f32 0"),
+        ("fmax of a NaN is NaN", rmw("fmax", "f64", "1.0", "0x7ff8000000000001"), "ret f64 1, f64 0x7ff8000000000000"),
+        ("xchg of a float", rmw("xchg", "f32", "1.0", "-2.0"), "ret f32 1, f32 -2"),
+    ])
+
+@test
+atomic_cmpxchg_stores_only_when_the_bits_match()
+    check_all([
+        ("equal", cas("i32", "5", "5", "7"), "ret i32 5, i1 1, i32 7"),
+        ("unequal", cas("i32", "5", "6", "7"), "ret i32 5, i1 0, i32 5"),
+        ("i8", cas("i8", "-1", "-1", "0"), "ret i8 -1, i1 1, i8 0"),
+        ("i128", cas("i128", "-1", "-1", "3"), "ret i128 0xffffffffffffffffffffffffffffffff, i1 1, i128 0x3"),
+        ("i128 high half differs", cas("i128", "0x10000000000000000", "0", "3"), "ret i128 0x10000000000000000, i1 0, i128 0x10000000000000000"),
+        ("-0.0 is not +0.0", cas("f64", "-0.0", "0.0", "1.0"), "ret f64 -0, i1 0, f64 -0"),
+        ("+0.0 is not -0.0", cas("f32", "0.0", "-0.0", "1.0"), "ret f32 0, i1 0, f32 0"),
+        ("a NaN matches its own bits", cas("f64", "0x7ff8000000000001", "0x7ff8000000000001", "1.0"),
+            "ret f64 0x7ff8000000000001, i1 1, f64 1"),
+        ("a NaN does not match another", cas("f64", "0x7ff8000000000001", "0x7ff8000000000002", "1.0"),
+            "ret f64 0x7ff8000000000001, i1 0, f64 0x7ff8000000000001"),
+    ])
+
+// A weak exchange never fails spuriously here; that is one of the outcomes it allows.
+@test
+atomic_a_weak_cmpxchg_succeeds_on_a_match()
+    val got = with("i64", "4", " -> (i64, i1)", "    %o, %k = cmpxchg.weak relaxed relaxed %s, i64 4, i64 8, align 16\n    ret %o, %k")
+
+    assert_eq(got, "ret i64 4, i1 1")
+
+// Pointers compare by address: one with the same address and other provenance still matches.
+@test
+atomic_cmpxchg_of_pointers_compares_addresses()
+    val text = s"    slot $$s : 8 align 8\n    %s = addr $$s\n    store ptr null, %s, align 8\n    %z = ptr.from_exposed ptr, i64 0\n" +
+        "    %o, %k = cmpxchg seq_cst seq_cst %s, %z, %s, align 8\n    ret %k"
+
+    assert_eq(run_main(" -> i1", text), "ret i1 1")
+
+// A poison side of the comparison is frozen: two poison sides are taken as equal, one as unequal,
+// and neither is undefined.
+@test
+atomic_cmpxchg_compares_poison_as_frozen()
+    val fresh = (e: string) -> run_main(" -> (i32, i1)", s"    slot $$s : 4 align 4\n    %s = addr $$s\n    %o, %k = cmpxchg relaxed relaxed %s, ${e}, i32 1, align 4\n    %x = load i32, %s, align 4\n    ret %x, %k")
+
+    check_all([
+        ("both poison", fresh("poison i32"), "ret i32 1, i1 1"),
+        ("memory poison", fresh("i32 0"), "ret poison i32, i1 0"),
+        ("expected poison", cas("i32", "0", "poison", "1"), "ret i32 0, i1 0, i32 0"),
+    ])
+
+@test
+atomic_poison_flows_through_an_rmw()
+    check_all([
+        ("poison operand", rmw("add", "i32", "1", "poison"), "ret i32 1, poison i32"),
+        ("poison xchg", rmw("xchg", "i32", "1", "poison"), "ret i32 1, poison i32"),
+        ("poison fadd", rmw("fadd", "f64", "1.0", "poison"), "ret f64 1, poison f64"),
+    ])
+
+@test
+atomic_fences_do_nothing_on_one_thread()
+    val text = "    fence seq_cst\n    fence acquire\n    fence.signal release\n    fence.signal acq_rel\n    ret i32 3"
+
+    assert_eq(run_main(" -> i32", text), "ret i32 3")
+
+@test
+atomic_pairs_are_one_access_of_two_halves()
+    val body = s"    store i64 1, %s, align 16\n    %t = ptr.add %s, i64 8\n    store i64 2, %t, align 8\n" +
+        "    %a, %b = load.atomic.pair seq_cst i64, %s, align 16\n    store.atomic.pair release %b, %a, %s, align 16\n" +
+        "    %c, %d = load.atomic.pair relaxed i64, %s, align 16\n    ret %a, %b, %c, %d"
+
+    assert_eq(with("i64", "0", " -> (i64, i64, i64, i64)", body), "ret i64 1, i64 2, i64 2, i64 1")
+
+@test
+atomic_cmpxchg_pair_needs_both_halves_to_match()
+    val pair = (elo: string, ehi: string) -> with("i128", "0x20000000000000001", " -> (i64, i64, i1, i128)",
+        s"    %a, %b, %k = cmpxchg.pair acq_rel acquire %s, i64 ${elo}, i64 ${ehi}, i64 7, i64 8, align 16\n    %x = load i128, %s, align 16\n    ret %a, %b, %k, %x")
+
+    check_all([
+        ("both", pair("1", "2"), "ret i64 1, i64 2, i1 1, i128 0x80000000000000007"),
+        ("low differs", pair("0", "2"), "ret i64 1, i64 2, i1 0, i128 0x20000000000000001"),
+        ("high differs", pair("1", "0"), "ret i64 1, i64 2, i1 0, i128 0x20000000000000001"),
+    ])
+
+@test
+atomic_a_pair_of_narrow_halves_is_read_in_place()
+    val got = with("i16", "0x0201", " -> (i8, i8)", "    %a, %b = load.atomic.pair relaxed i8, %s, align 2\n    ret %a, %b")
+
+    assert_eq(got, "ret i8 1, i8 2")
+
+// -- undefined behaviour --------------------------------------------------------------------------
+
+@test
+atomic_a_misaligned_access_is_undefined()
+    val at = (op: string) -> s"UB 2 (misaligned access) at nowhere in @main: ${op}: the address 0x10034 ($$s in @main + 4) is not a multiple of 8"
+    val body = (line: string) -> run_main("", s"    slot $$s : 16 align 16\n    %b = addr $$s\n    %s = ptr.add %b, i64 4\n    ${line}\n    ret")
+
+    check_all([
+        ("load", body("%x = load.atomic relaxed i64, %s, align 8"), at("load.atomic")),
+        ("store", body("store.atomic relaxed i64 1, %s, align 8"), at("store.atomic")),
+        ("rmw", body("%x = rmw.add.volatile relaxed %s, i64 1, align 8"), at("rmw.add.volatile")),
+        ("cmpxchg", body("%x, %k = cmpxchg.weak relaxed relaxed %s, i64 1, i64 2, align 8"), at("cmpxchg.weak")),
+        ("load pair", body("%x, %y = load.atomic.pair relaxed i32, %s, align 8"), at("load.atomic.pair")),
+        ("store pair", body("store.atomic.pair relaxed i32 1, i32 2, %s, align 8"), at("store.atomic.pair")),
+        ("cmpxchg pair", body("%x, %y, %k = cmpxchg.pair relaxed relaxed %s, i32 1, i32 2, i32 3, i32 4, align 8"), at("cmpxchg.pair")),
+    ])
+
+// A read-modify-write and a `cmpxchg` write even when nothing changes, so a constant global refuses
+// both, a failing exchange too; an atomic load of it is fine.
+@test
+atomic_a_constant_global_refuses_every_atomic_write()
+    val prog = (line: string, rs: string) -> run(s"emit 1\nglobal @g : i32 = i32 5, align 4, constant\nfunc @main()${rs} {\n    ${line}\n}\n")
+    val ub = (op: string) -> s"UB 1 (out-of-provenance or dead access) at nowhere in @main: ${op}: @g is constant"
+
+    check_all([
+        ("load", prog("%x = load.atomic seq_cst i32, @g, align 4\n    ret %x", " -> i32"), "ret i32 5"),
+        ("rmw", prog("%x = rmw.or relaxed @g, i32 0, align 4\n    ret", ""), ub("rmw.or")),
+        ("failing cmpxchg", prog("%x, %k = cmpxchg relaxed relaxed @g, i32 6, i32 7, align 4\n    ret", ""), ub("cmpxchg")),
+        ("store", prog("store.atomic relaxed i32 1, @g, align 4\n    ret", ""), ub("store.atomic")),
+        ("cmpxchg pair", prog("%x, %y, %k = cmpxchg.pair relaxed relaxed @g, i16 1, i16 2, i16 3, i16 4, align 4\n    ret", ""), ub("cmpxchg.pair")),
+    ])
+
+@test
+atomic_an_access_past_its_allocation_is_undefined()
+    val body = (line: string) -> run_main("", s"    slot $$s : 8 align 16\n    %s = addr $$s\n    ${line}\n    ret")
+    val ub = (op: string, n: u32) -> s"UB 1 (out-of-provenance or dead access) at nowhere in @main: ${op}: ${n} bytes at offset 0 leave $$s in @main, which has 8"
+
+    check_all([
+        ("load pair", body("%x, %y = load.atomic.pair relaxed i64, %s, align 16"), ub("load.atomic.pair", 16)),
+        ("store", body("store.atomic relaxed i128 1, %s, align 16"), ub("store.atomic", 16)),
+        ("rmw", body("%x = rmw.xchg relaxed %s, i128 1, align 16"), ub("rmw.xchg", 16)),
+        ("null", run_main("", "    %x = load.atomic relaxed i32, ptr null, align 4\n    ret"),
+            "UB 1 (out-of-provenance or dead access) at nowhere in @main: load.atomic: the pointer is null"),
+    ])
+
+// -- the generic __atomic_* functions ------------------------------------------------------------
+
+// `@main` declaring the generic functions, with two 32-byte objects `$a` (holding 1 in its first
+// byte) and `$b` (holding 2), and a 32-byte buffer `$r`; `body` follows.
+private generic(body: string, results: string) -> string =
+    run(s"emit 1\ndecl @__atomic_load(i64, ptr, ptr, i32)\ndecl @__atomic_store(i64, ptr, ptr, i32)\n" +
+        "decl @__atomic_exchange(i64, ptr, ptr, ptr, i32)\ndecl @__atomic_compare_exchange(i64, ptr, ptr, ptr, i32, i32) -> i1\n" +
+        s"func @main()${results} {\n    slot $$a : 32 align 16\n    slot $$b : 32 align 16\n    slot $$r : 32 align 16\n    slot $$p : 4 align 4\n    slot $$q : 4 align 4\n" +
+        "    %a = addr $a\n    %b = addr $b\n    %r = addr $r\n    fill %a, i8 1, i64 32, align 16\n    fill %b, i8 2, i64 32, align 16\n" +
+        s"    fill %r, i8 0, i64 32, align 16\n${body}\n}\n")
+
+@test
+atomic_the_generic_functions_move_whole_objects()
+    val tail = "\n    %x = load i256, %a, align 16\n    %y = load i256, %r, align 16\n    ret %x, %y"
+    val ones = "0x101010101010101010101010101010101010101010101010101010101010101"
+    val twos = "0x202020202020202020202020202020202020202020202020202020202020202"
+
+    check_all([
+        ("load", generic("    call @__atomic_load(i64 32, %a, %r, i32 5)" + tail, " -> (i256, i256)"), s"ret i256 ${ones}, i256 ${ones}"),
+        ("store", generic("    call @__atomic_store(i64 32, %a, %b, i32 3)" + tail, " -> (i256, i256)"), s"ret i256 ${twos}, i256 0x0"),
+        ("exchange", generic("    call @__atomic_exchange(i64 32, %a, %b, %r, i32 4)" + tail, " -> (i256, i256)"), s"ret i256 ${twos}, i256 ${ones}"),
+    ])
+
+@test
+atomic_the_generic_compare_exchange_stores_or_reports_the_old_bytes()
+    val tail = "\n    %x = load i256, %a, align 16\n    %y = load i256, %b, align 16\n    ret %k, %x, %y"
+    val ones = "0x101010101010101010101010101010101010101010101010101010101010101"
+    val twos = "0x202020202020202020202020202020202020202020202020202020202020202"
+    val same = "    copy %r, %a, i64 32, align 16\n    %k = call @__atomic_compare_exchange(i64 32, %a, %r, %b, i32 5, i32 5)"
+    val other = "    %k = call @__atomic_compare_exchange(i64 32, %a, %b, %r, i32 5, i32 2)"
+
+    check_all([
+        ("equal", generic(same + tail, " -> (i1, i256, i256)"), s"ret i1 1, i256 ${twos}, i256 ${twos}"),
+        ("unequal", generic(other + tail, " -> (i1, i256, i256)"), s"ret i1 0, i256 ${ones}, i256 ${ones}"),
+    ])
+
+// Poison bytes compare as `cmpxchg` compares: equal only to poison bytes.
+@test
+atomic_the_generic_compare_exchange_freezes_poison_bytes()
+    val prog = (prep: string) -> generic(s"    %p = addr $$p\n    %q = addr $$q\n${prep}" +
+        "    %k = call @__atomic_compare_exchange(i64 4, %p, %q, %a, i32 0, i32 0)\n    ret %k", " -> i1")
+
+    check_all([
+        ("both poison", prog(""), "ret i1 1"),
+        ("one poison", prog("    store i32 0, %q, align 4\n"), "ret i1 0"),
+        ("both defined", prog("    store i32 0, %q, align 4\n    store i32 0, %p, align 4\n"), "ret i1 1"),
+    ])
+
+@test
+atomic_the_generic_functions_take_only_c_s_orders()
+    check_all([
+        ("load", generic("    call @__atomic_load(i64 32, %a, %r, i32 6)\n    ret", ""),
+            "UB 7 (a broken promise) at nowhere in @main: call: @__atomic_load's ordering 6 is not one of C's memory orders"),
+        ("compare_exchange failure", generic("    %k = call @__atomic_compare_exchange(i64 32, %a, %r, %b, i32 5, i32 9)\n    ret", ""),
+            "UB 7 (a broken promise) at nowhere in @main: call: @__atomic_compare_exchange's ordering 9 is not one of C's memory orders"),
+        ("store at 5", generic("    call @__atomic_store(i64 32, %a, %r, i32 5)\n    ret", ""), "ret"),
+    ])
+
+@test
+atomic_the_generic_functions_check_their_bytes_and_signature()
+    check_all([
+        ("too long", generic("    call @__atomic_load(i64 33, %a, %r, i32 0)\n    ret", ""),
+            "UB 1 (out-of-provenance or dead access) at nowhere in @main: call: @__atomic_load's source: 33 bytes at offset 0 leave $a in @main, which has 32"),
+        ("wrong signature", run("emit 1\ndecl @__atomic_load(i32, ptr, ptr, i32)\nfunc @main() {\n    call @__atomic_load(i32 0, ptr null, ptr null, i32 0)\n    ret\n}\n"),
+            "UB 6 (a call that does not match its callee) at nowhere in @main: call: @__atomic_load is declared (i32, ptr, ptr, i32), but the host's is (i64, ptr, ptr, i32)"),
+    ])
