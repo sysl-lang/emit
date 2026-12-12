@@ -1,0 +1,99 @@
+module sh.sysl.emit.opt
+@tests
+
+import sysl.text.{replace_all}
+import sh.sysl.emit.ir.*
+
+// Atomics in the optimiser (`docs/ir.md § Atomics and the memory model`): every atomic operation and
+// fence has `sync`, so each is on the effect skeleton, is never merged with a twin or removed, and makes
+// a new version of memory, so no load is merged or forwarded across one; promotion keeps any slot an
+// atomic touches in memory. None of this needs code of its own: it follows from the descriptors.
+
+private fn(body: string) -> string = "emit 1\n\nfunc @main(%p: ptr, %q: ptr, %a: i8) -> i8 {\n" + body + "}\n"
+
+// `@main` with `text` as its body, after a session: its lines joined by `; `.
+private body(text: string) -> string =
+    replace_all(replace_all(replace_all(replace_all(rewritten(fn(text)), "emit 1\n\nfunc @main(%p: ptr, %q: ptr, %a: i8) -> i8 {\n", ""), "\n", "; "), "  ", ""), "; }; ", "")
+
+private val SUM = "%z = add.wrap %x, %y\nret %z\n"
+
+@test
+atomic_two_relaxed_loads_are_two_loads()
+    val text = "%x = load.atomic relaxed i8, %p, align 1\n%y = load.atomic relaxed i8, %p, align 1\n" + SUM
+
+    assert_eq(body(text), "%x = load.atomic relaxed i8, %p, align 1; %y = load.atomic relaxed i8, %p, align 1; %z = add.wrap %x, %y; ret %z")
+
+    val sc = "%x = load.atomic seq_cst i8, %p, align 1\n%y = load.atomic seq_cst i8, %p, align 1\n" + SUM
+
+    assert_eq(body(sc), "%x = load.atomic seq_cst i8, %p, align 1; %y = load.atomic seq_cst i8, %p, align 1; %z = add.wrap %x, %y; ret %z")
+
+// An atomic load whose value nothing uses is kept: removing one is allowed only where its address is
+// known valid, which this optimiser does not prove.
+@test
+atomic_an_unused_atomic_is_kept()
+    assert_eq(body("%x = load.atomic relaxed i8, %p, align 1\nret %a\n"), "%x = load.atomic relaxed i8, %p, align 1; ret %a")
+    assert_eq(body("%x = rmw.add relaxed %p, %a, align 1\nret %a\n"), "%x = rmw.add relaxed %p, %a, align 1; ret %a")
+    assert_eq(body("%x, %k = cmpxchg relaxed relaxed %p, %a, %a, align 1\nret %a\n"), "%x, %k = cmpxchg relaxed relaxed %p, %a, %a, align 1; ret %a")
+    assert_eq(body("fence.signal acquire\nret %a\n"), "fence.signal acquire; ret %a")
+
+// A plain load is not the value of an atomic load before it, nor an atomic load that of a plain one.
+@test
+atomic_a_plain_load_and_an_atomic_one_are_never_merged()
+    assert_eq(body("%x = load i8, %p, align 1\n%y = load.atomic relaxed i8, %p, align 1\n" + SUM),
+        "%x = load i8, %p, align 1; %y = load.atomic relaxed i8, %p, align 1; %z = add.wrap %x, %y; ret %z")
+    assert_eq(body("%x = load.atomic acquire i8, %p, align 1\n%y = load i8, %p, align 1\n" + SUM),
+        "%x = load.atomic acquire i8, %p, align 1; %y = load i8, %p, align 1; %z = add.wrap %y, %x; ret %z")
+
+// Nothing moves across a fence: a load after it is not one before it, and a store before it is not
+// forwarded to a load after it, whatever the fence's ordering, a signal fence included.
+@test
+atomic_nothing_is_merged_or_forwarded_across_a_fence()
+    for f in ["fence acquire", "fence release", "fence acq_rel", "fence seq_cst", "fence.signal seq_cst", "fence.signal acquire"]
+        val loads = s"%x = load i8, %p, align 1\n${f}\n%y = load i8, %p, align 1\n" + SUM
+
+        assert_eq(body(loads), s"%x = load i8, %p, align 1; ${f}; %y = load i8, %p, align 1; %z = add.wrap %x, %y; ret %z")
+
+        val stored = s"store %a, %p, align 1\n${f}\n%x = load i8, %p, align 1\nret %x\n"
+
+        assert_eq(body(stored), s"store %a, %p, align 1; ${f}; %x = load i8, %p, align 1; ret %x")
+
+// An atomic of another address still synchronises, so it orders the plain accesses around it.
+@test
+atomic_an_atomic_of_another_address_keeps_loads_apart()
+    for line in ["%r = rmw.add relaxed %q, %a, align 1", "store.atomic relaxed %a, %q, align 1", "%r = load.atomic acquire i8, %q, align 1",
+            "%r, %k = cmpxchg relaxed relaxed %q, %a, %a, align 1"]
+        val text = s"%x = load i8, %p, align 1\n${line}\n%y = load i8, %p, align 1\n" + SUM
+
+        assert_eq(body(text), s"%x = load i8, %p, align 1; ${line}; %y = load i8, %p, align 1; %z = add.wrap %x, %y; ret %z")
+
+// An atomic store is no plain store to forward to a plain load after it.
+@test
+atomic_an_atomic_store_is_not_forwarded()
+    assert_eq(body("store.atomic release %a, %p, align 1\n%x = load i8, %p, align 1\nret %x\n"),
+        "store.atomic release %a, %p, align 1; %x = load i8, %p, align 1; ret %x")
+    assert_eq(body("store %a, %p, align 1\n%x = load.atomic relaxed i8, %p, align 1\nret %x\n"),
+        "store %a, %p, align 1; %x = load.atomic relaxed i8, %p, align 1; ret %x")
+
+// Pure arithmetic on an atomic's result still folds; the atomic itself stays.
+@test
+atomic_pure_work_around_an_atomic_still_folds()
+    assert_eq(body("%x = rmw.xchg seq_cst %p, %a, align 1\n%y = add.wrap %x, i8 0\nret %y\n"), "%x = rmw.xchg seq_cst %p, %a, align 1; ret %x")
+
+// The optimised program gives what the written one does.
+@test
+atomic_the_optimised_program_gives_what_the_written_one_does()
+    val text = "emit 1\n\nfunc @main(%n: i32) -> i32 {\nslot $s : 4 align 4\n%p = addr $s\nstore.atomic relaxed %n, %p, align 4\n" +
+        "%a = load.atomic acquire i32, %p, align 4\nfence seq_cst\n%b = load.atomic acquire i32, %p, align 4\n%o = rmw.add acq_rel %p, %a, align 4\n" +
+        "%c, %k = cmpxchg seq_cst relaxed %p, %b, i32 1, align 4\n%d = load i32, %p, align 4\n%e = add.wrap %d, %o\nret %e\n}\n"
+
+    assert_eq(agree(text, [[0], [1], [5], [-3]]), "ret i32 1\nret i32 3\nret i32 15\nret i32 -9")
+
+// Promotion keeps in memory every slot an atomic touches, as it does a volatile access's.
+@test
+atomic_promote_keeps_a_slot_an_atomic_touches()
+    val kept = (body: string) -> s"emit 1\n\nfunc @main(%a: i32) -> i32 {\n    slot $$x : 4 align 4\n\n    %p = addr $$x\n${body}}\n"
+
+    assert(untouched(kept("    store %a, %p, align 4\n    %v = load.atomic relaxed i32, %p, align 4\n    ret %v\n")))
+    assert(untouched(kept("    store.atomic relaxed %a, %p, align 4\n    %v = load i32, %p, align 4\n    ret %v\n")))
+    assert(untouched(kept("    store %a, %p, align 4\n    %v = rmw.add relaxed %p, %a, align 4\n    ret %v\n")))
+    assert(untouched(kept("    store %a, %p, align 4\n    %v, %k = cmpxchg relaxed relaxed %p, %a, %a, align 4\n    ret %v\n")))

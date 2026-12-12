@@ -4742,3 +4742,152 @@ exceptions its operators raise (cmit's operations are `ignore`, D381, and Annex 
 the conversions, the operator tables, the infinities of `*` and `/` — it does without the macro.
 **Revisit when:** Annex F is claimed for EMIT's float lowering and libSystem's complex functions
 are audited against §G.6.
+
+## D480. An atomic moves a power-of-two number of whole bytes; odd widths are refused, not rounded
+*2026-12-12 · `ir.md` § Atomics and the memory model · Decided (Claude, 2026-12-12, D480)*
+
+**Question:** "Its size is a power of two" — of what, for `i1`, `i12`, `i24` or `i100`, whose store
+size is ⌈N/8⌉ bytes and whose top byte has bits above the width?
+**Decision:** an atomic access moves an integer of 8·2ᵏ bits, any float, or a pointer; the
+verifier refuses every other integer width (`an atomic access moves a power-of-two number of whole
+bytes, and `i24` is not one`). Its alignment is at least the bytes it moves. A front end with a
+`_BitInt(24)` atomic uses the integer of its container, as clang lays `_Atomic _BitInt(24)` out in
+four bytes.
+**Alternatives:** *Round up when the alignment allows* (`i24` at `align 4` as a 4-byte access) —
+the fourth byte may belong to a neighbour, so a store or a read-modify-write would race with it, and
+a carry out of bit 23 would land in it. *Store size with masking* (`i12` in two bytes, `ldaddh`
+fixed by a loop) — a `cmpxchg` loop where the target has one instruction, for a width no front end
+asks for.
+**Why:** an atomic is an object of the size the hardware moves at once; every width that is one is
+expressible, and the front end already knows the container. LLVM's rule is the same, and is right
+for the same reason.
+
+## D481. A failure ordering may be stronger than the success ordering
+*2026-12-12 · `ir.md` § Atomics and the memory model · Decided (Claude, 2026-12-12, D481) · changes D17's rule*
+
+**Question:** the spec said `cmpxchg`'s `O_fail` is "no stronger than `O_ok`". Keep the rule?
+**Decision:** no. `O_fail` may be any ordering a load may have (`relaxed`, `acquire`, `seq_cst`);
+it is still never `release` or `acq_rel` (`its failure ordering may not be `release`: a failed
+exchange only loads`). A target takes the instruction for the two together: AArch64's `cas`
+acquires when either ordering does and releases when the success ordering does.
+**Alternatives:** *C17's rule* — a constraint on the source language that an IR need not repeat:
+C++17 dropped it (P0418R2), and a C++ front end would have to strengthen `O_ok` itself.
+**Why:** the rule bought nothing an implementation needs: every target makes the combination, and
+refusing it only moves the strengthening into each front end.
+
+## D482. Mixed-size atomics race only when unordered; one thread cannot race
+*2026-12-12 · `ir.md` § Atomics and the memory model, `interpreter.md` § Threads · Decided (Claude, 2026-12-12, D482)*
+
+**Question:** the spec called every mix of atomic sizes on overlapping bytes undefined. Should the
+interpreter report one in a program of one thread?
+**Decision:** a mix of sizes is undefined only as a data race is: when happens-before does not order
+the two accesses. The interpreter runs one thread, so it never reports one, and detection waits for
+its threads, with the vector clocks D50's checker shares.
+**Alternatives:** *Always undefined, detected by recording each byte's atomic size* — rejects
+memory reused at another size (a heap block freed and taken again, a union written through one
+member and then another) where sequencing orders everything.
+**Why:** RC11 does not model mixed sizes, which is the reason to forbid them racing; it says nothing
+against accesses one thread sequences.
+
+## D483. `cmpxchg` compares poison as a frozen value
+*2026-12-12 · `ir.md` § Atomics and the memory model, `interpreter.md` · Decided (Claude, 2026-12-12, D483)*
+
+**Question:** what does `cmpxchg` do when the expected value, or the memory it reads, is poison?
+**Decision:** the comparison is of frozen values: either answer is allowed. The interpreter takes
+two poison sides as equal and one as unequal; the generic `__atomic_compare_exchange` it hosts
+compares byte by byte the same way. Neither is undefined behaviour.
+**Alternatives:** *Undefined, as a decision on poison* — a loop of `cmpxchg` reads the old value and
+compares it with the memory it came from, so an uninitialised object would make the loop undefined
+where the `rmw` it replaces is defined; legalisation could no longer refine. *A poison flag* — the
+loop's branch would decide on it.
+**Why:** the instruction compares whatever bits are there, which is what a frozen value models.
+
+## D484. Legalisation writes an atomic over its bits in one of four shapes, and loops what has no instruction
+*2026-12-12 · `ir.md` § Atomics and the memory model, `aarch64.md` § Atomics · Decided (Claude, 2026-12-12, D484)*
+
+**Question:** how does legalisation lower atomics whose type the target does not hold as it is, and
+read-modify-writes it has no instruction for?
+**Decision:** a float atomic is written over the integer of its bits (`bitcast` across), which keeps
+`cmpxchg`'s bitwise comparison exact. The integer, or a pointer, takes the table's shape: a register
+as it is; a byte or half at its own width, its operands cut from their registers and its old value
+extended (the shape `ldaddb` and `casb` select); two limbs as the IR's `.pair` forms; or, wider than
+the table's `atomic_bytes`, the generic `__atomic_*` functions (D486). An `rmw` the table's `rmw_ops`
+lacks — `nand`, the float ones, any on a pair, any but `xchg` on a call — is a `loop` of weak
+`cmpxchg` starting from a `relaxed` load, failing as the ordering's load half (`failure_of`). A
+volatile atomic that would become a loop or a call is refused, as a volatile access needing two is.
+The `.pair` forms are IR operations a front end may write too; legalisation keeps those whose halves
+are limbs and refuses the rest.
+**Alternatives:** *A separate atomic-expansion pass before legalisation* (LLVM's `AtomicExpand`) —
+a second whole-function rewriter for what four helpers inside legalisation do, and it would need its
+own copy of the limb arithmetic. *Calls to `__atomic_*_16`* — libSystem's are lock-free and would
+interoperate, but a call for what LSE2 does in one instruction.
+**Why:** one pass owns every type decision, and the shapes come from the table, so a second target
+is a second table (a toy table with 32-bit limbs and no `rmw` instructions is tested).
+
+## D485. AArch64's atomics: clang's mapping, with a leading barrier on a `seq_cst` pair load
+*2026-12-12 · `aarch64.md` § Atomics · Decided (Claude, 2026-12-12, D485)*
+
+**Question:** which instructions does each atomic and ordering select on the M1 baseline?
+**Decision:** a `relaxed` load or store is `ldr`/`str`; `acquire` loads by `ldapr`, `seq_cst` by
+`ldar`; a releasing store is `stlr`; an `rmw` is one LSE instruction with `a` for an acquiring and
+`l` for a releasing ordering, `sub` the `ldadd` of the negation and `and` the `ldclr` of the
+complement; `cmpxchg` is `cas` (acquiring if either ordering is) and then `cmp`/`cset`, a byte's or
+half's expected value masked first. Sixteen bytes are LSE2's `ldp`/`stp`: `acquire` adds `dmb
+ishld` after the load, `seq_cst` also `dmb ish` before it; a releasing store has `dmb ish` before,
+`seq_cst` one after too; `cmpxchg.pair` is `casp` with its pairs fixed in `x0`–`x3`. A fence is `dmb
+ishld` for `acquire`, `dmb ish` otherwise; `fence.signal` is nothing. Every word is checked against
+`clang -c -arch arm64`.
+**Alternatives:** *clang's `seq_cst` 16-byte load, `ldp; dmb ish`* — an earlier `seq_cst` store by
+`stlr` orders only with a later `ldar`, so the `ldp` may pass it, which breaks store-buffering's
+`seq_cst` guarantee; one barrier on a rare operation closes it. *`ldxp`/`stxp` loops* — not needed
+with LSE2 and LSE. *Allocator support for even-odd pairs* — fixed registers already exist (D133).
+**Why:** clang's mapping is the published RC11-to-Armv8 one, so code from both compilers on the
+same object agrees; the one departure only adds ordering.
+
+## D486. The generic `__atomic_*` calls: frame buffers, C's orders, an `i1` answer; no sized calls on Darwin
+*2026-12-12 · `aarch64.md` § Atomics, `interpreter.md` § Calls out of the module · Decided (Claude, 2026-12-12, D486)*
+
+**Question:** how does a wide atomic call libSystem, and which of the ABI's functions does it use?
+**Decision:** `__atomic_load(size_t n, ptr obj, ptr ret, i32 order)`, `__atomic_store`,
+`__atomic_exchange(n, obj, val, ret, order)` and `__atomic_compare_exchange(n, obj, expected,
+desired, success, failure) -> i1`, declared when the module has none and refused when it declares
+one otherwise. Their buffers are frame slots, the value in limbs; orders are C's numbers (0, 2, 3, 4,
+5). A read-modify-write other than `xchg` is a loop over the compare-exchange. The interpreter hosts
+the four, each one indivisible step, refusing an order outside 0–5 as a broken promise. The sized
+functions (`__atomic_load_16`) are not used: every width up to sixteen bytes is inline on this
+target, so none can arise.
+**Alternatives:** *`bool` as `i8`* — legalisation would promote it to `i32` and the host signature
+would no longer match; C's `bool` is 0 or 1, all an `i1` reads. *A private lock table* — refused by
+D71.
+**Why:** the same lock as clang's code, through the platform's own functions, with nothing EMIT
+invents.
+
+## D487. An atomic is pinned by its `sync`; the optimiser needs no rule of its own
+*2026-12-12 · `ir.md` § Effects, `optimizer.md` · Decided (Claude, 2026-12-12, D487)*
+
+**Question:** what must the e-graph and promotion do for atomics?
+**Decision:** nothing new. Every atomic and fence has `sync`, so each is on the effect skeleton, is
+no pure node, is no pinned load's twin, and makes a new version of memory: no load is merged with
+an atomic, forwarded from an atomic store, or merged or forwarded across one or a fence. A reading
+atomic also `exposes` as a load does, dropped where it reads pointers. An unused `relaxed` load is
+kept: removing one needs its address proved valid, which nothing proves yet. Promotion keeps every
+slot an atomic touches. Selection's atomics are `sync` at the MIR level too.
+**Alternatives:** *A `kind` check in the graph* — a second encoding of what the descriptor already
+says (`design.md § What EMIT takes from MLIR`).
+**Why:** the effect system was built so that a new operation's descriptor is all a pass reads.
+
+## D488. `casp` counts as a call for allocation, and generic-call buffers are aligned to a limb
+*2026-12-12 · `aarch64.md` § Atomics · Decided (Claude, 2026-12-12, D488)*
+
+**Question:** `casp` needs its pairs in even-odd registers, fixed at `x0`–`x3`; the allocator refuses
+an operation that fixes a register a value living across it occupies (`x0 is fixed by an operation,
+and a value that outlives it is held there`). And a generic call's buffer took the object's alignment,
+which above 16 the frame pass refuses.
+**Decision:** the target's `is_call` answers yes for `casp`, so nothing lives across one in a register
+a call destroys, and its fixed registers are always free. The buffers of the generic calls are frame
+slots aligned to a limb: the functions take any alignment.
+**Alternatives:** *Evicting a live-through value from a fixed register* — the allocator's own work
+(D140 lists what it does not do yet), not this item's. *`ldaxp`/`stlxp` loops* — no fixed registers,
+but a loop where LSE has one instruction.
+**Revisit when:** the allocator moves live-through values out of fixed registers; then `casp` is no
+call, and a function using it may be a leaf again.

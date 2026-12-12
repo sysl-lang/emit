@@ -1,0 +1,451 @@
+module sh.sysl.emit.legal
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// Atomics (`docs/ir.md § Atomics and the memory model`, `docs/mir.md § Legalisation`). Every atomic
+// is written over the integer of its bits: a float crosses by `bitcast`, which keeps `cmpxchg`'s
+// bitwise comparison exact. The integer then takes one of four shapes, by the table: a register as it
+// is; a byte or half at its own width, its operands cut from their registers and its old value
+// extended into one; two limbs as one access, the `.pair` forms; or, wider than the target's
+// lock-free atomics, the generic `__atomic_*` functions of the platform's library (D71), so that C
+// code touching the same object takes the same lock. A read-modify-write the target has no
+// instruction for is a loop of `cmpxchg` (D483). A volatile access must stay one access, so a
+// volatile atomic that would become a loop or a call is refused.
+
+// How the target makes an atomic of one integer or pointer type.
+enum Shape derives Eq
+    // A pointer, or an integer a register holds as it is: the operation as it is.
+    ShWhole
+    // An integer narrower than its register, `bits` wide: the operation at that width.
+    ShNarrow(bits: u32)
+    // Two limbs: the `.pair` forms.
+    ShPair
+    // Wider than the target's lock-free atomics: the generic functions, on `bytes` bytes.
+    ShCall(bytes: u32)
+
+// C's number for ordering `o` (`memory_order_relaxed` is 0, `consume` 1, `seq_cst` 5), as the
+// `__atomic_*` functions take it.
+c_order(o: Ordering) -> i64 = o match
+    OrRelaxed -> 0
+    OrAcquire -> 2
+    OrRelease -> 3
+    OrAcqRel -> 4
+    OrSeqCst -> 5
+
+// The float operation a float `rmw` computes.
+private fbin_of(k: RmwOp) -> FBin = k match
+    RwFSub -> FbSub
+    RwFMin -> FbMin
+    RwFMax -> FbMax
+    _ -> FbAdd
+
+impl Legaliser
+    // -- shapes -----------------------------------------------------------------------------------
+
+    // The shape an atomic of integer or pointer type `t` takes.
+    atomic_shape(*self, t: TypeId) -> Shape = self.m.type_at(t) match
+        TInt(n) ->
+            if n / 8 > self.t.atomic_bytes then ShCall(n / 8)
+            else self.hold(t) match
+                HLegal -> ShWhole
+                HExpand(2) -> ShPair
+                HExpand(_) -> ShCall(n / 8)
+                _ -> ShNarrow(n)
+        _ -> ShWhole
+
+    // The integer an atomic of type `t` is written over, and the float it stands for, if any.
+    as_int(*self, t: TypeId) -> (TypeId, Option[TypeId]) = self.m.type_at(t) match
+        TFloat(f) -> (self.m.int(float_bits(f)), Some(t))
+        _ -> (t, None)
+
+    // Legal values `vs` of float type `ft`, if any, as the integer `it` of their bits.
+    to_int(*self, vs: Buf[ValueId], it: TypeId, ft: Option[TypeId]) -> Buf[ValueId]
+        if ft.is_none() then return vs
+
+        var out: Buf[ValueId] = buf()
+
+        out.push(self.b.bitcast(it, vs[0]))
+        out
+
+    // Integer values `vs` back as the float `ft` they stand for, if any.
+    from_int(*self, vs: Buf[ValueId], ft: Option[TypeId]) -> Buf[ValueId] = ft match
+        Some(f) ->
+            var out: Buf[ValueId] = buf()
+
+            out.push(self.b.bitcast(f, vs[0]))
+            out
+        None -> vs
+
+    // The old value of a narrow atomic, `x`, extended into its register.
+    widened(*self, t: TypeId, x: ValueId) -> ValueId = self.widen(false, x, self.reg_of(self.hold(t)))
+
+    // -- the generic functions --------------------------------------------------------------------
+
+    // The generic `__atomic_*` function `name` of parameters `ps` and results `rs`, declared when the
+    // module has none, refused when the module declares it otherwise.
+    atomic_fn(*self, name: string, ps: Buf[TypeId], rs: Buf[TypeId]) -> Result[FuncId, string]
+        val s = self.m.sig(ps.view(), rs.view(), false, CvC)
+
+        for x in 0..<self.m.funcs.len()
+            if self.m.funcs[x].name == name
+                val has = if x < self.sigs.len() then self.sigs[x] else self.m.funcs[x].sig
+
+                if has != s then return Err(s"@${name} is declared ${sig_text(self.m, has)}, and the runtime's is ${sig_text(self.m, s)}")
+
+                return Ok(FuncId(u32(x)))
+
+        Ok(self.m.func(name, s, LkExport))
+
+    // A call of generic function `name` on `bytes` bytes at `p`, with the buffers `bufs` and the
+    // orderings `os`; its `i1`, for one that answers.
+    generic(*self, name: string, bytes: u32, p: ValueId, bufs: []const ValueId, os: []const Ordering) -> Result[Option[ValueId], string]
+        var ps: Buf[TypeId] = buf()
+        var args: Buf[ValueId] = buf()
+        var rs: Buf[TypeId] = buf()
+
+        ps.push(self.m.int(self.m.ptr_bits))
+        args.push(self.int(self.m.ptr_bits, i64(bytes)))
+        ps.push(self.m.ptr())
+        args.push(p)
+
+        for x in bufs
+            ps.push(self.m.ptr())
+            args.push(x)
+
+        for o in os
+            ps.push(self.m.int(32))
+            args.push(self.int(32, c_order(o)))
+
+        if name == "__atomic_compare_exchange" then rs.push(self.m.bool_type())
+
+        val f = self.atomic_fn(name, ps, rs)?
+        val j = self.b.call(f, args.view())
+
+        Ok(if rs.is_empty() then None else Some(self.b.result(j, 0)))
+    end generic
+
+    // The address of a new slot of `bytes` bytes, a buffer for a generic call. The generic functions
+    // take any alignment, so the buffer is aligned to a limb, never beyond the stack's own (`align` is
+    // the object's, which may be more).
+    scratch(*self, bytes: u32, align: u32) -> ValueId = self.b.addr(self.b.f.slot("atomic", u64(bytes), self.t.limb() / 8))
+
+    // The limbs of the `bytes` bytes of buffer `r`.
+    limbs_at(*self, r: ValueId, bytes: u32, align: u32) -> Buf[ValueId]
+        val l = self.t.limb()
+        var out: Buf[ValueId] = buf()
+
+        for j in 0..<bytes * 8 / l
+            val off = u64(j * l / 8)
+
+            out.push(self.b.load(self.ty(l), self.offset(r, off), l / 8, false))
+
+        out
+
+    // A new buffer of `bytes` bytes holding limbs `vs`.
+    buffer_of(*self, vs: Buf[ValueId], bytes: u32, align: u32) -> ValueId
+        val r = self.scratch(bytes, align)
+        val l = self.t.limb()
+
+        for j in 0..<vs.len()
+            val off = u64(j) * u64(l / 8)
+
+            self.b.store(vs[j], self.offset(r, off), l / 8, false)
+
+        r
+
+    // Why a volatile atomic of type `t` that becomes a call is refused.
+    called(self, t: TypeId) -> string =
+        s"a volatile ${type_text(self.m, t)} is a call into the runtime on ${self.t.name}, and a volatile access must be one access"
+
+    // Why a volatile `rmw.k` of type `t` that becomes a loop is refused.
+    looped(self, k: RmwOp, t: TypeId) -> string =
+        s"a volatile `rmw.${rmw_name(k)}` of ${type_text(self.m, t)} is a loop of exchanges on ${self.t.name}, and a volatile access must be one access"
+
+    // -- the accesses, over integers and pointers --------------------------------------------------
+
+    // `load.atomic` of type `t` at `p`, as the legal values it gives.
+    a_load(*self, t: TypeId, o: Ordering, p: ValueId, align: u32, vol: bool) -> Result[Buf[ValueId], string]
+        var out: Buf[ValueId] = buf()
+
+        self.atomic_shape(t) match
+            ShWhole -> out.push(self.emit1(OpLoadAtomic(t, o, align, vol), [p], t))
+            ShNarrow(_) -> out.push(self.widened(t, self.emit1(OpLoadAtomic(t, o, align, vol), [p], t)))
+            ShPair ->
+                val l = self.ty(self.t.limb())
+                val j = self.emit(OpLoadAtomicPair(l, o, align, vol), [p], [l, l])
+
+                out.push(self.b.result(j, 0))
+                out.push(self.b.result(j, 1))
+            ShCall(bytes) ->
+                if vol then return Err(self.called(t))
+
+                val r = self.scratch(bytes, align)
+
+                self.generic("__atomic_load", bytes, p, [r], [o])?
+                out = self.limbs_at(r, bytes, align)
+
+        Ok(out)
+    end a_load
+
+    // `store.atomic` of legal values `vs`, of type `t`, at `p`.
+    a_store(*self, t: TypeId, o: Ordering, vs: Buf[ValueId], p: ValueId, align: u32, vol: bool) -> Result[unit, string]
+        val shape = self.atomic_shape(t)
+
+        if shape is ShCall(_)
+            val bytes = shape match
+                ShCall(b) -> b
+                _ -> 0
+
+            if vol then return Err(self.called(t))
+
+            val r = self.buffer_of(vs, bytes, align)
+
+            self.generic("__atomic_store", bytes, p, [r], [o])?
+            return Ok(())
+
+        if shape == ShPair
+            self.emit(OpStoreAtomicPair(o, align, vol), [vs[0], vs[1], p], [])
+            return Ok(())
+
+        val x = shape match
+            ShNarrow(n) -> self.narrow(vs[0], n)
+            _ -> vs[0]
+
+        self.emit(OpStoreAtomic(o, align, vol), [x, p], [])
+        Ok(())
+
+    // `cmpxchg` at `p` of legal values `e` for `n`, of type `t`: the old value and whether it stored.
+    // The generic call leaves the old value in the expected value's buffer either way.
+    a_cmpxchg(*self, t: TypeId, ok: Ordering, fail: Ordering, spurious: bool, p: ValueId, e: Buf[ValueId], n: Buf[ValueId], align: u32,
+            vol: bool) -> Result[(Buf[ValueId], ValueId), string]
+        var old: Buf[ValueId] = buf()
+        val op = OpCmpxchg(ok, fail, spurious, align, vol)
+        val flag = self.m.bool_type()
+
+        val done = self.atomic_shape(t) match
+            ShWhole ->
+                val j = self.emit(op, [p, e[0], n[0]], [t, flag])
+
+                old.push(self.b.result(j, 0))
+                self.b.result(j, 1)
+            ShNarrow(bits) ->
+                val j = self.emit(op, [p, self.narrow(e[0], bits), self.narrow(n[0], bits)], [t, flag])
+
+                old.push(self.widened(t, self.b.result(j, 0)))
+                self.b.result(j, 1)
+            ShPair ->
+                val l = self.ty(self.t.limb())
+                val j = self.emit(OpCmpxchgPair(ok, fail, spurious, align, vol), [p, e[0], e[1], n[0], n[1]], [l, l, flag])
+
+                old.push(self.b.result(j, 0))
+                old.push(self.b.result(j, 1))
+                self.b.result(j, 2)
+            ShCall(bytes) ->
+                if vol then return Err(self.called(t))
+
+                val re = self.buffer_of(e, bytes, align)
+                val rn = self.buffer_of(n, bytes, align)
+                val stored = self.generic("__atomic_compare_exchange", bytes, p, [re, rn], [ok, fail])?.unwrap()
+
+                old = self.limbs_at(re, bytes, align)
+                stored
+
+        Ok((old, done))
+    end a_cmpxchg
+
+    // `rmw.k` at `p` of legal values `v`, of integer or pointer type `t`: the old value. One
+    // instruction where the table has one for a register; `xchg` of a wide value the generic
+    // exchange; anything else a loop of `cmpxchg`.
+    a_rmw(*self, k: RmwOp, t: TypeId, o: Ordering, p: ValueId, v: Buf[ValueId], align: u32, vol: bool) -> Result[Buf[ValueId], string]
+        var out: Buf[ValueId] = buf()
+        val op = OpRmw(k, o, align, vol)
+
+        self.atomic_shape(t) match
+            ShWhole ->
+                if self.t.rmw_native(k)
+                    out.push(self.emit1(op, [p, v[0]], t))
+                    return Ok(out)
+            ShNarrow(bits) ->
+                if self.t.rmw_native(k)
+                    out.push(self.widened(t, self.emit1(op, [p, self.narrow(v[0], bits)], t)))
+                    return Ok(out)
+            ShCall(bytes) ->
+                if vol then return Err(self.called(t))
+
+                if k == RwXchg
+                    val rv = self.buffer_of(v, bytes, align)
+                    val rr = self.scratch(bytes, align)
+
+                    self.generic("__atomic_exchange", bytes, p, [rv, rr], [o])?
+                    return Ok(self.limbs_at(rr, bytes, align))
+            ShPair -> ()
+
+        if vol then return Err(self.looped(k, t))
+
+        self.cas_loop(k, t, None, o, p, v, align)
+    end a_rmw
+
+    // -- the loop ---------------------------------------------------------------------------------
+
+    // `rmw.k` as a loop of `cmpxchg` over integer or pointer type `t` (the bits of float `ft` for a
+    // float operation): the old value read `relaxed`, then until an exchange succeeds, the new value
+    // computed from the old and exchanged for it, a failure carrying the value it saw into the next
+    // turn. The exchange is weak and fails as the ordering's load half does (`failure_of`).
+    cas_loop(*self, k: RmwOp, t: TypeId, ft: Option[TypeId], o: Ordering, p: ValueId, v: Buf[ValueId], align: u32) -> Result[Buf[ValueId], string]
+        val init = self.a_load(t, OrRelaxed, p, align, false)?
+        var tys: Buf[TypeId] = buf()
+
+        for x in init
+            tys.push(self.b.f.type_of(x))
+
+        val outer = self.b.cur
+        val lp = self.b.loop_op("", init.view(), tys.view())
+        val region = self.b.region_of(lp, 0)
+        val head = self.b.entry_of(lp, 0)
+
+        self.b.at(head)
+
+        var old: Buf[ValueId] = buf()
+
+        for j in 0..<init.len()
+            old.push(self.b.f.block_at(head).param(u32(j)))
+
+        val new = self.combine(k, t, ft, old, v)
+        val (seen, ok) = self.a_cmpxchg(t, o, failure_of(o), true, p, old, new, align, false)?
+        val stop = self.b.new_block([], "")
+        val again = self.b.new_block([], "")
+
+        self.b.br_if(ok, stop, [], again, [])
+        self.b.at(stop)
+        self.b.break_to(region, seen.view())
+        self.b.at(again)
+        self.b.continue_to(region, seen.view())
+        self.b.at(outer)
+
+        var out: Buf[ValueId] = buf()
+
+        for j in 0..<init.len()
+            out.push(self.b.result(lp, u32(j)))
+
+        Ok(out)
+    end cas_loop
+
+    // What `rmw.k` stores, from old value `old` (legal values of `t`) and operand `v`: on floats,
+    // the operation in the default environment on the old bits read as float `ft`; on one register,
+    // the operation in it (a minimum or maximum on the low bits extended as it compares); on limbs,
+    // the expansion's carry chains, limbwise logic, and comparisons.
+    combine(*self, k: RmwOp, t: TypeId, ft: Option[TypeId], old: Buf[ValueId], v: Buf[ValueId]) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+
+        ft match
+            Some(f) ->
+                out.push(self.b.bitcast(t, self.b.fbin(fbin_of(k), fp_default(), self.b.bitcast(f, old[0]), v[0])))
+                return out
+            None -> ()
+
+        val n = self.bits(t)
+
+        k match
+            RwXchg -> return v
+            RwAdd -> if old.len() > 1 then return self.add_sub(ArAdd, OvWrap, OpArith(ArAdd, OvWrap), old, v, n)
+            RwSub -> if old.len() > 1 then return self.add_sub(ArSub, OvWrap, OpArith(ArSub, OvWrap), old, v, n)
+            _ -> ()
+
+        val cc = k match
+            RwMinS -> Some(CcSlt)
+            RwMinU -> Some(CcUlt)
+            RwMaxS -> Some(CcSgt)
+            RwMaxU -> Some(CcUgt)
+            _ -> None
+
+        cc match
+            Some(c) ->
+                val pick = if old.len() > 1 then self.cmp_limbs(c, old, v, n) else self.cmp_low(c, old[0], v[0], n)
+
+                for j in 0..<old.len()
+                    out.push(self.b.select(pick, old[j], v[j]))
+
+                return out
+            None -> ()
+
+        for j in 0..<old.len()
+            out.push(k match
+                RwAdd -> self.b.add(OvWrap, old[j], v[j])
+                RwSub -> self.b.sub(OvWrap, old[j], v[j])
+                RwAnd -> self.and(old[j], v[j])
+                RwOr -> self.or(old[j], v[j])
+                RwXor -> self.xor(old[j], v[j])
+                _ -> self.b.bit_not(self.and(old[j], v[j])))
+
+        out
+    end combine
+
+    // Comparison `c` of the low `n` bits of registers `a` and `b`, each extended as `c` compares.
+    cmp_low(*self, c: Cc, a: ValueId, b: ValueId, n: u32) -> ValueId
+        val w = self.bits(self.b.f.type_of(a))
+        val signed = c == CcSlt || c == CcSgt
+
+        self.b.cmp(c, self.ext_low(a, n, w, signed), self.ext_low(b, n, w, signed))
+end Legaliser
+
+// -- the pattern ----------------------------------------------------------------------------------
+
+// Every atomic access, by the shape of its type. A `.pair` the source wrote is kept when its halves
+// are limbs, and refused otherwise.
+x_atomic(c: *Legaliser, i: InstId) -> string
+    val why = c.src.inst_at(i).op match
+        OpLoadAtomic(t, o, a, v) ->
+            val (it, ft) = c.as_int(t)
+
+            c.a_load(it, o, c.one(c.src.arg(i, 0)), a, v) match
+                Ok(vs) ->
+                    c.bind_result(i, 0, c.from_int(vs, ft))
+                    ""
+                Err(e) -> e
+        OpStoreAtomic(o, a, v) ->
+            val (it, ft) = c.as_int(c.arg_ty(i, 0))
+
+            c.a_store(it, o, c.to_int(c.arg(i, 0), it, ft), c.one(c.src.arg(i, 1)), a, v) match
+                Ok(_) -> ""
+                Err(e) -> e
+        OpRmw(k, o, a, v) ->
+            val t = c.arg_ty(i, 1)
+            val (it, ft) = c.as_int(t)
+            val p = c.one(c.src.arg(i, 0))
+
+            if rmw_float(k) && v then return c.refuse(i, c.looped(k, t))
+
+            val got = if rmw_float(k) then c.cas_loop(k, it, ft, o, p, c.arg(i, 1), a) else c.a_rmw(k, it, o, p, c.to_int(c.arg(i, 1), it, ft), a, v)
+
+            got match
+                Ok(vs) ->
+                    c.bind_result(i, 0, c.from_int(vs, ft))
+                    ""
+                Err(e) -> e
+        OpCmpxchg(ok, fail, w, a, v) ->
+            val (it, ft) = c.as_int(c.arg_ty(i, 1))
+            val e = c.to_int(c.arg(i, 1), it, ft)
+            val n = c.to_int(c.arg(i, 2), it, ft)
+
+            c.a_cmpxchg(it, ok, fail, w, c.one(c.src.arg(i, 0)), e, n, a, v) match
+                Ok((old, stored)) ->
+                    var flag: Buf[ValueId] = buf()
+
+                    flag.push(stored)
+                    c.bind_result(i, 0, c.from_int(old, ft))
+                    c.bind_result(i, 1, flag)
+                    ""
+                Err(e) -> e
+        op ->
+            val half = op match
+                OpLoadAtomicPair(t, _, _, _) -> t
+                _ -> c.arg_ty(i, 1)
+
+            if c.bits(half) != c.t.limb()
+                return c.refuse(i, s"a `.pair` is legalised only with halves of the limb width, i${c.t.limb()} on ${c.t.name}, not ${type_text(c.m, half)}")
+
+            return copy_plain(c, i)
+
+    if why == "" then "" else c.refuse(i, why)
+end x_atomic
