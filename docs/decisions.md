@@ -3531,3 +3531,98 @@ something reads them; `-Os` is refused as an unknown level.
 **Alternatives:** *A field nothing reads* — untestable, and a flag that silently does nothing.
 *One stage for the whole optimiser* — a checker's refusal would not name the pass.
 **Why:** every option has a test that can fail. **Spec change:** `optimizer.md § Opt levels` says so.
+
+## D340. `opt` depends on `interp`: folding and every rule's proof use the interpreter's `eval_int`
+*2026-12-11 · `optimizer.md` § (b) · Decided (Claude, 2026-12-11, D340)*
+
+**Decision:** the optimiser imports the reference interpreter. An operation over integer constants
+is folded by calling `eval_int`, at every width, and is not a rule; the exhaustive prover evaluates
+both sides of a rule through the same function.
+**Alternatives:** *A folder of the optimiser's own* — a second definition of each operation, which
+is how a folder and an interpreter come to disagree (LLVM's `ConstantFold` against its
+`ExecutionEngine`). *Move `eval_int` into `ir/`* — possible later; the dependency is one line either
+way and `interp` needs only `ir`.
+**Why:** one definition of what `div.s.poison` of constants is.
+
+## D341. This landing's graph holds pure one-result operations; loads, facts and `trap`-mode merging wait
+*2026-12-11 · `optimizer.md` § (b) · Decided (Claude, 2026-12-11, D341)*
+
+**Decision:** a node is an operation with no effect, one result and no region, of a kind listed in
+`graph_kind`. Everything else is skeleton and its results are leaves: loads and stores (memory
+versions, D254, are not built), `trap` modes (not merged with a dominating twin), `flag` modes (two
+results), `freeze` (a choice; never merged here, which D255 allows but does not require), and any
+operation added to the IR that the list does not name. Facts (D256) are not computed, so the only
+side conditions are over matched constants and types. A float operation is a node unless its
+rounding mode is `dyn`, which reads state a call may change.
+**Alternatives:** *Everything in § The architecture at once* — memory versions and scoped facts are
+each a design's worth of tests; the core is measured first, as (b) itself says of selection.
+**Why:** each part left out is sound to leave out: a leaf is the most conservative thing a value
+can be. **Spec change:** `optimizer.md § (b)` lists what is built and what is not.
+
+## D342. Rules are one term language; conditions are terms that fold to `i1 1`; types are slots
+*2026-12-11 · `optimizer.md` § Rules as data · Decided (Claude, 2026-12-11, D342)*
+
+**Decision:** a `Rule` is a left `Term`, a right `Term` and conditions. A term is a variable, a
+constant variable, a literal or an operation. A computed constant (`log2 C`, `C + D`, `C − 1`) is
+written as an operation over constant variables (`ctz C`, `add.wrap C, D`) and folds when the
+replacement is built; a condition on constants (`is_pow2 C`) is a term that must fold to `i1 1`
+(`cmp.eq (popcnt C), 1`). The type an `ext` or `trunc` names is a numbered slot, with conditions
+"narrower than" and "same as" between slots.
+**Alternatives:** *A table of named helper functions* (`log2`, `is_pow2`) — each a second definition
+the prover would have to trust. *Hand-written matchers* — D260 forbids them.
+**Why:** the session and the prover then read exactly the same data, and the only semantics either
+uses is the interpreter's.
+
+## D343. The exhaustive tier lands; no rule claims the solver tier, so rules fire to `i8` only
+*2026-12-11 · `optimizer.md` § What is proved · Decided (Claude, 2026-12-11, D343)*
+
+**Decision:** `prove(rule)` checks refinement at every assignment from `i1` to `i8` (`i4` with three
+variables), poison included, in every `sysl test`. `Rule.solver` records a solver proof at 1, 8, 16,
+32 and 64 bits and is `false` for every rule: the solver tier is not built, so a rule fires only
+where every type it touches is within the exhaustive tier. Folding, hash-consing and placement are
+not rules and work at every width. 128 bits leaves the solver's list until a proof at it exists.
+**Alternatives:** *Fire at 32 and 64 bits on the strength of the small widths* — the page forbids it,
+rightly: `x * C ⇒ x << ctz C` and the `ext` chains hold at every width, but "it held to `i8`" is not
+why. *Hold the landing for the solver* — the engine is measurable without it.
+**Why:** the proof and the use cannot drift apart. **What it costs:** on C programs, whose types are
+`i32` and `i64`, the 88 rules do not fire yet; the solver tier is the next item and turns them on by
+flipping recorded flags, with no change to the engine.
+
+## D344. Extraction counts one a node, a constant nothing, and a tie goes to the refinement
+*2026-12-11 · `optimizer.md` § Extraction and elaboration · Decided (Claude, 2026-12-11, D344)*
+
+**Decision:** until a session is given a target's cost table (D259), a node costs 1, a leaf and a
+constant 0, and where a union's two sides cost the same the refinement is picked. Three rounds at
+most, nodes already needed free from the second.
+**Alternatives:** *A latency table in `opt/`* (multiply 3, divide 20) — a target's numbers in the
+member that imports no target. *A tie to the original* — strength reduction would never be picked
+at unit cost.
+**Why:** every rule in the table moves toward a normal or a cheaper form, so its direction is the
+best evidence there is when the costs say nothing.
+
+## D345. Placement is the latest point of least loop depth; hoisting falls out, before `rotate` exists
+*2026-12-11 · `optimizer.md` § Extraction and elaboration · Decided (Claude, 2026-12-11, D345)*
+
+**Decision:** a picked node goes to one flow node: start at the nearest common dominator of its
+users, walk up the dominator tree as far as the first node where its operands exist, and keep the
+latest node of the least loop depth. Inside that flow node it is written just before its first user
+there, or before the operation that ends the node. So a value used on two paths is written once
+above them, a value used on one path sinks into it, a value made before a loop is never moved into
+it, and a loop-invariant value leaves the loop. Frequency is loop depth alone until (h). A function
+with a cycle that is not a natural loop (D282) is left alone, since depth says nothing there.
+**Alternatives:** *Cranelift's elaboration at first use in a dominator walk* — it recomputes a value
+on a path through two sibling blocks. *The common dominator alone* — it sinks a value into a loop.
+*Wait for `rotate`* — without a guarded preheader a value used only past the exit test is computed
+once per entry to the loop where it might not have been at all; that is one pure operation per
+entry, never a trap, and it buys every invariant out of every loop now.
+**Why:** it is the page's own rule with the one frequency estimate that exists. **Consequence
+recorded:** a pure operation that is poison where a machine would fault (`div.*.poison` by zero)
+is speculated; A64's divide does not fault, and a target whose divide does must select it guarded.
+
+## D346. A commutative node's key has a constant second, then the older operand first
+*2026-12-11 · `optimizer.md` § The nodes · Decided (Claude, 2026-12-11, D346)*
+
+**Decision:** before the hash lookup the first two operands of a commutative operation are ordered:
+a constant after a value, otherwise by age. The written operation keeps that order.
+**Alternatives:** *Order by age alone* — `add 40, %a` stays as written and misses a target's
+immediate form. **Why:** one key for both orders, and the order selection wants.

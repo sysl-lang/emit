@@ -507,6 +507,29 @@ forwarding. Extraction is to IR at this step, through the existing legaliser and
 core is measured before selection changes. Global addresses and stride constants stop being
 rebuilt (cause 2, first half).
 
+**Built so far (D340–D346), in `opt/`'s `graph.sysl` and `rules.sysl`, as the pass `egraph` after
+`promote` at `-O1`, ending the checked stage `StRewritten`:**
+
+- the session over pure, one-result operations: hash-consing with one key for both orders of a
+  commutative operation (D346), constants folded through the interpreter's `eval_int` at every width
+  (D340), directed unions made by one constructor, the counted limits, and an `audit` that every
+  operand is older than its user;
+- extraction at unit cost, ties to the refinement (D344);
+- placement at the latest point of least loop depth between a node's operands and its users
+  (D345): common subexpressions are written once above their users, values sink into the one path
+  that uses them, and loop-invariant values leave loops. The page said hoisting waits for `rotate`;
+  it does not need to, because a pure node cannot trap, and the cost without a guarded preheader is
+  one operation per entry to the loop;
+- rules as one term language (D342) and the exhaustive tier of the prover, run on all 88 rules of
+  the table in every `sysl test`.
+
+**Not built yet, each sound to leave out (D341, D343):** the solver tier, so *no rule fires above
+`i8`* and on C code the gain so far is hash-consing, folding and placement; memory versions and
+store-to-load forwarding; facts, scoped facts and the rules that read them; merging a `trap`-mode
+operation or a `freeze` with a dominating twin; dropping the dead arm of a branch on a constant; a
+target's cost table; class-consistency checking, the union audit by rule, the fuzzer and the
+shuffled-table test of § Correctness.
+
 ### (c) Loops
 
 The loop forest is free where the function is structured: a `loop` region is a loop, its header
