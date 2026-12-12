@@ -1,0 +1,798 @@
+# EMIT — the optimiser
+
+This page is the design of EMIT's optimiser: what it is built from, how its rewrite rules are
+written and proved, how a target's instructions become selection rules without anyone writing them,
+what gets built in which order, and how it is kept correct. Nothing on this page is built yet.
+Every choice is logged in [`decisions.md`](decisions.md) and cited as `D<n>`; the IR it works on is
+[`ir.md`](ir.md), the machine level is [`mir.md`](mir.md), and the target description it reads is
+[`backends.md`](backends.md).
+
+The aim is the user's: a code generator that could, in principle, produce better code than LLVM
+because of how it is designed, and that makes a good back end cheap to write. "In principle" is
+taken seriously here: § Where EMIT can beat LLVM states each claimed advantage as something a test
+can refute, and lists what EMIT will not match soon.
+
+## The measured starting point
+
+`bench.md` records the baseline (2026-12-11, twelve C kernels, Apple M5 Pro): EMIT's code runs at
+1.40× clang `-O0` and **3.84× clang `-O2`** (geometric mean); its code size is 1.00× `-O0` and
+1.42× `-O2`; the worst kernels are matmul (10.9× slower than `-O2`), bits (9.9×), bytes (9.3×) and
+sieve (8.9×). EMIT compiles a kernel in 1.7–3.5 ms where clang takes 19–30 ms.
+
+matmul's inner loop is 25 instructions an iteration. Its causes, in order of cost, drive the order
+of work below:
+
+1. **No register promotion.** Every C local lives in a stack slot and is loaded and stored at each
+   use.
+2. **Nothing is reused or hoisted.** Global addresses, stride constants and row offsets are rebuilt
+   every iteration: there is no common-subexpression elimination, no loop-invariant code motion, no
+   strength reduction.
+3. **Weak selection.** `sxtw` + `lsl` + load where one scaled-index load would do; `mul` + `add`
+   for `madd`; `sdiv` + `msub` for `% 100` where a reciprocal multiply is three times faster.
+
+After those come inlining, then vectorisation.
+
+## What went wrong elsewhere
+
+Each design choice below answers one of these. They are stated once here.
+
+- **LLVM's pass pipeline has a phase-ordering problem it answers by repetition.** `-O2` runs
+  InstCombine about eight times, because each destructive rewrite may enable or destroy another's
+  pattern. The order is tuned by hand against benchmarks, and a new pass has no right place.
+- **InstCombine is tens of thousands of lines of hand-written, unverified C++ peepholes.** Alive
+  found dozens of wrong ones when it first ran; Alive2 still finds more. The rules were written
+  against semantics (`undef`, then `poison`, with `nsw`/`nuw` flags) that changed under them for a
+  decade, and a rewrite that moves or merges an instruction must remember to drop its flags.
+- **LLVM has the same simplifier three times**: InstCombine on IR, the DAG combiner on
+  SelectionDAG (because legalisation exposes new patterns), and SCEV's own expression folder. They
+  disagree at the edges.
+- **LLVM's cost models guess at each other.** The inliner's `InlineCost` simulates the optimiser
+  it runs before; the vectoriser and loop strength reduction ask `TargetTransformInfo` what the
+  selector will later do, and are told something approximate. A transformation judged profitable
+  by one model is undone or pessimised by the next phase.
+- **LLVM's selector sees one block at a time** (SelectionDAG), and matches patterns syntactically,
+  so a target idiom is found only when the mid-end happened to canonicalise to the spelling the
+  pattern was written in. Every commuted and re-associated variant is a pattern someone must write.
+- **GCC split the same way** (GIMPLE, then RTL), though two of its ideas are right and are kept
+  here: `match.pd` writes simplifications as declarative rules, and RTL's `combine` finds fused
+  instructions by substituting definitions into uses and asking the machine description whether
+  the result is an instruction — selection derived from semantics, a tree at a time.
+- **Full equality saturation** (egg) removes phase ordering but does not terminate under
+  associativity and commutativity without limits, costs seconds on function-sized inputs, and
+  leaves an NP-hard extraction. It has no production compiler behind it.
+- **Sea of nodes** (HotSpot C2, V8 TurboFan) floats everything, effects included, on one graph.
+  V8 left it for a CFG-based IR (Turboshaft) after ten years: the effect chain made most
+  operations pinned anyway, the graph was slow to traverse and hard to reason about, and
+  scheduling gave back what optimisation won.
+- **Cranelift's acyclic e-graph** (the "ægraph") is the production proof that the middle works: a
+  CFG skeleton of effectful operations, pure operations in a hash-consed graph with union nodes,
+  rules applied once as each node is created, and a scoped elaboration that is GVN and LICM at
+  once. Its limits are what it left out: no facts from dominating branches, nothing across loop
+  back edges, no memory beyond a small last-store analysis, selection as a separate phase with its
+  own rules and costs, and rules that are not proved.
+
+## The architecture
+
+**Decided (Claude, 2026-12-11, D250):** the optimiser is an **acyclic e-graph over the pure
+operations, hung on the IR's own effect skeleton**, in Cranelift's ægraph form and not egg's
+saturating one, extended in the five places Cranelift stopped: memory, scoped facts, loops,
+refinement, and selection. A function is optimised in a **session**:
+
+```
+skeleton passes   promote · sccp · simplify-cfg · rotate loops        (conventional, short list)
+build             one walk of the skeleton in dominance order:
+                    effectful operations stay in place, pure ones are hash-consed;
+                    every rule that matches a new node adds an alternative
+loop phase        recurrences as facts; strength-reduced alternatives
+extract           pick one alternative per needed value, by the target's cost
+elaborate         place each picked node once, as shallow in the loop nest as is safe
+```
+
+The IR already has the split this needs: an operation with the empty effect set is pure, and
+effectful operations keep their order in the block's effect skeleton (`ir.md § Effects`). The
+skeleton is the function's regions and blocks with every operation that has an effect; the e-graph
+holds everything else. Skeleton operations take e-classes as operands. Block parameters, function
+parameters and the results of skeleton operations are the e-graph's leaves.
+
+### Why this and not the alternatives
+
+| alternative | why not |
+|---|---|
+| A pass pipeline (LLVM, GCC) | Phase ordering, repetition, three simplifiers. It remains the fallback for any class of optimisation the e-graph handles badly (§ Risks), because the skeleton passes are ordinary passes. |
+| Full equality saturation | Unbounded; seconds a function; extraction NP-hard. EMIT's compile-time contract (§ Opt levels) rules it out for the default path. Its one real advantage, rules firing in both directions to a fixed point, is recovered where it matters by writing the rule set so that each rule moves toward a normal form or a target form, and by keeping every alternative. |
+| Sea of nodes | V8's ten years. Effects end up pinned, so the IR's explicit skeleton is the honest form of the same thing. |
+| RVSDG as the optimiser's form | Loop-carried values become region arguments, which is what block parameters of a `loop` already are; state edges are what the memory versions below are. It needs irreducible control flow restructured first, and D7 already keeps the IR's skeleton. The session takes RVSDG's two useful ideas (explicit state, structure) as derived views. |
+
+### The nodes, and why union nodes make refinement sound
+
+A node is an IR operation whose operands are value IDs of the session. Creating a node looks it up
+in a hash table first, so two identical pure computations are one node: that is global value
+numbering, with no pass.
+
+When a rule rewrites node `A` to `B`, the session makes a **union node** `U = union(A, B)` and
+records `U` as the value for `A`'s key. Later users of that computation refer to `U` and may be
+given either. Nothing is deleted, so no rewrite can destroy another's pattern: that is the whole
+answer to phase ordering for pure code.
+
+**Decided (Claude, 2026-12-11, D251):** unions are **directed views**, and there is no union-find
+that merges classes. A value ID names exactly the alternatives beneath it. This is what makes the
+e-graph sound for an IR with poison, where most useful rewrites are *refinements* and not
+equivalences. Consider:
+
+```
+%s = add.poison.s %a, %b        // i32; poison on signed overflow
+%w = ext.s i64, %s
+        ⇒
+%aw = ext.s i64, %a
+%bw = ext.s i64, %b
+%w' = add.poison.s %aw, %bw     // never overflows i64: defined where %w was poison
+```
+
+`%w'` refines `%w`: it agrees wherever `%w` is defined and is *more* defined elsewhere. A user of
+`%w` may be given `%w'`. A user that asked for `%w'` in its own right, somewhere else in the
+program, must never be given `%w`. In an egg-style e-graph both would sit in one class and
+extraction could pick either for either user — a miscompile. With directed unions, `union(%w, %w')`
+is the value for `%w`'s key only; `%w'`'s key still names `%w'` alone. Every rule therefore needs
+only to be a refinement, which is the weaker thing to prove and the thing an optimiser is actually
+allowed to do. The price is a missed merge when two users reach the same computation through
+different views; it is sound, and elaboration's scoped map recovers most of it.
+
+**Decided (Claude, 2026-12-11, D252):** the e-graph is a data structure of the session and is
+never stored in the IR. Graph regions (`design.md`, D5) stay reserved and unbuilt: an e-graph in
+the IR text would need its unions' directions, its scopes and its facts given a stable meaning,
+and nothing consumes one. A session can dump its graph for debugging; the dump has no reader.
+
+### Two placements of one engine
+
+Legalisation stays an IR-to-IR pass (`mir.md § Legalisation`, D26). It changes the skeleton — a
+wide division becomes a `loop` — and its output is checked by the interpreter, which is worth
+keeping. So the engine runs in two places.
+
+**Decided (Claude, 2026-12-11, D253):**
+
+- The **back session** runs at `-O1` and `-O2`, per function, on legal IR. It holds the
+  target-independent rules *and* the target's selection rules in one graph, and extracts **MIR**.
+  Optimising and selecting are one cost decision here.
+- The **mid session** runs at `-O2` only, in the module phase, on IR before legalisation. It holds
+  the target-independent rules and extracts **IR**. It exists for what must see whole programs and
+  full-width values: inlining, interprocedural summaries, and arithmetic on wide integers before
+  they are split into limbs.
+
+Both use the same rule table and the same cost data. LLVM's DAG combiner exists because
+legalisation exposes patterns InstCombine can no longer reach; here the rules that ran before
+legalisation run again after it because they are the same data, not a second implementation. The
+mid session's extraction does commit to one form before the back session reconsiders, and that is
+a phase boundary. It is the one this design keeps, and it is narrow: the back session re-derives
+alternatives from whatever form it is given.
+
+### Memory and effects
+
+The skeleton keeps stores, calls, atomics, volatile accesses and `exposes` operations in order.
+What moves is loads.
+
+**Decided (Claude, 2026-12-11, D254):** memory is given **versions**, a derived memory SSA built
+by the session and never stored, as D7 said explicit state would be. Memory is divided into
+**partitions** (§ Alias analysis): each non-escaping slot or global is its own, each alias class
+its own, and one partition holds everything else. Every skeleton operation that may write a
+partition defines a new version of it; a block with several predecessors takes a version
+parameter. A `load` becomes a node with one more operand, the version of the partition it reads:
+
+```
+load i32, %p, align 4   @ version m3
+```
+
+Now loads behave as pure nodes do. Two loads of one address at one version are one node (redundant
+load elimination). A load whose version was defined by `store %v, %p` of the same type and address
+has `%v` as an alternative (store-to-load forwarding, one rule). A load in a loop that no store in
+the loop can touch has a version defined outside it, and elaboration hoists it. The partition
+count is capped per function; past the cap, partitions merge into "everything else", which only
+loses precision.
+
+**Decided (Claude, 2026-12-11, D255):** operations that are not freely movable are **pinned
+nodes** — in the graph so they can be matched and merged, placed only where a rule below allows.
+
+- **A load** is placed only where the original program would have executed some load of that
+  address at that version (it is *anticipated*), or where its address is proved dereferenceable (a
+  slot, a global, a `deref` parameter). A hoisted load must not fault where the program did not.
+- **A `trap`-mode operation** stays at its skeleton position. A second identical one dominated by
+  the first cannot trap, so it takes the first's value. A fact that proves it cannot trap (below)
+  gives it a `poison`-mode alternative, which is pure and keeps the proved fact in its name. A
+  trap is never removed, introduced or moved across a `sync`, a call or a write to memory that may
+  escape.
+- **`freeze`** may be merged, and is placed once, at a point dominating every use, never deeper in
+  a loop nest than it was (`ir.md § Poison and freeze`). It is never rematerialised.
+- **A non-pointer load keeps `exposes`** until promotion or the alias analysis proves its bytes
+  hold no pointer fragment (D94); until then it keeps its place among `exposes` operations.
+
+### Facts
+
+Each value carries **facts**, computed as its node is created: known bits, signed and unsigned
+range, "not poison", "not null", alignment, and for pointers a base allocation with an offset
+range. Rules read facts in their side conditions. Because the graph is acyclic, one pass computes
+them; a loop's parameters start from their recurrence (§ Loops) or from "unknown".
+
+**Decided (Claude, 2026-12-11, D256):** facts are also **scoped**. The build walks the skeleton
+in dominance order with a scoped table, so entering the true arm of `if %c` records `%c = 1`, and
+with `%c = cmp.ult %i, %n` the range of `%i` narrows in that arm. An `assume` records its
+condition the same way for everything it dominates. A rewrite that used a scoped fact makes a
+union valid only in that scope: the union is entered in the scoped table, so it is unseen outside,
+and it is tagged with the scope's block so elaboration never places the alternative above it. This
+is how a bounds check dominated by a loop's own exit test disappears, and how a `trap`-mode
+addition becomes a `poison`-mode one, without a separate range-propagation pass.
+
+### What the e-graph does not do
+
+**Decided (Claude, 2026-12-11, D257):** changes to control flow are **skeleton passes**:
+conventional passes, a short fixed list, run in a fixed order before the build.
+
+| pass | does | at |
+|---|---|---|
+| `promote` | slots to SSA values (§ Promotion) | `-O1` |
+| `sccp` | sparse conditional constant propagation: the one optimistic analysis, which an acyclic graph cannot do across a back edge | `-O1` |
+| `simplify-cfg` | removes unreachable blocks, merges straight-line blocks, turns a two-armed `if` of pure values into `select` when the arms are cheap | `-O1` |
+| `rotate` | rewrites a loop tested at the top into a guarded loop tested at the bottom, so the loop has a preheader that runs only when the body does | `-O1` |
+| `dse` | deletes a store whose version is overwritten before any read | `-O1` |
+| `unswitch`, `unroll`, `vectorise` | loop transformations that copy a body | `-O2`, later |
+
+During the build, a branch whose condition has become a constant drops its dead arm, since the
+walk visits the condition before the arms. So the claim about phase ordering is exact and
+limited: **rewrites of pure values have no order; skeleton passes do, and there are few of them.**
+A skeleton pass that needs facts from a session (unrolling by a proved trip count) runs between
+two sessions at `-O2`, under a budget.
+
+### Extraction and elaboration
+
+Extraction picks one alternative for every value the skeleton needs. Elaboration places each
+picked node into the skeleton.
+
+**Decided (Claude, 2026-12-11, D259):**
+
+- **Cost is the target's**, in every session: a node's cost is the cost and size of the machine
+  form that covers it (D160; cost 1 a form and exact encoded size until a target measures more).
+  The mid session, which extracts IR, uses the same table through the cheapest cover of each
+  operation's key. There is one cost model.
+- **Cost is weighted by frequency**: a node's cost is multiplied by the estimated execution count
+  of where it will be placed (§ Profile hooks).
+- **Extraction is greedy over the DAG, not the tree.** A first bottom-up pass takes the cheapest
+  alternative per value by tree cost; further passes re-cost with already-chosen nodes free, until
+  nothing changes or three rounds pass. Tree cost alone (Cranelift) charges a shared subexpression
+  to every user and so avoids sharing; optimal DAG extraction is NP-hard.
+- **An integer-programming extractor exists as a yardstick only.** It runs offline on the
+  benchmark corpus, and the gap between its cost and the greedy one's is a number in `bench.md`.
+  A gap over a few percent is a defect in the greedy extractor.
+- **Register pressure enters as a charge**, not a model: a value live across a call or around a
+  loop it is not used in pays a fixed amount. The allocator still decides spills.
+- **Elaboration places a node where its frequency is lowest** among the points where its operands
+  are available and its pinning allows: out of a loop when that is a preheader (LICM), down into a
+  cold arm when that is its only user (sinking). Hoisting a value out of a loop makes a long live
+  range, so each elaborated pure value keeps its **recipe** — its node and operands — and the
+  register allocator may recompute it instead of spilling it. **Decided (Claude, 2026-12-11,
+  D276):** MIR values carry an optional rematerialisation recipe; this is a proposed change to
+  `mir.md § SSA in MIR, and register allocation`.
+
+Dead code elimination is not a pass: a node nobody extracts is never placed.
+
+## Selection is extraction
+
+**Decided (Claude, 2026-12-11, D258):** in the back session a target's selection rules are rules
+of the same graph. Their right-hand sides are **machine nodes**: a target instruction form with
+e-class operands. Extraction prices machine nodes with the target's costs and ordinary IR nodes at
+infinity, so the result is covered by machine nodes, and elaboration emits MIR on virtual
+registers — the same contract selection has today, checked by the same MIR interpreter (D128).
+This supersedes D29, which deferred extraction-based selection until an e-graph existed.
+
+What this buys, on the measured causes:
+
+- **A pattern is matched against every spelling the graph holds.** `madd`'s pattern is
+  `add(c, mul(a, b))`. If the program wrote `c + a*b`, `a*b + c`, or `(a << 1)*b' + c` after some
+  rewrite, each is an alternative of the same value, and the pattern is tried on all of them. A
+  syntactic matcher needs a pattern per spelling.
+- **Multi-use values stop being walls.** Today a pure operation folds into its user only when it
+  has one use in the same block. In the graph, an address computation used by four loads can be
+  folded into all four addressing modes *and* dropped as a separate instruction, or kept once in a
+  register, and extraction compares the two.
+- **Mid-end choices are made with target costs.** `x * 9` and `(x << 3) + x` are both in the
+  graph; AArch64 takes the second as one `add` with a shifted operand, a target with a fast
+  multiplier and no shifted add takes the first. LLVM canonicalises to one in InstCombine and each
+  back end undoes it if it knows how.
+
+**One selector at every level** (the row of `design.md` D6) is kept as one rule table and one
+matcher over a **value view**. At `-O0` the view is the IR itself: each value has exactly one
+node, there is no graph and no hashing, and the matcher behaves as D120's selector does. At `-O1`
+and above the view is the e-graph and each value has several. D120's keyed rule functions remain
+in the table as the **fallback entry** of each (operation, type class) key, which is what makes
+coverage total (D154): extraction always has a finite-cost answer.
+
+Calls, returns, block parameters, `switch`, `copy` and `fill` are skeleton operations and are
+selected by the target's code as today. A flag-setting instruction and its reader (`subs` with
+`b.lt`, `cmp` with `csel`) are selected as one fused rule, so the flags never appear as a value
+that must survive across other instructions.
+
+A selection rule may build nodes of a width the target does not hold, but only as the interior of
+a pattern some machine form covers: `umulh`'s pattern is the high half of a 128-bit product, and
+the rule that rewrites a division by a constant asks the rule table whether that pattern is
+covered before creating it.
+
+## Rules as data, proved
+
+**Decided (Claude, 2026-12-11, D260):** every rewrite is a **rule**: a sysl data value holding a
+left pattern, a right pattern and a side condition, all over IR operations and their descriptors.
+There is no hand-written peephole code in the optimiser, and **no rule enters the table
+unproved**. On this page rules are written in the IR's text with pattern variables:
+
+```
+mul.wrap %x, iN C            ⇒  shl.mod %x, iN log2(C)          if is_pow2(C)
+sub.wrap %x, %x              ⇒  iN 0
+ext.s iM, (add.poison.s %a, %b)
+                             ⇒  add.poison.s (ext.s iM, %a), (ext.s iM, %b)
+add.trap.s %a, %b            ⇒  add.poison.s %a, %b             if no_overflow.s(%a, %b)
+load T, %p @ (store %v, %p)  ⇒  %v                              if type_of(%v) = T
+```
+
+The second rule is a refinement and not an equivalence: `sub.wrap %x, %x` is poison when `%x` is,
+and `0` never is. A prover that demanded equivalence would refuse it or demand a "not poison" side
+condition; directed unions (D251) let it stand as written. Whether a rule holds, and under which
+side condition, is the checker's finding and not the author's opinion.
+
+### What is proved
+
+**Decided (Claude, 2026-12-11, D261):** a rule is correct when its right side **refines** its
+left, for every input including poison, under `ir.md`'s semantics as the interpreter executes
+them:
+
+- where the left side is undefined behaviour, the right may be anything;
+- otherwise the right side traps exactly when the left does (a trap is observable, `ir.md §
+  Undefined behaviour`);
+- where the left side's result is not poison, the right's is the same value; where it is poison,
+  the right's may be anything;
+- a `flag` mode's two results are both compared; side conditions are assumed, and are themselves
+  required to be decidable from facts.
+
+Three proof tiers, the same three as selection rules have (D153), and a rule states which it has:
+
+| tier | how | proves the rule for |
+|---|---|---|
+| exhaustive | every input, poison included, at every width from `i1` to `i8` (`i4` for rules of three or more variables), run through the interpreter's own operation semantics | those widths |
+| solver | both sides as bit-vector terms with a poison bit each, refinement checked through `sysl prove` (Why3 to an SMT solver), at 16, 32, 64 and 128 bits | those widths |
+| generic | a proof over integers modulo 2ᴺ with N a variable, for the rules that are ring or lattice identities | every width |
+
+**A rule fires only at a width it is proved for.** A rule with tiers one and two fires at `i1`–`i8`
+and the four solver widths, which is every width legal IR has on current targets; an `i13` or an
+`i100` before legalisation gets only generic rules. That costs little — odd widths are rare and
+are legalised to proved widths — and it means the proof and the use cannot drift apart. The
+exhaustive tier runs in every `sysl test`; the solver tier is a gate before a release and its
+results are recorded per rule, so the table can say `proved: exhaustive, solver(16,32,64,128)`.
+
+### Why EMIT's modes make this cleaner than LLVM's history
+
+- **One deferred-error value.** LLVM proved rules against `undef` (each use may see a different
+  value), then `poison`, then both; whole classes of InstCombine rules were wrong under one and
+  right under the other. EMIT has poison only (D13), and the interpreter that defines it is the
+  checker's oracle.
+- **The mode is in the operation's name**, so it is in the hash key. `add.wrap` and
+  `add.poison.s` of the same operands are different nodes; they cannot be merged by accident, and
+  no rule has to remember to "drop flags" when it moves or merges an operation, which is the
+  commonest way an LLVM pass miscompiles `nsw`.
+- **Rewrites do not lose what a mode says.** Turning `add.poison.s` into `add.wrap` is always a
+  legal refinement and always throws away "this did not overflow". A destructive rewriter must
+  choose; the graph keeps both, and a later rule that needs the fact (widening an induction
+  variable, eliminating an `ext.s`) still finds it.
+- **`trap` is a mode, not an intrinsic.** A checked addition is one node with one effect, a proof
+  that it cannot trap turns it into a pure node by a rule, and that rule is proved like any other.
+  LLVM's `sadd.with.overflow` plus branch plus `llvm.trap` is three things that each pass must
+  recognise together.
+- **Branching on poison is undefined behaviour, stated** (`ir.md`, item 3), and `select` on a
+  poison condition is poison. LLVM's GVN and loop unswitching assumed different answers for years.
+
+## Rules derived from instruction semantics
+
+The target description gives every instruction form its semantics, in a vocabulary built from the
+IR's own operations (`backends.md § The semantic vocabulary`, D152). So an instruction's selection
+pattern does not need to be written: for many forms it *is* the semantics.
+
+**Decided (Claude, 2026-12-11, D262):** selection rules are derived in four levels. Every derived
+rule is checked exactly as a hand-written one is (D153, D261): the derivation is never trusted.
+
+| level | what | how | when |
+|---|---|---|---|
+| 0, **inversion** | a form whose semantics is one register write of a pure expression over its operands | the expression, read as a pattern, is the rule's left side; the form is its right | with selection by extraction |
+| 1, **composition** | fused pairs and short sequences: a flag setter with a flag reader, a load or store with an address computation, a move-wide sequence | substitute one form's semantics into another's, simplify with the mid-end's own rules, keep the cheapest sequence for each distinct pattern | with selection by extraction |
+| 2, **parameterised idioms** | division and remainder by a constant through a high multiply, multiplication by a constant through shifts and adds, constant materialisation | target-independent rules whose side condition is the theorem's hypothesis (for division, the Granlund–Montgomery bound on the magic number); the pattern they produce is found by level 0 | after the loop phase |
+| 3, **synthesis** | rules nobody thought of: for a costly pattern seen in the corpus, search for a cheaper machine sequence; for the mid-end, enumerate small terms and find the equal ones | offline tools in the manner of Souper, Minotaur, Ruler, Isaria and Hydride. Candidates are found by evaluating at `i4`, which the interpreter does exhaustively and fast, then proved in the tiers above. Their output is a checked-in rule table that CI regenerates and compares | after the scalar milestones |
+
+Level 0 on AArch64 covers, with no rule written: `madd` and `msub`; `add`/`sub`/`and`/`orr`/`eor`
+with a shifted or extended second operand; `umulh` and `smulh` (their semantics is the high half
+of a double-width product, which the IR writes directly because integers have any width);
+`ubfx`/`sbfx`/`bfi`; `csel`, `csinc`, `cset`; `clz`, `rbit`, `rev`; and every load and store
+addressing mode, including the scaled, sign-extended index that matmul's inner loop lacks. Level 0
+and the graph together are what GCC's `combine` does one tree at a time, done over every
+alternative at once.
+
+This is how the design serves "easy back ends that work well". A back-end author writes each
+instruction's operands, encoding and semantics, which the description requires anyway for the
+encoder, the interpreter and the checks. From that alone they get: the fallback rule set's
+coverage check (D154), every level 0 and level 1 rule, the target-independent rules priced by
+their own instruction costs, and a report naming every form no rule reaches (`dead forms`,
+`backends.md`). What they still write by hand is what is not a pure expression: calls and the
+frame, and the fallback rule for any key whose natural instruction is not derivable. A
+**prerequisite** is that the A64 member finishes moving to the description (`backends.md §
+Migrating the A64 member`); until a form has a `sem`, it has no derived rule.
+
+## The inventory, and the order of work
+
+Each item names its prerequisite, the measured cause it answers, and a target. The targets are
+geometric-mean run time against clang `-O2` on `bench.md`'s kernels, today 3.84×. They are
+estimates until each lands, and `bench.md` replaces them with measurements.
+
+**Decided (Claude, 2026-12-11, D274):** the order is (a) to (h) below, and each item lands with
+its number measured.
+
+| | item | prerequisite | answers | target after it |
+|---|---|---|---|---|
+| a | `promote`, with dominators, the loop forest and the pass manager | none | cause 1; every kernel | ≤ 2.5× |
+| b | the e-graph core: sessions extracting IR, hash-consing, folding, the algebraic rules and their prover, facts, memory versions | a | cause 2 (reuse); bits, bytes | ≤ 2.0× |
+| c | loops: `rotate`, placement by frequency, recurrences, strength reduction | b | cause 2 (hoisting); matmul, sieve | ≤ 1.7× |
+| d | selection by extraction, derived rules of levels 0 to 2 | b, the A64 description | cause 3; matmul, bits; code size | **≤ 1.5×**, size ≤ 1.1× |
+| e | the module phase: inlining, summaries | b | call-heavy kernels | ≤ 1.3× |
+| f | SLP rules, then loop vectorisation | c, d, g | bytes, sieve, matmul | ≤ 1.1× |
+| g | dependence analysis on top of recurrences and alias analysis | c | prerequisite of f | — |
+| h | profile hooks | a | — | — |
+
+After (d), the kernels clang vectorises will still be two to four times slower; the others should
+be within 1.2×. matmul's inner loop should be seven instructions or fewer (one scaled-index load,
+one load through a bumped pointer, the bump, `madd`, the counter, the compare-and-branch) against
+today's 25.
+
+### (a) Promotion
+
+**Decided (Claude, 2026-12-11, D263):** promotion is **EMIT's pass**, and cmit keeps lowering
+every local to a slot.
+
+The alternative is for the front end to build SSA directly (Braun et al.'s algorithm, as Go's
+compiler and Cranelift's front-end builder do). It does not remove the pass: aggregates exist only
+in memory (D9), so a struct local needs scalar replacement however its front end was written;
+inlining exposes new promotable slots (`byval` and `sret` arguments, a local whose address was
+passed to the inlined callee); and every front end would re-implement the same algorithm. Slots
+are also what `-O0` wants for debugging. So `promote` is one pass, run at `-O1` and again after
+inlining:
+
+- It splits a slot into the byte ranges its accesses use, when every use of the slot's address is
+  a `load`, a `store`, or a `ptr.add` by a constant feeding one, and the ranges do not partly
+  overlap (scalar replacement). A `copy` or `fill` of a whole promotable range becomes loads and
+  stores of its parts only when no part holds a pointer read as an integer (`ir.md § Poison and
+  freeze`).
+- Each range whose loads and stores agree on one type becomes SSA values, with block parameters
+  placed on dominance frontiers; for structured regions those are the `loop` parameters and `if`
+  results.
+- A range that is read before any store yields `poison T`, which is what the IR says fresh memory
+  holds. LLVM's `mem2reg` yields `undef` here, the value EMIT does not have.
+- A range read at a different type than it was written stays in memory, unless both are integers
+  and the read is a truncation or an exact reinterpretation. A range ever holding a pointer that is
+  read as an integer is not promoted: that load exposes (D94).
+
+Effect: this removes most of matmul's 25 instructions' loads and stores and is the largest single
+step; `-O0`-to-`-O1` gains from register promotion alone are commonly two to three times on loop
+kernels.
+
+### (b) The e-graph core
+
+Everything in § The architecture, with the mid-end rule set: constant folding (by calling the
+interpreter's operation semantics, so there is one definition of what `div.s.poison` of constants
+is); identities, annihilators and inverses; re-association toward constants; comparison and
+`select` simplification; `ext`/`trunc` chains; known-bits and range rules; store-to-load
+forwarding. Extraction is to IR at this step, through the existing legaliser and selector, so the
+core is measured before selection changes. Global addresses and stride constants stop being
+rebuilt (cause 2, first half).
+
+### (c) Loops
+
+The loop forest is free where the function is structured: a `loop` region is a loop, its header
+parameters are its carried values, and nesting is region nesting. Plain blocks get their natural
+loops from dominators; an irreducible cycle is not a loop to the optimiser and is left alone.
+
+**Decided (Claude, 2026-12-11, D264):** there is **no separate scalar-evolution language**. A
+recurrence is a *fact on a value*: "in loop L this value is `{a, +, b}`", with `a` and `b`
+themselves values of the graph that are invariant in L. Recurrences are found for loop parameters
+whose back-edge argument is the parameter plus an invariant, and are propagated through `add`,
+`sub`, `mul` by an invariant, `shl` by a constant, `ext` and `ptr.add` by the ordinary fact
+machinery; their arithmetic creates ordinary nodes, simplified by the ordinary rules. LLVM's SCEV
+is a second expression language with its own folder, its own cache and its own invalidation bugs;
+its expander then emits code that no cost model has seen.
+
+- **No-wrap comes from the modes.** A recurrence stepped by `add.poison.s` or by a `trap` mode does
+  not wrap by its own definition; one stepped by `add.wrap` needs a range fact. This is the
+  information a C `int` index carries and that makes `ext.s` of an index disappear.
+- **Trip counts** come from the exit comparison and the recurrence, as a value or a range.
+- **Strength reduction adds alternatives, it does not replace.** For a value `{a, +, b}` used in
+  the loop, the phase adds a new loop parameter with that recurrence and unions it with the
+  original. For `load i32, (ptr.add %base, (mul.wrap %i, i64 4))` the graph then holds the
+  scaled-index form and the pointer-bump form, and extraction prices both with the target's
+  addressing modes. LLVM's loop strength reduction asks `TargetTransformInfo` to guess those.
+- **Choosing the set of induction variables** is a per-loop search over the candidates (which
+  parameters to keep, whether the exit test moves to a new one), costed by the extractor's own
+  function. Greedy per-value extraction cannot see that the original counter dies only when
+  *every* use moves, so this choice is made per loop, before extraction, with the same costs.
+- **Hoisting** is elaboration's placement rule and needs nothing else, once `rotate` has given
+  each loop a preheader that runs only when the body does.
+
+On `ir.md`'s own example, the loop phase finds `%i = {0, +, 1}` and so `%q = {%p, +, 8}`, and
+adds a parameter `%q` carrying it. The body below is the pointer-bump alternative; the original
+`ptr.add.inbounds %p, (mul.wrap %i, i64 8)` stays in the graph beside it as the scaled-index one:
+
+```
+%r = loop (%i = i64 0, %acc = i64 0, %q = ptr %p) -> i64 {
+    %done = cmp.uge %i, %n
+    if %done { break %acc }
+    %x = load i64, %q, align 8
+    %acc2 = add.trap.s %acc, %x
+    %i2 = add.wrap %i, i64 1
+    %q2 = ptr.add.inbounds %q, i64 8
+    continue %i2, %acc2, %q2
+}
+```
+
+On AArch64 the scaled-index load costs the same as the plain one and saves the bump, so
+extraction keeps `%i` and drops `%q`; on a target with no indexed addressing it does the reverse
+and then moves the exit test to `%q`.
+
+Effect: row offsets and `i * n` leave matmul's inner loop; sieve's and bytes's index arithmetic
+becomes pointer steps or scaled indices.
+
+### (d) Selection by extraction
+
+§ Selection is extraction and § Rules derived, on the back session. The `% 100` in the baseline
+becomes a multiply-high and a multiply-subtract by level 2; `mul` + `add` becomes `madd` and the
+indexed loads become one instruction each by level 0.
+
+### (e) Inlining and the module phase
+
+LLVM's inliner walks call-graph SCCs bottom-up and decides each site by a threshold on an
+*estimate* of the callee's size after simplification — `InlineCost`, a second, cruder copy of the
+optimiser — interleaved with function passes through a CGSCC pass manager whose invalidation
+rules few people can state. Decisions are local and order-dependent, and there is no budget for
+the program as a whole. GCC's inliner is better shaped: summaries, a priority queue of sites by
+benefit, and a growth budget for the unit.
+
+**Decided (Claude, 2026-12-11, D266):**
+
+- The module phase walks the call graph's SCCs callees-first. A function's mid session runs
+  before its callers', so what is inlined is the callee's **optimised** body, and its size is
+  known, not estimated.
+- A callee whose extracted cost is no more than the call sequence it replaces is always inlined,
+  as is `inline.always`; `inline.never` and a recursive SCC's own edges never are. That is all of
+  `-O1`'s inlining.
+- At `-O2`, every other site is judged by **trial**: inline into a copy of the caller, run the mid
+  session, and compare the extractor's cost before and after. The benefit is the cost saved,
+  weighted by the site's frequency; the price is the size added. Sites go into one priority queue
+  by benefit per byte and are taken until a growth budget for the module is spent. The decision
+  uses the optimiser itself and the one cost model, so there is no estimator to drift.
+- Trials are bounded: only callees under a size limit, only sites that are hot or pass an argument
+  with a fact (a constant, a known range, a non-escaping pointer), and a cap on trials per caller.
+  A session is milliseconds, which is what makes trials affordable where LLVM could not consider
+  them.
+- `promote` and the mid session run again on a caller that received a body.
+
+**Decided (Claude, 2026-12-11, D267):** the pass manager has **two units and no invalidation
+protocol**. The module phase schedules SCCs, independent ones in parallel; the function phase
+schedules functions (isolated regions, `design.md`). An analysis — dominators, the loop forest,
+memory versions — is a function from a `Func` to a value, cached with the function's modification
+count and recomputed when the count has moved. No pass declares what it preserves, so none can
+declare it wrongly, which is the standing bug of both LLVM pass managers. Interprocedural
+knowledge is **summaries as data**, computed callees-first and stored on the function: its
+inferred effect set (which the IR already has an attribute for), inferred parameter promises
+(`readonly`, `nocapture`, `nonnull`, `noalias` where provable), which partitions it reads and
+writes, and facts about its result. Summaries, not bodies, are what a later link-time mode needs
+to exchange (D24's binary form), so that mode needs no redesign.
+
+Also in the module phase: removing unreferenced internal functions and globals, and treating an
+internal global that is never written as a constant.
+
+### (f) Vectorisation
+
+Not before the scalar milestones. LLVM's loop vectoriser and SLP vectoriser are separate passes
+with separate cost models that ask the target what vector code will cost and are often wrong;
+VPlan is a decade-long rewrite of the first.
+
+**Decided (Claude, 2026-12-11, D268):**
+
+- **SLP is rules.** Packing is an equality — `op` of two vectors built from scalars equals the
+  vector built from the scalar `op`s — and the graph holds the scalar and packed forms side by
+  side, seeded from adjacent stores and reductions. Extraction chooses with the target's real
+  vector forms, derived at level 0 like any other. This is the approach of Diospyros and Isaria,
+  and it removes the cost guess.
+- **Loop vectorisation is a skeleton pass judged by trial**, as inlining is: build the widened
+  body, extract both, and compare cost times trip count.
+- **The IR is ready and must stay so**: fixed vectors with `<n x i1>` masks (D16), reductions with
+  an explicit `reassoc` permission, scalable vectors with an active length reserved (D11),
+  recurrences and trip counts from (c), and dependence from (g). One addition is foreseen and not
+  yet decided in detail: a front end's promise that a loop's iterations are independent, as an
+  attribute of the `loop` operation.
+
+### (g) Alias analysis and dependence
+
+LLVM's alias analysis is a stack of heuristics over an IR whose provenance was never specified;
+its type-based metadata is silently dropped by passes and has miscompiled through unions; and
+`noalias` was enabled, disabled and re-enabled for Rust over several years as miscompiles were
+found. EMIT's IR already states what an analysis may rely on.
+
+**Decided (Claude, 2026-12-11, D265):** two accesses do not alias when any of these holds, and
+otherwise may:
+
+1. **Different allocations.** Each pointer's base-allocation fact names one, and they differ. An
+   access through a pointer can only touch the allocation its provenance names (`ir.md`, UB item
+   1), so this needs no heuristic.
+2. **Not reachable.** One pointer is to an allocation that has not **escaped** — its address was
+   never stored, returned, passed to a callee without `nocapture`, or exposed — and the other is
+   not derived from it. `ir.md` gives the exact reach of an unknown pointer: the exposed
+   allocations and those it was derived from.
+3. **Same base, disjoint offset ranges.**
+4. **Different alias classes** (`!class`), which the front end stated. EMIT invents none, and a
+   class is a field of the operation, checked by the verifier like any other, so a pass cannot
+   drop it.
+5. **`noalias`.** One pointer is derived from a `noalias` parameter and the other is not.
+
+A call's reads and writes are its callee's summary. These five are also what partitions memory
+for D254. Rule 5 needs the promise stated exactly, which `ir.md` does not yet do; **proposed IR
+change**: *during the activation, every byte written through a pointer derived from a `noalias`
+parameter is accessed only through pointers derived from that parameter; bytes that are only read
+are unconstrained* (C's `restrict`, and what rustc needs).
+
+Dependence between loop iterations is alias analysis applied to recurrences: two accesses
+`{a, +, s}` and `{b, +, s}` of one base are independent across iterations when the distance
+`b − a` is a known constant that is zero, or at least the vector's span. Anything harder is "may
+depend". No polyhedral model is planned.
+
+### (h) Profile hooks
+
+**Decided (Claude, 2026-12-11, D269):** every consumer of "how often" — extraction, placement,
+inlining, block layout, spill weights — reads one interface: an estimated execution count per
+block. Without a profile it is computed from structure (ten times per loop level, `cold`
+functions and arms leading to `trap` or `unreachable` rare). With one, it is the profile. So
+profile-guided optimisation changes numbers and no pass. **Proposed IR change**: a `weights`
+annotation on `br.if`, `switch` and `if`, and an entry count on a function, written by a front
+end or by a profile reader; instrumentation is counters as ordinary IR inserted by a pass. Both
+are built when the first profile is.
+
+## Correctness
+
+The repository's rule is that every feature and every edge case has a test, proved able to fail
+by a mutation pass. For the optimiser that means each rule, each fact transfer function, each
+skeleton pass, each pinning rule and each budget has its own tests. On top of that:
+
+**Decided (Claude, 2026-12-11, D272):**
+
+1. **Every stage's output is verified in every compile**, as today (D194, D195): the IR verifier
+   after each skeleton pass, after inlining and after a mid session; the MIR verifier after a back
+   session. Each stage has a `Stage` for the tamper hook (D196), and a test plants a fault there
+   to show its checker is wired.
+2. **Rule proofs run in CI.** The exhaustive tier is part of `sysl test`; a rule without a proof
+   record fails the table's own check, and the report prints the count of rules per tier. A
+   mutation pass breaks each rule (a wrong constant, a dropped side condition, a swapped mode)
+   and requires the prover to refuse it.
+3. **Differential testing at every level.** The benchmark corpus and cmit's test corpus are run
+   through the IR interpreter unoptimised, through it again after each of `-O1` and `-O2`'s
+   IR-producing stages, through the MIR interpreter after the back session, and natively, and all
+   must agree as refinement (`interpreter.md § What a comparison checks`), with
+   `--freeze=random` so that a dependence on a `freeze`'s choice shows.
+4. **Class-consistency checking** is the session's own translation validation. In a test build,
+   the session evaluates every alternative of every union on sampled inputs through the
+   interpreter and requires each to refine the node it was unioned with, in the union's scope and
+   under its facts. This catches a wrong rule, a wrong fact and an engine that built the wrong
+   node, at the union where it happened and not at the program's output.
+5. **A union audit, cheap enough for every compile**: each union records the rule that made it,
+   and with `verify` on, the session re-checks that rule's pattern and side condition against the
+   nodes actually unioned.
+6. **A fuzzer**: a generator of valid IR (every operation, mode and width, nested regions, memory
+   through slots and globals, no undefined behaviour by construction) with the interpreter as the
+   oracle and a reducer. It runs each program at every level and compares. The same generator at
+   small widths feeds level 3 synthesis.
+7. **Facts are tested as claims**: for each fact transfer function, exhaustively at small widths,
+   every concrete value the operation can produce from operands satisfying their facts satisfies
+   the result's fact.
+
+Rule order must not matter. A test shuffles the rule table and requires the same extracted cost
+whenever no budget was hit, on the whole corpus.
+
+## Where EMIT can beat LLVM, and where it cannot yet
+
+Each claim has a test that can refute it. They go into `bench.md` as they become measurable.
+
+| claim | why the design gives it | the test that refutes it |
+|---|---|---|
+| **No target idiom is missed for want of a spelling** | patterns come from instruction semantics and are matched over every alternative in the graph | For each derivable A64 form, generate every spelling of its pattern up to a depth; EMIT must select the form for all of them. Run the same programs through clang `-O2` and count its misses. EMIT misses none, or the claim is false. |
+| **Pure rewrites have no phase order** | nothing is destroyed; unions keep every form | Shuffled rule tables give the same cost (above). |
+| **Optimisation and selection agree on cost** | one cost table, read by extraction, loop strength reduction and inlining | On the scalar kernels, EMIT's inner loops have no more instructions than clang `-O2`'s. Where one has more, the cause is filed as a missing rule or a cost error, never as "the mid-end chose otherwise". |
+| **Overflow facts are never lost by a rewrite** | the mode is in the name; the original node stays beside its rewrite | A suite of programs whose best code needs a mode's fact after other rewrites have fired (an `ext.s` of a re-associated index, a hoisted checked add); the fact is used in every one. |
+| **No rule is unproved** | the table refuses one | The count of unproved mid-end rules is zero in every release. LLVM has no such count. |
+| **Aggressive transformations are safe to turn on** | every stage is checked in every compile, and unions are validated in tests | Miscompiles found by users, per release, against those found by EMIT's own checkers first. |
+| **Optimised compiles stay fast** | one walk, bounded rewriting, no repeated passes | The compile-time contract below, measured on every landing. |
+| **A second back end is good on arrival** | derived rules | For the second target, the share of selected instructions that came from derived rules is at least 90%, with no hand-written rule beyond fallbacks, calls and the frame. |
+
+What EMIT will not match soon, stated plainly:
+
+- **Auto-vectorisation.** LLVM's vectorisers encode fifteen years of cases: interleaving,
+  epilogue loops, runtime alias checks, if-conversion, per-CPU costs. On kernels where they fire,
+  EMIT stays behind until (f), and for some time after.
+- **Tuned heuristics at scale.** Inlining, unrolling and layout decisions tuned over millions of
+  lines of real code. Trial inlining is better founded but unproven on large programs.
+- **Breadth of idioms.** InstCombine's rules number in the thousands. Proving each rule and
+  synthesising candidates narrows the gap steadily, not at once.
+- **Library knowledge**: recognising a loop as `memcpy` or `memset`, simplifying `printf` to
+  `puts`, `strlen` of a constant.
+- **Profiles, link-time optimisation, post-link layout** (ThinLTO, BOLT, sample profiles).
+- **Per-CPU scheduling models**, floating-point optimisation under fast-math, exceptions and
+  debug information kept accurate through optimisation.
+- **Optimal extraction** is NP-hard; EMIT's is greedy and measured against the optimum, not equal
+  to it.
+
+## Opt levels and the compile-time contract
+
+**Decided (Claude, 2026-12-11, D270):**
+
+| level | pipeline | run-time aim | compile-time contract, against EMIT's own `-O0` |
+|---|---|---|---|
+| `-O0` | today's: legalise, flatten, select through the direct view, allocate, frame, encode | as today | unchanged; a landing that slows it by more than 5% is refused |
+| `-O1` | skeleton passes, always-profitable inlining, legalise, one back session | most of the gain: causes 1 to 3 | at most **2×** |
+| `-O2` | the module phase with mid sessions and trial inlining, then `-O1`'s function pipeline with larger budgets and the loop-copying passes | everything on this page | at most **5×** |
+
+On the baseline's 1.7–3.5 ms that is under 7 ms at `-O1` and under 18 ms at `-O2`, against
+clang's 19–30 ms on the same kernels. EMIT at `-O2` should compile in less time than clang takes
+at `-O0`.
+
+**Budgets are counted, never timed**, so output is deterministic (a `design.md` commitment). A
+session has a cap on nodes relative to the function's operations, on alternatives per value, on
+the depth of rewriting from one created node, and on memory partitions; the module phase has a
+cap on trials and on growth. Starting values: 4 alternatives and depth 3 at `-O1`, 8 and 5 at
+`-O2`; nodes at most 4× and 16× the function's operations. They live in one table and are tuned
+by measurement. Reaching a cap stops rewriting and nothing else: the build continues and the
+result is correct. Each compile can report which caps it reached, and a cap reached on the
+benchmark corpus is investigated.
+
+A preference for size over speed is not a level. It changes the weights extraction gives to a
+form's cost and its size, and the growth budget; the graph and the rules are the same.
+
+**Decided (Claude, 2026-12-11, D271):** the interface.
+
+- `CodegenOptions` (D195) gains `opt: OptLevel` (`O0`, `O1`, `O2`; the default is `O0`, as
+  clang's is), `prefer: Speed | Size`, and `profile: Option[…]`. It already travels through the `Backend` seam (D186), whose three methods
+  do not change.
+- The optimiser is one workspace member, `opt/` (module `sh.sysl.emit.opt`), independent of any
+  target. It takes a module and a view of the target description: the rule table, the cost
+  table and the legal table. A client with no target (an IR-to-IR tool, a test) passes a generic
+  view with unit costs.
+- A target gives the optimiser **data only**: forms with semantics and costs. The closed list of
+  hooks (`backends.md`, D158) does not grow.
+- The driver's `-O0`, `-O1`, `-O2` and `-Os` map onto those fields. `--emit=ir` at a level prints
+  the IR after the last IR-producing stage, which is also the seam the differential tests use.
+
+## IR changes this design proposes
+
+1. **`assume %c` as an operation** (**Decided (Claude, 2026-12-11, D273)**). `ir.md` names it in
+   the undefined-behaviour list (item 7) and gives it no row. It takes an `i1`, has no result, is
+   undefined behaviour when `%c` is false or poison, and sits in the skeleton so that it scopes
+   its fact by dominance; elaboration drops it. A front end uses it for what its language
+   promises and the IR cannot otherwise say.
+2. **The exact `noalias` promise** (D265), replacing the one-line statement.
+3. **`weights` on `br.if`, `switch` and `if`, and a function entry count** (D269), with PGO.
+4. **A rematerialisation recipe on MIR values** (D276), in `mir.md`.
+5. **Foreseen, undecided:** an independence promise on `loop`, with (f).
+
+Graph regions are *not* added (D252).
+
+## Risks, and what slots in without redesign
+
+**Decided (Claude, 2026-12-11, D275):** each risk has a fallback that reuses the same skeleton,
+analyses and rule table, so none of them is a redesign.
+
+| risk | sign | fallback |
+|---|---|---|
+| The acyclic graph is too weak for loops: it cannot rewrite across a back edge | strength reduction and induction-variable choice done as alternatives lose to clang on loop kernels | The loop phase is already a per-loop search outside the graph. In the worst case it becomes a conventional LSR pass and a conventional LICM over the skeleton, using the same recurrence facts and costs. |
+| Partial redundancies stay (the graph does GVN and hoisting, not PRE) | a load or expression recomputed on one path of a diamond in hot code | A GVN-PRE skeleton pass over values and memory versions. |
+| Greedy extraction is far from optimal | the yardstick gap in `bench.md` exceeds a few percent | Tree covering by dynamic programming with cuts at shared values (D28's design) for selection, keeping the graph for the mid-end. |
+| Compile time: sessions cost more than the contract allows | a landing misses 2× or 5× | Lower the caps. With one alternative per value the engine is a single-pass GVN with destructive peepholes — still correct, still proved rules, with phase ordering back for that function. |
+| Trial inlining is too slow on large modules | module-phase time dominates | Decide from summaries instead: the callee's known optimised size and its recorded sensitivity to each argument, using the same cost numbers. |
+| Derived rules are too few: forms whose semantics is not a pure expression, or patterns the simplifier cannot normalise | the dead-forms report, or the 90% share is missed on a second target | Hand-written rules sit in the same table and are proved the same way; derivation is additive. |
+| The description's migration lags | A64 forms without `sem` | (d) proceeds form by form; a form without semantics keeps its D120 rule. |
+| Hoisting and sharing raise register pressure and cause spills | spill counts rise at `-O1` against `-O0` on some kernel | Rematerialisation recipes (D276), then a higher pressure charge in extraction. |
+| Refinement direction: a union seen from the wrong side | a class-consistency failure | The check that finds it is the mitigation; the engine has one constructor for unions, and its direction is tested by mutation. |
+| sysl itself: the engine stresses hashing, arenas and compile-time folding of large tables | a compiler gap or bug | Stop and report it (`~/dev/CLAUDE.md` Rule 9); no workaround. |

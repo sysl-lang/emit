@@ -215,13 +215,22 @@ A function whose end is reached returns: nothing from a `void` function or throu
 - A local is a slot named after it (`x`, then `x.1` for another `x`); a layout is named after what it
   is (`struct.tag`, `union.tag`, `struct.anon`, `a4.i32`) (D108).
 
+## Compound literals and anonymous members
+
+A compound literal in a function is an unnamed slot (`lit`, `lit.1`, …) of the function, initialized
+where the literal is evaluated, so each pass of a loop sets it again; its value is that of an
+lvalue of its type. At file scope it is an internal global (`lit`, `lit.1`, …) with the initializer's
+pieces, and its address is an address constant. A designator naming a member found only through an
+anonymous struct or union designates that anonymous member and goes on inside it; the items after
+it fill the rest of that member and then what follows it.
+
 ## Not lowered yet
 
 Each of these is refused at its place with `cmit cannot lower <what> yet` (D112): floating point,
-variable-length arrays (and `sizeof` of one), old-style function definitions, compound literals,
-wide string literals, a struct passed to a variadic function, a struct or union read by `va_arg`
-(both wait on a call's variadic arguments carrying `byval`, `ir.md § Calls`), a designator naming a member of an anonymous struct or union, an integer converted to a
-pointer in a static initializer, and a `case` label inside a nested statement of a structured
+variable-length arrays (and `sizeof` of one), wide string literals, a struct passed to a variadic
+function, a struct or union read by `va_arg` (both wait on a call's variadic arguments carrying
+`byval`, `ir.md § Calls`), an integer converted to a pointer in a static initializer, and a `case`
+label inside a nested statement of a structured
 function. `_Atomic`, `_Thread_local` and `_Complex` are refused by the parser before lowering.
 
 ## Testing
