@@ -1,0 +1,389 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.parsing.Span
+import sh.sysl.emit.ir as ir
+
+// Complex and imaginary numbers (C17 §6.2.5p11–13, Annex G; `docs/cmit.md` § Complex numbers).
+//
+// **A complex value is two IR values, its real part and its imaginary part, each of the
+// corresponding real type's format** (`V.v`, `V.im`): no aggregate, no memory, so every part is an
+// SSA value the optimiser sees. In memory it is the two parts in that order (§6.2.5p13). An imaginary
+// value is one IR value of its real type's format, and only its C type says it counts in units of
+// `i`.
+//
+// **An operand is never widened to a complex one** (§G.5): a real or imaginary operand of `+ - * /`
+// supplies the one part it has, so `2.0 * z` is two multiplications, `x + I*y` is the pair `(x, y)`
+// with no arithmetic at all, and an infinity is never multiplied by a zero the source did not write.
+// Only `z * w` of two complex operands and a division by a complex one need more: the product is the
+// four multiplications in line, and when both parts come out NaN — which no finite operands give
+// unless a product overflowed — the unit's own `__cmit_cmul` computes §G.5.1's answer; the quotient
+// is a call of `__cmit_cdiv` (`complex_rt.sysl`, D442).
+
+impl Lowerer
+    // -- types and constants ----------------------------------------------------------------------
+
+    // The layout of an object of the complex type `t`: its two parts, the real one first. One for
+    // each format, `complex.f32` and `complex.f64`.
+    complex_layout(*self, t: CType) -> ir.LayoutId
+        val ft = self.value_type(t, Span(0, 0))
+        val name = s"complex.${ir.type_text(self.m, ft)}"
+
+        self.array_layouts.get(name) match
+            Some(l) -> return l
+            None -> ()
+
+        val n = self.size_of(part_type(t))
+        var fields: Buf[ir.Field] = buf()
+
+        fields.push(ir.Field(ir.LeType(ft), 0))
+        fields.push(ir.Field(ir.LeType(ft), n))
+
+        val l = self.m.layout(ir.Layout(name, ir.ShStruct(fields), 2 * n, self.align_of(t)))
+
+        self.array_layouts.put(name, l)
+        l
+    end complex_layout
+
+    // The layout of an object of type `t` that has one (`has_layout`).
+    object_layout(*self, t: CType, at: Span) -> ir.LayoutId = if is_complex(t) then self.complex_layout(t) else self.layout_of(t, at)
+
+    // The parts of the constant `e` when its type is complex or imaginary and the checker folded it,
+    // in its own format: an imaginary constant's real part is zero.
+    cvalue_of(self, e: Expr) -> Option[Cx] = self.c.typed_of(e) match
+        Some(t) ->
+            if is_complex(t.ty) then
+                (t.fval, t.ival) match
+                    (Some(x), Some(y)) -> Some(Cx(x, y))
+                    _ -> None
+            elif is_imaginary(t.ty) then
+                t.fval match
+                    Some(y) -> Some(Cx(0.0, y))
+                    None -> None
+            else
+                None
+        None -> None
+
+    // The arithmetic constant `e` as a complex value in the format of the floating type `k`, as the
+    // checker converts one (`Checker.as_complex`): an integer or a real value has a zero imaginary
+    // part, an imaginary one a zero real part.
+    const_parts(self, e: Expr, k: FloatKind) -> Option[Cx]
+        val et = self.type_of(e)
+        val (from, to) = (self.single(et), self.t.single(k))
+
+        self.cvalue_of(e) match
+            Some(c) -> return Some(Cx(convert_float_value(from, to, c.re), convert_float_value(from, to, c.im)))
+            None -> ()
+
+        self.fvalue_of(e) match
+            Some(x) -> return Some(Cx(convert_float_value(from, to, x), 0.0))
+            None -> ()
+
+        self.value_of(e) match
+            Some(n) -> Some(Cx(float_of_int(self.t, self.tables.int_kind(et), n, to), 0.0))
+            None -> None
+    end const_parts
+
+    // The two constants a static object of the complex type `t` holds when `e` initializes it.
+    complex_consts(*self, t: CType, e: Expr) -> (ir.ConstId, ir.ConstId)
+        val pt = part_type(t)
+
+        self.const_parts(e, float_kind(t)) match
+            Some(c) -> (self.float_const(pt, c.re), self.float_const(pt, c.im))
+            None ->
+                self.nyi(e.span, "this static initializer")
+                (self.float_const(pt, 0.0), self.float_const(pt, 0.0))
+    end complex_consts
+
+    // The constant `c` as a value of the complex or imaginary type `t`.
+    complex_constant(*self, t: CType, c: Cx) -> V
+        val pt = part_type(t)
+
+        if is_complex(t) then V(self.float_value(pt, c.re), t, self.float_value(pt, c.im)) else V(self.float_value(pt, c.im), t)
+
+    // -- parts ------------------------------------------------------------------------------------
+
+    // The real part of the arithmetic value `x` as a value of a real type, when it has one: a
+    // complex number's, or a real value itself.
+    re_part(self, x: V) -> Option[V] = x.ty.kind match
+        TComplex(k) -> Some(V(x.v, t_float_of(k)))
+        TImaginary(_) -> None
+        _ -> Some(V(x.v, x.ty))
+
+    // The imaginary part of `x` as a value of a real type, when it has one: a complex number's, or
+    // an imaginary value's one value.
+    im_part(self, x: V) -> Option[V] = x.ty.kind match
+        TComplex(k) -> Some(V(x.im, t_float_of(k)))
+        TImaginary(k) -> Some(V(x.v, t_float_of(k)))
+        _ -> None
+
+    // The part `p` converted to the real floating type `pt`, when there is one.
+    part_in(*self, p: Option[V], pt: CType, at: Span) -> Option[ir.ValueId] = p match
+        Some(v) -> Some(self.scalar_conv(v, pt, at))
+        None -> None
+
+    // The part `p`, or a positive zero of `pt` where the operand had none (§6.3.1.7p1, §G.4).
+    part_or_zero(*self, p: Option[ir.ValueId], pt: CType) -> ir.ValueId = p match
+        Some(v) -> v
+        None -> self.float_value(pt, 0.0)
+
+    // The value of the floating type `t` whose parts are `re` and `im`: a complex type takes both,
+    // an imaginary type the imaginary one, a real type the real one.
+    of_parts(*self, t: CType, re: Option[ir.ValueId], im: Option[ir.ValueId]) -> V
+        val pt = part_type(t)
+
+        if is_complex(t) then return V(self.part_or_zero(re, pt), t, self.part_or_zero(im, pt))
+
+        V(self.part_or_zero(if is_imaginary(t) then im else re, pt), t)
+    end of_parts
+
+    // -- memory -----------------------------------------------------------------------------------
+
+    // The complex object `x` loaded: its real part, and its imaginary part one part's size on.
+    load_complex(*self, x: LV, at: Span) -> V
+        val pt = part_type(x.ty)
+        val ft = self.value_type(pt, at)
+        val re = self.b.load(ft, x.addr, self.align_of(x.ty), x.ty.q.is_volatile)
+        val im = self.b.load(ft, self.offset(x.addr, self.size_of(pt)), self.align_of(x.ty), x.ty.q.is_volatile)
+
+        V(re, unqual(x.ty), im)
+    end load_complex
+
+    // Stores `v`, of `x`'s type, to `x`, and gives the value it then holds: a complex number's two
+    // parts, any other value as `stored` has it.
+    store_v(*self, x: LV, v: V, at: Span) -> V
+        if !is_complex(x.ty) then return self.stored(x, v.v, at)
+
+        val n = self.size_of(part_type(x.ty))
+
+        self.b.store(v.v, x.addr, self.align_of(x.ty), x.ty.q.is_volatile)
+        self.b.store(v.im, self.offset(x.addr, n), self.align_of(x.ty), x.ty.q.is_volatile)
+        V(v.v, unqual(x.ty), v.im)
+    end store_v
+
+    // -- conversions ------------------------------------------------------------------------------
+
+    // `x` converted to `to`, one of them complex or imaginary (§6.3.1.6, §6.3.1.7, §G.4):
+    //
+    // - to a complex type, each part converted, a part the operand lacks a positive zero;
+    // - to an imaginary type, the imaginary part converted — a positive zero for a real operand;
+    // - to a real floating or an integer type, the real part converted, the imaginary part
+    //   discarded — a positive zero, or 0, for an imaginary operand;
+    // - to `_Bool`, 1 unless the value compares equal to 0 (§6.3.1.2): unless every part does.
+    complex_conv(*self, x: V, to: CType, at: Span) -> V
+        val re = self.re_part(x)
+        val im = self.im_part(x)
+
+        if is_complex(to) || is_imaginary(to)
+            val pt = part_type(to)
+
+            return self.of_parts(to, self.part_in(re, pt, at), self.part_in(im, pt, at))
+
+        if to.kind is TInt(Bool) then return V(self.complex_truth(x, true), to)
+
+        re match
+            Some(v) -> V(self.scalar_conv(v, to, at), to)
+            None ->
+                if is_floating(to) then V(self.float_value(to, 0.0), to)
+                elif is_integer(to) then V(self.int_value(to, 0), to)
+                else self.placeholder(to)
+    end complex_conv
+
+    // Whether the complex or imaginary value `v` is true — some part does not compare equal to zero,
+    // so a NaN part makes it true — as an `i1` that is `want` exactly then.
+    complex_truth(*self, v: V, want: bool) -> ir.ValueId
+        val env = ir.fp_default()
+        var t = NO_VALUE
+
+        for p in [self.re_part(v), self.im_part(v)]
+            p match
+                Some(x) ->
+                    val c = self.b.fcmp(if want then ir.FpUne else ir.FpOeq, env, x.v, self.float_value(x.ty, 0.0))
+
+                    t = if t == NO_VALUE then c else self.b.bit(if want then ir.BwOr else ir.BwAnd, t, c)
+                None -> ()
+
+        t
+    end complex_truth
+
+    // `a == b` (`equal`) or `a != b`, one of them complex or imaginary, as an `i1`: each part
+    // compared in the common format, a part an operand lacks a zero (§6.5.9p4, §6.3.1.8). Equal when
+    // both parts are; a NaN part makes them unequal.
+    complex_equal(*self, a: V, b: V, equal: bool, at: Span) -> ir.ValueId
+        val env = ir.fp_default()
+        val pt = t_float_of(self.tables.common_kind(a.ty, b.ty))
+        var t = NO_VALUE
+
+        for (p, q) in [(self.re_part(a), self.re_part(b)), (self.im_part(a), self.im_part(b))]
+            if p.is_none() && q.is_none() then continue
+
+            val x = self.part_or_zero(self.part_in(p, pt, at), pt)
+            val y = self.part_or_zero(self.part_in(q, pt, at), pt)
+            val c = self.b.fcmp(if equal then ir.FpOeq else ir.FpUne, env, x, y)
+
+            t = if t == NO_VALUE then c else self.b.bit(if equal then ir.BwAnd else ir.BwOr, t, c)
+
+        t
+    end complex_equal
+
+    // `__builtin_creal(x)`, `__builtin_cimag(x)` or `__builtin_conj(x)` (`what`) in the real type
+    // `k`: the argument converted to the complex type of `k`, then the one part, or both with the
+    // imaginary part's sign flipped. No operation but the conversion's and `conj`'s `fneg`.
+    part_builtin(*self, what: string, k: FloatKind, x: Expr, e: Expr) -> V
+        val v = self.rv(x)
+
+        self.at(e.span.start)
+
+        val z = self.conv_v(v, t_complex_of(k), e.span)
+
+        if what == "creal" then V(z.v, t_float_of(k))
+        elif what == "cimag" then V(z.im, t_float_of(k))
+        else V(z.v, t_complex_of(k), self.fneg(z.im))
+    end part_builtin
+
+    // -- arithmetic -------------------------------------------------------------------------------
+
+    private fbin(*self, k: ir.FBin, x: ir.ValueId, y: ir.ValueId) -> ir.ValueId = self.b.fbin(k, ir.fp_default(), x, y)
+
+    private fneg(*self, x: ir.ValueId) -> ir.ValueId = self.b.fun(ir.FuNeg, ir.fp_default(), x)
+
+    // `x * y`; the other operand itself when one is the constant 1, as the imaginary unit `I` is:
+    // that product is exact for every value, so `I * y` costs nothing.
+    private product(*self, x: ir.ValueId, y: ir.ValueId, pt: CType) -> ir.ValueId
+        if self.const_float(x, pt) == Some(1.0) then return y
+
+        if self.const_float(y, pt) == Some(1.0) then return x
+
+        self.fbin(ir.FbMul, x, y)
+    end product
+
+    // One part of `a + b` or `a - b`: the operation where both operands have the part, the part
+    // itself where one has — negated when it is the right operand of `-` — and none where neither.
+    private sum_part(*self, op: string, x: Option[ir.ValueId], y: Option[ir.ValueId]) -> Option[ir.ValueId] = (x, y) match
+        (Some(p), Some(q)) -> Some(self.fbin(if op == "+" then ir.FbAdd else ir.FbSub, p, q))
+        (Some(p), None) -> Some(p)
+        (None, Some(q)) -> Some(if op == "-" then self.fneg(q) else q)
+        (None, None) -> None
+
+    // `a op b` for `+ - * /`, one of them complex or imaginary, as `fold_complex` folds it
+    // (`check_complex.sysl`): each operand's parts converted to the common real type, and only the
+    // parts it has taking part (§G.5). The result is of the common type for `+ -` and of
+    // `TypeTables.product` for `* /`.
+    complex_arith(*self, op: string, a: V, b: V, at: Span) -> V
+        val rt = if op == "*" || op == "/" then self.tables.product(a.ty, b.ty) else self.tables.common(a.ty, b.ty)
+        val pt = part_type(rt)
+        val ar = self.part_in(self.re_part(a), pt, at)
+        val ai = self.part_in(self.im_part(a), pt, at)
+        val br = self.part_in(self.re_part(b), pt, at)
+        val bi = self.part_in(self.im_part(b), pt, at)
+
+        if op == "+" || op == "-" then return self.of_parts(rt, self.sum_part(op, ar, br), self.sum_part(op, ai, bi))
+
+        val (da, db) = (domain_of(a.ty), domain_of(b.ty))
+
+        if op == "*"
+            return (da, db) match
+                (DReal, DImaginary) -> self.of_parts(rt, None, Some(self.product(ar.unwrap(), bi.unwrap(), pt)))
+                (DImaginary, DReal) -> self.of_parts(rt, None, Some(self.product(ai.unwrap(), br.unwrap(), pt)))
+                (DImaginary, DImaginary) -> self.of_parts(rt, Some(self.fneg(self.product(ai.unwrap(), bi.unwrap(), pt))), None)
+                (DReal, DComplex) ->
+                    val re = self.product(ar.unwrap(), br.unwrap(), pt)
+
+                    self.of_parts(rt, Some(re), Some(self.product(ar.unwrap(), bi.unwrap(), pt)))
+                (DComplex, DReal) ->
+                    val re = self.product(ar.unwrap(), br.unwrap(), pt)
+
+                    self.of_parts(rt, Some(re), Some(self.product(ai.unwrap(), br.unwrap(), pt)))
+                (DImaginary, DComplex) ->
+                    val re = self.fneg(self.product(ai.unwrap(), bi.unwrap(), pt))
+
+                    self.of_parts(rt, Some(re), Some(self.product(ai.unwrap(), br.unwrap(), pt)))
+                (DComplex, DImaginary) ->
+                    val re = self.fneg(self.product(ai.unwrap(), bi.unwrap(), pt))
+
+                    self.of_parts(rt, Some(re), Some(self.product(ar.unwrap(), bi.unwrap(), pt)))
+                _ -> self.complex_mul(rt, ar.unwrap(), ai.unwrap(), br.unwrap(), bi.unwrap())
+
+        (da, db) match
+            (DReal, DImaginary) -> self.of_parts(rt, None, Some(self.fneg(self.fbin(ir.FbDiv, ar.unwrap(), bi.unwrap()))))
+            (DImaginary, DReal) -> self.of_parts(rt, None, Some(self.fbin(ir.FbDiv, ai.unwrap(), br.unwrap())))
+            (DImaginary, DImaginary) -> self.of_parts(rt, Some(self.fbin(ir.FbDiv, ai.unwrap(), bi.unwrap())), None)
+            (DComplex, DReal) ->
+                val re = self.fbin(ir.FbDiv, ar.unwrap(), br.unwrap())
+
+                self.of_parts(rt, Some(re), Some(self.fbin(ir.FbDiv, ai.unwrap(), br.unwrap())))
+            (DComplex, DImaginary) ->
+                val re = self.fbin(ir.FbDiv, ai.unwrap(), bi.unwrap())
+
+                self.of_parts(rt, Some(re), Some(self.fneg(self.fbin(ir.FbDiv, ar.unwrap(), bi.unwrap()))))
+            _ ->
+                // A complex divisor: the dividend's missing part is a positive zero.
+                val f = self.runtime_func("__cmit_cdiv", pt)
+                val call = self.b.call(f, [self.part_or_zero(ar, pt), self.part_or_zero(ai, pt), br.unwrap(), bi.unwrap()])
+
+                V(self.b.result(call, 0), rt, self.b.result(call, 1))
+    end complex_arith
+
+    // `(a + ib)(c + id)`: the four products, their difference and their sum; and where both come out
+    // NaN, an `if` region calls `__cmit_cmul`, which gives the infinity §G.5.1 asks for when an
+    // operand was infinite or a product overflowed, and the two NaNs again when none was.
+    private complex_mul(*self, rt: CType, a: ir.ValueId, b: ir.ValueId, c: ir.ValueId, d: ir.ValueId) -> V
+        val env = ir.fp_default()
+        val pt = part_type(rt)
+        val ft = self.value_type(pt, Span(0, 0))
+        val (ac, bd) = (self.fbin(ir.FbMul, a, c), self.fbin(ir.FbMul, b, d))
+        val (ad, bc) = (self.fbin(ir.FbMul, a, d), self.fbin(ir.FbMul, b, c))
+        val x = self.fbin(ir.FbSub, ac, bd)
+        val y = self.fbin(ir.FbAdd, ad, bc)
+        val nans = self.b.bit(ir.BwAnd, self.b.fcmp(ir.FpUno, env, x, x), self.b.fcmp(ir.FpUno, env, y, y))
+        val here = self.b.cur
+        val i = self.b.if_op(nans, [ft, ft], true)
+
+        self.b.at(self.b.entry_of(i, 0))
+
+        val call = self.b.call(self.runtime_func("__cmit_cmul", pt), [a, b, c, d])
+
+        self.b.yields([self.b.result(call, 0), self.b.result(call, 1)])
+        self.b.at(self.b.entry_of(i, 1))
+        self.b.yields([x, y])
+        self.b.at(here)
+        V(self.b.result(i, 0), rt, self.b.result(i, 1))
+    end complex_mul
+
+    // The function of the complex runtime named `stem` for the format of the real type `pt`
+    // (`__cmit_cmul_f`, `__cmit_cdiv_d`): four parts in, two out. Declared on its first use, and
+    // defined when the unit's own functions are (`define_runtime`).
+    private runtime_func(*self, stem: string, pt: CType) -> ir.FuncId
+        val name = s"${stem}_${if self.single(pt) then "f" else "d"}"
+
+        self.funcs.get(name) match
+            Some(f) -> return f
+            None -> ()
+
+        val ft = self.value_type(pt, Span(0, 0))
+        val f = self.m.func(name, self.m.sig_with([ft, ft, ft, ft], [ir.PaNone, ir.PaNone, ir.PaNone, ir.PaNone], [ft, ft], [ir.PaNone, ir.PaNone], false, ir.CvC), ir.LkInternal)
+
+        self.funcs.put(name, f)
+        self.runtime.push(name)
+        f
+    end runtime_func
+
+    // Defines the functions of the complex runtime the unit called: their C text (`complex_rt.sysl`)
+    // is checked and lowered into this module as internal functions, so the interpreter runs them, the
+    // optimiser sees them, and the program needs no library for its own arithmetic.
+    define_runtime(*self)
+        if self.runtime.is_empty() then return
+
+        val c = check_text("<complex>", complex_runtime(self.t, self.runtime), self.t)
+        var l = new_lowerer(c, self.m, LowerOptions())
+
+        for name in self.runtime
+            l.funcs.put(name, self.funcs.get(name).unwrap())
+
+        l.unit()
+
+        if c.report().has_errors() then self.report.absorb(c.report())
+
+        self.report.absorb(l.report)
+    end define_runtime
+end Lowerer

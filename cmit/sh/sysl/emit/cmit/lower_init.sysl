@@ -215,7 +215,7 @@ impl Lowerer
                     val v = self.rv(e)
 
                     self.at(init.span.start)
-                    self.store(LV(addr, t), self.conv(v, unqual(t), e.span), e.span)
+                    self.store_v(LV(addr, t), self.conv_v(v, unqual(t), e.span), e.span)
                 IList(items) -> if !items.is_empty() then self.initialize(addr, t, items[0].init)
 
             return
@@ -249,7 +249,7 @@ impl Lowerer
                     val v = self.rv(e)
 
                     self.at(e.span.start)
-                    self.store(LV(at, leaf.ty, leaf.bf), self.conv(v, unqual(leaf.ty), e.span), e.span)
+                    self.store_v(LV(at, leaf.ty, leaf.bf), self.conv_v(v, unqual(leaf.ty), e.span), e.span)
                 LCopy(e) ->
                     val v = self.rv(e)
 
@@ -335,8 +335,8 @@ impl Lowerer
             Some(g) -> return g
             None -> ()
 
-        val g = if self.is_aggregate(s.ty)
-            self.m.layout_global(s.name, self.layout_of(s.ty, at), None, self.object_align(s), false, ir.LkExport)
+        val g = if self.has_layout(s.ty)
+            self.m.layout_global(s.name, self.object_layout(s.ty, at), None, self.object_align(s), false, ir.LkExport)
         else
             self.m.global(ir.scalar_global(s.name, self.mem_type(s.ty, at), None, self.object_align(s), false, ir.LkExport))
 
@@ -358,8 +358,8 @@ impl Lowerer
     // Its global is known before its initializer is read, which may take its address.
     define_static(*self, idx: usize, s: &Sym, init: Option[Init], at: Span)
         val name = self.fresh_global_name(s"${self.fname}.${s.name}")
-        val g = if self.is_aggregate(s.ty)
-            self.m.layout_global(name, self.layout_of(s.ty, at), None, self.object_align(s), false, ir.LkInternal)
+        val g = if self.has_layout(s.ty)
+            self.m.layout_global(name, self.object_layout(s.ty, at), None, self.object_align(s), false, ir.LkInternal)
         else
             self.m.global(ir.scalar_global(name, self.mem_type(s.ty, at), None, self.object_align(s), false, ir.LkInternal))
 
@@ -379,8 +379,8 @@ impl Lowerer
         val t = self.type_of(e)
         val name = self.fresh_global_name("lit")
         val align = self.align_of(t)
-        val g = if self.is_aggregate(t)
-            self.m.layout_global(name, self.layout_of(t, e.span), None, align, false, ir.LkInternal)
+        val g = if self.has_layout(t)
+            self.m.layout_global(name, self.object_layout(t, e.span), None, align, false, ir.LkInternal)
         else
             self.m.global(ir.scalar_global(name, self.mem_type(t, e.span), None, align, false, ir.LkInternal))
 
@@ -414,7 +414,20 @@ impl Lowerer
         gl.constant = constant
         gl.align = align
 
-        if self.is_aggregate(t)
+        if is_complex(t)
+            // A complex object's two parts, each a constant of its own.
+            var pieces: Buf[ir.Piece] = buf()
+
+            init match
+                Some(i) ->
+                    val (re, im) = self.complex_consts(t, scalar_init(i))
+
+                    pieces.push(ir.Piece(0, ir.PvConst(re)))
+                    pieces.push(ir.Piece(self.size_of(part_type(t)), ir.PvConst(im)))
+                None -> ()
+
+            gl.pieces = Some(pieces)
+        elif self.is_aggregate(t)
             var pieces: Buf[ir.Piece] = buf()
 
             init match
@@ -435,7 +448,7 @@ impl Lowerer
     // The zero value of the scalar type `t` in memory.
     zero_const(*self, t: CType) -> ir.ConstId =
         if is_ptr(t) then self.m.null_ptr(self.m.ptr())
-        elif is_floating(t) then self.float_const(t, 0.0)
+        elif is_fp(t) then self.float_const(t, 0.0)
         else self.m.const_int(self.mem_type(t, Span(0, 0)), 0)
 
     // The constant the expression `e` gives a static object of scalar type `t` (§6.6): an arithmetic
@@ -443,22 +456,24 @@ impl Lowerer
     // type rounded to nearest even, a floating value to another format rounded once, a floating
     // value to an integer type truncated toward zero — a null pointer, or an address constant.
     scalar_const(*self, t: CType, e: Expr) -> ir.ConstId
-        if is_floating(t)
-            val x = self.fvalue_of(e) match
-                Some(x) -> Some(convert_float_value(self.single(self.type_of(e)), self.single(t), x))
-                None -> self.value_of(e) match
-                    Some(n) -> Some(float_of_int(self.t, self.tables.int_kind(self.type_of(e)), n, self.single(t)))
-                    None -> None
-
-            return x match
-                Some(x) -> self.float_const(t, x)
+        // A real floating object takes the constant's real part and an imaginary one its imaginary
+        // part, each converted to the object's format (§6.3.1.7, §G.4).
+        if is_floating(t) || is_imaginary(t)
+            return self.const_parts(e, float_kind(t)) match
+                Some(c) -> self.float_const(t, if is_imaginary(t) then c.im else c.re)
                 None ->
                     self.nyi(e.span, "this static initializer")
                     self.zero_const(t)
 
-        if is_floating(self.type_of(e)) && is_integer(t)
-            self.fvalue_of(e) match
-                Some(x) -> return self.m.const_int(self.mem_type(t, Span(0, 0)), int_of_float(self.t, self.tables.int_kind(t), x))
+        // A floating constant to an integer truncates its real part toward zero; to `_Bool` it is 1
+        // unless every part is zero.
+        if is_fp(self.type_of(e)) && is_integer(t)
+            self.const_parts(e, float_kind(self.type_of(e))) match
+                Some(c) ->
+                    val n = if t.kind is TInt(Bool) then (if c.re != 0.0 || c.im != 0.0 then 1 else 0)
+                        else int_of_float(self.t, self.tables.int_kind(t), c.re)
+
+                    return self.m.const_int(self.mem_type(t, Span(0, 0)), n)
                 None -> ()
 
         self.value_of(e).or_else(() -> self.cast_integer(e)) match
@@ -638,6 +653,14 @@ impl Lowerer
 
                             self.put_span(&spans, lo, hi - lo, ir.PvBytes(old))
                         None ->
+                            if is_complex(leaf.ty)
+                                val (re, im) = self.complex_consts(leaf.ty, e)
+                                val n = self.size_of(part_type(leaf.ty))
+
+                                self.put_span(&spans, leaf.offset, n, ir.PvConst(re))
+                                self.put_span(&spans, leaf.offset + n, n, ir.PvConst(im))
+                                continue
+
                             val c = self.scalar_const(leaf.ty, e)
 
                             self.put_span(&spans, leaf.offset, self.size_of(leaf.ty), ir.PvConst(c))

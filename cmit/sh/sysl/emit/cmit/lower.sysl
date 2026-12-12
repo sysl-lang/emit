@@ -72,10 +72,13 @@ lower_text(name: string, text: string, opts: LowerOptions = LowerOptions(), targ
 
 // A value as an expression gives it: the IR value and its C type, after lvalue conversion (arrays
 // and functions are pointers by then; a bit-field read has its promoted type). A struct or union is
-// the address of its bytes. `void` has no value (`NO_VALUE`).
+// the address of its bytes. `void` has no value (`NO_VALUE`). A complex number is two values, its
+// real part `v` and its imaginary part `im`, each of the corresponding real type's IR type (D441); an
+// imaginary one is its one value.
 struct V
     v: ir.ValueId
     ty: CType
+    im: ir.ValueId = NO_VALUE
 
 val NO_VALUE = ir.ValueId(0xffffffff)
 
@@ -149,6 +152,9 @@ struct Lowerer
     dim_slots: Map[usize, ir.SlotId]
     vlas: Buf[ir.ValueId]
     label_vlas: Map[string, usize]
+    // The functions of the complex runtime the unit calls (`complex_rt.sysl`), each defined once the
+    // unit's own are.
+    runtime: Buf[string]
 end Lowerer
 
 // Until its first function, the lowerer's builder writes to a function no module holds.
@@ -157,7 +163,7 @@ new_lowerer(c: Checked, m: &ir.Module, opts: LowerOptions) -> Lowerer
 
     Lowerer(c, m, opts, report(), c.checker.tables, c.checker.tables.target, map(), map(), map(), map(), map(), map(), map(),
         ir.Builder(m, idle, idle.entry(), ir.NOWHERE), "", t_void(), map(), map(), NO_VALUE, false, map(), false,
-        Jumps(None, None, None, None), None, map(), buf(), map())
+        Jumps(None, None, None, None), None, map(), buf(), map(), buf())
 
 impl Lowerer
     // -- diagnostics and locations --------------------------------------------------------------
@@ -226,13 +232,16 @@ impl Lowerer
     signed(self, t: CType) -> bool = self.t.signed(self.tables.int_kind(t))
 
     // The IR type of a scalar value of C type `t`: an integer of its width (`_Bool` is `i1`), `ptr`, or
-    // the float format the target gives a floating type.
+    // the float format the target gives a floating type — an imaginary type its one value's, a
+    // complex type each part's.
     value_type(*self, t: CType, at: Span) -> ir.TypeId = t.kind match
         TInt(Bool) -> self.m.int(1)
         TInt(k) -> self.m.int(u32(self.t.size(k) * 8))
         TEnum(_) -> self.m.int(u32(self.t.int_size * 8))
         TPtr(_) -> self.m.ptr()
         TFloat(k) -> self.float_type(k)
+        TComplex(k) -> self.float_type(k)
+        TImaginary(k) -> self.float_type(k)
         _ -> self.m.ptr()
 
     // The IR type of the floating type `k`: `f32` where the target holds it in binary32, else `f64`
@@ -249,9 +258,15 @@ impl Lowerer
     // Whether values of `t` live only in memory: a struct, a union or an array.
     is_aggregate(self, t: CType) -> bool = is_record(t) || is_array(t)
 
+    // Whether an object of `t` is described by a layout: an aggregate, or a complex number, whose two
+    // parts no one IR type holds.
+    has_layout(self, t: CType) -> bool = self.is_aggregate(t) || is_complex(t)
+
     // What a field, an element or a global of C type `t` is in a layout.
     elem_of(*self, t: CType, at: Span) -> ir.LElem
         if is_record(t) || is_array(t) then return ir.LeLayout(self.layout_of(t, at))
+
+        if is_complex(t) then return ir.LeLayout(self.complex_layout(t))
 
         ir.LeType(self.mem_type(t, at))
 
@@ -307,6 +322,7 @@ impl Lowerer
     array_name(*self, t: CType) -> string = t.kind match
         TArray(of, n, _) -> s"a${n.unwrap_or(0)}.${self.array_name(of)}"
         TRecord(_) -> self.m.layouts[self.layout_of(t, Span(0, 0)).ix()].name
+        TComplex(_) -> self.m.layouts[self.complex_layout(t).ix()].name
         TInt(Bool) -> "i8"
         _ -> ir.type_text(self.m, self.value_type(t, Span(0, 0)))
 
@@ -354,18 +370,25 @@ impl Lowerer
         TFunc(ret, params, v, _) -> self.sig_parts(unqual(ret), params, v, at)
         _ -> self.sig_parts(t_void(), buf(), false, at)
 
-    // The signature of a function returning `ret` that takes `params`.
+    // The signature of a function returning `ret` that takes `params`. A complex result is two
+    // results, and a complex parameter two parameters, its real part first — or one `byval` of its
+    // two parts where the platform passes the pair in memory whole (`FloatRegs`, D441).
     sig_parts(*self, ret: CType, params: Buf[CType], variadic: bool, at: Span) -> ir.SigId
         var ps: Buf[ir.TypeId] = buf()
         var pa: Buf[ir.PAttr] = buf()
         var rs: Buf[ir.TypeId] = buf()
         var ra: Buf[ir.PAttr] = buf()
+        var regs = FloatRegs(self.t.float_arg_regs())
 
         if is_record(ret)
             val (t, a) = self.param_of(ret, at, true)
 
             ps.push(t)
             pa.push(a)
+        elif is_complex(ret)
+            for _ in 0..<2
+                rs.push(self.value_type(ret, at))
+                ra.push(ir.PaNone)
         elif !is_void(ret)
             val (t, a) = self.param_of(ret, at, true)
 
@@ -373,6 +396,19 @@ impl Lowerer
             ra.push(a)
 
         for p in params
+            val whole = regs.takes(self.tables, decayed(p))
+
+            if is_complex(p)
+                if whole
+                    ps.push(self.m.ptr())
+                    pa.push(ir.PaByval(self.complex_layout(p)))
+                else
+                    for _ in 0..<2
+                        ps.push(self.value_type(p, at))
+                        pa.push(ir.PaNone)
+
+                continue
+
             val (t, a) = self.param_of(decayed(p), at, false)
 
             ps.push(t)
@@ -414,6 +450,8 @@ impl Lowerer
             x match
                 ExtFunc(f) -> self.function(f)
                 ExtDecl(_) -> ()
+
+        self.define_runtime()
     end unit
 
     // A file-scope declaration's objects, each defined here, tentatively or with an initializer, made a
@@ -440,6 +478,85 @@ impl Lowerer
             self.define_global(s.name, s, item.init, d.span)
     end file_declaration
 end Lowerer
+
+// The floating-point argument registers a call has left, counted as its arguments are taken in order,
+// to tell where a complex argument's two parts go. **A complex number is passed as its two parts,
+// one after the other**, which is where the platform's convention puts a pair of its real type —
+// in two registers, or in two stack slots once the registers are gone — but for one case: when one
+// register is left, the convention passes the pair in memory whole and gives the register up
+// (AAPCS64 §6.8.2 C.2–C.3: a homogeneous aggregate is never split), and `takes` answers true: that
+// argument travels `byval`, as the aggregate it is. Counting needs each earlier argument's share: one
+// for a real or imaginary floating value, two for a complex one, and a struct's or union's count of
+// floating members when it is a homogeneous aggregate of at most four (D441).
+struct FloatRegs
+    left: u64
+
+    // Takes the registers the parameter of type `t` uses; whether it is a complex number that goes to
+    // memory whole.
+    takes(*self, tables: TypeTables, t: CType) -> bool
+        if is_complex(t)
+            if self.left >= 2
+                self.left -= 2
+                return false
+
+            val split = self.left == 1
+
+            self.left = 0
+            return split
+
+        if is_floating(t) || is_imaginary(t)
+            if self.left > 0 then self.left -= 1
+
+            return false
+
+        homogeneous(tables, t) match
+            Some((n, _)) -> if n <= 4 then self.left = if self.left >= n then self.left - n else 0
+            None -> ()
+
+        false
+    end takes
+end FloatRegs
+
+// How many floating members the struct, union or array `t` is made of when it has no other and they
+// share one format (whether it is binary32 is the second answer): AAPCS64's homogeneous aggregate
+// (§5.9.5.1), as clang reads it on Darwin, where `long double` is `double`'s format. A complex member
+// counts two, an array its length times its element's; a union's count is its largest member's. A
+// bit-field, or an empty record, makes it none.
+homogeneous(tables: TypeTables, t: CType) -> Option[(u64, bool)]
+    t.kind match
+        TFloat(k) -> return Some((1, tables.target.single(k)))
+        TImaginary(k) -> return Some((1, tables.target.single(k)))
+        TComplex(k) -> return Some((2, tables.target.single(k)))
+        TArray(of, len, _) ->
+            val n = len.unwrap_or(0)
+
+            if n == 0 then return None
+
+            return homogeneous(tables, of) match
+                Some((c, s)) -> Some((c * n, s))
+                None -> None
+        TRecord(id) ->
+            val r = tables.records[id]
+            var count: u64 = 0
+            var single = false
+
+            if !r.complete then return None
+
+            for m in r.members
+                if m.width.is_some() then return None
+
+                val (c, s) = homogeneous(tables, m.ty) match
+                    Some(x) -> x
+                    None -> return None
+
+                if count > 0 && s != single then return None
+
+                single = s
+                count = if r.is_union then (if c > count then c else count) else count + c
+
+            return if count == 0 then None else Some((count, single))
+        _ -> return None
+end homogeneous
 
 // A parameter's type as the function receives it: an array a pointer to its element, a function a
 // pointer to it (§6.7.5.3p7, p8).

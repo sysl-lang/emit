@@ -1,0 +1,199 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.Buf
+import sysl.text.str_builder
+
+// The complex runtime: the two operations of complex arithmetic that are more than a few
+// instructions, **written in C and compiled into each unit that uses them** as internal functions
+// (`Lowerer.define_runtime`, D442). Where clang calls compiler-rt's `__muldc3` and `__divdc3`, cmit's
+// program carries its own: the interpreter runs it, the optimiser can inline it, and no library
+// stands between a program and its arithmetic. Each is §G.5.1's example, the algorithm compiler-rt
+// has, so a quotient agrees with clang's bit for bit.
+//
+// One text serves both formats: `T` is the real type (`float`, or the target's binary64 type), `S`
+// the name's suffix (`f`, `d`), `U` an unsigned integer type as wide as `T`, `L` the suffix of a
+// constant of `T`, and the format's numbers are filled in (`Shape`).
+
+// `__cmit_cmul_S(a, b, c, d)` is `(a + ib)(c + id)`, with the infinity §G.5.1 keeps where the plain
+// formula gives two NaNs: an infinite operand is boxed to ±1 and its NaN partner made a zero, or a
+// product overflowed, and the result is an infinity times the product computed again. The caller has
+// already found both parts NaN; the function is whole all the same.
+private val CMUL = raw"""
+    static T _Complex __cmit_cmul_S(T a, T b, T c, T d) {
+        T ac = a * c, bd = b * d, ad = a * d, bc = b * c;
+        T x = ac - bd, y = ad + bc;
+        if (x != x && y != y) {
+            int again = 0;
+            if (__builtin_isinf(a) || __builtin_isinf(b)) {
+                a = __cmit_sign_S(__builtin_isinf(a) ? 1 : 0, a);
+                b = __cmit_sign_S(__builtin_isinf(b) ? 1 : 0, b);
+                if (c != c) c = __cmit_sign_S(0, c);
+                if (d != d) d = __cmit_sign_S(0, d);
+                again = 1;
+            }
+            if (__builtin_isinf(c) || __builtin_isinf(d)) {
+                c = __cmit_sign_S(__builtin_isinf(c) ? 1 : 0, c);
+                d = __cmit_sign_S(__builtin_isinf(d) ? 1 : 0, d);
+                if (a != a) a = __cmit_sign_S(0, a);
+                if (b != b) b = __cmit_sign_S(0, b);
+                again = 1;
+            }
+            if (!again && (__builtin_isinf(ac) || __builtin_isinf(bd) || __builtin_isinf(ad) || __builtin_isinf(bc))) {
+                if (a != a) a = __cmit_sign_S(0, a);
+                if (b != b) b = __cmit_sign_S(0, b);
+                if (c != c) c = __cmit_sign_S(0, c);
+                if (d != d) d = __cmit_sign_S(0, d);
+                again = 1;
+            }
+            if (again) {
+                x = INF * (a * c - b * d);
+                y = INF * (a * d + b * c);
+            }
+        }
+        return x + __builtin_imaginary_i * y;
+    }
+    """
+
+// `__cmit_cdiv_S(a, b, c, d)` is `(a + ib) / (c + id)`: the divisor scaled by a power of two so that
+// its larger part is near 1 (`__cmit_logb_S`, `__cmit_scalb_S`: exact, so no intermediate overflows
+// that the quotient does not), the textbook quotient, scaled back; and where both parts come out NaN,
+// a dividend that is not NaN over zero is an infinity, an infinite dividend over a finite divisor an
+// infinity, and a finite dividend over an infinite divisor a zero.
+//
+// `__cmit_logb_S(m)` is `logb` of a value that is not negative: its binary exponent, a subnormal's
+// counted from its leading bit; the negative infinity for zero; an infinity or a NaN itself.
+// `__cmit_scalb_S(x, n)` is `scalbn`, `x` times 2 to the `n`, rounded once: a result in the subnormal
+// range is reached in one multiplication from a value still exact (musl's steps).
+private val CDIV = raw"""
+    static T __cmit_logb_S(T m) {
+        union { T f; U i; } u;
+        int e;
+        if (m != m) return m;
+        if (m == 0) return -INF;
+        u.f = m;
+        e = (int)(u.i >> MANT);
+        if (e == EMAX) return m;
+        if (e == 0) {
+            U bits = u.i;
+            e = 1;
+            while (!(bits >> MANT)) { bits <<= 1; e--; }
+        }
+        return (T)(e - BIAS);
+    }
+    static T __cmit_scalb_S(T x, int n) {
+        union { T f; U i; } u;
+        if (n > BIAS) {
+            x *= HUGE; n -= BIAS;
+            if (n > BIAS) { x *= HUGE; n -= BIAS; if (n > BIAS) n = BIAS; }
+        } else if (n < -(BIAS - 1)) {
+            x *= TINY * EXACT; n += BIAS - 1 - DIGITS;
+            if (n < -(BIAS - 1)) { x *= TINY * EXACT; n += BIAS - 1 - DIGITS; if (n < -(BIAS - 1)) n = -(BIAS - 1); }
+        }
+        u.i = (U)(BIAS + n) << MANT;
+        return x * u.f;
+    }
+    static T _Complex __cmit_cdiv_S(T a, T b, T c, T d) {
+        int e = 0;
+        T mc = __cmit_sign_S(c, 0), md = __cmit_sign_S(d, 0);
+        T m = mc != mc ? md : md != md ? mc : mc > md ? mc : md;
+        T l = __cmit_logb_S(m);
+        if (__builtin_isfinite(l)) {
+            e = (int)l;
+            c = __cmit_scalb_S(c, -e);
+            d = __cmit_scalb_S(d, -e);
+        }
+        T denom = c * c + d * d;
+        T x = __cmit_scalb_S((a * c + b * d) / denom, -e);
+        T y = __cmit_scalb_S((b * c - a * d) / denom, -e);
+        if (x != x && y != y) {
+            if (denom == 0 && (a == a || b == b)) {
+                x = __cmit_sign_S(INF, c) * a;
+                y = __cmit_sign_S(INF, c) * b;
+            } else if ((__builtin_isinf(a) || __builtin_isinf(b)) && __builtin_isfinite(c) && __builtin_isfinite(d)) {
+                a = __cmit_sign_S(__builtin_isinf(a) ? 1 : 0, a);
+                b = __cmit_sign_S(__builtin_isinf(b) ? 1 : 0, b);
+                x = INF * (a * c + b * d);
+                y = INF * (b * c - a * d);
+            } else if (l == INF && __builtin_isfinite(a) && __builtin_isfinite(b)) {
+                c = __cmit_sign_S(__builtin_isinf(c) ? 1 : 0, c);
+                d = __cmit_sign_S(__builtin_isinf(d) ? 1 : 0, d);
+                x = 0 * (a * c + b * d);
+                y = 0 * (b * c - a * d);
+            }
+        }
+        return x + __builtin_imaginary_i * y;
+    }
+    """
+
+// `__cmit_sign_S(m, s)` is `copysign`: `m` with the sign of `s`, a zero's and a NaN's too.
+private val SIGN = raw"""
+    static T __cmit_sign_S(T m, T s) {
+        union { T f; U i; } x, y;
+        x.f = m;
+        y.f = s;
+        x.i = (x.i & ~((U)1 << TOP)) | (y.i & ((U)1 << TOP));
+        return x.f;
+    }
+    """
+
+// What tells the two formats' texts apart.
+private struct Shape
+    suffix: string
+    // The real type, the unsigned integer type of its size, and the suffix of its constants.
+    ty: string
+    uint: string
+    lit: string
+    // The significand's stored bits, the exponent field's largest value, the bias, the sign's bit.
+    mant: int
+    emax: int
+    bias: int
+    top: int
+    // 2 to the largest exponent; 2 to the smallest normal one; 2 to the significand's digits.
+    huge: string
+    tiny: string
+    exact: string
+    digits: int
+end Shape
+
+// The C name of the unsigned integer type `bits` wide on `t`.
+private uint_of(t: Target, bits: u64) -> string
+    for k in [UInt, ULong, ULLong]
+        if t.bits(k) == bits then return int_name(k)
+
+    "unsigned long long"
+end uint_of
+
+private shape(t: Target, single: bool) -> Shape
+    if single then return Shape("f", "float", uint_of(t, 32), "f", 23, 255, 127, 31, "0x1p127f", "0x1p-126f", "0x1p24f", 24)
+
+    // The binary64 type: `double`, or `long double` where `double` is binary32.
+    val (ty, lit) = if t.single(Double) then ("long double", "L") else ("double", "")
+
+    Shape("d", ty, uint_of(t, 64), lit, 52, 2047, 1023, 63, s"0x1p1023${lit}", s"0x1p-1022${lit}", s"0x1p53${lit}", 53)
+end shape
+
+// `text` for the format `s`: each placeholder its value. The longer names go first, so none is read
+// as a shorter one's start.
+private shaped(text: string, s: Shape) -> string =
+    text.replace_all("DIGITS", s"${s.digits}").replace_all("EXACT", s.exact).replace_all("HUGE", s.huge).replace_all("TINY", s.tiny)
+        .replace_all("MANT", s"${s.mant}").replace_all("EMAX", s"${s.emax}").replace_all("BIAS", s"${s.bias}").replace_all("TOP", s"${s.top}")
+        .replace_all("INF", s"(1.0${s.lit} / 0.0${s.lit})").replace_all("_S(", s"_${s.suffix}(").replace_all("T ", s.ty + " ")
+        .replace_all("(T)", s"(${s.ty})").replace_all("U ", s.uint + " ").replace_all("(U)", s"(${s.uint})")
+
+// The C text defining the runtime functions `names` (`__cmit_cmul_f`, `__cmit_cdiv_d`, …) for target
+// `t`: each format's `__cmit_sign` once, then the functions asked for.
+complex_runtime(t: Target, names: Buf[string]) -> string
+    var b = str_builder()
+
+    for single in [true, false]
+        val s = shape(t, single)
+        val (mul, div) = (names.contains(s"__cmit_cmul_${s.suffix}"), names.contains(s"__cmit_cdiv_${s.suffix}"))
+
+        if mul || div then b.push(shaped(SIGN, s))
+
+        if mul then b.push(shaped(CMUL, s))
+
+        if div then b.push(shaped(CDIV, s))
+
+    b.finish()
+end complex_runtime
