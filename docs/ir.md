@@ -488,8 +488,10 @@ this: a VLA declared in a loop body dies at the end of each iteration (C17 §6.2
 - Restoring a mark after an outer restore has already freed past it is undefined behaviour, and so
   is restoring a mark taken in another activation.
 - Both operations have the effects `reads` and `writes`, so no memory access moves across them.
-- The interpreter ends the allocations' lives exactly. The AArch64 back end saves `sp` and moves it
-  back (`aarch64.md § The frame`).
+- The interpreter ends the allocations' lives exactly. When nothing made after the mark is still
+  alive, it also gives their addresses back, so storage freed on every pass of a loop lands where it
+  did before, as on a machine; a pointer to the dead storage keeps its provenance and is still caught
+  (D241). The AArch64 back end saves `sp` and moves it back (`aarch64.md § The frame`, D242).
 
 A front end restores on every edge that leaves the scope: a branch, a `break`, or a `goto` lowered
 as plain blocks. A `ret` or a `tail call` needs no restore.
@@ -497,6 +499,10 @@ as plain blocks. A `ret` or a `tail call` needs no restore.
 **Decided (Claude, 2026-12-10, D68):** marks with `stack.save` and `stack.restore`. Restoring a
 mark that is no mark of this activation, or that an outer restore freed past, is item 1 of the
 undefined-behaviour list (D92); a mark may be restored any number of times until then.
+**Decided (Claude, 2026-12-11, D240):** marks stay rather than an `alloca` whose life is a structured
+region's. A front end with a `goto` writes plain blocks, which never cross a region boundary, so a
+jump out of a VLA's scope — which C allows — could not be written; and the mark's lifetime is already
+exact in the semantics, which the interpreter checks.
 
 **Stack slots** are declared in the function header, not created by an operation:
 

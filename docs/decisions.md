@@ -2946,4 +2946,70 @@ a program relying on either is relying on undefined behaviour at the call's othe
 count mismatch* — stricter than the compiler cmit is held against, and the checker already warns.
 **Why:** the oracle for cmit is clang's observable behaviour, and the test values come from it.
 
+## D240. Dynamic stack allocation keeps D68's marks, not an `alloca` scoped to a region
+*2026-12-11 · `ir.md` § Memory · Decided (Claude, 2026-12-11, D240)*
+
+**Question:** LLVM's dynamic `alloca` with `stacksave`/`stackrestore` gives storage an implicit
+lifetime. EMIT has structured regions: should a dynamic allocation's life be a region's
+(`%p = alloca.scoped %n { … }`, freed wherever control leaves the region), so that freeing on every
+exit is the IR's job, not the front end's?
+**Decision:** no. `alloca` with `stack.save`/`stack.restore` marks stays (D68). It is already better
+than LLVM's at the level that matters: a mark is not a bare stack pointer but a recorded lifetime, so
+every misuse is undefined behaviour the interpreter names exactly (an access after the restore, a
+mark freed past, a mark from another activation), and storage never outlives the activation.
+**Alternatives:** *A region-scoped `alloca`* is the cleaner form where it applies, but cmit lowers a
+function with a `goto` as plain blocks (D109), and plain branches never cross a region boundary
+(D19), so a `goto` out of a VLA's scope could not be written at all. C allows exactly that jump
+(only a jump *into* the scope is refused, §6.8.6.1p1). A region form beside marks would be two
+mechanisms for one thing, and `flatten` turns every region into blocks before selection anyway, where
+it would become marks again. *Restoring by a verifier-checked pairing* (every path from a `stack.save`
+reaching its function's exit through a restore) would refuse correct code: a `ret` needs no restore.
+**Why:** one mechanism that serves both structured and flat front ends, with the lifetime made exact
+by the semantics rather than by the syntax.
+
+## D241. The interpreter gives a mark's addresses back when nothing made after it lives on
+*2026-12-11 · `interpreter.md` § Memory · Decided (Claude, 2026-12-11, D241)*
+
+**Decision:** when `stack.restore %m` leaves no allocation made after the mark alive, the next
+allocation's address goes back to where it was before the mark was taken. Storage made and freed on
+every pass of a loop lands at the same address each time, as it does on a machine.
+**Alternatives:** *Fresh addresses for ever* — the interpreter's earlier rule — makes a C program that
+checks its VLAs do not grow the stack (`before == after`, a common test) print a different answer
+from every real compiler, and the interpreter is the reference native runs are held to (D191).
+*Reusing the addresses of every dead allocation* would change heap and slot addresses as well, and
+nothing asks for it.
+**Why:** pointer identity is by provenance, not address (D90), so a dead allocation keeps its own:
+an access through a pointer to the freed storage is still undefined behaviour, caught, even when a
+live allocation now has the same address.
+
+## D242. AArch64's dynamic stack: an inline probe loop, `x29`-relative fixed objects, and the outgoing area kept at `sp`
+*2026-12-11 · `aarch64.md` § The frame · Decided (Claude, 2026-12-11, D242); supersedes D168 for `alloca`
+and `stack.save`/`stack.restore`*
+
+**Decision:**
+- `alloca %n` is one pseudo-instruction, `MAlloca`: `add x16, xn, #15`, `and x16, x16, #-16`, `sub
+  x17, sp, x16`, then a loop that steps `sp` down a page at a time and stores to each page before the
+  next (`sub sp, sp, #4096`, `cmp sp, x17`, `b.ls`, `str xzr, [sp]`, `b`), then `mov sp, x17`, `ldr
+  xzr, [sp]`, and `add xd, sp, #out`. Every allocation is probed whatever its size, `sp` stays
+  16-aligned, and the result is `out` bytes above `sp`, so the outgoing argument area stays at the
+  bottom of the stack, below the storage.
+- `stack.save` is `mov xd, sp`, `stack.restore` is `mov sp, xn`.
+- A function with an `alloca` or a restore (`Target.moves_sp`) always has a frame. The frame pass
+  reaches its slots, spill slots and incoming arguments from `x29` (a new frame reference, `FrFp`),
+  the outgoing area from `sp`, and its epilogue sets `sp` from `x29` (`sub sp, x29, #save-16`) before
+  restoring the pairs.
+- The final checker refuses an `sp`-relative address outside the outgoing area in such a function,
+  an `x29`-relative one in any other, and an `alloca` whose `out` is not the area's size.
+- An `alloca` aligned above 16 is refused (realignment, D72, is still not built).
+
+**Alternatives:** *`bl ___chkstk_darwin` per allocation* — clang's choice for large static frames —
+takes the size in `x15` and clobbers registers the allocator may hold live in mid-body; the inline loop
+uses only `x16`/`x17`, which EMIT never allocates. *Probing only above a page* needs a compare and a
+branch around the loop anyway; the loop already costs one iteration for a small size. *A base
+pointer* (`x19`) is only needed with realignment; without it `x29` is a fixed distance from every
+fixed object. *Moving the outgoing area into a call sequence* (`sub sp` before each call) adds two
+instructions per call in every such function; reserving it under the storage costs nothing.
+**Why:** a VLA is the only dynamic allocation C has, and C programs loop over them; each must be safe
+against the guard page on its own, and fixed objects must not move when `sp` does.
+
 
