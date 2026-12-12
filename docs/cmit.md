@@ -303,9 +303,13 @@ type and rounded to it.
   function's `...` or to a function called without a prototype is promoted to `double` (`fext`);
   an old-style definition's `float` parameter arrives as a `double` and is narrowed on entry
   (`ftrunc`, D198) unless an earlier prototype said `float`. `va_arg(ap, double)` is `va.arg f64`.
-  A struct holding floats is passed `byval` and returned `sret` as any struct is, and the interpreter runs it; the AArch64 back
-  end refuses one by name (`a struct holding floating point is not selected yet`) until it passes
-  homogeneous float aggregates in registers, so the tests of those wait, quoting it.
+  A struct holding floats is passed `byval` and returned `sret` as any struct is; which registers
+  it travels in is the target's to decide from its layout (`aarch64.md § The calling convention`,
+  D421), and cmit says nothing more.
+- **Structs and `...`.** A struct or union passed after a prototype's `...` is a copy passed
+  `byval`, and the call is made at a signature of its own that lists every argument after the dots
+  as it is passed (`call.indirect (i32, ..., byval %struct.p, f64) -> i32, @v(…)`, D420, D424);
+  `va_arg(ap, struct p)` is `va.arg %struct.p, %ap into` a temporary the expression names.
 - **`<float.h>`** is every C17 macro over cmit's predefined `__FLT_*__`, `__DBL_*__` and
   `__LDBL_*__` names, which the target states. **`<math.h>`** declares each function of §7.12 in its
   three types for libSystem; `HUGE_VAL`, `INFINITY` and `NAN` are constant quotients; and the
@@ -325,9 +329,7 @@ the program.
 ## Not lowered yet
 
 Each of these is refused at its place with `cmit cannot lower <what> yet` (D112):
-wide string literals, a struct passed to a variadic
-function, a struct or union read by `va_arg` (both wait on a call's variadic arguments carrying
-`byval`, `ir.md § Calls`), an integer converted to a pointer in a static initializer, and a `case`
+wide string literals, an integer converted to a pointer in a static initializer, and a `case`
 label inside a nested statement of a structured
 function. `_Atomic`, `_Thread_local` and `_Complex` are refused by the parser before lowering.
 

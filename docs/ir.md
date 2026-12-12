@@ -642,8 +642,18 @@ sig %s = (i32, ptr, byval %pair, ...) -> sret %pair  cc c
   - `va.arg %L, %ap into %dst` copies the next argument, passed as a `byval L`, into the memory at
     `%dst`, which must hold `L`. It serves C's `va_arg` of a struct, a union or a `_Complex`,
     wherever the convention put that argument: in the variadic area, behind a pointer, or, on a
-    target that passes variadic aggregates in registers, in the register save area. **Not built
-    yet**: it needs a call's arguments after the parameters to carry `byval`.
+    target that passes variadic aggregates in registers, in the register save area. `%L` after
+    `va.arg` is a layout's name; a type there is the scalar form.
+  - **The signature a call is made at may list arguments after its `...`**, each written as a
+    parameter is: `call.indirect (i32, ..., byval %pt, i32) -> i32, %f(%n, %p, %k)`. That is how an
+    argument after the parameters carries an attribute, and so how a struct is passed to a variadic
+    function by value: the operand is a pointer to it, as for any `byval`. Arguments the signature
+    does not list follow those it does and are passed plainly, by their own types, as a call of
+    `(i32, ...)` passes all of them. Such a call reaches a function whose signature is the part
+    before the `...` — `(i32, ...) -> i32` here — and no other; a `func` or a `decl` lists nothing
+    after its own `...`, and the verifier refuses one that does. A direct `call @f` is made at
+    `@f`'s own signature, so a call passing a struct after the dots is written `call.indirect` with
+    `@f` as its callee. **Decided (Claude, 2026-12-12, D420).**
 - `cc` names the convention: `c` (the platform's C), `fast` (EMIT's own, free to change), `cold`,
   `preserve_all`, or a target-specific one.
 - integer parameters narrower than the convention's register say how to widen: `i8 zext`, `i16 sext`

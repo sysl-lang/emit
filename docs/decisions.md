@@ -4214,3 +4214,116 @@ recognised library call is the optimiser's business (`afn`), not the front end's
 **Why:** the classification operations exist in the IR exactly (none rounds, none reads a NaN's
 payload), so the macros cost one or two operations and behave the same in the interpreter and on
 every target.
+
+## D420. The signature a call is made at lists the arguments after its `...`
+*2026-12-12 · `ir.md` § Calls; `ir/module.sysl`, `parse.sysl`, `print.sysl`, `verify.sysl`,
+`interp/machine.sysl`, `legal/legalise.sysl` · Decided (Claude, 2026-12-12, D420)*
+
+**Question:** D69 and D220 left a struct passed to a variadic function unbuilt, because "a call's
+arguments after the parameters must carry `byval`". Where does an argument after the `...` keep an
+attribute?
+**Decision:** in the signature the call is made at. A signature may list arguments after its
+`...`, each written as a parameter is — `(i32, ..., byval %pt, i32) -> i32` — and `Sig` counts how
+many of its parameters those are (`extras`). Only the signature written at a `call.indirect` lists
+any; a `func`'s and a `decl`'s end at the dots (the parser and the verifier refuse otherwise).
+Arguments a signature does not list still follow, passed plainly by their own types, as before.
+A call made at such a signature reaches a function whose signature is the part before the dots
+(`Module.sig_reaches`), which is what the interpreter's check of an indirect call now asks. The
+callee reads the struct with `va.arg %L, %ap into %dst` (D69, now built). A direct `call @f` is
+still made at `@f`'s own signature, so a front end passing a struct after the dots writes
+`call.indirect` with `@f`'s address as the callee.
+**Alternatives:** *LLVM's way: attributes on each call site's arguments, in a table beside the
+instruction* — a second carrier of ABI facts next to the signature, which every transform that
+rebuilds a call must remember to copy, and which may contradict the callee's; a dropped `byval`
+is a silent miscompile. Here an operation's payload is one `SigId`, which no pass can lose.
+*A marker operation* (`%a = byval %L, %p`, usable only as a variadic argument) — a value that is
+not a value: it could reach a block parameter or a store, and the interpreter and the verifier
+would have to chase definitions to learn what a call passes. *A side table on the function
+keyed by instruction* — lost by legalisation and the optimiser, which rebuild functions. *A
+signature on every call, direct ones too* — the cleaner end state, since a call through an
+unprototyped or mismatched C declaration wants it as well; it changes `OpCall` everywhere and is
+left for when a second need pays for it.
+**Why:** everything a target must know to place a call's arguments is in one interned value, the
+verifier checks listed arguments by the rule it already has for parameters, and legalisation
+makes them legal by the code that does parameters. The cost is that a direct call with a struct
+after the dots is spelled indirectly (D424).
+
+## D421. Whether a struct is a homogeneous floating aggregate is the target's classifier's to say, from the layout
+*2026-12-12 · `aarch64.md` § The calling convention; `a64/abi.sysl`, `calls.sysl` · Decided
+(Claude, 2026-12-12, D421)*
+
+**Question:** a struct of one to four `float`s or `double`s travels in `v` registers on AArch64,
+one mixing floats with integers in `x` registers or memory. Which layer decides which a struct
+is: the front end, legalisation, or the target?
+**Decision:** the target's one classifier (`classify`, D124), on the IR layout flattened as
+AAPCS64 § 5.9.5 flattens it (D73): nested layouts and arrays opened to their scalars, fields at one
+offset counted once (a union), an empty layout no element; homogeneous when every scalar is the
+one of `f32` and `f64`, there are one to four, and they fill the layout. A front end says only
+`byval %L` and `sret %L`; legalisation passes both through. Entries, calls and returns are all
+selected from the boundary the classifier answers, so the two sides of a call cannot disagree,
+and the classifier's answers are tested against what clang does with the same C struct.
+**Alternatives:** *The front end classifies and passes each member as a scalar* (clang's way for
+LLVM: `{float, float}` becomes two `float` parameters, or `[2 x float]`, per target) — the ABI
+leaks into every front end, each must know every target's rules, and the all-or-nothing rule and
+the bank closing need the classifier's register counts, which a front end cannot see. *A flag on
+the layout* (`hfa`) — the layout already holds the facts; a flag could contradict them.
+*Legalisation rewrites the signature* — it is target-neutral below the table, and the choice
+between registers and the stack depends on the arguments before it.
+**Why:** EMIT owns the C convention (`design.md`, D40, D220); a C front end for EMIT never
+reads an ABI document.
+
+## D422. A struct holding `f16`, `bf16`, `f128` or a vector is refused at a boundary, by the type's name
+*2026-12-12 · `aarch64.md` § The calling convention; `a64/abi.sysl` · Decided (Claude,
+2026-12-12, D422)*
+
+**Question:** the classifier places `f32` and `f64` members. What of a `byval` or `sret` layout
+holding another float format or a vector?
+**Decision:** refused, passed or returned or read by `va.arg`, naming the layout and the first
+such type it holds: ``passes `%h16` by value, and a struct holding `f16` is not placed``. The
+old refusal of every struct holding floating point is gone.
+**Alternatives:** *Treat such a struct as bytes* (16 or fewer in `x` registers, larger by
+address) — right for a mixed struct, wrong for one that the platform's rule makes homogeneous: two
+`_Float16`s travel in `h0`, `h1`, four `float` vectors in `v0`–`v3`. EMIT's code would link
+against clang's and read garbage, with nothing saying so.
+**Why:** a refusal that names the type costs a user one message; a silent disagreement at a
+boundary costs a debugging session. The refusal goes when half floats and vectors are placed.
+
+## D423. A struct after the `...` on Darwin: copied into the argument area, or its address there
+*2026-12-12 · `aarch64.md` § The calling convention; `a64/abi.sysl`, `rules.sysl`,
+`interp/machine.sysl` · Decided (Claude, 2026-12-12, D423)*
+
+**Question:** where does AArch64 Darwin put a struct passed after the `...`, and how does
+`va.arg %L, %ap into %dst` find it?
+**Decision:** as clang does, each line checked in its output. On the stack, never in registers; a
+homogeneous floating aggregate or any struct of 16 bytes or fewer copied into the variadic area in
+a slot of its bytes rounded up to 8, aligned to 16 when the layout is aligned to more than 8; a
+larger struct the address of the caller's copy, in an 8-byte slot; an empty struct no slot.
+`va.arg` of a layout is selected directly (D220): load the list, round it up to 16 where the
+layout asks, copy from it — or from behind the address its slot holds — and store the list moved
+past the slot. The classifier and the selection of `va.arg` share the two predicates
+(`va_in_place`, `va_align`), so a caller and a callee compiled by EMIT cannot differ. The IR
+interpreter, which is target-neutral, copies every such struct into its variadic area itself,
+whatever its size, aligned the same way: no program can tell.
+**Alternatives:** *Lower `va.arg` of a struct in the front end to pointer arithmetic* — refused by
+D220: it is this target's convention, and AAPCS64 proper and SysV read a register save area.
+**Why:** the platform fixes the placement; ours is only that the knowledge sits in one file.
+
+## D424. cmit lists every argument after the dots when one of them is a struct, and calls through the function's address
+*2026-12-12 · `cmit.md` § Floating point; `cmit/lower_expr.sysl`, `lower.sysl` · Decided (Claude,
+2026-12-12, D424)*
+
+**Question:** how does cmit lower `v(1, c, s, x)` where `v` has a prototype ending in `...` and
+`s` is a struct, and `va_arg(ap, struct p)`?
+**Decision:** when a struct or union is among the arguments after the dots, the call is made at a
+signature listing all of them as they are passed — each promoted scalar by its type, each struct
+`byval` its layout, the address of a copy the call owns as its operand (D110) — and is a
+`call.indirect` whose callee is the function's address or the pointer called through (D420). With
+no struct after the dots the call is the plain one it was. `va_arg` of a struct or union is
+`va.arg %L, %ap into` a temporary, which the expression names as any struct rvalue is named.
+**Alternatives:** *List the arguments of every variadic call* — one spelling, but every existing
+`call @printf(…)` would become indirect for nothing. *List only the structs* — the signature
+lists a prefix of the arguments after the dots, so a scalar before a struct must be listed
+anyway; listing all of them is the rule with no case analysis.
+**Why:** the smallest change that states what C says. Its cost on AArch64 today: such a call
+is `adr` and `blr`, not `bl`, since selection does not yet see that an indirect callee is a known
+function; that is a selection rule to add, and nothing in the IR stands in its way.
