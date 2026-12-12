@@ -12,6 +12,10 @@ import sh.sysl.emit.interp.{IVal, int_val, poison_val, eval_int, RVals, same, op
 //   results stays where it is; a pure one becomes a **node**, looked up by its operation and
 //   operands first, so two identical computations are one node. An operation over constants is the
 //   constant the interpreter gives. Every rule that matches a new node adds an alternative.
+// - **Pinned operations** — loads, `trap` modes, `freeze` — stay in the skeleton, and one that a
+//   dominating twin makes redundant takes the twin's value: a load of the same address at the same
+//   version of memory, or of an address just stored to; an identical `trap`-mode operation, which
+//   cannot trap where the first did not; a `freeze` of the same value.
 // - **Unions are directed.** `union(a, b)` says `b` refines `a`; it is the value recorded for `a`'s
 //   key and nothing else, so a user that asked for `b` in its own right is never given `a`.
 // - **The graph is acyclic by construction**: a value's operands were made before it.
@@ -173,6 +177,15 @@ struct Session
     node_at: u32
     at: BlockId
     done: bool
+    // Pinned operations (D255, D348): the site that stands for each key — the value it gives and the
+    // flow node it is in — the operations a dominating site made redundant, and how many there were.
+    pins: Map[Key, u32]
+    sites: Buf[(u32, u32)]
+    dropped: Buf[bool]
+    merged: u32
+    // The version of memory at the end of each flow node, and the next version to give out.
+    ver_out: Buf[u32]
+    next_ver: u32
 
     private push(*self, v: GVal) -> u32
         self.vals.push(v)
@@ -210,7 +223,7 @@ struct Session
             DConst(c) -> self.constant(c)
             DParam(b, _) -> self.push(GVal(K_LEAF, ty, OpNot, u32(v), self.flow.first_node[b.ix()], NONE, 0, NOWHERE))
             DResult(i, _) ->
-                if self.in_graph(i) then panic(s"@${self.f.name}: value ${u32(v)} is used before it is defined")
+                if self.in_graph(i) || self.dropped[i.ix()] then panic(s"@${self.f.name}: value ${u32(v)} is used before it is defined")
 
                 val n = if self.flow.op_node[i.ix()] != NONE then self.flow.op_node[i.ix()] + 1 else self.inst_node[i.ix()]
 
@@ -504,6 +517,9 @@ struct Session
         for n in self.dom.order
             val node = self.flow.nodes[usize(n)]
             val is = self.f.blocks[node.block.ix()].insts
+            // Memory is as the one predecessor left it; where paths meet it is a version of its own.
+            val before = self.flow.preds[usize(n)]
+            var ver = if before.len() == 1 && self.ver_out[usize(before[0])] != NONE then self.ver_out[usize(before[0])] else self.fresh_version()
 
             for k in usize(node.first)..<is.len()
                 if k <= usize(node.last)
@@ -519,14 +535,93 @@ struct Session
                         self.loc = x.loc
                         self.depth = 0
                         self.of[x.result(0).ix()] = self.node(x.op, args, self.f.type_of(x.result(0)))
-                    else
+                    else if !self.redundant(i, n, ver)
                         for v in self.f.args(i)
                             self.uses.push((self.gval(v), n))
 
                         for s in 0..<x.succ_len
                             for v in self.f.succ_args(self.f.succ(i, s))
                                 self.uses.push((self.gval(v), n))
+
+                        ver = self.after(i, n, ver)
+
+            self.ver_out[usize(n)] = ver
     end build_graph
+
+    private fresh_version(*self) -> u32
+        self.next_ver += 1
+        self.next_ver - 1
+
+    // The key under which pinned operation `i` at memory version `ver` may stand for a later twin, or
+    // `None` for an operation that is not pinned: a load that is not volatile, by its type, address
+    // and version; a `trap`-mode operation, by its operation and operands; a `freeze`, by its operand.
+    private pin_key(*self, i: InstId, ver: u32) -> Option[Key]
+        val x = self.f.inst_at(i)
+
+        if x.nresults != 1 then return None
+
+        x.op match
+            OpLoad(t, _, volatile) -> if volatile then None else Some(Key(OpLoad(t, 0, false), self.gval(self.f.arg(i, 0)), ver, NONE))
+            OpFreeze -> Some(Key(OpFreeze, self.gval(self.f.arg(i, 0)), NONE, NONE))
+            _ ->
+                if self.m.inst_effects(self.f, i) != EFF_TRAPS || !int_op(x.op) then return None
+
+                val n = x.args_len
+
+                Some(Key(x.op, self.gval(self.f.arg(i, 0)), if n > 1 then self.gval(self.f.arg(i, 1)) else NONE, NONE))
+
+    // Whether pinned operation `i` of flow node `n` is made redundant by a site that dominates it:
+    // an earlier operation of the same key, or a store of the value it would load. Its result is then
+    // the site's value and it is not written. Otherwise it becomes the site of its key.
+    private redundant(*self, i: InstId, n: u32, ver: u32) -> bool
+        val key = self.pin_key(i, ver)
+
+        if key.is_none() then return false
+
+        val x = self.f.inst_at(i)
+        val at = self.pins.get(key.unwrap()) match
+            Some(k) -> k
+            None -> NONE
+
+        if at != NONE
+            val (value, where) = self.sites[usize(at)]
+
+            if self.dom.dominates(where, n)
+                self.of[x.result(0).ix()] = value
+                self.dropped[i.ix()] = true
+                self.merged += 1
+                return true
+
+        self.sites.push((self.gval(x.result(0)), n))
+        self.pins.put(key.unwrap(), u32(self.sites.len() - 1))
+        false
+    end redundant
+
+    // The version of memory after skeleton operation `i` of flow node `n`, which found it at `ver`. An
+    // operation that may write memory, synchronise, or change what is exposed makes a new version; a
+    // store that is not volatile then stands for a load of its value's type at its address.
+    private after(*self, i: InstId, n: u32, ver: u32) -> u32
+        val x = self.f.inst_at(i)
+        val e = self.m.inst_effects(self.f, i)
+        val load = x.op match
+            OpLoad(_, _, _) -> true
+            _ -> false
+
+        if e & (EFF_WRITES | EFF_SYNC) == 0 && (e & EFF_EXPOSES == 0 || load) then return ver
+
+        val now = self.fresh_version()
+
+        x.op match
+            OpStore(_, volatile) ->
+                if !volatile
+                    val v = self.f.arg(i, 0)
+
+                    self.sites.push((self.gval(v), n))
+                    self.pins.put(Key(OpLoad(self.f.type_of(v), 0, false), self.gval(self.f.arg(i, 1)), now, NONE), u32(self.sites.len() - 1))
+            _ -> ()
+
+        now
+    end after
 
     // -- extraction ----------------------------------------------------------------------------------
 
@@ -752,7 +847,7 @@ struct Session
             for v in self.placed[usize(self.node_at)]
                 self.emit(v)
 
-        if self.in_graph(i) then return
+        if self.in_graph(i) || self.dropped[i.ix()] then return
 
         x.op match
             OpIf -> self.structured(i)
@@ -902,7 +997,8 @@ session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, 
 
     val s: &Session = Session(m, f, flow, dom, forest, rules, budget, buf(), map(), map(), buf_filled(f.values.len(), NONE),
         buf_filled(f.insts.len(), NONE), buf(), NOWHERE, 0, m.bool_type(), 0, 0, 0, buf(), buf(), buf(), buf(), buf(), buf(), f, reach,
-        buf_filled(f.blocks.len(), NONE), buf_filled(f.regions.len(), NONE), 0, f.entry(), false)
+        buf_filled(f.blocks.len(), NONE), buf_filled(f.regions.len(), NONE), 0, f.entry(), false, map(), buf(),
+        buf_filled(f.insts.len(), false), 0, buf_filled(flow.len(), NONE), 0)
 
     s.build_graph()
     s.extract()
