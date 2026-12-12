@@ -1,0 +1,386 @@
+module sh.sysl.emit.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{Module, parse_module, TypeId, SigId, OpCallIndirect}
+
+// Structs through variadic calls, Darwin's way (`docs/aarch64.md § The calling convention`, D420): where
+// the classifier puts a struct a call's signature lists after its `...` — every answer is what `clang
+// -arch arm64` does with the same C call — then the call and `va.arg %L, %ap into %dst` as text, and
+// callers and callees run at every stage against the IR's interpreter.
+
+private val lays = raw"""
+    emit 1
+    layout %e = struct {} size 0 align 1
+    layout %c1 = struct { i8 @0 } size 1 align 1
+    layout %c3 = struct { i8 @0, i8 @1, i8 @2 } size 3 align 1
+    layout %s5 = struct { i16 @0, i16 @2, i8 @4 } size 6 align 2
+    layout %s8 = struct { i32 @0, i32 @4 } size 8 align 4
+    layout %s16 = struct { i64 @0, i64 @8 } size 16 align 8
+    layout %m17 = struct { f64 @0, i64 @8, i8 @16 } size 24 align 8
+    layout %f1 = struct { f32 @0 } size 4 align 4
+    layout %f2 = struct { f32 @0, f32 @4 } size 8 align 4
+    layout %f3 = struct { f32 @0, f32 @4, f32 @8 } size 12 align 4
+    layout %d2 = struct { f64 @0, f64 @8 } size 16 align 8
+    layout %d4 = struct { f64 @0, f64 @8, f64 @16, f64 @24 } size 32 align 8
+    layout %d5 = struct { f64 @0, f64 @8, f64 @16, f64 @24, f64 @32 } size 40 align 8
+    layout %fd = struct { f32 @0, f64 @8 } size 16 align 8
+    layout %fi = struct { f32 @0, i32 @4 } size 8 align 4
+    layout %q = struct { i64 @0, i64 @8 } size 16 align 16
+    layout %q2 = struct { i64 @0, i64 @8, i64 @16 } size 32 align 16
+    layout %big = array 10 x i64 size 80 align 8
+    layout %h16 = struct { f16 @0, f16 @2 } size 4 align 2
+    """
+
+// The boundary of a call made at signature `sig`, passing `extra` `i64`s after what it lists.
+private vbound(sig: string, extra: usize) -> string
+    val m = parse_module(lays + s"func @main(%fp: ptr) {\n    call.indirect ${sig}, %fp()\n    ret\n}\n", 64).unwrap()
+    val f = m.funcs[0]
+    var ts: Buf[TypeId] = buf()
+
+    for _ in 0..<extra
+        ts.push(m.int(64))
+
+    for k in 0..<f.insts.len()
+        f.insts[k].op match
+            OpCallIndirect(s) -> return boundary_text(m, s, ts.view())
+            _ -> ()
+
+    "no call"
+
+private eight(ty: string) -> string = s"${ty}, ${ty}, ${ty}, ${ty}, ${ty}, ${ty}, ${ty}, ${ty}"
+
+// -- the classifier ---------------------------------------------------------------------------------
+
+// A homogeneous floating aggregate after the dots is copied onto the stack, never into `v` registers, in
+// a slot of its bytes rounded up to 8 — even 32 bytes of it, which no other struct that size is.
+@test
+va_struct_a_homogeneous_aggregate_is_copied_onto_the_stack()
+    assert_eq(vbound("(i32, ..., byval %f2, i32)", 0), "(x0, copy sp+0:8, sp+8:4) -> () stack 16")
+    assert_eq(vbound("(i32, ..., byval %f3, i32)", 0), "(x0, copy sp+0:12, sp+16:4) -> () stack 32")
+    assert_eq(vbound("(i32, ..., byval %d4, i32)", 0), "(x0, copy sp+0:32, sp+32:4) -> () stack 48")
+    assert_eq(vbound("(i32, ..., byval %f1, byval %f1, i32)", 0), "(x0, copy sp+0:4, copy sp+8:4, sp+16:4) -> () stack 32")
+    assert_eq(vbound("(..., byval %d2)", 0), "(copy sp+0:16) -> () stack 16")
+
+// Any other struct of 16 bytes or fewer is copied there too, each in a slot of its own; a larger one is
+// the address of the caller's copy, five `double`s among them.
+@test
+va_struct_small_ones_are_copied_and_large_ones_go_by_address()
+    assert_eq(vbound("(i32, ..., byval %c1, byval %c3, byval %s5, i32)", 0), "(x0, copy sp+0:1, copy sp+8:3, copy sp+16:6, sp+24:4) -> () stack 32")
+    assert_eq(vbound("(i32, ..., byval %s8, i32)", 0), "(x0, copy sp+0:8, sp+8:4) -> () stack 16")
+    assert_eq(vbound("(i32, ..., byval %s16, i32)", 0), "(x0, copy sp+0:16, sp+16:4) -> () stack 32")
+    assert_eq(vbound("(i32, ..., byval %fd, i32)", 0), "(x0, copy sp+0:16, sp+16:4) -> () stack 32")
+    assert_eq(vbound("(i32, ..., byval %fi, i32)", 0), "(x0, copy sp+0:8, sp+8:4) -> () stack 16")
+    assert_eq(vbound("(i32, ..., byval %m17, i32)", 0), "(x0, ref sp+0, sp+8:4) -> () stack 16")
+    assert_eq(vbound("(i32, ..., byval %d5, i32)", 0), "(x0, ref sp+0, sp+8:4) -> () stack 16")
+    assert_eq(vbound("(i32, ..., byval %big, byval %big)", 0), "(x0, ref sp+0, ref sp+8) -> () stack 16")
+
+// A layout aligned to 16 takes a slot aligned to 16 when it is copied; its address does not. An empty
+// struct takes no slot.
+@test
+va_struct_alignment_and_the_empty_struct()
+    assert_eq(vbound("(i32, ..., i32, byval %q, i32)", 0), "(x0, sp+0:4, copy sp+16:16, sp+32:4) -> () stack 48")
+    assert_eq(vbound("(i32, ..., byval %q, i32)", 0), "(x0, copy sp+0:16, sp+16:4) -> () stack 32")
+    assert_eq(vbound("(i32, ..., i32, byval %q2, i32)", 0), "(x0, sp+0:4, ref sp+8, sp+16:4) -> () stack 32")
+    assert_eq(vbound("(i32, ..., byval %e, i32)", 0), "(x0, copy sp+0:0, sp+0:4) -> () stack 16")
+    assert_eq(vbound("(i32, ..., i32, byval %e, byval %e, i32)", 0), "(x0, sp+0:4, copy sp+8:0, copy sp+8:0, sp+8:4) -> () stack 16")
+
+// The variadic area starts past the named arguments' stack, 8-aligned: after a named aggregate that
+// found no `v` register and lies in 12 bytes, at 16. A named one that found registers is not on the
+// stack at all. What a signature does not list still follows what it lists, in slots of 8.
+@test
+va_struct_follows_the_named_arguments()
+    assert_eq(vbound(s"(${eight("f64")}, byval %f3, ..., i32)", 0), "(d0, d1, d2, d3, d4, d5, d6, d7, copy sp+0:12, sp+16:4) -> () stack 32")
+    assert_eq(vbound(s"(${eight("i64")}, byval %f3, ..., byval %f3)", 0), "(x0, x1, x2, x3, x4, x5, x6, x7, hfa(s0,s1,s2), copy sp+0:12) -> () stack 16")
+    assert_eq(vbound("(f64, byval %f3, ..., f64, byval %f3, i32)", 0), "(d0, hfa(s1,s2,s3), sp+0:8, copy sp+8:12, sp+24:4) -> () stack 32")
+    assert_eq(vbound("(i32, ..., byval %f2)", 2), "(x0, copy sp+0:8, sp+8:8, sp+16:8) -> () stack 32")
+    assert_eq(vbound("(i32, ..., byval %m17)", 1), "(x0, ref sp+0, sp+8:8) -> () stack 16")
+    assert_eq(vbound("(i32, ..., i32 sext from i8, i64)", 1), "(x0, sp+0:1, sp+8:8, sp+16:8) -> () stack 32")
+
+@test
+va_struct_holding_an_unplaced_type_is_refused_by_name()
+    assert_eq(vbound("(i32, ..., byval %h16)", 0), "refused: passes `%h16` by value, and a struct holding `f16` is not placed")
+    assert_eq(selected(lays + "func @main(%fp: ptr, %p: ptr) {\n    call.indirect (i32, ..., byval %h16), %fp(i32 1, %p)\n    ret\n}\n"),
+        "refused: @main: call.indirect: its signature passes `%h16` by value, and a struct holding `f16` is not placed")
+    assert_eq(selected(lays + "func @main(%ap: ptr, %d: ptr) {\n    va.arg %h16, %ap into %d\n    ret\n}\n"),
+        "refused: @main: va.arg: it reads `%h16` by value, and a struct holding `f16` is not placed")
+
+// -- selection --------------------------------------------------------------------------------------
+
+// A call copies a small struct into the outgoing area, every load before every store, and stores the
+// address of its copy of a large one.
+@test
+va_struct_call_copies_into_the_outgoing_area()
+    val small = lays + "decl @v(i32, ...)\nfunc @main(%p: ptr) {\n    call.indirect (i32, ..., byval %f3, i32), @v(i32 1, %p, i32 7)\n    ret\n}\n"
+
+    assert_eq(body(small), raw"""
+            %p:gpr64 = arg x0
+            %0:gpr64 = adr @v
+            %1:gpr32 = movz.w 0x1
+            %2:gpr64 = ldr.x [%p]
+            %3:gpr32 = ldr.w [%p, 8]
+            str.x %2, [$out + 0]
+            str.w %3, [$out + 8]
+            %4:gpr32 = movz.w 0x7
+            str.w %4, [$out + 16]
+            blr %0(w0: %1)
+            ret
+        """)
+
+    val large = lays + "decl @v(i32, ...)\nfunc @main(%p: ptr) {\n    call.indirect (i32, ..., byval %m17), @v(i32 1, %p)\n    ret\n}\n"
+    val got = body(large)
+
+    assert(got.starts_with("    slot $byval : 24 align 8\n"))
+    assert(got.contains("    str.x %4, [$byval + 16]\n    %5:gpr64 = add.x $byval + 0\n    str.x %5, [$out + 0]\n    blr %0(w0: %1)\n"))
+
+// `va.arg` of a struct in the area copies it from the list and moves the list past its bytes rounded up
+// to 8.
+@test
+va_struct_va_arg_copies_from_the_area()
+    assert_eq(body(lays + "func @main(%ap: ptr, %d: ptr) {\n    va.arg %s8, %ap into %d\n    ret\n}\n"), raw"""
+            %ap:gpr64 = arg x0
+            %d:gpr64 = arg x1
+            %0:gpr64 = ldr.x [%ap]
+            %1:gpr64 = add.x %0, 8
+            str.x %1, [%ap]
+            %2:gpr64 = ldr.x [%0]
+            str.x %2, [%d]
+            ret
+        """)
+
+    // Twelve bytes move the list 16; six, 8; 32 bytes of `double`s, 32.
+    assert(body(lays + "func @main(%ap: ptr, %d: ptr) {\n    va.arg %f3, %ap into %d\n    ret\n}\n").contains("    %1:gpr64 = add.x %0, 16\n    str.x %1, [%ap]\n    %2:gpr64 = ldr.x [%0]\n    %3:gpr32 = ldr.w [%0, 8]\n"))
+    assert(body(lays + "func @main(%ap: ptr, %d: ptr) {\n    va.arg %s5, %ap into %d\n    ret\n}\n").contains("    %1:gpr64 = add.x %0, 8\n"))
+    assert(body(lays + "func @main(%ap: ptr, %d: ptr) {\n    va.arg %d4, %ap into %d\n    ret\n}\n").contains("    %1:gpr64 = add.x %0, 32\n"))
+    assert(body(lays + "func @main(%ap: ptr, %d: ptr) {\n    va.arg %c1, %ap into %d\n    ret\n}\n").contains("    %1:gpr64 = add.x %0, 8\n    str.x %1, [%ap]\n    %2:gpr32 = ldrb [%0]\n    strb %2, [%d]\n"))
+
+// One aligned to 16 is found at the list rounded up to 16.
+@test
+va_struct_va_arg_rounds_the_list_up_for_a_16_aligned_layout()
+    assert_eq(body(lays + "func @main(%ap: ptr, %d: ptr) {\n    va.arg %q, %ap into %d\n    ret\n}\n"), raw"""
+            %ap:gpr64 = arg x0
+            %d:gpr64 = arg x1
+            %0:gpr64 = ldr.x [%ap]
+            %1:gpr64 = add.x %0, 15
+            %2:gpr64 = and.x %1, 0xfffffffffffffff0
+            %3:gpr64 = add.x %2, 16
+            str.x %3, [%ap]
+            %4:gpr64 = ldr.x [%2]
+            %5:gpr64 = ldr.x [%2, 8]
+            str.x %4, [%d]
+            str.x %5, [%d, 8]
+            ret
+        """)
+
+// A large one is copied from behind the address in its slot, and the list moves 8; an empty one is
+// nothing at all.
+@test
+va_struct_va_arg_follows_the_address_of_a_large_struct()
+    assert_eq(body(lays + "func @main(%ap: ptr, %d: ptr) {\n    va.arg %m17, %ap into %d\n    ret\n}\n"), raw"""
+            %ap:gpr64 = arg x0
+            %d:gpr64 = arg x1
+            %0:gpr64 = ldr.x [%ap]
+            %1:gpr64 = add.x %0, 8
+            str.x %1, [%ap]
+            %2:gpr64 = ldr.x [%0]
+            %3:gpr64 = ldr.x [%2]
+            %4:gpr64 = ldr.x [%2, 8]
+            %5:gpr64 = ldr.x [%2, 16]
+            str.x %3, [%d]
+            str.x %4, [%d, 8]
+            str.x %5, [%d, 16]
+            ret
+        """)
+    // The 16-aligned large one's slot is a plain 8 bytes: no rounding.
+    assert(!body(lays + "func @main(%ap: ptr, %d: ptr) {\n    va.arg %q2, %ap into %d\n    ret\n}\n").contains("and.x"))
+    assert_eq(body(lays + "func @main(%ap: ptr, %d: ptr) {\n    va.arg %e, %ap into %d\n    ret\n}\n"), "    %ap:gpr64 = arg x0\n    %d:gpr64 = arg x1\n    ret\n")
+    // Eighty bytes are `memcpy`'s.
+    assert(body(lays + "func @main(%ap: ptr, %d: ptr) {\n    va.arg %big, %ap into %d\n    ret\n}\n").contains("    bl @memcpy(x0: %d, x1: %2, x2: %3)\n"))
+
+// -- running ----------------------------------------------------------------------------------------
+
+// Every size class through one call, with scalars between: 1, 8 and 16 bytes, 24 by address, an empty
+// struct, three `f32`s, four `f64`s, a 16-aligned pair.
+@test
+va_struct_every_size_class_runs_as_the_ir_does()
+    val text = lays + raw"""
+        func @all(%n: i64, ...) -> (i64, i64, i64, i64, f32, f64, i64, i64) {
+            slot $ap : 8 align 8
+            slot $d : 32 align 16
+            %ap = addr $ap
+            %d = addr $d
+            %d4 = ptr.add %d, i64 4
+            %d8 = ptr.add %d, i64 8
+            %d16 = ptr.add %d, i64 16
+            %d24 = ptr.add %d, i64 24
+            va.start %ap
+            va.arg %c1, %ap into %d
+            %b1 = load i8, %d, align 1
+            %v1 = ext.u i64, %b1
+            %k1 = va.arg i64, %ap
+            va.arg %s8, %ap into %d
+            %w8 = load i32, %d4, align 4
+            %v8 = ext.s i64, %w8
+            va.arg %s16, %ap into %d
+            %v16 = load i64, %d8, align 8
+            va.arg %m17, %ap into %d
+            %b17 = load i8, %d16, align 1
+            %v17 = ext.u i64, %b17
+            va.arg %e, %ap into %d
+            va.arg %f3, %ap into %d
+            %vf = load f32, %d8, align 4
+            va.arg %d4, %ap into %d
+            %vd = load f64, %d24, align 8
+            va.arg %q, %ap into %d
+            %vq = load i64, %d8, align 8
+            %k2 = va.arg i64, %ap
+            va.end %ap
+            %a = add.wrap %v1, %v8
+            %b = add.wrap %v16, %v17
+            %c = add.wrap %k1, %vq
+            ret %a, %b, %c, %k2, %vf, %vd, %v16, %v17
+        }
+
+        func @main(%x: i64) -> (i64, i64, i64, i64, f32, f64, i64, i64) {
+            slot $a : 1 align 1
+            slot $b : 8 align 4
+            slot $c : 16 align 8
+            slot $e : 24 align 8
+            slot $f : 12 align 4
+            slot $g : 32 align 8
+            slot $q : 16 align 16
+            %xb = trunc.wrap i8, %x
+            %xw = trunc.wrap i32, %x
+            %a = addr $a
+            store %xb, %a, align 1
+            %b = addr $b
+            %b4 = ptr.add %b, i64 4
+            store i32 0, %b, align 4
+            store %xw, %b4, align 4
+            %c = addr $c
+            %c8 = ptr.add %c, i64 8
+            store i64 0, %c, align 8
+            store %x, %c8, align 8
+            %e = addr $e
+            fill %e, i8 0, i64 24, align 8
+            %e16 = ptr.add %e, i64 16
+            store i8 44, %e16, align 1
+            %f = addr $f
+            fill %f, i8 0, i64 12, align 4
+            %f8 = ptr.add %f, i64 8
+            store f32 5.5, %f8, align 4
+            %g = addr $g
+            fill %g, i8 0, i64 32, align 8
+            %g24 = ptr.add %g, i64 24
+            store f64 6.25, %g24, align 8
+            %q = addr $q
+            %q8 = ptr.add %q, i64 8
+            store i64 1, %q, align 8
+            store i64 900, %q8, align 8
+            %r1, %r2, %r3, %r4, %r5, %r6, %r7, %r8 = call.indirect (i64, ..., byval %c1, i64, byval %s8, byval %s16, byval %m17, byval %e, byval %f3, byval %d4, byval %q, i64) -> (i64, i64, i64, i64, f32, f64, i64, i64), @all(i64 0, %a, i64 77, %b, %c, %e, %a, %f, %g, %q, i64 88)
+            ret %r1, %r2, %r3, %r4, %r5, %r6, %r7, %r8
+        }
+        """
+
+    // x = 3: 3 + 3; 3 + 44; 77 + 900; 88; 5.5; 6.25; 3; 44.
+    assert_eq(differ(text, [[3]]), "ret i64 6, i64 47, i64 977, i64 88, f32 5.5, f64 6.25, i64 3, i64 44")
+    runs(text, cases1(first_of(fedges("f64"), 4)))
+
+// The callee's copy is its own, by address too: a write through the destination, and one into the
+// caller's struct while the callee runs, leave the other alone; a copied list reads the struct again.
+@test
+va_struct_copies_run_as_the_ir_does()
+    val text = lays + raw"""
+        func @twice(%p: ptr, ...) -> (i64, i64, i64, i64) {
+            slot $ap : 8 align 8
+            slot $bp : 8 align 8
+            slot $d : 24 align 8
+            slot $e : 24 align 8
+            %ap = addr $ap
+            %bp = addr $bp
+            %d = addr $d
+            %e = addr $e
+            va.start %ap
+            va.copy %bp, %ap
+            va.arg %s16, %ap into %d
+            va.arg %m17, %ap into %d
+            %d8 = ptr.add %d, i64 8
+            %big = load i64, %d8, align 8
+            store i64 99, %d, align 8
+            store i64 55, %p, align 8
+            va.arg %s16, %bp into %e
+            va.arg %m17, %bp into %e
+            va.end %ap
+            va.end %bp
+            %x = load i64, %d, align 8
+            %e8 = ptr.add %e, i64 8
+            %y = load i64, %e8, align 8
+            %z = load i64, %p, align 8
+            ret %x, %y, %z, %big
+        }
+
+        func @main(%v: i64) -> (i64, i64, i64, i64, i64) {
+            slot $a : 16 align 8
+            slot $m : 24 align 8
+            %a = addr $a
+            store %v, %a, align 8
+            %a8 = ptr.add %a, i64 8
+            store i64 8, %a8, align 8
+            %m = addr $m
+            fill %m, i8 0, i64 24, align 8
+            %m8 = ptr.add %m, i64 8
+            store %v, %m8, align 8
+            %x, %y, %z, %big = call.indirect (ptr, ..., byval %s16, byval %m17) -> (i64, i64, i64, i64), @twice(%a, %a, %m)
+            %mine = load i64, %a, align 8
+            ret %x, %y, %z, %big, %mine
+        }
+        """
+
+    assert_eq(differ(text, [[7]]), "ret i64 99, i64 7, i64 55, i64 7, i64 55")
+    runs(text, cases1(first_of(fedges("f64"), 4)))
+
+// Eighty bytes by address, copied by `memcpy` on both sides, and a struct after named arguments that
+// fill the registers and spill a homogeneous aggregate onto the stack before the dots.
+@test
+va_struct_large_and_after_stack_arguments_run_as_the_ir_does()
+    val text = lays + raw"""
+        func @far(%a: f64, %b: f64, %c: f64, %d: f64, %e: f64, %f: f64, %g: f64, %h: f64, %s: byval %f3, ...) -> (i64, f32, f32) {
+            slot $ap : 8 align 8
+            slot $big : 80 align 8
+            slot $t : 12 align 4
+            %ap = addr $ap
+            %big = addr $big
+            %t = addr $t
+            va.start %ap
+            va.arg %big, %ap into %big
+            va.arg %f3, %ap into %t
+            va.end %ap
+            %b72 = ptr.add %big, i64 72
+            %last = load i64, %b72, align 8
+            %s8 = ptr.add %s, i64 8
+            %named = load f32, %s8, align 4
+            %t4 = ptr.add %t, i64 4
+            %listed = load f32, %t4, align 4
+            ret %last, %named, %listed
+        }
+
+        func @main(%v: i64) -> (i64, f32, f32) {
+            slot $big : 80 align 8
+            slot $s : 12 align 4
+            %big = addr $big
+            fill %big, i8 1, i64 80, align 8
+            %b72 = ptr.add %big, i64 72
+            store %v, %b72, align 8
+            %s = addr $s
+            store f32 1.5, %s, align 4
+            %s4 = ptr.add %s, i64 4
+            store f32 2.5, %s4, align 4
+            %s8 = ptr.add %s, i64 8
+            store f32 3.5, %s8, align 4
+            %x, %y, %z = call.indirect (f64, f64, f64, f64, f64, f64, f64, f64, byval %f3, ..., byval %big, byval %f3) -> (i64, f32, f32), @far(f64 1, f64 2, f64 3, f64 4, f64 5, f64 6, f64 7, f64 8, %s, %big, %s)
+            ret %x, %y, %z
+        }
+        """
+
+    assert_eq(differ(text, [[41]]), "ret i64 41, f32 3.5, f32 2.5")
+    runs(text, cases1(first_of(fedges("f64"), 4)))
