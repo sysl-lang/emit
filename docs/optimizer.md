@@ -825,6 +825,30 @@ from the load's (the stores after the load are not yet values when the load is b
 load out of a branch other than by D464 (b); per-callee summaries, so every writing call writes
 every global's partition; dependence across iterations.
 
+**Measured** (`bench.md`'s method, twelve kernels, M5 Pro, a machine doing other work): three runs of
+the merge base `4714d57` and three of this step, alternated in one job. Run time against clang -O2
+at `-O1` is 1.71–1.73× before and 1.72–1.74× after; code size stays 1.08× clang -O2's, and
+compiling at `-O1` takes 1.28–1.34× the time of `-O0` before and 1.29–1.32× after. Per kernel, the
+median of the three runs of `emit -O1 / clang -O2`:
+
+| kernel | before | after | | kernel | before | after |
+|:-------|-------:|------:|-|:-------|-------:|------:|
+| bits    | 2.03 | 2.15 | | matmul  | 1.73 | 1.84 |
+| bytes   | 2.23 | 2.13 | | queens  | 3.41 | 3.52 |
+| collatz | 1.46 | 1.49 | | sieve   | 2.11 | 2.14 |
+| crc32   | 1.34 | 1.34 | | sort    | 1.14 | 1.14 |
+| fib     | 1.89 | 1.89 | | strhash | 1.11 | 1.11 |
+| interp  | 2.16 | 2.00 | | trees   | 1.17 | 1.18 |
+
+Every difference is noise: `cmit -O1 -S` writes byte-for-byte the same MIR for matmul, sieve, bytes
+and interp before and after, and the inner loops are what (c) left them — matmul 11 MIR operations
+an iteration, sieve 11, bytes' `copy` 9, `compare` 13, `move_up` 12 and `fill` 9. The corpus gives
+this step nothing to do: its inner loops index arrays by a counter, so every load reads a new
+address each iteration; there is no invariant load in an inner loop and no load that a store
+or a call between it and its twin hid. What this step changes is the code no kernel here has —
+locals left in memory across calls, loads of the same field past stores to others, a loop bound or
+a base pointer read from memory inside the loop — and the tests show each.
+
 ### (h) Profile hooks
 
 **Decided (Claude, 2026-12-11, D269):** every consumer of "how often" — extraction, placement,
