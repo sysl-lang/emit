@@ -1,0 +1,218 @@
+module sh.sysl.emit.legal
+@tests
+
+import sh.sysl.emit.ir.*
+
+// Floating point in legalisation (D360, D361): `f32` and `f64` pass through, `frem` becomes a call of
+// the C library, `ftoi` and `itof` meet only integers a register holds, and what is out of reach is
+// refused by name.
+
+private val NAN64: string = "0x7ff8000000000000"
+private val TRAP_S: string = "trap (conversion) at 2:5 in @main: ftoi.s.trap"
+private val TRAP_U: string = "trap (conversion) at 2:5 in @main: ftoi.u.trap"
+
+// `text` as the printer writes it, unlegalised.
+private printed(text: string) -> string = print_module(parse_module(text, 64).unwrap())
+
+// Every float operation the target computes is left exactly as it was written, with its environment.
+@test
+float_operations_pass_through_unchanged()
+    val text = "emit 1\nfunc @main(%a: f64, %b: f64, %c: f32, %i: i32, %p: ptr) -> f64 {\n" +
+        "    %s = fadd %a, %b\n    %d = fsub.nnan %s, %b\n    %m = fmul.dyn %d, %a\n    %q = fdiv.rtz.observe %m, %b\n" +
+        "    %lo = fmin %q, %a\n    %hi = fmax %lo, %b\n    %ln = fminnum %hi, %a\n    %hn = fmaxnum %ln, %b\n" +
+        "    %n = fneg %hn\n    %ab = fabs %n\n    %sq = fsqrt %ab\n    %f = fma %sq, %a, %b\n" +
+        "    %lt = fcmp.olt %f, %a\n    %sel = select %lt, %f, %a\n    %w = fext f64, %c\n    %t = ftrunc f32, %sel\n" +
+        "    %x = ftoi.s.sat i32, %t\n    %y = ftoi.u.trap i64, %w\n    %z = itof.s f64, %i\n    %u = itof.u f32, %y\n" +
+        "    %bits = bitcast i64, %z\n    %back = bitcast f64, %bits\n    %fr = freeze %back\n" +
+        "    store %fr, %p, align 8\n    %l = load f64, %p, align 8\n    br ^out(%l, %u)\n^out(%r: f64, %v: f32):\n    ret %r\n}\n"
+
+    assert_eq(legalised(text), printed(text))
+
+// A float crosses a call, a return, a variadic call and `va.arg` as it is.
+@test
+floats_cross_calls_and_va_arg_as_they_are()
+    val text = "emit 1\ndecl @g(f32, f64) -> (f64, f32)\ndecl @v(i32, ...) -> i32\nfunc @main(%a: f32, %b: f64, %ap: ptr) -> f64 {\n" +
+        "    %x, %y = call @g(%a, %b)\n    %n = call @v(i32 1, %x, %y)\n    %d = va.arg f64, %ap\n    %s = va.arg f32, %ap\n    ret %d\n}\n"
+
+    assert_eq(legalised(text), printed(text))
+
+// `frem` is a call of `fmod` on its frozen operands, `fmodf` for `f32`, declared once.
+@test
+frem_calls_the_c_library()
+    val l = legalised("emit 1\nfunc @main(%a: f64, %b: f64) -> f64 {\n    %r = frem %a, %b  #2:5\n    %s = frem %r, %b\n    ret %s\n}\n")
+
+    assert(l.contains("decl @fmod(f64, f64) -> f64"))
+    assert_eq(l.split("decl @fmod(").len, 2)
+    assert_eq(l.split("call @fmod(").len, 3)
+    assert_eq(l.split("freeze").len, 5)
+    assert(!l.contains("frem"))
+
+    val s = legalised(bin("frem", "f32"))
+
+    assert(s.contains("decl @fmodf(f32, f32) -> f32"))
+    assert(s.contains("call @fmodf("))
+
+// The call gives what `frem` gives: the dividend's sign, exact, NaN for a zero divisor or an infinite
+// dividend, the dividend for an infinite divisor; a poison operand gives poison and not undefined behaviour.
+@test
+frem_through_fmod_agrees_with_frem()
+    check_diff(bin("frem", "f64"), [("5.5, 2", "ret f64 1.5"), ("-5.5, 2", "ret f64 -1.5"), ("5.5, -2", "ret f64 1.5"), ("-4, 2", "ret f64 -0"),
+        ("5, 0x7ff0000000000000", "ret f64 5"), ("5, 0", s"ret f64 ${NAN64}"), ("0x7ff0000000000000, 2", s"ret f64 ${NAN64}"),
+        ("0xfff8000000000123, 1", s"ret f64 ${NAN64}"), ("poison, 1", "ret poison f64"), ("1, poison", "ret poison f64")])
+    check_diff(bin("frem", "f32"), [("5.5, 2", "ret f32 1.5"), ("-5.5, 2", "ret f32 -1.5"), ("1, 0", "ret f32 0x7fc00000")])
+    // An assumption the operands break gives poison in the original, and the call gives some value.
+    check_diff(bin("frem.nnan", "f64"), [("5.5, 2", "ret f64 1.5"), (s"${NAN64}, 2", "ret poison f64")])
+
+// A module that declares `fmod` as the C library does keeps its declaration; another signature is refused.
+@test
+a_declared_fmod_is_reused_or_refused()
+    val l = legalised("emit 1\ndecl @fmod(f64, f64) -> f64\nfunc @main(%a: f64, %b: f64) -> f64 {\n    %r = frem %a, %b\n    ret %r\n}\n")
+
+    assert_eq(l.split("decl @fmod(").len, 2)
+    assert_eq(refusal("emit 1\ndecl @fmod(f64) -> f64\nfunc @main(%a: f64, %b: f64) -> f64 {\n    %r = frem %a, %b\n    ret %r\n}\n"),
+        "@main: frem: @fmod is declared (f64) -> f64, and the C library's is (f64, f64) -> f64")
+    assert_eq(refusal("emit 1\ndecl @fmodf(f32, f32) -> f64\nfunc @main(%a: f32, %b: f32) -> f32 {\n    %r = frem %a, %b\n    ret %r\n}\n"),
+        "@main: frem: @fmodf is declared (f32, f32) -> f64, and the C library's is (f32, f32) -> f32")
+
+// A module refused after `fmod` was declared for an earlier function loses the declaration again.
+@test
+a_refusal_takes_the_declared_fmod_away()
+    val text = "emit 1\nfunc @a(%x: f64, %y: f64) -> f64 {\n    %r = frem %x, %y\n    ret %r\n}\nfunc @main(%p: ptr) {\n    %r = load f128, %p, align 16\n    ret\n}\n"
+    val m = parse_module(text, 64).unwrap()
+    val before = print_module(m)
+
+    assert_eq(legalise(m, aarch64_table()), "@main: load: the pass legalises integers, pointers, f32 and f64; f128 is outside it")
+    assert_eq(m.funcs.len(), 2)
+    assert_eq(print_module(m), before)
+
+// `ftoi.sat` to a narrow integer saturates at the narrow type's limits, signed and unsigned, and gives
+// 0 for a NaN.
+@test
+ftoi_sat_clamps_at_the_narrow_limits()
+    check_diff(conv("ftoi.s.sat", "f64", "i8"), [("127.9", "ret i8 127"), ("128", "ret i8 127"), ("-128.9", "ret i8 -128"), ("-129", "ret i8 -128"),
+        ("1e300", "ret i8 127"), ("-1e300", "ret i8 -128"), (NAN64, "ret i8 0"), ("-0.5", "ret i8 0"), ("5", "ret i8 5")])
+    check_diff(conv("ftoi.u.sat", "f32", "i8"), [("255.9", "ret i8 -1"), ("256", "ret i8 -1"), ("-0.9", "ret i8 0"), ("-1", "ret i8 0"), ("0x7fc00000", "ret i8 0"),
+        ("0x7f800000", "ret i8 -1"), ("0xff800000", "ret i8 0")])
+    check_diff(conv("ftoi.s.sat", "f64", "i16"), [("32767.5", "ret i16 32767"), ("32768", "ret i16 32767"), ("-32768.5", "ret i16 -32768"), ("-32769", "ret i16 -32768")])
+    check_diff(conv("ftoi.u.sat", "f64", "i16"), [("65535.5", "ret i16 -1"), ("65536", "ret i16 -1")])
+    check_diff(conv("ftoi.s.sat", "f64", "i13"), [("5000", "ret i13 4095"), ("-5000", "ret i13 -4096"), ("4095", "ret i13 4095"), ("-4096", "ret i13 -4096")])
+    check_diff(conv("ftoi.s.sat", "f64", "i48"), [("1e15", "ret i48 140737488355327"), ("-1e15", "ret i48 -140737488355328"), ("7", "ret i48 7")])
+    check_diff(conv("ftoi.u.sat", "f64", "i48"), [("1e15", "ret i48 -1"), ("281474976710655", "ret i48 -1"), ("281474976710654", "ret i48 -2")])
+
+// `ftoi.sat` to a condition: signed it holds −1 and 0, unsigned 0 and 1.
+@test
+ftoi_sat_to_a_condition()
+    check_diff(conv("ftoi.s.sat", "f64", "i1"), [("1", "ret i1 0"), ("-2", "ret i1 1"), ("-1", "ret i1 1"), ("-0.9", "ret i1 0"), (NAN64, "ret i1 0")])
+    check_diff(conv("ftoi.u.sat", "f64", "i1"), [("2", "ret i1 1"), ("1.5", "ret i1 1"), ("0.9", "ret i1 0"), ("-3", "ret i1 0")])
+
+// `ftoi.trap` to a narrow integer traps exactly past the narrow type's limits, with the conversion's
+// kind, operation and place; a value past the register's limits and a NaN trap too.
+@test
+ftoi_trap_traps_at_the_narrow_limits()
+    check_diff(conv("ftoi.s.trap", "f64", "i8"), [("127.9", "ret i8 127"), ("128", TRAP_S), ("-128.9", "ret i8 -128"), ("-129", TRAP_S), ("1e10", TRAP_S),
+        ("-1e10", TRAP_S), (NAN64, TRAP_S), ("0x7ff0000000000000", TRAP_S)])
+    check_diff(conv("ftoi.u.trap", "f64", "i8"), [("255.9", "ret i8 -1"), ("256", TRAP_U), ("-0.5", "ret i8 0"), ("-1", TRAP_U), (NAN64, TRAP_U)])
+    check_diff(conv("ftoi.s.trap", "f32", "i16"), [("32767", "ret i16 32767"), ("32768", TRAP_S), ("-32768", "ret i16 -32768"), ("-32769", TRAP_S)])
+    check_diff(conv("ftoi.u.trap", "f32", "i16"), [("65535", "ret i16 -1"), ("65536", TRAP_U)])
+    check_diff(conv("ftoi.s.trap", "f64", "i1"), [("-1", "ret i1 1"), ("0.5", "ret i1 0"), ("1", TRAP_S), ("-2", TRAP_S)])
+    check_diff(conv("ftoi.u.trap", "f64", "i1"), [("1.5", "ret i1 1"), ("0", "ret i1 0"), ("2", TRAP_U), ("-1", TRAP_U)])
+    check_diff(conv("ftoi.s.trap", "f64", "i48"), [("140737488355327", "ret i48 140737488355327"), ("140737488355328", TRAP_S), ("-140737488355329", TRAP_S)])
+
+// Under `nnan` a NaN operand is poison, but a number past the narrow limits still traps: the trap is
+// raised in the default environment.
+@test
+ftoi_trap_under_an_assumption_still_traps_out_of_range()
+    check_diff(conv("ftoi.s.trap.nnan", "f64", "i8"), [("5", "ret i8 5"), ("300", "trap (conversion) at 2:5 in @main: ftoi.s.trap"), (NAN64, "ret poison i8"),
+        ("0x7ff0000000000000", "trap (conversion) at 2:5 in @main: ftoi.s.trap")])
+    check_diff(conv("ftoi.u.trap.ninf", "f32", "i16"), [("65535", "ret i16 -1"), ("65536", "trap (conversion) at 2:5 in @main: ftoi.u.trap"),
+        ("0x7f800000", "ret poison i16"), ("0x7fc00000", "trap (conversion) at 2:5 in @main: ftoi.u.trap")])
+    // With no assumption nothing is frozen and no float is compared.
+    assert(!legalised(conv("ftoi.s.trap", "f64", "i8")).contains("freeze"))
+    assert(legalised(conv("ftoi.s.trap.nnan", "f64", "i8")).contains("fcmp.olt"))
+
+// `ftoi.poison` to a narrow integer is the register's conversion: in range it is the value, and out
+// of range the original is poison.
+@test
+ftoi_poison_to_a_narrow_integer()
+    check_diff(conv("ftoi.s.poison", "f64", "i8"), [("-128.9", "ret i8 -128"), ("127", "ret i8 127"), ("128", "ret poison i8"), (NAN64, "ret poison i8")])
+    check_diff(conv("ftoi.u.poison", "f64", "i1"), [("1", "ret i1 1"), ("0.5", "ret i1 0"), ("2", "ret poison i1")])
+
+    val l = legalised(conv("ftoi.s.poison", "f64", "i8"))
+
+    assert(l.contains("ftoi.s.poison i32, %a"))
+    assert(!l.contains("max") && !l.contains("select"))
+
+// `itof` from a narrow integer extends it by the conversion's own sign first.
+@test
+itof_extends_a_narrow_integer_first()
+    check_diff(conv("itof.s", "i8", "f64"), [("-128", "ret f64 -128"), ("127", "ret f64 127"), ("-1", "ret f64 -1"), ("0", "ret f64 0")])
+    check_diff(conv("itof.u", "i8", "f64"), [("-128", "ret f64 128"), ("-1", "ret f64 255")])
+    check_diff(conv("itof.s", "i16", "f32"), [("-32768", "ret f32 -32768"), ("32767", "ret f32 32767")])
+    check_diff(conv("itof.u", "i16", "f32"), [("-1", "ret f32 65535")])
+    check_diff(conv("itof.s", "i13", "f64"), [("-1", "ret f64 -1"), ("-4096", "ret f64 -4096")])
+    check_diff(conv("itof.u", "i13", "f64"), [("-1", "ret f64 8191")])
+    check_diff(conv("itof.u", "i48", "f64"), [("-1", "ret f64 281474976710655")])
+    check_diff(conv("itof.s", "i48", "f64"), [("-1", "ret f64 -1")])
+    check_diff(conv("itof.s", "i1", "f64"), [("1", "ret f64 -1"), ("0", "ret f64 0")])
+    check_diff(conv("itof.u", "i1", "f32"), [("1", "ret f32 1"), ("0", "ret f32 0")])
+    check_diff(conv("itof.s", "i8", "f64"), [("poison", "ret poison f64")])
+
+// A conversion at a register's own width is not rewritten.
+@test
+conversions_at_a_register_width_are_kept()
+    for t in ["i32", "i64"]
+        assert_eq(legalised(conv("ftoi.s.trap", "f64", t)), printed(conv("ftoi.s.trap", "f64", t)))
+        assert_eq(legalised(conv("itof.u", t, "f32")), printed(conv("itof.u", t, "f32")))
+
+// A conversion to or from an integer wider than a register is refused by name.
+@test
+conversions_with_an_integer_wider_than_a_register_are_refused()
+    assert_eq(refusal(conv("ftoi.s.sat", "f64", "i128")),
+        "@main: ftoi: converts to i128, and a conversion to an integer wider than a register is a runtime routine (`__fixdfti` and its kin), which is not called yet")
+    assert_eq(refusal(conv("ftoi.u.trap", "f32", "i65")),
+        "@main: ftoi: converts to i65, and a conversion to an integer wider than a register is a runtime routine (`__fixdfti` and its kin), which is not called yet")
+    assert_eq(refusal(conv("itof.s", "i128", "f64")),
+        "@main: itof: converts from i128, and a conversion from an integer wider than a register is a runtime routine (`__floattidf` and its kin), which is not called yet")
+    assert_eq(refusal(conv("itof.u", "i65", "f32")),
+        "@main: itof: converts from i65, and a conversion from an integer wider than a register is a runtime routine (`__floattidf` and its kin), which is not called yet")
+
+// The formats the target does not compute are refused by name wherever they appear: a signature, an
+// operand, a result, a block parameter.
+@test
+f16_bf16_and_f128_are_refused_by_name()
+    assert_eq(refusal("emit 1\nfunc @main(%a: f128) -> f128 {\n    ret %a\n}\n"),
+        "@main: its signature: the pass legalises integers, pointers, f32 and f64; f128 is outside it")
+    assert_eq(refusal("emit 1\nfunc @main(%a: f16) {\n    ret\n}\n"),
+        "@main: its signature: the pass legalises integers, pointers, f32 and f64; f16 is outside it")
+    assert_eq(refusal("emit 1\ndecl @f() -> bf16\nfunc @main() {\n    ret\n}\n"),
+        "@f: its signature: the pass legalises integers, pointers, f32 and f64; bf16 is outside it")
+    assert_eq(refusal("emit 1\nfunc @main(%p: ptr) {\n    %x = load bf16, %p, align 2\n    ret\n}\n"),
+        "@main: load: the pass legalises integers, pointers, f32 and f64; bf16 is outside it")
+    assert_eq(refusal("emit 1\nfunc @main(%a: f64) {\n    %x = fext f128, %a\n    ret\n}\n"),
+        "@main: fext: the pass legalises integers, pointers, f32 and f64; f128 is outside it")
+    assert_eq(refusal("emit 1\nfunc @main(%p: ptr) {\n    %x = load f16, %p, align 2\n    store %x, %p, align 2\n    ret\n}\n"),
+        "@main: load: the pass legalises integers, pointers, f32 and f64; f16 is outside it")
+
+// A table with no float format refuses every float, and says so.
+@test
+a_table_with_no_floats_refuses_them()
+    var t = aarch64_table()
+
+    while !t.floats.is_empty()
+        t.floats.pop()
+
+    assert_eq(legalise(parse_module("emit 1\nfunc @main(%a: f64) {\n    ret\n}\n", 64).unwrap(), t),
+        "@main: its signature: the pass legalises integers, pointers, no float; f64 is outside it")
+    assert(!t.holds_float(64))
+    assert(aarch64_table().holds_float(32) && aarch64_table().holds_float(64) && !aarch64_table().holds_float(16) && !aarch64_table().holds_float(128))
+    assert_eq(aarch64_table().float_names(), "f32 and f64")
+
+// `legal_errors` accepts the float formats the table holds and names the others.
+@test
+legal_errors_accepts_held_floats_only()
+    val check = (text: string) -> legal_errors(parse_module(text, 64).unwrap(), aarch64_table())
+
+    assert_eq(check("emit 1\nfunc @main(%a: f32, %b: f64) -> f64 {\n    %r = fext f64, %a\n    ret %r\n}\n"), "")
+    assert_eq(check("emit 1\nfunc @main(%a: f128) {\n    ret\n}\n"), "@main: %0 is f128, which aarch64 does not hold")
+    assert_eq(check("emit 1\nfunc @main(%a: f16) {\n    ret\n}\n"), "@main: %0 is f16, which aarch64 does not hold")
+    assert_eq(check("emit 1\nfunc @main(%a: bf16) {\n    ret\n}\n"), "@main: %0 is bf16, which aarch64 does not hold")
