@@ -2929,3 +2929,35 @@ names too* — refused: `stem(".c")` is `.c` by the dotfile rule, where clang na
 the driver keeps its own two-line `with_ext`, which follows clang.
 **Why:** path surgery is general machinery, and the library's answers are the file system's. Each
 moved edge has a test in `tests_pp.sysl`.
+
+## D220. Variadic arguments are four target-neutral operations on the address of a `va_list`
+*2026-12-11 · `ir/ops.sysl`, `interp/machine.sysl`, `legal/legalise.sysl`, `a64/rules.sysl`,
+`cmit/lower_expr.sysl` · Decided (Claude, 2026-12-11, D220)*
+
+**Question:** how the IR spells C's `<stdarg.h>`, and who owns the ABI of reading a variadic
+argument.
+**Decision:** four operations, each taking `%ap`, the **address** of a `va_list` the front end
+allocated at the size and alignment the target's C ABI gives it: `va.start %ap` (writes; only in a
+variadic function, which the verifier checks), `%v = va.arg T, %ap` (reads the next argument as a
+scalar `T` and moves the list past it), `va.copy %dst, %src` and `va.end %ap`. Nothing below the
+front end lowers them except the target: AArch64 Darwin selects them directly (a list is a pointer
+into the caller's stack-argument area; `va.start` stores `$in + va_at`, `va.arg` loads through the
+list and stores it 8 bytes on, `va.copy` copies the pointer, `va.end` is nothing). Legalisation
+reads a narrow `va.arg` at its register's width and refuses one wider than a register by name. The
+interpreter lays a call's extra arguments out in an area of the callee's own (Darwin's slots), which
+dies with the call; `va.end` writes poison into the list, so reading an ended or never-started list
+is caught. A front end reads `va_arg(ap, T)` as T's default argument promotion and converts.
+**Alternatives:** *LLVM's `va_arg` instruction* — it covers only the trivial cases, so every front end
+lowers `va_arg` itself, per target, which is the ABI leaking into every front end; EMIT owns the ABI
+(`design.md`). *cmit lowering `stdarg` to pointer arithmetic* — Darwin-only, and the AAPCS64 and
+SysV forms (a register save area, a 24- or 32-byte `va_list`) would need a second front-end path.
+*The list as an SSA value* — on AAPCS64 a `va_list` is a struct in memory whose address C passes
+around (`vprintf(fmt, ap)` passes it, `va_list *` reaches it); an address is what C has, and an
+SSA value would need a hidden slot anyway. *An opaque `valist` IR type* — the front end must still
+know its size for `sizeof(va_list)` and struct members, so the size is the target's data either
+way, and memory of that size is the simplest carrier.
+**Why:** the IR stays the same for every target; a new convention is a new selection (and, for
+AAPCS64, a prologue that spills `x0`–`x7`/`v0`–`v7` to a save area) with no change to the IR, the
+verifier, the interpreter or a front end. Not built yet: `va.arg %L, %ap into %dst` (a struct read
+by `va_arg`) and a struct passed to a variadic function, which need a call's extra arguments to
+carry `byval`; and a `va.arg` wider than a register.

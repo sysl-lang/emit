@@ -102,7 +102,12 @@ its provenance only when its bytes are one pointer's fragments, in order. A load
 exposes the allocation of every fragment among its bytes, poison or not (D94); a pointer load, a
 `copy`, and `memcmp` and `strlen`, which return no bytes, expose nothing. A stack slot is named
 `$s in @f`, an `alloca` `alloca #k in @f`, a heap allocation `@malloc #k` (k counts every
-allocation of the run), a mark `mark #k in @f`. The live allocations may hold `max_bytes` (16 MiB by
+allocation of the run), a mark `mark #k in @f`. A call of a variadic function lays the arguments
+after its parameters out in an allocation of its own, `the variadic arguments of @f`, in Darwin
+AArch64's slots (8 bytes at 8, a wider value aligned to its size up to 16), which dies with the call;
+`va.start` points a list at it, `va.arg` reads a slot and moves the list on, and `va.end` writes
+poison into the list, so reading past the last argument, or through an ended or never-started list,
+is caught (D220). The live allocations may hold `max_bytes` (16 MiB by
 default); a run that needs more, or fills the address space, is inconclusive. A mark is an
 allocation of no bytes recording how many `alloca`s its activation had made, so no access goes
 through it; restoring it frees those made since and the marks taken since.

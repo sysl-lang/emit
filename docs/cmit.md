@@ -46,11 +46,12 @@ code>:` followed by its lines, and exits 1 like a compile error (D194).
 ### Headers
 
 `#include <stdio.h>` reads **cmit's own headers**, compiled into the binary and found under the
-directory `<cmit>` after every `-I` (D187): `stddef.h`, `stdbool.h`, `stdint.h`, `limits.h`, `stdio.h`,
-`stdlib.h` and `string.h`, written for libSystem on arm64; the tests link every function they declare.
+directory `<cmit>` after every `-I` (D187): `stddef.h`, `stdbool.h`, `stdint.h`, `limits.h`, `stdio.h`
+(with the `v…printf` family), `stdlib.h`, `string.h` and `stdarg.h` (Darwin's `va_list`, a `char *`,
+and the four macros over cmit's `__builtin_va_*`, D220), written for libSystem on arm64; the tests link
+every function they declare.
 The SDK's own headers are not read: they need clang's extensions (`__attribute__`, `__asm` labels,
-nullability, `__has_include`) and its predefined architecture macros. Not there yet: `stdarg.h` and the
-`v…printf` family (variadic definitions are not lowered), `math.h`, `float.h` and the `double`
+nullability, `__has_include`) and its predefined architecture macros. Not there yet: `math.h`, `float.h` and the `double`
 functions of `stdlib.h` (floating point is not lowered), and `ctype.h`, `errno.h`, `assert.h`,
 `time.h`, `signal.h`, `setjmp.h`, `locale.h`, `wchar.h`, `iso646.h`.
 
@@ -188,7 +189,9 @@ A function whose end is reached returns: nothing from a `void` function or throu
 ## Functions, calls, globals
 
 - A function's signature comes from its prototype; `...` makes it variadic; `va_start`, `va_arg`,
-  `va_copy` and `va_end` become the IR's `va.*` operations.
+  `va_copy` and `va_end` become the IR's `va.*` operations on the address of the `va_list` object
+  (D220). `va_arg(ap, T)` reads T's default argument promotion — what the caller passed — and
+  converts it to T, so a promotable T (undefined by C, and warned of) reads its promotion's low bits.
 - A struct parameter is `byval L`; a struct result is `sret L`. EMIT decides how it travels. The
   caller passes a `byval` argument as the address of a copy it made in a slot, so the callee may
   change its parameter; it passes a slot for an `sret` result, and `return` copies into the
@@ -215,9 +218,9 @@ A function whose end is reached returns: nothing from a `void` function or throu
 ## Not lowered yet
 
 Each of these is refused at its place with `cmit cannot lower <what> yet` (D112): floating point,
-variable-length arrays (and `sizeof` of one), variadic function definitions and `va_*`, old-style
-function definitions, compound literals, wide string literals, a struct passed to a variadic
-function, a designator naming a member of an anonymous struct or union, an integer converted to a
+variable-length arrays (and `sizeof` of one), old-style function definitions, compound literals,
+wide string literals, a struct passed to a variadic function, a struct or union read by `va_arg`
+(both wait on a call's variadic arguments carrying `byval`, `ir.md § Calls`), a designator naming a member of an anonymous struct or union, an integer converted to a
 pointer in a static initializer, and a `case` label inside a nested statement of a structured
 function. `_Atomic`, `_Thread_local` and `_Complex` are refused by the parser before lowering.
 

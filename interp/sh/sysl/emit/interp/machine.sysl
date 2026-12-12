@@ -1,6 +1,7 @@
 module sh.sysl.emit.interp
 
 import sysl.buf.{Buf, buf}
+import sysl.math.min
 import sysl.rand.{Rng, rng}
 import sh.sysl.emit.ir.*
 
@@ -35,7 +36,8 @@ private struct Cursor
 
 // A call in progress: its function, a value per `ValueId`, a cursor per region it is inside (the
 // innermost last), the number of its activation, its slots' allocations by `SlotId`, its `alloca`s in
-// the order made, and its marks that may still be restored, in the order taken.
+// the order made, and its marks that may still be restored, in the order taken. A call of a variadic
+// function also holds the start of its variadic area, which `va.start` points a list at.
 private struct Frame
     f: &Function
     vals: Buf[IVal]
@@ -44,6 +46,7 @@ private struct Frame
     slots: Buf[u32]
     allocas: Buf[u32]
     marks: Buf[u32]
+    va: Buf[IVal] = buf()
 
 private struct Machine
     m: &Module
@@ -76,7 +79,8 @@ private struct Machine
                 DConst(c) -> self.consts[c.ix()]
                 _ -> OTHER_VAL)
 
-        for k in 0..<args.len()
+        // A variadic call's arguments after the parameters are in its variadic area, not its values.
+        for k in 0..<min(args.len(), self.m.sig_at(f.sig).params.len())
             vals[f.param(u32(k)).ix()] = args[k]
 
         var cur: Buf[Cursor] = buf()
@@ -244,6 +248,35 @@ private struct Machine
                     passed.push(self.start(c))
                 _ -> passed.push(args[k])
 
+        // A variadic callee's arguments after its parameters are laid out in an area of its own (D220),
+        // each in a slot of `va_slot`, which `va.arg` reads them back by. The area dies with the callee,
+        // and reading past its last argument reads past the area's end.
+        var area: Buf[u32] = buf()
+
+        if sig.variadic
+            val ids = fr.f.args(i)
+            val skip = ids.len - args.len()
+            var offs: Buf[u64] = buf()
+            var size: u64 = 0
+
+            for k in sig.params.len()..<args.len()
+                val (align, slot) = self.va_slot(fr.f.type_of(ids[skip + k]))
+
+                size = (size + align - 1) / align * align
+                offs.push(size)
+                size += slot
+
+            val c = self.mem.alloc(s"the variadic arguments of @${g.name}", AkSlot, size, 16, self.serial + 1) match
+                Ok(c) -> c
+                Err(limit) -> return Some(EInconclusive(limit))
+
+            for k in sig.params.len()..<args.len()
+                val r = self.mem.store(args[k], self.mem.moved(self.start(c), offs[k - sig.params.len()]), 1)
+
+                if !(r is RVals(_)) then return self.settle(fr, i, r)
+
+            area.push(c)
+
         if tail
             self.release(fr)
             self.frames.truncate(self.frames.len() - 1)
@@ -253,11 +286,65 @@ private struct Machine
                 for c in copies
                     nf.slots.push(c)
 
+                for c in area
+                    nf.slots.push(c)
+                    nf.va.push(self.start(c))
+
                 self.frames.push(nf)
             Err(e) -> return Some(e)
 
         None
     end call
+
+    // The alignment and the size of the slot a variadic argument of type `t` takes in a variadic area:
+    // at least 8 bytes at 8, more for a wider value, which is aligned to its size up to 16 — Darwin
+    // AArch64's layout (`docs/aarch64.md § The calling convention`), which the interpreter keeps for
+    // every target, as no program can tell.
+    private va_slot(self, t: TypeId) -> (u64, u64)
+        val size = self.m.store_size(t)
+        var align: u64 = 8
+
+        while align < size && align < 16
+            align *= 2
+
+        (align, (size + 7) / 8 * 8)
+
+    // The pointer a `va_list` at `ap` holds, or why it holds none.
+    private va_list_at(self, ap: IVal) -> Result[IVal, Res]
+        val r = self.mem.load(self.pb(), true, ap, 1)
+
+        r match
+            RVals(vs) -> if vs[0].poison then Err(RUb(3, "its list was never started, or was ended")) else Ok(vs[0])
+            _ -> Err(r)
+
+    // `va.start`: the list at `ap` points at the frame's first variadic argument.
+    private va_start(self, fr: Frame, ap: IVal) -> Res =
+        if fr.va.is_empty() then RNotYet("`va.start` outside a variadic function") else self.mem.store(fr.va[0], ap, 1)
+
+    // `va.arg t`: the next argument of the list at `ap`, read as a `t` from its slot, and the list moved
+    // past the slot.
+    private va_arg(self, t: TypeId, ap: IVal) -> Res
+        val p = self.va_list_at(ap) match
+            Ok(p) -> p
+            Err(r) -> return r
+        val (align, slot) = self.va_slot(t)
+        val at = self.mem.moved(p, (align - addr_of(p) % align) % align)
+        val got = self.m.type_at(t) match
+            TInt(n) -> self.mem.load(n, false, at, 1)
+            TPtr(_) -> self.mem.load(self.pb(), true, at, 1)
+            _ -> return RNotYet(s"`va.arg` of ${type_text(self.m, t)} is not interpreted yet")
+
+        if !(got is RVals(_)) then return got
+
+        val w = self.mem.store(self.mem.moved(at, slot), ap, 1)
+
+        if w is RVals(_) then got else w
+    end va_arg
+
+    // `va.copy`: the list at `dst` points where the one at `src` does.
+    private va_copy(self, dst: IVal, src: IVal) -> Res = self.va_list_at(src) match
+        Ok(p) -> self.mem.store(p, dst, 1)
+        Err(r) -> r
 
     // The function an indirect call of signature `s` through `p` reaches: the one whose address `p`
     // holds, which must have signature `s`. Code is not memory, so provenance is not consulted.
@@ -610,6 +697,11 @@ private struct Machine
             OpAlloca(align) -> return self.settle(fr, i, self.alloca(fr, args[0], align))
             OpStackSave -> return self.settle(fr, i, self.save(fr))
             OpStackRestore -> return self.settle(fr, i, self.restore(fr, args[0]))
+            OpVaStart -> return self.settle(fr, i, self.va_start(fr, args[0]))
+            OpVaArg(t) -> return self.settle(fr, i, self.va_arg(t, args[0]))
+            OpVaCopy -> return self.settle(fr, i, self.va_copy(args[0], args[1]))
+            // An ended list holds poison, so reading or copying it again is caught.
+            OpVaEnd -> return self.settle(fr, i, self.mem.store(poison_ptr(self.pb()), args[0], 1))
             op -> return self.settle(fr, i, self.eval(op, args))
 
         None
