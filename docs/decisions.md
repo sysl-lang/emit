@@ -2929,3 +2929,60 @@ names too* — refused: `stem(".c")` is `.c` by the dotfile rule, where clang na
 the driver keeps its own two-line `with_ext`, which follows clang.
 **Why:** path surgery is general machinery, and the library's answers are the file system's. Each
 moved edge has a test in `tests_pp.sysl`.
+
+## D198. The benchmark harness is a member of its own, measuring CPU time against clang -O0/-O1/-O2
+*2026-12-11 · `bench/`, `docs/bench.md` · Decided (Claude, 2026-12-11, D198)*
+
+**Decision:** a workspace member `bench/` (module `sh.sysl.emit.bench`, command `bench/emit-bench`)
+holds the C corpus (`bench/programs/`) and the harness. Each program is built five ways — cmit, cmit
+`--no-verify`, clang `-O0`, `-O1`, `-O2` — each to an object first (`-c`), so the `__text` measured is
+the code linked, and then linked by `clang -arch arm64`. **Times are the child's CPU time, user plus
+system, from `wait4`'s `rusage`** (`sysl.process` `wait_usage`), **the median of N timed repetitions
+after W untimed ones** (default 5 and 1), for the compile and for the run alike. cmit compiles in a
+`fork` of the harness running `cmit_main`, the way the driver's own tests run it (D190). Every build's
+output must equal clang -O0's, every timed run's output its first run's, and the `--no-verify` object
+EMIT's checked one, byte for byte; a difference is a failure that is collected, printed loudly, and
+exits 1, while the other programs are still measured. `__text` is read by `size -m`.
+**Alternatives:** *A subcommand of the `cmit` driver* — the driver is the compiler users run; a
+benchmark loop, clang, and a corpus do not belong in it, and the harness's tests are slow enough to
+want their own member. *Run the built `driver/cmit` executable* — measures the product as shipped,
+but a stale binary is the classic benchmarking mistake, and the harness would need a path option and
+a build step before every run; a fork runs exactly the code at the harness's commit. *Wall-clock time
+from `sysl.time.monotonic`* — the machine is shared with other sessions' builds, and wall time charges
+a run for every other process the scheduler preferred; CPU time does not (it still moves with cache
+and frequency effects, which `docs/bench.md` says). *Mean or minimum* — the median ignores an outlier
+either way; the minimum is optimistic on a noisy machine and hides a bimodal program. *EMIT's own
+Mach-O reader* — there is none; reading back is `size`'s job until EMIT needs a reader for itself.
+*Measure `--no-verify` runs too* — its code is EMIT's checked code, and the byte comparison proves it,
+so running it again would only measure noise.
+**Why:** the yardstick is the distance to LLVM, today and after each optimiser change; the numbers
+must be cheap to rerun, hard to fool (a wrong answer is a failure, not a fast row), and stable on a
+machine other work shares.
+
+## D199. A report is Markdown for people and JSON through `sysl.codec` for programs
+*2026-12-11 · `bench/report.sysl`, `bench/render.sysl` · Decided (Claude, 2026-12-11, D199)*
+
+**Decision:** the results are a `Report` value (`derives Codec`). Standard output gets Markdown: three
+tables (run time, `__text` bytes, compile time), a row a program plus a geometric-mean row over the
+ratio columns, and the failures. `--json <file>` writes the same `Report` with
+`sysl.encoding.json.to_json`; a missing measure is `null`.
+**Alternatives:** *CSV/TSV* — flat, so the per-build structure and the failures need a convention of
+their own, and quoting the outputs (which hold newlines) is a format of its own; *a private text
+format* — needs a private parser; *JSON written by hand* — the library has a derived codec and reads
+the file back (`from_json[Report]`), which is what a later comparison of two runs will do.
+**Why:** a derived codec is no code to maintain, round-trips exactly (tested), and every tool reads
+JSON. The geometric mean is the summary of ratios: an arithmetic mean lets one 11× outweigh ten 1×.
+
+## D200. A global of the zero section carries its size, never its bytes
+*2026-12-11 · `obj/assemble.sysl` · Decided (Claude, 2026-12-11, D200)*
+
+**Decision:** `GlobalData` gains `size`; a writable global with no value and no pieces is zero
+without its bytes being made, and any global whose section is the zero section drops its bytes. Every
+place that measured a global by `bytes.len()` reads `size`.
+**Found by** the benchmark: `trees.c`'s 48 MiB static node pool took 106 ms to compile against 3 ms
+for its neighbours — `global_data` filled a buffer of the global's whole size with zeros, then scanned
+it, for a section that is zero-fill and writes no bytes.
+**Alternatives:** *Scan the IR value for zeros before filling* — still allocates for the common
+`= {}`; *a sparse byte map* — machinery no other section needs.
+**Why:** the zero section's whole point is that its size costs nothing in the file; it should cost
+nothing to assemble either. A terabyte-sized zero global is a test: made, its bytes would not fit.
