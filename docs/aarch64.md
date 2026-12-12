@@ -87,8 +87,12 @@ against clang's output.
 - **Variadic arguments** — everything after the `...` — go on the stack, never in registers
   (**Darwin**; checked). Each takes a slot of at least 8 bytes, aligned to its own alignment when
   that is more: `vf(1, 2, (__int128)3, 4)` puts `2` at offset 0, the `__int128` at 16 (not 8) and
-  `4` at 32 (checked). `va_list` is a plain pointer into that area, so `va.arg T` aligns the
-  pointer to `T`, loads, and bumps it.
+  `4` at 32 (checked). `va_list` is a plain pointer into that area (8 bytes, aligned 8), so the
+  `va.*` operations are selected directly (D220): `va.start` stores `$in` plus the parameters'
+  stack-argument bytes rounded up to 8; `va.arg T` loads the pointer, loads `T` from it and stores it
+  8 bytes on; `va.copy` copies the pointer; `va.end` is nothing. Legalisation leaves no `va.arg`
+  wider than 8 bytes, so no slot needs aligning beyond 8; a wider one (`__int128`, aligned to 16) is
+  refused until a `va.arg` is split into limbs.
 - **A struct passed `byval`**:
   - a **homogeneous floating aggregate** goes in consecutive `v` registers if enough remain
     (checked: a struct of four `float` arrives in `s0`–`s3`). This covers the HFA, made of one float
@@ -236,8 +240,14 @@ D123):** the checked sequences and trap blocks. **Decided (Claude, 2026-12-10, D
   save area, the record is above the pairs, `add x29, sp, #save-16` sets the frame pointer, and the
   locals are one or two `sub sp`. Every address is `sp`-relative (D166), the caller's stack arguments at
   `sp + frame size`. A leaf with no calls, no saved registers and slots within 128 bytes has no frame (D167).
-- `alloca` moves `sp` at run time, so a function with one addresses its locals from `x29`. (Not built:
-  `alloca`, `stack.save`/`stack.restore` and realignment are refused, D168.)
+- `alloca` moves `sp` at run time, so a function with one addresses its locals from `x29`.
+  **Decided (Claude, 2026-12-11, D242), as built:** a function with an `alloca` or a `stack.restore`
+  always has a frame; its slots, spill slots and incoming arguments are reached from `x29`, its
+  outgoing argument area from `sp`, and its epilogue starts `sub sp, x29, #save-16`. `alloca %n` is one
+  pseudo-instruction: `add x16, xn, #15`, `and x16, x16, #-16`, `sub x17, sp, x16`, a loop stepping `sp`
+  down a page at a time and storing to each page (`sub sp, sp, #4096`, `cmp sp, x17`, `b.ls`, `str xzr,
+  [sp]`, `b`), `mov sp, x17`, `ldr xzr, [sp]`, then `add xd, sp, #out`, so every allocation is probed and
+  the outgoing area stays below the storage. One aligned above 16 is refused; realignment is not built.
 - `stack.save` is `mov xN, sp` and `stack.restore` is `mov sp, xN` (`ir.md § Memory`).
 - Darwin user code may use 128 bytes below `sp` (the red zone) in leaf functions.
 

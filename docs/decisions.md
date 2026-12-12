@@ -2946,6 +2946,161 @@ a program relying on either is relying on undefined behaviour at the call's othe
 count mismatch* — stricter than the compiler cmit is held against, and the checker already warns.
 **Why:** the oracle for cmit is clang's observable behaviour, and the test values come from it.
 
+## D199. The benchmark harness is a member of its own, measuring CPU time against clang -O0/-O1/-O2
+*2026-12-11 · `bench/`, `docs/bench.md` · Decided (Claude, 2026-12-11, D199)*
+
+**Decision:** a workspace member `bench/` (module `sh.sysl.emit.bench`, command `bench/emit-bench`)
+holds the C corpus (`bench/programs/`) and the harness. Each program is built five ways — cmit, cmit
+`--no-verify`, clang `-O0`, `-O1`, `-O2` — each to an object first (`-c`), so the `__text` measured is
+the code linked, and then linked by `clang -arch arm64`. **Times are the child's CPU time, user plus
+system, from `wait4`'s `rusage`** (`sysl.process` `wait_usage`), **the median of N timed repetitions
+after W untimed ones** (default 5 and 1), for the compile and for the run alike. cmit compiles in a
+`fork` of the harness running `cmit_main`, the way the driver's own tests run it (D190). Every build's
+output must equal clang -O0's, every timed run's output its first run's, and the `--no-verify` object
+EMIT's checked one, byte for byte; a difference is a failure that is collected, printed loudly, and
+exits 1, while the other programs are still measured. `__text` is read by `size -m`.
+**Alternatives:** *A subcommand of the `cmit` driver* — the driver is the compiler users run; a
+benchmark loop, clang, and a corpus do not belong in it, and the harness's tests are slow enough to
+want their own member. *Run the built `driver/cmit` executable* — measures the product as shipped,
+but a stale binary is the classic benchmarking mistake, and the harness would need a path option and
+a build step before every run; a fork runs exactly the code at the harness's commit. *Wall-clock time
+from `sysl.time.monotonic`* — the machine is shared with other sessions' builds, and wall time charges
+a run for every other process the scheduler preferred; CPU time does not (it still moves with cache
+and frequency effects, which `docs/bench.md` says). *Mean or minimum* — the median ignores an outlier
+either way; the minimum is optimistic on a noisy machine and hides a bimodal program. *EMIT's own
+Mach-O reader* — there is none; reading back is `size`'s job until EMIT needs a reader for itself.
+*Measure `--no-verify` runs too* — its code is EMIT's checked code, and the byte comparison proves it,
+so running it again would only measure noise.
+**Why:** the yardstick is the distance to LLVM, today and after each optimiser change; the numbers
+must be cheap to rerun, hard to fool (a wrong answer is a failure, not a fast row), and stable on a
+machine other work shares.
+
+## D200. A report is Markdown for people and JSON through `sysl.codec` for programs
+*2026-12-11 · `bench/report.sysl`, `bench/render.sysl` · Decided (Claude, 2026-12-11, D200)*
+
+**Decision:** the results are a `Report` value (`derives Codec`). Standard output gets Markdown: three
+tables (run time, `__text` bytes, compile time), a row a program plus a geometric-mean row over the
+ratio columns, and the failures. `--json <file>` writes the same `Report` with
+`sysl.encoding.json.to_json`; a missing measure is `null`.
+**Alternatives:** *CSV/TSV* — flat, so the per-build structure and the failures need a convention of
+their own, and quoting the outputs (which hold newlines) is a format of its own; *a private text
+format* — needs a private parser; *JSON written by hand* — the library has a derived codec and reads
+the file back (`from_json[Report]`), which is what a later comparison of two runs will do.
+**Why:** a derived codec is no code to maintain, round-trips exactly (tested), and every tool reads
+JSON. The geometric mean is the summary of ratios: an arithmetic mean lets one 11× outweigh ten 1×.
+
+## D201. A global of the zero section carries its size, never its bytes
+*2026-12-11 · `obj/assemble.sysl` · Decided (Claude, 2026-12-11, D201)*
+
+**Decision:** `GlobalData` gains `size`; a writable global with no value and no pieces is zero
+without its bytes being made, and any global whose section is the zero section drops its bytes. Every
+place that measured a global by `bytes.len()` reads `size`.
+**Found by** the benchmark: `trees.c`'s 48 MiB static node pool took 106 ms to compile against 3 ms
+for its neighbours — `global_data` filled a buffer of the global's whole size with zeros, then scanned
+it, for a section that is zero-fill and writes no bytes.
+**Alternatives:** *Scan the IR value for zeros before filling* — still allocates for the common
+`= {}`; *a sparse byte map* — machinery no other section needs.
+**Why:** the zero section's whole point is that its size costs nothing in the file; it should cost
+nothing to assemble either. A terabyte-sized zero global is a test: made, its bytes would not fit.
+
+## D220. Variadic arguments are four target-neutral operations on the address of a `va_list`
+*2026-12-11 · `ir/ops.sysl`, `interp/machine.sysl`, `legal/legalise.sysl`, `a64/rules.sysl`,
+`cmit/lower_expr.sysl` · Decided (Claude, 2026-12-11, D220)*
+
+**Question:** how the IR spells C's `<stdarg.h>`, and who owns the ABI of reading a variadic
+argument.
+**Decision:** four operations, each taking `%ap`, the **address** of a `va_list` the front end
+allocated at the size and alignment the target's C ABI gives it: `va.start %ap` (writes; only in a
+variadic function, which the verifier checks), `%v = va.arg T, %ap` (reads the next argument as a
+scalar `T` and moves the list past it), `va.copy %dst, %src` and `va.end %ap`. Nothing below the
+front end lowers them except the target: AArch64 Darwin selects them directly (a list is a pointer
+into the caller's stack-argument area; `va.start` stores `$in + va_at`, `va.arg` loads through the
+list and stores it 8 bytes on, `va.copy` copies the pointer, `va.end` is nothing). Legalisation
+reads a narrow `va.arg` at its register's width and refuses one wider than a register by name. The
+interpreter lays a call's extra arguments out in an area of the callee's own (Darwin's slots), which
+dies with the call; `va.end` writes poison into the list, so reading an ended or never-started list
+is caught. A front end reads `va_arg(ap, T)` as T's default argument promotion and converts.
+**Alternatives:** *LLVM's `va_arg` instruction* — it covers only the trivial cases, so every front end
+lowers `va_arg` itself, per target, which is the ABI leaking into every front end; EMIT owns the ABI
+(`design.md`). *cmit lowering `stdarg` to pointer arithmetic* — Darwin-only, and the AAPCS64 and
+SysV forms (a register save area, a 24- or 32-byte `va_list`) would need a second front-end path.
+*The list as an SSA value* — on AAPCS64 a `va_list` is a struct in memory whose address C passes
+around (`vprintf(fmt, ap)` passes it, `va_list *` reaches it); an address is what C has, and an
+SSA value would need a hidden slot anyway. *An opaque `valist` IR type* — the front end must still
+know its size for `sizeof(va_list)` and struct members, so the size is the target's data either
+way, and memory of that size is the simplest carrier.
+**Why:** the IR stays the same for every target; a new convention is a new selection (and, for
+AAPCS64, a prologue that spills `x0`–`x7`/`v0`–`v7` to a save area) with no change to the IR, the
+verifier, the interpreter or a front end. Not built yet: `va.arg %L, %ap into %dst` (a struct read
+by `va_arg`) and a struct passed to a variadic function, which need a call's extra arguments to
+carry `byval`; and a `va.arg` wider than a register.
+
+## D240. Dynamic stack allocation keeps D68's marks, not an `alloca` scoped to a region
+*2026-12-11 · `ir.md` § Memory · Decided (Claude, 2026-12-11, D240)*
+
+**Question:** LLVM's dynamic `alloca` with `stacksave`/`stackrestore` gives storage an implicit
+lifetime. EMIT has structured regions: should a dynamic allocation's life be a region's
+(`%p = alloca.scoped %n { … }`, freed wherever control leaves the region), so that freeing on every
+exit is the IR's job, not the front end's?
+**Decision:** no. `alloca` with `stack.save`/`stack.restore` marks stays (D68). It is already better
+than LLVM's at the level that matters: a mark is not a bare stack pointer but a recorded lifetime, so
+every misuse is undefined behaviour the interpreter names exactly (an access after the restore, a
+mark freed past, a mark from another activation), and storage never outlives the activation.
+**Alternatives:** *A region-scoped `alloca`* is the cleaner form where it applies, but cmit lowers a
+function with a `goto` as plain blocks (D109), and plain branches never cross a region boundary
+(D19), so a `goto` out of a VLA's scope could not be written at all. C allows exactly that jump
+(only a jump *into* the scope is refused, §6.8.6.1p1). A region form beside marks would be two
+mechanisms for one thing, and `flatten` turns every region into blocks before selection anyway, where
+it would become marks again. *Restoring by a verifier-checked pairing* (every path from a `stack.save`
+reaching its function's exit through a restore) would refuse correct code: a `ret` needs no restore.
+**Why:** one mechanism that serves both structured and flat front ends, with the lifetime made exact
+by the semantics rather than by the syntax.
+
+## D241. The interpreter gives a mark's addresses back when nothing made after it lives on
+*2026-12-11 · `interpreter.md` § Memory · Decided (Claude, 2026-12-11, D241)*
+
+**Decision:** when `stack.restore %m` leaves no allocation made after the mark alive, the next
+allocation's address goes back to where it was before the mark was taken. Storage made and freed on
+every pass of a loop lands at the same address each time, as it does on a machine.
+**Alternatives:** *Fresh addresses for ever* — the interpreter's earlier rule — makes a C program that
+checks its VLAs do not grow the stack (`before == after`, a common test) print a different answer
+from every real compiler, and the interpreter is the reference native runs are held to (D191).
+*Reusing the addresses of every dead allocation* would change heap and slot addresses as well, and
+nothing asks for it.
+**Why:** pointer identity is by provenance, not address (D90), so a dead allocation keeps its own:
+an access through a pointer to the freed storage is still undefined behaviour, caught, even when a
+live allocation now has the same address.
+
+## D242. AArch64's dynamic stack: an inline probe loop, `x29`-relative fixed objects, and the outgoing area kept at `sp`
+*2026-12-11 · `aarch64.md` § The frame · Decided (Claude, 2026-12-11, D242); supersedes D168 for `alloca`
+and `stack.save`/`stack.restore`*
+
+**Decision:**
+- `alloca %n` is one pseudo-instruction, `MAlloca`: `add x16, xn, #15`, `and x16, x16, #-16`, `sub
+  x17, sp, x16`, then a loop that steps `sp` down a page at a time and stores to each page before the
+  next (`sub sp, sp, #4096`, `cmp sp, x17`, `b.ls`, `str xzr, [sp]`, `b`), then `mov sp, x17`, `ldr
+  xzr, [sp]`, and `add xd, sp, #out`. Every allocation is probed whatever its size, `sp` stays
+  16-aligned, and the result is `out` bytes above `sp`, so the outgoing argument area stays at the
+  bottom of the stack, below the storage.
+- `stack.save` is `mov xd, sp`, `stack.restore` is `mov sp, xn`.
+- A function with an `alloca` or a restore (`Target.moves_sp`) always has a frame. The frame pass
+  reaches its slots, spill slots and incoming arguments from `x29` (a new frame reference, `FrFp`),
+  the outgoing area from `sp`, and its epilogue sets `sp` from `x29` (`sub sp, x29, #save-16`) before
+  restoring the pairs.
+- The final checker refuses an `sp`-relative address outside the outgoing area in such a function,
+  an `x29`-relative one in any other, and an `alloca` whose `out` is not the area's size.
+- An `alloca` aligned above 16 is refused (realignment, D72, is still not built).
+
+**Alternatives:** *`bl ___chkstk_darwin` per allocation* — clang's choice for large static frames —
+takes the size in `x15` and clobbers registers the allocator may hold live in mid-body; the inline loop
+uses only `x16`/`x17`, which EMIT never allocates. *Probing only above a page* needs a compare and a
+branch around the loop anyway; the loop already costs one iteration for a small size. *A base
+pointer* (`x19`) is only needed with realignment; without it `x29` is a fixed distance from every
+fixed object. *Moving the outgoing area into a call sequence* (`sub sp` before each call) adds two
+instructions per call in every such function; reserving it under the storage costs nothing.
+**Why:** a VLA is the only dynamic allocation C has, and C programs loop over them; each must be safe
+against the guard page on its own, and fixed objects must not move when `sp` does.
+
 ## D250. The optimiser is an acyclic e-graph over pure operations, on the IR's effect skeleton
 *2026-12-11 · `optimizer.md` § The architecture · Decided (Claude, 2026-12-11, D250)*
 
@@ -3276,5 +3431,3 @@ at a use instead of spilling. `freeze` never has one. **Proposed change** to `mi
 **Alternatives:** *The allocator rediscovers rematerialisable values* — it sees instructions, not
 purity. *Limit hoisting instead* — gives up LICM's gains to avoid its one cost.
 **Why:** hoisting lengthens live ranges; the session knows which of them are cheap to redo.
-
-

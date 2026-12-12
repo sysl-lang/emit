@@ -488,8 +488,10 @@ this: a VLA declared in a loop body dies at the end of each iteration (C17 §6.2
 - Restoring a mark after an outer restore has already freed past it is undefined behaviour, and so
   is restoring a mark taken in another activation.
 - Both operations have the effects `reads` and `writes`, so no memory access moves across them.
-- The interpreter ends the allocations' lives exactly. The AArch64 back end saves `sp` and moves it
-  back (`aarch64.md § The frame`).
+- The interpreter ends the allocations' lives exactly. When nothing made after the mark is still
+  alive, it also gives their addresses back, so storage freed on every pass of a loop lands where it
+  did before, as on a machine; a pointer to the dead storage keeps its provenance and is still caught
+  (D241). The AArch64 back end saves `sp` and moves it back (`aarch64.md § The frame`, D242).
 
 A front end restores on every edge that leaves the scope: a branch, a `break`, or a `goto` lowered
 as plain blocks. A `ret` or a `tail call` needs no restore.
@@ -497,6 +499,10 @@ as plain blocks. A `ret` or a `tail call` needs no restore.
 **Decided (Claude, 2026-12-10, D68):** marks with `stack.save` and `stack.restore`. Restoring a
 mark that is no mark of this activation, or that an outer restore freed past, is item 1 of the
 undefined-behaviour list (D92); a mark may be restored any number of times until then.
+**Decided (Claude, 2026-12-11, D240):** marks stay rather than an `alloca` whose life is a structured
+region's. A front end with a `goto` writes plain blocks, which never cross a region boundary, so a
+jump out of a VLA's scope — which C allows — could not be written; and the mark's lifetime is already
+exact in the semantics, which the interpreter checks.
 
 **Stack slots** are declared in the function header, not created by an operation:
 
@@ -601,14 +607,26 @@ sig %s = (i32, ptr, byval %pair, ...) -> sret %pair  cc c
   as the result. A function definition names it after `into`:
   `func @mk(%a: i32) -> sret %pair into %dst { … }`, where `%dst` is the first of its parameters.
 - `...` marks a variadic function. `va.start`, `va.arg`, `va.copy` and `va.end` are operations,
-  lowered per target. `va.arg` comes in two forms, mirroring `byval`:
-  - `%v = va.arg T, %ap` takes the next argument as a value of type `T`;
+  lowered per target. Each takes `%ap`, the **address** of a `va_list`: memory the front end
+  allocates at the size and alignment the target's C ABI gives it (8 and 8 on Darwin AArch64, where
+  it is a pointer; 32 and 8 under AAPCS64), whose contents only these operations read or write.
+  An address, not a value, because C passes a list around by its address (`vprintf(fmt, ap)` on
+  AAPCS64, `va_list *`), and the same IR then serves every convention. **Decided (Claude,
+  2026-12-11, D220).**
+  - `va.start %ap` starts the list at the function's first argument after its parameters. Only a
+    variadic function may hold one (the verifier checks); the others may still read, copy and end a
+    list they were passed.
+  - `%v = va.arg T, %ap` takes the next argument as a value of the scalar type `T` and moves the
+    list past it. Reading past the last argument is undefined.
+  - `va.copy %dst, %src` makes the list at `%dst` a copy of the one at `%src`; each then moves on its
+    own.
+  - `va.end %ap` ends the list's life; reading or copying it again is undefined, ending it again
+    is not.
   - `va.arg %L, %ap into %dst` copies the next argument, passed as a `byval L`, into the memory at
-    `%dst`, which must hold `L`.
-
-  The layout form serves C's `va_arg` of a struct, a union or a `_Complex`, wherever the
-  convention put that argument: in the variadic area, behind a pointer, or, on a target that passes
-  variadic aggregates in registers, in the register save area.
+    `%dst`, which must hold `L`. It serves C's `va_arg` of a struct, a union or a `_Complex`,
+    wherever the convention put that argument: in the variadic area, behind a pointer, or, on a
+    target that passes variadic aggregates in registers, in the register save area. **Not built
+    yet**: it needs a call's arguments after the parameters to carry `byval`.
 - `cc` names the convention: `c` (the platform's C), `fast` (EMIT's own, free to change), `cold`,
   `preserve_all`, or a target-specific one.
 - integer parameters narrower than the convention's register say how to widen: `i8 zext`, `i16 sext`
