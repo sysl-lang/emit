@@ -2946,4 +2946,335 @@ a program relying on either is relying on undefined behaviour at the call's othe
 count mismatch* — stricter than the compiler cmit is held against, and the checker already warns.
 **Why:** the oracle for cmit is clang's observable behaviour, and the test values come from it.
 
+## D250. The optimiser is an acyclic e-graph over pure operations, on the IR's effect skeleton
+*2026-12-11 · `optimizer.md` § The architecture · Decided (Claude, 2026-12-11, D250)*
+
+**Decision:** a function is optimised in a **session**: a short list of conventional skeleton passes,
+then one walk in dominance order that leaves effectful operations in place and hash-conses pure ones
+into a graph where every matching rule adds an alternative (a union node) instead of replacing; then a
+loop phase, extraction by cost, and elaboration that places each chosen node once. It is Cranelift's
+ægraph form, extended in memory (D254), scoped facts (D256), loops (D264), refinement (D251) and
+selection (D258).
+**Alternatives:** *A pass pipeline* (LLVM, GCC) — phase ordering answered by running InstCombine
+eight times, and three copies of the simplifier (InstCombine, DAG combiner, SCEV); kept only as the
+fallback (D275). *Full equality saturation* (egg) — no termination under associativity and
+commutativity without limits, seconds a function, NP-hard extraction, no production compiler; ruled
+out by D270's contract. *Sea of nodes* — V8 left it after ten years: effects end up pinned, the graph
+is slow to walk and scheduling gives back the gains. *RVSDG as the optimiser's form* — D7 keeps the
+skeleton; loop-carried values and state are already block parameters and D254's versions.
+**Why:** the IR was specified with the pure/effect split this needs, so the form costs no conversion;
+it is the only e-graph design with a production record at compile speeds near EMIT's; and nothing
+destroyed means no order among pure rewrites.
+**Revisit when:** D275's signs appear.
+
+## D251. Unions are directed views with no union-find, so a rule need only be a refinement
+*2026-12-11 · `optimizer.md` § The nodes · Decided (Claude, 2026-12-11, D251)*
+
+**Decision:** rewriting `A` to `B` makes `union(A, B)` the value for `A`'s key only; `B`'s key still
+names `B` alone. No structure merges the two classes.
+**Alternatives:** *A classic e-graph with union-find and congruence closure* — every rule must then
+be an equivalence, because either member may be extracted for either user; with poison most useful
+rewrites (`sub x, x ⇒ 0`, widening a `poison`-mode add) are refinements, and merging them is a
+miscompile. *Equivalences only* — gives up exactly the rules the overflow modes exist to enable.
+**Why:** an optimiser is allowed refinement, and it is the weaker thing to prove. The cost is a
+missed merge between users reaching one computation through different views; elaboration's scoped
+map recovers most of it.
+
+## D252. The e-graph is a session structure; graph regions stay unbuilt
+*2026-12-11 · `optimizer.md` § The nodes; `design.md` § What EMIT takes from MLIR · Decided (Claude, 2026-12-11, D252)*
+
+**Decision:** the e-graph is never stored in the IR. No graph region kind is added. This answers
+D5's trigger ("with the first e-graph work") with "not needed by it"; the kind stays reserved.
+**Alternatives:** *An e-graph in IR text, as a graph region* — union directions, scopes and facts
+would need a stable textual meaning, a verifier and an interpreter, for no consumer.
+**Why:** every stage boundary EMIT checks is IR or MIR; a session's graph lives between two of them.
+A debugging dump needs no reader.
+
+## D253. One engine in two places: a back session on legal IR to MIR, a mid session on IR to IR
+*2026-12-11 · `optimizer.md` § Two placements of one engine · Decided (Claude, 2026-12-11, D253)*
+
+**Decision:** legalisation stays an IR-to-IR pass (D26). The back session (`-O1`, `-O2`) runs per
+function on legal IR with target-independent and target rules in one graph and extracts MIR. The mid
+session (`-O2`, module phase) runs before legalisation with target-independent rules and extracts IR,
+for inlining, summaries and wide integers. One rule table, one cost table.
+**Alternatives:** *Legalisation as rules inside one graph* — a wide value would need a "parts"
+representation and a wide division becomes a loop, a skeleton change no rule can make; it would also
+give up the interpreter's check of legal IR. *One session before legalisation only* — selection could
+not share the graph. *One session after legalisation only* — inlining would work on limbs and
+target-shaped code.
+**Why:** the phase boundary that remains is narrow (the back session re-derives alternatives from the
+form it is given), and the rules that run on both sides are the same data, unlike LLVM's DAG combiner.
+**Revisit when:** measured code is lost at the mid session's extraction.
+
+## D254. Memory enters the graph as versions: a derived memory SSA over partitions
+*2026-12-11 · `optimizer.md` § Memory and effects · Decided (Claude, 2026-12-11, D254)*
+
+**Decision:** the session partitions memory (non-escaping slots and globals each their own, each
+alias class its own, one for the rest; capped), gives each partition versions defined by the skeleton
+operations that may write it, and makes a `load` a node with its partition's version as an operand.
+Redundant-load elimination, store-to-load forwarding and load hoisting then need no pass. The view is
+built per session and never stored: it is D7's derived state analysis.
+**Alternatives:** *Loads stay in the skeleton with a last-store analysis* (Cranelift) — four fixed
+categories, no hoisting of loads. *Memory SSA stored in the IR* — every pass must update it (D7).
+**Why:** it makes memory optimisations instances of the graph's two mechanisms, hashing and placement.
+
+## D255. Loads, `trap`-mode operations, `freeze` and exposing loads are pinned nodes
+*2026-12-11 · `optimizer.md` § Memory and effects · Decided (Claude, 2026-12-11, D255)*
+
+**Decision:** a load is placed only where an original load of that address and version was
+anticipated, or its address is proved dereferenceable. A `trap`-mode operation keeps its skeleton
+position; a dominated duplicate takes the first's value; a proof it cannot trap gives a `poison`-mode
+alternative. `freeze` merges, is placed once dominating its uses, no deeper in a loop nest, never
+rematerialised. A non-pointer load keeps `exposes` until proved free of pointer fragments (D94).
+**Alternatives:** *Keep all four out of the graph* — no merging of checked arithmetic or loads.
+*Treat `trap`-mode operations as pure once operands are equal* — could move a trap across an
+observable effect, which `ir.md` forbids.
+**Why:** each rule is the IR's own statement about that operation, restated as a placement rule.
+
+## D256. Facts are computed per node and scoped by dominance; a rewrite under a scoped fact is tagged
+*2026-12-11 · `optimizer.md` § Facts · Decided (Claude, 2026-12-11, D256)*
+
+**Decision:** known bits, ranges, not-poison, not-null, alignment and pointer base-and-offset are
+computed as nodes are created. Branch conditions and `assume`s add facts to a scoped table during the
+dominance-order walk. A union made using a scoped fact is entered in that scope only and tagged with
+its block, above which elaboration never places it.
+**Alternatives:** *Separate passes* (LLVM's LazyValueInfo, CorrelatedValuePropagation,
+ConstraintElimination) — three engines with three precisions, each needing a pipeline slot. *No path
+facts* (Cranelift) — bounds checks and `trap`-mode operations dominated by their own guard stay.
+**Why:** the walk already carries a scoped table for hashing; path facts cost one more entry in it.
+
+## D257. Control-flow changes are a short fixed list of skeleton passes
+*2026-12-11 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-11, D257)*
+
+**Decision:** `promote`, `sccp`, `simplify-cfg`, `rotate`, `dse`, and later `unswitch`, `unroll` and
+`vectorise`, are conventional passes in a fixed order before the build; a branch on a constant is
+folded during the build. The no-phase-order claim is made for pure rewrites only.
+**Alternatives:** *Control flow in the graph* (RVSDG `gamma`/`theta` nodes as e-nodes, as in
+equality-saturation research) — loops as nodes make the graph cyclic and saturation unbounded.
+*Claim no phase ordering at all* — false, and the page should not say it.
+**Why:** an acyclic graph cannot be optimistic across a back edge or copy a loop body; saying so
+keeps the conventional part small and named.
+
+## D258. Selection is extraction: one rule table, one matcher over a value view (supersedes D29)
+*2026-12-11 · `optimizer.md` § Selection is extraction; `mir.md` § Selection · Decided (Claude, 2026-12-11, D258)*
+
+**Decision:** in the back session, selection rules add machine nodes to the graph and extraction
+covers the function with them, emitting MIR on virtual registers under D128's check. At `-O0` the
+same matcher and table read the IR directly (one node a value, no graph). D120's keyed rule functions
+are each key's fallback entry, so coverage stays total (D154). Flag setter and reader are one fused
+rule. D29's trigger, an e-graph mid-end, is this design.
+**Alternatives:** *Keep tree covering after the mid-end* (D28) — two cost models, cuts at every
+shared value, patterns matched against one spelling. *A second, fast selector for `-O0`* — LLVM's
+FastISel: a second rule set per target, undoing a row of D6. *The graph at `-O0` too* — hashing
+cost for no rewrites.
+**Why:** it is the measured cause 3, and it is where "optimise" and "select" stop disagreeing on cost.
+**Revisit when:** D275's extraction sign appears.
+
+## D259. Extraction is greedy over the DAG, frequency-weighted, with the target's cost
+*2026-12-11 · `optimizer.md` § Extraction and elaboration · Decided (Claude, 2026-12-11, D259)*
+
+**Decision:** node cost is the covering machine form's cost and size (D160), times the estimated
+frequency of its placement; a first pass picks by tree cost and up to three more re-cost with chosen
+nodes free; a value live across a call or an unused loop pays a fixed charge. Elaboration places a
+node where frequency is lowest among safe points. An integer-programming extractor runs offline on
+the corpus as a yardstick, its gap recorded in `bench.md`.
+**Alternatives:** *Tree cost only* (Cranelift) — overcharges sharing. *ILP in the compiler* —
+NP-hard, outside the contract. *A register-pressure model in extraction* — research; the allocator
+decides spills, helped by D276.
+**Why:** published comparisons put greedy-DAG extraction within a few percent of optimal on most
+inputs; the yardstick tests that for EMIT's.
+
+## D260. Rules are data and none is unproved; a rule fires only at widths it is proved for
+*2026-12-11 · `optimizer.md` § Rules as data, proved · Decided (Claude, 2026-12-11, D260)*
+
+**Decision:** every rewrite is a sysl data value (left pattern, right pattern, side condition over
+facts). Three proof tiers: exhaustive at `i1`–`i8` in every `sysl test`; solver at 16, 32, 64 and 128
+bits through `sysl prove` before a release; generic over any N for ring and lattice identities. A
+rule's record lists its tiers and it fires only at those widths.
+**Alternatives:** *Hand-written peepholes* — InstCombine. *Unproved rules allowed with a count* (D28
+for a young target's selection) — acceptable for a fallback selector, not for rewrites that change
+programs' meaning under poison. *Small-width proof taken as all-width* — false for rules whose truth
+depends on width; cheap to forbid.
+**Why:** a rule table that refuses unproved rules is the only form of "verified" that cannot rot.
+
+## D261. A rule is proved as refinement under `ir.md`: UB, traps, poison and flags
+*2026-12-11 · `optimizer.md` § What is proved · Decided (Claude, 2026-12-11, D261)*
+
+**Decision:** for every input including poison: left undefined ⇒ right free; else right traps exactly
+when left does; left not poison ⇒ equal values; left poison ⇒ right free; both results of a `flag`
+mode compared; side conditions assumed and decidable from facts. The oracle is the interpreter's own
+operation semantics.
+**Alternatives:** *Equivalence* — refuses legal rules (D251). *A separate semantics for the prover*
+(Alive2 beside LLVM) — two definitions to keep equal.
+**Why:** one deferred-error value, modes in the operation's name and an exhaustive UB list make the
+obligation short enough to state in five lines, which LLVM's never was.
+
+## D262. Selection rules are derived from instruction semantics in four levels, never trusted
+*2026-12-11 · `optimizer.md` § Rules derived from instruction semantics · Decided (Claude, 2026-12-11, D262)*
+
+**Decision:** level 0, inversion: a form whose semantics is one pure register write is its own
+pattern. Level 1, composition: fused pairs by substituting semantics and simplifying. Level 2,
+parameterised idioms: target-independent rules (division by a constant) whose side condition is the
+theorem's hypothesis. Level 3, offline synthesis into a checked-in table CI regenerates. Every
+derived rule passes D153's and D261's checks.
+**Alternatives:** *Hand-written patterns* (TableGen, ISLE) — one per spelling, per target.
+*Synthesis in the compiler's build* — slow and non-deterministic solver time in every build.
+*Trust the derivation* — one bug would be every target's.
+**Why:** the description already holds semantics for the encoder's and interpreter's sake (D152); a
+back-end author gets selection from what they had to write anyway.
+
+## D263. Promotion is EMIT's pass; cmit keeps lowering locals to slots
+*2026-12-11 · `optimizer.md` § (a) Promotion · Decided (Claude, 2026-12-11, D263)*
+
+**Decision:** `promote` does scalar replacement and SSA construction on slots at `-O1`, and again
+after inlining. An unwritten range reads as `poison`; a range holding a pointer read as an integer,
+or read at an incompatible type, stays in memory.
+**Alternatives:** *The front end builds SSA* (Braun et al.; Go, Cranelift's builder) — does not
+remove the pass: aggregates live only in memory (D9), inlining exposes new slots, each front end
+would repeat it, and `-O0` debugging wants slots. *Both* — two paths to test.
+**Why:** one implementation, checked once against the interpreter, for every front end.
+
+## D264. Recurrences are facts on values; strength reduction adds alternatives
+*2026-12-11 · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-11, D264)*
+
+**Decision:** "in loop L this value is `{a, +, b}`" is a fact whose `a` and `b` are graph values;
+no-wrap comes from the step's mode or a range; trip counts from the exit comparison. Strength
+reduction adds a loop parameter unioned with the original value; the set of induction variables is
+chosen per loop by the extractor's cost function. Loops are `loop` regions, or natural loops of plain
+blocks; irreducible cycles are left alone.
+**Alternatives:** *A SCEV expression language* — LLVM's third simplifier, with its own cache and
+invalidation. *Destructive LSR guided by a target query* — the guess D258 removes.
+**Why:** the graph already is an expression language with a simplifier.
+
+## D265. Alias analysis rests on provenance, escape, offsets, stated classes and `noalias`
+*2026-12-11 · `optimizer.md` § (g); `ir.md` § Functions, globals and attributes · Decided (Claude, 2026-12-11, D265)*
+
+**Decision:** two accesses do not alias when their base allocations differ, when one's allocation
+has not escaped and the other is not derived from it, when offsets are disjoint, when their `!class`
+differs, or when exactly one derives from a `noalias` parameter. The `noalias` promise is stated
+exactly: during the activation, every byte written through a pointer derived from the parameter is
+accessed only through pointers derived from it; read-only bytes are unconstrained. **Spec change**
+to `ir.md`.
+**Alternatives:** *Type-based analysis inferred by EMIT* — the IR has no source types; classes are
+the front end's statement. *Heuristics over pointer shapes* (BasicAA) — needed only because LLVM's
+provenance is unspecified.
+**Why:** each rule is a consequence of something `ir.md` already makes undefined to violate.
+
+## D266. Inlining is callees-first with optimised bodies, judged by trial under a growth budget
+*2026-12-11 · `optimizer.md` § (e) · Decided (Claude, 2026-12-11, D266)*
+
+**Decision:** SCCs callees-first; a callee no costlier than its call sequence, and `inline.always`,
+always; at `-O2` other sites are trial-inlined into a copy, re-optimised, and ranked by cost saved
+times frequency per byte added, taken from one queue until a module growth budget is spent. Trials
+are limited by callee size, site heat or argument facts, and a cap per caller.
+**Alternatives:** *Threshold on an estimate* (LLVM `InlineCost`) — a second model of the optimiser.
+*Summaries and a queue without trials* (GCC) — the fallback (D275). *A learned policy* (MLGO) — a
+client of the same interface later.
+**Why:** a session costs milliseconds, so the optimiser can answer the question itself.
+
+## D267. Two scheduling units, analyses cached by modification count, summaries as data
+*2026-12-11 · `optimizer.md` § (e) · Decided (Claude, 2026-12-11, D267)*
+
+**Decision:** the module phase schedules SCCs and the function phase functions; an analysis is a
+function of a `Func`, cached with its modification count; no pass declares preserved analyses.
+Interprocedural facts are summaries stored on functions: effects, parameter promises, partitions
+read and written, result facts.
+**Alternatives:** *Preserved-analysis sets* (both LLVM pass managers) — wrong declarations are a
+standing source of stale-analysis bugs. *A CGSCC pipeline interleaving function passes* — its
+invalidation rules are the complexity being avoided.
+**Why:** recomputing a linear analysis is cheaper than one stale one; "one pass manager" (D6) stays.
+
+## D268. SLP is graph rules; loop vectorisation is a skeleton pass judged by trial; both after scalar work
+*2026-12-11 · `optimizer.md` § (f) · Decided (Claude, 2026-12-11, D268)*
+
+**Decision:** as titled; vector forms are selected by D258 like any other. An independence promise
+on `loop` is foreseen and left undecided until then.
+**Alternatives:** *Two vectorisers with a target-query cost model* (LLVM) — the guess again. *A
+polyhedral framework* — no client yet.
+**Why:** packing is an equality, which is what the graph stores; widening a loop copies a body,
+which is what skeleton passes do.
+
+## D269. One frequency interface; `weights` and entry counts in the IR when profiles arrive
+*2026-12-11 · `optimizer.md` § (h) · Decided (Claude, 2026-12-11, D269)*
+
+**Decision:** every consumer reads an estimated execution count per block, computed from structure
+or taken from a profile. **Proposed IR change:** `weights` on `br.if`, `switch` and `if`, and a
+function entry count; instrumentation is ordinary IR.
+**Alternatives:** *Metadata that passes may drop* (LLVM `!prof`) — D6's debug-information row,
+repeated. *Per-pass profile plumbing* — each pass tuned separately.
+**Why:** profile-guided optimisation then changes numbers and no code.
+
+## D270. Three levels with a compile-time contract; budgets are counted, not timed
+*2026-12-11 · `optimizer.md` § Opt levels · Decided (Claude, 2026-12-11, D270)*
+
+**Decision:** `-O0` is today's pipeline, unchanged within 5%. `-O1` (skeleton passes, trivial
+inlining, one back session) costs at most 2× `-O0`'s compile time; `-O2` (module phase, larger
+budgets, loop-copying passes) at most 5×. Sessions cap nodes, alternatives per value, rewrite depth
+and partitions; a reached cap stops rewriting only, and is reportable. Size preference changes cost
+weights, not the level.
+**Alternatives:** *Wall-clock budgets* — non-deterministic output. *No contract* — LLVM's `-O0`.
+*More levels* — each is a test matrix column.
+**Why:** on `bench.md`'s baseline the contract keeps `-O2` under clang's `-O0` compile time.
+
+## D271. `CodegenOptions` carries the level; the optimiser is the member `opt/`; no new hooks
+*2026-12-11 · `optimizer.md` § Opt levels · Decided (Claude, 2026-12-11, D271)*
+
+**Decision:** `CodegenOptions` gains `opt: OptLevel` (default `O0`), `prefer: Speed | Size` and an
+optional profile; the `Backend` trait's methods (D186) are unchanged. `opt/` (`sh.sysl.emit.opt`) is
+target-independent and reads a view of the description: rule, cost and legal tables. D158's hook
+list does not grow. `--emit=ir` at a level prints the last IR-producing stage's output.
+**Alternatives:** *An optimiser per target member* — duplication. *A `TargetTransformInfo`-style
+query trait* — code where data suffices, and a second cost model.
+**Why:** the seam already carries options, and the description already is the target's data.
+
+## D272. The optimiser's checks: verifiers per stage, rule proofs in CI, differential runs, class consistency, an audit, a fuzzer
+*2026-12-11 · `optimizer.md` § Correctness · Decided (Claude, 2026-12-11, D272)*
+
+**Decision:** the seven items of that section, plus the shuffled-rule-table test. Class consistency
+(in test builds, every alternative of every union is run on sampled inputs through the interpreter
+and must refine its partner in scope) is the session's translation validation.
+**Alternatives:** *Full translation validation per compile* (an SMT query per function) — outside
+the contract. *Output-only differential testing* — finds that something is wrong, not which union.
+**Why:** the interpreter is the specification, and a union is the smallest unit a bug can live in.
+
+## D273. `assume %c` is an operation
+*2026-12-11 · `ir.md` § Undefined behaviour, § Operations · Decided (Claude, 2026-12-11, D273)*
+
+**Decision:** `assume %c` takes an `i1`, has no result, is undefined behaviour when `%c` is false or
+poison, stays in the skeleton to scope its fact by dominance, and is dropped at elaboration. **Spec
+change:** `ir.md` names it in UB item 7 and gave it no row.
+**Alternatives:** *`if not %c { unreachable }`* — works, but adds control flow the optimiser must
+then remove. *An attribute on a value* — a fact has a scope; an attribute has none.
+**Why:** D256 needs a front end's facts to enter the same scoped table as branch conditions.
+
+## D274. The order of work: promote, graph core, loops, selection by extraction, inlining, vectorisation
+*2026-12-11 · `optimizer.md` § The inventory · Decided (Claude, 2026-12-11, D274)*
+
+**Decision:** the order (a)–(h) of that section, each landing with its measured number against
+`bench.md`'s 3.84× of clang `-O2`: ≤ 2.5× after promotion, ≤ 2.0× after the core, ≤ 1.7× after
+loops, ≤ 1.5× and size ≤ 1.1× after selection by extraction, ≤ 1.3× after inlining, ≤ 1.1× after
+vectorisation.
+**Alternatives:** *Selection first* — cause 3 is real but third, and derived rules need the
+description's migration. *Inlining early* — the kernels are not call-bound.
+**Why:** the order of the measured causes.
+
+## D275. Each risk's fallback reuses the skeleton, the analyses and the rule table
+*2026-12-11 · `optimizer.md` § Risks · Decided (Claude, 2026-12-11, D275)*
+
+**Decision:** the table of that section: conventional LSR/LICM and GVN-PRE as skeleton passes; tree
+covering (D28) for selection; one alternative per value as the compile-time escape; summary-based
+inlining; hand-written proved rules beside derived ones.
+**Alternatives:** *No stated fallback* — a design whose central bet cannot fail gracefully.
+**Why:** the bet on the e-graph is strong for straight-line code and unproven for loops; the design
+should survive losing the second.
+
+## D276. A MIR value may carry a rematerialisation recipe
+*2026-12-11 · `optimizer.md` § Extraction and elaboration; `mir.md` § SSA in MIR · Decided (Claude, 2026-12-11, D276)*
+
+**Decision:** an elaborated pure value keeps its node and operands; the allocator may recompute it
+at a use instead of spilling. `freeze` never has one. **Proposed change** to `mir.md`.
+**Alternatives:** *The allocator rediscovers rematerialisable values* — it sees instructions, not
+purity. *Limit hoisting instead* — gives up LICM's gains to avoid its one cost.
+**Why:** hoisting lengthens live ranges; the session knows which of them are cheap to redo.
+
 
