@@ -2930,8 +2930,8 @@ the driver keeps its own two-line `with_ext`, which follows clang.
 **Why:** path surgery is general machinery, and the library's answers are the file system's. Each
 moved edge has a test in `tests_pp.sysl`.
 
-## D210. cmit lowers an old-style definition as clang does: promoted parameters, `_Bool` by truncation, extra and missing arguments accepted
-*2026-12-11 · `cmit/lower_stmt.sysl`, `cmit/lower_expr.sysl` · Decided (Claude, 2026-12-11, D210)*
+## D198. cmit lowers an old-style definition as clang does: promoted parameters, `_Bool` by truncation, extra and missing arguments accepted
+*2026-12-11 · `cmit/lower_stmt.sysl`, `cmit/lower_expr.sysl` · Decided (Claude, 2026-12-11, D198)*
 
 **Decision:** an old-style definition's IR function takes each parameter as its promotion (the type
 the checker already gives the function); on entry each is converted to the declared type into its

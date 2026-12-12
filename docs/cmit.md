@@ -215,8 +215,7 @@ A function whose end is reached returns: nothing from a `void` function or throu
 ## Not lowered yet
 
 Each of these is refused at its place with `cmit cannot lower <what> yet` (D112): floating point,
-variable-length arrays (and `sizeof` of one), variadic function definitions and `va_*`, old-style
-function definitions, compound literals, wide string literals, a struct passed to a variadic
+variable-length arrays (and `sizeof` of one), variadic function definitions and `va_*`, compound literals, wide string literals, a struct passed to a variadic
 function, a designator naming a member of an anonymous struct or union, an integer converted to a
 pointer in a static initializer, and a `case` label inside a nested statement of a structured
 function. `_Atomic`, `_Thread_local` and `_Complex` are refused by the parser before lowering.
