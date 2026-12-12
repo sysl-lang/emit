@@ -3795,6 +3795,9 @@ there, or before the operation that ends the node. So a value used on two paths 
 above them, a value used on one path sinks into it, a value made before a loop is never moved into
 it, and a loop-invariant value leaves the loop. Frequency is loop depth alone until (h). A function
 with a cycle that is not a natural loop (D282) is left alone, since depth says nothing there.
+A value written inside a region is not seen after it, though every path to what follows a `block`
+passes through the block, so "dominates" here is the flow graph's dominance *and* the user being
+in the node's region or one inside it; pinned twins (D348) are held to the same.
 **Alternatives:** *Cranelift's elaboration at first use in a dominator walk* — it recomputes a value
 on a path through two sibling blocks. *The common dominator alone* — it sinks a value into a loop.
 *Wait for `rotate`* — without a guarded preheader a value used only past the exit test is computed

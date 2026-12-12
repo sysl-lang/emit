@@ -534,10 +534,15 @@ table and frequency beyond loop depth; the fuzzer; a generic-tier proof for odd 
 address and a wide immediate are constants of the IR, not operations, so the selector still
 rebuilds them at each use inside a loop: that half of cause 2 is selection's, in (d).
 
-**Measured** (`bench.md`'s method, twelve kernels, M5 Pro): run time against clang -O2 is 3.66× at
-`-O0` and 1.73× at `-O1` (1.79× with promotion alone); matmul goes from 2.57× to 2.14× and its
-inner loop from 24 MIR operations to 16; code size at `-O1` is 1.01× clang -O2's; compiling at
-`-O1` takes 1.13× the time of `-O0`, against a contract of 2×.
+**Measured** (`bench.md`'s method, twelve kernels, M5 Pro, three runs on a machine doing other
+work): run time against clang -O2 is 3.65–3.69× at `-O0` and 1.73–1.78× at `-O1`, against 1.79×
+with promotion alone, so the gain over the whole set is about the spread between runs. It is real
+where the cause was this step's: matmul runs in 188–198 ms against 224 ms, its inner loop 16 MIR
+operations an iteration against 24, with the row offset and `&a[i]` written before the middle
+loop and `j * 4` before the inner one. Code size at `-O1` is 1.01× clang -O2's. Compiling at `-O1`
+takes 1.11–1.14× the time of `-O0`, against a contract of 2×. What the inner loop still does each
+iteration is `ext.s` of `k`, `k * 384` and two address additions — recurrences, which are (c)'s —
+and `adr @b` with the constant 384, which are selection's.
 
 ### (c) Loops
 
