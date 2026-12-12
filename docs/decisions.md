@@ -4563,3 +4563,176 @@ anyway; listing all of them is the rule with no case analysis.
 **Why:** the smallest change that states what C says. Its cost on AArch64 today: such a call
 is `adr` and `blr`, not `bl`, since selection does not yet see that an indirect callee is a known
 function; that is a selection rule to add, and nothing in the IR stands in its way.
+
+## D460. What is a partition of memory: a slot or an internal global whose address never escapes
+*2026-12-12 · `optimizer.md` § Memory and effects, § (g); `opt/memory.sysl` · Decided (Claude,
+2026-12-12, D460)*
+
+**Question:** D254 gives each non-escaping slot or global a partition, each alias class one, and
+"everything else" one. What exactly escapes, which allocations count, and how is the cap applied?
+**Decision:** an allocation is a slot (`addr $s`) or a global (a constant address), and an address
+belongs to it through any chain of `ptr.add`. Its address **escapes** when it, or anything derived
+from it, is used by anything but: the address of a `load` or a `store`, a pointer of a `copy` or a
+`fill`, the base of a `ptr.add`, a `ptr.addr`, or a comparison. So storing it as a value, passing
+it to a call (the IR has no `nocapture` yet), returning it, carrying it to a block or out of a
+region, a `select`, a `freeze`, a `bitcast`, `ptr.expose` and `ptr.with_addr` all make it escape.
+A global escapes, besides, when it is not `internal`, when it is defined elsewhere, when its address
+escapes in any function of the module, or when a global's initialiser holds it; that is read off
+the whole module once per `egraph` pass. Partitions are given in the order the function first names
+each non-escaping allocation, up to the budget's count (16 at `-O1`, 32 at `-O2`, "everything
+else" included, at most 64); the rest share partition 0 but keep their escape status, which the
+walk's rule 2 still reads. An `alloca` is in partition 0 and is no allocation to the rules. Alias
+classes get no partition: the IR carries none (D465).
+**Alternatives:** *Partitions for escaped allocations too* — a load through an unknown pointer reads
+one version, so every escaped allocation would have to be in the partition that pointer reads;
+that is partition 0 by another name. *An `alloca` its own partition* — each execution is a new
+allocation and `stack.restore` frees them; nothing in the corpus needs it yet. *Cap by access count*
+— better in a large function, but the order of first naming is deterministic and testable, and
+the budget is rarely reached after promotion.
+**Why:** escape is exactly the condition under which no pointer the function did not compute can
+hold the address (`ir.md` § Pointers and provenance: an unknown pointer reaches the exposed
+allocations and those it was derived from), so the partition needs no heuristic. Every use not on
+the list is treated as escaping, so an operation added to the IR later is safe by default.
+
+## D461. What each operation writes
+*2026-12-12 · `optimizer.md` § Memory and effects; `opt/memory.sysl` (`writes_of`) · Decided
+(Claude, 2026-12-12, D461)*
+
+**Question:** which partitions get a new version at each skeleton operation?
+**Decision:** a `store`, a `copy` or a `fill` writes the partition of its destination. Any other
+operation that writes, synchronises or changes what is exposed — a call, an atomic, a `va_*`
+operation, `stack.restore`, `ptr.expose`, `ptr.from_exposed` — writes partition 0 and the partition
+of every global; a volatile access writes those as well as its own. No such operation writes a
+slot that never escaped, because nothing can reach one but through its address, and every operand
+position that could carry it to such an operation makes it escape (D460).
+**Alternatives:** *An exposing operation writes every partition*, as the session did with one
+partition. Exposure is monotone: a second identical load of a slot exposes nothing the first did
+not, so merging it across a `ptr.expose` cannot shrink the exposed set, and a non-escaped slot
+cannot be exposed by the operation itself. *Calls write only partition 0*, as the brief for this
+step had it ("everything else plus any partition whose allocation escaped") — wrong for globals: a
+callee in the module names an internal global directly, and it never escapes for that.
+**Why:** each choice is the least that the IR's semantics allow, and the global rule repairs a
+gap in D254's wording (§ Memory and effects now says it).
+
+## D462. The version at a join is the dominator's, for each partition nothing between writes
+*2026-12-12 · `optimizer.md` § Memory and effects; `opt/memory.sysl` (`versions_in`) · Decided
+(Claude, 2026-12-12, D462)*
+
+**Question:** D254 says a block with several predecessors takes a version parameter. When is that
+parameter just an older version?
+**Decision:** a flow node with one predecessor starts with its versions. Any other node takes, for
+each partition, its immediate dominator's version at the end of that node when no node on a path
+from there to the join writes the partition — the nodes reached backward from the join without
+passing the dominator, the join itself included when a path comes round to it — and a fresh version
+(its parameter) otherwise. A loop head is the case that matters: a loop that writes no byte of a
+partition reads the version from before it. Each node's write mask is computed once, before the
+build, from D461. The backward search visits at most 4096 nodes; past that every partition counts
+as written. Versions are a derived memory SSA, never stored (D7, D254).
+**Alternatives:** *Fold the predecessors' versions* — needs every predecessor visited first, which
+the build's walk in dominance order does not give at a loop head. *An iterative dataflow over
+partitions* — the same answer at a loop head, more machinery, and a fixed point to bound.
+**Why:** the dominator's end is the one place every path to the join passes, so the memory of a
+partition nothing between writes is exactly what it was there; one rule covers diamonds, loop heads
+and the single-predecessor case.
+
+## D463. The alias rules are a walk down a partition's versions, over linear offsets
+*2026-12-12 · `optimizer.md` § (g); `opt/memory.sysl` (`no_alias`, `place_of`, `lin_of`),
+`graph.sysl` (`load`) · Decided (Claude, 2026-12-12, D463)*
+
+**Question:** partitions are coarse; how are D265's rules 1–3 used within one?
+**Decision:** a write of a known number of bytes at a known address (a non-volatile `store`, a
+`copy` or `fill` of a constant length) records them on the version it makes. A load looks for a
+site of its type and address at its partition's version; finding none, it steps to the version
+before a write the rules say it does not touch, and looks again, at most 16 steps, never past a
+join's version or any other write. A site found that dominates the load is its value, so
+redundant load elimination and store-to-load forwarding work past disjoint stores. Otherwise the
+load becomes the site at the oldest version it reached. The rules, with each address read as an
+allocation and an anchor plus an offset:
+1. both addresses are in known allocations, and they differ;
+2. one is in an allocation that never escaped and the other is not in it (any pointer the function
+   did not compute from the allocation cannot hold it, by D460);
+3. one anchor (the same `addr`, the same global, or the same pointer value), and the distance
+   between the offsets, taken modulo 2^(pointer width), lies in `[bytes of the first, 2^w − bytes
+   of the second]` for every value it may take.
+An offset is a **linear form**: terms, each a graph value converted to the pointer's width as it
+is, sign-extended or zero-extended, with a coefficient, plus a constant, through `add`, `sub`,
+`mul` and `shl` by constants, all modulo 2^w. A sign extension distributes over a form only when
+every operation in it is in a mode where signed overflow is poison or a trap; `ptr.add` sign-extends
+a narrower offset the same way. The distance's terms that do not cancel are bounded by their range
+facts. Every step is recorded as a judgment for the checks (D466).
+**Alternatives:** *Read the recurrence facts* — they are made by the loop phase after the build,
+and the walk runs during it; within one iteration the linear form already sees `a[i]` and
+`a[i + 1]` as 4 apart, and across iterations is dependence (§ (g)), which nothing consumes yet.
+*Use the scoped truths (`holds`)* — they would bound a distance by a branch's comparison; a later
+step can add them, since a judgment is re-derived wherever it is checked. *Walk through joins*
+— needs the walk to fork; the gain is small next to its cost. *A SCEV-like expression language* —
+refused by D264; the linear form is a query's local reading of ordinary graph values, kept nowhere.
+**Why:** this is MemorySSA's clobber walk, but over a versioning that already separated partitions
+and with rules that are exact consequences of the IR's provenance model rather than heuristics. The
+same graph value on both sides is the same number at both accesses: a version's chain never passes
+the head of a loop that writes its partition, so nothing the earlier address read is computed again
+before the later access.
+
+## D464. A load the loop does not change is written at the end of the node that enters the loop
+*2026-12-12 · `optimizer.md` § Memory and effects; `opt/memory.sysl` (`hoist_target`,
+`anticipated`, `dereferenceable`), `graph.sysl` · Decided (Claude, 2026-12-12, D464)*
+
+**Question:** D254 says elaboration hoists a load whose version is defined outside its loop, under
+D255's rule that a hoisted load must not fault where the program did not. How is it built?
+**Decision:** at the build, a load no dominating site makes redundant is moved to `q`, the
+immediate dominator of a loop's head with that head as its only successor, for the outermost of
+its enclosing loops (from the innermost out) such that its partition has at the end of `q` the
+version the load reads, its address is computed by then, and either (a) the program reaches the
+load from `q` — a chain of single successors, with no operation before the load on it that may trap
+or not return (`traps` or `control`) — or (b) its bytes lie inside a slot or a global defined here
+that cannot be replaced (`internal` or `export`, not extern, weak or common), by the constant offset
+or the ranges of its terms. The load becomes a node of the graph, placed at `q` exactly; its result
+is that node; the skeleton operation is dropped. A load that may expose (a non-pointer load, D94)
+gains a skeleton use at `q`, so it is written even where nothing reads it. A `.trap` load is never
+moved. A load in a rotated loop's first block reaches `q` (the guard's arm), so it moves out of one
+loop; only a load known to be there leaves a loop nest past the guard of an inner loop.
+**Alternatives:** *Make every load a node and let placement choose* — placement takes the latest
+point of least depth, and a load placed later than its version is wrong, so it would need a "no
+later than" bound as well as the floor; only loop entries are worth the machinery today. *Hoist out
+of a branch inside the loop by speculation* — that is (b) already, and anything else may fault.
+**Why:** the version check makes "no store in the loop can touch it" exact for the load's partition,
+and (a)/(b) are D255's two conditions made checkable. Moving an exposing load earlier only exposes
+sooner, which can make a program defined, never undefined.
+
+## D465. `noalias` (rule 5) waits for an IR change of its own; there are no alias classes (rule 4)
+*2026-12-12 · `optimizer.md` § (g) · Decided (Claude, 2026-12-12, D465)*
+
+**Question:** § (g) proposes stating the `noalias` promise exactly. Make the IR change now?
+**Decision:** not in this step. Rule 5 is left out, and rule 4 too: `ir.md` § Memory describes
+`!class`, but loads and stores carry no class in the IR as built (`OpLoad`, `OpStore`), and EMIT
+invents none.
+**Alternatives:** *Add `noalias` now.* A parameter's attribute is one `PAttr`, a convention
+(`sext`, `byval`, `sret`); promises are a second axis, a set per parameter, which the signature,
+the text form, the verifier and every back end's lowering would gain. The interpreter could check
+the promise only by tagging every pointer value with the parameter it derives from and every byte
+with the tag that wrote it in the activation — a provenance extension (in the manner of Stacked
+Borrows) that is a design of its own. And cmit does not yet say `restrict`, so nothing would
+produce the attribute.
+**Why:** a half-made promise is the miscompile LLVM shipped for Rust for years; when it comes it
+should come with its checker. Leaving it out only loses precision. The change is listed as open.
+
+## D466. A wrong "does not alias" is made visible twice: re-derived in the audit, and sampled
+*2026-12-12 · `optimizer.md` § Correctness; `opt/memory.sysl` (`memory_audit`, `meets`),
+`graph.sysl` (`consistent`) · Decided (Claude, 2026-12-12, D466)*
+
+**Question:** merging and forwarding are not unions, so the union audit and the samples do not see
+them. What checks a wrong judgment or a wrong hoist?
+**Decision:** every step a walk takes is recorded as a judgment (two addresses, their bytes, the
+rule). The audit, in every checked compile, takes each judgment again by the rules, and checks
+each moved load: its partition is at its version where it is written, it is placed there exactly,
+its address is placed at or above that point, and the place reaches it or its bytes are known to
+be there. The class-consistency samples now give each slot and each global a region of its own
+(slot `s` at 2^40 + s·2^32, global `g` at 2^41 + g·2^32, plus the constant offset), evaluate every
+address, and refuse any judgment by rule 1 or 3 whose two accesses share a byte on a sample where
+neither address is poison. Rule 2's judgments involve a pointer from outside, which a sample
+gives an arbitrary number; they are held by the audit alone.
+**Alternatives:** *An interpreter mode that checks each judgment while the program runs* — the
+strongest check, and the corpus at `-O1` already compares whole programs; the samples catch an
+error in the offset arithmetic on values no corpus program happens to reach.
+**Why:** the samples run the graph's own operations, so they check the linear forms and the
+provenance reading against what the values are, not against a second copy of the same reasoning.

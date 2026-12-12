@@ -188,6 +188,19 @@ the loop can touch has a version defined outside it, and elaboration hoists it. 
 count is capped per function; past the cap, partitions merge into "everything else", which only
 loses precision.
 
+**Decided (Claude, 2026-12-12, D460–D464):** as built. A partition is a slot or an *internal*
+global whose address never escapes (D460: escape is any use but an access's address, a `copy` or
+`fill` pointer, a `ptr.add` base, `ptr.addr` or a comparison, and for a global also any such use in
+another function of the module or in an initialiser); there are no alias classes in the IR yet
+(D465). A `store`, `copy` or `fill` writes its destination's partition; anything else that writes,
+synchronises or exposes writes "everything else" **and every global's partition**, since a callee or
+another thread may name an internal global without its address escaping — the earlier reading,
+"everything else plus what escaped", missed that (D461). A join takes its dominator's version of
+each partition no path between writes (D462). Within a partition a load walks down the versions past
+writes the alias rules say it does not touch (D463). A load in a loop is moved to the node that
+enters the loop when its partition has its version there and the program reaches it from there or
+its bytes are known to lie in an allocation (D464).
+
 **Decided (Claude, 2026-12-11, D255):** operations that are not freely movable are **pinned
 nodes** — in the graph so they can be matched and merged, placed only where a rule below allows.
 
@@ -540,7 +553,8 @@ after `promote` at `-O1`, ending the checked stage `StRewritten`:**
   every rule fires, and one that the table reversed writes the same number of operations.
 
 **Not built, each sound to leave out (D341):** facts, scoped facts and the known-bits and range
-rules that read them; partitions of memory and version parameters at joins; signed division by a
+rules that read them; partitions of memory and version parameters at joins (built since, D460–D466,
+§ (g)); signed division by a
 power of two; dropping the dead arm of a branch on a constant (a skeleton change); a target's cost
 table and frequency beyond loop depth; the fuzzer; a generic-tier proof for odd widths. A global's
 address and a wide immediate are constants of the IR, not operations, so the selector still
@@ -794,6 +808,22 @@ Dependence between loop iterations is alias analysis applied to recurrences: two
 `{a, +, s}` and `{b, +, s}` of one base are independent across iterations when the distance
 `b − a` is a known constant that is zero, or at least the vector's span. Anything harder is "may
 depend". No polyhedral model is planned.
+
+**Built (D460–D466), in `opt/`'s `memory.sysl` and the session in `graph.sysl`:** partitions with
+their escape analysis, module-wide for globals, and the per-function cap; what each operation
+writes; versions at joins and loop heads; rules 1–3 as a walk down a partition's versions, over
+linear offsets and range facts; redundant loads and store-to-load forwarding past disjoint writes;
+loads moved to a loop's entry; the audit of every judgment and every moved load, and the samples
+that hold rules 1 and 3 to evaluated addresses.
+
+**Not built, each sound to leave out:** rule 4, as the IR carries no classes, and rule 5, which
+waits for its IR change and an interpreter check (D465); `nocapture`, so any address passed to a
+call escapes; partitions for `alloca`s; the recurrence facts and the scoped truths in rule 3, since
+the walk runs during the build and the loop phase after it (D463); a walk through a join, and one
+longer than 16 steps; moving a load out of a loop whose partition the loop writes at offsets apart
+from the load's (the stores after the load are not yet values when the load is built); moving a
+load out of a branch other than by D464 (b); per-callee summaries, so every writing call writes
+every global's partition; dependence across iterations.
 
 ### (h) Profile hooks
 
