@@ -1,0 +1,927 @@
+module sh.sysl.emit.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
+import sh.sysl.emit.ir.*
+import sh.sysl.emit.interp.{IVal, int_val, poison_val, eval_int, RVals, same, op_name}
+
+// The session (`docs/optimizer.md § The architecture`, D250, D251): an acyclic e-graph over a
+// function's pure operations, hung on its effect skeleton.
+//
+// - **Build.** One walk in dominance order. An operation with an effect, with regions or with two
+//   results stays where it is; a pure one becomes a **node**, looked up by its operation and
+//   operands first, so two identical computations are one node. An operation over constants is the
+//   constant the interpreter gives. Every rule that matches a new node adds an alternative.
+// - **Unions are directed.** `union(a, b)` says `b` refines `a`; it is the value recorded for `a`'s
+//   key and nothing else, so a user that asked for `b` in its own right is never given `a`.
+// - **The graph is acyclic by construction**: a value's operands were made before it.
+// - **Extract.** One alternative per value, by cost, sharing counted.
+// - **Elaborate.** Each picked node is written once, at the latest point that dominates its uses
+//   among the points of least loop depth where its operands are available. A node nobody needs is
+//   never written.
+
+// The counted limits of a session (D270). Reaching one stops rewriting and nothing else.
+struct Budget
+    // Alternatives of one value, the node itself included.
+    alternatives: u32
+    // How deep rewriting goes from one operation of the function.
+    depth: u32
+    // Nodes, as a multiple of the function's operations.
+    nodes: u32
+
+budget_of(level: OptLevel) -> Budget = if level == O2 then Budget(8, 5, 16) else Budget(4, 3, 4)
+
+// The limits a session reached, as bits of `Session.capped`.
+val CAP_ALTERNATIVES: u32 = 1
+val CAP_DEPTH: u32 = 2
+val CAP_NODES: u32 = 4
+
+val K_LEAF: u8 = 0
+val K_CONST: u8 = 1
+val K_NODE: u8 = 2
+val K_UNION: u8 = 3
+
+// A value of the graph.
+// - a leaf: `a` is the function's `ValueId`, `b` the flow node that defines it;
+// - a constant: `a` is its `ConstId`;
+// - a node: `op` over the first `n` of `a`, `b`, `c`;
+// - a union: `b` refines `a`, by rule `c`.
+struct GVal
+    kind: u8
+    ty: TypeId
+    op: Op
+    a: u32
+    b: u32
+    c: u32
+    n: u32
+    loc: LocId
+
+struct Key derives Eq, Hash
+    op: Op
+    a: u32
+    b: u32
+    c: u32
+
+// Whether the graph holds operations of `op`'s kind when they have no effect. Anything not listed
+// stays in the skeleton: `freeze` (a choice, D255), and every operation added after this list.
+graph_kind(op: Op) -> bool = op match
+    OpArith(_, m) -> !(m is OvFlag(_))
+    OpNeg(m) -> !(m is OvFlag(_))
+    OpAbs(m) -> !(m is OvFlag(_))
+    OpDiv(_, _) -> true
+    OpBit(_) -> true
+    OpNot -> true
+    OpShift(_, _) -> true
+    OpCount(_) -> true
+    OpMinMax(_) -> true
+    OpCmp(_) -> true
+    OpSelect -> true
+    OpExt(_, _) -> true
+    OpTrunc(_, _) -> true
+    OpFBin(_, env) -> env.round != RnDynamic
+    OpFUn(_, env) -> env.round != RnDynamic
+    OpFma(env) -> env.round != RnDynamic
+    OpFCmp(_, env) -> env.round != RnDynamic
+    OpFExt(_, env) -> env.round != RnDynamic
+    OpFTrunc(_, env) -> env.round != RnDynamic
+    OpFToI(_, _, _, env) -> env.round != RnDynamic
+    OpIToF(_, _, env) -> env.round != RnDynamic
+    OpBitcast(_) -> true
+    OpPtrAdd(_) -> true
+    OpPtrAddr -> true
+    OpPtrWithAddr -> true
+    OpAddr(_) -> true
+    _ -> false
+
+// Whether the interpreter's integer semantics give `op` over constants.
+private int_op(op: Op) -> bool = op match
+    OpArith(_, _) -> true
+    OpNeg(_) -> true
+    OpAbs(_) -> true
+    OpDiv(_, _) -> true
+    OpBit(_) -> true
+    OpNot -> true
+    OpShift(_, _) -> true
+    OpCount(_) -> true
+    OpMinMax(_) -> true
+    OpCmp(_) -> true
+    OpSelect -> true
+    OpExt(_, _) -> true
+    OpTrunc(_, _) -> true
+    _ -> false
+
+// Whether pattern operation `p` is `op`, the type an `ext` or `trunc` names apart.
+private like(p: Op, op: Op) -> bool = p match
+    OpExt(s, _) -> op match
+        OpExt(s2, _) -> s == s2
+        _ -> false
+    OpTrunc(m, _) -> op match
+        OpTrunc(m2, _) -> m == m2
+        _ -> false
+    _ -> p == op
+
+// The type an `ext` or `trunc` names, as a number.
+private op_to(op: Op) -> u32 = op match
+    OpExt(_, t) -> u32(t)
+    OpTrunc(_, t) -> u32(t)
+    _ -> NONE
+
+// `op` naming type `t` where it names one.
+private retyped(op: Op, t: TypeId) -> Op = op match
+    OpExt(s, _) -> OpExt(s, t)
+    OpTrunc(m, _) -> OpTrunc(m, t)
+    _ -> op
+
+struct Session
+    m: &Module
+    f: &Function
+    flow: Flow
+    dom: DomTree
+    forest: LoopForest
+    rules: Buf[Rule]
+    budget: Budget
+    vals: Buf[GVal]
+    table: Map[Key, u32]
+    consts: Map[ConstId, u32]
+    // The graph value of each of the function's values, or `NONE`.
+    of: Buf[u32]
+    // The flow node each operation is in.
+    inst_node: Buf[u32]
+    // Each use of a value by the skeleton: the graph value and the flow node of the user.
+    uses: Buf[(u32, u32)]
+    // The location new nodes take, and how deep in rule applications the build is.
+    loc: LocId
+    depth: u32
+    root_ty: TypeId
+    // What was made, and which limits were reached.
+    nodes: u32
+    unions: u32
+    capped: u32
+    // Extraction: each value's cost and the leaf, constant or node picked for it.
+    cost: Buf[u64]
+    res: Buf[u32]
+    // Elaboration: where each needed node goes, the nodes of each flow node in the order they were
+    // made, and what each graph value became in the function being written.
+    place: Buf[u32]
+    placed: Buf[Buf[u32]]
+    names: Buf[string]
+    out: Buf[u32]
+    g: &Function
+    reach: Buf[Buf[BlockId]]
+    blocks: Buf[u32]
+    regions: Buf[u32]
+    node_at: u32
+    at: BlockId
+    done: bool
+
+    private push(*self, v: GVal) -> u32
+        self.vals.push(v)
+        u32(self.vals.len() - 1)
+
+    type_of(self, v: u32) -> TypeId = self.vals[usize(v)].ty
+
+    // The width of integer type `t`, or 0 for any other type.
+    bits(self, t: TypeId) -> u32 = self.m.type_at(t) match
+        TInt(n) -> n
+        _ -> 0
+
+    // -- making values -------------------------------------------------------------------------------
+
+    constant(*self, c: ConstId) -> u32
+        val hit = self.consts.get(c) match
+            Some(v) -> v
+            None -> NONE
+
+        if hit != NONE then return hit
+
+        val id = self.push(GVal(K_CONST, const_type(self.m.const_at(c)), OpNot, u32(c), NONE, NONE, 0, NOWHERE))
+
+        self.consts.put(c, id)
+        id
+
+    const_int(*self, ty: TypeId, v: i64) -> u32 = self.constant(self.m.const_int(ty, v))
+
+    // The graph value of the function's value `v`: a constant, or a leaf made the first time.
+    gval(*self, v: ValueId) -> u32
+        if self.of[v.ix()] != NONE then return self.of[v.ix()]
+
+        val ty = self.f.type_of(v)
+        val made = self.f.value_at(v).def match
+            DConst(c) -> self.constant(c)
+            DParam(b, _) -> self.push(GVal(K_LEAF, ty, OpNot, u32(v), self.flow.first_node[b.ix()], NONE, 0, NOWHERE))
+            DResult(i, _) ->
+                if self.in_graph(i) then panic(s"@${self.f.name}: value ${u32(v)} is used before it is defined")
+
+                val n = if self.flow.op_node[i.ix()] != NONE then self.flow.op_node[i.ix()] + 1 else self.inst_node[i.ix()]
+
+                self.push(GVal(K_LEAF, ty, OpNot, u32(v), n, NONE, 0, NOWHERE))
+
+        self.of[v.ix()] = made
+        made
+    end gval
+
+    // Whether operation `i` is a node of the graph and not of the skeleton.
+    in_graph(self, i: InstId) -> bool
+        val x = self.f.inst_at(i)
+
+        x.nresults == 1 && x.nregions == 0 && graph_kind(x.op) && self.m.inst_effects(self.f, i) == 0
+
+    // Constant `v` as the interpreter holds it, when it is an integer or an integer's poison.
+    private ival(self, v: u32) -> Option[IVal]
+        val x = self.vals[usize(v)]
+
+        if x.kind != K_CONST then return None
+
+        val n = self.bits(x.ty)
+
+        if n == 0 then return None
+
+        self.m.const_at(ConstId(x.a)) match
+            CInt(_, w) -> Some(int_val(n, w))
+            CPoison(_) -> Some(poison_val(n))
+            _ -> None
+
+    // `op` over constants `args`, as the interpreter gives it, or `NONE`.
+    private fold(*self, op: Op, args: Buf[u32], ty: TypeId) -> u32
+        if !int_op(op) || self.bits(ty) == 0 then return NONE
+
+        var xs: Buf[IVal] = buf()
+
+        for a in args
+            val x = self.ival(a)
+
+            if x.is_none() then return NONE
+
+            xs.push(x.unwrap())
+
+        eval_int(op, xs, self.bits(ty)) match
+            RVals(vs) -> if vs[0].poison then self.constant(self.m.poison(ty)) else self.constant(self.m.constant(CInt(ty, vs[0].w)))
+            _ -> NONE
+
+    // The value of `op` over `args`, of type `ty`: the one already made for that key, a constant, or
+    // a new node with every alternative the rules give it.
+    node(*self, op: Op, args: Buf[u32], ty: TypeId) -> u32
+        var a = if args.len() > 0 then args[0] else NONE
+        var b = if args.len() > 1 then args[1] else NONE
+        val c = if args.len() > 2 then args[2] else NONE
+
+        // A commutative operation has one key for both orders.
+        if desc(op).commutative && a > b
+            val t = a
+
+            a = b
+            b = t
+
+        val key = Key(op, a, b, c)
+        val hit = self.table.get(key) match
+            Some(v) -> v
+            None -> NONE
+
+        if hit != NONE then return hit
+
+        val folded = self.fold(op, args, ty)
+
+        if folded != NONE
+            self.table.put(key, folded)
+            return folded
+
+        val id = self.push(GVal(K_NODE, ty, op, a, b, c, u32(args.len()), self.loc))
+
+        self.table.put(key, id)
+        self.nodes += 1
+
+        if self.depth >= self.budget.depth
+            self.capped = self.capped | CAP_DEPTH
+            return id
+
+        var cur = id
+        var alts: u32 = 1
+
+        for k in 0..<self.rules.len()
+            if u64(self.nodes) > u64(self.budget.nodes) * u64(self.f.insts.len())
+                self.capped = self.capped | CAP_NODES
+                break
+
+            self.depth += 1
+
+            val rep = self.apply(k, id)
+
+            self.depth -= 1
+
+            if rep != NONE && !self.has_alternative(cur, rep)
+                if alts >= self.budget.alternatives
+                    self.capped = self.capped | CAP_ALTERNATIVES
+                    break
+
+                cur = self.union(cur, rep, u32(k))
+                alts += 1
+
+        if cur != id then self.table.put(key, cur)
+
+        cur
+    end node
+
+    // The one constructor of unions: `new` refines `old`, by rule `rule`.
+    private union(*self, old: u32, new: u32, rule: u32) -> u32
+        self.unions += 1
+        self.push(GVal(K_UNION, self.type_of(old), OpNot, old, new, rule, 2, NOWHERE))
+
+    private has_alternative(self, v: u32, x: u32) -> bool
+        val g = self.vals[usize(v)]
+
+        if g.kind == K_UNION then g.b == x || self.has_alternative(g.a, x) else v == x
+
+    // -- matching and rewriting ----------------------------------------------------------------------
+
+    // The constant among the alternatives of `v`, or `NONE`.
+    private const_in(self, v: u32) -> u32
+        val g = self.vals[usize(v)]
+
+        if g.kind == K_CONST then return v
+
+        if g.kind != K_UNION then return NONE
+
+        val x = self.const_in(g.b)
+
+        if x != NONE then x else self.const_in(g.a)
+
+    private bind(self, b: Buf[u32], k: u32, v: u32) -> bool
+        if b[usize(k)] == NONE
+            b[usize(k)] = v
+            return true
+
+        b[usize(k)] == v
+
+    // Whether `v` is `t` under the bindings `b`, which it adds to.
+    private matches(self, t: Term, v: u32, b: Buf[u32]) -> bool = t match
+        XVar(k) -> self.bind(b, k, v)
+        XConst(k) ->
+            val c = self.const_in(v)
+
+            if c == NONE then false
+            else
+                val x = self.ival(c)
+
+                x.is_some() && !x.unwrap().poison && self.bind(b, k, c)
+        XLit(lit) ->
+            val c = self.const_in(v)
+
+            if c == NONE then false
+            else
+                val x = self.ival(c)
+
+                x.is_some() && !x.unwrap().poison && same(x.unwrap().w, int_words(x.unwrap().bits, lit))
+        XOp(op, ts) -> self.matches_op(op, ts, v, b)
+
+    // Whether some alternative of `v` is `op` over terms `ts`. A failed attempt leaves `b` as it was.
+    private matches_op(self, op: Op, ts: Buf[Term], v: u32, b: Buf[u32]) -> bool
+        val g = self.vals[usize(v)]
+
+        if g.kind == K_UNION then return self.matches_op(op, ts, g.b, b) || self.matches_op(op, ts, g.a, b)
+
+        if g.kind != K_NODE || !like(op, g.op) || usize(g.n) != ts.len() then return false
+
+        var saved: Buf[u32] = buf()
+
+        for x in b
+            saved.push(x)
+
+        val slot = op_slot(op)
+
+        if slot != NONE then b[usize(slot)] = op_to(g.op)
+
+        if self.matches_args(ts, g.a, g.b, g.c, b) then return true
+
+        for k in 0..<saved.len()
+            b[k] = saved[k]
+
+        if desc(g.op).commutative
+            if slot != NONE then b[usize(slot)] = op_to(g.op)
+
+            if self.matches_args(ts, g.b, g.a, g.c, b) then return true
+
+            for k in 0..<saved.len()
+                b[k] = saved[k]
+
+        false
+    end matches_op
+
+    private matches_args(self, ts: Buf[Term], x: u32, y: u32, z: u32, b: Buf[u32]) -> bool
+        for k in 0..<ts.len()
+            val v = if k == 0 then x else if k == 1 then y else z
+
+            if !self.matches(ts[k], v, b) then return false
+
+        true
+
+    // The type slot `slot` stands for under `b`.
+    private slot_type(self, slot: u32, b: Buf[u32]) -> TypeId =
+        if slot == SLOT_ROOT then self.root_ty else if slot >= SLOT_TO then TypeId(b[usize(slot)]) else self.type_of(b[usize(slot)])
+
+    // Term `t` under `b` as a value of the graph; a literal standing alone is of type `want`.
+    private build(*self, t: Term, b: Buf[u32], want: TypeId) -> u32 = t match
+        XVar(k) -> b[usize(k)]
+        XConst(k) -> b[usize(k)]
+        XLit(v) -> self.const_int(want, v)
+        XOp(op, ts) ->
+            var args: Buf[u32] = buf()
+            var types: Buf[TypeId] = buf()
+            var first = NONE
+
+            for k in 0..<ts.len()
+                if term_is_lit(ts[k]) then args.push(NONE)
+                else
+                    val x = self.build(ts[k], b, want)
+
+                    args.push(x)
+
+                    if first == NONE && !(op == OpSelect && k == 0) then first = x
+
+            for k in 0..<ts.len()
+                if term_is_lit(ts[k]) then args[k] = self.build(ts[k], b, if op == OpSelect && k == 0 then self.m.bool_type() else self.type_of(first))
+
+                types.push(self.type_of(args[k]))
+
+            val slot = op_slot(op)
+            val real = if slot == NONE then op else retyped(op, self.slot_type(slot, b))
+
+            self.node(real, args, result_types(self.m, real, types.view())[0])
+    end build
+
+    // What rule `k` makes of node `id`, or `NONE` where it does not match, a condition fails, or a
+    // type it touches is one the rule is not proved at.
+    private apply(*self, k: usize, id: u32) -> u32
+        val r = self.rules[k]
+        var b: Buf[u32] = buf_filled(6, NONE)
+
+        if !self.matches(r.lhs, id, b) then return NONE
+
+        var widths: Buf[u32] = buf()
+
+        widths.push(self.bits(self.type_of(id)))
+
+        for v in 0..<r.vars
+            widths.push(self.bits(self.type_of(b[usize(v)])))
+
+        for s in 0..<r.tos
+            widths.push(self.bits(TypeId(b[usize(SLOT_TO + s)])))
+
+        for w in widths
+            if w == 0 then return NONE
+
+        if !r.proved_at(widths) then return NONE
+
+        self.root_ty = self.type_of(id)
+
+        for c in r.conds
+            val ok = c match
+                CTrue(t) ->
+                    val x = self.ival(self.build(t, b, self.m.bool_type()))
+
+                    x.is_some() && !x.unwrap().poison && x.unwrap().bits == 1 && x.unwrap().w[0] == 1
+                CNarrower(x, y) -> self.bits(self.slot_type(x, b)) < self.bits(self.slot_type(y, b))
+                CSame(x, y) -> self.slot_type(x, b) == self.slot_type(y, b)
+
+            if !ok then return NONE
+
+        self.root_ty = self.type_of(id)
+        self.build(r.rhs, b, self.root_ty)
+    end apply
+
+    // -- the build -----------------------------------------------------------------------------------
+
+    // Every pure operation a path reaches becomes a value of the graph, and every use of a value by
+    // the skeleton is listed.
+    build_graph(*self)
+        for n in self.dom.order
+            val node = self.flow.nodes[usize(n)]
+            val is = self.f.blocks[node.block.ix()].insts
+
+            for k in usize(node.first)..<is.len()
+                if k <= usize(node.last) then self.inst_node[is[k].ix()] = n
+
+        for n in self.dom.order
+            val node = self.flow.nodes[usize(n)]
+            val is = self.f.blocks[node.block.ix()].insts
+
+            for k in usize(node.first)..<is.len()
+                if k <= usize(node.last)
+                    val i = is[k]
+                    val x = self.f.inst_at(i)
+
+                    if self.in_graph(i)
+                        var args: Buf[u32] = buf()
+
+                        for v in self.f.args(i)
+                            args.push(self.gval(v))
+
+                        self.loc = x.loc
+                        self.depth = 0
+                        self.of[x.result(0).ix()] = self.node(x.op, args, self.f.type_of(x.result(0)))
+                    else
+                        for v in self.f.args(i)
+                            self.uses.push((self.gval(v), n))
+
+                        for s in 0..<x.succ_len
+                            for v in self.f.succ_args(self.f.succ(i, s))
+                                self.uses.push((self.gval(v), n))
+    end build_graph
+
+    // -- extraction ----------------------------------------------------------------------------------
+
+    // One alternative per value (D259): the cheaper side of each union by tree cost at one a node,
+    // the refinement where they tie; then again with the nodes already needed free, until nothing
+    // changes or three rounds pass.
+    extract(*self)
+        val n = self.vals.len()
+        var needed: Buf[bool] = buf_filled(n, false)
+
+        self.cost = buf_filled(n, 0)
+        self.res = buf_filled(n, NONE)
+
+        for round in 0..<3
+            var changed = false
+
+            for v in 0..<n
+                val x = self.vals[v]
+                var pick = u32(v)
+                var cost: u64 = 0
+
+                if x.kind == K_NODE
+                    cost = if needed[v] then 0 else 1
+
+                    if x.n > 0 then cost += self.cost[usize(x.a)]
+
+                    if x.n > 1 then cost += self.cost[usize(x.b)]
+
+                    if x.n > 2 then cost += self.cost[usize(x.c)]
+
+                    if cost > COST_MAX then cost = COST_MAX
+                else if x.kind == K_UNION
+                    val refined = self.cost[usize(x.b)] <= self.cost[usize(x.a)]
+
+                    pick = self.res[usize(if refined then x.b else x.a)]
+                    cost = self.cost[usize(if refined then x.b else x.a)]
+
+                if self.res[v] != pick then changed = true
+
+                self.res[v] = pick
+                self.cost[v] = cost
+
+            if !changed && round > 0 then break
+
+            needed = buf_filled(n, false)
+
+            var work: Buf[u32] = buf()
+
+            for (v, _) in self.uses
+                work.push(self.res[usize(v)])
+
+            while !work.is_empty()
+                val v = work.pop().unwrap()
+                val x = self.vals[usize(v)]
+
+                if x.kind == K_NODE && !needed[usize(v)]
+                    needed[usize(v)] = true
+
+                    if x.n > 0 then work.push(self.res[usize(x.a)])
+
+                    if x.n > 1 then work.push(self.res[usize(x.b)])
+
+                    if x.n > 2 then work.push(self.res[usize(x.c)])
+    end extract
+
+    // -- placement -----------------------------------------------------------------------------------
+
+    // The nearest node that dominates both `a` and `b`; `NONE` stands for no node yet.
+    private join(self, a: u32, b: u32) -> u32
+        if a == NONE then return b
+
+        var x = a
+        var y = b
+
+        while x != y
+            if self.dom.number[usize(x)] > self.dom.number[usize(y)] then x = self.dom.idom[usize(x)] else y = self.dom.idom[usize(y)]
+
+        x
+
+    // Where each needed node is written: between the nearest node dominating its users and the first
+    // node where its operands exist, the latest of those in the fewest loops.
+    place_nodes(*self)
+        val n = self.vals.len()
+        var first: Buf[u32] = buf_filled(n, 0)
+        var last: Buf[u32] = buf_filled(n, NONE)
+
+        self.place = buf_filled(n, NONE)
+
+        for v in 0..<n
+            val x = self.vals[v]
+
+            if x.kind == K_LEAF then first[v] = x.b
+            else if x.kind == K_NODE
+                var e: u32 = 0
+
+                for k in 0..<x.n
+                    val o = first[usize(self.res[usize(if k == 0 then x.a else if k == 1 then x.b else x.c)])]
+
+                    if self.dom.dominates(e, o) then e = o
+
+                first[v] = e
+
+        for (v, at) in self.uses
+            val r = self.res[usize(v)]
+
+            if self.vals[usize(r)].kind == K_NODE then last[usize(r)] = self.join(last[usize(r)], at)
+
+        var v = n
+
+        while v > 0
+            v -= 1
+
+            val x = self.vals[v]
+
+            if x.kind == K_NODE && last[v] != NONE
+                var best = last[v]
+                var at = last[v]
+
+                while at != first[v] && at != 0
+                    at = self.dom.idom[usize(at)]
+
+                    if self.forest.depth_of(at) < self.forest.depth_of(best) then best = at
+
+                self.place[v] = best
+
+                for k in 0..<x.n
+                    val r = self.res[usize(if k == 0 then x.a else if k == 1 then x.b else x.c)]
+
+                    if self.vals[usize(r)].kind == K_NODE then last[usize(r)] = self.join(last[usize(r)], best)
+
+        self.placed = buf()
+
+        for _ in 0..<self.flow.len()
+            self.placed.push(buf())
+
+        for k in 0..<n
+            if self.place[k] != NONE then self.placed[usize(self.place[k])].push(u32(k))
+    end place_nodes
+
+    // -- elaboration ---------------------------------------------------------------------------------
+
+    // Picked value `v` in the function being written; a node placed where the writing is, is written
+    // now, after its operands.
+    private emit(*self, v: u32) -> ValueId
+        val x = self.vals[usize(v)]
+
+        if x.kind == K_CONST then return self.g.constant(ConstId(x.a), x.ty)
+
+        if self.out[usize(v)] != NONE then return ValueId(self.out[usize(v)])
+
+        if x.kind != K_NODE || self.place[usize(v)] != self.node_at then panic(s"@${self.f.name}: graph value ${v} is not available where it is used")
+
+        var args: Buf[ValueId] = buf()
+
+        for k in 0..<x.n
+            args.push(self.emit(self.res[usize(if k == 0 then x.a else if k == 1 then x.b else x.c)]))
+
+        val j = self.g.inst(self.at, x.op, args.view(), [x.ty], [], 0, "", x.loc)
+        val made = self.g.inst_at(j).result(0)
+
+        if self.names[usize(v)] != "" then self.g.name_value(made, self.names[usize(v)])
+
+        self.out[usize(v)] = u32(made)
+        made
+    end emit
+
+    private value(*self, v: ValueId) -> ValueId = self.emit(self.res[usize(self.gval(v))])
+
+    private values(*self, vs: []const ValueId) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+
+        for v in vs
+            out.push(self.value(v))
+
+        out
+
+    // The skeleton's value `v` is `to` in the function being written.
+    private bind_leaf(*self, v: ValueId, to: ValueId)
+        val name = self.f.value_at(v).name
+
+        if name != "" then self.g.name_value(to, name)
+
+        // A value nothing uses has no graph value, and needs none.
+        if self.of[v.ix()] != NONE then self.out[usize(self.of[v.ix()])] = u32(to)
+
+    private region(*self, sr: RegionId, nr: RegionId)
+        val order = self.reach[sr.ix()]
+
+        self.regions[sr.ix()] = u32(nr)
+
+        for sb in order
+            val blk = self.f.block_at(sb)
+            var ts: Buf[TypeId] = buf()
+
+            for k in 0..<blk.nparams
+                ts.push(self.f.type_of(blk.param(k)))
+
+            val db = if sb == self.f.entry() then self.g.entry() else self.g.block(nr, ts.view(), blk.name)
+
+            self.blocks[sb.ix()] = u32(db)
+
+            for k in 0..<blk.nparams
+                self.bind_leaf(blk.param(k), self.g.block_at(db).param(k))
+
+        for sb in order
+            val blk = self.f.block_at(sb)
+            var k: usize = 0
+
+            self.at = BlockId(self.blocks[sb.ix()])
+            self.done = false
+            self.node_at = self.flow.first_node[sb.ix()]
+
+            while !self.done && k < blk.insts.len()
+                self.inst(blk.insts[k], u32(k))
+                k += 1
+    end region
+
+    private inst(*self, i: InstId, k: u32)
+        val x = self.f.inst_at(i)
+
+        // The operation that ends a flow node: every value placed in the node is written before it.
+        if k == self.flow.nodes[usize(self.node_at)].last
+            for v in self.placed[usize(self.node_at)]
+                self.emit(v)
+
+        if self.in_graph(i) then return
+
+        x.op match
+            OpIf -> self.structured(i)
+            OpLoop -> self.structured(i)
+            OpBlock -> self.structured(i)
+            OpBreak(r) -> self.plain(i, OpBreak(RegionId(self.regions[r.ix()])))
+            OpContinue(r) -> self.plain(i, OpContinue(RegionId(self.regions[r.ix()])))
+            _ -> self.plain(i, x.op)
+    end inst
+
+    private plain(*self, i: InstId, op: Op)
+        val x = self.f.inst_at(i)
+        val args = self.values(self.f.args(i))
+        var succs: Buf[(BlockId, []const ValueId)] = buf()
+        var keep: Buf[Buf[ValueId]] = buf()
+        var ts: Buf[TypeId] = buf()
+
+        for k in 0..<x.succ_len
+            val s = self.f.succ(i, k)
+            val sa = self.values(self.f.succ_args(s))
+
+            keep.push(sa)
+            succs.push((BlockId(self.blocks[s.block.ix()]), sa.view()))
+
+        for k in 0..<x.nresults
+            ts.push(self.f.type_of(x.result(k)))
+
+        val j = self.g.inst(self.at, op, args.view(), ts.view(), succs.view(), 0, "", x.loc)
+
+        for k in 0..<x.nresults
+            self.bind_leaf(x.result(k), self.g.inst_at(j).result(k))
+    end plain
+
+    private structured(*self, i: InstId)
+        val x = self.f.inst_at(i)
+        val after = self.node_at + 1
+        val at = self.at
+        val args = self.values(self.f.args(i))
+        var ts: Buf[TypeId] = buf()
+
+        for k in 0..<x.nresults
+            ts.push(self.f.type_of(x.result(k)))
+
+        val j = self.g.inst(at, x.op, args.view(), ts.view(), [], x.nregions, self.f.region_at(x.region(0)).label, x.loc)
+
+        for k in 0..<x.nregions
+            self.region(x.region(k), self.g.inst_at(j).region(k))
+
+        self.at = at
+
+        if self.dom.reached(after)
+            self.done = false
+            self.node_at = after
+
+            for k in 0..<x.nresults
+                self.bind_leaf(x.result(k), self.g.inst_at(j).result(k))
+        else
+            // Nothing falls out of the operation, so nothing after it runs.
+            self.g.inst(at, OpUnreachable, [], [], [], 0, "", x.loc)
+            self.done = true
+    end structured
+
+    // The function written from the skeleton and the picked nodes.
+    elaborate(*self) -> &Function
+        val f = self.f
+        val g = new_function(f.name, f.sig, f.linkage, self.m.sig_at(f.sig).params.view())
+
+        g.effects = f.effects
+        g.file = f.file
+
+        for l in 1..<f.locs.len()
+            val at = f.locs[l]
+
+            g.loc(at.file, at.line, at.col)
+
+        for s in f.slots
+            g.slot(s.name, s.size, s.align)
+
+        self.g = g
+        self.out = buf_filled(self.vals.len(), NONE)
+        self.names = buf_filled(self.vals.len(), "")
+
+        // A node takes the name of the first of the function's values it stands for.
+        for v in 0..<f.values.len()
+            if self.of[v] != NONE && f.values[v].name != ""
+                val r = usize(self.res[usize(self.of[v])])
+
+                if self.vals[r].kind == K_NODE && self.names[r] == "" then self.names[r] = f.values[v].name
+
+        for n in self.dom.order
+            val node = self.flow.nodes[usize(n)]
+
+            if node.seg == 0 then self.reach[f.block_at(node.block).region.ix()].push(node.block)
+
+        self.region(f.body(), g.body())
+        g
+    end elaborate
+
+    // The graph as text, a line a value: `g3 = add.wrap g0 g1`, `g5 = union g3 g4 by <rule>`.
+    text(self) -> string
+        var out = ""
+
+        for v in 0..<self.vals.len()
+            val x = self.vals[v]
+            var line = s"g${v} ="
+
+            if x.kind == K_LEAF then line = line + " leaf"
+            else if x.kind == K_CONST then line = line + " const"
+            else if x.kind == K_UNION then line = line + s" union g${x.a} g${x.b} by ${self.rules[usize(x.c)].name}"
+            else
+                line = line + " " + op_name(x.op)
+
+                for k in 0..<x.n
+                    line = line + s" g${if k == 0 then x.a else if k == 1 then x.b else x.c}"
+
+            out = if out == "" then line else out + "\n" + line
+
+        out
+    end text
+
+    // Why the graph is not what a session may hold, or "": every operand older than its user, and
+    // every union between two values of one type.
+    audit(self) -> string
+        for v in 0..<self.vals.len()
+            val x = self.vals[v]
+
+            if x.kind == K_NODE || x.kind == K_UNION
+                for k in 0..<x.n
+                    val o = if k == 0 then x.a else if k == 1 then x.b else x.c
+
+                    if usize(o) >= v then return s"g${v} uses g${o}, which is not older"
+
+            if x.kind == K_UNION && (self.type_of(x.a) != x.ty || self.type_of(x.b) != x.ty) then return s"g${v} joins values of two types"
+
+        ""
+end Session
+
+// No cost is more than this, so the cost of a deep tree stays a number.
+private val COST_MAX: u64 = 1 << 40
+
+// A session over `f` with its graph built, its alternatives picked and its nodes placed.
+session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget) -> &Session
+    var reach: Buf[Buf[BlockId]] = buf()
+
+    for _ in 0..<f.regions.len()
+        reach.push(buf())
+
+    val s: &Session = Session(m, f, flow, dom, forest, rules, budget, buf(), map(), map(), buf_filled(f.values.len(), NONE),
+        buf_filled(f.insts.len(), NONE), buf(), NOWHERE, 0, m.bool_type(), 0, 0, 0, buf(), buf(), buf(), buf(), buf(), buf(), f, reach,
+        buf_filled(f.blocks.len(), NONE), buf_filled(f.regions.len(), NONE), 0, f.entry(), false)
+
+    s.build_graph()
+    s.extract()
+    s.place_nodes()
+    s
+end session
+
+// Whether a session may rewrite `f`: every operation that holds regions is one the flow graph knows,
+// and every cycle is a natural loop, so "deeper in a loop" means something everywhere (D282).
+session_takes(f: &Function, forest: LoopForest) -> bool
+    for x in f.insts
+        if x.nregions != 0 && !is_structured(x.op) then return false
+
+    forest.irreducible.is_empty()
+
+// Function `k` of `pm`'s module as a session rewrites it, or `None` when it is left alone.
+session_func(pm: &Manager, k: usize) -> Option[&Function]
+    val f = pm.func(k)
+    val forest = pm.forest(k)
+
+    if !session_takes(f, forest) then return None
+
+    Some(session(pm.m, f, pm.flow(k), pm.dom(k), forest, pm.rules, pm.budget).elaborate())
