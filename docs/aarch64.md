@@ -100,6 +100,21 @@ against clang's output.
   8 bytes on; `va.copy` copies the pointer; `va.end` is nothing. Legalisation leaves no `va.arg`
   wider than 8 bytes, so no slot needs aligning beyond 8; a wider one (`__int128`, aligned to 16) is
   refused until a `va.arg` is split into limbs.
+- **A struct after the `...`** — an argument the call's signature lists there as `byval %L`
+  (`ir.md § Calls`, D420) — is on the stack like every variadic argument, and no register carries any
+  of it (**Darwin**; each line checked against clang):
+  - a homogeneous floating aggregate, or any other struct of 16 bytes or fewer, is **copied into the
+    area**, in a slot of its bytes rounded up to 8: three `float`s take 12 bytes and the next argument
+    is 16 on; four `double`s take 32, though no other 32-byte struct lies there;
+  - a larger one is the **address of the caller's copy**, in a slot of 8 (five `double`s, a 24-byte
+    mixed struct);
+  - a layout aligned to more than 8 takes a slot **aligned to 16** when it is copied (a struct of one
+    `__int128` after an `int` lies at 16, not 8); the address of a large one needs no such padding;
+  - an **empty struct takes no slot**.
+
+  `va.arg %L, %ap into %dst` reads the same way round: it rounds the list up to 16 for a layout
+  aligned to more than 8, copies the struct from the list — or from behind the address its slot holds
+  — and moves the list past the slot. **Decided (Claude, 2026-12-12, D423).**
 - **A struct passed `byval`**:
   - a **homogeneous floating aggregate** goes in consecutive `v` registers if enough remain
     (checked: a struct of four `float` arrives in `s0`–`s3`). This covers the HFA, made of one float
@@ -159,9 +174,24 @@ entry's are `arg` instructions and loads from `$in`. A `byval` struct of 16 byte
 an eightbyte to a register, never past its end, and stored back into a slot of the callee's; a larger
 one is copied by the caller to a slot of its own. An `sret` struct of 16 bytes or fewer is built in a
 slot of the callee's and comes back in `x0`/`x1`. A narrow argument's stack size is the C width its
-legal signature records (`i32 sext from i8`). A struct holding floating point, and a `cc c` integer
-wider than 64 bits (an even register pair on Darwin), are refused until they are placed. **Decided
-(Claude, 2026-12-10, D124).**
+legal signature records (`i32 sext from i8`). A `cc c` integer wider than 64 bits (an even register
+pair on Darwin) is refused until it is placed. **Decided (Claude, 2026-12-10, D124).**
+
+**As built, structs holding floats** (D421, D422): the classifier flattens a `byval` or `sret`
+layout — nested layouts and arrays opened, fields at one offset counted once, an empty layout no
+element — and calls it a homogeneous floating aggregate when every scalar is the one of `f32` and
+`f64`, there are one to four of them, and they fill the layout. Such a parameter is an `arg` per
+member from its `s` or `d` register, stored into a slot of the callee's; an argument is a load per
+member into those registers; a result is built in a slot and returned a member a register in
+`v0`–`v3`, which the caller stores through its destination. One that finds too few registers is
+copied into the stack-argument area at its own size and alignment (three `float`s: 12 bytes at 4)
+and closes the `v` bank. Any other struct holding floats travels as a struct of its size does: 16
+bytes or fewer in `x` registers and `x0`/`x1`, a larger one by the address of a copy and through
+`x8`. A layout holding `f16`, `bf16`, `f128` or a vector is refused by the type's name, passed or
+returned or read by `va.arg`: the vector half of the rule above (the HVA) is not placed yet, and
+such a struct sent through `x` registers as bytes would be a silent disagreement with every other
+compiler. One C program in two translation units prints the same with each unit compiled by cmit
+or by clang, in all four pairings, at `-O0` and `-O1` (`driver/…/tests_struct_abi.sysl`).
 
 **As built, floats** (D372): an `f32` or `f64` parameter is an `arg` from `v0`–`v7`, counted apart
 from the integers, or a load from `$in` at its own size and alignment — an `f32` on the stack takes

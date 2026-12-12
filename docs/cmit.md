@@ -302,9 +302,13 @@ type and rounded to it.
   function's `...` or to a function called without a prototype is promoted to `double` (`fext`);
   an old-style definition's `float` parameter arrives as a `double` and is narrowed on entry
   (`ftrunc`, D198) unless an earlier prototype said `float`. `va_arg(ap, double)` is `va.arg f64`.
-  A struct holding floats is passed `byval` and returned `sret` as any struct is, and the interpreter runs it; the AArch64 back
-  end refuses one by name (`a struct holding floating point is not selected yet`) until it passes
-  homogeneous float aggregates in registers, so the tests of those wait, quoting it.
+  A struct holding floats is passed `byval` and returned `sret` as any struct is; which registers
+  it travels in is the target's to decide from its layout (`aarch64.md § The calling convention`,
+  D421), and cmit says nothing more.
+- **Structs and `...`.** A struct or union passed after a prototype's `...` is a copy passed
+  `byval`, and the call is made at a signature of its own that lists every argument after the dots
+  as it is passed (`call.indirect (i32, ..., byval %struct.p, f64) -> i32, @v(…)`, D420, D424);
+  `va_arg(ap, struct p)` is `va.arg %struct.p, %ap into` a temporary the expression names.
 - **`<float.h>`** is every C17 macro over cmit's predefined `__FLT_*__`, `__DBL_*__` and
   `__LDBL_*__` names, which the target states. **`<math.h>`** declares each function of §7.12 in its
   three types for libSystem; `HUGE_VAL`, `INFINITY` and `NAN` are constant quotients; and the
@@ -398,12 +402,14 @@ written a part at a time.
   cmit counts the registers earlier arguments took to tell — one for a real or imaginary floating
   argument, two for a complex one, a struct's or union's floating members when it is a homogeneous
   aggregate of at most four (`FloatRegs`, `homogeneous`); `Target.float_arg_regs` is 8 on Darwin
-  arm64. The AArch64 back end refuses a `byval` of floats by name until it passes homogeneous
-  aggregates, as it does a struct holding a complex number, so the tests of those two wait, quoting
-  it. An imaginary parameter or result is its one float; in a variadic function's variable part a
-  `float _Imaginary` is passed as a `double _Imaginary` (D447). **A complex number in the variable
-  part, or read by `va_arg`, is refused** (`cmit cannot lower a complex number passed to a variadic
-  function yet`): it waits, as a struct does, on `va.arg` of a layout (D445).
+  arm64. The AArch64 back end passes that `byval` as the homogeneous aggregate it is (D421), and a
+  struct holding a complex number likewise. An imaginary parameter or result is its one float; in a
+  variadic function's variable part a `float _Imaginary` is passed as a `double _Imaginary` (D447).
+  **A complex number in the variable part** is the aggregate of its parts, as a struct there is:
+  the call lists every argument after the dots, the complex one `byval %complex.fN`, and goes
+  through the function's address (D424); `va_arg(ap, double _Complex)` is `va.arg
+  %complex.f64, %ap into` a temporary whose two parts are then loaded (D445). A call with no
+  prototype passes a complex argument as its two parts, as a prototype's parameter.
 - **`__builtin_creal`, `__builtin_cimag` and `__builtin_conj`**, each with an `f` and an `l` form
   (clang's names): the argument converted to the complex type, then one part, or both with the
   imaginary part's sign flipped; constants when their argument is.
@@ -420,10 +426,8 @@ written a part at a time.
 ## Not lowered yet
 
 Each of these is refused at its place with `cmit cannot lower <what> yet` (D112):
-wide string literals, a struct or a complex number passed to a variadic
-function, a struct, a union or a complex number read by `va_arg` (all wait on a call's variadic
-arguments carrying `byval`, `ir.md § Calls`), an integer converted to a pointer in a static
-initializer, and a `case` label inside a nested statement of a structured
+wide string literals, an integer converted to a pointer in a static initializer, and a `case`
+label inside a nested statement of a structured
 function. `_Atomic` and `_Thread_local` are refused by the parser before lowering.
 
 ## Testing
