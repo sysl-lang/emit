@@ -655,7 +655,39 @@ anything of higher degree (D402); trip counts for steps other than ±1 and for l
 a value, and exits of plain-block loops (D403); rotation of plain-block cycles and of tests with
 effects (D400); block layout that makes a rotated latch one branch.
 
-MEASURED
+**Measured** (`bench.md`'s method, twelve kernels, M5 Pro, a machine doing other work): three runs of
+the merge base `629c381` and three of this step, alternated in one job so both saw the same load.
+Run time against clang -O2 at `-O1` is 1.71–1.73× against 1.75–1.78× before, a gain about the size
+of the spread between runs. Per kernel, the median of the three runs of `emit -O1 / clang -O2`:
+
+| kernel | before | after | | kernel | before | after |
+|:-------|-------:|------:|-|:-------|-------:|------:|
+| bits    | 2.09 | 2.16 | | matmul  | 2.11 | 1.74 |
+| bytes   | 2.31 | 2.18 | | queens  | 3.55 | 3.57 |
+| collatz | 1.51 | 1.44 | | sieve   | 2.04 | 1.96 |
+| crc32   | 1.34 | 1.36 | | sort    | 1.14 | 1.18 |
+| fib     | 1.94 | 1.84 | | strhash | 1.12 | 1.11 |
+| interp  | 1.99 | 2.08 | | trees   | 1.17 | 1.18 |
+
+matmul is the one clear gain: 122.6 ms to 110.2 ms (medians). bits is slower by about 3% in every
+run (128–133 ms before, 132–133 ms after); its loops have no recurrence to use and gain only the
+guard and the copied test. The rest move by less than the spread. Code size at `-O1` rises from
+1.01× to 1.08× clang -O2's: the guard and the copy of each test are new code. Compiling at `-O1`
+takes 1.27–1.37× the time of `-O0`, against 1.11–1.20× before and a contract of 2×.
+
+Inner loops, in MIR operations executed per iteration, branches counted (`cmit -O1 -S`):
+
+- **matmul**, `s += a[i][k] * b[k][j]`: 15 before, 11 after. `sxtw k`, `k * 384`, `adr @b`, the
+  `movz 0x180` and the address addition are gone: `&b[k][j]` is a pointer stepped by 384, `a[i][k]`
+  keeps the scaled index the target forms for nothing, and the exit is `cmp k, 95` at the bottom
+  of a 64-bit counter.
+- **bytes**, `copy` and `compare`: 10 to 9 and 14 to 13, each losing its `sxtw` to a 64-bit
+  counter tested against `n - 1` computed once. `move_up` (12) and `fill` (9) are unchanged:
+  `move_up`'s two `sxtw`s would take two new parameters, and neither alone is strictly cheaper.
+- **sieve**, `composite[j] = 1` with `j += i`: 11 before and after. The step is a value, so there is
+  no trip count (D403) and the test cannot move; a new 64-bit parameter would trade the `sxtw` for
+  an `add` and is not cheaper. The per-iteration `adr @composite` and the `and` of a constant are
+  selection's.
 
 ### (d) Selection by extraction
 
