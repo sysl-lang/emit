@@ -1,0 +1,172 @@
+module sh.sysl.emit.a64
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// Selection of the atomics (`docs/aarch64.md § Atomics`), on the M1 baseline's LSE, LSE2 and LRCPC
+// (D39), by the mapping clang uses on this target, checked instruction by instruction against it: a
+// `relaxed` load or store is the plain `ldr` or `str`, single-copy atomic at its alignment; `acquire`
+// loads by `ldapr`, `seq_cst` by `ldar`; a releasing store is `stlr`; a read-modify-write is one LSE
+// instruction with the `a` and `l` suffixes its ordering asks for, `sub` the add of the negation and
+// `and` the clear of the complement; `cmpxchg` is `cas`, and the pair forms are LSE2's `ldp` and `stp`
+// with `dmb` around them, and `casp`. A fence is `dmb ishld` for `acquire` and `dmb ish` otherwise; a
+// signal fence is nothing. Legalisation has already written floats over their bits, wide atomics as
+// calls, and `nand` and the float operations as loops (`legal/atomic.sysl`).
+
+s_atomic(c: *Selector, i: InstId) -> string = c.src.inst_at(i).op match
+    OpLoadAtomic(t, o, _, _) -> atomic_load(c, i, t, o)
+    OpStoreAtomic(o, _, _) -> atomic_store(c, i, o)
+    OpRmw(k, o, _, _) -> atomic_rmw(c, i, k, o)
+    OpCmpxchg(ok, fail, _, _, _) -> atomic_cmpxchg(c, i, ok, fail)
+    OpFence(o, signal) ->
+        if !signal then c.emit0(MDmb(o == OrAcquire), [])
+
+        ""
+    OpLoadAtomicPair(_, o, _, _) -> pair_load(c, i, o)
+    OpStoreAtomicPair(o, _, _) -> pair_store(c, i, o)
+    OpCmpxchgPair(ok, fail, _, _, _) -> pair_cmpxchg(c, i, ok, fail)
+    _ -> c.refuse(i, "is not an atomic")
+
+// Why an atomic of IR type `t` cannot be selected, or "": legalisation leaves only bytes, halves, `w`
+// and `x` registers and pointers.
+private unselectable(c: *Selector, t: TypeId) -> string = c.cls(t) match
+    ScNarrow -> ""
+    ScW -> ""
+    ScX -> ""
+    _ -> s"an atomic of ${type_text(c.m, t)} reaches selection, which takes bytes, halves, `w` and `x` registers and pointers"
+
+// Records that the old value an atomic of `t` left in `r` is zero-extended, as every atomic load does.
+private loaded(c: *Selector, i: InstId, t: TypeId, r: ValueId)
+    c.bind_result(i, 0, r)
+
+    if c.bits(t) < 32 then c.zext[c.result(i, 0).ix()] = true
+
+private atomic_load(c: *Selector, i: InstId, t: TypeId, o: Ordering) -> string
+    val bad = unselectable(c, t)
+
+    if bad != "" then return c.refuse(i, bad)
+
+    val a = c.access(t)
+    val p = c.reg(c.arg(i, 0))
+    val r = if o == OrRelaxed then c.emit1(MLdr(a, c.sz(t), AmOff(0)), [p], c.rc(t)) else c.emit1(MLdar(a, o == OrAcquire), [p], atomic_class(a))
+
+    loaded(c, i, t, r)
+    ""
+
+private atomic_store(c: *Selector, i: InstId, o: Ordering) -> string
+    val t = c.aty(i, 0)
+    val bad = unselectable(c, t)
+
+    if bad != "" then return c.refuse(i, bad)
+
+    val a = c.access(t)
+    val v = c.reg(c.arg(i, 0))
+    val p = c.reg(c.arg(i, 1))
+
+    if o == OrRelaxed then c.emit0(MStr(a, AmOff(0)), [v, p]) else c.emit0(MStlr(a), [v, p])
+
+    ""
+
+// The LSE instruction for `rmw.k`, and whether its operand is negated (`sub`) or complemented (`and`)
+// first; `None` for `nand` and the float operations, which have none.
+ldop_of(k: RmwOp) -> Option[(LdOpK, u32)] = k match
+    RwXchg -> Some((LkSwp, 0))
+    RwAdd -> Some((LkAdd, 0))
+    RwSub -> Some((LkAdd, 1))
+    RwAnd -> Some((LkClr, 2))
+    RwOr -> Some((LkSet, 0))
+    RwXor -> Some((LkEor, 0))
+    RwMinS -> Some((LkSmin, 0))
+    RwMinU -> Some((LkUmin, 0))
+    RwMaxS -> Some((LkSmax, 0))
+    RwMaxU -> Some((LkUmax, 0))
+    _ -> None
+
+private atomic_rmw(c: *Selector, i: InstId, k: RmwOp, o: Ordering) -> string
+    val t = c.aty(i, 1)
+    val bad = unselectable(c, t)
+
+    if bad != "" then return c.refuse(i, bad)
+
+    val (lk, pre) = ldop_of(k) match
+        Some(x) -> x
+        None -> return c.refuse(i, "has no LSE instruction; legalisation writes it as a loop of `cmpxchg`")
+    val a = c.access(t)
+    val sz = c.sz(t)
+    val p = c.reg(c.arg(i, 0))
+    val v = c.reg(c.arg(i, 1))
+    val x = if pre == 1 then c.emit1(MNeg(sz, false), [v], class_of(sz)) else if pre == 2 then c.emit1(MMvn(sz), [v], class_of(sz)) else v
+
+    loaded(c, i, t, c.emit1(MLdOp(lk, a, ordering_acquires(o), ordering_releases(o)), [x, p], atomic_class(a)))
+    ""
+
+// `cas` acquires when either ordering does and releases when the success ordering does; whether it
+// stored is the old value compared with the expected one, a byte's or half's cut to its width first.
+private atomic_cmpxchg(c: *Selector, i: InstId, ok: Ordering, fail: Ordering) -> string
+    val t = c.aty(i, 1)
+    val bad = unselectable(c, t)
+
+    if bad != "" then return c.refuse(i, bad)
+
+    val a = c.access(t)
+    val sz = c.sz(t)
+    val p = c.reg(c.arg(i, 0))
+    val e = c.reg(c.arg(i, 1))
+    val n = c.reg(c.arg(i, 2))
+    val old = c.emit1(MCas(a, ordering_acquires(ok) || ordering_acquires(fail), ordering_releases(ok)), [e, n, p], atomic_class(a))
+    val bytes = access_bytes(a)
+    val want = if bytes < 4 then c.emit1(MAluI(AlAnd, SzW, (u64(1) << u64(8 * bytes)) - 1), [e], RcGpr32) else e
+
+    loaded(c, i, t, old)
+    c.emit0(MCmp(sz, SkLsl, 0), [old, want])
+    c.bind_result(i, 1, c.emit1(MCset(CoEq, SzW), [], RcGpr32))
+    ""
+
+// LSE2's `ldp` of 16 aligned bytes is single-copy atomic; `acquire` follows it with `dmb ishld`, and
+// `seq_cst` also puts `dmb ish` before it, so that no earlier `seq_cst` store (an `stlr`, which orders
+// only with `ldar`) passes it.
+private pair_load(c: *Selector, i: InstId, o: Ordering) -> string
+    val p = c.reg(c.arg(i, 0))
+
+    if o == OrSeqCst then c.emit0(MDmb(false), [])
+
+    val j = c.emit(MLdp, [p], [RcGpr64, RcGpr64])
+
+    if o != OrRelaxed then c.emit0(MDmb(true), [])
+
+    c.bind_result(i, 0, c.f.inst_at(j).result(0))
+    c.bind_result(i, 1, c.f.inst_at(j).result(1))
+    ""
+
+// `stp`, with `dmb ish` before it when it releases and after it too for `seq_cst`.
+private pair_store(c: *Selector, i: InstId, o: Ordering) -> string
+    val lo = c.reg(c.arg(i, 0))
+    val hi = c.reg(c.arg(i, 1))
+    val p = c.reg(c.arg(i, 2))
+
+    if ordering_releases(o) then c.emit0(MDmb(false), [])
+
+    c.emit0(MStp, [lo, hi, p])
+
+    if o == OrSeqCst then c.emit0(MDmb(false), [])
+
+    ""
+
+// `casp`, and whether it stored: both halves equal, as the `or` of their differences being zero.
+private pair_cmpxchg(c: *Selector, i: InstId, ok: Ordering, fail: Ordering) -> string
+    val p = c.reg(c.arg(i, 0))
+    val elo = c.reg(c.arg(i, 1))
+    val ehi = c.reg(c.arg(i, 2))
+    val nlo = c.reg(c.arg(i, 3))
+    val nhi = c.reg(c.arg(i, 4))
+    val j = c.emit(MCasp(ordering_acquires(ok) || ordering_acquires(fail), ordering_releases(ok)), [elo, ehi, nlo, nhi, p], [RcGpr64, RcGpr64])
+    val lo = c.f.inst_at(j).result(0)
+    val hi = c.f.inst_at(j).result(1)
+    val dlo = c.emit1(MAlu(AlEor, SzX, SkLsl, 0), [lo, elo], RcGpr64)
+    val dhi = c.emit1(MAlu(AlEor, SzX, SkLsl, 0), [hi, ehi], RcGpr64)
+
+    c.emit0(MCmpI(SzX, 0), [c.emit1(MAlu(AlOrr, SzX, SkLsl, 0), [dlo, dhi], RcGpr64)])
+    c.bind_result(i, 0, lo)
+    c.bind_result(i, 1, hi)
+    c.bind_result(i, 2, c.emit1(MCset(CoEq, SzW), [], RcGpr32))
+    ""
