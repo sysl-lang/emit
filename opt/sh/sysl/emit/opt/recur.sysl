@@ -1,0 +1,1357 @@
+module sh.sysl.emit.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sh.sysl.emit.ir.*
+
+// Facts on the values of a session, and the loop phase that reads them (`docs/optimizer.md § Facts`,
+// `§ (c) Loops`; D264, D401–D406).
+//
+// - **Ranges.** Each value has the range its own shape gives it, made with the value: a constant is
+//   itself, an `ext` holds what the narrower type holds, a union holds what both sides hold.
+// - **Scoped truths.** A branch on a condition makes the condition known in what each side
+//   dominates: 1 in the arm of an `if`, 0 past an `if` whose arm does not fall out or in its `else`.
+//   `holds` asks whether a comparison is known where a flow node stands, by a truth, by folding, or
+//   by the two ranges.
+// - **Recurrences.** "In loop L this value is `{a, +, b}`": on the n-th arrival at L's head since
+//   L was entered, the value is `a + n·b` modulo its width wherever it is not poison, with `a` and `b`
+//   values that do not change in L. `nsw` says moreover that where it is not poison on arrival n,
+//   `a + m·b` did not wrap as signed numbers for any m ≤ n; `nuw` the same for unsigned. A parameter
+//   of L's head whose every way round carries the parameter plus an invariant has one; `add`, `sub`,
+//   `mul`, `shl`, `ext`, `trunc` and `ptr.add` carry them on, their arithmetic made as ordinary
+//   nodes in `wrap` modes.
+// - **Exits.** An `if` of L on a comparison of a recurrence that steps by 1 or -1 with an invariant
+//   leaves on one arrival exactly: the **trip count**, a value, with a bound on it.
+// - **The choice.** Per loop, which recurrences become parameters of the head, and whether the
+//   exit's test moves to one, by what the loop's needed nodes then cost. A chosen value is picked as
+//   its parameter everywhere; a parameter nothing reads any more — the loop's own counter, once every
+//   use has moved — is not written.
+
+// The unions the loop phase makes are by no rule of the table.
+val RULE_REC: u32 = 0xfffffffe
+val RULE_EXIT: u32 = 0xfffffffd
+
+// The most recurrences of one loop the choice looks at, and the most parameters it adds to one loop.
+val CHOICE_CANDIDATES: usize = 24
+val CHOICE_ADDED: usize = 4
+
+// Which address forms a load or a store takes for nothing on the target: a base and a constant, a
+// base and a value, a base and a value shifted by the size of what is read.
+struct Costs
+    displaced: bool
+    indexed: bool
+    scaled: bool
+
+// One a node, addresses included: no target's forms.
+unit_costs() -> Costs = Costs(false, false, false)
+
+// What a value of 64 bits or fewer is known to lie in where it is not poison, as an unsigned and as a
+// signed number.
+struct Range
+    known: bool
+    ulo: u64
+    uhi: u64
+    slo: i64
+    shi: i64
+
+umax_of(bits: u32) -> u64 = if bits >= 64 then 0xffffffffffffffff else (u64(1) << u64(bits)) - 1
+
+smax_of(bits: u32) -> i64 = i64(umax_of(bits) >> 1)
+
+smin_of(bits: u32) -> i64 = -smax_of(bits) - 1
+
+// `u`, whose bits above `bits` are zero, read as a signed number of `bits` bits.
+signed_of(u: u64, bits: u32) -> i64 = if u <= u64(smax_of(bits)) then i64(u) else -i64(umax_of(bits) - u) - 1
+
+// Everything a type of `bits` bits holds; nothing is known of a type that is no integer of 1 to 64 bits.
+full_range(bits: u32) -> Range = if bits == 0 || bits > 64 then Range(false, 0, 0, 0, 0) else Range(true, 0, umax_of(bits), smin_of(bits), smax_of(bits))
+
+private point(u: u64, bits: u32) -> Range = Range(true, u, u, signed_of(u, bits), signed_of(u, bits))
+
+// What both `a` and `b` say.
+private both_ranges(a: Range, b: Range) -> Range
+    if !a.known then return b
+
+    if !b.known then return a
+
+    Range(true, if a.ulo > b.ulo then a.ulo else b.ulo, if a.uhi < b.uhi then a.uhi else b.uhi, if a.slo > b.slo then a.slo else b.slo,
+        if a.shi < b.shi then a.shi else b.shi)
+
+// The range of value `v`, about to be made in `s`.
+range_of(s: *Session, v: GVal) -> Range
+    val bits = s.bits(v.ty)
+
+    if v.kind == K_CONST
+        return s.m.const_at(ConstId(v.a)) match
+            CInt(_, w) -> if bits == 0 || bits > 64 then full_range(bits) else point(w[0], bits)
+            _ -> full_range(bits)
+
+    if v.kind == K_UNION then return both_ranges(s.x.ranges[usize(v.a)], s.x.ranges[usize(v.b)])
+
+    if v.kind == K_NODE
+        v.op match
+            OpExt(signed, _) ->
+                val r = s.x.ranges[usize(v.a)]
+
+                if !r.known || bits > 64 then return full_range(bits)
+
+                if !signed then return Range(true, r.ulo, r.uhi, i64(r.ulo), i64(r.uhi))
+
+                if r.slo >= 0 then return Range(true, u64(r.slo), u64(r.shi), r.slo, r.shi)
+
+                return Range(true, 0, umax_of(bits), r.slo, r.shi)
+            _ -> ()
+
+    full_range(bits)
+end range_of
+
+// The first flow node where value `v`, about to be made in `s`, can be computed: where the last of
+// the leaves it reads is defined.
+first_of(s: *Session, v: GVal) -> u32
+    if v.kind == K_LEAF then return v.b
+
+    if v.kind == K_UNION then return s.x.first[usize(v.a)]
+
+    var e: u32 = 0
+
+    if v.kind == K_NODE
+        for k in 0..<v.n
+            val o = s.x.first[usize(if k == 0 then v.a else if k == 1 then v.b else v.c)]
+
+            if s.dom.dominates(e, o) then e = o
+
+    e
+
+// "In loop `lp` this value is `{a, +, b}`".
+struct Rec
+    lp: u32
+    a: u32
+    b: u32
+    nsw: bool
+    nuw: bool
+
+// A way into the head of a loop: the flow node it comes from, the operation that ends that node, and
+// whether it comes from inside the loop.
+struct Edge
+    node: u32
+    inst: InstId
+    back: bool
+
+// What the loop phase knows of one loop of the forest.
+struct LoopInfo
+    // Whether every way into its head is a `loop`, a `continue` or a `br`, so each carries one list of
+    // values for the head's parameters.
+    ok: bool
+    block: BlockId
+    edges: Buf[Edge]
+
+// A test that leaves a loop on one arrival exactly.
+struct Exit
+    lp: u32
+    // The flow node the `if` ends, and the condition as the skeleton reads it.
+    node: u32
+    cond: u32
+    // Whether the loop is left where the condition is 1.
+    on_true: bool
+    // The trip count: the arrival, counted from 0, on which the test leaves; a value of `bits` bits
+    // that is at most `most`.
+    trips: u32
+    bits: u32
+    most: u128
+
+// A parameter the choice added to a loop's head: its leaf, the value it stands for, the union of the
+// two, and what it starts as and steps to.
+struct Iv
+    leaf: u32
+    lp: u32
+    of: u32
+    joined: u32
+    init: u32
+    step: u32
+
+// A test the choice moved: the union of the old condition with the new, the exit, and the value the
+// new one compares.
+struct Moved
+    joined: u32
+    exit: u32
+    on: u32
+
+struct Phase
+    costs: Costs
+    // By graph value, made with the value.
+    ranges: Buf[Range]
+    first: Buf[u32]
+    // Each condition a branch made known: the value, the flow node from which it is known, and what
+    // it is there.
+    known: Buf[(u32, u32, bool)]
+    // By use of the skeleton, beside `Session.uses`: the bytes read or written where the value is the
+    // address of a load or a store, and 0 for any other use.
+    use_kind: Buf[u32]
+    recs: Buf[Rec]
+    // By graph value, an index into `recs` or `NONE`; values made after the loop phase have none.
+    rec_of: Buf[u32]
+    // By loop of the forest, and by flow node the loop it is the head of.
+    info: Buf[LoopInfo]
+    loop_at: Buf[u32]
+    exits: Buf[Exit]
+    // By graph value, what extraction picks in its place, or `NONE`.
+    over: Buf[u32]
+    // The uses that keep a parameter of a loop's head going round — what it starts as and what each
+    // way round carries — each with the parameter's leaf. They count only while something else reads
+    // the parameter.
+    carried: Buf[(u32, u32, u32)]
+    // By graph value: a parameter nothing reads, which is not written.
+    gone: Buf[bool]
+    ivs: Buf[Iv]
+    moved: Buf[Moved]
+    // How each parameter with a recurrence goes round: its leaf, the operation, and its second operand.
+    steps: Buf[(u32, Op, u32)]
+
+    rec(self, v: u32) -> u32 = if usize(v) < self.rec_of.len() then self.rec_of[usize(v)] else NONE
+
+    over_of(self, v: u32) -> u32 = if usize(v) < self.over.len() then self.over[usize(v)] else NONE
+
+    is_gone(self, v: u32) -> bool = usize(v) < self.gone.len() && self.gone[usize(v)]
+end Phase
+
+phase(costs: Costs) -> &Phase
+    val p: &Phase = Phase(costs, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf())
+
+    p
+
+// -- scoped truths -----------------------------------------------------------------------------------
+
+// The bytes operation `i` of `f` reads or writes through its operand `j`, or 0 where that operand is
+// not the address of a load or a store.
+address_bytes(m: &Module, f: &Function, i: InstId, j: u32) -> u32 = f.inst_at(i).op match
+    OpLoad(t, _, _) -> if j == 0 then u32(m.store_size(t)) else 0
+    OpStore(_, _) -> if j == 1 then u32(m.store_size(f.type_of(f.arg(i, 0)))) else 0
+    _ -> 0
+
+// Skeleton operation `i`, which ends flow node `n`, makes its condition known where it branches on
+// one: 1 in what the taken side alone reaches, 0 in what the other side alone reaches.
+note_branch(s: *Session, i: InstId, n: u32)
+    val x = s.f.inst_at(i)
+    var yes = NONE
+    var no = NONE
+
+    if x.op == OpIf
+        yes = s.flow.entry_of(s.f, x.region(0))
+        no = if x.nregions == 2 then s.flow.entry_of(s.f, x.region(1)) else n + 1
+    else if x.op == OpBrIf
+        yes = s.flow.first_node[s.f.succ(i, 0).block.ix()]
+        no = s.flow.first_node[s.f.succ(i, 1).block.ix()]
+    else
+        return
+
+    val c = s.gval(s.f.arg(i, 0))
+
+    if yes != no && s.flow.preds[usize(yes)].len() == 1 then s.x.known.push((c, yes, true))
+
+    if yes != no && s.flow.preds[usize(no)].len() == 1 then s.x.known.push((c, no, false))
+end note_branch
+
+// What condition `c` is known to be in flow node `at`: 1, 0, or `NONE`.
+truth(s: *Session, c: u32, at: u32) -> u32
+    val k = s.ival(c)
+
+    if k.is_some() then return if k.unwrap().poison then NONE else u32(k.unwrap().w[0] & 1)
+
+    for (v, since, what) in s.x.known
+        if v == c && s.dom.dominates(since, at) then return if what then 1 else 0
+
+    NONE
+
+// The comparison that is true exactly where `cc` is false.
+inverse_cc(cc: Cc) -> Cc = cc match
+    CcEq -> CcNe
+    CcNe -> CcEq
+    CcSlt -> CcSge
+    CcSle -> CcSgt
+    CcSgt -> CcSle
+    CcSge -> CcSlt
+    CcUlt -> CcUge
+    CcUle -> CcUgt
+    CcUgt -> CcUle
+    CcUge -> CcUlt
+
+// The comparison of `y` with `x` that says what `cc` says of `x` with `y`.
+swapped_cc(cc: Cc) -> Cc = cc match
+    CcEq -> CcEq
+    CcNe -> CcNe
+    CcSlt -> CcSgt
+    CcSle -> CcSge
+    CcSgt -> CcSlt
+    CcSge -> CcSle
+    CcUlt -> CcUgt
+    CcUle -> CcUge
+    CcUgt -> CcUlt
+    CcUge -> CcUle
+
+// Whether the comparison `cc` of `x` with `y`, as the graph holds it, is known to be `want` in `at`.
+private known_cmp(s: *Session, cc: Cc, x: u32, y: u32, at: u32, want: bool) -> bool
+    if s.vals[usize(x)].kind == K_CONST && s.vals[usize(y)].kind == K_CONST
+        var cs: Buf[ConstId] = buf()
+
+        cs.push(ConstId(s.vals[usize(x)].a))
+        cs.push(ConstId(s.vals[usize(y)].a))
+
+        return folded(s.m, OpCmp(cc), cs, s.m.bool_type()) match
+            Some(c) -> s.m.const_at(c) match
+                CInt(_, w) -> (w[0] == 1) == want
+                _ -> false
+            None -> false
+
+    val v = s.made(OpCmp(cc), x, y)
+
+    v != NONE && truth(s, v, at) == (if want then 1 else 0)
+
+// Whether the two ranges alone say `cc` of `x` with `y`.
+private ranges_say(s: *Session, cc: Cc, x: u32, y: u32) -> bool
+    val a = s.x.ranges[usize(x)]
+    val b = s.x.ranges[usize(y)]
+
+    if !a.known || !b.known then return false
+
+    cc match
+        CcEq -> a.ulo == a.uhi && b.ulo == b.uhi && a.ulo == b.ulo
+        CcNe -> a.uhi < b.ulo || b.uhi < a.ulo
+        CcSlt -> a.shi < b.slo
+        CcSle -> a.shi <= b.slo
+        CcSgt -> a.slo > b.shi
+        CcSge -> a.slo >= b.shi
+        CcUlt -> a.uhi < b.ulo
+        CcUle -> a.uhi <= b.ulo
+        CcUgt -> a.ulo > b.uhi
+        CcUge -> a.ulo >= b.uhi
+
+// Whether `x` `cc` `y` is known in flow node `at`, wherever neither is poison: by a branch on that
+// comparison, on its inverse, or on either with the operands the other way round; by folding; or by
+// the ranges of the two.
+holds(s: *Session, cc: Cc, x: u32, y: u32, at: u32) -> bool =
+    known_cmp(s, cc, x, y, at, true) || known_cmp(s, inverse_cc(cc), x, y, at, false) || known_cmp(s, swapped_cc(cc), y, x, at, true) ||
+        known_cmp(s, inverse_cc(swapped_cc(cc)), y, x, at, false) || ranges_say(s, cc, x, y)
+
+// -- loops and recurrences ---------------------------------------------------------------------------
+
+// Whether flow node `n` is in loop `l` of the forest.
+in_loop(s: *Session, n: u32, l: u32) -> bool
+    var k = s.forest.innermost[usize(n)]
+
+    while k != NONE
+        if k == l then return true
+
+        k = s.forest.loops[usize(k)].parent
+
+    false
+
+// Whether value `v` does not change in loop `l`: nothing it reads is defined there.
+invariant(s: *Session, v: u32, l: u32) -> bool = !in_loop(s, s.x.first[usize(v)], l)
+
+// The value `v` is under its unions: the node, leaf or constant it was made as.
+root_of(s: *Session, v: u32) -> u32
+    var r = v
+
+    while s.vals[usize(r)].kind == K_UNION
+        r = s.vals[usize(r)].a
+
+    r
+
+// Constant `v` as a signed number, where it is an integer of 64 bits or fewer and not poison.
+signed_const(s: *Session, v: u32) -> Option[i64]
+    val c = s.const_in(v)
+
+    if c == NONE then return None
+
+    val bits = s.bits(s.type_of(c))
+
+    if bits == 0 || bits > 64 then return None
+
+    s.m.const_at(ConstId(s.vals[usize(c)].a)) match
+        CInt(_, w) -> Some(signed_of(w[0], bits))
+        _ -> None
+
+// The width of `t` as a recurrence counts it.
+width_of(s: *Session, t: TypeId) -> u32 = s.width(t)
+
+private is_ptr(s: *Session, t: TypeId) -> bool = s.m.type_at(t) match
+    TPtr(_) -> true
+    _ -> false
+
+private two(a: u32, b: u32) -> Buf[u32]
+    var out: Buf[u32] = buf()
+
+    out.push(a)
+    out.push(b)
+    out
+
+private one(a: u32) -> Buf[u32]
+    var out: Buf[u32] = buf()
+
+    out.push(a)
+    out
+
+// `a` `k` `b` in `wrap` mode, as a value of the graph.
+private wrap(s: *Session, k: Arith, a: u32, b: u32) -> u32 = s.node(OpArith(k, OvWrap), two(a, b), s.type_of(a))
+
+// Pointer `p` moved by `off` with no claim of staying in bounds, as a value of the graph; moved by
+// the constant 0 it is `p`.
+private ptr_plus(s: *Session, p: u32, off: u32, t: TypeId) -> u32
+    val c = signed_const(s, off)
+
+    if c.is_some() && c.unwrap() == 0 then return p
+
+    s.node(OpPtrAdd(false), two(p, off), t)
+
+// Whether overflow mode `m` makes a result that wrapped as a signed (`signed`) or unsigned number
+// poison or a trap, so that a result that is a value did not wrap.
+private checks(m: Ovf, signed: bool) -> bool
+    val on = m match
+        OvTrap(sg) -> Some(sg)
+        OvPoison(sg) -> Some(sg)
+        _ -> None
+
+    on match
+        Some(sg) -> sg is SgSU || (if signed then sg is SgS else sg is SgU)
+        None -> false
+
+// `r` with what its constants add: a recurrence that starts at a constant that is not negative and
+// steps by one that is not negative, and does not wrap as signed, does not wrap as unsigned either.
+private settled(s: *Session, r: Rec) -> Rec
+    val a = signed_const(s, r.a)
+    val b = signed_const(s, r.b)
+
+    if r.nsw && !r.nuw && a.is_some() && b.is_some() && a.unwrap() >= 0 && b.unwrap() >= 0 then return Rec(r.lp, r.a, r.b, true, true)
+
+    r
+
+// The loops of the forest as the phase reads them, and the loop each head is the head of.
+private read_loops(s: *Session)
+    s.x.loop_at = buf_filled(s.flow.len(), NONE)
+
+    for l in 0..<s.forest.loops.len()
+        val h = s.forest.loops[l].head
+        val node = s.flow.nodes[usize(h)]
+        var info = LoopInfo(node.seg == 0, node.block, buf())
+
+        s.x.loop_at[usize(h)] = u32(l)
+
+        for p in s.flow.preds[usize(h)]
+            if s.dom.reached(p)
+                val pn = s.flow.nodes[usize(p)]
+                val is = s.f.block_at(pn.block).insts
+
+                if usize(pn.last) >= is.len()
+                    info.ok = false
+                else
+                    val i = is[usize(pn.last)]
+                    val fits = s.f.inst_at(i).op match
+                        OpLoop -> true
+                        OpContinue(_) -> true
+                        OpBr -> true
+                        _ -> false
+
+                    if !fits then info.ok = false
+
+                    info.edges.push(Edge(p, i, in_loop(s, p, u32(l))))
+
+        s.x.info.push(info)
+end read_loops
+
+// What way `e` into a loop's head carries for the head's parameter `j`.
+private carried_by(s: *Session, e: Edge, j: u32) -> ValueId =
+    if s.f.inst_at(e.inst).op == OpBr then s.f.succ_args(s.f.succ(e.inst, 0))[usize(j)] else s.f.arg(e.inst, j)
+
+// How parameter leaf `g` of loop `l` steps where every way round carries `next`: the invariant it
+// adds, whether it is subtracted, and the mode — or `None`.
+private step_of(s: *Session, next: u32, g: u32, l: u32) -> Option[(u32, bool, Ovf)]
+    val r = root_of(s, next)
+    val y = s.vals[usize(r)]
+    var op = OpNot
+    var p = NONE
+    var q = NONE
+
+    if y.kind == K_NODE
+        op = y.op
+        p = y.a
+        q = y.b
+    else if y.kind == K_LEAF && y.a != NONE
+        // A `trap`-mode step stays in the skeleton; its result is a leaf.
+        s.f.value_at(ValueId(y.a)).def match
+            DResult(i, _) ->
+                val x = s.f.inst_at(i)
+
+                if x.args_len == 2 && x.nresults == 1
+                    op = x.op
+                    p = s.of[s.f.arg(i, 0).ix()]
+                    q = s.of[s.f.arg(i, 1).ix()]
+            _ -> ()
+
+    if p == NONE || q == NONE then return None
+
+    op match
+        OpArith(k, m) ->
+            if m is OvFlag(_) then return None
+
+            if k is ArAdd && p == g && invariant(s, q, l) then return Some((q, false, m))
+
+            if k is ArAdd && q == g && invariant(s, p, l) then return Some((p, false, m))
+
+            if k is ArSub && p == g && invariant(s, q, l) then return Some((q, true, m))
+
+            None
+        // A pointer stepped by an offset of its own width.
+        OpPtrAdd(_) -> if p == g && invariant(s, q, l) && s.bits(s.type_of(q)) == s.m.ptr_bits then Some((q, false, OvWrap)) else None
+        _ -> None
+end step_of
+
+// Whether a branch that dominates flow node `at` bounds parameter `g` so that adding the constant
+// `b` to it there does not wrap, as signed or as unsigned numbers. The bound is on the parameter
+// itself, or on `next`, what goes round — then it must hold of `a`, what the loop starts with, in
+// each node of `entries` too, so that it holds of the parameter on every arrival.
+private bounded(s: *Session, g: u32, next: u32, a: u32, b: i64, signed: bool, at: u32, entries: Buf[u32]) -> bool
+    val bits = s.bits(s.type_of(g))
+
+    if bits == 0 || bits > 64 || b == 0 || (!signed && b < 0) then return false
+
+    for (c, since, what) in s.x.known
+        if s.dom.dominates(since, at)
+            val y = s.vals[usize(root_of(s, c))]
+            val cmp = y.op match
+                OpCmp(cc) -> Some(cc)
+                _ -> None
+
+            if y.kind == K_NODE && cmp.is_some()
+                // The comparison as "the counter `rel` the bound".
+                val on_left = y.a == g || y.a == next
+                val on_right = y.b == g || y.b == next
+                val of = if on_left then y.a else y.b
+                val limit = if on_left then y.b else y.a
+                var rel = if on_left then cmp.unwrap() else swapped_cc(cmp.unwrap())
+
+                if !what then rel = inverse_cc(rel)
+
+                if (on_left || on_right) && below(s, rel, limit, b, signed, bits)
+                    var base = true
+
+                    if of == next
+                        for e in entries
+                            if !holds(s, rel, a, limit, e) then base = false
+
+                    if base then return true
+
+    false
+end bounded
+
+// Whether a counter known to be `rel` `limit` can take the constant step `b` without wrapping.
+private below(s: *Session, rel: Cc, limit: u32, b: i64, signed: bool, bits: u32) -> bool
+    val n = signed_const(s, limit)
+    val r = s.x.ranges[usize(limit)]
+    // With a constant limit, how far the counter may be from the end of its type.
+    val hi = if signed then i128(smax_of(bits)) else i128(umax_of(bits))
+    val lo = if signed then i128(smin_of(bits)) else 0
+    val at = if n.is_none() then 0 else if signed then i128(n.unwrap()) else i128(r.ulo)
+
+    if b > 0
+        val strict = if signed then rel is CcSlt else rel is CcUlt
+        val loose = if signed then rel is CcSle else rel is CcUle
+
+        if strict && b == 1 then return true
+
+        if strict && n.is_some() then return at - 1 + i128(b) <= hi
+
+        return loose && n.is_some() && at + i128(b) <= hi
+
+    val strict = rel is CcSgt
+    val loose = rel is CcSge
+
+    if !signed then return false
+
+    if strict && b == -1 then return true
+
+    if strict && n.is_some() then return at + 1 + i128(b) >= lo
+
+    loose && n.is_some() && at + i128(b) >= lo
+end below
+
+// The recurrences of the parameters of every loop's head. A parameter with one leaves `Session.uses`:
+// what it starts as and what goes round are `carried`, and count only while something reads it.
+private find_parameters(s: *Session)
+    var drop: Buf[bool] = buf_filled(s.uses.len(), false)
+
+    for l in 0..<s.forest.loops.len()
+        val info = s.x.info[l]
+        val blk = s.f.block_at(info.block)
+        var entries: Buf[u32] = buf()
+        var backs = 0
+
+        for e in info.edges
+            if e.back then backs += 1 else entries.push(e.node)
+
+        // One way in: what a parameter starts as is computed there, once.
+        if info.ok && backs > 0 && entries.len() == 1
+            for j in 0..<blk.nparams
+                val g = s.of[blk.param(j).ix()]
+                var a = NONE
+                var next = NONE
+                var same = g != NONE
+
+                for e in info.edges
+                    val v = s.gval(carried_by(s, e, j))
+
+                    if e.back
+                        if next != NONE && next != v then same = false
+
+                        next = v
+                    else
+                        if a != NONE && a != v then same = false
+
+                        a = v
+
+                val step = if same then step_of(s, next, g, u32(l)) else None
+
+                if step.is_some() && width_of(s, s.type_of(g)) != 0
+                    val (amount, minus, mode) = step.unwrap()
+                    val c = signed_const(s, amount)
+                    val bits = s.bits(s.type_of(g))
+                    var b = amount
+                    var nsw = checks(mode, true)
+                    var nuw = checks(mode, false)
+
+                    if minus
+                        // `k - c` is `k + (-c)`, wrapping as signed where it does unless `c` is the least
+                        // number; as unsigned numbers the two wrap differently.
+                        b = wrap(s, ArSub, s.const_int(s.type_of(g), 0), amount)
+                        nsw = nsw && c.is_some() && bits <= 64 && c.unwrap() != smin_of(bits)
+                        nuw = false
+
+                    val k = signed_const(s, b)
+
+                    if k.is_some()
+                        if !nsw
+                            nsw = true
+
+                            for e in info.edges
+                                if e.back && !bounded(s, g, next, a, k.unwrap(), true, e.node, entries) then nsw = false
+
+                        if !nuw
+                            nuw = true
+
+                            for e in info.edges
+                                if e.back && !bounded(s, g, next, a, k.unwrap(), false, e.node, entries) then nuw = false
+
+                    s.x.rec_of[usize(g)] = u32(s.x.recs.len())
+                    s.x.recs.push(settled(s, Rec(u32(l), a, b, nsw, nuw)))
+                    s.x.steps.push((g, if is_ptr(s, s.type_of(g)) then OpPtrAdd(false) else OpArith(if minus then ArSub else ArAdd, mode), amount))
+
+                    for e in info.edges
+                        val v = s.gval(carried_by(s, e, j))
+                        var found = false
+
+                        for u in 0..<s.uses.len()
+                            val (uv, un) = s.uses[u]
+
+                            if !found && !drop[u] && uv == v && un == e.node
+                                drop[u] = true
+                                found = true
+
+                        s.x.carried.push((v, e.node, g))
+
+    var uses: Buf[(u32, u32)] = buf()
+    var kinds: Buf[u32] = buf()
+
+    for u in 0..<s.uses.len()
+        if u >= drop.len() || !drop[u]
+            uses.push(s.uses[u])
+            kinds.push(s.x.use_kind[u])
+
+    s.uses = uses
+    s.x.use_kind = kinds
+end find_parameters
+
+// The recurrence of operand `o` in loop `l`, as an index, or `NONE` where it has none there.
+private rec_in(s: *Session, o: u32, l: u32) -> u32
+    val r = s.x.rec(o)
+
+    if r != NONE && s.x.recs[usize(r)].lp == l then r else NONE
+
+// An offset's recurrence as a pointer steps by it: at the pointer's width, sign-extended where it is
+// narrower — which holds only of one that does not wrap as signed.
+private as_offset(s: *Session, r: Rec, o: u32) -> Option[(u32, u32)]
+    val w = s.bits(s.type_of(o))
+    val pw = s.m.ptr_bits
+
+    if w == pw then return Some((r.a, r.b))
+
+    if w > pw || !r.nsw then return None
+
+    val t = s.m.int(pw)
+
+    Some((s.node(OpExt(true, t), one(r.a), t), s.node(OpExt(true, t), one(r.b), t)))
+
+// Whether `a` `k` `b` over two constants fits the type of `bits` bits, as signed or unsigned numbers.
+private fits(s: *Session, k: Arith, a: u32, b: u32, signed: bool, bits: u32) -> bool
+    val x = signed_const(s, a)
+    val y = signed_const(s, b)
+
+    if x.is_none() || y.is_none() || bits == 0 || bits > 64 then return false
+
+    val p = if signed then i128(x.unwrap()) else i128(s.x.ranges[usize(s.const_in(a))].ulo)
+    val q = if signed then i128(y.unwrap()) else i128(s.x.ranges[usize(s.const_in(b))].ulo)
+    val r = if k is ArAdd then p + q else if k is ArSub then p - q else p * q
+
+    if signed then r >= i128(smin_of(bits)) && r <= i128(smax_of(bits)) else r >= 0 && r <= i128(umax_of(bits))
+
+// The recurrence node `v` has by its operands', or `None`: `add`, `sub`, `mul` by an invariant, `shl`
+// by a constant, `ext` of one that does not wrap, `trunc`, `ptr.add`.
+derived(s: *Session, v: u32) -> Option[Rec]
+    val x = s.vals[usize(v)]
+
+    if x.kind != K_NODE || x.n == 0 || x.n > 2 then return None
+
+    // The loop is the innermost one an operand has a recurrence in; every other operand must not
+    // change there.
+    var l = NONE
+
+    for k in 0..<x.n
+        val r = s.x.rec(if k == 0 then x.a else x.b)
+
+        if r != NONE
+            val lp = s.x.recs[usize(r)].lp
+
+            if l == NONE || s.forest.loops[usize(lp)].depth > s.forest.loops[usize(l)].depth then l = lp
+
+    if l == NONE then return None
+
+    val ra = rec_in(s, x.a, l)
+    val rb = if x.n == 2 then rec_in(s, x.b, l) else NONE
+
+    if ra == NONE && !invariant(s, x.a, l) then return None
+
+    if x.n == 2 && rb == NONE && !invariant(s, x.b, l) then return None
+
+    val bits = s.bits(x.ty)
+
+    x.op match
+        OpArith(k, m) ->
+            if m is OvFlag(_) then return None
+
+            if ra != NONE && rb != NONE
+                if k is ArMul then return None
+
+                val p = s.x.recs[usize(ra)]
+                val q = s.x.recs[usize(rb)]
+
+                return Some(Rec(l, wrap(s, k, p.a, q.a), wrap(s, k, p.b, q.b), false, false))
+
+            if ra != NONE
+                // The recurrence `k` an invariant. Its first value and its value on arrival n bound every
+                // one between, so it keeps "does not wrap" where the operation checks for it and the
+                // first value is known to fit.
+                val p = s.x.recs[usize(ra)]
+                val b = if k is ArMul then wrap(s, ArMul, p.b, x.b) else p.b
+                val pb = signed_const(s, p.b)
+                val pi = signed_const(s, x.b)
+                val along = pb.is_some() && pi.is_some() && (k is ArAdd && (pb.unwrap() >= 0) == (pi.unwrap() >= 0) || k is ArSub && (pb.unwrap() >= 0) == (pi.unwrap() <= 0))
+                val nsw = p.nsw && checks(m, true) && (fits(s, k, p.a, x.b, true, bits) || along && !(k is ArMul))
+                val nuw = p.nuw && checks(m, false) && (!(k is ArSub) || fits(s, k, p.a, x.b, false, bits))
+
+                return Some(settled(s, Rec(l, wrap(s, k, p.a, x.b), b, nsw, nuw)))
+
+            val q = s.x.recs[usize(rb)]
+
+            if k is ArSub then return Some(Rec(l, wrap(s, ArSub, x.a, q.a), wrap(s, ArSub, s.const_int(x.ty, 0), q.b), false, false))
+
+            val b = if k is ArMul then wrap(s, ArMul, x.a, q.b) else q.b
+            val nuw = q.nuw && checks(m, false)
+            val nsw = q.nsw && checks(m, true) && fits(s, k, x.a, q.a, true, bits)
+
+            Some(settled(s, Rec(l, wrap(s, k, x.a, q.a), b, nsw, nuw)))
+        OpShift(k, mode) ->
+            val c = signed_const(s, x.b)
+
+            if !(k is ShShl) || ra == NONE || c.is_none() || c.unwrap() < 0 || c.unwrap() >= i64(bits) then return None
+
+            val p = s.x.recs[usize(ra)]
+
+            Some(Rec(l, s.node(x.op, two(p.a, x.b), x.ty), s.node(x.op, two(p.b, x.b), x.ty), false, false))
+        OpExt(signed, _) ->
+            val p = s.x.recs[usize(ra)]
+
+            if signed && !p.nsw || !signed && !p.nuw then return None
+
+            // Extended, it wraps in neither reading where it was not negative, and not as signed.
+            Some(settled(s, Rec(l, s.node(x.op, one(p.a), x.ty), s.node(x.op, one(p.b), x.ty), true, !signed)))
+        OpTrunc(_, to) ->
+            val p = s.x.recs[usize(ra)]
+
+            Some(Rec(l, s.node(OpTrunc(TrWrap, to), one(p.a), x.ty), s.node(OpTrunc(TrWrap, to), one(p.b), x.ty), false, false))
+        OpPtrAdd(_) ->
+            if rb == NONE
+                val p = s.x.recs[usize(ra)]
+
+                return Some(Rec(l, ptr_plus(s, p.a, x.b, x.ty), p.b, false, false))
+
+            val off = as_offset(s, s.x.recs[usize(rb)], x.b)
+
+            if off.is_none() then return None
+
+            val (oa, ob) = off.unwrap()
+
+            if ra == NONE then return Some(Rec(l, ptr_plus(s, x.a, oa, x.ty), ob, false, false))
+
+            val p = s.x.recs[usize(ra)]
+
+            Some(Rec(l, ptr_plus(s, p.a, oa, x.ty), wrap(s, ArAdd, p.b, ob), false, false))
+        _ -> None
+end derived
+
+// The recurrence of every value the build made, in the order they were made: an operand's is known
+// before its user's.
+private propagate(s: *Session, made: usize)
+    for v in 0..<made
+        val x = s.vals[v]
+
+        if x.kind == K_UNION
+            s.x.rec_of[v] = if s.x.rec_of[usize(x.a)] != NONE then s.x.rec_of[usize(x.a)] else s.x.rec_of[usize(x.b)]
+        else if x.kind == K_NODE
+            derived(s, u32(v)) match
+                Some(r) ->
+                    s.x.rec_of[v] = u32(s.x.recs.len())
+                    s.x.recs.push(r)
+                None -> ()
+
+// -- exits -------------------------------------------------------------------------------------------
+
+// Whether the first value `xa` of a recurrence that steps by `b` (1 or -1) is known, in every node of
+// `entries`, to be on the near side of `limit` or at it: at most it for a step of 1, at least it for
+// -1. It is known of the value itself, or of what it was made from by that one step.
+private starts_within(s: *Session, xa: u32, limit: u32, b: i64, signed: bool, entries: Buf[u32]) -> bool
+    val loose = if b > 0 then (if signed then CcSle else CcUle) else (if signed then CcSge else CcUge)
+    val strict = if b > 0 then (if signed then CcSlt else CcUlt) else (if signed then CcSgt else CcUgt)
+    val y = s.vals[usize(root_of(s, xa))]
+    var before = NONE
+
+    if y.kind == K_NODE
+        val c = signed_const(s, y.b)
+
+        if c.is_some() && (y.op == OpArith(ArAdd, OvWrap) && c.unwrap() == b || y.op == OpArith(ArSub, OvWrap) && c.unwrap() == -b) then before = y.a
+
+    for e in entries
+        if !holds(s, loose, xa, limit, e) && !(before != NONE && holds(s, strict, before, limit, e)) then return false
+
+    true
+
+// The tests that leave each loop on one arrival exactly, with their trip counts.
+private find_exits(s: *Session)
+    for t in s.dom.order
+        val l = s.forest.innermost[usize(t)]
+        val node = s.flow.nodes[usize(t)]
+        val is = s.f.block_at(node.block).insts
+
+        if l != NONE && s.x.info[usize(l)].ok && usize(node.last) < is.len() && s.f.inst_at(is[usize(node.last)]).op == OpIf && !s.dropped[is[usize(node.last)].ix()]
+            val i = is[usize(node.last)]
+            val x = s.f.inst_at(i)
+            val cond = s.of[s.f.arg(i, 0).ix()]
+            val arm = s.flow.entry_of(s.f, x.region(0))
+            val other = if x.nregions == 2 then s.flow.entry_of(s.f, x.region(1)) else t + 1
+            val on_true = !in_loop(s, arm, l) && in_loop(s, other, l)
+            val on_false = in_loop(s, arm, l) && !in_loop(s, other, l)
+
+            if cond != NONE && (on_true || on_false) then read_exit(s, l, t, cond, on_true)
+
+// The exit of loop `l` that the `if` ending flow node `t` on `cond` is, if it is one.
+private read_exit(s: *Session, l: u32, t: u32, cond: u32, on_true: bool)
+    val y = s.vals[usize(root_of(s, cond))]
+    val cmp = y.op match
+        OpCmp(cc) -> Some(cc)
+        _ -> None
+
+    if y.kind != K_NODE || cmp.is_none() then return
+
+    // "The recurrence `stay` the limit" is what holds while the loop goes on.
+    var of = NONE
+    var limit = NONE
+    var stay = cmp.unwrap()
+
+    if rec_in(s, y.a, l) != NONE && invariant(s, y.b, l)
+        of = y.a
+        limit = y.b
+    else if rec_in(s, y.b, l) != NONE && invariant(s, y.a, l)
+        of = y.b
+        limit = y.a
+        stay = swapped_cc(stay)
+    else
+        return
+
+    if on_true then stay = inverse_cc(stay)
+
+    val r = s.x.recs[usize(rec_in(s, of, l))]
+    val step = signed_const(s, r.b)
+    val bits = s.bits(s.type_of(of))
+
+    if bits == 0 || bits > 64 || step.is_none() || (step.unwrap() != 1 && step.unwrap() != -1) then return
+
+    val b = step.unwrap()
+    val n = signed_const(s, limit)
+    val t0 = s.type_of(of)
+
+    // "At most" and "at least" a constant are "less than" and "more than" its neighbour.
+    if n.is_some()
+        if stay is CcSle && n.unwrap() < smax_of(bits)
+            stay = CcSlt
+            limit = s.const_int(t0, n.unwrap() + 1)
+        else if stay is CcSge && n.unwrap() > smin_of(bits)
+            stay = CcSgt
+            limit = s.const_int(t0, n.unwrap() - 1)
+        else if stay is CcUle && s.x.ranges[usize(s.const_in(limit))].ulo < umax_of(bits)
+            stay = CcUlt
+            limit = s.const_int(t0, n.unwrap() + 1)
+        else if stay is CcUge && s.x.ranges[usize(s.const_in(limit))].ulo > 0
+            stay = CcUgt
+            limit = s.const_int(t0, n.unwrap() - 1)
+
+    var entries: Buf[u32] = buf()
+
+    for e in s.x.info[usize(l)].edges
+        if !e.back then entries.push(e.node)
+
+    val up = stay is CcSlt || stay is CcUlt
+    val down = stay is CcSgt || stay is CcUgt
+    val signed = stay is CcSlt || stay is CcSgt
+    val whole = u128(umax_of(bits))
+    var most = whole
+    val ra = s.x.ranges[usize(r.a)]
+    val rl = s.x.ranges[usize(limit)]
+
+    if stay is CcNe
+        // It goes on until it meets the limit, which a step of 1 cannot pass.
+        ()
+    else if up && b == 1 && starts_within(s, r.a, limit, 1, signed, entries)
+        if ra.known && rl.known
+            val far = if signed then i128(rl.shi) - i128(ra.slo) else i128(rl.uhi) - i128(ra.ulo)
+
+            if far >= 0 && u128(far) < most then most = u128(far)
+    else if down && b == -1 && starts_within(s, r.a, limit, -1, signed, entries)
+        if ra.known && rl.known
+            val far = if signed then i128(ra.shi) - i128(rl.slo) else i128(ra.uhi) - i128(rl.ulo)
+
+            if far >= 0 && u128(far) < most then most = u128(far)
+    else
+        return
+
+    val trips = if b == 1 then wrap(s, ArSub, limit, r.a) else wrap(s, ArSub, r.a, limit)
+
+    s.x.exits.push(Exit(l, t, cond, on_true, trips, bits, most))
+end read_exit
+
+// The test that leaves where exit `ex` leaves, on value `on` in place of the exit's own: `on`
+// against what it is on the arrival the exit leaves on. `NONE` where `on` has no recurrence with a
+// constant step in the exit's loop, or could come round to that value sooner.
+exit_test(s: *Session, ex: Exit, on: u32) -> u32
+    val k = rec_in(s, on, ex.lp)
+
+    if k == NONE then return NONE
+
+    val r = s.x.recs[usize(k)]
+    val b = signed_const(s, r.b)
+    val t = s.type_of(on)
+    val w = width_of(s, t)
+
+    if b.is_none() || b.unwrap() == 0 || w < ex.bits || w > 64 then return NONE
+
+    val size = if b.unwrap() < 0 then u128(-i128(b.unwrap())) else u128(b.unwrap())
+
+    // No two arrivals up to the last give `on` one value: the steps between them do not add up to
+    // a whole turn of its width.
+    if w < 64 && size * ex.most >= u128(1) << u128(w) then return NONE
+
+    if w == 64 && size * ex.most > u128(umax_of(64)) then return NONE
+
+    val it = s.m.int(w)
+    val trips = if w > ex.bits then s.node(OpExt(false, it), one(ex.trips), it) else ex.trips
+    val far = s.node(OpArith(ArMul, OvWrap), two(trips, r.b), it)
+    val last = if is_ptr(s, t) then ptr_plus(s, r.a, far, t) else wrap(s, ArAdd, r.a, far)
+    var made = s.node(OpCmp(if ex.on_true then CcEq else CcNe), two(on, last), s.m.bool_type())
+
+    // Extraction is told the one alternative to pick: the newest.
+    while s.vals[usize(made)].kind == K_UNION
+        made = s.vals[usize(made)].b
+
+    made
+end exit_test
+
+// -- the choice --------------------------------------------------------------------------------------
+
+// One reading of a loop's cost: the values taken as parameters, and the exit whose test is moved to
+// one of them (`NONE` for none).
+private struct Trial
+    cut: Buf[u32]
+    exit: u32
+    on: u32
+
+// What a trial's walk found: every node the loop needs that changes in it, how many needed nodes
+// and how many address and other uses of the skeleton read each, the size the addresses read at
+// (0 for more than one), and the trial's cost.
+private struct Walk
+    nodes: Buf[u32]
+    cost: u32
+
+private is_cut(t: Trial, v: u32) -> bool
+    for c in t.cut
+        if c == v then return true
+
+    false
+
+// What a trial reads for graph value `v`: what extraction picked, a parameter where the trial cuts.
+private read(s: *Session, v: u32) -> u32 = s.res[usize(v)]
+
+// The cost of loop `l` under trial `t` (D404): one for each needed node that changes in `l` and is in
+// no loop inside it — an address the target forms for nothing costs nothing — one for the step of
+// each parameter the trial adds, and one for a moved test's comparison. A parameter of the loop with
+// a recurrence costs its step only while something else reads it.
+private cost_of(s: *Session, l: u32, t: Trial, roots: Buf[u32]) -> Walk
+    val n = s.vals.len()
+    var seen: Buf[bool] = buf_filled(n, false)
+    var users: Buf[u32] = buf_filled(n, 0)
+    var addr: Buf[u32] = buf_filled(n, 0)
+    var plain: Buf[u32] = buf_filled(n, 0)
+    var size: Buf[u32] = buf_filled(n, 0)
+    var nodes: Buf[u32] = buf()
+    var work: Buf[u32] = buf()
+
+    for u in roots
+        val (v, at) = s.uses[usize(u)]
+
+        if !(t.exit != NONE && s.x.exits[usize(t.exit)].node == at && s.x.exits[usize(t.exit)].cond == v)
+            val r = read(s, v)
+            val bytes = s.x.use_kind[usize(u)]
+
+            if bytes == 0 then plain[usize(r)] = plain[usize(r)] + 1
+            else
+                size[usize(r)] = if addr[usize(r)] == 0 || size[usize(r)] == bytes then bytes else NONE
+                addr[usize(r)] = addr[usize(r)] + 1
+
+            work.push(r)
+
+    while !work.is_empty()
+        val v = work.pop().unwrap()
+        val x = s.vals[usize(v)]
+
+        if !seen[usize(v)] && !is_cut(t, v)
+            seen[usize(v)] = true
+
+            if x.kind == K_NODE && in_loop(s, s.x.first[usize(v)], l)
+                nodes.push(v)
+
+                for k in 0..<x.n
+                    val o = read(s, if k == 0 then x.a else if k == 1 then x.b else x.c)
+
+                    users[usize(o)] = users[usize(o)] + 1
+                    work.push(o)
+            else if x.kind == K_LEAF && s.x.rec(v) != NONE && s.x.recs[usize(s.x.rec(v))].lp == l
+                // A parameter of this loop something reads: what goes round is needed too.
+                for (cv, cn, owner) in s.x.carried
+                    if owner == v && in_loop(s, cn, l)
+                        val r = read(s, cv)
+
+                        plain[usize(r)] = plain[usize(r)] + 1
+                        work.push(r)
+
+    var cost = u32(t.cut.len()) + (if t.exit != NONE then 1 else 0)
+    val c = s.x.costs
+    // How many of a shift's users are addresses that take it for nothing.
+    var scaled: Buf[u32] = buf_filled(n, 0)
+    var free: Buf[bool] = buf_filled(n, false)
+
+    for v in nodes
+        val x = s.vals[usize(v)]
+
+        if x.op == OpPtrAdd(true) || x.op == OpPtrAdd(false)
+            if plain[usize(v)] == 0 && users[usize(v)] == 0 && addr[usize(v)] > 0
+                val o = read(s, x.b)
+                val y = s.vals[usize(o)]
+                val by = if y.kind == K_NODE && y.op == OpShift(ShShl, AmMod) then signed_const(s, y.b) else None
+
+                if y.kind == K_CONST then free[usize(v)] = c.displaced
+                else if c.scaled && by.is_some() && by.unwrap() >= 0 && by.unwrap() < 32 && (u32(1) << u32(by.unwrap())) == size[usize(v)] && !is_cut(t, o)
+                    free[usize(v)] = true
+                    scaled[usize(o)] = scaled[usize(o)] + 1
+                else
+                    free[usize(v)] = c.indexed
+
+    for v in nodes
+        val x = s.vals[usize(v)]
+
+        if scaled[usize(v)] > 0 && scaled[usize(v)] == users[usize(v)] && plain[usize(v)] == 0 && addr[usize(v)] == 0 then free[usize(v)] = true
+
+        if !free[usize(v)] && s.forest.innermost[usize(s.x.first[usize(v)])] == l then cost += 1
+
+    Walk(nodes, cost)
+end cost_of
+
+// Whether `v` can be a parameter: an integer of 64 bits or fewer or a pointer, with a recurrence in
+// loop `l` that the picked node itself has.
+private can_carry(s: *Session, v: u32, l: u32) -> bool
+    val w = width_of(s, s.type_of(v))
+
+    w != 0 && w <= 64 && rec_in(s, v, l) != NONE && s.vals[usize(v)].kind == K_NODE && s.x.over_of(v) == NONE
+
+// The parameters loop `l` gains and the test it moves, chosen by cost (D404), and made.
+private choose(s: *Session, l: u32) -> bool
+    var roots: Buf[u32] = buf()
+
+    for u in 0..<s.uses.len()
+        val (v, at) = s.uses[u]
+
+        if in_loop(s, at, l) then roots.push(u32(u))
+
+    var now = Trial(buf(), NONE, NONE)
+    val base = cost_of(s, l, now, roots)
+    var best = base.cost
+    var cands: Buf[u32] = buf()
+
+    for v in base.nodes
+        if cands.len() < CHOICE_CANDIDATES && can_carry(s, v, l) && s.forest.innermost[usize(s.x.first[usize(v)])] == l then cands.push(v)
+
+    var exits: Buf[u32] = buf()
+
+    for e in 0..<s.x.exits.len()
+        if s.x.exits[e].lp == l && s.vals[usize(read(s, s.x.exits[e].cond))].kind == K_NODE then exits.push(u32(e))
+
+    loop
+        var pick = Trial(buf(), NONE, NONE)
+        var found = false
+
+        // A test may move to a parameter already taken.
+        if now.exit == NONE
+            for e in exits
+                for c in now.cut
+                    if exit_test(s, s.x.exits[usize(e)], c) != NONE
+                        val t = Trial(now.cut, e, c)
+                        val w = cost_of(s, l, t, roots)
+
+                        if w.cost < best
+                            best = w.cost
+                            pick = t
+                            found = true
+
+        if now.cut.len() < CHOICE_ADDED
+            for v in cands
+                if !is_cut(now, v)
+                    var cut: Buf[u32] = buf()
+
+                    for c in now.cut
+                        cut.push(c)
+
+                    cut.push(v)
+
+                    val t = Trial(cut, now.exit, now.on)
+                    val w = cost_of(s, l, t, roots)
+
+                    if w.cost < best
+                        best = w.cost
+                        pick = t
+                        found = true
+
+                    if now.exit == NONE
+                        for e in exits
+                            if exit_test(s, s.x.exits[usize(e)], v) != NONE
+                                val t2 = Trial(cut, e, v)
+                                val w2 = cost_of(s, l, t2, roots)
+
+                                if w2.cost < best
+                                    best = w2.cost
+                                    pick = t2
+                                    found = true
+
+        if !found then break
+
+        now = pick
+
+    if now.cut.is_empty() then return false
+
+    val info = s.x.info[usize(l)]
+    val head = s.forest.loops[usize(l)].head
+
+    for v in now.cut
+        val r = s.x.recs[usize(rec_in(s, v, l))]
+        val t = s.type_of(v)
+        val leaf = s.push(GVal(K_LEAF, t, OpNot, NONE, head, NONE, 0, NOWHERE))
+
+        grow(s)
+        s.x.rec_of[usize(leaf)] = rec_in(s, v, l)
+
+        val step = if is_ptr(s, t) then ptr_plus(s, leaf, r.b, t) else wrap(s, ArAdd, leaf, r.b)
+        val joined = s.union(v, leaf, RULE_REC)
+
+        grow(s)
+        s.x.over[usize(v)] = leaf
+        s.x.ivs.push(Iv(leaf, l, v, joined, r.a, step))
+        s.x.steps.push((leaf, if is_ptr(s, t) then OpPtrAdd(false) else OpArith(ArAdd, OvWrap), r.b))
+
+        for e in info.edges
+            s.x.carried.push((if e.back then step else r.a, e.node, leaf))
+
+    if now.exit != NONE
+        val ex = s.x.exits[usize(now.exit)]
+        var on = NONE
+
+        for iv in s.x.ivs
+            if iv.of == now.on && iv.lp == l then on = iv.leaf
+
+        val test = exit_test(s, ex, on)
+        val old = read(s, ex.cond)
+
+        if test != NONE
+            val joined = s.union(old, test, RULE_EXIT)
+
+            grow(s)
+            s.x.over[usize(old)] = test
+            s.x.moved.push(Moved(joined, now.exit, on))
+
+    true
+end choose
+
+// The tables by graph value, as long as the graph is now.
+private grow(s: *Session)
+    while s.x.rec_of.len() < s.vals.len()
+        s.x.rec_of.push(NONE)
+
+    while s.x.over.len() < s.vals.len()
+        s.x.over.push(NONE)
+
+// The loop phase of session `s`, whose graph is built and extracted once: recurrences, exits, and
+// the choice for each loop. Whether it changed what extraction picks.
+loop_phase(s: *Session) -> bool
+    val made = s.vals.len()
+
+    // What the phase makes is of no line of the source.
+    s.loc = NOWHERE
+    s.depth = 0
+    grow(s)
+    read_loops(s)
+    find_parameters(s)
+    propagate(s, made)
+    grow(s)
+    find_exits(s)
+    grow(s)
+
+    var changed = false
+
+    // A loop inside is chosen for before the loop around it.
+    var l = s.forest.loops.len()
+
+    while l > 0
+        l -= 1
+
+        if s.x.info[l].ok && choose(s, u32(l)) then changed = true
+
+    grow(s)
+    changed
+end loop_phase
+
+// After the last extraction: a parameter with a recurrence that something reads keeps what it starts
+// as and what goes round as uses of the skeleton; one nothing reads is gone.
+settle(s: *Session)
+    val n = s.vals.len()
+    var seen: Buf[bool] = buf_filled(n, false)
+    var work: Buf[u32] = buf()
+
+    grow(s)
+    s.x.gone = buf_filled(n, false)
+
+    for (v, _) in s.uses
+        work.push(s.res[usize(v)])
+
+    while !work.is_empty()
+        val v = work.pop().unwrap()
+        val x = s.vals[usize(v)]
+
+        if !seen[usize(v)]
+            seen[usize(v)] = true
+
+            if x.kind == K_NODE
+                for k in 0..<x.n
+                    work.push(s.res[usize(if k == 0 then x.a else if k == 1 then x.b else x.c)])
+            else if x.kind == K_LEAF
+                for (cv, _, owner) in s.x.carried
+                    if owner == v then work.push(s.res[usize(cv)])
+
+    for (cv, cn, owner) in s.x.carried
+        if seen[usize(owner)] then s.use(cv, cn, 0) else s.x.gone[usize(owner)] = true
+end settle
+
+// -- writing -----------------------------------------------------------------------------------------
+
+// The parameters of block `b` that are still written, by their place among its parameters.
+kept_params(s: *Session, b: BlockId) -> Buf[u32]
+    val blk = s.f.block_at(b)
+    var out: Buf[u32] = buf()
+
+    for k in 0..<blk.nparams
+        val g = s.of[blk.param(k).ix()]
+
+        if g == NONE || !s.x.is_gone(g) then out.push(k)
+
+    out
+
+// The parameters the choice added to block `b` that something reads, as indices into `ivs`.
+added_params(s: *Session, b: BlockId) -> Buf[u32]
+    var out: Buf[u32] = buf()
+    val l = s.x.loop_at[usize(s.flow.first_node[b.ix()])]
+
+    if l == NONE then return out
+
+    for j in 0..<s.x.ivs.len()
+        if s.x.ivs[j].lp == l && !s.x.is_gone(s.x.ivs[j].leaf) then out.push(u32(j))
+
+    out
+
+// What the operation being written carries to block `b`, which the skeleton gave `vs`: the values of
+// the parameters still written, then what each added parameter starts as, or steps to where the
+// operation is inside the loop.
+carried_args(s: *Session, b: BlockId, vs: []const ValueId) -> Buf[ValueId]
+    var out: Buf[ValueId] = buf()
+
+    for k in kept_params(s, b)
+        out.push(s.value(vs[usize(k)]))
+
+    for j in added_params(s, b)
+        val iv = s.x.ivs[usize(j)]
+
+        out.push(s.emit(s.res[usize(if in_loop(s, s.node_at, iv.lp) then iv.step else iv.init)]))
+
+    out
+
+// -- the audit ---------------------------------------------------------------------------------------
+
+// Why union `u`, made by the loop phase, is not one it may hold, or "" (D405): a recurrence union
+// joins a node to a parameter that starts as and steps by exactly what the recurrence rules give the
+// node again; an exit union joins the test to the one the exit's trip count gives again.
+loop_union_error(s: *Session, u: u32) -> string
+    val x = s.vals[usize(u)]
+
+    if x.c == RULE_REC
+        for iv in s.x.ivs
+            if iv.joined == u
+                val again = derived(s, x.a)
+                val step = s.vals[usize(root_of(s, iv.step))]
+
+                if again.is_none() then return s"g${x.a} has no recurrence for parameter g${x.b} to carry"
+
+                val r = again.unwrap()
+
+                if iv.leaf != x.b || iv.of != x.a || r.lp != iv.lp || r.a != iv.init || step.kind != K_NODE || !(step.a == iv.leaf && step.b == r.b || step.a == r.b && step.b == iv.leaf) then return s"parameter g${x.b} does not start as and step by the recurrence of g${x.a}"
+
+                return ""
+
+        return s"no parameter of a loop stands for g${x.b}"
+
+    for mv in s.x.moved
+        if mv.joined == u
+            if exit_test(s, s.x.exits[usize(mv.exit)], mv.on) != x.b then return s"the trip count of the loop's exit does not make g${x.b} of its test"
+
+            return ""
+
+    s"no exit of a loop was moved to g${x.b}"
+end loop_union_error
