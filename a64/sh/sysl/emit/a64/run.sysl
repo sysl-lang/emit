@@ -2,7 +2,7 @@ module sh.sysl.emit.a64
 
 import sysl.buf.{Buf, buf, buf_filled}
 import sh.sysl.emit.backend.{NOREG}
-import sh.sysl.emit.ir.{Module, FuncId, ValueId, BlockId, InstId, LocId, NOWHERE, SymGlobal, SymFunc, CInt, CAddr, PvBytes, PvConst, Const}
+import sh.sysl.emit.ir.{Module, FuncId, ValueId, BlockId, InstId, LocId, NOWHERE, SymGlobal, SymFunc, CInt, CFloat, CAddr, PvBytes, PvConst, Const}
 
 // An interpreter of selected MIR, over its virtual registers: what checks selection against the IR's
 // interpreter until an allocator and an encoder let real code run. It does what AArch64 would: 64-bit
@@ -22,24 +22,35 @@ val MAX_STEPS: u64 = 10000000
 
 private val WORD: u128 = 0xffffffffffffffff
 
+// How many registers a boundary's buffers hold, by number: the general ones from 0, `v0`–`v31` from 64.
+private val FILE: usize = 96
+
 // How a run ended.
 enum MEnd
-    // `ret` from the entry: `x0`–`x7` as it left them.
+    // `ret` from the entry: `x0`–`x7` as it left them, then `v0`–`v7` (their low 64 bits).
     MReturned(regs: Buf[u64])
     // `brk k` at a location of a function.
     MTrapped(kind: u16, func: string, loc: string)
     // The run could not go on: an access outside memory, a call of a declaration, the step limit.
     MError(why: string)
 
-// `ret 45, 0, …`, `trap (overflow) at "t.c":8:11 in @sum_to`, `error: …`.
+// `ret 45, 0, …`, `trap (overflow) at "t.c":8:11 in @sum_to`, `error: …`. The floating-point registers
+// follow the general ones where any of them came back other than zero: `ret 0, …, 0; v 0x3ff8000000000000, 0x0, …`.
 mend_text(e: MEnd) -> string = e match
     MReturned(rs) ->
         var parts: Buf[string] = buf()
+        var fp: Buf[string] = buf()
+        var any = false
 
-        for r in rs
-            parts.push(s"${r}")
+        for k in 0..<rs.len()
+            if k < 8
+                parts.push(s"${rs[k]}")
+            else
+                fp.push(hex(rs[k]))
 
-        "ret " + parts.join(", ")
+                if rs[k] != 0 then any = true
+
+        "ret " + parts.join(", ") + (if any then "; v " + fp.join(", ") else "")
     MTrapped(k, f, l) -> s"trap (${brk_kind(k)}) at ${l} in @${f}"
     MError(why) -> "error: " + why
 
@@ -90,11 +101,29 @@ private struct Mach
 
         None
 
-    // Calls the function or routine `name` with `x0`–`x8` as `inr`, its stack arguments at `in_area`;
-    // answers `x0`–`x7` as it returns.
+    // Calls the function or routine `name` with the argument registers as `inr` holds them by number, its
+    // stack arguments at `in_area`; answers the result registers the same way.
     call(*self, name: string, inr: Buf[u64], in_area: u64) -> Result[Buf[u64], MEnd]
         self.find(name) match
             Some(f) -> return self.run(f, inr, in_area)
+            None -> ()
+
+        var out: Buf[u64] = buf_filled(FILE, 0)
+
+        // The C library's routines legalisation and a front end call for floats, in `v0` and `v1`.
+        val v0 = usize(V0)
+        val math = name match
+            "fmod" -> Some(fp_fmod(FzD, inr[v0], inr[v0 + 1]))
+            "fmodf" -> Some(fp_fmod(FzS, inr[v0], inr[v0 + 1]))
+            "sqrt" -> Some(fp_un(FnSqrt, FzD, inr[v0]))
+            "sqrtf" -> Some(fp_un(FnSqrt, FzS, inr[v0]))
+            _ -> None
+
+        math match
+            Some(r) ->
+                out[v0] = r
+
+                return Ok(out)
             None -> ()
 
         if !(name == "memcpy" || name == "memmove" || name == "memset") then return Err(MError(s"calls @${name}, which has no body"))
@@ -120,13 +149,7 @@ private struct Mach
             for k in 0..<n
                 self.write(inr[0] + k, 1, tmp[usize(k)])
 
-        var out: Buf[u64] = buf()
-
-        out.push(inr[0])
-
-        for _ in 1..<8
-            out.push(0)
-
+        out[0] = inr[0]
         Ok(out)
     end call
 
@@ -178,12 +201,12 @@ private struct Mach
         val rg = if self.alloc then self.regs_of(f) else buf()
         var vals: Buf[u64] = if self.alloc then buf_filled(256, GARBAGE) else buf_filled(f.values.len(), 0)
 
-        // What the function was entered with: `x18` (the platform's, never written), `x19`–`x30` and `sp`
-        // must be the same at its `ret`.
+        // What the function was entered with: `x18` (the platform's, never written), `x19`–`x30`, `sp` and
+        // `d8`–`d15` must be the same at its `ret`.
         var entered: Buf[u64] = buf()
 
         if self.framed
-            for r in 0..<33
+            for r in 0..<FILE
                 vals[r] = self.file[r]
                 entered.push(self.file[r])
 
@@ -353,6 +376,19 @@ private struct Mach
                     MCset(c, _) -> out = Some(if cond_holds(c, flags) then 1 else 0)
                     MCsel(c, _) -> out = Some(if cond_holds(c, flags) then av[0] else av[1])
                     MCneg(c, sz) -> out = Some(if cond_holds(c, flags) then alu(AlSub, sz, 0, av[0]).0 else av[0])
+                    MFAlu(k, z) -> out = Some(fp_alu(k, z, av[0], av[1]))
+                    MFUn(k, z) -> out = Some(fp_un(k, z, av[0]))
+                    MFMadd(z) -> out = Some(fp_madd(z, av[0], av[1], av[2]))
+                    MFCmp(z) -> flags = fp_cmp(z, av[0], av[1])
+                    MFCcmp(c, nzcv, z) -> flags = if cond_holds(c, flags) then fp_cmp(z, av[0], av[1]) else nzcv
+                    MFCsel(c, _) -> out = Some(if cond_holds(c, flags) then av[0] else av[1])
+                    MFCvt(to) -> out = Some(fp_cvt(to, av[0]))
+                    MIToF(signed, sz, z) -> out = Some(fp_itof(signed, sz, z, av[0]))
+                    MFToI(signed, z, sz) -> out = Some(fp_ftoi(signed, z, sz, av[0]))
+                    MFMovI(z, imm) -> out = Some(fp_imm8_bits(imm, z))
+                    MFZero(_) -> out = Some(0)
+                    MFFromG(z) -> out = Some(low(av[0], fz_bits(z)))
+                    MGFromF(z) -> out = Some(low(av[0], fz_bits(z)))
                     MLdr(acc, sz, m) ->
                         val p = self.address(m, av, 0, in_area, out_area, slots, vals)
                         val bad = if self.framed && m is AmFrame(FrSp, _) then misaligned(f, n.op, vals[31]) else ""
@@ -384,7 +420,7 @@ private struct Mach
                     MAdr(SymFunc(g), off) -> out = Some(offset_addr(self.func_addr(g), off))
                     MCall(callee, regs, results, _) ->
                         val first = if callee == CeReg then 1 else 0
-                        val r9: Buf[u64] = buf_filled(9, 0)
+                        val r9: Buf[u64] = buf_filled(FILE, 0)
 
                         for k in 0..<regs.len()
                             r9[usize(regs[k])] = av[first + k]
@@ -408,26 +444,33 @@ private struct Mach
                             if bad != "" then return Err(MError(s"@${f.name}: calls with " + bad))
 
                             // The callee finds the caller's registers, and `bl` leaves its return address in `x30`.
-                            for r in 0..<32
-                                self.file[r] = vals[r]
+                            for r in 0..<FILE
+                                if r != 32 then self.file[r] = vals[r]
 
                             self.file[30] = 0x5f000000 + self.steps
 
                         val got = self.call(name, r9, out_area)?
 
+                        // A call leaves `x0`–`x17`, `v0`–`v7` and `v16`–`v31` unspecified.
                         if self.alloc
-                            for r in 0..<18
-                                vals[r] = GARBAGE
+                            for r in A64T.call_clobbered(BANK_G)
+                                vals[usize(r)] = GARBAGE
+
+                            for r in A64T.call_clobbered(BANK_F)
+                                vals[usize(r)] = GARBAGE
 
                         if self.framed
                             for r in 19..<32
                                 vals[r] = self.file[r]
 
+                            for r in A64T.callee_saved(BANK_F)
+                                vals[usize(r)] = self.file[usize(r)]
+
                         for k in 0..<results.len()
                             val res = n.result(u32(k))
                             val v = got[usize(results[k])]
 
-                            vals[loc(rg, self.alloc, res.ix())] = if f.type_of(res) == RcGpr64 then v else v & 0xffffffff
+                            vals[loc(rg, self.alloc, res.ix())] = if class_wide(f.type_of(res)) then v else v & 0xffffffff
 
                         // A call leaves the flags unspecified.
                         flags = 0
@@ -437,10 +480,13 @@ private struct Mach
                                 if vals[r] != entered[r]
                                     return Err(MError("@" + f.name + " returns with " + (if r == 31 then "sp" else s"x${r}") + " not restored"))
 
-                            for r in 0..<32
-                                self.file[r] = vals[r]
+                            for r in A64T.callee_saved(BANK_F)
+                                if vals[usize(r)] != entered[usize(r)] then return Err(MError(s"@${f.name} returns with d${r - V0} not restored"))
 
-                        val ret: Buf[u64] = buf_filled(8, 0)
+                            for r in 0..<FILE
+                                if r != 32 then self.file[r] = vals[r]
+
+                        val ret: Buf[u64] = buf_filled(FILE, 0)
 
                         for k in 0..<regs.len()
                             ret[usize(regs[k])] = av[k]
@@ -455,7 +501,7 @@ private struct Mach
                     Some(v) ->
                         val res = n.result(0)
 
-                        vals[loc(rg, self.alloc, res.ix())] = if f.type_of(res) == RcGpr64 then v else v & 0xffffffff
+                        vals[loc(rg, self.alloc, res.ix())] = if class_wide(f.type_of(res)) then v else v & 0xffffffff
                     None -> ()
 
             b = next match
@@ -612,6 +658,9 @@ private put_const(mach: Mach, m: &Module, at: u64, c: Const)
         CInt(t, w) ->
             for j in 0..<m.store_size(t)
                 mach.write(at + j, 1, (w[usize(j / 8)] >> u64(8 * (j % 8))) & 0xff)
+        CFloat(t, w) ->
+            for j in 0..<m.store_size(t)
+                mach.write(at + j, 1, (w[usize(j / 8)] >> u64(8 * (j % 8))) & 0xff)
         CAddr(_, SymGlobal(g), off) -> mach.write(at, 8, offset_addr(mach.globals[g.ix()], off))
         CAddr(_, SymFunc(g), off) -> mach.write(at, 8, offset_addr(mach.func_addr(g), off))
         _ -> ()
@@ -651,15 +700,22 @@ private run_with(mm: MirModule, regs: Buf[Buf[PReg]], alloc: bool, framed: bool,
         addrs.push(at)
         at += if size == 0 then 1 else size
 
+    // The arguments as a C caller places them (`placed_args`), and the stack ones in an area at the top
+    // of memory, where the callee's `$in` is.
+    val (inr, stack) = placed_args(mm, name, args)
+    val top = MEM_BASE + MEM_SIZE - u64(stack.len())
     var file: Buf[u64] = buf()
 
-    for r in 0..<33
-        file.push(if r < 9 then (if r < args.len then args[r] else 0) else GARBAGE)
+    for r in 0..<FILE
+        file.push(if r < 9 || (r >= usize(V0) && r < usize(V0) + 8) then inr[r] else GARBAGE)
 
-    file[31] = MEM_BASE + MEM_SIZE
+    file[31] = top
     file[30] = 0x5f000000
 
-    var mach = Mach(mm, mem, addrs, MEM_BASE + MEM_SIZE, 0, regs, alloc, framed, file)
+    var mach = Mach(mm, mem, addrs, top, 0, regs, alloc, framed, file)
+
+    for k in 0..<stack.len()
+        mach.write(top + u64(k), 1, u64(stack[k]))
 
     for k in 0..<m.globals.len()
         val g = m.globals[k]
@@ -678,14 +734,57 @@ private run_with(mm: MirModule, regs: Buf[Buf[PReg]], alloc: bool, framed: bool,
                         PvConst(c) -> put_const(mach, m, addrs[k] + p.offset, m.const_at(c))
             None -> ()
 
-    var inr: Buf[u64] = buf()
-
-    for k in 0..<9
-        inr.push(if k < args.len then args[k] else 0)
-
     mach.find(name) match
-        Some(f) -> mach.run(f, inr, MEM_BASE + MEM_SIZE) match
-            Ok(rs) -> MReturned(rs)
+        Some(f) -> mach.run(f, inr, top) match
+            Ok(rs) ->
+                var out: Buf[u64] = buf()
+
+                for k in 0..<8
+                    out.push(rs[k])
+
+                for k in 0..<8
+                    out.push(rs[usize(V0) + k])
+
+                MReturned(out)
             Err(e) -> e
         None -> MError(s"there is no function @${name}")
 end run_with
+
+// Where a C caller puts `args`, one per parameter of function `name`: the registers by number, and the
+// bytes of its stack-argument area. A signature whose every parameter is a plain value goes by its
+// boundary — integers in `x0`–`x7`, floats in `v0`–`v7`, the rest on the stack; any other (a struct by
+// value or returned, which a test passes as the registers it travels in) goes in `x0`, `x1`, … as given.
+private placed_args(mm: MirModule, name: string, args: []const u64) -> (Buf[u64], Buf[u8])
+    var inr: Buf[u64] = buf_filled(FILE, 0)
+    var stack: Buf[u8] = buf()
+    var plain = false
+
+    for f in mm.funcs
+        if f.name != name then continue
+
+        classify(mm.m, f.sig, []) match
+            Ok(b) ->
+                plain = b.params.len() >= args.len
+
+                for p in b.params
+                    if !(p is PsReg(_) || p is PsStack(_, _)) then plain = false
+
+                if plain
+                    for _ in 0..<b.stack
+                        stack.push(0)
+
+                    for k in 0..<args.len
+                        b.params[k] match
+                            PsReg(r) -> inr[usize(r)] = args[k]
+                            PsStack(off, bytes) ->
+                                for j in 0..<bytes
+                                    stack[usize(off + j)] = u8((args[k] >> u64(8 * j)) & 0xff)
+                            _ -> ()
+            Err(_) -> ()
+
+    if !plain
+        for k in 0..<9
+            if k < args.len then inr[k] = args[k]
+
+    (inr, stack)
+end placed_args

@@ -42,13 +42,20 @@ helpers that pick LSE at run time, unless a feature flag names LSE.
 | `x29` | | frame pointer — **always maintained** (Darwin) |
 | `x30` | | link register |
 | `sp` / `xzr` | | register 31 is the stack pointer or zero by instruction |
-| `v0`–`v7` | `fpr` (`b h s d q`) | float and vector arguments and results |
+| `v0`–`v7` | `fpr64` / `fpr32` (`d0`–`d7`, `s0`–`s7`); `b`, `h` and `q` views with the vector work | float and vector arguments and results |
 | `v8`–`v15` | | callee-saved, **low 64 bits only** |
 | `v16`–`v31` | | scratch |
 | `nzcv` | flags | not allocated (`mir.md § SSA in MIR`) |
 
 That leaves 26 general registers for allocation in a leaf function (x0–x17, x19–x28; x16/x17 only
 in leaves that call nothing through a stub) and 32 vector registers.
+
+**As built, floating point** (`a64/…/regs.sysl`, `target.sysl`): `f32` lives in the `s` view of a
+`v` register (class `fpr32`) and `f64` in the `d` view (`fpr64`), two views of one register as `w`
+and `x` are. The `v` registers are a second bank for the shared allocator, all 32 allocatable, the
+24 a call destroys handed out first; a value live across a call takes one of `d8`–`d15`, whose low
+64 bits — all an `s` or a `d` value has — a callee keeps. One number names one register in either
+file: `x0`–`x30` are 0–30 and `v0`–`v31` are 64–95. **Decided (Claude, 2026-12-12, D362).**
 
 ## Data layout
 
@@ -156,6 +163,17 @@ legal signature records (`i32 sext from i8`). A struct holding floating point, a
 wider than 64 bits (an even register pair on Darwin), are refused until they are placed. **Decided
 (Claude, 2026-12-10, D124).**
 
+**As built, floats** (D372): an `f32` or `f64` parameter is an `arg` from `v0`–`v7`, counted apart
+from the integers, or a load from `$in` at its own size and alignment — an `f32` on the stack takes
+4 bytes at 4-byte alignment, Darwin's packing (checked: clang passes a ninth `float` at `[sp]` and a
+tenth at `[sp, #4]`). A call's float arguments are operands in `d0`, `d1`, … and stores from the
+float register into `$out`; a float result is a def from `d0`, and several results come back in
+`d0`, `d1`, … beside the integers' `x0`, `x1`, …. Every variadic argument, a float too, is stored in
+an 8-byte slot of `$out` and no `v` register carries it; `va.arg f64` loads the slot into a float
+register. A variadic `f32` is stored and read as its 4 bytes: C's promotion to `double` is the
+front end's. libSystem's `sqrt`, `fmod` and `printf` with `%f` are called this way and run natively
+(`driver/…/tests_float_native.sysl`).
+
 **Decided (Claude, 2026-12-10, D40):** all of the above. **Decided (Claude, 2026-12-10, D41):** how
 far `cc fast` departs, and in what order, as above. **Decided (Claude, 2026-12-10, D73):** the HFA
 test runs on the flattened fields.
@@ -198,7 +216,7 @@ The selection rules cover, among others:
 trapped. `k` encodes the trap's kind (overflow, division, explicit `trap`).
 
 **As built** (`a64/…/rules.sysl`): `k` is 0 for `unreachable`, 1 `trap`, 2 overflow, 3 division by
-zero, 4 division overflow, and a trap block is shared by the checks of one kind at one source place.
+zero, 4 division overflow, 5 a float conversion out of range, and a trap block is shared by the checks of one kind at one source place.
 A two-sign (`su`) check catches both conditions with `cset` and `orr` and branches with `cbnz`; the
 signed division check is `cmn b, 1` and `negs a` (which overflows exactly at the minimum), caught and
 `and`ed; a constant divisor skips the checks it cannot fail. 32-bit `mul.trap.u` tests the `umull`
@@ -207,6 +225,35 @@ product's high half with `tst`. `popcnt` is refused until selection uses the SIM
 longer or unknown lengths call `memcpy`, `memmove` or `memset`. **Decided (Claude, 2026-12-10,
 D123):** the checked sequences and trap blocks. **Decided (Claude, 2026-12-10, D126):** `copy` and
 `fill`.
+
+**As built, floating point** (`a64/…/float.sysl`, D363–D371). `f32` and `f64` only; each operation is
+the instruction that computes exactly what `ir.md § Floating point` says, or the shortest sequence
+that does:
+
+| IR | AArch64 |
+|---|---|
+| `fadd` `fsub` `fmul` `fdiv` | `fadd` `fsub` `fmul` `fdiv` |
+| `fneg` `fabs` `fsqrt` | `fneg` `fabs` `fsqrt` — the first two change the sign bit alone, a NaN's included |
+| `fmin` `fmax` | `fmin` `fmax`: IEEE 754-2019 `minimum`/`maximum` exactly (a NaN gives a NaN, −0 below +0) |
+| `fminnum` `fmaxnum` | `fminnm x, x` on each operand, then `fminnm` (`fmaxnm`): the instruction answers a NaN for a signalling NaN beside a number, the IR the number, so the operands are made quiet first; a constant that is no signalling NaN is not (D368) |
+| `fma` | `fmadd` |
+| `frem` | a call of `fmod`/`fmodf`, made by legalisation (D360) |
+| `fcmp.P` as a value | `fcmp` + `cset`; folded into the `select` (`csel`, `fcsel`) or `br.if` (`b.cond`) that alone reads it |
+| the predicates | after `fcmp a, b`: `oeq` eq, `olt` mi, `ole` ls, `ogt` gt, `oge` ge, `ord` vc, `uno` vs, `une` ne, `ult` lt, `ule` le, `ugt` hi, `uge` pl; `one` and `ueq` add `fccmp a, b, #0100, vc` and are then ne and eq (D367) |
+| `select` of floats | `fcsel` |
+| `fext`, `ftrunc` | `fcvt` |
+| `itof.s`, `itof.u` | `scvtf`, `ucvtf` from the `w` or `x` register |
+| `ftoi.s.M`, `ftoi.u.M`, M `sat` or `poison` | `fcvtzs`, `fcvtzu` into the `w` or `x` register |
+| `ftoi.*.trap` | the bounds, `fcmp x, lo`, `fccmp x, hi, #0000, gt` (`ge` where `lo` is itself in range), `b.pl` to a trap block (`brk 5`, kind `conversion`), then the conversion (D369) |
+| `bitcast` between an integer and a float | `fmov` between the register files; within a file, the operand's register |
+| `load`, `store` of a float | `ldr`/`str` of an `s` or `d` register, in every addressing mode an integer access has |
+| a float constant | +0: `fmov d, xzr`; one of the 256 `fmov` immediates: that `fmov`; any other: its bits in a general register, then `fmov d, x`. No literal pool (D365) |
+
+A rounding operation is its instruction in `rne` and `dyn` and refused by name in `rtz`, `rup`, `rdn`
+and `rna`; `observe`, `nnan`, `ninf`, `nsz` and the permissions select the same instruction (D371).
+`contract` does not yet fuse a multiply and an add, the rounding operations (`frint*`) have no IR
+operation yet, and `fcmp` against zero does not use the immediate form. `f16`, `bf16` and `f128` are
+refused by legalisation (D361).
 
 **Global addresses**:
 
@@ -232,7 +279,10 @@ D123):** the checked sequences and trap blocks. **Decided (Claude, 2026-12-10, D
 - The frame pointer is always set up (`stp x29, x30, [sp, #-16]!`, `mov x29, sp`) except in leaf
   functions that call nothing, save nothing and keep their slots within the red zone (D167); Apple's
   tools and profilers walk frames by it. At every call `x29` addresses the record at the top of the frame.
-- Callee-saved registers are saved in pairs with `stp`.
+- Callee-saved registers are saved in pairs with `stp`. The `d8`–`d15` a function uses follow its
+  `x` registers in the save area and pair with each other (`stp d8, d9, [sp, #16]`); a pair is of one
+  register file, so where the `x` registers end on an odd count the last of them and the first `d`
+  register share sixteen bytes as a `str` each (D364).
 - **Stack probe**: a frame — save area and locals — larger than 4096 bytes is probed with `mov x9,
   #locals; bl ___chkstk_darwin` after `x29` is set and before `sp` moves over the locals (checked: 4000
   bytes is not probed, 5000 is). The `bl` destroys `x30`, which the record already holds (D167).

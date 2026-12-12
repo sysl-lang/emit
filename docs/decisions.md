@@ -3654,6 +3654,8 @@ name; their refusals are unchanged by the interpreter's work and are the next it
 and alone.
 **Superseded in part (2026-12-12, D360):** legalisation no longer refuses `f32` and `f64`. Selection
 and the AArch64 back end still do, by name.
+**Superseded (2026-12-12, D362–D372):** selection and the AArch64 back end compute `f32` and `f64`;
+what they still refuse is a struct holding floats at a boundary and a directed rounding mode.
 
 ## D360. Legalisation holds `f32` and `f64` as they are; it lowers only `frem` and the narrow conversions
 *2026-12-12 · `mir.md` § Legalisation · Decided (Claude, 2026-12-12, D360)*
@@ -3692,3 +3694,200 @@ the interpreter does not run `f128` (D304), so there would be nothing to compare
 *Promote `f16` to `f32`* — double rounding in `fma` and `fsqrt` needs its own proof.
 **Why:** the same boundary as the interpreter's (D304): a format arrives everywhere at once, with
 its boundary tests.
+
+## D362. The floating-point registers are a second bank, numbered 64–95, seen as `fpr32` or `fpr64`
+*2026-12-12 · `aarch64.md` § Registers; `mir.md` § SSA in MIR · Decided (Claude, 2026-12-12, D362)*
+
+**Question:** how do `v0`–`v31` enter the register model, the shared allocator and the frame pass?
+**Decision:** two register classes, `fpr32` (the `s` view) and `fpr64` (the `d` view), two views of
+one register exactly as `gpr32` and `gpr64` are, replacing the single placeholder `fpr`. The
+registers are a second bank of the `Target` trait. A physical register is one number whichever
+file it is in: 0–30 `x0`–`x30`, 31 `sp`, 32 `xzr`, 64–95 `v0`–`v31`. A call destroys `v0`–`v7`
+and `v16`–`v31`; `v8`–`v15` are callee-saved in their low 64 bits, which is all an `s` or a `d`
+value holds. The allocation order puts the registers a call destroys first.
+**Alternatives:** *Numbers that restart at 0 in each bank* (what the trait's words allow) — then
+`MArg(r)`, `MRet`, `MCall`'s register lists, `MSaveRegs` and `Assignment.saved` would each need a
+bank beside every number, in `backend/` and in every target. *One class `fpr` for both formats* —
+the level checker could not tell an `fadd.s` given a `d` value from a right one, and a spill slot
+would always be 8 bytes. *A class per vector width now* — nothing selects vectors yet.
+**Why:** disjoint numbers made the whole change local to the A64 member: `backend/` was already
+written over banks and needed no edit. Matching LLVM's separate `FPR32`/`FPR64` classes is right
+because the instruction set itself distinguishes the two views in every encoding.
+
+## D363. One machine operation per float instruction family, its format a field
+*2026-12-12 · `mir.md` § The MIR data model; `aarch64.md` § Selection · Decided (Claude, 2026-12-12, D363)*
+
+**Question:** what are the machine operations of scalar floating point, and how is each written?
+**Decision:** `MFAlu` (`fadd fsub fmul fdiv fmax fmin fmaxnm fminnm`), `MFUn` (`fneg fabs
+fsqrt`), `MFMadd`, `MFCmp`, `MFCcmp`, `MFCsel`, `MFCvt`, `MIToF`, `MFToI`, `MFMovI`, `MFZero`,
+`MFFromG`, `MGFromF`, each carrying its format `Fz` (`s` or `d`); a copy between two float
+registers is the existing `copy`, encoded as `fmov`. In text a mnemonic names its views in the
+assembler's order, result first: `fadd.d`, `scvtf.d.x` (`scvtf d0, x1`), `fcvtzs.w.s`,
+`fcvt.d.s`, `fmov.x.d`. `fmov` of an immediate prints the float it encodes (`fmov.d 1.5`) and of
+the zero register `fmov.d xzr`. No float operation is marked commutative: the machine's NaN
+depends on operand order.
+**Alternatives:** *Reuse `Sz` for the format* — `.w`/`.x` would name `s`/`d` registers wrongly in
+text and in messages. *One `MOp` per mnemonic* — forty arms where thirteen do.
+**Why:** the shape the integer operations already have (`MAlu(k, sz, …)`), so every pass that
+matches on families gains one arm per family.
+
+## D364. Float loads and stores are two more accesses; saves pair within a register file
+*2026-12-12 · `mir.md` § The MIR data model; `aarch64.md` § The frame · Decided (Claude, 2026-12-12, D364)*
+
+**Question:** how are floats moved to and from memory, spilled, and saved in the frame?
+**Decision:** `Access` gains `AcFS` and `AcFD` — the same `ldr`/`str` instructions with the `V`
+bit set — so every addressing mode, the frame pass's rewriting of slot addresses and its scratch
+path serve floats unchanged; a float load carries the general width as wide as it (`SzW` for
+`s`), so one operation has one spelling. A spill slot is 4 bytes for `fpr32` and 8 for `fpr64`.
+The callee-saved `d8`–`d15` a function uses follow its `x` registers in the save area, 8 bytes
+each, and are stored in pairs (`stp d8, d9`). A pair is two registers of one file, so where the
+`x` registers end on an odd count the last `x` register and the first `d` register share 16
+bytes of the area as a lone `str` each.
+**Alternatives:** *Separate `MFLdr`/`MFStr` operations* — the frame pass, the final checker and
+the interpreter would each match two more operations doing the same thing. *Pad the `x` registers
+to an even count* — 8 bytes more of stack in half the functions that save both kinds, to save one
+instruction clang does not save either. *Save 16 bytes of each `v` register* — the convention
+keeps only the low 64.
+**Why:** the encoding says they are one instruction with one more bit; the model follows it.
+
+## D365. Float constants are built in registers; there is no literal pool
+*2026-12-12 · `aarch64.md` § Selection · Decided (Claude, 2026-12-12, D365)*
+
+**Question:** how does a float constant reach a register?
+**Decision:** +0 is `fmov d, xzr`; a constant `fmov`'s 8-bit immediate encodes (±(16…31)/16 ×
+2^(−3…4)) is that `fmov`; any other is its bits built in a general register (`movz`/`movk`,
+`movn`, or a logical immediate, whichever is shortest) and moved across with `fmov d, x`. A
+`bitcast` of a constant is made directly in the file it ends in. `obj/` is unchanged.
+**Alternatives:** *A literal pool* (`adrp` + `ldr d, [x, lo12]` from `__TEXT,__literal8`, what
+clang does for most doubles) — 8 bytes of code and 8 of data against at most 20 bytes of code
+here (four moves and the `fmov`; one or two moves for most constants a program writes), but it
+needs a new section kind, pooling and two fixups in `obj/`, and a load whose latency exceeds the
+moves' when the page is cold. *`movi`/`fmov` vector immediates* — more constants in one
+instruction, once selection uses the vector forms.
+**Why:** the pool is an optimisation with a measurable trade (code size against a memory
+dependency); it belongs with the measurement that pays for it, after the benchmark runs floats.
+
+## D366. The MIR interpreter gives the machine's NaNs; a float NaN result agrees with any quiet NaN
+*2026-12-12 · `mir.md` § Selection; `interpreter.md` § What a comparison checks · Decided (Claude, 2026-12-12, D366)*
+
+**Question:** the IR's interpreter answers the canonical NaN for arithmetic (D302) and the machine
+answers the NaN its operands propagate. Which should the MIR interpreter compute, how does the
+differential harness compare, and which rule is the better specification?
+**Decision:** the MIR interpreter computes what AArch64 computes, written out (`fp.sysl`): the
+first signalling NaN operand, else the first quiet one, made quiet (`FPProcessNaNs`, the addend
+first for `fmadd`), and the default NaN for an invalid operation on numbers — not the host's
+arithmetic, so it does not depend on the machine it runs on. The harness holds a result to the
+IR's bit for bit, except that where the IR's result is a float NaN any quiet NaN of that format
+agrees. What must keep a payload (`fneg`, `fabs`, `select`, a load, a `bitcast`) is tested by
+returning the bits as an integer, which is compared exactly. The IR's rule — an arithmetic NaN's
+sign and payload are unspecified (D1) — stays.
+**Alternatives:** *Make the IR match the hardware* — `fadd` and `fmul` would stop being
+commutative in the IR, and RISC-V, which always gives the canonical NaN, would pay an instruction
+per operation. *Canonicalise in selected code* — a compare and a select after every operation to
+agree with a choice nobody observes. *Use the host's arithmetic for NaNs in the MIR interpreter*
+— right on this machine and wrong the day the tests run on x86.
+**Why:** D1 is the better specification; a reference picks one of the allowed answers and the
+comparison says which answers are allowed.
+
+## D367. Every float predicate is one condition; `one` and `ueq` take a conditional compare
+*2026-12-12 · `aarch64.md` § Selection · Decided (Claude, 2026-12-12, D367)*
+
+**Question:** `fcmp` sets four flag patterns and twelve of the fourteen predicates are a condition
+on them; `one` (less or greater) and `ueq` (equal or unordered) are not. How are those selected?
+**Decision:** `fcmp a, b` then `fccmp a, b, #0100, vc`: where the operands are ordered the second
+compares them again, and where they are not it sets Z alone, after which `ne` is `one` and `eq`
+is `ueq`. So every predicate yields exactly one condition, and a `cset`, a `csel`/`fcsel` or a
+`b.cond` follows as for an integer comparison. The conditions: `oeq` eq, `olt` mi, `ole` ls,
+`ogt` gt, `oge` ge, `ord` vc, `uno` vs, `une` ne, `ult` lt, `ule` le, `ugt` hi, `uge` pl.
+**Alternatives:** *Two conditions* (LLVM: `b.mi` then `b.gt`; `cset` then `csinc`) — a branch on
+`one` becomes two branches and a split block, and the flags would have to live across the block
+boundary, which MIR's flags rule forbids (a reader's flags are set in its own block); every user
+of a comparison would grow a two-condition path. *Swap operands to reach a single condition* —
+no swap makes `one` or `ueq` one condition.
+**Why:** one instruction more, no extra branch, and selection's users of a comparison stay
+single-condition. This is better than LLVM's lowering for the branch (one predictable branch
+instead of two) and equal for the value.
+
+## D368. `fmin`/`fmax` are the instructions; `fminnum`/`fmaxnum` quiet their operands first
+*2026-12-12 · `aarch64.md` § Selection · Decided (Claude, 2026-12-12, D368)*
+
+**Question:** the IR's four minimum and maximum operations are IEEE 754-2019's (D2). Which
+instructions compute them exactly?
+**Decision:** `fmin` and `fmax` are `minimum` and `maximum` exactly (a NaN operand gives a NaN,
+−0 is below +0). `fminnm` and `fmaxnm` are the 2008 `minNum`/`maxNum`: they answer the number
+beside a quiet NaN but a NaN beside a signalling one, where 2019's `minimumNumber` answers the
+number. So `fminnum a, b` is `fminnm x, x` for each operand (which makes a signalling NaN quiet
+and leaves every other value as it is) and then `fminnm` of the two; a constant operand that is
+not a signalling NaN is not quietened.
+**Alternatives:** *The bare instruction* (the nearest one) — wrong for a
+signalling NaN operand, which the IR's interpreter and the tests catch. *Change the IR to the
+2008 operations* — 2008's are not associative, which is why 2019 replaced them. *A compare and
+select sequence* — longer, and wrong on the zeros without more.
+**Why:** two cheap instructions buy the exact, associative semantics; `nnan` will let the
+optimiser drop them when it reads the flag.
+
+## D369. `ftoi`: `sat` and `poison` are `fcvtz`; `trap` checks the range with one branch
+*2026-12-12 · `aarch64.md` § Selection · Decided (Claude, 2026-12-12, D369)*
+
+**Question:** how are the three modes of `ftoi` (D306) selected at 32 and 64 bits?
+**Decision:** `fcvtzs`/`fcvtzu` alone for `sat` (the instruction's own behaviour) and for
+`poison` (one of its allowed outcomes). `trap` first holds the value to its range: the two bounds
+as constants, `fcmp x, lo`, `fccmp x, hi, #0000, gt` (or `ge`), and `b.pl` to a trap block
+holding `brk 5` (kind `conversion`), then the conversion. Where the first comparison fails —
+below the range, or a NaN — the `fccmp` clears N; where it holds, N says the value is below
+`hi`. Unsigned, the range is above −1 and below 2^m. Signed, it is below 2^(m−1) and above
+−2^(m−1) − 1 where the format holds that number (`f64` to `i32`), and at or above −2^(m−1)
+everywhere else, since no float lies between the two.
+**Alternatives:** *Convert, then read FPSR's invalid-operation bit* — cumulative state that must
+be cleared before and read after, two system-register moves per conversion. *Two compares and
+two branches* — a block more for nothing. *Convert back and compare* — wrong for every fraction.
+**Why:** exact at every bound (tested at and one float past each), one branch, and no state.
+
+## D370. The frame checker holds a function to its callee-saved registers
+*2026-12-12 · `mir.md` § The verifier, for MIR · Decided (Claude, 2026-12-12, D370)*
+
+**Question:** nothing static said a function that keeps a value in `x19` or `d8` saves and
+restores it; only running final code in the MIR interpreter showed it. Should a checker?
+**Decision:** yes, in the frame checker of final MIR (`final_saves`): each callee-saved register
+of either file that a value lives in is stored by an `stp`/`str` of the entry block and loaded
+back in every block that returns, by name (`a value lives in d8, which a callee keeps, and the
+prologue does not save it`; `ret: returns without restoring d8, which the prologue saved`).
+**Alternatives:** *Leave it to the interpreter* — that checks one path of one test's inputs, and
+the object path does not run it.
+**Why:** a clobbered callee-saved register corrupts the caller, far from the fault; it is the
+kind of bug D194's checkers exist to stop at its stage.
+
+## D371. Rounding by the mode in force: `rne` and `dyn` are selected, a directed mode is refused
+*2026-12-12 · `aarch64.md` § Selection · Decided (Claude, 2026-12-12, D371)*
+
+**Question:** what does selection do with an operation's rounding mode, exception mode,
+assumptions and permissions (D303, D307)?
+**Decision:** what the interpreter runs is selected. An operation that rounds (`fadd`, `fsub`,
+`fmul`, `fdiv`, `fsqrt`, `fma`, `ftrunc`, `itof`) is its instruction in `rne` and in `dyn`: the
+instruction rounds by FPCR, which is `dyn` exactly and `rne` in a program that leaves the mode
+alone. In `rtz`, `rup`, `rdn` or `rna` it is refused by name (`rounds `rtz`, and selection
+computes only `rne` (to nearest, ties to even) and `dyn` (the mode in force at run time)`). An
+exact operation is selected in every mode. `observe`, `nnan`, `ninf`, `nsz` and the permissions
+select the same instruction.
+**Alternatives:** *Set FPCR around a directed operation* — correct and slow; it is what to build
+when a front end emits directed modes, with the pass that hoists the mode changes. *Treat `rne`
+as "set FPCR to nearest first"* — every operation would pay for programs that change the mode,
+which are rare and say `dyn`.
+**Why:** the same boundary as the reference (D303), so nothing is selected that cannot be
+checked against it.
+
+## D372. Floats at Darwin's boundary: `v0`–`v7`, the stack at their own size, variadic ones in slots
+*2026-12-12 · `aarch64.md` § The calling convention · Decided (Claude, 2026-12-12, D372)*
+
+**Question:** how do `f32` and `f64` cross a `cc c` boundary?
+**Decision:** as `aarch64.md` already said and clang does: in `v0`–`v7`, counted apart from the
+integer registers; then on the stack at their own size and alignment (an `f32` takes 4 bytes at
+4-byte alignment, Darwin's packing); a result in `v0`, several results in `v0`, `v1`, … beside
+the integers' `x0`, `x1`, …; a variadic float on the stack in an 8-byte slot like every variadic
+argument, read by `va.arg` straight into a float register. The back end does not widen a
+variadic `f32`: C's promotion to `double` is the front end's, and an `f32` passed variadically
+is stored as its 4 bytes and read as them. A struct holding floats (an HFA, or a mixed one)
+stays refused. The MIR interpreter's entry places a test's arguments by the same classifier.
+**Alternatives:** *Promote a variadic `f32` in selection* — the IR would then mean two things by
+one type; the front end knows the callee is C.
+**Why:** the convention is the platform's; the one judgement is where promotion lives.

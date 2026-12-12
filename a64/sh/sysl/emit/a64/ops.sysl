@@ -79,7 +79,8 @@ amode_operands(a: AMode) -> u32 = a match
     AmFrame(_, _) -> 0
 
 // What a load or a store moves: a byte, a half, a word or a doubleword, zero-extended into the
-// register a load writes, or sign-extended (`ldrsb`, `ldrsh`, `ldrsw`).
+// register a load writes, or sign-extended (`ldrsb`, `ldrsh`, `ldrsw`); or the 4 or 8 bytes of a
+// floating-point register's `s` or `d` view (the same instructions with the `V` bit set, D364).
 enum Access derives Hash
     AcB
     AcH
@@ -88,6 +89,8 @@ enum Access derives Hash
     AcSB
     AcSH
     AcSW
+    AcFS
+    AcFD
 
 access_bytes(a: Access) -> u32 = a match
     AcB -> 1
@@ -97,8 +100,60 @@ access_bytes(a: Access) -> u32 = a match
     AcSB -> 1
     AcSH -> 2
     AcSW -> 4
+    AcFS -> 4
+    AcFD -> 8
 
 access_signed(a: Access) -> bool = a == AcSB || a == AcSH || a == AcSW
+
+// Whether `a` moves a floating-point register.
+access_float(a: Access) -> bool = a == AcFS || a == AcFD
+
+// The class of the register a store of `a` reads, and a load of `a` into width `sz` writes.
+access_class(a: Access, sz: Sz) -> RegClass = a match
+    AcFS -> RcFpr32
+    AcFD -> RcFpr64
+    _ -> class_of(sz)
+
+// The access that moves a whole register of class `c`.
+class_access(c: RegClass) -> Access = c match
+    RcGpr32 -> AcW
+    RcGpr64 -> AcX
+    RcFpr32 -> AcFS
+    RcFpr64 -> AcFD
+
+// A two-register floating-point operation. `fmax` and `fmin` are IEEE 754-2019's `maximum` and
+// `minimum` (a NaN operand gives a NaN, −0 is below +0); `fmaxnm` and `fminnm` give the number when
+// one operand is a quiet NaN, and a NaN when either is a signalling one.
+enum FAlu derives Hash
+    FaAdd
+    FaSub
+    FaMul
+    FaDiv
+    FaMax
+    FaMin
+    FaMaxNm
+    FaMinNm
+
+falu_name(k: FAlu) -> string = k match
+    FaAdd -> "fadd"
+    FaSub -> "fsub"
+    FaMul -> "fmul"
+    FaDiv -> "fdiv"
+    FaMax -> "fmax"
+    FaMin -> "fmin"
+    FaMaxNm -> "fmaxnm"
+    FaMinNm -> "fminnm"
+
+// A one-register floating-point operation.
+enum FUnK derives Hash
+    FnNeg
+    FnAbs
+    FnSqrt
+
+fun_k_name(k: FUnK) -> string = k match
+    FnNeg -> "fneg"
+    FnAbs -> "fabs"
+    FnSqrt -> "fsqrt"
 
 // What a call goes to: a function of the module, a routine of the platform's runtime by name
 // (`memcpy`), or the address in operand 0 (`blr`).
@@ -193,6 +248,36 @@ enum MOp derives Eq, Hash
     MCset(c: Cond, sz: Sz)
     MCsel(c: Cond, sz: Sz)
     MCneg(c: Cond, sz: Sz)
+    // -- floating point (`docs/aarch64.md § Selection`, D363) --
+    // Two registers of format `z`.
+    MFAlu(k: FAlu, z: Fz)
+    MFUn(k: FUnK, z: Fz)
+    // `fmadd %a, %b, %c` is a × b + c, rounded once.
+    MFMadd(z: Fz)
+    // `fcmp %a, %b`, which only sets the flags: equal `0110`, less `1000`, greater `0010`, and
+    // unordered (a NaN operand) `0011`.
+    MFCmp(z: Fz)
+    // `fccmp %a, %b, nzcv, cond`: where the condition holds the flags are `fcmp %a, %b`'s, and elsewhere
+    // they are `nzcv`.
+    MFCcmp(c: Cond, nzcv: u8, z: Fz)
+    // `fcsel`: `%a` where the condition holds, else `%b`.
+    MFCsel(c: Cond, z: Fz)
+    // `fcvt` to format `to` from the other one.
+    MFCvt(to: Fz)
+    // `scvtf`/`ucvtf`: the general register of width `sz`, as a signed or an unsigned integer, to format
+    // `z`, rounded to nearest.
+    MIToF(signed: bool, sz: Sz, z: Fz)
+    // `fcvtzs`/`fcvtzu`: format `z` truncated toward zero into a general register of width `sz`,
+    // saturating at its ends, 0 for a NaN.
+    MFToI(signed: bool, z: Fz, sz: Sz)
+    // `fmov` of the constant an 8-bit immediate encodes (`fp_imm8`).
+    MFMovI(z: Fz, imm: u8)
+    // `fmov d, xzr`: +0.
+    MFZero(z: Fz)
+    // `fmov d, x` and `fmov s, w`: the bits of a general register into a floating-point one of the same
+    // width; and `fmov x, d`, `fmov w, s`, the other way.
+    MFFromG(z: Fz)
+    MGFromF(z: Fz)
     // -- memory --
     // A load of `a` into a register of width `sz`, from the address `mode` says.
     MLdr(a: Access, sz: Sz, mode: AMode)
@@ -217,6 +302,7 @@ val BRK_TRAP: u16 = 1
 val BRK_OVERFLOW: u16 = 2
 val BRK_DIV_ZERO: u16 = 3
 val BRK_DIV_OVERFLOW: u16 = 4
+val BRK_CONVERSION: u16 = 5
 
 // The interpreter's words for each kind, as its `trap (…)` outcome says them.
 brk_kind(k: u16) -> string = k match
@@ -225,6 +311,7 @@ brk_kind(k: u16) -> string = k match
     2 -> "overflow"
     3 -> "division by zero"
     4 -> "division overflow"
+    5 -> "conversion"
     _ -> s"brk ${k}"
 
 // -- typing rules ---------------------------------------------------------------------------------
@@ -301,6 +388,19 @@ mword(op: MOp) -> string = op match
     MCset(_, sz) -> "cset" + sz_suffix(sz)
     MCsel(_, sz) -> "csel" + sz_suffix(sz)
     MCneg(_, sz) -> "cneg" + sz_suffix(sz)
+    MFAlu(k, z) -> falu_name(k) + fz_suffix(z)
+    MFUn(k, z) -> fun_k_name(k) + fz_suffix(z)
+    MFMadd(z) -> "fmadd" + fz_suffix(z)
+    MFCmp(z) -> "fcmp" + fz_suffix(z)
+    MFCcmp(_, _, z) -> "fccmp" + fz_suffix(z)
+    MFCsel(_, z) -> "fcsel" + fz_suffix(z)
+    MFCvt(to) -> if to == FzD then "fcvt.d.s" else "fcvt.s.d"
+    MIToF(s, sz, z) -> (if s then "scvtf" else "ucvtf") + fz_suffix(z) + sz_suffix(sz)
+    MFToI(s, z, sz) -> (if s then "fcvtzs" else "fcvtzu") + sz_suffix(sz) + fz_suffix(z)
+    MFMovI(z, _) -> "fmov" + fz_suffix(z)
+    MFZero(z) -> "fmov" + fz_suffix(z)
+    MFFromG(z) -> if z == FzD then "fmov.d.x" else "fmov.s.w"
+    MGFromF(z) -> if z == FzD then "fmov.x.d" else "fmov.w.s"
     MLdr(a, sz, _) -> ldr_word(a, sz)
     MStr(a, _) -> a match
         AcB -> "strb"
@@ -310,6 +410,8 @@ mword(op: MOp) -> string = op match
         AcW -> "str.w"
         AcSW -> "str.w"
         AcX -> "str.x"
+        AcFS -> "str.s"
+        AcFD -> "str.d"
     MFrameAddr(_, _) -> "add.x"
     MAdr(_, _) -> "adr"
     MB -> "b"
@@ -327,6 +429,8 @@ private ldr_word(a: Access, sz: Sz) -> string = a match
     AcSB -> "ldrsb" + sz_suffix(sz)
     AcSH -> "ldrsh" + sz_suffix(sz)
     AcSW -> "ldrsw"
+    AcFS -> "ldr.s"
+    AcFD -> "ldr.d"
 
 // `sxtb`, `uxth`, `uxtw` for the extensions; `sbfx`/`ubfx` for any other field.
 private bfx_word(signed: bool, sz: Sz, lsb: u8, w: u8) -> string
@@ -381,7 +485,22 @@ op_rule(op: MOp) -> ARule = op match
     MCset(_, sz) -> rule(CrOne(class_of(sz)), CrNone, FuReads)
     MCsel(_, sz) -> rule(CrOne(class_of(sz)), CrOne(class_of(sz)), FuReads)
     MCneg(_, sz) -> rule(CrOne(class_of(sz)), CrOne(class_of(sz)), FuReads)
-    MLdr(_, sz, _) -> rule(CrOne(class_of(sz)), CrOne(RcGpr64), FuNone)
+    MFAlu(_, z) -> rule(CrOne(fclass_of(z)), CrOne(fclass_of(z)), FuNone)
+    MFUn(_, z) -> rule(CrOne(fclass_of(z)), CrOne(fclass_of(z)), FuNone)
+    MFMadd(z) -> rule(CrOne(fclass_of(z)), CrOne(fclass_of(z)), FuNone)
+    MFCmp(z) -> rule(CrNone, CrOne(fclass_of(z)), FuSets)
+    // It reads the flags and leaves flags behind it, so a reader after it finds them set by the
+    // comparison this one read.
+    MFCcmp(_, _, z) -> rule(CrNone, CrOne(fclass_of(z)), FuReads)
+    MFCsel(_, z) -> rule(CrOne(fclass_of(z)), CrOne(fclass_of(z)), FuReads)
+    MFCvt(to) -> rule(CrOne(fclass_of(to)), CrOne(fclass_of(if to == FzD then FzS else FzD)), FuNone)
+    MIToF(_, sz, z) -> rule(CrOne(fclass_of(z)), CrOne(class_of(sz)), FuNone)
+    MFToI(_, z, sz) -> rule(CrOne(class_of(sz)), CrOne(fclass_of(z)), FuNone)
+    MFMovI(z, _) -> rule(CrOne(fclass_of(z)), CrNone, FuNone)
+    MFZero(z) -> rule(CrOne(fclass_of(z)), CrNone, FuNone)
+    MFFromG(z) -> rule(CrOne(fclass_of(z)), CrOne(class_of(fz_sz(z))), FuNone)
+    MGFromF(z) -> rule(CrOne(class_of(fz_sz(z))), CrOne(fclass_of(z)), FuNone)
+    MLdr(a, sz, _) -> rule(CrOne(access_class(a, sz)), CrOne(RcGpr64), FuNone)
     MStr(_, _) -> rule(CrNone, CrOwn, FuNone)
     MFrameAddr(_, _) -> rule(CrOne(RcGpr64), CrNone, FuNone)
     MAdr(_, _) -> rule(CrOne(RcGpr64), CrNone, FuNone)
@@ -434,6 +553,19 @@ op_operands(op: MOp) -> i32 = op match
     MCset(_, _) -> 0
     MCsel(_, _) -> 2
     MCneg(_, _) -> 1
+    MFAlu(_, _) -> 2
+    MFUn(_, _) -> 1
+    MFMadd(_) -> 3
+    MFCmp(_) -> 2
+    MFCcmp(_, _, _) -> 2
+    MFCsel(_, _) -> 2
+    MFCvt(_) -> 1
+    MIToF(_, _, _) -> 1
+    MFToI(_, _, _) -> 1
+    MFMovI(_, _) -> 0
+    MFZero(_) -> 0
+    MFFromG(_) -> 1
+    MGFromF(_) -> 1
     MLdr(_, _, m) -> i32(amode_operands(m))
     MStr(_, m) -> i32(amode_operands(m)) + 1
     MFrameAddr(_, _) -> 0

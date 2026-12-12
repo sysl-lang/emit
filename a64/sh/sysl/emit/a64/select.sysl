@@ -63,17 +63,30 @@ enum SFam
     SfTailCall
     SfTrap
     SfUnreachable
-    // Floating point, and the structured operations flattening removes.
+    // Floating point (`float.sysl`): the two-operand operations, the one-operand ones, `fma`, `fcmp`,
+    // `fext` and `ftrunc`, `ftoi`, `itof`, and `bitcast`.
+    SfFBin
+    SfFUn
+    SfFma
+    SfFCmp
+    SfFConv
+    SfFToI
+    SfIToF
+    SfBitcast
+    // The structured operations flattening removes, and what no target computes yet.
     SfOther
 
 // The class of a type: a condition, a byte or half (only at memory), a `w` register, an `x` register
-// (an `i64` or a pointer), none (no operand), or anything else.
+// (an `i64` or a pointer), an `s` or a `d` register (an `f32` or an `f64`), none (no operand), or
+// anything else.
 enum SCls
     ScNone
     ScBool
     ScNarrow
     ScW
     ScX
+    ScF32
+    ScF64
     ScOther
 
 struct SKey derives Eq
@@ -131,18 +144,32 @@ struct Selector
     cls(self, t: TypeId) -> SCls = self.m.type_at(t) match
         TPtr(_) -> ScX
         TInt(n) -> if n == 1 then ScBool else if n == 8 || n == 16 then ScNarrow else if n == 32 then ScW else if n == 64 then ScX else ScOther
+        TFloat(F32) -> ScF32
+        TFloat(F64) -> ScF64
         _ -> ScOther
 
-    // The width an IR type is held at: `w` up to 32 bits, `x` for 64 bits and pointers.
-    sz(self, t: TypeId) -> Sz = if self.cls(t) == ScX then SzX else SzW
+    // The width an IR type is held at: `w` up to 32 bits, `x` for 64 bits and pointers; for a float,
+    // the general width as wide as it.
+    sz(self, t: TypeId) -> Sz = if self.cls(t) == ScX || self.cls(t) == ScF64 then SzX else SzW
 
-    rc(self, t: TypeId) -> RegClass = class_of(self.sz(t))
+    // Whether IR type `t` is held in a floating-point register, and at which format.
+    is_float(self, t: TypeId) -> bool = self.cls(t) == ScF32 || self.cls(t) == ScF64
+
+    fz(self, t: TypeId) -> Fz = if self.cls(t) == ScF32 then FzS else FzD
+
+    rc(self, t: TypeId) -> RegClass = if self.is_float(t) then fclass_of(self.fz(t)) else class_of(self.sz(t))
 
     // The bits of an IR type.
     bits(self, t: TypeId) -> u32 = self.m.type_at(t) match
         TPtr(_) -> 64
         TInt(n) -> n
+        TFloat(f) -> float_bits(f)
         _ -> 0
+
+    // The access that moves a value of IR type `t`: a float's register, or an integer's bytes
+    // zero-extended.
+    access(self, t: TypeId) -> Access =
+        if self.is_float(t) then class_access(self.rc(t)) else access_of(if self.cls(t) == ScX then 8 else (self.bits(t) + 7) / 8)
 
     arg(self, i: InstId, k: u32) -> ValueId = self.src.arg(i, k)
     aty(self, i: InstId, k: u32) -> TypeId = self.src.type_of(self.src.arg(i, k))
@@ -218,13 +245,27 @@ struct Selector
     constant(*self, c: ConstId, t: TypeId) -> ValueId = self.m.const_at(c) match
         CAddr(_, s, off) -> self.emit1(MAdr(s, off), [], RcGpr64)
         CInt(_, w) -> self.materialise(low(w[0], self.bits(t)), self.sz(t))
-        CFloat(_, _) ->
-            if self.err == "" then self.err = s"@${self.src.name}: a float constant, and floating point is not selected yet"
-
-            self.zero(SzX)
-        _ -> self.zero(self.sz(t))
+        CFloat(_, w) -> self.float_const(low(w[0], self.bits(t)), self.fz(t))
+        _ -> if self.is_float(t) then self.float_const(0, self.fz(t)) else self.zero(self.sz(t))
 
     zero(*self, sz: Sz) -> ValueId = self.emit1(MMovz(sz, 0, 0), [], class_of(sz))
+
+    // The float whose bits are `v` in a register of format `z` (D365): +0 from the zero register, a
+    // constant `fmov`'s 8-bit immediate encodes by that `fmov`, and any other as its bits built in a
+    // general register and moved across.
+    float_const(*self, v: u64, z: Fz) -> ValueId
+        if v == 0 then return self.emit1(MFZero(z), [], fclass_of(z))
+
+        fp_imm8(v, z) match
+            Some(imm) -> self.emit1(MFMovI(z, imm), [], fclass_of(z))
+            None -> self.emit1(MFFromG(z), [self.materialise(v, fz_sz(z))], fclass_of(z))
+
+    // The bits of the float constant IR value `v` is, if it is one.
+    fimm(self, v: ValueId) -> Option[u64] = self.src.value_at(v).def match
+        DConst(c) -> self.m.const_at(c) match
+            CFloat(t, w) -> Some(low(w[0], self.bits(t)))
+            _ -> None
+        _ -> None
 
     // `v` in a register of width `sz`, in the fewest instructions: `movz` and `movk`s, `movn` and
     // `movk`s, or one `mov` of a logical immediate.
@@ -401,12 +442,39 @@ struct Selector
                     self.pending[i.ix()] = false
 
                     return self.compare(i)
+
+                if self.src.inst_at(i).op is OpFCmp(_, _)
+                    self.pending[i.ix()] = false
+
+                    return self.fcompare(i)
             None -> ()
 
         val r = self.reg(v)
 
         self.emit0(MCmpI(SzW, 0), [r])
         CoNe
+
+    // Emits float comparison `i` (an IR `fcmp`) and answers the one condition its result is true under
+    // (D367). After `fcmp a, b` twelve of the fourteen predicates are a condition of the flags. `one`
+    // and `ueq` are not, so a conditional compare follows: where the operands are ordered it compares
+    // them again, and where they are not it sets Z alone, after which `ne` is `one` and `eq` is `ueq`.
+    fcompare(*self, i: InstId) -> Cond
+        val p = self.src.inst_at(i).op match
+            OpFCmp(p, _) -> p
+            _ -> FpOeq
+        val z = self.fz(self.aty(i, 0))
+        val a = self.reg(self.arg(i, 0))
+        val b = self.reg(self.arg(i, 1))
+        val saved = self.loc
+
+        self.loc = self.src.inst_at(i).loc
+        self.emit0(MFCmp(z), [a, b])
+
+        if p == FpOne || p == FpUeq then self.emit0(MFCcmp(CoVc, 4, z), [a, b])
+
+        self.loc = saved
+        fpred_cond(p)
+    end fcompare
 
     // -- addresses --------------------------------------------------------------------------------
 
@@ -524,6 +592,15 @@ struct Selector
             OpExt(_, _) -> a0(SfExt)
             OpTrunc(_, _) -> a0(SfTrunc)
             OpFreeze -> a0(SfFreeze)
+            OpFBin(_, _) -> a0(SfFBin)
+            OpFUn(_, _) -> a0(SfFUn)
+            OpFma(_) -> a0(SfFma)
+            OpFCmp(_, _) -> a0(SfFCmp)
+            OpFExt(_, _) -> a0(SfFConv)
+            OpFTrunc(_, _) -> a0(SfFConv)
+            OpFToI(_, _, _, _) -> a0(SfFToI)
+            OpIToF(_, _, _) -> a0(SfIToF)
+            OpBitcast(_) -> a0(SfBitcast)
             OpPtrAdd(_) -> a0(SfPtr)
             OpPtrAddr -> a0(SfPtr)
             OpPtrExpose -> a0(SfPtr)
@@ -573,6 +650,26 @@ cc_cond(cc: Cc) -> Cond = cc match
     CcUle -> CoLs
     CcUgt -> CoHi
     CcUge -> CoHs
+
+// The condition an IR float predicate holds under, after `fcmp a, b` — and, for `one` and `ueq`, the
+// conditional compare `fcompare` adds. The flags are `0110` equal, `1000` less, `0010` greater and
+// `0011` unordered, so an ordered predicate takes a condition false on `0011` and an unordered one a
+// condition true on it.
+fpred_cond(p: FPred) -> Cond = p match
+    FpOeq -> CoEq
+    FpOne -> CoNe
+    FpOlt -> CoMi
+    FpOle -> CoLs
+    FpOgt -> CoGt
+    FpOge -> CoGe
+    FpOrd -> CoVc
+    FpUeq -> CoEq
+    FpUne -> CoNe
+    FpUlt -> CoLt
+    FpUle -> CoLe
+    FpUgt -> CoHi
+    FpUge -> CoPl
+    FpUno -> CoVs
 
 // The comparison of the operands swapped.
 cc_swap(cc: Cc) -> Cc = cc match
