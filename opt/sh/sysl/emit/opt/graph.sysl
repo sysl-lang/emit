@@ -32,8 +32,10 @@ struct Budget
     depth: u32
     // Nodes, as a multiple of the function's operations.
     nodes: u32
+    // Partitions of memory, "everything else" included; past it the rest merge into that one (D460).
+    partitions: u32 = 16
 
-budget_of(level: OptLevel) -> Budget = if level == O2 then Budget(8, 5, 16) else Budget(4, 3, 4)
+budget_of(level: OptLevel) -> Budget = if level == O2 then Budget(8, 5, 16, 32) else Budget(4, 3, 4, 16)
 
 // The limits a session reached, as bits of `Session.capped`.
 val CAP_ALTERNATIVES: u32 = 1
@@ -210,9 +212,8 @@ struct Session
     sites: Buf[(u32, u32)]
     dropped: Buf[bool]
     merged: u32
-    // The version of memory at the end of each flow node, and the next version to give out.
-    ver_out: Buf[u32]
-    next_ver: u32
+    // Partitions, versions and what the alias rules said (`memory.sysl`).
+    mem: &Memory
     // The facts on values and what the loop phase made of them (`recur.sysl`).
     x: &Phase
 
@@ -573,9 +574,9 @@ struct Session
         for n in self.dom.order
             val node = self.flow.nodes[usize(n)]
             val is = self.f.blocks[node.block.ix()].insts
-            // Memory is as the one predecessor left it; where paths meet it is a version of its own.
-            val before = self.flow.preds[usize(n)]
-            var ver = if before.len() == 1 && self.ver_out[usize(before[0])] != NONE then self.ver_out[usize(before[0])] else self.fresh_version()
+            // Memory is as the one predecessor left it; where paths meet, each partition is as the
+            // dominator left it unless a path between may write it (D462).
+            var ver = versions_in(self, n)
 
             for k in usize(node.first)..<is.len()
                 if k <= usize(node.last)
@@ -591,7 +592,7 @@ struct Session
                         self.loc = x.loc
                         self.depth = 0
                         self.of[x.result(0).ix()] = self.node(x.op, args, self.f.type_of(x.result(0)))
-                    else if !self.redundant(i, n, ver)
+                    else if !self.redundant(i, n, u32(k), ver)
                         for j in 0..<x.args_len
                             self.use(self.gval(self.f.arg(i, j)), n, address_bytes(self.m, self.f, i, j))
 
@@ -603,7 +604,7 @@ struct Session
 
                         ver = self.after(i, n, ver)
 
-            self.ver_out[usize(n)] = ver
+            self.mem.ver_out[usize(n)] = ver
     end build_graph
 
     // The skeleton uses `v` in flow node `n`: as the address of a load or a store of `bytes` bytes, or
@@ -612,20 +613,16 @@ struct Session
         self.uses.push((v, n))
         self.x.use_kind.push(bytes)
 
-    private fresh_version(*self) -> u32
-        self.next_ver += 1
-        self.next_ver - 1
-
-    // The key under which pinned operation `i` at memory version `ver` may stand for a later twin, or
-    // `None` for an operation that is not pinned: a load that is not volatile, by its type, address
-    // and version; a `trap`-mode operation, by its operation and operands; a `freeze`, by its operand.
-    private pin_key(*self, i: InstId, ver: u32) -> Option[Key]
+    // The key under which pinned operation `i` may stand for a later twin, or `None` for an operation
+    // that is not pinned or is a load (`load`): a `trap`-mode operation, by its operation and operands;
+    // a `freeze`, by its operand.
+    private pin_key(*self, i: InstId) -> Option[Key]
         val x = self.f.inst_at(i)
 
         if x.nresults != 1 then return None
 
         x.op match
-            OpLoad(t, _, volatile) -> if volatile then None else Some(Key(OpLoad(t, 0, false), self.gval(self.f.arg(i, 0)), ver, NONE))
+            OpLoad(_, _, _) -> None
             OpFreeze -> Some(Key(OpFreeze, self.gval(self.f.arg(i, 0)), NONE, NONE))
             _ ->
                 if self.m.inst_effects(self.f, i) != EFF_TRAPS || !int_op(x.op) then return None
@@ -634,15 +631,23 @@ struct Session
 
                 Some(Key(x.op, self.gval(self.f.arg(i, 0)), if n > 1 then self.gval(self.f.arg(i, 1)) else NONE, NONE))
 
-    // Whether pinned operation `i` of flow node `n` is made redundant by a site that dominates it:
-    // an earlier operation of the same key, or a store of the value it would load. Its result is then
-    // the site's value and it is not written. Otherwise it becomes the site of its key.
-    private redundant(*self, i: InstId, n: u32, ver: u32) -> bool
-        val key = self.pin_key(i, ver)
+    // Whether pinned operation `i`, operation `k` of flow node `n`, which finds memory at the versions
+    // `ver`, is not written where it stands: a site that dominates it makes it redundant — an earlier
+    // operation of the same key, or a store of the value it would load — and its result is then the
+    // site's value; or it is a load the session writes before its loop. Otherwise it becomes the site
+    // of its key.
+    private redundant(*self, i: InstId, n: u32, k: u32, ver: Buf[u32]) -> bool
+        val x = self.f.inst_at(i)
+
+        if x.nresults == 1
+            x.op match
+                OpLoad(t, align, volatile) -> if !volatile then return self.load(i, n, k, t, align, ver)
+                _ -> ()
+
+        val key = self.pin_key(i)
 
         if key.is_none() then return false
 
-        val x = self.f.inst_at(i)
         val at = self.pins.get(key.unwrap()) match
             Some(k) -> k
             None -> NONE
@@ -661,19 +666,104 @@ struct Session
         false
     end redundant
 
-    // The version of memory after skeleton operation `i` of flow node `n`, which found it at `ver`. An
-    // operation that may write memory, synchronise, or change what is exposed makes a new version; a
-    // store that is not volatile then stands for a load of its value's type at its address.
-    private after(*self, i: InstId, n: u32, ver: u32) -> u32
+    // Load `i` of type `t`, operation `k` of flow node `n`, at the versions `ver`. It looks for a site
+    // of its address at its partition's version and at each older one its walk reaches past writes
+    // the alias rules say it does not touch (D463); a site that dominates it is its value. Otherwise a
+    // load its loop does not change is written before the loop (D464), and either way it becomes the
+    // site of its address at the oldest version the walk reached. Whether it is not written here.
+    private load(*self, i: InstId, n: u32, k: u32, t: TypeId, align: u32, ver: Buf[u32]) -> bool
         val x = self.f.inst_at(i)
-        val e = self.m.inst_effects(self.f, i)
-        val load = x.op match
-            OpLoad(_, _, _) -> true
-            _ -> false
+        val addr = self.gval(self.f.arg(i, 0))
+        val bytes = self.m.store_size(t)
+        val p = part_of_value(self.mem, self.m, self.f, self.f.arg(i, 0))
+        val mem = self.mem
+        var at = ver[usize(p)]
+        var steps: u32 = 0
 
-        if e & (EFF_WRITES | EFF_SYNC) == 0 && (e & EFF_EXPOSES == 0 || load) then return ver
+        loop
+            val hit = self.pins.get(Key(OpLoad(t, 0, false), addr, at, NONE)) match
+                Some(h) -> h
+                None -> NONE
 
-        val now = self.fresh_version()
+            if hit != NONE
+                val (value, where) = self.sites[usize(hit)]
+
+                if self.sees(n, where)
+                    self.of[x.result(0).ix()] = value
+                    self.dropped[i.ix()] = true
+                    self.merged += 1
+                    return true
+
+            if steps >= WALK_MAX || mem.vkind[usize(at)] != V_WRITE then break
+
+            val rule = no_alias(self, mem.vaddr[usize(at)], mem.vbytes[usize(at)], addr, bytes)
+
+            if rule == 0 then break
+
+            mem.judged.push(Judgment(rule, mem.vaddr[usize(at)], mem.vbytes[usize(at)], addr, bytes))
+            at = mem.vprev[usize(at)]
+            steps += 1
+
+        val q = hoist_target(self, i, n, k, p, ver[usize(p)], addr, bytes)
+        var value = NONE
+        var where = n
+
+        if q != NONE
+            value = self.push(GVal(K_NODE, t, OpLoad(t, align, false), addr, NONE, NONE, 1, x.loc))
+            self.x.first[usize(value)] = q
+            mem.floor.put(value, q)
+            mem.hoists.push(Hoist(value, q, i, k, p, ver[usize(p)], dereferenceable(self, addr, bytes)))
+
+            // A load that may expose what it reads is written even where nothing reads it (D94).
+            if self.m.inst_effects(self.f, i) & EFF_EXPOSES != 0 then self.use(value, q, 0)
+
+            self.of[x.result(0).ix()] = value
+            self.dropped[i.ix()] = true
+            where = q
+        else
+            value = self.gval(x.result(0))
+
+        self.sites.push((value, where))
+        self.pins.put(Key(OpLoad(t, 0, false), addr, at, NONE), u32(self.sites.len() - 1))
+        q != NONE
+    end load
+
+    // The versions after skeleton operation `i` of flow node `n`, which found them at `ver`: each
+    // partition the operation may write gets a new one (D461). A store, or a `fill` or `copy` of a
+    // constant length, that writes one partition records what it wrote, which a load's walk may step
+    // past; a store that is not volatile then stands for a load of its value's type at its address.
+    private after(*self, i: InstId, n: u32, ver: Buf[u32]) -> Buf[u32]
+        val mem = self.mem
+        val w = writes_of(mem, self.m, self.f, i)
+
+        if w == 0 then return ver
+
+        val x = self.f.inst_at(i)
+        var wpart = NONE
+        var waddr = NONE
+        var wbytes: u64 = 0
+
+        x.op match
+            OpStore(_, volatile) ->
+                if !volatile
+                    wpart = part_of_value(mem, self.m, self.f, self.f.arg(i, 1))
+                    waddr = self.gval(self.f.arg(i, 1))
+                    wbytes = self.m.store_size(self.f.type_of(self.f.arg(i, 0)))
+            OpFill(_) -> wbytes = self.length(i, 2)
+            OpCopy(_, _) -> wbytes = self.length(i, 2)
+            _ -> ()
+
+        // A `fill` or a `copy` of a known length writes at its first operand.
+        if waddr == NONE && wbytes != 0 && wbytes != NONE64
+            wpart = part_of_value(mem, self.m, self.f, self.f.arg(i, 0))
+            waddr = self.gval(self.f.arg(i, 0))
+
+        var now: Buf[u32] = buf()
+
+        for p in 0..<mem.parts
+            if w & (u64(1) << u64(p)) == 0 then now.push(ver[usize(p)])
+            else if p == wpart && waddr != NONE then now.push(mem.fresh(p, V_WRITE, ver[usize(p)], waddr, wbytes))
+            else now.push(mem.fresh(p, V_CLOBBER, ver[usize(p)], NONE, 0))
 
         x.op match
             OpStore(_, volatile) ->
@@ -681,11 +771,20 @@ struct Session
                     val v = self.f.arg(i, 0)
 
                     self.sites.push((self.gval(v), n))
-                    self.pins.put(Key(OpLoad(self.f.type_of(v), 0, false), self.gval(self.f.arg(i, 1)), now, NONE), u32(self.sites.len() - 1))
+                    self.pins.put(Key(OpLoad(self.f.type_of(v), 0, false), waddr, now[usize(wpart)], NONE), u32(self.sites.len() - 1))
             _ -> ()
 
         now
     end after
+
+    // The length operand `j` of a `fill` or a `copy` as a number of bytes, or `NONE64` where it is not
+    // a constant below 2^32.
+    private length(*self, i: InstId, j: u32) -> u64
+        val c = self.ival(self.gval(self.f.arg(i, j)))
+
+        if c.is_none() || c.unwrap().poison || c.unwrap().bits > 64 || c.unwrap().w[0] >= 1 << 32 then return NONE64
+
+        c.unwrap().w[0]
 
     // -- extraction ----------------------------------------------------------------------------------
 
@@ -816,7 +915,10 @@ struct Session
 
                         if self.dom.dominates(e, o) then e = o
 
-                    first[v] = e
+                    // A load moved out of its loop is written where its version is (D464).
+                    first[v] = self.mem.floor.get(u32(v)) match
+                        Some(q) -> q
+                        None -> e
 
         for (v, at) in self.uses
             val r = self.res[usize(v)]
@@ -833,6 +935,10 @@ struct Session
             if x.kind == K_NODE && last[v] != NONE
                 var best = last[v]
                 var at = last[v]
+
+                if self.mem.floor.get(u32(v)).is_some()
+                    best = first[v]
+                    at = first[v]
 
                 while at != first[v] && at != 0
                     at = self.dom.idom[usize(at)]
@@ -1111,7 +1217,7 @@ struct Session
                     if why != "" then return s"g${v}: ${why}"
                 else if self.apply(usize(x.c), root) != x.b then return s"g${v}: rule '${self.rules[usize(x.c)].name}' does not make g${x.b} of g${root}"
 
-        ""
+        memory_audit(self)
     end audit
 
     // Term `t` under the bindings `b` as a value of the graph: what a rule's side stands for.
@@ -1212,12 +1318,21 @@ struct Session
                         ok = true
                         value = c.unwrap()
                     else if n == pw && n != 0
-                        // A null pointer is 0; an address is some number of its own.
+                        // A null pointer is 0; a global's address is its own region's start plus the
+                        // offset, so two offsets into one global are as far apart as they say; any
+                        // other address is some number of its own.
                         ok = true
                         value = self.m.const_at(ConstId(x.a)) match
                             CNull(_) -> int_val(n, int_words(n, 0))
                             CPoison(_) -> poison_val(n)
+                            CAddr(_, SymGlobal(g), off) -> int_val(n, int_words(n, GLOBAL_REGION + i64(g.ix()) * REGION + off))
                             _ -> int_val(n, int_words(n, i64(x.a) * 4096 + 65536))
+                else if x.kind == K_NODE && x.op is OpAddr(_) && n != 0
+                    // A slot's address is its own region's start.
+                    ok = true
+                    value = x.op match
+                        OpAddr(slot) -> int_val(n, int_words(n, SLOT_REGION + i64(slot.ix()) * REGION))
+                        _ -> value
                 else if x.kind == K_NODE
                     val adds = x.op == OpPtrAdd(true) || x.op == OpPtrAdd(false)
 
@@ -1251,6 +1366,16 @@ struct Session
 
                 known.push(ok)
                 got.push(value)
+
+            // Each step a load's walk took past a write: the two accesses do not meet. A pointer that
+            // came from outside is a sampled number, so only the rules on known allocations and on
+            // offsets are held to the samples.
+            for jd in self.mem.judged
+                val a = usize(jd.a)
+                val b = usize(jd.b)
+
+                if jd.rule != R_UNREACHABLE && known[a] && known[b] && !got[a].poison && !got[b].poison && meets(got[a].w[0], jd.abytes, got[b].w[0], jd.bbytes, pw)
+                    return s"g${jd.a} (${jd.abytes} bytes) and g${jd.b} (${jd.bbytes} bytes) meet on sample ${k}, though '${rule_text(jd.rule)}' says they do not"
 
         ""
     end consistent
@@ -1290,7 +1415,11 @@ session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, 
     session_for(m, f, flow, dom, forest, rules, budget, unit_costs())
 
 // The same, with the target's addressing forms as `costs` gives them.
-session_for(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs) -> &Session
+session_for(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs) -> &Session =
+    session_in(m, f, flow, dom, forest, rules, budget, costs, escaped_globals(m))
+
+// The same, with which of the module's globals escaped (`escaped_globals`) already known.
+session_in(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs, globals: Buf[bool]) -> &Session
     var reach: Buf[Buf[BlockId]] = buf()
 
     for _ in 0..<f.regions.len()
@@ -1299,7 +1428,7 @@ session_for(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopFore
     val s: &Session = Session(m, f, flow, dom, forest, rules, budget, buf(), map(), map(), buf_filled(f.values.len(), NONE),
         buf_filled(f.insts.len(), NONE), buf(), NOWHERE, 0, m.bool_type(), 0, 0, 0, buf(), buf(), buf(), buf(), buf(), buf(), f, reach,
         buf_filled(f.blocks.len(), NONE), buf_filled(f.regions.len(), NONE), 0, f.entry(), false, map(), buf(),
-        buf_filled(f.insts.len(), false), 0, buf_filled(flow.len(), NONE), 0, phase(costs))
+        buf_filled(f.insts.len(), false), 0, memory_of(m, f, flow, globals, budget.partitions), phase(costs))
 
     s.build_graph()
     s.extract()
@@ -1311,7 +1440,7 @@ session_for(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopFore
     s.settled()
     s.place_nodes()
     s
-end session_for
+end session_in
 
 // Whether a session may rewrite `f`: every operation that holds regions is one the flow graph knows,
 // and every cycle is a natural loop, so "deeper in a loop" means something everywhere (D282).
