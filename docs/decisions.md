@@ -3910,3 +3910,37 @@ the interpreter does not run `f128` (D304), so there would be nothing to compare
 *Promote `f16` to `f32`* — double rounding in `fma` and `fsqrt` needs its own proof.
 **Why:** the same boundary as the interpreter's (D304): a format arrives everywhere at once, with
 its boundary tests.
+
+## D400. `rotate` is a skeleton pass before `egraph`, over `loop` regions whose test is pure
+*2026-12-12 · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-12, D400)*
+
+**Question:** is rotation a pass before the session or a part of it, which loops does it take, and
+what does it write?
+**Decision:** a pass, `rotate`, between `promote` and `egraph`, ending its own checked stage
+(`StRotated`, the IR verifier). It takes a `loop` region whose entry block starts with a **test**:
+at most four operations the graph would hold (pure, one result, no region), then an `if` with no
+`else` whose one block is a bare `break` of that loop. It writes the test three ways: before the
+loop on the values the loop starts with (the **guard**, an `if` whose first arm yields what the
+`break` carried and whose `else` holds the loop), at every `continue` on the values it carries,
+and — the operations only, not the `if` — at the loop's top, for the body's own uses. A copy over
+constants is folded through the interpreter (D340); a guard that folds to 0 is not written. Left
+alone: a test with an effect, a loop with no reached `continue`, a test followed at once by the
+`continue` (the bottom form already, so the pass is idempotent), more than sixteen copied
+operations over a loop's `continue`s, and cycles of plain blocks.
+**Alternatives:** *Inside the session* — the session does not change the skeleton (D257), and the
+guard is a new region. *Rotate plain-block cycles too* — it needs block splitting and a new
+preheader block where the structured form needs an `if`; cmit emits `loop` regions for every C loop
+that is not built from `goto`, so the cases left are rare and are named. *Copy a test with effects*
+(LLVM's rotation copies loads and calls, bounded by a size threshold) — sound, but a copied load
+is a second pinned site for the session to merge, and no loop of the corpus needs it; it is the
+natural extension. *Rotate only when the guard folds* — the loops that matter most have a variable
+bound. *Leave the test's operations out of the loop's top* — they may have other users; the session
+drops the unused ones for free.
+**Why:** the test is evaluated on the same values in the same order, so a run is the same run,
+branches on poison included, and no proof is needed beyond that reading. After it every `continue`
+is dominated by "the test did not leave", and the loop's entry by the same for the first values:
+those two scoped facts are the induction that gives a wrapping counter its range (D402) and an exit
+its trip count (D403). What the session hoists runs only when the body does. **What it does not buy
+yet:** a branch per trip. The flattened latch is a conditional branch to the `break`'s edge block
+and a jump to the head; turning that into one conditional branch to the head is the back end's
+block layout (an edge block with no moves is skipped), which this step does not touch.

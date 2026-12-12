@@ -1,0 +1,429 @@
+module sh.sysl.emit.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sh.sysl.emit.ir.*
+
+// Rotation (`docs/optimizer.md § (c) Loops`, D400): a `loop` tested at its top becomes a guarded loop
+// tested at its bottom.
+//
+//     %r = loop 'l (%i = %a) -> T {              %g = cmp.sge %a, %n
+//         %c = cmp.sge %i, %n                    %r = if %g -> T { yield %a } else {
+//         if %c { break 'l %i }                      %r1 = loop 'l (%i = %a) -> T {
+//         ...body...                         =>          ...body...
+//         continue 'l %i2                                %c2 = cmp.sge %i2, %n
+//     }                                                  if %c2 { break 'l %i2 }
+//                                                        continue 'l %i2
+//                                                    }
+//                                                    yield %r1
+//                                                }
+//
+// **Which loops.** The entry block of the loop's region starts with the **test**: at most
+// `ROTATE_PREFIX` operations the graph would hold (one result, no region, no effect), then an `if`
+// with no `else` and no result whose one block is a `break` of the loop and nothing else. A path
+// must reach at least one `continue` of the loop, so the loop still falls out, and the copies of the
+// test — one for each `continue` — may be at most `ROTATE_COPIES` operations. Any other loop is
+// written as it was: one whose test has an effect or a second block, a `loop` with no test at its top,
+// one whose test is followed at once by its `continue` (the test at the bottom already, which is
+// what rotation writes), a cycle of plain blocks.
+//
+// **What is written.** The test is evaluated on the values the loop starts with, before the loop:
+// that is the **guard**, and the loop is entered only where the guard does not leave. Every
+// `continue` evaluates the test on the values it carries and leaves where the test says so. The test
+// is therefore evaluated on the same values, in the same order, as before, and the loop leaves with
+// the same values, so a run is the same run — a branch on poison included. The test's operations stay
+// at the loop's top for the body's uses of them; the session drops the ones nothing uses.
+//
+// **Constants.** A copy of the test whose operands are constants is the constant the interpreter
+// gives. A guard that is the constant 0 is not written, and the loop stands where it stood; no other
+// branch on a constant is removed.
+//
+// **Why.** What is hoisted out of the loop then runs only when the body does, each `continue` knows
+// what the test knew, and the test at the bottom is what a recurrence's exit is read from.
+
+// The most operations a rotated loop's test may take before its `if`, and the most copies of them the
+// `continue`s of one loop may make.
+val ROTATE_PREFIX: usize = 4
+val ROTATE_COPIES: usize = 16
+
+// The `if` that ends the test at the top of `loop` operation `i`, as a number, or `NONE` where the
+// loop is not one rotation takes. `continues` is how many `continue`s a path reaches, by region.
+top_test(m: &Module, f: &Function, i: InstId, continues: Buf[u32]) -> u32
+    val r = f.inst_at(i).region(0)
+    val is = f.block_at(f.region_at(r).entry()).insts
+    var p: usize = 0
+
+    while p < is.len() && pure_op(m, f, is[p])
+        p += 1
+
+    if p == is.len() || p > ROTATE_PREFIX || continues[r.ix()] == 0 || p * usize(continues[r.ix()]) > ROTATE_COPIES then return NONE
+
+    val t = f.inst_at(is[p])
+
+    if t.op != OpIf || t.nregions != 1 || t.nresults != 0 then return NONE
+
+    // A test followed at once by the loop's `continue` is the test at the bottom already.
+    if p + 1 < is.len() && f.inst_at(is[p + 1]).op == OpContinue(r) then return NONE
+
+    val arm = f.region_at(t.region(0))
+
+    if arm.blocks.len() != 1 then return NONE
+
+    val leave = f.block_at(arm.entry()).insts
+
+    if leave.len() != 1 || f.inst_at(leave[0]).op != OpBreak(r) then return NONE
+
+    u32(is[p])
+end top_test
+
+// How many `continue`s of each region a path from the entry reaches, by `RegionId`.
+reached_continues(f: &Function, flow: Flow, dom: DomTree) -> Buf[u32]
+    var out: Buf[u32] = buf_filled(f.regions.len(), 0)
+
+    for n in dom.order
+        val node = flow.nodes[usize(n)]
+        val is = f.block_at(node.block).insts
+
+        if usize(node.last) < is.len()
+            f.inst_at(is[usize(node.last)]).op match
+                OpContinue(r) -> out[r.ix()] = out[r.ix()] + 1
+                _ -> ()
+
+    out
+
+private struct Rotator
+    m: &Module
+    f: &Function
+    g: &Function
+    flow: Flow
+    dom: DomTree
+    continues: Buf[u32]
+    // By region, its blocks a path reaches, each after its dominators.
+    reach: Buf[Buf[BlockId]]
+    // By original `ValueId`, `BlockId` and `RegionId`, what each became.
+    vals: Buf[u32]
+    blocks: Buf[u32]
+    regions: Buf[u32]
+    // By original `RegionId`, the `if` at the top of a loop being rotated, or `NONE`.
+    tests: Buf[u32]
+    // The block being written, and whether it is finished.
+    at: BlockId
+    done: bool
+
+    // What original value `v` became; a constant is made in the new function the first time.
+    value(*self, v: ValueId) -> ValueId
+        if self.vals[v.ix()] != NONE then return ValueId(self.vals[v.ix()])
+
+        val made = self.f.value_at(v).def match
+            DConst(c) -> self.g.constant(c, self.f.type_of(v))
+            _ -> panic(s"@${self.f.name}: value ${u32(v)} is used before it is defined")
+
+        self.vals[v.ix()] = u32(made)
+        made
+
+    values(*self, vs: []const ValueId) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+
+        for v in vs
+            out.push(self.value(v))
+
+        out
+
+    bind(*self, v: ValueId, to: ValueId)
+        val name = self.f.value_at(v).name
+
+        if name != "" then self.g.name_value(to, name)
+
+        self.vals[v.ix()] = u32(to)
+
+    // The constant a value of the function being written stands for, if it stands for one.
+    const_of(self, v: ValueId) -> Option[ConstId] = self.g.value_at(v).def match
+        DConst(c) -> Some(c)
+        _ -> None
+
+    // Whether `v`, a condition in the function being written, is the constant 0.
+    never(self, v: ValueId) -> bool = self.const_of(v) match
+        Some(c) -> self.m.const_at(c) match
+            CInt(_, w) -> w[0] == 0
+            _ -> false
+        None -> false
+
+    // The test of the rotated loop of region `r` over `given`, one value for each of the loop's
+    // parameters, written at the end of the block being written: its condition, and the values its
+    // `break` carries. An operation over constants is not written; it is its constant.
+    test(*self, r: RegionId, given: Buf[ValueId]) -> (ValueId, Buf[ValueId])
+        val e = self.f.block_at(self.f.region_at(r).entry())
+        val t = InstId(self.tests[r.ix()])
+        // What each of the loop's parameters and each of the test's results stands for in this copy.
+        var names: Buf[ValueId] = buf()
+        var stands: Buf[ValueId] = buf()
+
+        for k in 0..<e.nparams
+            names.push(e.param(k))
+            stands.push(given[usize(k)])
+
+        for i in e.insts
+            if u32(i) == u32(t) then break
+
+            val x = self.f.inst_at(i)
+            val ty = self.f.type_of(x.result(0))
+            var args: Buf[ValueId] = buf()
+            var consts: Buf[ConstId] = buf()
+
+            for a in self.f.args(i)
+                val v = self.copied(a, names, stands)
+
+                args.push(v)
+
+                self.const_of(v) match
+                    Some(c) -> consts.push(c)
+                    None -> ()
+
+            val known = if consts.len() == args.len() then folded(self.m, x.op, consts, ty) else None
+            val made = known match
+                Some(c) -> self.g.constant(c, ty)
+                None -> self.g.inst_at(self.g.inst(self.at, x.op, args.view(), [ty], [], 0, "", x.loc)).result(0)
+
+            names.push(x.result(0))
+            stands.push(made)
+
+        val leave = self.f.block_at(self.f.region_at(self.f.inst_at(t).region(0)).entry()).insts[0]
+        var carried: Buf[ValueId] = buf()
+
+        for a in self.f.args(leave)
+            carried.push(self.copied(a, names, stands))
+
+        (self.copied(self.f.arg(t, 0), names, stands), carried)
+    end test
+
+    // Original value `v` in a copy of a test where `names[k]` stands for `stands[k]`.
+    copied(*self, v: ValueId, names: Buf[ValueId], stands: Buf[ValueId]) -> ValueId
+        for k in 0..<names.len()
+            if u32(names[k]) == u32(v) then return stands[k]
+
+        self.value(v)
+
+    region(*self, sr: RegionId, nr: RegionId)
+        val order = self.reach[sr.ix()]
+
+        self.regions[sr.ix()] = u32(nr)
+
+        for sb in order
+            val blk = self.f.block_at(sb)
+            var ts: Buf[TypeId] = buf()
+
+            for k in 0..<blk.nparams
+                ts.push(self.f.type_of(blk.param(k)))
+
+            // The body's entry was made with the function.
+            val db = if sb == self.f.entry() then self.g.entry() else self.g.block(nr, ts.view(), blk.name)
+
+            self.blocks[sb.ix()] = u32(db)
+
+            for k in 0..<blk.nparams
+                self.bind(blk.param(k), self.g.block_at(db).param(k))
+
+        for sb in order
+            val blk = self.f.block_at(sb)
+            var k: usize = 0
+
+            self.at = BlockId(self.blocks[sb.ix()])
+            self.done = false
+
+            while !self.done && k < blk.insts.len()
+                self.inst(blk.insts[k])
+                k += 1
+    end region
+
+    // Writes original operation `i` at the end of the block being written.
+    inst(*self, i: InstId)
+        val x = self.f.inst_at(i)
+
+        // The `if` of a rotated loop's test is the guard before the loop and a test at each `continue`.
+        if self.tests[self.f.block_at(x.block).region.ix()] == u32(i) then return
+
+        x.op match
+            OpIf -> self.structured(i)
+            OpLoop -> if top_test(self.m, self.f, i, self.continues) != NONE then self.rotated(i) else self.structured(i)
+            OpBlock -> self.structured(i)
+            OpBreak(r) -> self.plain(i, OpBreak(RegionId(self.regions[r.ix()])))
+            OpContinue(r) -> if self.tests[r.ix()] != NONE then self.latch(i, r) else self.plain(i, OpContinue(RegionId(self.regions[r.ix()])))
+            _ -> self.plain(i, x.op)
+    end inst
+
+    // An operation with no region, written as `op`: its operands and targets renamed.
+    plain(*self, i: InstId, op: Op)
+        val x = self.f.inst_at(i)
+        val args = self.values(self.f.args(i))
+        var succs: Buf[(BlockId, []const ValueId)] = buf()
+        var keep: Buf[Buf[ValueId]] = buf()
+        var ts: Buf[TypeId] = buf()
+
+        for k in 0..<x.succ_len
+            val s = self.f.succ(i, k)
+            val sa = self.values(self.f.succ_args(s))
+
+            keep.push(sa)
+            succs.push((BlockId(self.blocks[s.block.ix()]), sa.view()))
+
+        for k in 0..<x.nresults
+            ts.push(self.f.type_of(x.result(k)))
+
+        val j = self.g.inst(self.at, op, args.view(), ts.view(), succs.view(), 0, "", x.loc)
+
+        for k in 0..<x.nresults
+            self.bind(x.result(k), self.g.inst_at(j).result(k))
+    end plain
+
+    // What follows original structured operation `i`, whose results are `results`: they are bound
+    // where a path falls out of it, and nothing more of the block is written where none does.
+    after(*self, i: InstId, at: BlockId, results: Buf[ValueId])
+        val x = self.f.inst_at(i)
+
+        self.at = at
+
+        if self.dom.reached(self.flow.op_node[i.ix()] + 1)
+            self.done = false
+
+            for k in 0..<x.nresults
+                self.bind(x.result(k), results[usize(k)])
+        else
+            // Nothing falls out of the operation, so nothing after it runs.
+            self.g.inst(at, OpUnreachable, [], [], [], 0, "", x.loc)
+            self.done = true
+
+    // An `if`, a `block`, or a `loop` that is not rotated: its regions written inside it.
+    structured(*self, i: InstId)
+        val x = self.f.inst_at(i)
+        val at = self.at
+        val args = self.values(self.f.args(i))
+        var ts: Buf[TypeId] = buf()
+        var results: Buf[ValueId] = buf()
+
+        for k in 0..<x.nresults
+            ts.push(self.f.type_of(x.result(k)))
+
+        val j = self.g.inst(at, x.op, args.view(), ts.view(), [], x.nregions, self.f.region_at(x.region(0)).label, x.loc)
+
+        for k in 0..<x.nregions
+            self.region(x.region(k), self.g.inst_at(j).region(k))
+
+        for k in 0..<x.nresults
+            results.push(self.g.inst_at(j).result(k))
+
+        self.after(i, at, results)
+    end structured
+
+    // `loop` operation `i`, rotated: the guard, then the loop where the guard does not leave.
+    rotated(*self, i: InstId)
+        val x = self.f.inst_at(i)
+        val r = x.region(0)
+        val at = self.at
+        val inits = self.values(self.f.args(i))
+        val label = self.f.region_at(r).label
+        var ts: Buf[TypeId] = buf()
+        var results: Buf[ValueId] = buf()
+
+        for k in 0..<x.nresults
+            ts.push(self.f.type_of(x.result(k)))
+
+        self.tests[r.ix()] = top_test(self.m, self.f, i, self.continues)
+
+        val (leaves, carried) = self.test(r, inits)
+
+        if self.never(leaves)
+            val j = self.g.inst(at, OpLoop, inits.view(), ts.view(), [], 1, label, x.loc)
+
+            self.region(r, self.g.inst_at(j).region(0))
+
+            for k in 0..<x.nresults
+                results.push(self.g.inst_at(j).result(k))
+        else
+            val w = self.g.inst(at, OpIf, [leaves], ts.view(), [], 2, "", x.loc)
+            val skip = self.g.block(self.g.inst_at(w).region(0), [], "")
+            val enter = self.g.block(self.g.inst_at(w).region(1), [], "")
+            var inner: Buf[ValueId] = buf()
+
+            self.g.inst(skip, OpYield, carried.view(), [], [], 0, "", x.loc)
+
+            val j = self.g.inst(enter, OpLoop, inits.view(), ts.view(), [], 1, label, x.loc)
+
+            self.region(r, self.g.inst_at(j).region(0))
+
+            for k in 0..<x.nresults
+                inner.push(self.g.inst_at(j).result(k))
+                results.push(self.g.inst_at(w).result(k))
+
+            self.g.inst(enter, OpYield, inner.view(), [], [], 0, "", x.loc)
+
+        self.after(i, at, results)
+    end rotated
+
+    // `continue` operation `i` of the rotated loop of region `r`: the test on the values it carries,
+    // leaving the loop where the test says so, and the `continue`.
+    latch(*self, i: InstId, r: RegionId)
+        val x = self.f.inst_at(i)
+        val next = self.values(self.f.args(i))
+        val (leaves, carried) = self.test(r, next)
+        val to = RegionId(self.regions[r.ix()])
+        val w = self.g.inst(self.at, OpIf, [leaves], [], [], 1, "", self.f.inst_at(InstId(self.tests[r.ix()])).loc)
+        val out = self.g.block(self.g.inst_at(w).region(0), [], "")
+
+        self.g.inst(out, OpBreak(to), carried.view(), [], [], 0, "", x.loc)
+        self.g.inst(self.at, OpContinue(to), next.view(), [], [], 0, "", x.loc)
+    end latch
+end Rotator
+
+// Function `k` of `pm`'s module with its top-tested loops rotated, or `None` when it has none.
+rotate_func(pm: &Manager, k: usize) -> Option[&Function]
+    val m = pm.m
+    val f = pm.func(k)
+
+    // A region-holding operation this pass does not know could hold a `continue` it cannot see.
+    for x in f.insts
+        if x.nregions != 0 && !is_structured(x.op) then return None
+
+    val flow = pm.flow(k)
+    val dom = pm.dom(k)
+    val continues = reached_continues(f, flow, dom)
+    var any = false
+
+    for i in 0..<f.insts.len()
+        if f.insts[i].op == OpLoop && dom.reached(flow.op_node[i]) && top_test(m, f, InstId(u32(i)), continues) != NONE then any = true
+
+    if !any then return None
+
+    val g = new_function(f.name, f.sig, f.linkage, m.sig_at(f.sig).params.view())
+
+    g.effects = f.effects
+    g.file = f.file
+
+    for l in 1..<f.locs.len()
+        val at = f.locs[l]
+
+        g.loc(at.file, at.line, at.col)
+
+    for s in f.slots
+        g.slot(s.name, s.size, s.align)
+
+    var reach: Buf[Buf[BlockId]] = buf()
+
+    for _ in 0..<f.regions.len()
+        reach.push(buf())
+
+    for n in dom.order
+        val node = flow.nodes[usize(n)]
+
+        if node.seg == 0 then reach[f.block_at(node.block).region.ix()].push(node.block)
+
+    var p = Rotator(m, f, g, flow, dom, continues, reach, buf_filled(f.values.len(), NONE), buf_filled(f.blocks.len(), NONE),
+        buf_filled(f.regions.len(), NONE), buf_filled(f.regions.len(), NONE), g.entry(), false)
+
+    p.region(f.body(), g.body())
+    Some(g)
+end rotate_func
+
+// Every function of `m` with its top-tested loops rotated, in place.
+rotate(m: &Module)
+    val pm = manager(m)
+
+    run_pass(pm, "rotate")
