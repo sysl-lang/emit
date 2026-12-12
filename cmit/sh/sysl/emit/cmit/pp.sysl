@@ -88,6 +88,9 @@ struct Pp
     // The paths of the files that said `#pragma once`.
     once: Buf[string]
     target: Target
+    // The index in `dirs` each file read through a search of them was found in, by its file index:
+    // where `#include_next` and `__has_include_next` go on from.
+    found_in: Map[usize, usize]
 
     active(self) -> bool = self.conds.is_empty() || self.conds[self.conds.len() - 1].active
 
@@ -107,7 +110,7 @@ end Pp
 // is where it was.
 preprocess(reader: *FileReader, path: string, dirs: Buf[string], predefined: string = "",
         target: Target = default_target()) -> Preprocessed
-    var p = Pp(sources(), full_report(), reader, dirs, map(), buf(), buf(), buf(), buf(), target)
+    var p = Pp(sources(), full_report(), reader, dirs, map(), buf(), buf(), buf(), buf(), target, map())
     val command_line = if predefined != "" then Some(p.sources.add(command_line_file, predefined)) else None
     val main = reader.read(path) match
         Some(text) -> Some(p.sources.add(path, text))
@@ -223,7 +226,8 @@ impl Pp
                 word match
                     "define" -> self.define(name, line)
                     "undef" -> self.undef(name, line)
-                    "include" -> self.include(name, line, fi)
+                    "include" -> self.include(name, line, fi, false)
+                    "include_next" -> self.include(name, line, fi, true)
                     "error" -> self.fail(name.span, s"#error${join_spelling(line, 1)}")
                     "pragma" ->
                         if line.len() >= 2 && line[1].is_ident("once") then
@@ -498,79 +502,102 @@ impl Pp
         file != built_in_file && file != command_line_file
     end reserved
 
-    include(*self, name: Token, line: Buf[Token], fi: usize)
+    // `#include` or, when `next`, `#include_next` (clang's and GCC's): the search for a `<…>` or
+    // `"…"` name goes on from the directory after the one the including file was found in. In a file
+    // no search found, `#include_next` is `#include`.
+    include(*self, name: Token, line: Buf[Token], fi: usize, next: bool)
         var rest: Buf[Token] = buf()
+        val word = if next then "#include_next" else "#include"
 
         for k in 1..<line.len()
             rest.push(line[k])
 
         if rest.is_empty() then
-            self.fail(name.span, "'#include' expects \"file\" or <file>")
+            self.fail(name.span, s"'${word}' expects \"file\" or <file>")
             return
 
         if rest[0].kind != Kind.Str && !rest[0].is_punct("<") then rest = self.expand(rest)
 
         if rest.is_empty() then
-            self.fail(name.span, "'#include' expects \"file\" or <file>")
+            self.fail(name.span, s"'${word}' expects \"file\" or <file>")
             return
 
-        val first = rest[0]
-        var path = ""
-        var quoted = false
-
-        if first.kind == Kind.Str && first.text.starts_with("\"") then
-            path = from_utf8_lossy(first.text.bytes[1..<first.text.bytes.len - 1])
-            quoted = true
-
-            if rest.len() > 1 then self.fail(rest[1].span, "extra tokens after '#include'")
-        elif first.is_punct("<") then
-            var b = str_builder()
-            var closed = false
-
-            for k in 1..<rest.len()
-                if rest[k].is_punct(">") then
-                    closed = true
-
-                    if k + 1 < rest.len() then self.fail(rest[k + 1].span, "extra tokens after '#include'")
-
-                    break
-
-                if k > 1 && rest[k].space then b.push(" ")
-
-                b.push(rest[k].text)
-
-            if !closed then
-                self.fail(first.span, "this '<' has no '>' to close the file name")
-                return
-
-            path = b.finish()
-        else
-            self.fail(first.span, "'#include' expects \"file\" or <file>")
-            return
+        val (path, quoted) = self.header_name(rest, word) match
+            Some(h) -> h
+            None -> return
 
         val at = name.span.to(rest[rest.len() - 1].span)
-        var tried: Buf[string] = buf()
 
-        if path.starts_with("/") then
-            tried.push(path)
-        else
-            if quoted then tried.push(normalize(path_join(parent(self.sources.name(fi)).unwrap_or(""), path)))
-
-            for d in self.dirs
-                tried.push(normalize(path_join(d, path)))
-
-        for k in 0..<tried.len()
-            self.reader.read(tried[k]) match
-                None -> ()
-                Some(text) ->
-                    self.enter(tried[k], text, at)
-                    return
-
-        self.fail(at, s"cannot find the include file '${path}'")
+        self.search(path, quoted, fi, next) match
+            Some((found, text, dir)) -> self.enter(found, text, at, dir)
+            None -> self.fail(at, s"cannot find the include file '${path}'")
     end include
 
-    // The file `path`, found, read inside the current one.
-    enter(*self, path: string, text: string, at: Span)
+    // The file name the tokens `rest` spell, `"…"` or `<…>`, and whether it is quoted; `None` after a
+    // diagnostic naming the directive `word`.
+    private header_name(*self, rest: Buf[Token], word: string) -> Option[(string, bool)]
+        val first = rest[0]
+
+        if first.kind == Kind.Str && first.text.starts_with("\"") then
+            if rest.len() > 1 then self.fail(rest[1].span, s"extra tokens after '${word}'")
+
+            return Some((from_utf8_lossy(first.text.bytes[1..<first.text.bytes.len - 1]), true))
+
+        if !first.is_punct("<") then
+            self.fail(first.span, s"'${word}' expects \"file\" or <file>")
+            return None
+
+        var b = str_builder()
+
+        for k in 1..<rest.len()
+            if rest[k].is_punct(">") then
+                if k + 1 < rest.len() then self.fail(rest[k + 1].span, s"extra tokens after '${word}'")
+
+                return Some((b.finish(), false))
+
+            if k > 1 && rest[k].space then b.push(" ")
+
+            b.push(rest[k].text)
+
+        self.fail(first.span, "this '<' has no '>' to close the file name")
+        None
+    end header_name
+
+    // The file `path` names, as included from file `fi`: an absolute path itself; a quoted one first
+    // beside `fi`; then each of `dirs` in turn — after the one `fi` was found in, when `next`. Its
+    // path, its text, and the index of the directory it was found in.
+    private search(*self, path: string, quoted: bool, fi: usize, next: bool) -> Option[(string, string, Option[usize])]
+        if path.starts_with("/") then
+            return self.reader.read(path) match
+                Some(text) -> Some((path, text, None))
+                None -> None
+
+        val from = if next then self.found_in.get(fi) else None
+
+        if quoted && from.is_none() then
+            val beside = normalize(path_join(parent(self.sources.name(fi)).unwrap_or(""), path))
+
+            self.reader.read(beside) match
+                Some(text) -> return Some((beside, text, None))
+                None -> ()
+
+        val first = from match
+            Some(d) -> d + 1
+            None -> 0
+
+        for k in first..<self.dirs.len()
+            val p = normalize(path_join(self.dirs[k], path))
+
+            self.reader.read(p) match
+                Some(text) -> return Some((p, text, Some(k)))
+                None -> ()
+
+        None
+    end search
+
+    // The file `path`, found in directory `dir` of `dirs` when a search found it, read inside the
+    // current one.
+    enter(*self, path: string, text: string, at: Span, dir: Option[usize])
         for k in 0..<self.once.len()
             if self.once[k] == path then return
 
@@ -594,7 +621,13 @@ impl Pp
             self.report.add(d)
             return
 
-        self.run_file(self.sources.add(path, text))
+        val fi = self.sources.add(path, text)
+
+        dir match
+            Some(d) -> self.found_in.put(fi, d)
+            None -> ()
+
+        self.run_file(fi)
     end enter
 
     // -- expansion ------------------------------------------------------------------------------
@@ -820,6 +853,31 @@ impl Pp
         while i < line.len()
             val t = line[i]
 
+            // `__has_include(name)` and `__has_include_next(name)` (C23 §6.10.1, clang's before it):
+            // 1 when the file is found as `#include` or `#include_next` would find it.
+            if t.is_ident("__has_include") || t.is_ident("__has_include_next") then
+                var close = i + 2
+
+                while close < line.len() && !line[close].is_punct(")")
+                    close += 1
+
+                if i + 1 >= line.len() || !line[i + 1].is_punct("(") || close >= line.len() || close == i + 2 then
+                    self.fail(t.span, s"'${t.text}' needs a file name in parentheses")
+                    return false
+
+                var inner: Buf[Token] = buf()
+
+                for k in i + 2..<close
+                    inner.push(line[k])
+
+                val yes = self.header_name(inner, t.text) match
+                    Some((path, quoted)) -> self.search(path, quoted, self.stack[self.stack.len() - 1], t.text == "__has_include_next").is_some()
+                    None -> return false
+
+                pre.push(Token(Kind.Number, if yes then "1" else "0", t.span, false, t.space, ""))
+                i = close + 1
+                continue
+
             if !t.is_ident("defined") then
                 pre.push(t)
                 i += 1
@@ -857,8 +915,9 @@ private val va_args = "__VA_ARGS__"
 // What the use of `__VA_ARGS__` anywhere else is told.
 private val va_args_misplaced = "'__VA_ARGS__' can appear only in the body of a variadic macro"
 
-// Whether `name` is one of the macros the preprocessor itself answers.
-is_builtin(name: string) -> bool = name == "__FILE__" || name == "__LINE__"
+// Whether `name` is one of the macros the preprocessor itself answers, `__has_include` and
+// `__has_include_next` among them, which `#ifdef` sees as defined (as clang has them).
+is_builtin(name: string) -> bool = name == "__FILE__" || name == "__LINE__" || name == "__has_include" || name == "__has_include_next"
 
 // Whether `name` is one of the predefined macros C99 §6.10.8 forbids a program to define or undefine.
 private is_standard_macro(name: string) -> bool =

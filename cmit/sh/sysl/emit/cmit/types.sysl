@@ -107,19 +107,33 @@ t_imaginary_of(k: FloatKind) -> CType = ctype(TImaginary(k))
 t_error() -> CType = ctype(TError)
 ptr_to(t: CType) -> CType = ctype(TPtr(t))
 
-// `t` with no qualifiers of its own.
+// `t` with no qualifiers of its own, `_Atomic` among them: what lvalue conversion leaves of an
+// object's type (§6.3.2.1p2).
 unqual(t: CType) -> CType = CType(t.kind, no_quals())
+
+// `t` without `const`, `volatile` and `restrict`, an atomic type staying atomic: the type a
+// declaration is compared at where §6.7.6.3p15 sets a parameter's qualifiers aside (D501).
+uncv(t: CType) -> CType = CType(t.kind, Quals(false, false, false, t.q.is_atomic))
 
 // `t` with `q` added to its own qualifiers.
 qualified(t: CType, q: Quals) -> CType =
-    CType(t.kind, Quals(t.q.is_const || q.is_const, t.q.is_volatile || q.is_volatile, t.q.is_restrict || q.is_restrict))
+    CType(t.kind, Quals(t.q.is_const || q.is_const, t.q.is_volatile || q.is_volatile, t.q.is_restrict || q.is_restrict,
+        t.q.is_atomic || q.is_atomic))
 
-// Whether every qualifier of `inner` is among `outer`'s.
+// `t` as its atomic type, `_Atomic t`.
+atomic_of(t: CType) -> CType = CType(t.kind, Quals(t.q.is_const, t.q.is_volatile, t.q.is_restrict, true))
+
+// Whether `t` is an atomic type.
+is_atomic(t: CType) -> bool = t.q.is_atomic
+
+// Whether every qualifier of `inner` is among `outer`'s. `_Atomic` is not weighed: a pointer to an
+// atomic type and one to its non-atomic version point to incompatible types (§6.2.5p27), which
+// `compatible_unqual` answers.
 quals_within(inner: Quals, outer: Quals) -> bool =
     (!inner.is_const || outer.is_const) && (!inner.is_volatile || outer.is_volatile) && (!inner.is_restrict || outer.is_restrict)
 
 same_quals(a: Quals, b: Quals) -> bool =
-    a.is_const == b.is_const && a.is_volatile == b.is_volatile && a.is_restrict == b.is_restrict
+    a.is_const == b.is_const && a.is_volatile == b.is_volatile && a.is_restrict == b.is_restrict && a.is_atomic == b.is_atomic
 
 is_void(t: CType) -> bool = t.kind is TVoid
 is_error(t: CType) -> bool = t.kind is TError
@@ -329,8 +343,39 @@ struct TypeTables
     end product
 
     // The size in bytes of a complete object type; `None` for `void`, a function, an incomplete type
-    // and a variable-length array type, whose size is known only when the program runs.
-    size_of(self, t: CType) -> Option[u64] = t.kind match
+    // and a variable-length array type, whose size is known only when the program runs. An atomic
+    // type's is `atomic_size`'s.
+    size_of(self, t: CType) -> Option[u64]
+        if !t.q.is_atomic then return self.plain_size_of(t)
+
+        self.plain_size_of(t) match
+            Some(n) -> Some(self.atomic_size(n))
+            None -> None
+    end size_of
+
+    // The size an atomic type whose non-atomic version has `n` bytes takes (`c17.md` § 3.2, D56):
+    // up to the target's widest lock-free object, the next power of two; above it, `n`.
+    atomic_size(self, n: u64) -> u64
+        if n > self.target.atomic_max then return n
+
+        var p: u64 = 1
+
+        while p < n
+            p *= 2
+
+        p
+    end atomic_size
+
+    // Whether an object of `t`, an atomic type of known size, is accessed by the target's lock-free
+    // operations: a power of two of bytes no wider than the widest (16 on Darwin arm64). Every other
+    // atomic object is reached through the platform's generic `__atomic_*` functions (D57, D502).
+    is_lock_free(self, t: CType) -> bool
+        val n = self.size_of(t).unwrap_or(0)
+
+        n >= 1 && n <= self.target.atomic_max && (n & (n - 1)) == 0
+    end is_lock_free
+
+    private plain_size_of(self, t: CType) -> Option[u64] = t.kind match
         TVoid -> None
         TInt(k) -> Some(self.target.size(k))
         TFloat(k) -> Some(self.target.float_size_of(k))
@@ -349,8 +394,19 @@ struct TypeTables
 
     // The alignment of the complete object type `t` (C11 §6.2.8), as the target has it: an array's is
     // its element's, a record's the strictest of its members', an enum's its compatible type's. A type
-    // with none — `void`, a function, an incomplete record — answers 1.
-    align_of(self, t: CType) -> u64 = t.kind match
+    // with none — `void`, a function, an incomplete record — answers 1. An atomic type no wider than
+    // the target's widest lock-free object is aligned to at least its padded size (D56).
+    align_of(self, t: CType) -> u64
+        val a = self.plain_align_of(t)
+
+        if !t.q.is_atomic then return a
+
+        val n = self.size_of(t).unwrap_or(0)
+
+        if n <= self.target.atomic_max && n > a then n else a
+    end align_of
+
+    private plain_align_of(self, t: CType) -> u64 = t.kind match
         TInt(k) -> self.target.align(k)
         TFloat(k) -> self.target.float_align_of(k)
         TComplex(k) -> self.target.float_align_of(k)
@@ -410,7 +466,7 @@ struct TypeTables
                     if v1 != v2 || pr1 != pr2 || p1.len() != p2.len() || !self.same_type(r1, r2) then return false
 
                     for i in 0..<p1.len()
-                        if !self.same_type(unqual(p1[i]), unqual(p2[i])) then return false
+                        if !self.same_type(uncv(p1[i]), uncv(p2[i])) then return false
 
                     true
                 _ -> false
@@ -423,8 +479,11 @@ struct TypeTables
             TError -> true
     end same_type
 
-    // The same with the outermost qualifiers ignored.
+    // The same with the outermost qualifiers ignored, but for `_Atomic`: an atomic type and its
+    // non-atomic version are different types (§6.2.5p27).
     compatible_unqual(self, a: CType, b: CType) -> bool
+        if a.q.is_atomic != b.q.is_atomic && !is_error(a) && !is_error(b) then return false
+
         a.kind match
             TError -> return true
             TVoid -> return is_void(b)
@@ -484,7 +543,7 @@ struct TypeTables
             if v1 != v2 || p1.len() != p2.len() then return false
 
             for i in 0..<p1.len()
-                if !self.compatible(unqual(p1[i]), unqual(p2[i])) then return false
+                if !self.compatible(uncv(p1[i]), uncv(p2[i])) then return false
 
             return true
 
@@ -497,7 +556,7 @@ struct TypeTables
         if (pr1 && v1) || (pr2 && v2) then return false
 
         for i in 0..<ps.len()
-            val p = unqual(ps[i])
+            val p = uncv(ps[i])
 
             if !self.compatible(p, self.arg_promoted(p)) then return false
 
@@ -614,6 +673,13 @@ struct TypeTables
     // `t` as a declaration of `inner`, which is a declarator already: `int (*inner)[3]`.
     show_around(self, t: CType, inner: string) -> string
         val q = quals_text(t.q)
+
+        // An atomic type is written as clang writes it, `_Atomic(int *)`, its other qualifiers before.
+        if t.q.is_atomic then
+            val head = s"_Atomic(${self.show(CType(t.kind, no_quals()))})"
+            val qhead = if q == "" then head else s"${q} ${head}"
+
+            return if inner == "" then qhead else s"${qhead} ${inner}"
 
         t.kind match
             TPtr(to) ->
