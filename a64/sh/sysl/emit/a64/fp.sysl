@@ -1,0 +1,190 @@
+module sh.sysl.emit.a64
+
+// What AArch64's scalar floating-point instructions compute, on the bits of an `s` or a `d` register
+// (`docs/aarch64.md § Selection`, D366): the MIR interpreter's arithmetic. A result that rounds is the
+// host's own `f32` or `f64` operation, which IEEE 754 fixes to the bit; what IEEE leaves open — which NaN
+// an operation answers — is written out here as the architecture defines it (`FPProcessNaNs`, with
+// `FPCR.DN` clear), so a run does not depend on the machine the interpreter runs on: a signalling NaN
+// operand wins over a quiet one, the first over the second, the answer is that operand made quiet, and an
+// invalid operation on numbers (∞ − ∞, 0 × ∞, the root of a negative) answers the default NaN, positive
+// with only the quiet bit set.
+
+private frac_bits(z: Fz) -> u32 = if z == FzS then 23 else 52
+
+private exp_ones(z: Fz) -> u64 = if z == FzS then 0xff else 0x7ff
+
+private sign_of(z: Fz) -> u64 = u64(1) << u64(fz_bits(z) - 1)
+
+private quiet_bit(z: Fz) -> u64 = u64(1) << u64(frac_bits(z) - 1)
+
+// The default NaN of format `z`: `0x7fc00000`, `0x7ff8000000000000`.
+fp_default_nan(z: Fz) -> u64 = (exp_ones(z) << u64(frac_bits(z))) | quiet_bit(z)
+
+// Whether the bits `a` are a NaN of format `z`, and whether a signalling one.
+fp_is_nan(z: Fz, a: u64) -> bool = ((a >> u64(frac_bits(z))) & exp_ones(z)) == exp_ones(z) && (a & ((u64(1) << u64(frac_bits(z))) - 1)) != 0
+
+fp_is_snan(z: Fz, a: u64) -> bool = fp_is_nan(z, a) && (a & quiet_bit(z)) == 0
+
+private single(a: u64) -> f32 = f32.from_bits(u32.wrap(a))
+
+// The value of the bits `a`, which are not a NaN: an `f64` holds every `f32` exactly, in the same order.
+private wide(z: Fz, a: u64) -> f64 = if z == FzS then f64(single(a)) else f64.from_bits(a)
+
+// The NaN two operands answer, if either is one (`FPProcessNaNs`).
+private nan_of(z: Fz, a: u64, b: u64) -> Option[u64]
+    if fp_is_snan(z, a) then return Some(a | quiet_bit(z))
+
+    if fp_is_snan(z, b) then return Some(b | quiet_bit(z))
+
+    if fp_is_nan(z, a) then return Some(a)
+
+    if fp_is_nan(z, b) then return Some(b)
+
+    None
+
+// `r`, or the default NaN when an operation on numbers gave a NaN.
+private valid(z: Fz, r: u64) -> u64 = if fp_is_nan(z, r) then fp_default_nan(z) else r
+
+// `fadd`, `fsub`, `fmul`, `fdiv`, `fmax`, `fmin`, `fmaxnm` or `fminnm` of `a` and `b`.
+fp_alu(k: FAlu, z: Fz, a0: u64, b0: u64) -> u64
+    val a = low(a0, fz_bits(z))
+    val b = low(b0, fz_bits(z))
+    val number = k == FaMaxNm || k == FaMinNm
+
+    // `fmaxnm` and `fminnm` read a quiet NaN beside a number as missing.
+    if number && fp_is_nan(z, a) && !fp_is_snan(z, a) && !fp_is_nan(z, b) then return b
+
+    if number && fp_is_nan(z, b) && !fp_is_snan(z, b) && !fp_is_nan(z, a) then return a
+
+    nan_of(z, a, b) match
+        Some(n) -> return n
+        None -> ()
+
+    if k == FaMax || k == FaMin || number
+        val least = k == FaMin || k == FaMinNm
+        val x = wide(z, a)
+        val y = wide(z, b)
+
+        if x < y then return if least then a else b
+
+        if y < x then return if least then b else a
+
+        // Equal: the two zeros differ, and −0 is the lesser.
+        return if least == ((a & sign_of(z)) != 0) then a else b
+
+    if z == FzS
+        val x = single(a)
+        val y = single(b)
+        val r = k match
+            FaAdd -> x + y
+            FaSub -> x - y
+            FaMul -> x * y
+            _ -> x / y
+
+        return valid(z, u64(r.bits()))
+
+    val x = f64.from_bits(a)
+    val y = f64.from_bits(b)
+    val r = k match
+        FaAdd -> x + y
+        FaSub -> x - y
+        FaMul -> x * y
+        _ -> x / y
+
+    valid(z, r.bits())
+end fp_alu
+
+// `fneg`, `fabs` (the sign bit alone, whatever the value) or `fsqrt` of `a`.
+fp_un(k: FUnK, z: Fz, a0: u64) -> u64
+    val a = low(a0, fz_bits(z))
+
+    k match
+        FnNeg -> a ^ sign_of(z)
+        FnAbs -> a & ~sign_of(z)
+        FnSqrt ->
+            if fp_is_nan(z, a) then return a | quiet_bit(z)
+
+            valid(z, if z == FzS then u64(single(a).sqrt().bits()) else f64.from_bits(a).sqrt().bits())
+
+// `fmadd`: a × b + c rounded once. The addend's NaN comes before the factors' (`FPProcessNaNs3`), and
+// a quiet NaN addend beside 0 × ∞ answers the default NaN.
+fp_madd(z: Fz, a0: u64, b0: u64, c0: u64) -> u64
+    val a = low(a0, fz_bits(z))
+    val b = low(b0, fz_bits(z))
+    val c = low(c0, fz_bits(z))
+
+    for x in [c, a, b]
+        if fp_is_snan(z, x) then return x | quiet_bit(z)
+
+    if fp_is_nan(z, c) && !fp_is_nan(z, a) && !fp_is_nan(z, b)
+        val mag = ~sign_of(z)
+        val inf = exp_ones(z) << u64(frac_bits(z))
+
+        if ((a & mag) == inf && (b & mag) == 0) || ((a & mag) == 0 && (b & mag) == inf) then return fp_default_nan(z)
+
+    for x in [c, a, b]
+        if fp_is_nan(z, x) then return x
+
+    valid(z, if z == FzS then u64(single(a).mul_add(single(b), single(c)).bits()) else f64.from_bits(a).mul_add(f64.from_bits(b), f64.from_bits(c)).bits())
+end fp_madd
+
+// The flags `fcmp a, b` sets: unordered `0011`, equal `0110`, less `1000`, greater `0010`.
+fp_cmp(z: Fz, a0: u64, b0: u64) -> u8
+    val a = low(a0, fz_bits(z))
+    val b = low(b0, fz_bits(z))
+
+    if fp_is_nan(z, a) || fp_is_nan(z, b) then return 3
+
+    val x = wide(z, a)
+    val y = wide(z, b)
+
+    if x == y then 6 else if x < y then 8 else 2
+
+// `fcvt` of `a` to format `to` from the other one. A NaN keeps its sign and the top of its payload and
+// is made quiet; a number is exact widening, and rounded once to nearest narrowing.
+fp_cvt(to: Fz, a0: u64) -> u64
+    if to == FzD
+        val a = low(a0, 32)
+
+        if fp_is_nan(FzS, a) then return ((a >> 31) << 63) | (u64(0x7ff) << 52) | ((a & 0x7fffff) << 29) | quiet_bit(FzD)
+
+        return f64(single(a)).bits()
+
+    if fp_is_nan(FzD, a0) then return ((a0 >> 63) << 31) | (u64(0xff) << 23) | ((a0 >> 29) & 0x7fffff) | quiet_bit(FzS)
+
+    u64(f32(f64.from_bits(a0)).bits())
+
+// `scvtf` or `ucvtf`: the low `sz` bits of `a`, as a signed or an unsigned integer, to format `z`,
+// rounded to nearest with ties to even.
+fp_itof(signed: bool, sz: Sz, z: Fz, a0: u64) -> u64
+    val a = low(a0, sz_bits(sz))
+
+    if signed
+        val x = as_signed(sext(a, sz_bits(sz)))
+
+        return if z == FzS then u64(f32(x).bits()) else f64(x).bits()
+
+    if z == FzS then u64(f32(a).bits()) else f64(a).bits()
+
+// `fcvtzs` or `fcvtzu`: `a` truncated toward zero into `sz` bits, saturating at the ends of the range,
+// 0 for a NaN — which is what the host's conversion of a float to an integer is.
+fp_ftoi(signed: bool, z: Fz, sz: Sz, a0: u64) -> u64
+    val a = low(a0, fz_bits(z))
+
+    if fp_is_nan(z, a) then return 0
+
+    val x = wide(z, a)
+
+    if sz == SzX then return if signed then u64.wrap(i64(x)) else u64(x)
+
+    if signed then u64(u32.wrap(i32(x))) else u64(u32(x))
+
+// The C library's `fmod` (`z` `d`) or `fmodf` (`s`): the truncated remainder, exact; the default NaN
+// where there is none.
+fp_fmod(z: Fz, a0: u64, b0: u64) -> u64
+    val a = low(a0, fz_bits(z))
+    val b = low(b0, fz_bits(z))
+
+    if fp_is_nan(z, a) || fp_is_nan(z, b) then return fp_default_nan(z)
+
+    valid(z, if z == FzS then u64(single(a).fmod(single(b)).bits()) else f64.from_bits(a).fmod(f64.from_bits(b)).bits())
