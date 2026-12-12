@@ -2930,8 +2930,24 @@ the driver keeps its own two-line `with_ext`, which follows clang.
 **Why:** path surgery is general machinery, and the library's answers are the file system's. Each
 moved edge has a test in `tests_pp.sysl`.
 
-## D198. The benchmark harness is a member of its own, measuring CPU time against clang -O0/-O1/-O2
-*2026-12-11 · `bench/`, `docs/bench.md` · Decided (Claude, 2026-12-11, D198)*
+## D198. cmit lowers an old-style definition as clang does: promoted parameters, `_Bool` by truncation, extra and missing arguments accepted
+*2026-12-11 · `cmit/lower_stmt.sysl`, `cmit/lower_expr.sysl` · Decided (Claude, 2026-12-11, D198)*
+
+**Decision:** an old-style definition's IR function takes each parameter as its promotion (the type
+the checker already gives the function); on entry each is converted to the declared type into its
+slot, an integer by `conv`, a `_Bool` by keeping the low bit (`trunc` to one bit), so `bo(2)` is
+false. A call whose callee's type lists parameters without a prototype converts each argument to that
+promotion as by assignment; arguments past the list are default-promoted. A call with a different
+argument count from the definition's is accepted with the checker's warning and lowered as written
+(C leaves it undefined, §6.5.2.2p6; clang does the same).
+**Alternatives:** *Convert a `_Bool` as §6.3.1.2 does (nonzero is 1)* — the C-conformant reading of
+"converted on entry", but it disagrees with every clang-built program the tests were captured from;
+a program relying on either is relying on undefined behaviour at the call's other side. *Refuse a
+count mismatch* — stricter than the compiler cmit is held against, and the checker already warns.
+**Why:** the oracle for cmit is clang's observable behaviour, and the test values come from it.
+
+## D199. The benchmark harness is a member of its own, measuring CPU time against clang -O0/-O1/-O2
+*2026-12-11 · `bench/`, `docs/bench.md` · Decided (Claude, 2026-12-11, D199)*
 
 **Decision:** a workspace member `bench/` (module `sh.sysl.emit.bench`, command `bench/emit-bench`)
 holds the C corpus (`bench/programs/`) and the harness. Each program is built five ways — cmit, cmit
@@ -2959,8 +2975,8 @@ so running it again would only measure noise.
 must be cheap to rerun, hard to fool (a wrong answer is a failure, not a fast row), and stable on a
 machine other work shares.
 
-## D199. A report is Markdown for people and JSON through `sysl.codec` for programs
-*2026-12-11 · `bench/report.sysl`, `bench/render.sysl` · Decided (Claude, 2026-12-11, D199)*
+## D200. A report is Markdown for people and JSON through `sysl.codec` for programs
+*2026-12-11 · `bench/report.sysl`, `bench/render.sysl` · Decided (Claude, 2026-12-11, D200)*
 
 **Decision:** the results are a `Report` value (`derives Codec`). Standard output gets Markdown: three
 tables (run time, `__text` bytes, compile time), a row a program plus a geometric-mean row over the
@@ -2973,8 +2989,8 @@ the file back (`from_json[Report]`), which is what a later comparison of two run
 **Why:** a derived codec is no code to maintain, round-trips exactly (tested), and every tool reads
 JSON. The geometric mean is the summary of ratios: an arithmetic mean lets one 11× outweigh ten 1×.
 
-## D200. A global of the zero section carries its size, never its bytes
-*2026-12-11 · `obj/assemble.sysl` · Decided (Claude, 2026-12-11, D200)*
+## D201. A global of the zero section carries its size, never its bytes
+*2026-12-11 · `obj/assemble.sysl` · Decided (Claude, 2026-12-11, D201)*
 
 **Decision:** `GlobalData` gains `size`; a writable global with no value and no pieces is zero
 without its bytes being made, and any global whose section is the zero section drops its bytes. Every

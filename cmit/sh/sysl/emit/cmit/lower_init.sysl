@@ -43,6 +43,15 @@ impl Lowerer
         init.kind match
             IExpr(e) -> self.init_expr(t, off, bf, e, out)
             IList(items) ->
+                // A string in braces initializes a character array whole (§6.7.9p14).
+                if is_array(t) && items.len() == 1 && items[0].designators.is_empty()
+                    items[0].init.kind match
+                        IExpr(e) ->
+                            if self.whole(t, e)
+                                self.init_expr(t, off, bf, e, out)
+                                return
+                        _ -> ()
+
                 if !self.is_aggregate(t)
                     // A scalar's braces: its first item initializes it (§6.7.8p11).
                     if !items.is_empty() then self.init_obj(t, off, bf, items[0].init, out)
@@ -94,6 +103,11 @@ impl Lowerer
     // `t`; the rest of them go on from it, and the items after it fill what follows the subobject they
     // name (p17): `{ .in.b = 1, 2 }` gives `in.c` the 2.
     fill_list(*self, t: CType, off: u64, items: Buf[InitItem], k: *usize, braced: bool, depth: usize, out: *Buf[Leaf])
+        self.fill_items(t, off, items, k, braced, depth, false, out)
+
+    // `fill_list`; `entered` says the first item's designator `depth` names a member found through an
+    // anonymous member, which `t` is, so it is followed even though the list is unbraced.
+    fill_items(*self, t: CType, off: u64, items: Buf[InitItem], k: *usize, braced: bool, depth: usize, entered: bool, out: *Buf[Leaf])
         var pos: u64 = 0
         var first = true
 
@@ -101,14 +115,20 @@ impl Lowerer
             val item = items[*k]
             val path = item.designators
             val done = if first then depth else 0
+            val follow = first && entered
 
             first = false
 
+            var through = false
+
             if done < path.len()
-                if done == 0 && !braced then return
+                if done == 0 && !braced && !follow then return
 
                 // A designator: where the walk goes on from.
-                pos = self.designate(t, path[done], item.init.span)
+                val (p, via) = self.designate(t, path[done])
+
+                pos = p
+                through = via
 
             val (sub, sub_off, sub_bf) = self.position(t, pos) match
                 Some(x) -> x
@@ -119,7 +139,11 @@ impl Lowerer
                     *k += 1
                     continue
 
-            if done + 1 < path.len()
+            if through
+                // The member is inside this anonymous member: the same designator goes on there, and
+                // the items after it fill what follows.
+                self.fill_items(sub, off + sub_off, items, k, false, done, true, out)
+            elif done + 1 < path.len()
                 // `.a.b = v` or `[1].x = v`: the rest of the path goes on inside the subobject.
                 self.fill_list(sub, off + sub_off, items, k, false, done + 1, out)
             elif self.is_aggregate(sub) && !(item.init.kind is IList(_)) && !self.whole(sub, expr_of(item.init))
@@ -134,22 +158,25 @@ impl Lowerer
             // An elided union takes one item; a braced one more only through designators, since the
             // checker refuses excess items.
             if self.is_union(t) && !braced then return
-    end fill_list
+    end fill_items
 
     // The position a designator names in `t`: an element's index, or a member's among `init_members`.
-    designate(*self, t: CType, d: Designator, at: Span) -> u64 = d match
-        At(index) -> u64.wrap(self.value_of(index).unwrap_or(0))
+    // A member found only through an anonymous member names that member's position, and `true`: the
+    // designator goes on inside it.
+    designate(*self, t: CType, d: Designator) -> (u64, bool) = d match
+        At(index) -> (u64.wrap(self.value_of(index).unwrap_or(0)), false)
         Field(name) -> t.kind match
             TRecord(id) ->
                 val ms = self.init_members(id)
 
                 for i in 0..<ms.len()
-                    if ms[i].name == name then return u64(i)
+                    if ms[i].name == name then return (u64(i), false)
 
-                // A member of an anonymous struct or union inside.
-                self.nyi(at, "a designator naming a member of an anonymous struct or union")
-                u64(ms.len())
-            _ -> 0
+                for i in 0..<ms.len()
+                    if self.tables.leads_to(ms[i], name) then return (u64(i), true)
+
+                (u64(ms.len()), false)
+            _ -> (0, false)
 
     // The subobject at position `pos` of `t`: its type, offset and bit-field; `None` past the end.
     position(self, t: CType, pos: u64) -> Option[(CType, u64, Option[BitField])] = t.kind match
@@ -340,6 +367,28 @@ impl Lowerer
         self.fill_global(g, s.ty, init, ir.LkInternal, self.object_align(s), s.ty.q.is_const)
     end define_static
 
+    // The internal global a compound literal with static storage is (§6.5.2.5p6), `lit`, `lit.1`, …,
+    // made on its first use and then the same.
+    literal_global(*self, e: Expr, init: Init) -> ir.GlobalId
+        val key = usize(e.span.start)
+
+        self.literals.get(key) match
+            Some(g) -> return g
+            None -> ()
+
+        val t = self.type_of(e)
+        val name = self.fresh_global_name("lit")
+        val align = self.align_of(t)
+        val g = if self.is_aggregate(t)
+            self.m.layout_global(name, self.layout_of(t, e.span), None, align, false, ir.LkInternal)
+        else
+            self.m.global(ir.scalar_global(name, self.mem_type(t, e.span), None, align, false, ir.LkInternal))
+
+        self.literals.put(key, g)
+        self.fill_global(g, t, Some(init), ir.LkInternal, align, t.q.is_const)
+        g
+    end literal_global
+
     // `stem`, or `stem.k` for the first `k` no global has.
     fresh_global_name(self, stem: string) -> string
         var name = stem
@@ -516,6 +565,7 @@ impl Lowerer
                     _ -> None
                 None -> None
         Unary(op, x) -> if op == "*" then self.address_const(x) else None
+        CompoundLit(_, init) -> Some((ir.SymGlobal(self.literal_global(e, init)), 0))
         Generic(_, _) -> self.lvalue_const(self.c.checker.selected(e))
         _ -> None
 

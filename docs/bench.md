@@ -1,7 +1,7 @@
 # The benchmark
 
 How far EMIT's code is from LLVM's, measured the same way every time, so that every optimiser change
-can be held to a number. The harness is the workspace member `bench/` (D198); its corpus is
+can be held to a number. The harness is the workspace member `bench/` (D199); its corpus is
 `bench/programs/`.
 
 ## Running it
@@ -97,7 +97,7 @@ failed link is collected, listed under `## FAILURES` and on standard error, and 
 ## Baseline — 2026-12-11
 
 Machine: Mac17,8, Apple M5 Pro (`sysctl hw.model`, `machdep.cpu.brand_string`). Defaults: 5 runs
-after 1 warm-up. EMIT at `dev` 1066057 plus D200. Other sessions' jobs were running at the time.
+after 1 warm-up. EMIT at `dev` 1066057 plus D201. Other sessions' jobs were running at the time.
 
 ### Run time (ms)
 
