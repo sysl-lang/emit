@@ -3944,3 +3944,204 @@ its trip count (D403). What the session hoists runs only when the body does. **W
 yet:** a branch per trip. The flattened latch is a conditional branch to the `break`'s edge block
 and a jump to the head; turning that into one conditional branch to the head is the back end's
 block layout (an edge block with no moves is skipped), which this step does not touch.
+
+## D401. Facts are three kinds, each with one reader: ranges, scoped truths, recurrences
+*2026-12-12 · `optimizer.md` § Facts · Decided (Claude, 2026-12-12, D401)*
+
+**Question:** § Facts lists known bits, ranges, "not poison", "not null", alignment and pointer
+bases, all scoped. Step (c) needs a counter's range and a recurrence. What is built, and in what
+shape, so the rest slots in?
+**Decision:** a session holds, by graph value:
+- a **range** — unsigned and signed bounds for integers of 64 bits or fewer, true wherever the value
+  is not poison — made with the value: a constant is itself, `ext` holds what the narrower type
+  holds, a union holds what both sides hold (the refinement equals the original wherever the
+  original is a value);
+- **scoped truths** — the build records, for each `if` and `br.if`, the condition's value in what
+  each side alone reaches. `holds(cc, x, y, at)` answers whether a comparison is known in a flow
+  node: by a truth on that comparison, its inverse, or either with the operands swapped (four
+  hash lookups, no new node), by folding two constants, or by the two ranges. This is D256's
+  "the range of `%i` narrows in that arm" kept symbolic: the bound is a value of the graph, not an
+  interval, which is what a loop's limit is;
+- a **recurrence** (D402).
+
+Not built, each sound to leave out because a missing fact only loses a rewrite: known bits,
+"not poison", "not null", alignment, a pointer's base and offset; `assume`; and **scoped unions**
+— a rewrite that used a scoped truth and is valid only below it. No rule of the table reads a fact
+yet: the facts' one reader is the loop phase, whose unions hold through the whole loop and need no
+scope. `and`, shifts and `select` have no range rule; the first rule that wants one adds it.
+**Alternatives:** *A lattice per value with a transfer function per operation* (LLVM's
+`ConstantRange`/`KnownBits`, Cranelift's none) — the whole of it is the right end state, and this
+is its first rows; building rows nothing reads would be untested design. *Intervals narrowed per
+scope* (LLVM's LVI) — an interval cannot say `%i < %n`, which is the fact every loop has.
+**Why:** each fact kind is general (by value, made at creation or by the build walk, queried by
+flow node) and none is a side table of the loop phase, so known bits and the scoped rewrites join
+by adding a field and a rule, not by redesign.
+
+## D402. A recurrence is `{a, +, b}` in wrapping arithmetic, with "does not wrap" as two flags
+*2026-12-12 · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-12, D402)*
+
+**Question:** what exactly does "in loop L this value is `{a, +, b}`" say, given poison and the
+modes, and what carries it?
+**Decision:** on the n-th arrival at L's head since L was entered (n from 0), **wherever the value
+is not poison it is `a + n·b` modulo 2^width**, `a` and `b` being values that nothing defined in L
+feeds. `nsw` adds: where it is not poison on arrival n, `a + m·b` did not wrap as signed numbers
+for any m ≤ n; `nuw` the same unsigned. A value's recurrence is in the innermost loop one of its
+operands has one in; the other operand must be invariant there.
+- **Found** for a head parameter (a `loop` region's or a plain block's, with one way in) whose
+  every way round carries one graph value that is the parameter `add`/`sub` an invariant, or a
+  pointer `ptr.add` an invariant of its width. `nsw`/`nuw` come from the step's mode (`poison.s`,
+  `trap.s`, `.u`, `.su`): a step that wrapped made poison or trapped. `sub` of a constant keeps
+  `nsw` unless the constant is the least number, and never `nuw`.
+- **From a range**, for a constant step whose mode says nothing: every way round is dominated by
+  a truth that bounds the parameter (`%i < limit` and a step of 1, or a constant limit far enough
+  from the type's end), or bounds what goes round *and* holds of the first value at the loop's
+  entry — the induction a rotated loop's guard and latch give (D400).
+- **Carried** by `add`, `sub`, `mul` by an invariant, `shl` by a constant, `ext`, `trunc` and
+  `ptr.add`, their `a` and `b` built as ordinary nodes in `wrap` modes (non-`inbounds` for
+  pointers), so the ordinary rules fold them. `ext.s` needs `nsw` and `ext.u` needs `nuw`: that is
+  the whole of "the index's extension disappears". An offset narrower than a pointer is
+  sign-extended by `ptr.add`, so it needs `nsw` too. Flags survive `add`/`sub`/`mul` in a checking
+  mode where the first value is known to fit, because a recurrence is linear and so lies between
+  its first value and its value on arrival n.
+- `nsw` from a constant start and step that are not negative implies `nuw`.
+**Alternatives:** *Recurrences in the step's own mode* (`{a, +, b}<nsw>` meaning the additions are
+`poison.s`) — then the added parameter is poison where the original was merely unused, and the
+union is not a refinement. *LLVM's SCEV with `<nsw>`/`<nuw>` on add recurrences* — the same
+information, in a second expression language with its own simplifier and a flag semantics that
+took years to pin down (flags on an AddRec are about the recurrence, flags on the IR instruction
+about one execution); here the statement is one sentence about arrivals and is checked by
+stepping the parameter in the interpreter (D405). *No `trunc`* — the page left it out; it is a ring
+homomorphism like the others and costs four lines.
+**Why:** wrapping arithmetic makes every carried recurrence true by algebra alone (the operations
+are homomorphisms modulo 2^n and poison only removes obligations), so only the two extensions and
+the narrow offset need an argument, and the modes supply it. **Not built:** a recurrence whose
+step is computed inside the loop from invariants (it is hoisted only when written); an unsigned
+count *down* (it wraps as an unsigned sum at every step, and needs a third flag); products of two
+recurrences and anything of higher degree.
+
+## D403. A trip count is the arrival an exit leaves on, as a value with a bound
+*2026-12-12 · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-12, D403)*
+
+**Question:** which exits get a trip count, and in what form?
+**Decision:** an **exit** is a structured `if` in the loop (and in no loop inside it) with one side
+outside the loop, on a comparison of a recurrence that steps by 1 or -1 with an invariant limit.
+Its **trip count** is the arrival n on which it leaves, as a graph value of the counter's type,
+with a constant upper bound:
+- left when the counter is no longer below the limit, step 1: `limit - start`, provided the first
+  value is at most the limit at the loop's entry — known directly, or because the value one step
+  back was strictly below it (the guard). The bound is the distance between the two ranges.
+- the mirror for a count down by -1;
+- left on equality: the distance modulo the width, with no proviso;
+- "at most"/"at least" a constant is the strict form against its neighbour.
+
+Any other test has none: a step that is not ±1, a loose test against a value (its trip count
+overflows when the limit is the type's end), a `br.if` of a plain-block loop.
+**Alternatives:** *A backedge-taken count for the whole loop* (SCEV) — a loop with two exits has
+two counts and neither is the loop's; an exit's own count is what moving that exit's test needs.
+*Counts for any constant step* — `(limit - start + step - 1) / step` is right only where the
+counter does not wrap first, and the test cannot become an equality without proving it lands
+exactly; the candidates are common in neither corpus.
+**Why:** this is the form the one consumer needs: "on arrival n, and on none before" lets the test
+be rewritten as an equality on any other recurrence (D404), and the bound says when that
+recurrence cannot come round to the same value early.
+
+## D404. The choice is per loop, greedy, over recurrences as candidates; only the chosen become parameters
+*2026-12-12 · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-12, D404)*
+
+**Question:** the page adds a parameter and a union for every recurrence used in a loop and lets
+extraction price them, with a per-loop search for the set. How is that built so that a counter can
+die, without growing the graph by every candidate?
+**Decision:** the **recurrence fact is the alternative**; a parameter exists only for a candidate
+the choice takes. After a first extraction, for each loop from the innermost out:
+- **cost** of the loop = one for each needed node that changes in it and sits in no inner loop,
+  plus one for each added parameter's step, plus one for a moved test. An address the target
+  forms for nothing costs nothing: `ptr.add` used only as the address of loads and stores, with a
+  constant offset (`displaced`), a value (`indexed`), or a value shifted by the size read
+  (`scaled`, the shift free too when every user is such an address). The three flags are `Costs`,
+  handed to the session by the target's pipeline; AArch64 sets all three, `opt`'s default is none.
+  A head parameter with a recurrence costs its step only while something else reads it.
+- **candidates** = the loop's needed nodes with a recurrence in it (at most 24).
+- **search** = greedy: try each candidate alone and with each exit's test moved to it (and a test
+  moved to a parameter already taken); take the cheapest strictly cheaper reading; repeat, to at
+  most four parameters and one moved test.
+- **made**: a leaf for the parameter, its step `leaf + b` as a node, a union of the node with the
+  leaf by `recurrence`, and the node picked as the leaf by every user (an override extraction
+  reads, since users made before the phase hold the node itself and not a union). A moved test is
+  `cmp.eq` (or `ne`) of the parameter with `a + trips·b`, unioned with the old condition by `exit`.
+  It is made only where the step times the trip count's bound is less than the parameter's whole
+  range, so it meets that value on no earlier arrival.
+- **after the last extraction**, what a recurrence parameter starts as and what goes round are
+  uses of the skeleton only if something else reaches the parameter; otherwise the parameter, its
+  start and its step are not written (D406).
+
+The unit-cost extractor of D344 is unchanged; the address forms enter only this choice.
+**Alternatives:** *The page's form: add every alternative, let extraction pick* — per-value
+extraction prices a parameter at zero (a leaf) or at its step, and in neither case sees that a
+counter dies only when its last use moves; and it adds two values and two start/step nodes per
+candidate to every session. *Exhaustive search over subsets* (LLVM's LSR solves a formula-cover
+problem with pruning heuristics and a 65535-combination cutoff) — optimal sets for a handful of
+candidates differ from greedy ones rarely, and greedy is linear in candidates per round. *Charge
+register pressure* — a strict improvement of at least one operation per trip is the charge; a
+parameter that only ties is not taken.
+**Why:** the search is costed by one function that counts the nodes extraction would write, with
+the target's address forms, so "scaled index or pointer bump" is decided by the same numbers on
+every target and nothing guesses (LSR asks `TargetTransformInfo` for an addressing-mode opinion
+and the expander then emits code no cost model saw). **Spec change:** `optimizer.md` § (c) said
+the phase unions a parameter for every used recurrence; it now says the choice comes first.
+
+## D405. A loop union's soundness is an induction over arrivals; it is audited by re-derivation and sampled by stepping
+*2026-12-12 · `optimizer.md` § Correctness · Decided (Claude, 2026-12-12, D405)*
+
+**Question:** the 88 rules are refinements of one node by another over the same leaves, proved
+exhaustively and by the solver. A recurrence union joins a node to a *new leaf*, and an exit union
+joins a test to a different test that agrees only on the arrivals the loop reaches. Neither fits
+the provers. What holds them?
+**Decision:**
+- **The argument (recurrence union).** By D402 the node is `a + n·b` on arrival n wherever it is
+  not poison. The parameter starts as `a` and each way round carries `parameter + b` in `wrap`
+  mode (or non-`inbounds` `ptr.add`), so it is `a + n·b` on arrival n, by induction on n, always.
+  So it refines the node at every point of the loop, on every arrival. Every propagation rule of
+  D402 is a homomorphism modulo 2^n except the two extensions and the narrow offset, which use
+  the flags.
+- **The argument (exit union).** By D403 the old test leaves on arrival n = trips and on none
+  before; the new one compares a recurrence with its value on that arrival, and by the bound of
+  D404 takes that value on no earlier arrival. Arrivals after it do not happen. So on every
+  arrival reached the two agree wherever the old one is not poison — and where it is poison the
+  old program's branch was undefined.
+- **The audit**, in every checked compile beside D349's: a union by `recurrence` must join a node
+  to a parameter whose start and step are exactly what `derived` gives the node again; a union by
+  `exit` must join the test to exactly what `exit_test` gives the recorded exit again. A graph
+  that fails is refused with the same internal-error wording as a rule union.
+- **The samples**, in the tests beside D349's class consistency: each loop parameter with a
+  recurrence — the function's own and the added ones — is sampled as what it starts as, stepped
+  by its own operation `k mod 4` times through the interpreter's `eval_int`, pointers as their
+  addresses. An added parameter is then compared with the node it stands for on that arrival, so
+  each propagation rule is run against the interpreter on values, poison included. Exit unions
+  are not sampled (a sample knows nothing of which arrivals are reached); they are held by the
+  audit and by the corpus, which runs every cmit test in the interpreter at `-O1`.
+**Alternatives:** *Encode the induction for the solver* — a recurrence over an unbounded n is not
+QF_BV; bounded unrollings prove the samples' cases again. *Translation validation of the whole
+loop* (Alive2-style, with loop unrolling) — the right tool for the exit union and noted for the
+fuzzer step; nothing short of it checks "agrees on reached arrivals" directly.
+**Why:** the recurrence union gets a real semantic check on values through the one definition of
+the operations (D340), which is what would catch a wrong propagation rule; the exit union's proof
+obligations are three sentences and are recorded here.
+
+## D406. A head parameter nothing reads is not written; the session drops it with its start and step
+*2026-12-12 · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-12, D406)*
+
+**Question:** the page says the original counter dies when every use moves. A parameter is
+skeleton, and D257 keeps skeleton changes out of the session. Who removes it?
+**Decision:** the session, at elaboration, for head parameters **with a recurrence** only: the
+parameter, the value each way in carries for it, and nothing else. Its uses by the edges into the
+head are held apart as *carried* uses; after the last extraction they become real uses only if
+some other use reaches the parameter. A parameter whose step is a `trap`-mode operation is read
+by that operation and stays.
+**Alternatives:** *A skeleton pass after the session* (dead-parameter elimination) — it needs a
+second session to remove the now-dead step, or a second DCE. *Any dead parameter* — one with no
+recurrence may be carried by an operation with an effect; its liveness is a dataflow problem over
+the skeleton that `sccp`/`simplify-cfg` will own.
+**Why:** dropping an argument list entry changes no control flow, and the session already decides
+which nodes are written by reachability from uses; a carried use is the one kind of use that
+should not count on its own. It is what makes the choice of D404 pay: the counter's step and the
+old comparison go.

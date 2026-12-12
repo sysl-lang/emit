@@ -1,0 +1,645 @@
+module sh.sysl.emit.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{replace_all}
+import sh.sysl.emit.ir.*
+
+// The loop phase's choice (`recur.sysl`, D404–D406): which recurrences become parameters, where the
+// exit's test moves, which parameters are no longer written, and that the run is the run it was.
+
+private val PAGE = raw"""
+    emit 1
+
+    func @main(%p: ptr, %n: i64) -> i64 {
+        %r = loop 'l (%i = i64 0, %acc = i64 0) -> i64 {
+            %done = cmp.uge %i, %n
+            if %done {
+                break 'l %acc
+            }
+            %off = mul.wrap %i, i64 8
+            %q = ptr.add.inbounds %p, %off
+            %x = load i64, %q, align 8
+            %acc2 = add.trap.s %acc, %x
+            %i2 = add.wrap %i, i64 1
+            continue 'l %i2, %acc2
+        }
+        ret %r
+    }
+    """
+
+private val SUM32 = raw"""
+    emit 1
+
+    func @main(%p: ptr, %n: i32) -> i32 {
+        %r = loop 'l (%i = i32 0, %acc = i32 0) -> i32 {
+            %done = cmp.sge %i, %n
+            if %done {
+                break 'l %acc
+            }
+            %w = ext.s i64, %i
+            %off = shl.mod %w, i64 2
+            %q = ptr.add.inbounds %p, %off
+            %x = load i32, %q, align 4
+            %acc2 = add.wrap %acc, %x
+            %i2 = add.poison.s %i, i32 1
+            continue 'l %i2, %acc2
+        }
+        ret %r
+    }
+    """
+
+private val DEAD = "emit 1\n\nfunc @main(%n: i32) -> i32 {\n    %r = loop 'l (%i = i32 0, %k = i32 5, %z = i32 1) -> i32 {\n        %c = cmp.eq %i, %n\n        if %c {\n            break 'l %z\n        }\n        %i2 = add.wrap %i, i32 1\n        %k2 = add.wrap %k, i32 3\n        %z2 = mul.wrap %z, i32 3\n        continue 'l %i2, %k2, %z2\n    }\n    ret %r\n}\n"
+
+private val AFTER = "emit 1\n\nfunc @main(%n: i32, %p: ptr) -> i64 {\n    br ^head(i32 0)\n^head(%i: i32):\n    %w = ext.s i64, %i\n    %x = mul.wrap %w, i64 12\n    %q = ptr.add %p, %x\n    %c = cmp.slt %i, %n\n    br.if %c, ^body, ^out\n^body:\n    store i32 7, %q, align 4\n    %j = add.poison.s %i, i32 1\n    br ^head(%j)\n^out:\n    %y = add.wrap %x, i64 1\n    ret %y\n}\n"
+
+private val GRID = "emit 1\n\nfunc @main(%n: i32, %a: ptr, %b: ptr) -> i32 {\n    %t = loop 'rows (%i = i32 0, %s = i32 0) -> i32 {\n        %ci = cmp.sge %i, i32 8\n        if %ci {\n            break 'rows %s\n        }\n        %s3 = loop 'cols (%k = i32 0, %s1 = %s) -> i32 {\n            %ck = cmp.sge %k, i32 8\n            if %ck {\n                break 'cols %s1\n            }\n            %wi = ext.s i64, %i\n            %wk = ext.s i64, %k\n            %row = mul.poison.s %wi, i64 32\n            %pa = ptr.add.inbounds %a, %row\n            %col = shl.mod %wk, i64 2\n            %qa = ptr.add.inbounds %pa, %col\n            %x = load i32, %qa, align 4\n            %rowb = mul.poison.s %wk, i64 32\n            %pb = ptr.add.inbounds %b, %rowb\n            %colb = shl.mod %wi, i64 2\n            %qb = ptr.add.inbounds %pb, %colb\n            %y = load i32, %qb, align 4\n            %xy = mul.wrap %x, %y\n            %s2 = add.wrap %s1, %xy\n            %k2 = add.poison.s %k, i32 1\n            continue 'cols %k2, %s2\n        }\n        %i2 = add.poison.s %i, i32 1\n        continue 'rows %i2, %s3\n    }\n    ret %t\n}\n"
+
+private five(n: u32) -> string
+    var body = ""
+    var params = ""
+
+    for k in 0..<n
+        params = params + s", %p${k}: ptr"
+        body = body + s"        %o${k} = mul.wrap %i, i64 ${8 * (k + 1)}\n        %q${k} = ptr.add %p${k}, %o${k}\n        store i64 0, %q${k}, align 8\n"
+
+    s"emit 1\n\nfunc @main(%n: i64${params}) -> i64 {\n    %r = loop 'l (%i = i64 0) -> i64 {\n        %c = cmp.eq %i, %n\n        if %c {\n            break 'l %i\n        }\n${body}        %i2 = add.wrap %i, i64 1\n        continue 'l %i2\n    }\n    ret %r\n}\n"
+
+// What the phase chose for the last function of `text`, rotated first: how many parameters it added,
+// how many tests it moved, and how many parameters are no longer written.
+private chosen(text: string) -> string
+    val m = parsed(text)
+
+    rotate(m)
+
+    val s = session_of(m)
+    var gone = 0
+
+    for g in s.x.gone
+        if g then gone += 1
+
+    s"${s.x.ivs.len()} added, ${s.x.moved.len()} moved, ${gone} gone"
+
+// -- the page's example ------------------------------------------------------------------------------
+
+// `optimizer.md § (c)`: with no address form for nothing, the load's address becomes a parameter
+// stepped by 8, and the scaled index is no longer computed. The counter stays for the test.
+@test
+loops_the_pointer_bump_is_chosen_where_an_address_costs_an_operation()
+    assert_eq(rewritten(PAGE), raw"""
+        emit 1
+
+        func @main(%p: ptr, %n: i64) -> i64 {
+            %r = loop 'l (%i = i64 0, %acc = i64 0, %0 = %p) -> i64 {
+                %done = cmp.uge %i, %n
+                if %done {
+                    break 'l %acc
+                }
+                %x = load i64, %0, align 8
+                %acc2 = add.trap.s %acc, %x
+                %i2 = add.wrap %i, i64 1
+                %1 = ptr.add %0, i64 8
+                continue 'l %i2, %acc2, %1
+            }
+            ret %r
+        }
+        """)
+    assert_eq(rewritten_for(PAGE, unit_costs()), rewritten(PAGE))
+
+// On a target that forms base-plus-scaled-index for nothing the index stays and nothing is added.
+@test
+loops_the_scaled_index_is_kept_where_the_target_forms_it_for_nothing()
+    val kept = raw"""
+        emit 1
+
+        func @main(%p: ptr, %n: i64) -> i64 {
+            %r = loop 'l (%i = i64 0, %acc = i64 0) -> i64 {
+                %done = cmp.uge %i, %n
+                if %done {
+                    break 'l %acc
+                }
+                %off = shl.mod %i, i64 3
+                %q = ptr.add.inbounds %p, %off
+                %x = load i64, %q, align 8
+                %acc2 = add.trap.s %acc, %x
+                %i2 = add.wrap %i, i64 1
+                continue 'l %i2, %acc2
+            }
+            ret %r
+        }
+        """
+
+    assert_eq(rewritten_for(PAGE, Costs(true, true, true)), kept)
+    // The scaled form alone is enough, and so is base-plus-value: the shift then costs what the
+    // parameter's step would.
+    assert_eq(rewritten_for(PAGE, Costs(false, false, true)), kept)
+    assert_eq(rewritten_for(PAGE, Costs(false, true, false)), kept)
+    // Base-plus-constant alone does not form this address.
+    assert_eq(rewritten_for(PAGE, Costs(true, false, false)), rewritten(PAGE))
+
+// A shift that is not the size of what is read is not the scaled form: reading 4 bytes at 8 times the
+// index costs the shift, and with base-plus-value for nothing the choice is a tie, which keeps what
+// is there; with the scaled form only, the address costs an operation and the parameter wins.
+@test
+loops_a_shift_that_is_not_the_size_read_is_not_the_scaled_form()
+    val wide = replace_all(replace_all(PAGE, "load i64, %q, align 8", "load i32, %q, align 4"), "add.trap.s %acc, %x", "add.wrap %acc, %n")
+
+    assert(rewritten_for(wide, Costs(false, false, true)).contains("ptr.add %0, i64 8"))
+    assert(!rewritten_for(wide, Costs(false, true, true)).contains("ptr.add %0, i64 8"))
+
+@test
+loops_unit_costs_form_no_address_for_nothing()
+    assert(!unit_costs().displaced)
+    assert(!unit_costs().indexed)
+    assert(!unit_costs().scaled)
+    assert_eq(CHOICE_ADDED, 4)
+    assert_eq(CHOICE_CANDIDATES, 24)
+
+// -- the test moves, and the counter goes ------------------------------------------------------------
+
+// A C `int` index: `ext.s` of a counter that does not wrap is a recurrence, so the address is one, and
+// rotated the loop has a trip count. The address becomes the parameter, the test compares it with
+// the address of the last trip — computed once, where the guard has passed — and the counter, which
+// nothing reads any more, is not written.
+@test
+loops_the_test_moves_to_the_new_parameter_and_the_counter_is_gone()
+    assert_eq(looped(SUM32), raw"""
+        emit 1
+
+        func @main(%p: ptr, %n: i32) -> i32 {
+            %0 = cmp.sge i32 0, %n
+            %r = if %0 -> i32 {
+                yield i32 0
+            } else {
+                %1 = sub.wrap %n, i32 1
+                %2 = ext.u i64, %1
+                %3 = shl.mod %2, i64 2
+                %4 = ptr.add %p, %3
+                %5 = loop 'l (%acc = i32 0, %6 = %p) -> i32 {
+                    %x = load i32, %6, align 4
+                    %acc2 = add.wrap %x, %acc
+                    %7 = cmp.eq %4, %6
+                    if %7 {
+                        break 'l %acc2
+                    }
+                    %8 = ptr.add %6, i64 4
+                    continue 'l %acc2, %8
+                }
+                yield %5
+            }
+            ret %r
+        }
+        """)
+    assert_eq(chosen(SUM32), "1 added, 1 moved, 1 gone")
+
+// A counter stepped by `add.wrap` whose test bounds it has the same range fact, and the same result.
+@test
+loops_a_wrapping_counter_with_a_range_loses_its_extension()
+    val wrapping = replace_all(SUM32, "add.poison.s %i", "add.wrap %i")
+
+    assert_eq(looped(wrapping), looped(SUM32))
+    assert(!looped(wrapping).contains("ext.s"))
+
+// Without one — a test for equality bounds nothing — `ext.s` of the counter is no recurrence: the
+// extension stays in the loop, and nothing is added.
+@test
+loops_a_wrapping_counter_with_no_range_keeps_its_extension()
+    val unbounded = replace_all(replace_all(SUM32, "add.poison.s %i", "add.wrap %i"), "cmp.sge", "cmp.eq")
+
+    assert_eq(looped(unbounded), raw"""
+        emit 1
+
+        func @main(%p: ptr, %n: i32) -> i32 {
+            %0 = cmp.eq %n, i32 0
+            %r = if %0 -> i32 {
+                yield i32 0
+            } else {
+                %1 = loop 'l (%i = i32 0, %acc = i32 0) -> i32 {
+                    %w = ext.s i64, %i
+                    %off = shl.mod %w, i64 2
+                    %q = ptr.add.inbounds %p, %off
+                    %x = load i32, %q, align 4
+                    %acc2 = add.wrap %x, %acc
+                    %i2 = add.wrap %i, i32 1
+                    %2 = cmp.eq %n, %i2
+                    if %2 {
+                        break 'l %acc2
+                    }
+                    continue 'l %i2, %acc2
+                }
+                yield %1
+            }
+            ret %r
+        }
+        """)
+    assert_eq(chosen(unbounded), "0 added, 0 moved, 0 gone")
+
+// A 64-bit counter against a limit that is a value may run 2^64 - 1 trips, and a pointer stepped by 8
+// comes round to one address every 2^61: the test stays on the counter.
+@test
+loops_the_test_stays_where_the_new_parameter_could_come_round()
+    assert_eq(chosen(PAGE), "1 added, 0 moved, 0 gone")
+    // The same loop over an `i32` limit extended to 64 bits runs at most 2^32 - 1 trips: it moves.
+    assert_eq(chosen(replace_all(replace_all(PAGE, "%n: i64", "%n32: i32"), "    %r = loop", "    %n = ext.u i64, %n32\n    %r = loop")), "1 added, 1 moved, 1 gone")
+
+// A parameter that only steps itself is not written, whether or not the phase added anything.
+@test
+loops_a_parameter_nothing_reads_is_not_written()
+    assert_eq(rewritten(DEAD), "emit 1\n\nfunc @main(%n: i32) -> i32 {\n    %r = loop 'l (%i = i32 0, %z = i32 1) -> i32 {\n        %c = cmp.eq %i, %n\n        if %c {\n            break 'l %z\n        }\n        %i2 = add.wrap %i, i32 1\n        %z2 = mul.wrap %z, i32 3\n        continue 'l %i2, %z2\n    }\n    ret %r\n}\n")
+    // One the skeleton reads — its step traps — stays.
+    assert(rewritten(replace_all(DEAD, "%k2 = add.wrap %k, i32 3", "%k2 = add.trap.s %k, i32 3")).contains("%k = i32 5"))
+
+// -- shapes ------------------------------------------------------------------------------------------
+
+// A cycle of plain blocks gains a parameter the same way: each branch to the head carries what it
+// starts as or steps to. A value of the counter that is read only after the loop is computed there.
+@test
+loops_a_loop_of_plain_blocks_and_a_value_read_after_it()
+    assert_eq(rewritten(AFTER), "emit 1\n\nfunc @main(%n: i32, %p: ptr) -> i64 {\n    br ^head(i32 0, %p)\n^head(%i: i32, %0: ptr):\n    %c = cmp.slt %i, %n\n    br.if %c, ^body, ^out\n^body:\n    store i32 7, %0, align 4\n    %j = add.poison.s %i, i32 1\n    %1 = ptr.add %0, i64 12\n    br ^head(%j, %1)\n^out:\n    %w = ext.s i64, %i\n    %x = mul.wrap %w, i64 12\n    %y = add.wrap %x, i64 1\n    ret %y\n}\n")
+
+// Loops inside loops: the inner loop's two addresses become its parameters and its test moves to one;
+// the outer loop carries the row's address and a 64-bit counter its own test moved to; both `i32`
+// counters are gone.
+@test
+loops_nested_loops_are_each_chosen_for()
+    assert_eq(looped(GRID), raw"""
+        emit 1
+
+        func @main(%n: i32, %a: ptr, %b: ptr) -> i32 {
+            %t = loop 'rows (%s = i32 0, %0 = i64 0, %1 = %a) -> i32 {
+                %colb = shl.mod %0, i64 2
+                %2 = ptr.add %b, %colb
+                %3 = ptr.add %1, i64 28
+                %s3 = loop 'cols (%s1 = %s, %4 = %2, %5 = %1) -> i32 {
+                    %x = load i32, %5, align 4
+                    %y = load i32, %4, align 4
+                    %xy = mul.wrap %x, %y
+                    %s2 = add.wrap %xy, %s1
+                    %6 = cmp.eq %3, %5
+                    if %6 {
+                        break 'cols %s2
+                    }
+                    %7 = ptr.add %4, i64 32
+                    %8 = ptr.add %5, i64 4
+                    continue 'cols %s2, %7, %8
+                }
+                %9 = cmp.eq %0, i64 7
+                if %9 {
+                    break 'rows %s3
+                }
+                %10 = add.wrap %0, i64 1
+                %11 = ptr.add %1, i64 32
+                continue 'rows %s3, %10, %11
+            }
+            ret %t
+        }
+        """)
+
+// At most `CHOICE_ADDED` parameters are added to one loop: of five addresses, four.
+@test
+loops_the_parameters_added_to_one_loop_are_bounded()
+    val got = rewritten(five(5))
+
+    assert(got.contains("loop 'l (%i = i64 0, %0 = %p4, %1 = %p3, %2 = %p2, %3 = %p1) -> i64"))
+    assert(got.contains("%q0 = ptr.add %p0, %o0"))
+    assert(rewritten(five(4)).contains("loop 'l (%i = i64 0, %0 = %p3, %1 = %p2, %2 = %p1, %3 = %p0) -> i64"))
+
+// A function with a cycle entered two ways is left as it was (D282).
+@test
+loops_an_irreducible_cycle_is_left_alone()
+    val text = "emit 1\n\nfunc @main(%n: i32, %p: ptr) -> i32 {\n    %f = cmp.slt %n, i32 0\n    br.if %f, ^a(i32 0), ^b(i32 1)\n^a(%i: i32):\n    %w = ext.s i64, %i\n    %x = mul.wrap %w, i64 12\n    %q = ptr.add %p, %x\n    store i32 7, %q, align 4\n    %j = add.poison.s %i, i32 1\n    br ^b(%j)\n^b(%k: i32):\n    %c = cmp.slt %k, %n\n    %k2 = add.poison.s %k, i32 1\n    br.if %c, ^a(%k2), ^out\n^out:\n    ret %k\n}\n"
+
+    assert_eq(rewritten(text), print_module(parsed(text)))
+
+// The graph's text names the two unions of the phase.
+@test
+loops_the_text_of_the_phases_unions()
+    val m = parsed(SUM32)
+
+    rotate(m)
+
+    val t = session_of(m).text()
+
+    assert(t.contains(" by recurrence"))
+    assert(t.contains(" by exit"))
+
+// -- runs --------------------------------------------------------------------------------------------
+
+// A loop with no memory whose result depends on every trip: a counter of type `ty` from `init`, left
+// where `%i` `cc` the limit (`%n` at the counter's type), stepped by `step`; each trip mixes an
+// extension of the counter times 12 into the result, which is what the phase makes a parameter of.
+private kernel(ty: string, init: string, cc: string, step: string) -> string
+    val lim = if ty == "i32" then "    %lim = add.wrap %n, i32 0\n" else if ty == "i8" || ty == "i16" then s"    %lim = trunc.wrap ${ty}, %n\n" else s"    %lim = ext.s ${ty}, %n\n"
+    val wide = if ty == "i64" then "        %w = sub.wrap %i, i64 3\n" else if ty == "i100" then "        %w = trunc.wrap i64, %i\n" else "        %w = ext.s i64, %i\n"
+
+    s"emit 1\n\nfunc @main(%n: i32) -> i32 {\n${lim}    %r = loop 'l (%i = ${if init == "%lim" then init else ty + " " + init}, %acc = i64 1) -> i64 {\n        %c = cmp.${cc} %i, %lim\n        if %c {\n            break 'l %acc\n        }\n${wide}        %x = mul.wrap %w, i64 12\n        %y = add.wrap %x, i64 5\n        %a = mul.wrap %acc, i64 31\n        %acc2 = xor %a, %y\n        %j = ${step}\n        continue 'l %j, %acc2\n    }\n    %t = trunc.wrap i32, %r\n    ret %t\n}\n"
+
+private up(cc: string) -> string = kernel("i32", "0", cc, "add.wrap %i, i32 1")
+
+private down(cc: string) -> string = kernel("i32", "20", cc, "add.wrap %i, i32 -1")
+
+// No trip, one trip, several, and a limit below the start: the same result before and after, with a
+// parameter added, the test moved and the counter gone.
+@test
+loops_runs_as_before_for_zero_one_and_many_trips()
+    val text = kernel("i32", "0", "sge", "add.poison.s %i, i32 1")
+
+    assert_eq(chosen(text), "1 added, 1 moved, 1 gone")
+    assert_eq(agree(text, [[0], [1], [2], [9], [-4]]), "ret i32 1\nret i32 26\nret i32 823\nret i32 1662466178\nret i32 1")
+
+// Each comparison as the test that leaves, counting up by `add.wrap`. Left on signed "at least" the
+// counter has a range and a trip count; on the others the extension is no recurrence, or the test
+// names no one arrival, and the loop is left as it was — and runs as it did.
+@test
+loops_each_comparison_as_the_exit_of_a_count_up()
+    assert_eq(chosen(up("sge")), "1 added, 1 moved, 1 gone")
+    assert_eq(agree(up("sge"), [[0], [1], [7]]), "ret i32 1\nret i32 26\nret i32 2097816992")
+    assert_eq(chosen(up("uge")), "0 added, 0 moved, 0 gone")
+    assert_eq(agree(up("uge"), [[0], [1], [7]]), "ret i32 1\nret i32 26\nret i32 2097816992")
+    assert_eq(chosen(up("eq")), "0 added, 0 moved, 0 gone")
+    assert_eq(agree(up("eq"), [[0], [1], [7]]), "ret i32 1\nret i32 26\nret i32 2097816992")
+    assert_eq(chosen(up("sgt")), "0 added, 0 moved, 0 gone")
+    assert_eq(agree(up("sgt"), [[0], [1], [7]]), "ret i32 26\nret i32 823\nret i32 607817273")
+    assert_eq(chosen(up("ugt")), "0 added, 0 moved, 0 gone")
+    assert_eq(agree(up("ugt"), [[0], [1], [7]]), "ret i32 26\nret i32 823\nret i32 607817273")
+    assert_eq(chosen(up("ne")), "0 added, 0 moved, 0 gone")
+    assert_eq(agree(up("ne"), [[0], [1], [7]]), "ret i32 26\nret i32 1\nret i32 1")
+
+// Counting down from 20 by -1, left on each of the "less" comparisons.
+@test
+loops_each_comparison_as_the_exit_of_a_count_down()
+    assert_eq(chosen(down("sle")), "1 added, 1 moved, 1 gone")
+    assert_eq(agree(down("sle"), [[1], [5], [20], [21]]), "ret i32 -1070050452\nret i32 951064816\nret i32 1\nret i32 1")
+    assert_eq(chosen(down("slt")), "0 added, 0 moved, 0 gone")
+    assert_eq(agree(down("slt"), [[1], [5], [20], [21]]), "ret i32 1188174341\nret i32 -581761711\nret i32 234\nret i32 1")
+    assert_eq(chosen(down("ule")), "0 added, 0 moved, 0 gone")
+    assert_eq(agree(down("ule"), [[1], [5], [20], [21]]), "ret i32 -1070050452\nret i32 951064816\nret i32 1\nret i32 1")
+    assert_eq(chosen(down("ult")), "0 added, 0 moved, 0 gone")
+    assert_eq(agree(down("ult"), [[1], [5], [20], [21]]), "ret i32 1188174341\nret i32 -581761711\nret i32 234\nret i32 1")
+
+// A counter of each width. Past 64 bits the phase adds the parameter and names no trip count.
+@test
+loops_a_counter_of_each_width()
+    for ty in ["i8", "i16", "i32"]
+        val text = kernel(ty, "0", "sge", s"add.poison.s %i, ${ty} 1")
+
+        assert_eq(chosen(text), "1 added, 1 moved, 1 gone")
+        assert_eq(agree(text, [[0], [1], [11]]), "ret i32 1\nret i32 26\nret i32 -97836436")
+
+    val long = kernel("i64", "0", "sge", "add.poison.s %i, i64 1")
+    val wide = kernel("i100", "0", "sge", "add.poison.s %i, i100 1")
+
+    assert_eq(chosen(long), "1 added, 1 moved, 1 gone")
+    assert_eq(agree(long, [[0], [1], [11]]), "ret i32 1\nret i32 -2\nret i32 1130082304")
+    assert_eq(chosen(wide), "1 added, 0 moved, 0 gone")
+    assert_eq(agree(wide, [[0], [1], [11]]), "ret i32 1\nret i32 26\nret i32 -97836436")
+
+// A count that wraps on its way: an `i8` from 250 until it equals the limit, through 255 and 0.
+@test
+loops_a_count_that_wraps_runs_as_before()
+    val text = kernel("i8", "250", "eq", "add.wrap %i, i8 1")
+
+    assert_eq(chosen(text), "0 added, 0 moved, 0 gone")
+    assert_eq(agree(text, [[3], [250], [249]]), "ret i32 1720425738\nret i32 1\nret i32 -1456898736")
+
+// A step that is not 1: the parameter is added, and the test, which has no trip count, stays.
+@test
+loops_a_step_other_than_one_and_a_negative_step()
+    val by3 = kernel("i32", "0", "sge", "add.poison.s %i, i32 3")
+    val back2 = kernel("i32", "20", "sle", "sub.poison.s %i, i32 2")
+    val back1 = kernel("i32", "20", "sle", "add.poison.s %i, i32 -1")
+
+    assert_eq(chosen(by3), "1 added, 0 moved, 0 gone")
+    assert_eq(agree(by3, [[0], [1], [10]]), "ret i32 1\nret i32 26\nret i32 750741")
+    assert_eq(chosen(back2), "1 added, 0 moved, 0 gone")
+    assert_eq(agree(back2, [[1], [5], [20], [21]]), "ret i32 -1559654125\nret i32 -1887654375\nret i32 1\nret i32 1")
+    assert_eq(chosen(back1), "1 added, 1 moved, 1 gone")
+    assert_eq(agree(back1, [[1], [5], [20], [21]]), "ret i32 -1070050452\nret i32 951064816\nret i32 1\nret i32 1")
+
+private val MATRIX = raw"""
+    emit 1
+
+    func @mix(%a: i32, %b: i32) -> i32 {
+        %x = mul.wrap %a, i32 31
+        %y = xor %x, %b
+        ret %y
+    }
+
+    func @main(%n: i32) -> i32 {
+        slot $a : 64 align 4
+        slot $b : 64 align 4
+
+        %pa = addr $a
+        %pb = addr $b
+        loop 'fill (%i = i32 0) {
+            %c = cmp.sge %i, i32 16
+            if %c {
+                break 'fill
+            }
+            %w = ext.s i64, %i
+            %off = shl.mod %w, i64 2
+            %qa = ptr.add.inbounds %pa, %off
+            %qb = ptr.add.inbounds %pb, %off
+            %v = add.wrap %i, %n
+            store %v, %qa, align 4
+            %v2 = mul.wrap %v, %v
+            store %v2, %qb, align 4
+            %i2 = add.poison.s %i, i32 1
+            continue 'fill %i2
+        }
+        %t, %last = loop 'rows (%r = i32 0, %s = i32 0) -> (i32, i32) {
+            %cr = cmp.sge %r, i32 4
+            if %cr {
+                break 'rows %s, %r
+            }
+            %s3 = loop 'cols (%k = i32 0, %s1 = %s) -> i32 {
+                %ck = cmp.sge %k, i32 4
+                if %ck {
+                    break 'cols %s1
+                }
+                %wr = ext.s i64, %r
+                %wk = ext.s i64, %k
+                %row = mul.poison.s %wr, i64 16
+                %ra = ptr.add.inbounds %pa, %row
+                %col = shl.mod %wk, i64 2
+                %xa = ptr.add.inbounds %ra, %col
+                %x = load i32, %xa, align 4
+                %rowb = mul.poison.s %wk, i64 16
+                %rb = ptr.add.inbounds %pb, %rowb
+                %colb = shl.mod %wr, i64 2
+                %xb = ptr.add.inbounds %rb, %colb
+                %y = load i32, %xb, align 4
+                %m = call @mix(%x, %y)
+                %s2 = add.wrap %s1, %m
+                store %s2, %xa, align 4
+                %stop = cmp.eq %m, i32 -1
+                if %stop {
+                    break 'rows %s2, i32 -7
+                }
+                %k2 = add.poison.s %k, i32 1
+                continue 'cols %k2, %s2
+            }
+            %r2 = add.poison.s %r, i32 1
+            continue 'rows %r2, %s3
+        }
+        %out = add.wrap %t, %last
+        ret %out
+    }
+    """
+
+// Nested loops over memory with a call and a store in the inner one, a second way out of both that
+// carries values, and the outer counter read after its loop: the same result before and after.
+@test
+loops_nested_loops_with_a_call_a_store_and_two_exits_run_as_before()
+    assert_eq(agree(MATRIX, [[0], [1], [-3], [1000]]), "ret i32 3812\nret i32 3564\nret i32 2188\nret i32 16246052")
+
+    val m = parsed(MATRIX)
+
+    optimise(m, O1, (name: string) -> verify_text(m))
+
+    val got = print_module(m)
+
+    // The inner loop's two addresses are its parameters and its test compares one; the second way
+    // out stays; the outer counter, read after its loop, stays beside the two parameters the loop
+    // gained; no extension is left.
+    assert(!got.contains("ext.s"))
+    assert(got.contains("call @mix"))
+    assert_eq(got, "emit 1\n\nfunc @mix(%a: i32, %b: i32) -> i32 {\n    %x = mul.wrap %a, i32 31\n    %y = xor %x, %b\n    ret %y\n}\n\nfunc @main(%n: i32) -> i32 {\n    slot $a : 64 align 4\n    slot $b : 64 align 4\n\n    %pa = addr $a\n    %pb = addr $b\n    %0 = add.wrap %n, i32 15\n    loop 'fill (%1 = i64 0, %2 = %n) {\n        %qa = ptr.add.inbounds %pa, %1\n        store %2, %qa, align 4\n        %v2 = mul.wrap %2, %2\n        %qb = ptr.add.inbounds %pb, %1\n        store %v2, %qb, align 4\n        %3 = cmp.eq %0, %2\n        if %3 {\n            break 'fill\n        }\n        %4 = add.wrap %1, i64 4\n        %5 = add.wrap %2, i32 1\n        continue 'fill %4, %5\n    }\n    %t, %last = loop 'rows (%r = i32 0, %s = i32 0, %6 = %pa, %7 = i64 0) -> (i32, i32) {\n        %8 = ptr.add %pb, %7\n        %9 = ptr.add %6, i64 12\n        %s3 = loop 'cols (%s1 = %s, %10 = %8, %11 = %6) -> i32 {\n            %x = load i32, %11, align 4\n            %y = load i32, %10, align 4\n            %m = call @mix(%x, %y)\n            %s2 = add.wrap %s1, %m\n            store %s2, %11, align 4\n            %stop = cmp.eq %m, i32 -1\n            if %stop {\n                break 'rows %s2, i32 -7\n            }\n            %12 = cmp.eq %9, %11\n            if %12 {\n                break 'cols %s2\n            }\n            %13 = ptr.add %10, i64 16\n            %14 = ptr.add %11, i64 4\n            continue 'cols %s2, %13, %14\n        }\n        %r2 = add.poison.s %r, i32 1\n        %15 = cmp.eq %7, i64 12\n        if %15 {\n            break 'rows %s3, %r2\n        }\n        %16 = ptr.add %6, i64 16\n        %17 = add.wrap %7, i64 4\n        continue 'rows %r2, %s3, %16, %17\n    }\n    %out = add.wrap %t, %last\n    ret %out\n}\n")
+
+// -- the audit and the samples -----------------------------------------------------------------------
+
+// The session of `SUM32`, rotated: one parameter added, the test moved to it.
+private audited() -> (&Module, &Session)
+    val m = parsed(SUM32)
+
+    rotate(m)
+    (m, session_of(m))
+
+// A recurrence union is audited by deriving the node's recurrence again: the parameter must start as
+// and step by exactly that.
+@test
+loops_the_audit_refuses_a_parameter_that_does_not_carry_the_recurrence()
+    val (m, s) = audited()
+    var iv = s.x.ivs[0]
+
+    assert_eq(s.audit(), "")
+    assert_eq(s.x.ivs.len(), 1)
+    // It starts as something else.
+    iv.init = iv.step
+    s.x.ivs[0] = iv
+    assert_eq(s.audit(), s"g${iv.joined}: parameter g${iv.leaf} does not start as and step by the recurrence of g${iv.of}")
+
+@test
+loops_the_audit_refuses_a_parameter_whose_step_is_not_the_recurrences()
+    val (m, s) = audited()
+    var iv = s.x.ivs[0]
+
+    iv.step = iv.init
+    s.x.ivs[0] = iv
+    assert_eq(s.audit(), s"g${iv.joined}: parameter g${iv.leaf} does not start as and step by the recurrence of g${iv.of}")
+
+@test
+loops_the_audit_refuses_a_parameter_in_another_loop()
+    val (m, s) = audited()
+    var iv = s.x.ivs[0]
+
+    iv.lp = iv.lp + 1
+    s.x.ivs[0] = iv
+    assert_eq(s.audit(), s"g${iv.joined}: parameter g${iv.leaf} does not start as and step by the recurrence of g${iv.of}")
+
+// A union by recurrence that no added parameter stands behind.
+@test
+loops_the_audit_refuses_a_recurrence_union_with_no_parameter()
+    val (m, s) = audited()
+    val iv = s.x.ivs[0]
+
+    s.x.ivs = buf()
+    assert_eq(s.audit(), s"g${iv.joined}: no parameter of a loop stands for g${iv.leaf}")
+
+// A node whose operands no longer have recurrences has none for a parameter to carry.
+@test
+loops_the_audit_refuses_a_parameter_for_a_node_with_no_recurrence()
+    val (m, s) = audited()
+    val iv = s.x.ivs[0]
+    val x = s.vals[usize(iv.of)]
+
+    s.x.rec_of[usize(x.a)] = NONE
+    s.x.rec_of[usize(x.b)] = NONE
+    assert_eq(s.audit(), s"g${iv.joined}: g${iv.of} has no recurrence for parameter g${iv.leaf} to carry")
+
+// An exit union is audited by making the test from the exit's trip count again.
+@test
+loops_the_audit_refuses_a_moved_test_the_trip_count_does_not_give()
+    val (m, s) = audited()
+    var mv = s.x.moved[0]
+    val made = s.vals[usize(mv.joined)].b
+
+    assert_eq(s.x.moved.len(), 1)
+    // The test is said to be on the node the parameter stands for, not on the parameter.
+    mv.on = s.x.ivs[0].of
+    s.x.moved[0] = mv
+    assert_eq(s.audit(), s"g${mv.joined}: the trip count of the loop's exit does not make g${made} of its test")
+
+@test
+loops_the_audit_refuses_an_exit_union_with_no_moved_test()
+    val (m, s) = audited()
+    val mv = s.x.moved[0]
+    val made = s.vals[usize(mv.joined)].b
+
+    s.x.moved = buf()
+    assert_eq(s.audit(), s"g${mv.joined}: no exit of a loop was moved to g${made}")
+
+// The samples step a loop's parameters as the loop does, so a parameter that steps by anything but
+// its node's recurrence is caught on the first sample past the loop's entry.
+@test
+loops_the_samples_catch_a_parameter_that_steps_wrongly()
+    val m = parsed(kernel("i32", "0", "sge", "add.poison.s %i, i32 1"))
+
+    rotate(m)
+
+    val s = session_of(m)
+    val iv = s.x.ivs[0]
+
+    assert_eq(s.consistent(24), "")
+
+    for k in 0..<s.x.steps.len()
+        val (leaf, op, by) = s.x.steps[k]
+
+        // It steps by what it starts as, 0, and so stands still.
+        if leaf == iv.leaf then s.x.steps[k] = (leaf, op, iv.init)
+
+    assert_eq(s.consistent(24), s"g${iv.joined}: g${iv.leaf} does not refine g${iv.of} by 'recurrence' on sample 1")
+
+// A pointer parameter is sampled as its address: `SUM32`'s holds, and one stepped by anything but 4 does not.
+@test
+loops_the_samples_step_a_pointer_parameter_too()
+    val (m, s) = audited()
+    val iv = s.x.ivs[0]
+
+    assert_eq(s.consistent(24), "")
+
+    for k in 0..<s.x.steps.len()
+        val (leaf, op, by) = s.x.steps[k]
+
+        // It steps by the address it starts at.
+        if leaf == iv.leaf then s.x.steps[k] = (leaf, op, iv.init)
+
+    assert_eq(s.consistent(24), s"g${iv.joined}: g${iv.leaf} does not refine g${iv.of} by 'recurrence' on sample 1")
+
+// -- the manager -------------------------------------------------------------------------------------
+
+// The pass counts addresses as the manager's costs say: a new manager's are the unit costs, and
+// `optimise_for` hands a target's to the session.
+@test
+loops_the_manager_hands_the_targets_costs_to_the_session()
+    val plain = parsed(PAGE)
+    val target = parsed(PAGE)
+
+    assert(!manager(plain).costs.indexed)
+    assert_eq(optimise_with(plain, O1, true, (name: string) -> ""), "")
+    assert_eq(optimise_for(target, O1, true, Costs(true, true, true), (name: string) -> ""), "")
+    assert(print_module(plain).contains("ptr.add %2, i64 8"))
+    assert(!print_module(target).contains("ptr.add %2, i64 8"))
+    assert(print_module(target).contains("shl.mod %i, i64 3"))
+    // At `-O0` nothing runs, whatever the costs.
+    assert_eq(optimise_for(parsed(PAGE), O0, true, Costs(true, true, true), (name: string) -> "called"), "")
