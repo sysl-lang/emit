@@ -3431,3 +3431,103 @@ at a use instead of spilling. `freeze` never has one. **Proposed change** to `mi
 **Alternatives:** *The allocator rediscovers rematerialisable values* — it sees instructions, not
 purity. *Limit hoisting instead* — gives up LICM's gains to avoid its one cost.
 **Why:** hoisting lengthens live ranges; the session knows which of them are cheap to redo.
+
+## D280. The optimiser's analyses run on one flow graph of block segments, regions included
+*2026-12-11 · `optimizer.md` § (a) Promotion · Decided (Claude, 2026-12-11, D280)*
+
+**Question:** dominators and loops are defined on a graph, but a function is plain blocks *and*
+structured regions, and `optimizer.md` did not say what the graph's nodes are.
+**Decision:** a node is a **segment** of a block: a run of operations ended by a structured
+operation or by the terminator. An `if` goes to its arms (and to its continuation when it has no
+`else`), `loop` and `block` to their entry, `yield` and `break` to the continuation of the operation
+they leave, `continue` to the loop's entry. Dominators (Cooper–Harvey–Kennedy), frontiers and the
+loop forest are written once over this graph, and a `loop` region and a cycle of plain blocks are
+the same thing to them.
+**Alternatives:** *Flatten first, optimise a plain CFG* — throws away the structure the later loop
+passes and WebAssembly-like targets want, and `--emit-ir -O1` would no longer read like the source.
+*A hierarchical analysis per region* — every analysis written twice, with a seam at each boundary.
+*Reuse the back end's `Cfg`* (`backend/cfg.sysl`) — it is over flat MIR blocks and cannot see a region.
+**Why:** one graph makes every textbook algorithm apply unchanged, and the mapping back to structure
+is small: a parameter at a continuation is a result of the operation, one at a loop's entry is a
+`loop` parameter.
+
+## D281. The modification count is the pass manager's, and moves when a pass replaces a function
+*2026-12-11 · `optimizer.md` § (e) · Decided (Claude, 2026-12-11, D281)*
+
+**Question:** D267 caches an analysis with "the function's modification count", but a `Func` is
+append-only arenas and every pass (legalise, flatten) writes a new function.
+**Decision:** the `Manager` holds one count per function. A pass answers a new function or none; the
+manager stores a new one and moves the count; an analysis is recomputed when its recorded count
+differs. `Func` gains no field.
+**Alternatives:** *A counter in `Func` bumped by every mutator* — the mutators only append, and a
+rewritten function is a new object whose counter would restart. *Compare function identity* — two
+rewrites could reuse an address.
+**Why:** it is D267's rule with the count where the replacement happens; a pass still declares nothing.
+
+## D282. The loop forest is natural loops; a cycle with two entries is listed, not made a loop
+*2026-12-11 · `optimizer.md` § (a) · Decided (Claude, 2026-12-11, D282)*
+
+**Decision:** a loop is a head with the nodes that reach one of its back edges (edges whose target
+dominates their source); back edges to one head make one loop; loops nest by containment. A
+retreating edge whose target does not dominate its source is recorded in `irreducible` and makes no
+loop.
+**Alternatives:** *Havlak's or Ramalingam's forests*, which give irreducible cycles a loop with
+several entries — every client then needs a multi-entry case. *Node splitting* to make the graph
+reducible — code growth for input no front end here produces.
+**Why:** cmit and structured front ends produce reducible flow; a loop pass that needs every cycle
+to be a loop checks that the list is empty and otherwise leaves the function alone.
+
+## D283. This landing of `promote` takes whole slots at one type; anything it does not know escapes
+*2026-12-11 · `optimizer.md` § (a) Promotion · Decided (Claude, 2026-12-11, D283)*
+
+**Decision:** a slot is promoted when every use of its `addr` is the address of a non-volatile
+`load` or `store`, all at one type that fits the slot. Any other use — a call, `ptr.add`, a stored
+or compared address, a block or `yield` argument, `copy`, `fill`, and every operation the pass has
+no case for (`va.start`, `alloca`, whatever comes) — keeps it in memory. A function holding a
+region-bearing operation the pass does not know is not touched. Scalar replacement of byte ranges
+(`ptr.add` by a constant, `copy`/`fill` of a range, an integer read as a truncation) is D263's and
+is built on this next.
+**Alternatives:** *A list of operations that escape* — a new operation would be promoted through
+by default. *All of D263 at once* — the whole-slot case is what the kernels' locals are, and it
+carries the measured gain.
+**Why:** the default must be the safe one, so new IR operations merge without touching this pass.
+
+## D284. A structured operation gets a result for a slot whose value after it was made inside it
+*2026-12-11 · `optimizer.md` § (a) Promotion · Decided (Claude, 2026-12-11, D284)*
+
+**Question:** the dominance frontier places a parameter only where two values meet. `block { %n = …;
+store %n, $x; yield }` has one exit, so nothing meets, yet `%n` is not visible after the block.
+**Decision:** beside the frontier's parameters (pruned by liveness), the continuation of a
+structured operation gets a result for a slot that is live there and whose reaching value was
+stored or joined inside the operation. The check walks the dominator tree and repeats until no
+continuation changes, since a new result is itself a definition. An `if` with no `else` that gains
+a result gains an `else` yielding the value from before it.
+**Alternatives:** *A result for every slot stored anywhere inside* — correct, and measured to add
+results that carry an outer value straight through. *Let such values escape their region* — the
+verifier's rule (`ir.md § Control flow`) exists so regions can be moved and copied whole.
+**Why:** it is the least that keeps the region rule; `optimizer.md` said only "`loop` parameters and
+`if` results" and had not met the one-exit case. **Spec change:** the sentence is added there.
+
+## D285. `promote` writes only what a path reaches; a function with nothing to promote is not rewritten
+*2026-12-11 · `optimizer.md` § (a) Promotion · Decided (Claude, 2026-12-11, D285)*
+
+**Decision:** the rewritten function holds the blocks reachable on the flow graph, each after its
+dominators; what follows a structured operation nothing falls out of becomes `unreachable`. With no
+promotable slot the function is left exactly as it was.
+**Alternatives:** *Keep unreached code* — it has no dominator to take a slot's value from, so each
+load there needs a made-up value. *Always rewrite* — a pass that changes nothing would still move
+the modification count and reorder blocks.
+**Why:** unreached code cannot run, legalisation and flattening already drop it, and "unchanged
+means untouched" keeps the analyses cached.
+
+## D286. One pipeline stage per optimiser pass; `-O2` is `-O1` until its passes exist; `-Os` waits
+*2026-12-11 · `optimizer.md` § Opt levels · Decided (Claude, 2026-12-11, D286)*
+
+**Decision:** `optimise(m, level, after)` calls `after(pass)` when each pass is done; the AArch64
+pipeline maps the pass to a `Stage` (`StPromoted`), so the tamper hook and the verifier see it
+(D272 (1)). `OptLevel` lives in `opt/` and `backend/` imports it for `CodegenOptions.opt`. `-O2`
+runs `-O1`'s passes. `CodegenOptions.prefer` and `.profile`, and cmit's `-Os`, are not added until
+something reads them; `-Os` is refused as an unknown level.
+**Alternatives:** *A field nothing reads* — untestable, and a flag that silently does nothing.
+*One stage for the whole optimiser* — a checker's refusal would not name the pass.
+**Why:** every option has a test that can fail. **Spec change:** `optimizer.md § Opt levels` says so.
