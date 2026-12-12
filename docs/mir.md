@@ -177,8 +177,8 @@ block waits for its user, which folds it (a comparison into `b.cond`/`csel`, an 
 value. Selection makes a new `Func[A64]`: IDs are new, the location table is copied, and every
 instruction has its IR operation's location. Poison constants are made as zero, `freeze` is its
 operand's register, a `poison` mode is the `wrap` instruction. What legal IR may contain that no rule
-covers is refused by name (`@f: popcnt: …`, `alloca`, `stack.save`/`stack.restore` and `tail call`
-until the frame exists). Selected MIR runs in an interpreter over its virtual registers, against the
+covers is refused by name (`@f: popcnt: …`, `tail call`, an `alloca` aligned above the stack's 16
+bytes). Selected MIR runs in an interpreter over its virtual registers, against the
 IR's interpreter, on edge values. **Decided (Claude, 2026-12-10, D120):** one rule per key, folding at
 the user, BURS covering and proved rules deferred until two rules compete for one tree; this
 supersedes the covering part of D28. **Decided (Claude, 2026-12-10, D121):** flattening as an IR pass;

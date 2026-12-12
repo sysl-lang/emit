@@ -1,0 +1,284 @@
+module sh.sysl.emit.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// Dynamic stack allocation (`docs/aarch64.md § The frame`, D242): `alloca`, `stack.save` and
+// `stack.restore` selected, allocated and framed, run against the IR's interpreter at every stage, the
+// final text of a function that has them, and the checkers' rules for the frame they make.
+
+// `@main(%n)` run on each of `ns` at every stage: the outcomes, which must agree at each.
+private staged(text: string, ns: []const u64) -> string
+    var cases: Buf[Buf[u64]] = buf()
+
+    for x in ns
+        var one: Buf[u64] = buf()
+
+        one.push(x)
+        cases.push(one)
+
+    var views: Buf[[]const u64] = buf()
+
+    for c in cases
+        views.push(c.view())
+
+    val sel = differ(text, views.view())
+    val alloc = differ_alloc(text, views.view())
+    val fin = differ_final(text, views.view())
+
+    if sel != alloc then return s"selected:\n${sel}\nallocated:\n${alloc}"
+
+    if sel != fin then return s"selected:\n${sel}\nfinal:\n${fin}"
+
+    sel
+
+// Storage of `%n` bytes written at both ends and read back: `%n` at the start, `%n + 1` in the last
+// eight bytes.
+private val ENDS = raw"""
+    emit 1
+    func @main(%n: i64) -> i64 {
+        %m = stack.save
+        %p = alloca %n, align 8
+        store %n, %p, align 8
+        %e = sub.wrap %n, i64 8
+        %q = ptr.add %p, %e
+        %k = add.wrap %n, i64 1
+        store %k, %q, align 1
+        %v = load i64, %p, align 8
+        %w = load i64, %q, align 1
+        stack.restore %m
+        %s = add.wrap %v, %w
+        ret %s
+    }
+    """
+
+@test
+dynamic_storage_of_any_size_runs_at_every_stage()
+    // 8 bytes, where both ends are one word; 17, not a multiple of 16; a page; more than a page; five.
+    assert_eq(staged(ENDS, [8, 16, 17, 4096, 4097, 5000, 20000]),
+        "ret i64 18\nret i64 33\nret i64 35\nret i64 8193\nret i64 8195\nret i64 10001\nret i64 40001")
+
+// `n` passes of a loop, each taking a mark, `alloca`ing 512 bytes and restoring the mark; then the
+// distance between the storage one `alloca` before the loop answered and one after it, 0 when the loop
+// gave every pass's storage back.
+private loop_text(n: u32) -> string = raw"""
+    emit 1
+    func @main(%z: i64) -> i64 {
+        %m0 = stack.save
+        %p0 = alloca i64 512, align 16
+        %a0 = ptr.expose %p0
+        stack.restore %m0
+        br ^head(i64 0)
+    ^head(%i: i64):
+        %c = cmp.ult %i, i64 PASSES
+        br.if %c, ^body, ^done
+    ^body:
+        %m = stack.save
+        %p = alloca i64 512, align 16
+        store %i, %p, align 8
+        stack.restore %m
+        %j = add.wrap %i, i64 1
+        br ^head(%j)
+    ^done:
+        %m1 = stack.save
+        %p1 = alloca i64 512, align 16
+        %a1 = ptr.expose %p1
+        stack.restore %m1
+        %d = sub.wrap %a1, %a0
+        ret %d
+    }
+    """.replace_all("PASSES", s"${n}")
+
+@test
+dynamic_a_loop_gives_its_storage_back_on_every_pass()
+    // 1000 passes of 512 bytes are more than the MIR interpreter's stack: only giving each back runs.
+    assert_eq(staged(loop_text(1000), [0]), "ret i64 0")
+    assert_eq(staged(loop_text(1), [0]), "ret i64 0")
+    assert_eq(staged(loop_text(0), [0]), "ret i64 0")
+
+// Marks nest: an inner restore gives back only the inner storage, an outer one everything after it, an
+// inner mark included.
+private val NESTED = raw"""
+    emit 1
+    func @main(%n: i64) -> i64 {
+        %m1 = stack.save
+        %a1 = alloca %n, align 8
+        %x1 = ptr.expose %a1
+        %m2 = stack.save
+        %a2 = alloca %n, align 8
+        %x2 = ptr.expose %a2
+        stack.restore %m2
+        %a3 = alloca %n, align 8
+        %x3 = ptr.expose %a3
+        %m3 = stack.save
+        %a4 = alloca %n, align 8
+        stack.restore %m1
+        %a5 = alloca %n, align 8
+        %x5 = ptr.expose %a5
+        %d1 = sub.wrap %x3, %x2
+        %d2 = sub.wrap %x5, %x1
+        %d = or %d1, %d2
+        ret %d
+    }
+    """
+
+@test
+dynamic_nested_marks_give_storage_back_in_reverse()
+    assert_eq(staged(NESTED, [8, 24, 5000]), "ret i64 0\nret i64 0\nret i64 0")
+
+// A function with a fixed slot, storage of `%n` bytes, a call passing ten arguments (two on the stack,
+// in the outgoing area that stays below the storage) and values live across it: the slot is reached from
+// `x29`, and the storage keeps what was stored in it.
+private val FIXED_AND_CALLS = raw"""
+    emit 1
+    func @h(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64, %a6: i64, %a7: i64, %a8: i64, %a9: i64) -> i64 {
+        %s1 = add.wrap %a0, %a1
+        %s2 = add.wrap %s1, %a8
+        %s3 = add.wrap %s2, %a9
+        ret %s3
+    }
+    func @main(%n: i64) -> i64 {
+        slot $s : 8 align 8
+        %sp = addr $s
+        store %n, %sp, align 8
+        %p = alloca %n, align 8
+        store %n, %p, align 8
+        %k = add.wrap %n, i64 7
+        %c = call @h(%n, %n, %n, %n, %n, %n, %n, %n, %k, %k)
+        %v = load i64, %sp, align 8
+        %w = load i64, %p, align 8
+        %t = add.wrap %v, %w
+        %u = add.wrap %t, %c
+        %x = add.wrap %u, %k
+        ret %x
+    }
+    """
+
+@test
+dynamic_fixed_slots_and_calls_beside_storage()
+    // v + w + (2n + 2(n + 7)) + (n + 7) = 7n + 21.
+    assert_eq(staged(FIXED_AND_CALLS, [8, 100, 5000]), "ret i64 77\nret i64 721\nret i64 35021")
+
+// Recursion: each activation's storage is its own, and every return gives it back.
+private val RECURSIVE = raw"""
+    emit 1
+    func @main(%n: i64) -> i64 {
+        %c = cmp.sle %n, i64 0
+        br.if %c, ^base, ^rec
+    ^base:
+        ret i64 0
+    ^rec:
+        %b = mul.wrap %n, i64 8
+        %p = alloca %b, align 8
+        store %n, %p, align 8
+        %m = sub.wrap %n, i64 1
+        %r = call @main(%m)
+        %v = load i64, %p, align 8
+        %s = add.wrap %r, %v
+        ret %s
+    }
+    """
+
+@test
+dynamic_storage_in_recursion()
+    assert_eq(staged(RECURSIVE, [0, 1, 30]), "ret i64 0\nret i64 1\nret i64 465")
+
+// -- the final text --------------------------------------------------------------------------------------
+
+@test
+dynamic_final_text()
+    val text = "emit 1\nfunc @main(%n: i64) -> i64 {\n    slot $s : 8 align 8\n    %sp = addr $s\n    store %n, %sp, align 8\n    %m = stack.save\n    %p = alloca %n, align 8\n    store %n, %p, align 8\n    stack.restore %m\n    %v = load i64, %sp, align 8\n    ret %v\n}\n"
+
+    // The record alone is saved; the slot is 16 bytes below `x29`; `alloca` answers `sp` itself (no
+    // outgoing arguments); the epilogue sets `sp` from `x29` before the record is loaded.
+    assert_eq(final_text(text), "mir 1 aarch64 final\n\nfunc @main {\n    slot $s : 8 align 8\n\n    stp x29, x30, [sp, -16]!\n    add.fp 0\n    sub.sp 16\n    %x0:gpr64 = arg x0\n    %x1:gpr64 = add.x x29 - 16\n    str.x %x0, [%x1]\n    %x2:gpr64 = mov.from.sp\n    %x3:gpr64 = alloca %x0\n    str.x %x0, [%x3]\n    mov.to.sp %x2\n    %x0:gpr64 = ldr.x [%x1]\n    sub.sp.fp 0\n    ldp x29, x30, [sp], 16\n    ret x0: %x0\n}\n")
+
+@test
+dynamic_alignment_up_to_the_stacks_is_taken()
+    for a in [1, 2, 4, 8, 16]
+        assert(!selected(func_text("%n: i64", "ptr", s"%p = alloca %n, align ${a}\nret %p")).starts_with("refused"))
+
+    assert_eq(selected(func_text("%n: i64", "ptr", "%p = alloca %n, align 64\nret %p")),
+        "refused: @main: alloca: it asks for 64-byte alignment, above the stack's 16; frame realignment is not built yet")
+
+// -- the checkers ----------------------------------------------------------------------------------------
+
+@test
+dynamic_level_checks_the_immediates()
+    assert_eq(imm_error(MSpFromFp(16)), "")
+    assert_eq(imm_error(MSpFromFp(0)), "")
+    assert_eq(imm_error(MSpFromFp(8)), "sets sp 8 bytes away, not a multiple of 16")
+    assert_eq(imm_error(MSpFromFp(4112)), "4112 is not a 12-bit immediate, shifted by 0 or 12")
+    assert_eq(imm_error(MAlloca(0)), "")
+    assert_eq(imm_error(MAlloca(4096)), "")
+    assert_eq(imm_error(MAlloca(24)), "answers storage 24 bytes away, not a multiple of 16")
+    assert_eq(imm_error(MAlloca(4112)), "4112 is not a 12-bit immediate, shifted by 0 or 12")
+    assert(frame_op(MSpFromFp(0)))
+    assert(!frame_op(MAlloca(0)))
+    assert(!frame_op(MSpSave))
+    assert(!frame_op(MSpRestore))
+    assert(A64T.moves_sp(MAlloca(0)))
+    assert(A64T.moves_sp(MSpRestore))
+    assert(!A64T.moves_sp(MSpSave))
+    assert(!A64T.moves_sp(MSubSp(16)))
+
+// `fm`'s function `name`, with its first operation `old` made `new`.
+private swap_op(fm: FinalModule, name: string, old: MOp, new: MOp)
+    for f in fm.mm.funcs
+        if f.name == name
+            for k in 0..<f.insts.len()
+                if f.insts[k].op == old
+                    var n = f.insts[k]
+
+                    n.op = new
+                    f.insts[k] = n
+                    return
+
+private val CHECKED = "emit 1\nfunc @main(%n: i64) -> i64 {\n    slot $s : 8 align 8\n    %sp = addr $s\n    store %n, %sp, align 8\n    %p = alloca %n, align 8\n    %v = load i64, %sp, align 8\n    ret %v\n}\n"
+
+@test
+dynamic_final_checker_rules()
+    val fm = final_module(CHECKED).unwrap()
+
+    assert_eq(verify_final(fm), "")
+    swap_op(fm, "main", MAlloca(0), MAlloca(16))
+    assert_eq(verify_final(fm), "@main: alloca: answers storage 16 bytes above sp, but the outgoing arguments take 0")
+    swap_op(fm, "main", MAlloca(16), MAlloca(0))
+    // The slot's address is `x29 - 16`; from `sp` it would be outside the outgoing area, the one part
+    // of the frame `sp` still reaches.
+    swap_op(fm, "main", MFrameAddr(FrFp, -16), MFrameAddr(FrSp, 0))
+    assert_eq(verify_final(fm), "@main: add.x: addresses sp + 0, outside the 0 bytes of outgoing arguments, in a function whose sp moves at run time")
+    swap_op(fm, "main", MFrameAddr(FrSp, 0), MFrameAddr(FrFp, -4097))
+    assert_eq(verify_final(fm), "@main: add.x: offset -4097 from x29 is not a 12-bit immediate, shifted by 0 or 12")
+    swap_op(fm, "main", MFrameAddr(FrFp, -4097), MFrameAddr(FrFp, -4096))
+    assert_eq(verify_final(fm), "")
+
+    // A function whose `sp` never moves reaches nothing from `x29`.
+    val still = final_module("emit 1\nfunc @main() -> ptr {\n    slot $s : 8 align 8\n    %sp = addr $s\n    ret %sp\n}\n").unwrap()
+
+    assert_eq(verify_final(still), "")
+    // The slot sits in the red zone, 16 bytes below `sp` (the locals are rounded to 16).
+    swap_op(still, "main", MFrameAddr(FrSp, -16), MFrameAddr(FrFp, -16))
+    assert_eq(verify_final(still), "@main: add.x: addresses from x29 in a function whose sp is a fixed distance from its frame")
+
+// The final code is run on the machine's stack with `sp` checked at every return: an epilogue that left
+// `sp` where the body's `alloca` put it, instead of setting it from `x29`, is caught.
+@test
+dynamic_final_run_checks_the_epilogue()
+    val fm = final_module(RECURSIVE).unwrap()
+    var args: Buf[u64] = buf()
+
+    args.push(3)
+    assert_eq(mend_text(run_final(fm, "main", args.view())), "ret 6, 0, 0, 0, 0, 0, 0, 0")
+
+    // Every `sub sp, x29` becomes `add sp, 0`, which leaves `sp` where the body put it.
+    for f in fm.mm.funcs
+        for k in 0..<f.insts.len()
+            if f.insts[k].op is MSpFromFp(_)
+                var n = f.insts[k]
+
+                n.op = MAddSp(0)
+                f.insts[k] = n
+
+    // The pairs are then loaded from the storage, not the save area.
+    assert_eq(mend_text(run_final(fm, "main", args.view())), "error: @main returns with x19 not restored")
