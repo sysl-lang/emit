@@ -1,0 +1,358 @@
+module sh.sysl.emit.obj
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{Module, parse_module, SymGlobal, GlobalId}
+
+// Thread-locals in the object model (D617, D618): a thread-local global's image in the thread-local data
+// or zeros under a thread-local symbol; the Mach-O writer's descriptors in `__thread_vars` over
+// `__tlv_bootstrap`, the images renamed `x$tlv$init`, as clang writes them; the EMIT format's two section
+// kinds, its symbol flag and its thread-local relocation kinds; and every refusal by its message.
+
+private val PTR: RelocType = RelocType(0, false, 3, AmInPlace, "unsigned")
+private val TLVP: RelocType = RelocType(8, true, 2, AmNone, "tlvp_load_page21")
+private val TLVPOFF: RelocType = RelocType(9, false, 2, AmNone, "tlvp_load_pageoff12")
+private val ARM: MachoTarget = MachoTarget(0x0100000c, 0, 1, 0xb0000, 0)
+
+private module_of(text: string) -> &Module = parse_module("emit 1\n" + text, 64).unwrap()
+
+// The object as text: each section, each symbol with its flag, each relocation.
+private object_text(o: Object) -> string
+    var s = ""
+
+    for x in o.sections
+        s = s + s"section ${sec_kind_name(x.kind)} size=${x.size} align=${x.align} bytes=${x.bytes.len()}\n"
+
+    for y in o.symbols
+        val where = y.def match
+            DfSection(sec, off, size) -> s"${sec}+${off}:${size}"
+            DfUndefined -> "undefined"
+            DfCommon(size, align) -> s"common ${size}/${align}"
+
+        s = s + s"symbol ${y.name} ${where}${if y.bind == BdLocal then " local" else ""}${if y.tls then " tls" else ""}\n"
+
+    for k in 0..<o.sections.len()
+        for r in o.sections[k].relocs
+            s = s + s"reloc ${k}+${r.at} ${r.rel.name} ${o.symbols[usize(r.sym)].name}+${r.addend}\n"
+
+    s
+
+private assembled(text: string, code: Code) -> string = assemble(module_of(text), code, PTR) match
+    Ok(o) -> object_text(o)
+    Err(e) -> "refused: " + e
+
+private no_code() -> Code = Code(buf(), buf(), buf(), 4)
+
+// -- assembling ----------------------------------------------------------------------------------------
+
+@test
+tls_each_global_goes_to_its_image()
+    assert_eq(global_data(module_of("global @t : i32 = i32 5, align 4, thread_local\n"), 0).kind, SkTData)
+    assert_eq(global_data(module_of("global @t : i32 = i32 0, align 4, thread_local\n"), 0).kind, SkTZero)
+    assert_eq(global_data(module_of("global @t : i32 = i32 0, align 4, thread_local\n"), 0).bytes.len(), 0)
+    // A constant one is an image too: each thread's copy is made from it, so nothing is shared.
+    assert_eq(global_data(module_of("global @t : i32 = i32 5, align 4, constant, thread_local\n"), 0).kind, SkTData)
+    assert_eq(global_data(module_of("global @t : i32 = i32 0, align 4, constant, thread_local\n"), 0).kind, SkTZero)
+    assert_eq(global_data(module_of("layout %s = array 4 x i8 size 4 align 1\nglobal @t : %s = {}, align 1, thread_local\n"), 0).kind, SkTZero)
+    assert_eq(global_data(module_of("layout %s = array 4 x i8 size 4 align 1\nglobal @t : %s = { 1: \"a\" }, align 1, thread_local\n"), 0).kind, SkTData)
+    // A pointer is bytes a relocation fills in.
+    assert_eq(global_data(module_of("global @g : i32 = i32 0, align 4\nglobal @t : ptr = @g, align 8, thread_local\n"), 1).kind, SkTData)
+
+@test
+tls_assembled_images_symbols_and_relocations()
+    val text = raw"""
+        global @a : i32 = i32 5, align 4, thread_local, export
+        global @z : i64 = i64 0, align 16, thread_local
+        global @g : i32 = i32 1, align 4
+        global @p : ptr = ptr.add(@g, i64 4), align 8, thread_local, export
+        global @e : i32, align 4, thread_local, export, extern
+        """
+    var refs: Buf[CodeRef] = buf()
+
+    refs.push(CodeRef(0, RtSym(SymGlobal(GlobalId(4))), TLVP, 0))
+    refs.push(CodeRef(4, RtSym(SymGlobal(GlobalId(4))), TLVPOFF, 0))
+
+    var bytes: Buf[u8] = buf()
+
+    bytes.resize(8, 0)
+    assert_eq(assembled(text, Code(bytes, buf(), refs, 4)), raw"""
+        section text size=8 align=4 bytes=8
+        section data size=4 align=4 bytes=4
+        section tdata size=16 align=8 bytes=16
+        section tzero size=8 align=16 bytes=0
+        symbol a 2+0:4 tls
+        symbol z 3+0:8 local tls
+        symbol g 1+0:4 local
+        symbol p 2+8:8 tls
+        symbol e undefined tls
+        reloc 0+0 tlvp_load_page21 e+0
+        reloc 0+4 tlvp_load_pageoff12 e+0
+        reloc 2+8 unsigned g+4
+        """)
+
+@test
+tls_a_common_thread_local_is_refused()
+    assert_eq(assembled("global @t : i32 = i32 0, align 4, thread_local, common\n", no_code()), "refused: @t: a thread-local global cannot be common")
+
+// -- Mach-O --------------------------------------------------------------------------------------------
+
+private sec_of(kind: SecKind, n: u64, align: u64) -> Section
+    var s = new_section(kind, align)
+
+    if !sec_is_zero(kind) then s.bytes.resize(usize(n), 0)
+
+    s.size = n
+    s
+
+// Text with an access to each of `x` (defined, global), `y` (defined, local) and `e` (imported), and the
+// images of `x` and `y`.
+private tls_object() -> Object
+    var o = new_object()
+    var t = sec_of(SkText, 24, 4)
+    var d = sec_of(SkTData, 4, 4)
+
+    d.bytes[0] = 5
+    t.relocs.push(Reloc(0, 0, TLVP, 0))
+    t.relocs.push(Reloc(4, 0, TLVPOFF, 0))
+    t.relocs.push(Reloc(8, 1, TLVP, 0))
+    t.relocs.push(Reloc(12, 1, TLVPOFF, 0))
+    t.relocs.push(Reloc(16, 2, TLVP, 0))
+    t.relocs.push(Reloc(20, 2, TLVPOFF, 0))
+    o.sections.push(t)
+    o.sections.push(d)
+    o.sections.push(sec_of(SkTZero, 8, 8))
+    o.symbols.push(Symbol("x", DfSection(1, 0, 4), BdGlobal, VsDefault, true))
+    o.symbols.push(Symbol("y", DfSection(2, 0, 8), BdLocal, VsDefault, true))
+    o.symbols.push(Symbol("e", DfUndefined, BdGlobal, VsDefault, true))
+    o
+
+// The writer makes `__thread_vars`: a descriptor per thread-local defined here, `__tlv_bootstrap` at 0
+// and the image at 16 by `UNSIGNED` relocations; the images keep their places as `x$tlv$init`, locals;
+// the code's `TLVP_LOAD_*` name the descriptors, and an imported thread-local stays `_e`.
+@test
+tls_macho_makes_the_descriptors()
+    assert_eq(dump(write_macho(tls_object(), ARM).unwrap()), raw"""
+        header magic=0xfeedfacf cpu=0x100000c/0 filetype=1 ncmds=4 sizeofcmds=520 flags=0x2000
+        segment cmdsize=392 name='' vmaddr=0 vmsize=88 fileoff=552 filesize=80 prot=7/7 nsects=4 flags=0
+        section __TEXT,__text addr=0 size=24 offset=552 align=2 reloff=632 nreloc=6 flags=0x80000400 reserved=0/0/0
+        section __DATA,__thread_data addr=24 size=4 offset=576 align=2 reloff=0 nreloc=0 flags=0x11 reserved=0/0/0
+        section __DATA,__thread_vars addr=32 size=48 offset=584 align=3 reloff=680 nreloc=4 flags=0x13 reserved=0/0/0
+        section __DATA,__thread_bss addr=80 size=8 offset=0 align=3 reloff=0 nreloc=0 flags=0x12 reserved=0/0/0
+        build cmdsize=24 platform=1 minos=0xb0000 sdk=0x0 ntools=0
+        symtab cmdsize=24 symoff=712 nsyms=6 stroff=808 strsize=56
+        dysymtab cmdsize=80 locals=0+3 extdefs=3+1 undefs=4+2 rest=0
+        reloc __TEXT,__text at=0 type=8 pcrel=1 length=2 extern=1 sym=_x
+        reloc __TEXT,__text at=4 type=9 pcrel=0 length=2 extern=1 sym=_x
+        reloc __TEXT,__text at=8 type=8 pcrel=1 length=2 extern=1 sym=_y
+        reloc __TEXT,__text at=12 type=9 pcrel=0 length=2 extern=1 sym=_y
+        reloc __TEXT,__text at=16 type=8 pcrel=1 length=2 extern=1 sym=_e
+        reloc __TEXT,__text at=20 type=9 pcrel=0 length=2 extern=1 sym=_e
+        reloc __DATA,__thread_vars at=0 type=0 pcrel=0 length=3 extern=1 sym=__tlv_bootstrap
+        reloc __DATA,__thread_vars at=16 type=0 pcrel=0 length=3 extern=1 sym=_x$tlv$init
+        reloc __DATA,__thread_vars at=24 type=0 pcrel=0 length=3 extern=1 sym=__tlv_bootstrap
+        reloc __DATA,__thread_vars at=40 type=0 pcrel=0 length=3 extern=1 sym=_y$tlv$init
+        symbol _x$tlv$init type=0xe sect=2 desc=0x0 value=24
+        symbol _y type=0xe sect=3 desc=0x0 value=56
+        symbol _y$tlv$init type=0xe sect=4 desc=0x0 value=80
+        symbol _x type=0xf sect=3 desc=0x0 value=32
+        symbol __tlv_bootstrap type=0x1 sect=0 desc=0x0 value=0
+        symbol _e type=0x1 sect=0 desc=0x0 value=0
+        """)
+
+private refusal(o: Object) -> string = write_macho(o, ARM) match
+    Ok(_) -> "written"
+    Err(e) -> e
+
+@test
+tls_macho_refuses_what_it_cannot_write()
+    var a = new_object()
+
+    a.sections.push(sec_of(SkData, 4, 4))
+    a.symbols.push(Symbol("x", DfSection(0, 0, 4), BdGlobal, VsDefault, true))
+    assert_eq(refusal(a), "symbol _x is thread-local, and __DATA,__data holds no thread-local image")
+
+    var b = new_object()
+
+    b.sections.push(sec_of(SkTData, 4, 4))
+    b.symbols.push(Symbol("x", DfSection(0, 0, 4), BdGlobal))
+    assert_eq(refusal(b), "symbol _x lies in __DATA,__thread_data, and is not thread-local")
+
+    var c = new_object()
+
+    c.symbols.push(Symbol("x", DfCommon(4, 4), BdGlobal, VsDefault, true))
+    assert_eq(refusal(c), "symbol _x is thread-local and common, which Mach-O cannot hold")
+
+    var d = new_object()
+
+    d.sections.push(sec_of(SkTlv, 24, 8))
+    assert_eq(refusal(d), "section __DATA,__thread_vars: the writer makes the thread-local descriptors, and the object holds some")
+
+    // A thread-local image's zeros carry no bytes, as the zero section's.
+    var e = new_object()
+    var z = sec_of(SkTZero, 4, 4)
+
+    z.bytes.resize(4, 0)
+    e.sections.push(z)
+    assert_eq(refusal(e), "section __DATA,__thread_bss: a zero section holds no bytes, and it has 4")
+
+// An object with no thread-local has no `__thread_vars` and names no `__tlv_bootstrap`.
+@test
+tls_macho_without_thread_locals_adds_nothing()
+    var o = new_object()
+
+    o.sections.push(sec_of(SkData, 4, 4))
+    o.symbols.push(Symbol("g", DfSection(0, 0, 4), BdGlobal))
+
+    val text = dump(write_macho(o, ARM).unwrap())
+
+    assert(!text.contains("__thread_vars"))
+    assert(!text.contains("tlv_bootstrap"))
+
+// The bootstrap's symbol is one, however many descriptors there are, and one the object already holds.
+@test
+tls_macho_one_bootstrap_symbol()
+    var o = new_object()
+
+    o.sections.push(sec_of(SkTData, 8, 4))
+    o.symbols.push(Symbol("_tlv_bootstrap", DfUndefined, BdGlobal))
+    o.symbols.push(Symbol("a", DfSection(0, 0, 4), BdGlobal, VsDefault, true))
+    o.symbols.push(Symbol("b", DfSection(0, 4, 4), BdGlobal, VsDefault, true))
+
+    val text = dump(write_macho(o, ARM).unwrap())
+
+    assert_eq(text.split("\n").count_where((l) -> l.starts_with("symbol __tlv_bootstrap ")), 1)
+    assert_eq(text.split("\n").count_where((l) -> l.starts_with("reloc __DATA,__thread_vars ")), 4)
+
+// -- the EMIT format -----------------------------------------------------------------------------------
+
+// The sample target with AArch64's two thread-local kinds, 6 and 7.
+private tls_target() -> TargetDesc
+    var t = sample_target()
+    var p = how("tlv.page21", FmGotPage, 4, 12, 21, CkSigned, false, [(0, 2, 29), (2, 19, 5)])
+    var q = how("tlv.pageoff12", FmGotPageOff, 4, 3, 9, CkUnsigned, false, [(0, 12, 10)])
+
+    p.tls = true
+    q.tls = true
+    t.hows.push(p)
+    t.hows.push(q)
+    t
+
+private trel(at: u64, sym: u32, k: u16) -> Reloc = Reloc(at, sym, emit_reloc_type(tls_target(), k), 0)
+
+// Text with a thread-local access pair to `x`, its image, and an imported `e`.
+private emit_tls_object() -> Object
+    var o = new_object()
+    var t = section_of(SkText, [0, 0, 0, 0x90, 0, 0, 0x40, 0xf9], 4)
+
+    t.relocs.push(trel(0, 0, 6))
+    t.relocs.push(trel(4, 0, 7))
+    o.sections.push(t)
+    o.sections.push(section_of(SkTData, [5, 0, 0, 0], 4))
+
+    var z = new_section(SkTZero, 16)
+
+    z.size = 32
+    o.sections.push(z)
+    o.symbols.push(Symbol("x", DfSection(1, 0, 4), BdGlobal, VsDefault, true))
+    o.symbols.push(Symbol("y", DfSection(2, 16, 16), BdLocal, VsDefault, true))
+    o.symbols.push(Symbol("e", DfUndefined, BdGlobal, VsDefault, true))
+    o
+
+@test
+tls_emit_round_trips()
+    val b = write_emit(emit_tls_object(), tls_target()).unwrap()
+
+    read_emit(b.view()) match
+        Ok(f) ->
+            assert_eq(describe(f.obj), raw"""
+                section text align=4 size=8 bytes=0,0,0,144,0,0,64,249
+                  reloc at=0 sym=0 kind=6 tlv.page21 pcrel=true log=2 addend=0
+                  reloc at=4 sym=0 kind=7 tlv.pageoff12 pcrel=false log=2 addend=0
+                section tdata align=4 size=4 bytes=5,0,0,0
+                section tzero align=16 size=32 bytes=
+                symbol x section 1 at 0 size 4 bind=global hidden=false tls=true
+                symbol y section 2 at 16 size 16 bind=local hidden=false tls=true
+                symbol e undefined bind=global hidden=false tls=true
+                """)
+            assert(f.target == tls_target())
+            assert_eq(f.target.hows[6].tls, true)
+            assert_eq(f.target.hows[5].tls, false)
+        Err(e) -> panic(e.text())
+
+private emit_refused(o: Object) -> string = write_emit(o, tls_target()) match
+    Ok(_) -> "written"
+    Err(e) -> e
+
+@test
+tls_emit_a_thread_local_kind_names_a_thread_local_alone()
+    var a = emit_tls_object()
+
+    a.sections[0].relocs[0] = trel(0, 0, 4)
+    assert_eq(emit_refused(a), "section text: relocation 0 at 0: got.page21 names thread-local symbol x, which only a thread-local kind reaches")
+
+    var b = emit_tls_object()
+
+    b.symbols.push(Symbol("plain", DfUndefined, BdGlobal))
+    b.sections[0].relocs[1] = trel(4, 3, 7)
+    assert_eq(emit_refused(b), "section text: relocation 1 at 4: tlv.pageoff12 reaches a thread-local, and symbol plain is not one")
+
+@test
+tls_emit_symbols_lie_where_their_flag_says()
+    var a = emit_tls_object()
+
+    a.sections.push(section_of(SkData, [0, 0, 0, 0], 4))
+    a.symbols.push(Symbol("d", DfSection(3, 0, 4), BdGlobal, VsDefault, true))
+    assert_eq(emit_refused(a), "symbol d is thread-local, and data is not a thread-local section")
+
+    var b = emit_tls_object()
+
+    b.symbols.push(Symbol("n", DfSection(1, 0, 4), BdLocal))
+    assert_eq(emit_refused(b), "symbol n lies in tdata, a thread-local section, and is not thread-local")
+
+    var c = emit_tls_object()
+
+    c.symbols.push(Symbol("c", DfCommon(8, 8), BdGlobal, VsDefault, true))
+    assert_eq(emit_refused(c), "symbol c is thread-local, and a thread-local is never common")
+
+    var d = emit_tls_object()
+    var tz = new_section(SkTZero, 4)
+
+    d.sections[2] = tz
+    d.sections[2].size = 4
+    d.sections[2].bytes.resize(4, 0)
+    assert_eq(emit_refused(d), "section tzero: a zero section holds no bytes, and it has 4")
+
+    var e = emit_tls_object()
+
+    e.sections.push(new_section(SkTlv, 8))
+    assert_eq(emit_refused(e), "section tlv: thread-local descriptors are made by a linker, and an EMIT object holds none")
+
+// A kind's flags hold the branch bit and the thread-local bit, and no other.
+@test
+tls_emit_reader_refuses_unknown_kind_flags_and_section_kinds()
+    val b = write_emit(emit_tls_object(), tls_target()).unwrap()
+    val k = table_at(b, TAG_KINDS) + 6 * 32
+    var c = copy(b)
+
+    c[usize(k + 9)] = 4
+    assert_eq(read_text(c), s"refused: kind tlv.page21: unknown flags 0x4 (at byte ${k + 9})")
+
+    var d = copy(b)
+    val s = table_at(b, TAG_SECTIONS) + 32
+
+    d[usize(s)] = 8
+    assert_eq(read_text(d), s"refused: section 1: unknown kind 8 (at byte ${s})")
+
+// A thread-local kind reads the descriptor's slot, a GOT formula, and is no branch.
+@test
+tls_target_kinds_are_checked()
+    var t = tls_target()
+
+    assert_eq(check_target(t), "")
+    t.hows[6].formula = FmPage
+    assert_eq(check_target(t), "tlv.page21 reaches a thread-local, which only through its descriptor's slot, not by page")
+
+    var u = tls_target()
+
+    u.hows[7].branch = true
+    assert_eq(check_target(u), "tlv.pageoff12 reaches a thread-local, which is no branch target")

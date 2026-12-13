@@ -1,0 +1,286 @@
+module sh.sysl.emit.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{parse_module}
+import sh.sysl.emit.obj.{Object, SkTData, SkTZero, sec_kind_name, DfSection, DfUndefined}
+
+// Thread-locals through AArch64 (D615, D616): `@x` of a thread-local selected as `tlv`, one per use
+// unoptimised and once per function at its entry when hoisted, an offset added from it; a function whose
+// only call is a `tlv` framed as one that calls; `tlv` run in the MIR interpreter at every stage; and the
+// fixups and object an encoded `tlv` leaves.
+
+private val TLS = raw"""
+    emit 1
+
+    layout %pair = struct { i32 @0, i64 @8 } size 16 align 8
+
+    global @t : i32 = i32 5, align 4, thread_local, export
+    global @p : %pair = { 0: i32 1, 8: i64 2 }, align 8, thread_local
+    global @e : i32, align 4, thread_local, export, extern
+
+    """
+
+// `TLS` and `body` selected with the thread-locals hoisted, printed.
+private hoisted(body: string) -> string
+    val m = parse_module(TLS + body, 64).unwrap()
+
+    select_module(m, true) match
+        Ok(mm) ->
+            for f in mm.funcs
+                val v = verify_mir(m, f)
+
+                if v != "" then return "verify: " + v + "\n" + print_mir(mm)
+
+            print_mir(mm)
+        Err(e) -> "refused: " + e
+
+private val TWO_USES = raw"""
+    func @main(%i: i32) -> i32 {
+        %a = load i32, @t, align 4
+        %b = load i64, ptr.add(@p, i64 8), align 8
+        %c = trunc.wrap i32, %b
+        %d = add.wrap %a, %c
+        store %d, @t, align 4
+        ret %d
+    }
+    """
+
+// Unoptimised, every use is its own `tlv`, its offset folded in.
+@test
+tls_selected_per_use()
+    assert_eq(selected_flat(TLS + TWO_USES), raw"""
+        mir 1 aarch64 selected
+
+        func @main {
+            %i:gpr32 = arg w0
+            %0:gpr64 = tlv @t
+            %a:gpr32 = ldr.w [%0]
+            %1:gpr64 = tlv @p + 8
+            %b:gpr64 = ldr.x [%1]
+            %c:gpr32 = copy %b
+            %d:gpr32 = add.w %a, %c
+            %2:gpr64 = tlv @t
+            str.w %d, [%2]
+            ret w0: %d
+        }
+        """)
+
+// Hoisted, each thread-local is one `tlv` at the entry, after the arguments, in the order first named; a
+// use at an offset adds it to that.
+@test
+tls_selected_once_at_the_entry()
+    assert_eq(hoisted(TWO_USES), raw"""
+        mir 1 aarch64 selected
+
+        func @main {
+            %i:gpr32 = arg w0
+            %0:gpr64 = tlv @t
+            %1:gpr64 = tlv @p
+            %a:gpr32 = ldr.w [%0]
+            %2:gpr64 = add.x %1, 8
+            %b:gpr64 = ldr.x [%2]
+            %c:gpr32 = copy %b
+            %d:gpr32 = add.w %a, %c
+            str.w %d, [%0]
+            ret w0: %d
+        }
+        """)
+
+// A use inside a loop reads the entry's `tlv`: the loop calls nothing.
+@test
+tls_hoisted_out_of_a_loop()
+    val text = raw"""
+        func @main(%n: i32) -> i32 {
+            br ^loop(i32 0)
+            ^loop(%k: i32):
+            %v = load i32, @t, align 4
+            %w = add.wrap %v, i32 1
+            store %w, @t, align 4
+            %k2 = add.wrap %k, i32 1
+            %c = cmp.slt %k2, %n
+            br.if %c, ^loop(%k2), ^out
+            ^out:
+            %r = load i32, @t, align 4
+            ret %r
+        }
+        """
+
+    assert_eq(hoisted(text), raw"""
+        mir 1 aarch64 selected
+
+        func @main {
+            %n:gpr32 = arg w0
+            %0:gpr64 = tlv @t
+            %1:gpr32 = movz.w 0x0
+            b ^loop(%1)
+        ^loop(%k:gpr32):
+            %v:gpr32 = ldr.w [%0]
+            %w:gpr32 = add.w %v, 1
+            str.w %w, [%0]
+            %k2:gpr32 = add.w %k, 1
+            cmp.w %k2, %n
+            b.lt ^loop(%k2), ^out
+        ^out:
+            %r:gpr32 = ldr.w [%0]
+            ret w0: %r
+        }
+        """)
+
+// Large and negative offsets from the hoisted address: an immediate when one encodes, else a register.
+@test
+tls_hoisted_offsets()
+    val text = raw"""
+        func @main() -> i64 {
+            %a = load i64, ptr.add(@p, i64 4096), align 8
+            %b = load i64, ptr.add(@p, i64 -16), align 8
+            %c = load i64, ptr.add(@p, i64 4097), align 8
+            %d = add.wrap %a, %b
+            %r = add.wrap %d, %c
+            ret %r
+        }
+        """
+
+    assert_eq(hoisted(text), raw"""
+        mir 1 aarch64 selected
+
+        func @main {
+            %0:gpr64 = tlv @p
+            %1:gpr64 = add.x %0, 4096
+            %a:gpr64 = ldr.x [%1]
+            %2:gpr64 = sub.x %0, 16
+            %b:gpr64 = ldr.x [%2]
+            %3:gpr64 = movz.x 0x1001
+            %4:gpr64 = add.x %0, %3
+            %c:gpr64 = ldr.x [%4]
+            %d:gpr64 = add.x %a, %b
+            %r:gpr64 = add.x %d, %c
+            ret x0: %r
+        }
+        """)
+
+// A function that uses no thread-local is selected as before, hoisted or not.
+@test
+tls_hoisting_leaves_other_functions_alone()
+    val text = "func @main(%a: i32) -> i32 {\n    ret %a\n}\n"
+
+    assert_eq(hoisted(text), selected_flat(TLS + text))
+
+// A function whose only call is a `tlv` saves the frame record, as one that calls must, and its result
+// may live in any register.
+@test
+tls_leaf_is_framed()
+    assert_eq(final_text(TLS + "func @main() -> i32 {\n    %a = load i32, @t, align 4\n    ret %a\n}\n"), raw"""
+        mir 1 aarch64 final
+
+        func @main {
+            stp x29, x30, [sp, -16]!
+            add.fp 0
+            %x0:gpr64 = tlv @t
+            %w0:gpr32 = ldr.w [%x0]
+            ldp x29, x30, [sp], 16
+            ret w0: %w0
+        }
+        """)
+
+// An argument live across a `tlv` stays where it is: `x0` is kept around the call.
+@test
+tls_argument_survives_the_access()
+    assert_eq(final_text(TLS + "func @main(%a: i32) -> i32 {\n    %b = load i32, @t, align 4\n    %c = add.wrap %a, %b\n    ret %c\n}\n"), raw"""
+        mir 1 aarch64 final
+
+        func @main {
+            stp x29, x30, [sp, -16]!
+            add.fp 0
+            %w0:gpr32 = arg w0
+            %x1:gpr64 = tlv @t
+            %w1:gpr32 = ldr.w [%x1]
+            %w0:gpr32 = add.w %w0, %w1
+            ldp x29, x30, [sp], 16
+            ret w0: %w0
+        }
+        """)
+
+// The MIR interpreter runs `tlv` as the IR's runs the global, selected, allocated and framed.
+@test
+tls_runs_at_every_stage()
+    val text = TLS + raw"""
+        func @bump(%k: i32) -> i32 {
+            %v = load i32, @t, align 4
+            %w = add.wrap %v, %k
+            store %w, @t, align 4
+            %q = load i32, @p, align 4
+            %r = add.wrap %w, %q
+            ret %r
+        }
+
+        func @main(%a: i32) -> i32 {
+            %x = call @bump(%a)
+            %y = call @bump(i32 3)
+            %s = load i64, ptr.add(@p, i64 8), align 8
+            %t = trunc.wrap i32, %s
+            %z = add.wrap %x, %y
+            %r = add.wrap %z, %t
+            ret %r
+        }
+        """
+    var cases: Buf[Buf[u64]] = buf()
+
+    for v in [u64(0), 1, 100, 0xffffffff]
+        var c: Buf[u64] = buf()
+
+        c.push(v)
+        cases.push(c)
+
+    var views: Buf[[]const u64] = buf()
+
+    for c in cases
+        views.push(c.view())
+
+    assert_eq(differ(text, views.view()), "ret i32 17\nret i32 19\nret i32 217\nret i32 15")
+    assert_eq(differ_alloc(text, views.view()), differ(text, views.view()))
+    assert_eq(differ_final(text, views.view()), differ(text, views.view()))
+
+// The object's sections, symbols and text relocations, a line each.
+private object_text(o: Object) -> string
+    var out = ""
+
+    for s in o.sections
+        out = out + s"section ${sec_kind_name(s.kind)} size ${s.size} align ${s.align} relocs ${s.relocs.len()}\n"
+
+    for y in o.symbols
+        val at = y.def match
+            DfSection(sec, off, size) -> s"${sec_kind_name(o.sections[usize(sec)].kind)}+${off} size ${size}"
+            DfUndefined -> "undefined"
+            _ -> "common"
+
+        out = out + s"symbol ${y.name} ${at}${if y.tls then " tls" else ""}\n"
+
+    for r in o.sections[0].relocs
+        out = out + s"reloc ${r.at} ${r.rel.name} ${o.symbols[usize(r.sym)].name}\n"
+
+    out
+
+// Assembled, a thread-local is its image in the thread-local data or zeros, a thread-local symbol, and
+// each access leaves the descriptor-slot pair of relocations against it; an imported one is an undefined
+// thread-local symbol.
+@test
+tls_object_holds_images_and_tlvp_relocations()
+    val m = parse_module(TLS + "global @z : i64 = i64 0, align 8, thread_local\n\nfunc @main() -> i32 {\n    %a = load i32, @t, align 4\n    %b = load i32, @e, align 4\n    store i64 1, @z, align 8\n    %c = add.wrap %a, %b\n    ret %c\n}\n", 64).unwrap()
+
+    assert_eq(object_text(compile_object(m).unwrap()), raw"""
+        section text size 108 align 4 relocs 6
+        section tdata size 24 align 8 relocs 0
+        section tzero size 8 align 8 relocs 0
+        symbol main text+0 size 108
+        symbol t tdata+0 size 4 tls
+        symbol p tdata+8 size 16 tls
+        symbol z tzero+0 size 8 tls
+        symbol e undefined tls
+        reloc 8 tlvp_load_page21 t
+        reloc 12 tlvp_load_pageoff12 t
+        reloc 32 tlvp_load_page21 e
+        reloc 36 tlvp_load_pageoff12 e
+        reloc 68 tlvp_load_page21 z
+        reloc 72 tlvp_load_pageoff12 z
+        """)

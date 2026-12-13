@@ -6,7 +6,7 @@ import sysl.fmt
 import sysl.math.max
 import sysl.slices.align_up
 import sh.sysl.emit.obj.{EmitFile, Object, Section, Symbol, Reloc, SecKind, SkText, SkConst, SkConstRel, SkCString, SkData,
-                         SkZero, sec_kind_name, Bind, BdLocal, BdGlobal, BdWeak, DfSection, DfUndefined, DfCommon, TargetDesc,
+                         SkZero, SkTData, SkTZero, SkTlv, sec_kind_name, sec_is_zero, sec_is_tls, Bind, BdLocal, BdGlobal, BdWeak, DfSection, DfUndefined, DfCommon, TargetDesc,
                          RelocHow, RelocAt, Role, RlStub, RlIsland, Template, FmAbs, FmGotPage, FmGotPageOff, uses_got,
                          apply_how, how_range}
 
@@ -31,13 +31,16 @@ enum Target derives Eq, Hash
     TgImport(k: u32)
     // Address 0: a weak symbol nothing defines.
     TgZero
+    // Thread-local descriptor `k`, which the linker makes (D619): what a thread-local kind's slot holds.
+    TgDesc(k: u32)
 
 // A symbol the dylib gives: its C name, and whether every reference to it is weak.
 struct Import derives Eq
     name: string
     weak_ref: bool
 
-// The output sections, in the order they are laid out (§ Lay out).
+// The output sections, in the order they are laid out (§ Lay out): the thread-local descriptors, then
+// the thread-local images, data before zeros, then the zero section (D619).
 enum Out derives Hash
     OText
     OConst
@@ -45,9 +48,12 @@ enum Out derives Hash
     OGot
     OConstRel
     OData
+    OTlv
+    OTData
+    OTZero
     OZero
 
-val OUTS: [7]Out = [OText, OConst, OCString, OGot, OConstRel, OData, OZero]
+val OUTS: [10]Out = [OText, OConst, OCString, OGot, OConstRel, OData, OTlv, OTData, OTZero, OZero]
 
 out_index(o: Out) -> usize = OUTS[..].position((x) -> x == o).unwrap()
 
@@ -58,6 +64,9 @@ private out_of(k: SecKind) -> Out = k match
     SkConstRel -> OConstRel
     SkData -> OData
     SkZero -> OZero
+    SkTData -> OTData
+    SkTZero -> OTZero
+    SkTlv -> OTlv
 
 // An output section: its bytes (none for the zero section), its size, its alignment, and the address the
 // executable writer gives it.
@@ -131,6 +140,11 @@ private struct Global
     align: u64
     strong_ref: bool
     refs: Buf[u32]
+    // Whether its symbols are thread-local, as the first input naming it said, and that input; whether a
+    // later one disagreed (reported once).
+    tls: bool = false
+    tls_from: u32 = 0
+    tls_clash: bool = false
 
 // What resolution makes: the target of every symbol of every input, the imports, and the commons.
 struct Resolved
@@ -141,7 +155,8 @@ struct Resolved
 
 private quote(s: string) -> string = "'" + s + "'"
 
-// The inputs resolved against each other and against `exports`, a dylib's names (D566, D567, D571).
+// The inputs resolved against each other and against `exports`, a dylib's names (D566, D567, D571, D619):
+// every symbol of one name is thread-local, or none is.
 resolve(inputs: Buf[Input], d: Dylib) -> Result[Resolved, Buf[string]]
     var errors: Buf[string] = buf()
     var index: Map[string, u32] = map()
@@ -153,20 +168,22 @@ resolve(inputs: Buf[Input], d: Dylib) -> Result[Resolved, Buf[string]]
         for k in 0..<o.symbols.len()
             val y = o.symbols[k]
 
-            if y.tls
-                errors.push(s"${inputs[i].name}: symbol ${quote(y.name)} is thread-local, and the EMIT linker does not lay out thread-local storage")
-                continue
-
             if y.bind == BdLocal then continue
 
             val g = index.get(y.name) match
                 Some(g) -> g
                 None ->
-                    globals.push(Global(y.name, 0, 0, 0, 0, 0, false, buf()))
+                    globals.push(Global(y.name, 0, 0, 0, 0, 0, false, buf(), y.tls, u32(i)))
                     index.put(y.name, u32(globals.len() - 1))
                     u32(globals.len() - 1)
 
             var x = globals[usize(g)]
+
+            if x.tls != y.tls && !x.tls_clash
+                val (yes, no) = if y.tls then (u32(i), x.tls_from) else (x.tls_from, u32(i))
+
+                errors.push(s"symbol ${quote(y.name)} is thread-local in ${inputs[usize(yes)].name} and not in ${inputs[usize(no)].name}")
+                x.tls_clash = true
 
             y.def match
                 DfUndefined ->
@@ -213,7 +230,10 @@ resolve(inputs: Buf[Input], d: Dylib) -> Result[Resolved, Buf[string]]
             gtarget.push(TgCommon(u32(commons.len())))
             commons.push((x.name, x.size, x.align))
         else if d.exports.has(x.name)
-            if d.tls.has(x.name) then errors.push(s"symbol ${quote(x.name)} of ${d.install_name} is thread-local, and the EMIT linker does not lay out thread-local storage")
+            if d.tls.has(x.name)
+                errors.push(s"symbol ${quote(x.name)} of ${d.install_name} is thread-local, and the EMIT linker does not bind a thread-local import")
+            else if x.tls
+                errors.push(s"symbol ${quote(x.name)} is thread-local in ${x.refs.map((r) -> inputs[usize(r)].name).join(", ")}, and ${d.install_name}'s is not")
 
             gtarget.push(TgImport(u32(imports.len())))
             imports.push(Import(x.name, !x.strong_ref))
@@ -397,9 +417,47 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
 
         if u != t then return Err(one(s"${inputs[i].name}: its target ${quote(u.name)} is described differently from ${inputs[0].name}'s"))
 
-    val r = resolve(inputs, d)?
+    var r = resolve(inputs, d)?
     var errors: Buf[string] = buf()
     var warnings: Buf[string] = buf()
+
+    // The thread-local descriptors (D619): one per thread-local definition the link keeps — each local
+    // one and each global's winner — in input order, each the place of its image.
+    var desc_of: Map[Target, u32] = map()
+    var descs: Buf[Target] = buf()
+    var desc_names: Buf[string] = buf()
+
+    for i in 0..<inputs.len()
+        val o = inputs[i].file.obj
+
+        for k in 0..<o.symbols.len()
+            val y = o.symbols[k]
+
+            if !y.tls then continue
+
+            y.def match
+                DfSection(sec, off, _) ->
+                    val at = TgPlace(u32(i), sec, off)
+
+                    if y.bind != BdLocal && r.targets[i][k] != at then continue
+
+                    if desc_of.get(at).is_none()
+                        desc_of.put(at, u32(descs.len()))
+                        descs.push(at)
+                        desc_names.push(y.name)
+                _ -> ()
+
+    // What a kind's slot holds: a thread-local kind's, the descriptor of the image it names.
+    val slot = (h: RelocHow, to: Target) -> if h.tls then desc_of.get(to).map((k) -> TgDesc(k)).unwrap_or(to) else to
+    // A descriptor's first word is bound to the loader's bootstrap, which libSystem exports.
+    var boot: u32 = 0
+
+    if descs.len() > 0
+        if !d.exports.has("_tlv_bootstrap") then return Err(one(s"thread-local descriptors need '_tlv_bootstrap', which ${d.install_name} does not export"))
+
+        boot = r.imports.position((m) -> m.name == "_tlv_bootstrap").map((k) -> u32(k)).unwrap_or(u32(r.imports.len()))
+
+        if usize(boot) == r.imports.len() then r.imports.push(Import("_tlv_bootstrap", false))
 
     // The output sections, and each input section's place in them.
     var outs: Buf[OutSec] = buf()
@@ -440,7 +498,7 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
                                 stubs.push(k)
                         _ -> ()
 
-                if uses_got(h.formula) then add_got(got_of, got, to)
+                if uses_got(h.formula) then add_got(got_of, got, slot(h, to))
 
     for k in stubs
         add_got(got_of, got, TgImport(k))
@@ -552,7 +610,7 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
             val al = kept_align(s.align, s"${inputs[i].name}: section ${sec_kind_name(s.kind)}", warnings)
             val at = align_up(x.size, al)
 
-            if s.kind != SkZero
+            if !sec_is_zero(s.kind)
                 x.bytes.resize(usize(at), 0)
                 x.bytes.extend(s.bytes.view())
 
@@ -584,6 +642,14 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
     gs.align = ptr
     outs[out_index(OGot)] = gs
 
+    // The descriptors, three pointers each: the bootstrap, a key the loader fills in, the image's offset.
+    var tv = outs[out_index(OTlv)]
+
+    tv.bytes.resize(usize(3 * ptr * u64(descs.len())), 0)
+    tv.size = 3 * ptr * u64(descs.len())
+    tv.align = ptr
+    outs[out_index(OTlv)] = tv
+
     // The executable writer's layout gives every output section its address.
     layout_macho(outs, p.stub_off, u64(stubs.len()), stub_size, d.install_name)
 
@@ -593,6 +659,7 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
         TgCommon(c) -> Some(outs[out_index(OZero)].addr + common_at[usize(c)])
         TgImport(_) -> None
         TgZero -> Some(u64(0))
+        TgDesc(k) -> Some(outs[out_index(OTlv)].addr + 3 * ptr * u64(k))
     val got_addr = (to: Target) -> got_of.get(to).map((k) -> outs[out_index(OGot)].addr + ptr * u64(k)).unwrap_or(0)
     val stub_addr = (k: u32) -> outs[out_index(OText)].addr + p.stub_off + stub_size * u64(k)
     var fixups: Buf[Fixup] = buf()
@@ -624,6 +691,11 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
 
                 var s_addr: u64 = 0
                 var addend = x.addend
+                val key = slot(h, to)
+
+                if h.tls && !(key is TgDesc(_))
+                    errors.push(s"${where}: ${h.name} reaches a thread-local defined nowhere, which has no descriptor")
+                    continue
 
                 if uses_got(h.formula)
                     ()
@@ -648,7 +720,7 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
                             continue
                         _ -> s_addr = addr_of(to).unwrap()
 
-                apply_how(h, t.page_log2, RelocAt(s_addr, addend, pc, got_addr(to)), out.bytes, usize(at)) match
+                apply_how(h, t.page_log2, RelocAt(s_addr, addend, pc, got_addr(key)), out.bytes, usize(at)) match
                     Ok(_) -> ()
                     Err(e) -> errors.push(s"${where}: ${e}")
 
@@ -686,6 +758,23 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
             TgZero -> ()
             to -> fixups.push(Fixup(u32(out_index(OGot)), off, false, addr_of(to).unwrap(), 0, 0))
 
+    // Each descriptor: its first word bound to the bootstrap, its third the image's offset from the start
+    // of the thread-local images — the data's, or the zeros' when there is no data — as the loader reads it.
+    val tdata = outs[out_index(OTData)]
+    val tbase = if tdata.size > 0 then tdata.addr else outs[out_index(OTZero)].addr
+    var tvb = outs[out_index(OTlv)]
+
+    for k in 0..<descs.len()
+        val at = 3 * ptr * u64(k)
+        val image = addr_of(descs[k]).unwrap() - tbase
+
+        fixups.push(Fixup(u32(out_index(OTlv)), at, true, 0, boot, 0))
+
+        for j in 0..<ptr
+            tvb.bytes[usize(at + 2 * ptr + j)] = u8((image >> u64(8 * j)) & 0xff)
+
+    outs[out_index(OTlv)] = tvb
+
     // The entry point, and the symbols of the executable's table.
     var entry: u64 = 0
     var symbols: Buf[ExeSym] = buf()
@@ -706,6 +795,17 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
 
                     // A local string is a label of the strings, not a symbol (D182).
                     if !global && o.sections[usize(sec)].kind == SkCString then continue
+
+                    // A thread-local is its descriptor, and its image is `x$tlv$init`, local, as Apple's
+                    // linker names them.
+                    if y.tls
+                        desc_of.get(TgPlace(u32(i), sec, off)) match
+                            Some(dk) ->
+                                symbols.push(ExeSym(y.name, u32(out_index(OTlv)), addr_of(TgDesc(dk)).unwrap(), global))
+                                symbols.push(ExeSym(y.name + "$tlv$init", pl.out, base_of(pl) + off, false))
+                            None -> ()
+
+                        continue
 
                     symbols.push(ExeSym(y.name, pl.out, base_of(pl) + off, global))
 
@@ -747,7 +847,8 @@ private copy_into(dst: Buf[u8], at: u64, src: Buf[u8])
 private pointer_fixup(fixups: Buf[Fixup], bytes: Buf[u8], h: RelocHow, ptr: u64, out: u32, kind: Out, at: u64, to: Target, addend: i64, addr: Option[u64]) -> string
     if u64(h.bytes) != ptr then return s"${h.name} is absolute over ${h.bytes} bytes, not a pointer's ${ptr}, and a position-independent executable has no place for it"
 
-    if kind != OConstRel && kind != OData then return s"a pointer in ${out_name(kind)}, which the loader cannot write"
+    // A thread-local image's pointer is fixed in the image, which each thread's copy is then made from.
+    if kind != OConstRel && kind != OData && kind != OTData then return s"a pointer in ${out_name(kind)}, which the loader cannot write"
 
     if at % 4 != 0 then return s"a pointer the loader fills in must be at a multiple of 4"
 
@@ -777,4 +878,7 @@ out_name(o: Out) -> string = o match
     OGot -> "got"
     OConstRel -> "const.rel"
     OData -> "data"
+    OTlv -> "tlv"
+    OTData -> "tdata"
+    OTZero -> "tzero"
     OZero -> "zero"

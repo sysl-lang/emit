@@ -142,6 +142,10 @@ struct Selector
     sret_size: u64
     // A refusal met while selecting an operation for its user.
     err: string
+    // Whether each thread-local's address is computed once, at the entry (D616), and by global: the
+    // virtual register holding it there, or `NO_ID`.
+    hoist: bool = false
+    tls: Buf[u32] = buf()
 
     // -- types and values -------------------------------------------------------------------------
 
@@ -247,10 +251,55 @@ struct Selector
 
     // Module constant `c`, of type `t`, in a register.
     constant(*self, c: ConstId, t: TypeId) -> ValueId = self.m.const_at(c) match
-        CAddr(_, s, off) -> self.emit1(MAdr(s, off), [], RcGpr64)
+        CAddr(_, s, off) -> if is_tls(self.m, s) then self.tls_addr(s, off) else self.emit1(MAdr(s, off), [], RcGpr64)
         CInt(_, w) -> self.materialise(low(w[0], self.bits(t)), self.sz(t))
         CFloat(_, w) -> self.float_const(low(w[0], self.bits(t)), self.fz(t))
         _ -> if self.is_float(t) then self.float_const(0, self.fz(t)) else self.zero(self.sz(t))
+
+    // The running thread's copy of thread-local `s`, plus `off` (D615, D616): from the function's one
+    // `tlv` of it at the entry when hoisted, else a `tlv` here.
+    tls_addr(*self, s: Sym, off: i64) -> ValueId
+        if !self.hoist then return self.emit1(MTlv(s, off), [], RcGpr64)
+
+        val base = s match
+            SymGlobal(g) -> self.tls[g.ix()]
+            _ -> NO_ID
+
+        if base == NO_ID then return self.emit1(MTlv(s, off), [], RcGpr64)
+
+        if off == 0 then return ValueId(base)
+
+        val w = u64.wrap(off)
+        val mag = if off < 0 then ~w + 1 else w
+
+        if is_arith_imm(mag) then return self.emit1(MAluI(if off < 0 then AlSub else AlAdd, SzX, mag), [ValueId(base)], RcGpr64)
+
+        self.emit1(MAlu(AlAdd, SzX, SkLsl, 0), [ValueId(base), self.materialise(w, SzX)], RcGpr64)
+    end tls_addr
+
+    // Each thread-local the operands of blocks `order` name, its `tlv` at the entry, in the order first
+    // named.
+    hoist_tls(*self, order: Buf[BlockId])
+        for b in order
+            for i in self.src.block_at(b).insts
+                for v in self.src.args(i)
+                    self.hoist_one(v)
+
+                val n = self.src.inst_at(i)
+
+                for k in 0..<n.succ_len
+                    for v in self.src.succ_args(self.src.succ(i, k))
+                        self.hoist_one(v)
+    end hoist_tls
+
+    private hoist_one(*self, v: ValueId)
+        self.src.value_at(v).def match
+            DConst(c) -> self.m.const_at(c) match
+                CAddr(_, SymGlobal(g), _) ->
+                    if self.m.globals[g.ix()].thread_local && self.tls[g.ix()] == NO_ID
+                        self.tls[g.ix()] = u32(self.emit1(MTlv(SymGlobal(g), 0), [], RcGpr64))
+                _ -> ()
+            _ -> ()
 
     zero(*self, sz: Sz) -> ValueId = self.emit1(MMovz(sz, 0, 0), [], class_of(sz))
 
@@ -706,7 +755,7 @@ cc_swap(cc: Cc) -> Cc = cc match
 // -- functions and modules ------------------------------------------------------------------------
 
 // The selected copy of IR function `f` (legal and flat), or the first refusal.
-select_func(m: &Module, f: &Function, pats: Patterns[Selector, SKey]) -> Result[&MFunc, string]
+select_func(m: &Module, f: &Function, pats: Patterns[Selector, SKey], hoist: bool = false) -> Result[&MFunc, string]
     val g = new_func[A64](f.name, f.sig, f.linkage, [])
 
     g.effects = f.effects
@@ -749,7 +798,8 @@ select_func(m: &Module, f: &Function, pats: Patterns[Selector, SKey]) -> Result[
                     uses[v.ix()] += 1
                     use_block[v.ix()] = u32(b)
 
-    var c = Selector(m, f, g, vals, zext, blocks, uses, use_block, pending, g.entry(), NOWHERE, buf(), buf(), pats, own, None, 0, "")
+    var c = Selector(m, f, g, vals, zext, blocks, uses, use_block, pending, g.entry(), NOWHERE, buf(), buf(), pats, own, None, 0, "",
+        hoist, buf_filled(m.globals.len(), NO_ID))
 
     // Every block is made first, in reverse postorder, so a branch may name one selected after it.
     for b in order
@@ -774,6 +824,8 @@ select_func(m: &Module, f: &Function, pats: Patterns[Selector, SKey]) -> Result[
     val e = c.prologue()
 
     if e != "" then return Err(e)
+
+    if hoist then c.hoist_tls(order)
 
     for b in order
         c.cur = BlockId(c.blocks[b.ix()])
@@ -841,17 +893,22 @@ private touches_env(op: Op) -> bool = op match
     _ -> fp_touches(op_env(op))
 
 // Selects every function of `m`, which is legal and flat; the declarations stay in `m`, where a call
-// names them.
-select_module(m: &Module) -> Result[MirModule, string]
+// names them. With `hoist`, each function reaches each thread-local once, at its entry (D616).
+select_module(m: &Module, hoist: bool = false) -> Result[MirModule, string]
     val pats = select_patterns()
     var out: Buf[&MFunc] = buf()
 
     for f in m.funcs
         if !f.is_defined() then continue
 
-        out.push(select_func(m, f, pats)?)
+        out.push(select_func(m, f, pats, hoist)?)
 
     Ok(MirModule(m, out))
+
+// Whether `s` names a thread-local global of `m`.
+is_tls(m: &Module, s: Sym) -> bool = s match
+    SymGlobal(g) -> g.ix() < m.globals.len() && m.globals[g.ix()].thread_local
+    _ -> false
 
 // Compiles `m` for AArch64 to selected MIR, in place: it is checked for what the convention cannot place
 // yet, legalised, flattened, then selected, with no stage's checkers run — the stages alone, as the

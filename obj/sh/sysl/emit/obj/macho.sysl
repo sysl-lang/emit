@@ -19,6 +19,9 @@ val LC_SEGMENT_64: u32 = 0x19
 val LC_BUILD_VERSION: u32 = 0x32
 val S_ZEROFILL: u32 = 0x1
 val S_CSTRING_LITERALS: u32 = 0x2
+val S_THREAD_LOCAL_REGULAR: u32 = 0x11
+val S_THREAD_LOCAL_ZEROFILL: u32 = 0x12
+val S_THREAD_LOCAL_VARIABLES: u32 = 0x13
 val S_ATTR_PURE_INSTRUCTIONS: u32 = 0x80000000
 val S_ATTR_SOME_INSTRUCTIONS: u32 = 0x400
 val N_EXT: u64 = 0x01
@@ -58,6 +61,9 @@ macho_section(k: SecKind) -> (string, string, u32) = k match
     SkCString -> ("__TEXT", "__cstring", S_CSTRING_LITERALS)
     SkData -> ("__DATA", "__data", 0)
     SkZero -> ("__DATA", "__bss", S_ZEROFILL)
+    SkTData -> ("__DATA", "__thread_data", S_THREAD_LOCAL_REGULAR)
+    SkTZero -> ("__DATA", "__thread_bss", S_THREAD_LOCAL_ZEROFILL)
+    SkTlv -> ("__DATA", "__thread_vars", S_THREAD_LOCAL_VARIABLES)
 
 private sec_title(k: SecKind) -> string
     val (seg, name, _) = macho_section(k)
@@ -101,7 +107,7 @@ private check_sections(o: Object) -> string
 
         if !is_power_of_two(s.align) then return s"section ${t}: alignment ${s.align} is not a power of two"
 
-        if s.kind == SkZero
+        if sec_is_zero(s.kind)
             if s.bytes.len() != 0 then return s"section ${t}: a zero section holds no bytes, and it has ${s.bytes.len()}"
         else if s.size != u64(s.bytes.len())
             return s"section ${t}: its size is ${s.size}, and it holds ${s.bytes.len()} bytes"
@@ -116,8 +122,6 @@ private check_symbol(o: Object, s: Symbol) -> string
     val n = macho_name(o, s)
 
     if s.name == "" then return "a symbol has no name"
-
-    if s.tls then return s"symbol ${n} is thread-local, which this writer does not write"
 
     s.def match
         DfSection(sec, off, size) ->
@@ -194,7 +198,7 @@ private section_relocs(o: Object, x: Section, index: Buf[u32], bytes: Buf[u8]) -
     for k in order
         val r = x.relocs[usize(k)]
 
-        if x.kind == SkZero then return Err(s"section ${t}: a zero section has no bytes to relocate")
+        if sec_is_zero(x.kind) then return Err(s"section ${t}: a zero section has no bytes to relocate")
 
         if usize(r.sym) >= o.symbols.len() then return Err(s"section ${t}: ${r.rel.name} at ${r.at} names symbol ${r.sym}, and there are ${o.symbols.len()}")
 
@@ -234,10 +238,79 @@ private section_relocs(o: Object, x: Section, index: Buf[u32], bytes: Buf[u8]) -
     Ok(out)
 end section_relocs
 
+// -- thread-locals ------------------------------------------------------------------------------------
+
+// A pointer in a descriptor: Mach-O's `*_RELOC_UNSIGNED`, type 0 on every architecture, 8 bytes, its
+// addend in them.
+private val DESC_POINTER = RelocType(0, false, 3, AmInPlace, "unsigned")
+
+// `o` with its thread-locals as Mach-O holds them (D617), as clang writes them: each thread-local symbol
+// `x` defined here becomes a descriptor in `__DATA,__thread_vars` — `__tlv_bootstrap`, a key of 0 the
+// loader fills in, and the address of `x$tlv$init` — and its image keeps its place under that local name;
+// a reference to `x` then names the descriptor, which is what `TLVP_LOAD_*` load. An imported
+// thread-local stays an undefined `_x`. Or why `o`'s thread-locals cannot be written.
+private with_descriptors(o: Object) -> Result[Object, string]
+    var out = new_object()
+
+    for s in o.sections
+        if s.kind == SkTlv then return Err(s"section ${sec_title(s.kind)}: the writer makes the thread-local descriptors, and the object holds some")
+
+        out.sections.push(s)
+
+    for y in o.symbols
+        out.symbols.push(y)
+
+    var vars = new_section(SkTlv, 8)
+    var boot: Option[u32] = None
+
+    for k in 0..<o.symbols.len()
+        val y = o.symbols[k]
+        val n = macho_name(o, y)
+
+        y.def match
+            DfSection(sec, off, size) ->
+                if usize(sec) >= o.sections.len() then continue
+
+                val kind = o.sections[usize(sec)].kind
+
+                if !y.tls
+                    if sec_is_tls(kind) then return Err(s"symbol ${n} lies in ${sec_title(kind)}, and is not thread-local")
+
+                    continue
+
+                if !sec_is_tls(kind) then return Err(s"symbol ${n} is thread-local, and ${sec_title(kind)} holds no thread-local image")
+
+                if boot.is_none()
+                    boot = Some(out.find("_tlv_bootstrap") match
+                        Some(i) -> i
+                        None ->
+                            out.symbols.push(Symbol("_tlv_bootstrap", DfUndefined, BdGlobal))
+                            u32(out.symbols.len() - 1))
+
+                val b = boot.unwrap()
+
+                out.symbols.push(Symbol(y.name + "$tlv$init", DfSection(sec, off, size), BdLocal))
+
+                val at = vars.size
+
+                vars.bytes.resize(usize(at + 24), 0)
+                vars.size = at + 24
+                vars.relocs.push(Reloc(at, b, DESC_POINTER, 0))
+                vars.relocs.push(Reloc(at + 16, u32(out.symbols.len() - 1), DESC_POINTER, 0))
+                out.symbols[k] = Symbol(y.name, DfSection(u32(o.sections.len()), at, 24), y.bind, y.vis)
+            DfUndefined -> if y.tls then out.symbols[k] = Symbol(y.name, DfUndefined, y.bind, y.vis)
+            DfCommon(_, _) -> if y.tls then return Err(s"symbol ${n} is thread-local and common, which Mach-O cannot hold")
+
+    if vars.size > 0 then out.sections.push(vars)
+
+    Ok(out)
+end with_descriptors
+
 // -- the object ---------------------------------------------------------------------------------------
 
 // `o` as a Mach-O relocatable object for target `mt`, or why it cannot be one.
-write_macho(o: Object, mt: MachoTarget) -> Result[Buf[u8], string]
+write_macho(given: Object, mt: MachoTarget) -> Result[Buf[u8], string]
+    val o = with_descriptors(given)?
     val bad = check_sections(o)
 
     if bad != "" then return Err(bad)
@@ -255,10 +328,10 @@ write_macho(o: Object, mt: MachoTarget) -> Result[Buf[u8], string]
     var emitted: Buf[u32] = buf()
 
     for k in 0..<o.sections.len()
-        if o.sections[k].kind != SkZero then emitted.push(u32(k))
+        if !sec_is_zero(o.sections[k].kind) then emitted.push(u32(k))
 
     for k in 0..<o.sections.len()
-        if o.sections[k].kind == SkZero then emitted.push(u32(k))
+        if sec_is_zero(o.sections[k].kind) then emitted.push(u32(k))
 
     var number: Buf[u64] = buf()
     var sec_addr: Buf[u64] = buf()
@@ -279,7 +352,7 @@ write_macho(o: Object, mt: MachoTarget) -> Result[Buf[u8], string]
         sec_addr[k] = addr
         addr += x.size
 
-        if x.kind != SkZero then file_end = addr
+        if !sec_is_zero(x.kind) then file_end = addr
 
     // The symbol table, the string table, and each symbol's place in the table.
     val order = symbol_order(o, sec_addr)
@@ -388,7 +461,7 @@ write_macho(o: Object, mt: MachoTarget) -> Result[Buf[u8], string]
         put_name16(out, seg)
         put64(out, sec_addr[k])
         put64(out, x.size)
-        put32(out, if x.kind == SkZero then 0 else data_at + sec_addr[k])
+        put32(out, if sec_is_zero(x.kind) then 0 else data_at + sec_addr[k])
         put32(out, u64(x.align.trailing_zeros()))
         put32(out, reloff[k])
         put32(out, u64(relocs[k].len()) / RELOC_SIZE)
@@ -428,7 +501,7 @@ write_macho(o: Object, mt: MachoTarget) -> Result[Buf[u8], string]
     for p in emitted
         val k = usize(p)
 
-        if o.sections[k].kind == SkZero then continue
+        if sec_is_zero(o.sections[k].kind) then continue
 
         pad_to(out, data_at + sec_addr[k])
         out.extend(bodies[k].view())
