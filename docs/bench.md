@@ -88,7 +88,9 @@ failed link is collected, listed under `## FAILURES` and on standard error, and 
   marshal (`--units 1`), and prefer a quiet machine for numbers that will be compared.
 - **Median after warm-up.** One untimed run fills the caches and pages in the executable, then the
   median of five runs is shown. The median ignores a single outlier in either direction, where the
-  minimum would flatter a noisy machine and the mean would follow the outlier.
+  minimum would flatter a noisy machine and the mean would follow the outlier. The median is
+  `sysl.buf.median`: a measured value, the lower of the middle two for an even count (before sysl
+  0.20.0 it was their mean).
 - **Noise.** Between the two baseline runs on 2026-12-11, with other sessions' jobs running, run
   times moved by up to 2% and compile times by up to about 10% (they are a few milliseconds each).
   Treat a change smaller than that as noise. clang's compile time is mostly process start-up: about
