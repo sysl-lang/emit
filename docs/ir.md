@@ -768,6 +768,14 @@ Terminators end every plain block:
 | `trap` | trap, always |
 | `unreachable` | undefined behaviour if reached |
 
+**`assume %c`** promises that the `i1` `%c` is 1 wherever the operation is reached: 0 there is
+undefined behaviour (item 7 of § Undefined behaviour), and poison is a decision made on poison (item
+3). It is no terminator, has no result and no effect, and computes nothing; it is held in place by
+having no result, and a pass may delete it (dropping a promise is always sound) but never move it
+earlier. The optimiser reads it as a condition known from the next operation on in everything the
+`assume` dominates, and then drops it, so the condition is never computed for the promise alone;
+legalisation drops any that reach it (`optimizer.md § Facts`). **Decided (Claude, 2026-12-13, D696).**
+
 **Structured regions** sit beside plain blocks. Each is an operation, so it may appear anywhere in a
 block's operation list, and it produces results:
 

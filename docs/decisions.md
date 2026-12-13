@@ -6147,3 +6147,200 @@ refused from C11 on, as before.
 *Keep it under `-ffreestanding`* — §4p6 does not require `<threads.h>` there, but cmit supplies it, and
 a macro saying it does not would be false.
 **Why:** the macro states a fact about the implementation, and the fact changed.
+
+## D690. Facts are data made with each value; a union's are both sides', its soundness the refined side's
+*2026-12-13 · `optimizer.md` § Facts · Decided (Claude, 2026-12-13, D690)*
+
+**Question:** how are known bits and the other facts computed, how wide, and what does a union of
+two values know — and what if the two sides contradict each other?
+**Decision:** every value's facts are computed once, as it is pushed, from its operands' facts:
+known bits (`zero` and `one` masks), a range, and soundness. Bits and range each narrow the other
+once (the range a pattern allows; the high bits an unsigned interval's ends share). Known bits stop
+at 64 bits, as ranges do: nothing is known of an `i100`. A union's bits and range are what *either*
+side says. Soundness is the refined side's alone. A contradiction (a bit known both ways, a range
+whose low end passes its high one) is kept: it says the value is poison wherever it is reached.
+**Alternatives:** *on-demand recursive queries with a depth cutoff* (LLVM's `computeKnownBits`,
+`isKnownNonZero`, `ComputeNumSignBits`) — non-monotone, recomputed per query, and they disagree with
+each other; an acyclic graph lets one pass compute them once. *A union knows what both sides agree
+on* — sound but loses exactly what rules add: a folded or masked alternative is usually the more
+precise one. *Wider known bits* — no rule fires past 64 bits (D343), so they would have no reader.
+*Treat a contradiction as a bug and stop* — it is not one: a value proved always poison has every
+fact.
+**Why:** a fact holds of the value the program as written computes, wherever that value is not
+poison. Where the refined side `a` of a union is not poison, the other side `b` is the same value
+(refinement), so `b`'s facts hold of it too; where `a` is poison, nothing need hold. A rule proved
+with a fact as "poison, or so" on its input, given an input that only refines the original (every
+operation is monotone in refinement), is still a refinement. Soundness is a claim about poison
+itself, which the refining side cannot make for the refined one. Each transfer function is held to
+the interpreter by exhaustion: every pattern of known bits, or every interval, of each operand at
+`i1`–`i4` (`i1`–`i3` for ranges), every value fitting it run, the answer checked to fit — and the
+bitwise operations, addition, subtraction, extension, truncation and known-amount shifts are checked
+to say all there is to say.
+
+## D691. "Not null" and "alignment" are the address's range and known bits
+*2026-12-13 · `optimizer.md` § Facts · Decided (Claude, 2026-12-13, D691); amends § Facts' list of
+kinds*
+
+**Question:** § Facts lists "not null", "alignment" and pointer bases as kinds of their own. How are
+they kept?
+**Decision:** a pointer's facts are its address's: its known bits at the pointer's width and its
+range. "Not null" is an unsigned range starting above 0; alignment is the known low zeros. Sources: a
+slot's address (its alignment, not null), a global's (not weak: its alignment and, for an offset into
+it or one past its end, not null), a function's (not weak: not null), an `alloca`'s result. `ptr.add`
+carries the bits of an addition, `ptr.addr` and `ptr.with_addr` the bits and range of the address.
+Pointer bases are not built: the alias rules' places (D460) are what reads a base.
+**Alternatives:** *three kinds* (`isKnownNonNull`, `getKnownAlignment`, known bits) — LLVM's, and
+they drift apart; one fact says all three. *A weak global as not null* — a weak reference may be to
+nothing, and a weak definition may be replaced by one of another alignment.
+**Why:** one representation, one set of transfer functions, and the comparison rules decide a null
+check by the range the same way they decide an integer comparison.
+
+## D692. "Not poison" is soundness: from operands and from exactness
+*2026-12-13 · `optimizer.md` § Facts · Decided (Claude, 2026-12-13, D692)*
+
+**Question:** where is "not poison" cheap, and how is it computed?
+**Decision:** a value is sound when it is a constant other than `poison`; the result of a `freeze`,
+an `alloca`, or a `trap`-mode operation (a poison operand there is undefined behaviour, so a value it
+gives is never poison); or a node whose operands are all sound and whose operation adds no poison of
+its own — by its mode (`wrap`, `mod`, the bitwise and comparison operations, `select`, `min`/`max`,
+counts, extensions, `trunc.wrap`, `ptr.add` without `inbounds`) or by its operands' ranges (a
+`poison`-mode addition, subtraction or multiplication that cannot overflow, `neg` and `abs` that
+leave out the least value, a shift by less than the width, a division by a divisor never 0 and,
+signed, never MIN by −1, a `trunc.poison` of a value that fits). Parameters, loads and call results
+are not sound.
+**Alternatives:** *a "noundef" attribute on parameters* — the IR has no parameter attributes yet.
+**Why:** each exactness test is a pure function of ranges, held to the interpreter by exhaustion.
+
+## D693. Rules read facts in their side conditions, proved as "poison, or so"
+*2026-12-13 · `optimizer.md` § Rules as data, proved · Decided (Claude, 2026-12-13, D693)*
+
+**Question:** how does a rule state a fact, how is it proved, and how does the session decide it?
+**Decision:** four conditions — `CZero(k, m)` (the bits of `m`, a term over constants at `k`'s width,
+are known 0 in `k`), `CDisjoint(k, j)` (no bit possibly set in both), `CHolds(cc, a, b)` (the facts
+decide `a cc b`), `CSound(k)` (never poison) — and a term `XWidth(slot)`, a slot's width as a
+constant; a term made of literals and widths alone takes the width of where it stands. The
+exhaustive tier skips an assignment where a fact fails and keeps one where its variable is poison;
+the solver asserts `(or p_k fact)`. The session decides each by reading the bound values' facts,
+never by working them out. A fifth, `CVaries(k)` — bound to no constant — says nothing of the value,
+so the proofs ignore it (D699).
+**Alternatives:** *facts as preconditions the prover assumes without poison* — would let a rule that
+is wrong on a poison input through (`select c, 1, y ⇒ or c, y` without "never poison" is refused by
+both tiers, and is LLVM's old bug). *Facts computed at match time* — a recursive query again.
+**Why:** a fact holds where its value is not poison, so the proof must try poison under it; a fact
+that is only read cannot disagree with the one the rule was proved with.
+
+## D694. A `trap` that cannot trap where it stands is the pure `poison`-mode node; a `freeze` of a sound value is the value
+*2026-12-13 · `optimizer.md` § Memory and effects, § Facts · Decided (Claude, 2026-12-13, D694)*
+
+**Question:** D255 promised that "a fact that proves it cannot trap gives it a `poison`-mode
+alternative". By which facts, and where?
+**Decision:** at its own position, a `trap`-mode `add`, `sub`, `mul`, `neg`, `abs`, `div` or `rem`
+becomes the node of its `poison`-mode twin, and the skeleton operation is dropped, when its operands'
+ranges rule out the overflow, or the conditions known there do: `x + 1` (either order) and `x − 1`
+where a condition says `x` is below (above) something, signed or unsigned as the mode asks, at two
+bits or more (an `i1`'s 1 is −1); a divisor known not 0 and, signed, known not −1 or a dividend known
+not MIN. A `freeze` of a sound value is that value.
+**Alternatives:** *a union valid only in a scope* (D256) — the node is shared by every place that
+makes it, so the union would leak; a pinned operation has one place, so it is replaced, not united.
+**Why:** `op.trap` and `op.poison` agree wherever neither traps nor is poison (`tests_scoped` holds
+the interpreter to that by exhaustion), and the program reaching the operation with the condition
+known means the trap never happens there; a poison operand is undefined behaviour either way. The
+pure node may be placed above the guard: there it may be poison, and nothing there reads it.
+
+## D695. A value its facts pin to one number is that number; facts hold at every width to 64
+*2026-12-13 · `optimizer.md` § Facts · Decided (Claude, 2026-12-13, D695)*
+
+**Question:** an `and` of an address four past an alignment of 16 with 7 is 4, though no rule says
+so. And may facts be read at a width no rule is proved at?
+**Decision:** after its rules, a node whose range is one number becomes a union with that constant,
+by the pseudo-rule `known`, which the audit checks against the facts and the samples hold. A pointer
+never does: an address says nothing of what a pointer may reach. Facts are read at any width up to
+64 — a skeleton's use of a comparison its operands decide reads the constant at `i13` too — while a
+rule still fires only where proved.
+**Alternatives:** *a rule `x ⇒ C if x is C`* — the term language has no way to name the constant a
+fact gives. *Facts only at proved widths* — the transfer functions are width-generic code, held to
+the interpreter by exhaustion at `i1`–`i4` and by the same code at 64, unlike a rule's two sides,
+which are data that only a proof ties to the semantics.
+**Why:** it is constant folding by facts, as folding by the interpreter is not a rule either.
+
+## D696. `assume %c`: a promise with no result, read by the session and dropped
+*2026-12-13 · `ir.md` § Control flow · Decided (Claude, 2026-12-13, D696)*
+
+**Question:** the IR's undefined behaviour names "an `assume` whose condition is false", but no
+operation existed. What form does it take, and what reads it?
+**Decision:** `assume %c`, `%c` an `i1`: no result, no effect, no terminator. 0 is undefined
+behaviour item 7 and poison item 3 in the interpreter. The session records `%c = 1` from the next
+operation on in everything the `assume` dominates and drops the operation, so the condition is not
+computed for the promise; legalisation drops any that reach it (at `-O0`). Truths now carry the
+operation they hold from, so one made inside a flow node — by an `assume`, or by an access (D697) —
+is not read by an operation before it, which matters: a trap before a broken promise is observable,
+and the promise must not remove it.
+**Alternatives:** *a `!assume` on a branch, or `br.if %c, ^go, ^unreachable`* — the front end can
+write that today, but the branch is code at run time until a skeleton pass removes dead arms.
+*LLVM's `llvm.assume`, kept in the IR* — its operand stays alive and is computed, and every pass must
+learn to ignore its uses ("assume bloat"); consumed by the one reader, it costs nothing. *An effect
+to pin it* — no pass moves an operation with no result, and none may move this one earlier; deleting
+it is always sound.
+**Why:** a promise is information for the optimiser, and the cheapest form is one that is read once.
+
+## D697. Scoped facts are read at uses, never made into scoped unions
+*2026-12-13 · `optimizer.md` § Facts · Decided (Claude, 2026-12-13, D697); replaces D256's scoped
+unions*
+
+**Question:** D256 planned unions valid only in a scope, entered in a scoped table. What reads a
+scoped truth instead?
+**Decision:** a skeleton operation's `i1` operand that a truth known at its position decides — the
+value itself, or a comparison `holds` decides of its operands — reads the constant, and the use of
+the condition is not counted. An address a load or a store went through is not null after it (an
+access through null is undefined behaviour), which `holds` reads for `cmp.ne p, null`. The pinned
+readers of D694 are the other use.
+**Alternatives:** *scoped unions* — a second table, a scope on every union, and elaboration that must
+never place an alternative above its scope, for what a use-site substitution does with none of it.
+**Why:** a use stands at one place, so what holds there holds of it, though the condition's node is
+shared by every place.
+
+## D698. A pointer is proved as an integer of its width, in comparison rules
+*2026-12-13 · `optimizer.md` § What is proved · Decided (Claude, 2026-12-13, D698)*
+
+**Question:** the rules that decide a comparison by facts should decide a null check, but the
+tiers prove integers and D343 lets a rule fire only at proved widths.
+**Decision:** a rule may say `ptrs`: a variable may then be a pointer, proved as an integer of the
+pointer's width (64, a solver width). Only the comparison rules say it.
+**Alternatives:** *every rule over pointers* — a rule that builds a literal of its variable's type
+would build an integer where a pointer stands.
+**Why:** `cmp` compares addresses alone (the interpreter's `compare` reads the bits), so a
+comparison of pointers is a comparison of integers of that width.
+
+## D699. The rules that read facts, and which way each goes
+*2026-12-13 · `optimizer.md` § (b) · Decided (Claude, 2026-12-13, D699)*
+
+**Question:** which rewrites read facts, and in which direction?
+**Decision:** 52 rules: `and x, C ⇒ x` and `⇒ 0` by known zeros; `or`/`xor` with no common bit ⇒
+`add.wrap` (not the reverse: an addition takes any 12-bit immediate on AArch64 where `orr` takes
+only bitmask patterns, folds into an address, and re-associates toward constants); `ext.s ⇒ ext.u`,
+`shr.s ⇒ shr.u`, `abs ⇒ x` for a value known not negative, and `div.s`/`rem.s` by a power of two then
+as unsigned; `div.u`/`rem.u` by a shifted 1 and by a divisor the dividend is below; `min`/`max` the
+facts decide, each in both operand orders because a match of a commutative operation commits to one
+order before the conditions are read; a `mod` shift by an amount that varies and is below the width
+⇒ `poison` (a constant amount is left in the one form the address and recurrence analyses read);
+`ext (trunc x) ⇒ x` where the bits dropped are known 0 or copies of the sign; `select c, 1, y ⇒ or`
+and `select c, y, 0 ⇒ and` for an `i1` never poison; and every comparison decided either way. The
+solver proves 47 of them at 64 bits and five to 32: signed division and remainder by a power of two,
+and the remainder (and the `poison` quotient) by a shifted 1, where z3 answers "unknown" at 64.
+**Alternatives:** *`add ⇒ or` for no common bit* (LLVM's `or disjoint` canonical form) — loses the
+immediate and address forms above. *`mod ⇒ poison` for every amount* — it changed `shl.mod x, 3`
+everywhere and broke the scaled-index and recurrence forms.
+**Why:** each is proved by both tiers and fires in `tests_fact_rules`, and silently one bit short.
+
+## D700. The selector does not read alignment
+*2026-12-13 · `optimizer.md` § Facts, `aarch64.md` · Decided (Claude, 2026-12-13, D700)*
+
+**Question:** should AArch64 selection use known alignment, for pair loads or otherwise?
+**Decision:** no. Alignment stays a fact, read by the known-bits rules (an alignment test on
+`ptr.addr` folds) and by nothing in the selector; the `align` an access states is not raised.
+**Alternatives:** *raise each access's stated alignment to the known one* — nothing downstream reads
+it today. *Use it to form `ldp`/`stp`* — those take any alignment of their access size on AArch64
+in normal memory, as plain loads do.
+**Why:** an AArch64 load or store of normal memory takes any alignment at no cost inside a cache
+line; the accesses that need alignment (exclusive and atomic ones) are already required to state it.
+**Revisit when:** a target that faults on misalignment, or vectorisation, wants it.

@@ -243,7 +243,41 @@ the bound as a value of the graph — `%i < %n`, not an interval — because tha
 limit is; this replaces "the range of `%i` narrows in that arm" as written above. Known bits,
 "not poison", "not null", alignment, pointer bases, `assume`, and unions valid only in a scope
 are not built: no rule reads a fact yet, and the loop phase's unions hold through their whole
-loop.
+loop. *(Built since, below, except pointer bases, which the alias rules' places stand for (D460),
+and unions valid only in a scope, which are not needed.)*
+
+**Built (D690–D700), in `opt/`'s `facts.sysl`, with the rules that read the facts in `rules.sysl`:**
+
+- **The facts are data on each value, made once as the value is made** from its operands' facts,
+  never a recursive query with a depth cutoff (LLVM's `computeKnownBits` and `isKnownNonZero`, which
+  recompute on demand, disagree with each other and change between passes). Each value has **known
+  bits** (the bits known 0 and known 1, for integers of 64 bits or fewer and for a pointer's
+  address), a **range** (now also of pointers, and narrowed by more operations: arithmetic in every
+  mode, `min`/`max`, `select`, unsigned division and remainder, `shr.u`, the counts, `trunc`), each
+  narrowing the other once, and **soundness** — never poison (D690, D692). Known bits and ranges hold
+  wherever the value is not poison; a union's are what either side says, since where the side it
+  refines is not poison the two are one value, and a contradiction means only that the value is
+  poison wherever it is reached; its soundness is the refined side's alone (D690).
+- **"Not null" and "alignment" are views of the address**, not kinds of their own: an address whose
+  unsigned range starts above 0, and its known low zeros. A slot's address, a global's (not weak),
+  an `alloca`'s result and an offset inside a global are not null and as aligned as they say; a
+  `ptr.add` carries the bits of an addition (D691). What reads alignment is the known-bits rules on
+  `ptr.addr` — `(uintptr_t)p & 7` folds — and not the selector: an AArch64 load takes any alignment
+  (D700).
+- **Rules read facts in their side conditions, and only read them** (D693): a variable's bits known 0
+  under a mask, two variables with no bit in common, a comparison the facts decide, a variable never
+  poison. Both proof tiers take a fact as "poison, or so", so the rule is tried on a poison input too.
+  Fifty-two rules read facts (D699); with the 88 before, the table has 140.
+- **A value its facts pin to one number is that number** (D695), and a comparison its operands'
+  facts decide is its constant: facts are width-generic code held to the interpreter by exhaustion
+  at `i1`–`i4`, so they hold at every width up to 64, unlike a rule, which fires only where proved.
+- **Scoped facts are read where something stands, never made into unions** (D694, D697): a `trap`-mode
+  operation that its operands' facts or a dominating condition prove cannot trap becomes the pure
+  `poison`-mode node; a `freeze` of a value never poison is the value; a use of the skeleton reads an
+  `i1` condition known where it stands as its constant, which is how a bounds check dominated by its
+  own test and a null check after an access disappear. A truth holds from the operation after the
+  one that made it: from a node's start for a branch, after the `assume` or the access for those.
+- **`assume %c`** (`ir.md § Control flow`, D696) is read by the session and dropped.
 
 ### What the e-graph does not do
 
@@ -547,15 +581,15 @@ after `promote` at `-O1`, ending the checked stage `StRewritten`:**
   that uses them, and loop-invariant values leave loops. This page said hoisting waits for `rotate`;
   it does not need to, because a pure node cannot trap, and the cost without a guarded preheader is
   one operation per entry to the loop;
-- rules as one term language (D342), 88 of them, each proved by the exhaustive tier in every
+- rules as one term language (D342), 88 of them (140 with the rules that read facts, D699), each proved by the exhaustive tier in every
   `sysl test` and by the solver tier at the widths it records (D343, D347);
 - the union audit in every checked compile and class consistency in the tests (D349); a test that
   every rule fires, and one that the table reversed writes the same number of operations.
 
 **Not built, each sound to leave out (D341):** facts, scoped facts and the known-bits and range
-rules that read them; partitions of memory and version parameters at joins (built since, D460–D466,
+rules that read them (built since, D690–D700, § Facts); partitions of memory and version parameters at joins (built since, D460–D466,
 § (g)); signed division by a
-power of two; dropping the dead arm of a branch on a constant (a skeleton change); a target's cost
+power of two (built since for a dividend known not negative, D699); dropping the dead arm of a branch on a constant (a skeleton change); a target's cost
 table and frequency beyond loop depth; the fuzzer; a generic-tier proof for odd widths. A global's
 address and a wide immediate are constants of the IR, not operations, so the selector still
 rebuilds them at each use inside a loop: that half of cause 2 is selection's, in (d).
@@ -663,8 +697,8 @@ the same address before 2^64 trips, and the test stays.
 and recurrences as facts; trip counts; the choice, with the target's address forms; dropped
 parameters; the audit and the samples.
 
-**Not built, each sound to leave out:** the facts § Facts lists beyond these three, and scoped
-unions (D401); a recurrence whose step is computed in the loop, an unsigned count down, and
+**Not built, each sound to leave out:** the facts § Facts lists beyond these three (built since,
+D690–D700), and scoped unions (D401; not needed, D697); a recurrence whose step is computed in the loop, an unsigned count down, and
 anything of higher degree (D402); trip counts for steps other than ±1 and for loose tests against
 a value, and exits of plain-block loops (D403); rotation of plain-block cycles and of tests with
 effects (D400); block layout that makes a rotated latch one branch.
