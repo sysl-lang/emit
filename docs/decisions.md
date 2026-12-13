@@ -530,6 +530,8 @@ just generated.
 code signing, chained fixups and load commands that Apple changes between releases (ld64 was
 replaced by a new linker in 2023); that is a product of its own.
 **Revisit when:** link time dominates an edit-compile loop, so an incremental linker would pay.
+**Superseded by D560** (2026-12-12): the user asked for EMIT's own object format and linker beside the
+system's.
 
 ## D38. The MIR text form and the syntax for constraints
 *2026-12-10 · `mir.md` § Text form*
@@ -5266,3 +5268,187 @@ input starting with `-` as a linker flag (`-l<name>`, `-L<dir>`) and skipped the
 **Decision:** such an operand is kept as an input file by writing it as `./-x.o` for the linker, and is
 checked for readability like any other file.
 **Why:** `--` exists to say "this is a file"; the linker must be handed it as one.
+
+## D560. EMIT has its own object format, linker and dumper, beside the system path
+*2026-12-12 · `toolchain.md` · Decided (Claude, 2026-12-12, D560) · supersedes D37*
+
+**Question:** the user's goal is "my own c17 compiler with no dependencies outside sysl from front to
+back", and they asked for the system format "as we do now, but give the option to use our own object
+format, and our own linker". D37 said no general linker. What replaces it?
+**Decision:** EMIT writes either Mach-O (the default, linked by `clang`) or its own format, which its own
+linker turns into a signed macOS/arm64 executable. The system path stays the default until EMIT's does
+everything it does.
+**Alternatives:** *Only a Mach-O-reading linker* — it would keep Mach-O as EMIT's own interchange format,
+with its paired addends, 24-bit symbol indices and two-level namespace in every object. *Replace the
+system path* — interop with clang's objects (the struct-ABI tests link both) would be lost until the
+linker reads Mach-O.
+**Why:** an own format is what lets every later target share one linker; keeping the system path keeps
+interop and gives the differential tests their oracle.
+
+## D561. The format lives in `obj/`; the linker and the dumper are members; no archiver yet
+*2026-12-12 · `toolchain.md § The tools` · Decided (Claude, 2026-12-12, D561)*
+
+**Question:** bitty8 has a member per tool. Is EMIT's format a new member, and does the job need an
+archiver?
+**Decision:** the format's writer, reader and verifier, and the relocation engine, are in `obj/` beside
+the Mach-O writer; `ld/` (`emit-ld`) and `objdump/` (`emit-objdump`, `emit-nm`, `emit-size`) are new
+members. No archiver: libSystem is a dylib and EMIT builds no library yet.
+**Alternatives:** *A member `eobj/`* — it would read the same object model through a second import and
+duplicate `obj`'s checks; bitty8 keeps its format in `obj/` too. *An archiver now* — nothing would use it.
+**Why:** one object model, written by two writers, is D179's design; a tool with no user is untested.
+
+## D562. A header and a directory of fixed-record tables, mmap-able and versioned
+*2026-12-12 · `toolchain.md § The object format` · Decided (Claude, 2026-12-12, D562)*
+
+**Question:** how is the file laid out?
+**Decision:** a 64-byte header (PNG-style magic `\x89EMO\r\n\x1a\n`, a major version, a flags word, the
+file's size), then a directory of tagged tables; every table an array of fixed-size records or a blob,
+at an 8-aligned offset, little-endian. Tags with the high bit set are ancillary (skipped by a reader that
+does not know them); others unknown are refused. Each table states its record size, so a later version
+may lengthen records and an old reader reads the prefix it knows.
+**Alternatives:** *bitty8's sequential layout* (each section followed by its bytes) — it must be parsed
+front to back and cannot be used in place. *ELF's* fixed header and section table — every table is a
+section with flags and links, which is general but makes the reader interpret a graph; Mach-O's load
+commands are the same problem. *A varint-packed format* — smaller, but no in-place use.
+**Why:** a reader that only bounds-checks offsets can use a mapped file directly; growth goes in
+ancillary tables (debug information will be one) without breaking old readers, and the magic catches
+text-mode damage as PNG's does.
+
+## D563. Every relocation carries its addend; the field holds zeros
+*2026-12-12 · `toolchain.md § Relocations` · Decided (Claude, 2026-12-12, D563)*
+
+**Question:** where does an addend live?
+**Decision:** in the relocation record, an `i64`, always (ELF's RELA); the patched bytes hold zeros.
+**Alternatives:** *Mach-O's mix* — in the bytes for data, in a paired `ADDEND` record for branches and
+pages, refused for GOT loads. *ELF REL* — in the bytes, which caps an addend at the field's width.
+**Why:** one rule for every kind and target; the linker never decodes an instruction to find a number.
+
+## D564. An object carries its target's link description
+*2026-12-12 · `toolchain.md § The target block` · Decided (Claude, 2026-12-12, D564)*
+
+**Question:** how does a target-neutral linker know what a relocation does and what code to write for
+a stub or an island?
+**Decision:** each object holds its target's description: the relocation kinds as a table (formula,
+scale, width, check, bit fields), the pointer kind, and code templates for an import stub and a branch
+island with their own relocations. The linker and the dumper contain no per-target code; every input of a
+link must carry an identical description, and an output writer is chosen by the target's name.
+**Alternatives:** *A table per target compiled into the linker* (lld, BFD) — each new target edits the
+linker, and the linker must import every target. *Embed only a target id* — the same, with the table
+looked up. *Embed relocation semantics as code* (a tiny bytecode) — more general than any target needs.
+**Why:** about 300 bytes per object buys a linker and a dumper that work for targets they have never
+seen, a test that can link objects of a made-up target, and relocation semantics versioned with the
+object that uses them.
+
+## D565. Six formulas, a scale, a checked width, and scattered fields
+*2026-12-12 · `toolchain.md § The target block` · Decided (Claude, 2026-12-12, D565)*
+
+**Question:** what does a relocation kind's description say?
+**Decision:** a formula (`abs`, `pcrel`, `page`, `pageoff`, `got.page`, `got.pageoff`), the bytes it
+patches, a scale (the value must be a multiple of 2^scale and is shifted by it), the width that is left
+and whether it is checked signed, unsigned or wraps, a branch flag, and up to four bit fields. One routine
+applies every kind; a value out of range is an error naming the range.
+**Alternatives:** *BFD's `howto`* — the same idea, but with a special function per target beside it,
+which is where the real work ended up. *A kind per instruction encoding with code* (lld) — exact, and
+written again for every target.
+**Why:** AArch64's six kinds fit with nothing left over, and so do the split immediates of 32-bit
+targets; RISC-V's `hi20`/`lo12` will add a rounding formula, which is a new formula number, not new code.
+
+## D566. Strong over weak over common; duplicates refused; locals private; every error reported
+*2026-12-12 · `toolchain.md § The linker` · Decided (Claude, 2026-12-12, D566)*
+
+**Question:** how are global names resolved?
+**Decision:** a strong definition beats a weak one, which beats a common one; two strong definitions are
+an error naming both objects; of two weak ones the first wins; commons of one name merge to the largest
+size and alignment; a local is seen only in its object. Every error a step finds is reported before the
+link stops, as bitty8's linker does.
+**Alternatives:** *ELF's rule that a common symbol beats a weak definition* (some linkers) — a weak
+definition is a definition, and a common one only a tentative one; ld64 agrees with EMIT here.
+**Why:** it is what C programmers expect, and stating it once settles the cases where linkers differ.
+
+## D567. Undefined names are resolved against the SDK's `.tbd` of libSystem
+*2026-12-12 · `toolchain.md § The linker` · Decided (Claude, 2026-12-12, D567)*
+
+**Question:** how does the linker know a name is libSystem's?
+**Decision:** it reads the SDK's text stub `usr/lib/libSystem.B.tbd` (every document, the `exports` and
+`reexports` entries for `arm64` and `arm64e` macOS), and binds what it finds there to libSystem by
+two-level namespace; a name found nowhere is an error naming every object that refers to it. The SDK is
+`--syslibroot`'s or `xcrun`'s; its version comes from `SDKSettings.json`.
+**Alternatives:** *Bind every undefined name blindly* — a typo would link and fail at launch with
+dyld's message. *Read the dyld shared cache* — the real libraries are not on disk on modern macOS.
+**Why:** the error is reported where `ld` reports it, with the referrers named.
+
+## D568. Chained fixups, non-lazy stubs, macOS 12.0
+*2026-12-12 · `toolchain.md § Mach-O executable` · Decided (Claude, 2026-12-12, D568)*
+
+**Question:** how are pointers and imports bound in the executable?
+**Decision:** `LC_DYLD_CHAINED_FIXUPS` in `DYLD_CHAINED_PTR_64_OFFSET` with `DYLD_CHAINED_IMPORT`; every
+import is reached through `__got` (a stub loads its entry and branches), with no lazy binding and no
+`__stub_helper`; the minimum macOS is 12.0, the first that reads this pointer format. A bind's addend must
+fit its 8 bits and a fixup must sit at a multiple of 4; anything else is refused.
+**Alternatives:** *Classic rebase and bind opcodes* (`LC_DYLD_INFO_ONLY`) — older, larger, and what Apple
+is leaving. *Lazy binding* — a writable stub helper and a second binding path, for a start-up saving the
+modern dyld no longer needs.
+**Why:** it is what Apple's own linker writes for macOS 12 and later, and the smaller of the two.
+
+## D569. EMIT signs the executable itself
+*2026-12-12 · `toolchain.md § The signature` · Decided (Claude, 2026-12-12, D569)*
+
+**Question:** arm64 macOS runs no unsigned code; who signs?
+**Decision:** `emit-ld` writes the linker signature: a SuperBlob with one CodeDirectory (version
+`0x20400`, `adhoc | linker-signed`, SHA-256 of each 4 KiB page, the executable segment), hashed with
+`sysl.crypto.sha256`. The UUID is a hash of the image, so equal links are equal files.
+**Alternatives:** *Run `codesign -s -`* — a dependency outside sysl, the thing the goal removes.
+**Why:** the signature is a few dozen lines; `codesign -v` checks it in the tests.
+
+## D570. Branch islands per span of code; no dead stripping yet
+*2026-12-12 · `toolchain.md § The linker` · Decided (Claude, 2026-12-12, D570)*
+
+**Question:** what happens to a branch that cannot reach, and does the linker drop unused sections?
+**Decision:** the code region is cut into spans of at most half the branch's reach at input boundaries,
+with an island area after each span; a branch that cannot reach its target goes through its span's island
+for that target, and the layout is repeated until no new island is needed. A single input whose code is
+larger than half the reach is refused. No dead stripping: an EMIT object has one text section per unit,
+so a section-level collector would find nothing to drop until there are sections per function.
+**Alternatives:** *ld64's thunks placed in a second pass over atoms* — the same idea at a finer grain.
+*Refuse a program larger than the reach* — 128 MiB is far, but a refusal is a cliff.
+**Why:** islands cost nothing for a program that fits (one span, an empty area) and work for one that
+does not.
+
+## D571. Thread-locals are refused by name; a weak symbol defined nowhere is 0
+*2026-12-12 · `toolchain.md § Thread-locals and weak references` · Decided (Claude, 2026-12-12, D571)*
+
+**Question:** what does the linker do with what it does not lay out?
+**Decision:** the format marks a thread-local symbol and the linker refuses one, naming it and its object
+(an import libSystem lists as thread-local too). A weak undefined symbol that nothing defines is address
+0: a GOT entry or a pointer may hold it, a pc-relative reference refuses it.
+**Why:** a wrong program must not link; TLV descriptors wait for cmit's thread-locals to reach the back
+end.
+
+## D572. `--obj=<macho|emit>` and `--ld=<system|emit>`
+*2026-12-12 · `toolchain.md § cmit`, `driver/cli.sysl` · Decided (Claude, 2026-12-12, D572)*
+
+**Question:** how does `cmit` choose the format and the linker?
+**Decision:** `--obj=macho|emit` and `--ld=system|emit`; `--ld=emit` implies `--obj=emit`; `--obj=emit`
+on a link with the system linker, and `--obj=macho` with `--ld=emit`, are refused, since neither linker
+reads the other's objects. With `--ld=emit`, `-lc`, `-lm` and `-lSystem` are accepted (they are
+libSystem), `-L` is accepted, and archives and other libraries are refused.
+**Alternatives:** *clang's `-fuse-ld=`* — it names a program to run, where EMIT's linker is a library
+call.
+**Why:** two words, each naming one choice, and every combination that cannot work refused.
+
+## D573. Visibility is in the model; hidden is `N_PEXT` in Mach-O
+*2026-12-12 · `obj/object.sysl` · Decided (Claude, 2026-12-12, D573)*
+
+**Question:** the format has a visibility per symbol; where does it come from?
+**Decision:** the object model's `Symbol` has `vis` (default or hidden) and `tls`, both with defaults, so
+every existing writer of a symbol is unchanged; the Mach-O writer writes a hidden global as private
+extern (`N_PEXT`) and refuses a thread-local one; EMIT's executable exports only
+`__mh_execute_header`, so hidden changes nothing there yet.
+**Why:** a format field the model cannot hold could not round-trip.
+
+## D574. `cstring` sections are not merged yet
+*2026-12-12 · `toolchain.md § Not built yet` · Decided (Claude, 2026-12-12, D574)*
+
+**Decision:** equal strings of two objects stay two copies.
+**Why:** merging needs offsets of each string within a section mapped through relocation addends; the
+saving is small next to the rest of this work. **Revisit when:** a benchmark's size matters.

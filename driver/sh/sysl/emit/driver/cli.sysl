@@ -7,7 +7,8 @@ import sysl.fs.{exists, is_dir, read_bytes, write_bytes, write_text, temp_dir, r
 import sysl.text.{from_utf8_lossy, str_builder}
 import sh.sysl.parsing.{Report, SourceSet}
 import sh.sysl.emit.ir.{Module, print_module, verify_text}
-import sh.sysl.emit.backend.{Backend, CodegenOptions}
+import sh.sysl.emit.backend.{Backend, CodegenOptions, ObjFormat, OfSystem, OfEmit}
+import sh.sysl.emit.ld.{find_sdk, link_files}
 import sh.sysl.emit.opt.{OptLevel, O0, O1, O2, optimise}
 import sh.sysl.emit.a64.{A64Darwin}
 import sh.sysl.emit.cmit.{FileReader, MemoryFiles, Target, Kind, Token, LowerOptions, Lowered, darwin_arm64, darwin_headers,
@@ -55,6 +56,11 @@ struct Options
     version: bool
     // The optimisation level, `-O0` unless `-O1` or `-O2` is given; the last one given counts (D271).
     opt: OptLevel
+    // The objects' format, and whether `--obj` named it (D572).
+    format: ObjFormat = OfSystem
+    format_given: bool = false
+    // Whether EMIT's linker links, not the system's (`--ld=emit`).
+    emit_ld: bool = false
 end Options
 
 // A target the driver can compile for, with what cmit reads for it (D129 (3), D186).
@@ -102,6 +108,9 @@ val help_text = raw"""
     linking:
       -L <dir>            search <dir> for -l libraries
       -l <name>           link the library <name>
+      --obj=<format>      the objects' format: macho (the system's, the default) or emit (EMIT's own)
+      --ld=<linker>       the linker: system (through clang, the default) or emit (EMIT's own, which
+                          links EMIT objects with libSystem; it implies --obj=emit)
 
       --target <name>     the target to compile for (the default is the first of --version's list)
       --no-verify         skip the checks of EMIT's own work after each stage of compilation
@@ -177,7 +186,8 @@ parse_args(args: []const string) -> Result[Options, string]
         long_flag("emit-ir", ""), short_option('o', "file", ""), short_option('I', "dir", ""),
         short_option('D', "macro", ""), short_option('U', "macro", ""), short_option('L', "dir", ""),
         short_option('l', "name", ""), short_option('O', "level", ""), long_option("target", "name", ""),
-        long_flag("no-verify", ""), long_flag("help", ""), long_flag("version", ""), short_flag('h', "")])
+        long_flag("no-verify", ""), long_flag("help", ""), long_flag("version", ""), short_flag('h', ""),
+        long_option("obj", "format", ""), long_option("ld", "linker", "")])
     var argv: Buf[string] = buf()
 
     argv.push("cmit")
@@ -230,6 +240,18 @@ parse_args(args: []const string) -> Result[Options, string]
                                     "2" -> o.opt = O2
                                     _ -> return Err(bad_level("-O" + value))
                             "--target" -> o.target = Some(value)
+                            "--obj" ->
+                                value match
+                                    "macho" -> o.format = OfSystem
+                                    "emit" -> o.format = OfEmit
+                                    _ -> return Err(s"unknown object format '${value}'; the formats are macho and emit")
+
+                                o.format_given = true
+                            "--ld" ->
+                                value match
+                                    "system" -> o.emit_ld = false
+                                    "emit" -> o.emit_ld = true
+                                    _ -> return Err(s"unknown linker '${value}'; the linkers are system and emit")
                             "-o" ->
                                 if o.out.is_some() then return Err("'-o' is given twice")
 
@@ -247,11 +269,20 @@ parse_args(args: []const string) -> Result[Options, string]
                             _ -> o.items.push(Linked("-l" + value))
 
     o.defines = defines.finish()
+
+    // Each linker reads only its own format (D572).
+    if o.emit_ld
+        if o.format_given && o.format == OfSystem then return Err("'--obj=macho' makes objects only the system's linker reads, and '--ld=emit' asks for EMIT's")
+
+        o.format = OfEmit
+    else if o.stop == Link && o.format == OfEmit
+        return Err("'--obj=emit' makes objects only EMIT's linker reads; add '--ld=emit' to link them")
+
     Ok(o)
 end parse_args
 
 // What the back end is asked beside each module, from command line `o`.
-codegen_options(o: Options) -> CodegenOptions = CodegenOptions(verify = o.verify, opt = o.opt)
+codegen_options(o: Options) -> CodegenOptions = CodegenOptions(verify = o.verify, opt = o.opt, format = o.format)
 
 // Module `m` optimised in place at `o`'s level, as `--emit-ir` shows it: the verifier reads what each
 // pass made unless `--no-verify` was given. The refusal, or "".
@@ -407,12 +438,16 @@ private run(o: Options, t: Registered) -> int
 
     var failed = false
     var link_items: Buf[string] = buf()
+    // What EMIT's linker calls each item: the user's own name for a file given, `-c`'s for one compiled.
+    var shown: Buf[string] = buf()
     var used: Buf[string] = buf()
     var n = 0
 
     for it in o.items
         it match
-            Linked(a) -> link_items.push(a)
+            Linked(a) ->
+                link_items.push(a)
+                shown.push(a)
             CSource(p) ->
                 n += 1
 
@@ -462,7 +497,9 @@ private run(o: Options, t: Registered) -> int
                         t.backend.object(l.m, codegen_options(o)) match
                             Ok(bytes) ->
                                 write_bytes(path, bytes.view()) match
-                                    Ok(_) -> link_items.push(path)
+                                    Ok(_) ->
+                                        link_items.push(path)
+                                        shown.push(name)
                                     Err(e) ->
                                         fail(s"cannot write '${path}': ${e}")
                                         failed = true
@@ -473,13 +510,51 @@ private run(o: Options, t: Registered) -> int
     var code = if failed then 1 else 0
 
     if o.stop == Link && !failed then
-        run_linker(link_items.view(), o.out.unwrap_or("a.out")) match
-            Ok(l) -> eprints(l.said)
-            Err(f) ->
-                eprints(f.said)
-                code = f.code
+        if o.emit_ld
+            code = emit_link(link_items, shown, o.out.unwrap_or("a.out"))
+        else
+            run_linker(link_items.view(), o.out.unwrap_or("a.out")) match
+                Ok(l) -> eprints(l.said)
+                Err(f) ->
+                    eprints(f.said)
+                    code = f.code
 
     if dir != "" then remove_dir_all(dir).unwrap()
 
     code
 end run
+
+// `items` linked into `exe` by EMIT's linker (D572), each object called by its name in `shown`: the
+// status, after any errors on standard error. libSystem is linked whatever is named, so `-lc`, `-lm` and
+// `-lSystem` name nothing more and `-L` nowhere to look; anything else for the link is refused.
+private emit_link(items: Buf[string], shown: Buf[string], exe: string) -> int
+    var paths: Buf[string] = buf()
+    var names: Buf[string] = buf()
+
+    for k in 0..<items.len()
+        val a = items[k]
+
+        if a.starts_with("-l")
+            val lib = a[2..<a.bytes.len]
+
+            if lib != "c" && lib != "m" && lib != "System" then return fail(s"'${a}': EMIT's linker links only libSystem (-lc, -lm, -lSystem)")
+        else if a.starts_with("-L")
+            continue
+        else if a.ends_with(".a")
+            return fail(s"'${a}': EMIT's linker reads no archives")
+        else
+            paths.push(a)
+            names.push(shown[k])
+
+    val sdk = find_sdk(None) match
+        Ok(s) -> s
+        Err(e) -> return fail(e)
+
+    link_files(paths.view(), names.view(), exe, "main", sdk) match
+        Ok(_) -> 0
+        Err(es) ->
+            for e in es
+                eprints(s"cmit: error: ${e}\n")
+
+            1
+end emit_link

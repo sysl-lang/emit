@@ -1,0 +1,158 @@
+module sh.sysl.emit.ld
+
+import sysl.buf.{Buf, buf}
+import sysl.args.{options, parse, short_option, long_option, long_flag, Ready, HelpRequested, VersionRequested, Given, Operand,
+                  help}
+import sysl.fs.{read_bytes, read_text, write_bytes_atomic}
+import sysl.process.{capture, Exited}
+import sysl.encoding.json.parse as parse_json
+import sysl.text.from_utf8_lossy
+import sh.sysl.emit.obj.{read_emit, is_emit_object}
+
+// `emit-ld`, EMIT's linker as a command (`docs/toolchain.md § The linker`), and the one call the driver
+// makes: files in, a signed executable out. The SDK it links against is the one `--syslibroot` names, or
+// the one `xcrun` reports; libSystem's exports come from its `.tbd` and the SDK's version from its
+// `SDKSettings.json`.
+
+val ld_version = "0.1.0"
+
+// The SDK a link reads: its root and its version as Mach-O writes one.
+struct Sdk
+    root: string
+    version: u32
+
+// The SDK at `root`, or the one `xcrun` reports when none is given.
+find_sdk(root: Option[string]) -> Result[Sdk, string]
+    val dir = root match
+        Some(r) -> r
+        None ->
+            capture("xcrun", ["--sdk", "macosx", "--show-sdk-path"], timeout = 60000) match
+                Ok(out) ->
+                    if out.status != Exited(0) then return Err(s"xcrun found no macOS SDK: ${out.status}")
+
+                    out.text.trim()
+                Err(e) -> return Err(s"cannot run xcrun to find the macOS SDK: ${e}")
+
+    val settings = dir + "/SDKSettings.json"
+    val text = read_text(settings) match
+        Ok(t) -> t
+        Err(e) -> return Err(s"cannot read ${settings}: ${e}")
+    val v = parse_json(text) match
+        Ok(j) -> j.get("Version").map((x) -> x.as_str().unwrap_or("")).unwrap_or("")
+        Err(e) -> return Err(s"${settings}: ${e}")
+    val w = version_word(v)
+
+    if w == 0 then return Err(s"${settings} names no version")
+
+    Ok(Sdk(dir, w))
+end find_sdk
+
+// libSystem as SDK `sdk` describes it for arm64.
+libsystem(sdk: Sdk) -> Result[Dylib, string]
+    val stub = sdk.root + "/usr/lib/libSystem.B.tbd"
+    val text = read_text(stub) match
+        Ok(t) -> t
+        Err(e) -> return Err(s"cannot read ${stub}: ${e}")
+
+    read_tbd(text, "arm64") match
+        Ok(d) -> Ok(d)
+        Err(e) -> Err(s"${stub}: ${e}")
+end libsystem
+
+// The file name `path` ends with.
+private base_name(path: string) -> string
+    val b = path.bytes
+    var i = b.len
+
+    while i > 0 && b[i - 1] != u8('/')
+        i -= 1
+
+    from_utf8_lossy(b[i..<b.len])
+end base_name
+
+// Whether `b` starts with a 64-bit Mach-O's magic.
+private is_macho(b: []const u8) -> bool = b.len >= 4 && b[0] == 0xcf && b[1] == 0xfa && b[2] == 0xed && b[3] == 0xfe
+
+// The EMIT objects at `paths` linked into the executable `out`, entered at `entry`, against `sdk`'s
+// libSystem: every error found, or none. Messages call each object by its name in `shown`.
+link_files(paths: []const string, shown: []const string, out: string, entry: string, sdk: Sdk) -> Result[unit, Buf[string]]
+    var errors: Buf[string] = buf()
+    var inputs: Buf[Input] = buf()
+
+    for k in 0..<paths.len
+        val n = shown[k]
+        val b = read_bytes(paths[k]) match
+            Ok(b) -> b
+            Err(e) ->
+                errors.push(s"cannot read '${n}': ${e}")
+                continue
+
+        if !is_emit_object(b)
+            errors.push(if is_macho(b) then s"${n}: a Mach-O object, which the EMIT linker does not read; link it with the system's linker" else s"${n}: not an EMIT object")
+            continue
+
+        read_emit(b) match
+            Ok(f) -> inputs.push(Input(n, f))
+            Err(e) -> errors.push(s"${n}: ${e.text()}")
+
+    if errors.len() > 0 then return Err(errors)
+
+    val d = libsystem(sdk) match
+        Ok(d) -> d
+        Err(e) -> return Err(one_error(e))
+    val img = link(inputs, d, LinkOptions(entry = entry))?
+    val bytes = write_exe(img, ExeOptions(base_name(out), d, sdk.version)) match
+        Ok(b) -> b
+        Err(e) -> return Err(one_error(e))
+
+    write_bytes_atomic(out, bytes.view(), 0o755) match
+        Ok(_) -> Ok(())
+        Err(e) -> Err(one_error(s"cannot write '${out}': ${e}"))
+end link_files
+
+private one_error(e: string) -> Buf[string]
+    var b: Buf[string] = buf()
+
+    b.push(e)
+    b
+
+// What `emit-ld` does with `args`, its name not among them: 0, or 1 after its errors on standard error.
+ld_main(args: []const string) -> int
+    val o_opt = short_option('o', "file", "the executable to write (a.out)")
+    val e_opt = short_option('e', "symbol", "the symbol the program starts at (main)")
+    val root_opt = long_option("syslibroot", "dir", "the macOS SDK to link against (xcrun's)")
+    val spec = options("emit-ld", [o_opt, e_opt, root_opt], about = "Links EMIT objects into a signed macOS/arm64 executable.",
+        version = ld_version, operands = "<object>...")
+    var argv: Buf[string] = buf()
+
+    argv.push("emit-ld")
+    argv.extend(args)
+
+    val p = parse(spec, argv.into_view()) match
+        Ok(Ready(p)) -> p
+        Ok(HelpRequested) ->
+            prints(help(spec))
+            return 0
+        Ok(VersionRequested) ->
+            prints(s"emit-ld ${ld_version}\n")
+            return 0
+        Err(e) -> return fail(e.message())
+
+    if p.positionals.len == 0 then return fail("no input files")
+
+    val sdk = find_sdk(p.value(root_opt)) match
+        Ok(s) -> s
+        Err(e) -> return fail(e)
+
+    link_files(p.positionals, p.positionals, p.value_or(o_opt, "a.out"), p.value_or(e_opt, "main"), sdk) match
+        Ok(_) -> 0
+        Err(es) ->
+            for e in es
+                eprints(s"emit-ld: error: ${e}\n")
+
+            1
+end ld_main
+
+private fail(message: string) -> int
+    eprints(s"emit-ld: error: ${message}\n")
+    1

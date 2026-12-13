@@ -1,0 +1,154 @@
+module sh.sysl.emit.ld
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Set, set}
+import sysl.text.{parse_long, str_builder}
+
+// A dynamic library as the linker needs it (D567): its install name, its version, and the C names it
+// exports, read from the SDK's text stub (`.tbd`, TAPI version 4). Only what a link reads is taken: the
+// first document's `install-name` and `current-version`, and from every document's `exports` and
+// `reexports` the `symbols`, `weak-symbols` and `thread-local-symbols` of the entries whose targets name
+// the architecture on macOS. Names are kept without Mach-O's `_`; a name with no `_` is not a C name, and
+// a `$ld$` name is a directive to the linker, not a symbol; both are left out.
+
+struct Dylib
+    install_name: string
+    // `x.y.z` as `x << 16 | y << 8 | z`.
+    version: u32
+    exports: Set[string]
+    // The exports each thread has its own copy of.
+    tls: Set[string]
+
+// The version `x.y.z` (`x`, `x.y` too) as Mach-O writes one, or 0 when it is not one.
+version_word(text: string) -> u32
+    val parts = text.trim().split(".")
+
+    if parts.len > 3 then return 0
+
+    var w: u32 = 0
+
+    for k in 0..<3
+        var v: long = 0
+
+        if k < parts.len
+            v = parse_long(parts[k]) match
+                Ok(n) -> n
+                Err(_) -> return 0
+
+        if v < 0 || v > (if k == 0 then 65535 else 255) then return 0
+
+        w = if k == 0 then u32(v) else (w << 8) | u32(v)
+
+    w
+end version_word
+
+// The value after `key:` on line `l`, if the line starts with that key.
+private value_of(l: string, key: string) -> Option[string] = if l.starts_with(key + ":") then Some(l[key.bytes.len + 1..<l.bytes.len].trim()) else None
+
+// The items of a flow list `[ a, 'b', … ]`, unquoted.
+private list_items(text: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    val inner = text.trim().trim_matches("[]")
+
+    for piece in inner.split(",")
+        val t = piece.trim().trim_matches("'\"")
+
+        if t != "" then out.push(t)
+
+    out
+end list_items
+
+// Whether a target list names architecture `arch` (or its `e` variant) on macOS.
+private names_arch(targets: Buf[string], arch: string) -> bool = targets.any((t) -> t == arch + "-macos" || t == arch + "e-macos")
+
+// The C name of Mach-O symbol `name`, if it is one.
+private c_name(name: string) -> Option[string]
+    if name.starts_with("$ld$") || !name.starts_with("_") then return None
+
+    Some(name[1..<name.bytes.len])
+
+// The text stub `text` read for architecture `arch` (`arm64`), or why it cannot be.
+read_tbd(text: string, arch: string) -> Result[Dylib, string]
+    var d = Dylib("", 0, set(), set())
+    var docs = 0
+    // The section the lines are in (`exports`, `reexports`, or another), and whether the entry being read
+    // names the architecture.
+    var section = ""
+    var wanted = false
+    // A list being gathered over several lines: its key and its text so far.
+    var key = ""
+    var gathered = str_builder()
+    var open = false
+
+    for l in text.lines()
+        if open
+            gathered.push(" ")
+            gathered.push(l)
+
+            if !l.contains("]") then continue
+
+            open = false
+        else if l.starts_with("---")
+            docs += 1
+            section = ""
+            continue
+        else if l.bytes.len > 0 && l.bytes[0] != u8(' ')
+            val colon = l.index_of(":").unwrap_or(l.bytes.len)
+
+            section = l[0..<colon]
+
+            if docs == 1
+                value_of(l, "install-name") match
+                    Some(v) -> d.install_name = v.trim_matches("'\"")
+                    None -> ()
+
+                value_of(l, "current-version") match
+                    Some(v) -> d.version = version_word(v)
+                    None -> ()
+
+            continue
+        else if section != "exports" && section != "reexports"
+            continue
+        else
+            val trimmed = l.trim_start()
+            val item = trimmed.starts_with("- ")
+            val body = if item then trimmed[2..<trimmed.bytes.len] else trimmed
+            val colon = body.index_of(":")
+
+            if colon.is_none() then continue
+
+            key = body[0..<colon.unwrap()]
+
+            if item then wanted = false
+
+            gathered = str_builder()
+            gathered.push(body[colon.unwrap() + 1..<body.bytes.len])
+
+            if body.contains("[") && !body.contains("]")
+                open = true
+                continue
+
+        val items = list_items(gathered.finish())
+
+        key match
+            "targets" -> wanted = names_arch(items, arch)
+            "symbols" -> if wanted then add_names(d.exports, items)
+            "weak-symbols" -> if wanted then add_names(d.exports, items)
+            "thread-local-symbols" ->
+                if wanted
+                    add_names(d.exports, items)
+                    add_names(d.tls, items)
+            _ -> ()
+
+    if docs == 0 then return Err("not a text stub: no '--- !tapi-tbd' document")
+
+    if d.install_name == "" then return Err("the text stub names no install-name")
+
+    Ok(d)
+end read_tbd
+
+private add_names(s: Set[string], names: Buf[string])
+    for n in names
+        c_name(n) match
+            Some(c) -> s.add(c)
+            None -> ()
