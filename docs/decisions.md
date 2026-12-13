@@ -6460,6 +6460,26 @@ in normal memory, as plain loads do.
 line; the accesses that need alignment (exclusive and atomic ones) are already required to state it.
 **Revisit when:** a target that faults on misalignment, or vectorisation, wants it.
 
+## D701. A proof that finishes only on an idle machine is not recorded
+*2026-12-13 · `optimizer.md` § What is proved; `opt/rules.sysl` `solved_to_32` · Decided (Claude, 2026-12-13, D701)*
+
+**Question:** `div.u.poison x, (shl.mod 1, y) => shr.u.mod x, y` was recorded as proved at 64 bits
+(D699). z3 settled it inside its 60-second limit while the machine was idle, then answered
+"unknown" in two later workspace gates while other jobs were running, once on unchanged dev. Is the
+64-bit record kept?
+**Decision:** no. The rule joins the other division rules that are proved to 32 bits, and it fires at
+1, 8, 16 and 32 bits. A recorded width has to be one the solver proves on whatever machine runs
+the gate.
+**Alternatives:** *raise the time limit* — that moves the line without removing it, and every gate
+pays the wait. *Keep it at 64 and retry on "unknown"* — the tier would then depend on the machine's
+load. *A hand proof or lemmas for z3* — worth doing, and also for the seven division rules already at
+32, as one piece of work rather than a special case.
+**Why:** a proof tier whose verdict depends on the machine's load gives no guarantee, and its
+failures would be blamed on whatever branch happened to be gating. What is lost is a 64-bit
+`x / (1 << y)` with `y` unknown, which is rare in C.
+**Revisit when:** the division rules get lemmas or a bit-width-generic proof, which would bring all
+eight to 64 bits together.
+
 ## D750. A settled branch keeps one side, found by a session and dropped by the next round
 *2026-12-13 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-13, D750);
 corrects the spec's "during the build" claim*
