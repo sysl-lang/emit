@@ -754,6 +754,20 @@ to exchange (D24's binary form), so that mode needs no redesign.
 Also in the module phase: removing unreferenced internal functions and globals, and treating an
 internal global that is never written as a constant.
 
+**Decided (Claude, 2026-12-13, D670–D676):** this cleanup is `module_phase` (`opt/module.sysl`), run
+by whoever holds a whole translation unit — `cmit`, on each C file after lowering — at **every**
+level, `-O0` included; `optimise` and the back end's object path keep every function they are
+handed, since a module compiled by a test or a JIT names its entry points by name and `internal` is
+the IR's default (D670). The roots are every definition that is not `internal`, and every one marked
+`used` (`ir.md`, D671); the reference graph — calls, addresses in function bodies, initialisers — is
+followed to a fixpoint, and whatever is not reached is removed, unnamed declarations included, the
+rest renumbered (D672). Above `-O0`, an internal global defined here whose address escapes nowhere
+and that nothing writes has each non-volatile load at a constant offset replaced by what its
+initialiser holds there, and is marked `constant` unless it is thread-local (D673, D674); the
+functions so changed are written again (D675), then removal runs once more. One mechanism serves
+every front end, where clang must emit `static inline` functions lazily and LLVM's GlobalDCE runs
+only in the optimising pipeline.
+
 ### (f) Vectorisation
 
 Not before the scalar milestones. LLVM's loop vectoriser and SLP vectoriser are separate passes

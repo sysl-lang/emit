@@ -1,0 +1,582 @@
+module sh.sysl.emit.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{map}
+import sh.sysl.emit.ir.*
+
+// The module phase's cleanup (`docs/optimizer.md § (e)`, D670–D677): what a whole translation unit
+// holds that nothing can reach is removed, and an internal global nothing writes is a constant.
+//
+// **Removal** (D672). The roots are every defined function and global that is not `internal`, and
+// every one marked `used`. From the roots the reference graph is followed to a fixpoint: a function
+// reaches each function it calls and each global or function whose address a constant of its body
+// names; a global reaches what its initialiser names. Whatever is not reached is removed, a
+// declaration among them, and the module's functions and globals are numbered again in their order.
+//
+// **Constant globals** (D673). An internal global defined here whose address never escapes (D460)
+// and that no `store`, `copy` or `fill` writes is never written by anything. A load from it at a known
+// offset that is not volatile reads its initialiser, and is that constant; the global is marked
+// `constant`, which places it in read-only memory, unless it is thread-local.
+
+// What the module phase did.
+struct ModuleReport
+    funcs_removed: usize
+    globals_removed: usize
+    loads_folded: usize
+    made_constant: usize
+
+// Module `m`'s module phase at `level`, in place: removal at every level; constant globals, then
+// removal again, above `-O0` (D670).
+module_phase(m: &Module, level: OptLevel) -> ModuleReport
+    val (fr, gr) = prune(m)
+    var r = ModuleReport(fr, gr, 0, 0)
+
+    if level == O0 then return r
+
+    val (folded, made) = constant_globals(m)
+
+    r.loads_folded = folded
+    r.made_constant = made
+
+    val (fr2, gr2) = prune(m)
+
+    r.funcs_removed += fr2
+    r.globals_removed += gr2
+    r
+
+// -- removal ---------------------------------------------------------------------------------------
+
+// The walk of the reference graph: what is reached, and what is reached but not yet followed.
+private struct Reach
+    funcs: Buf[bool]
+    globals: Buf[bool]
+    work: Buf[Sym]
+
+    mark(*self, s: Sym)
+        s match
+            SymFunc(f) ->
+                if !self.funcs[f.ix()]
+                    self.funcs[f.ix()] = true
+                    self.work.push(s)
+            SymGlobal(g) ->
+                if !self.globals[g.ix()]
+                    self.globals[g.ix()] = true
+                    self.work.push(s)
+
+    // What constant `c` names, if it is an address.
+    named(*self, m: &Module, c: ConstId)
+        m.const_at(c) match
+            CAddr(_, s, _) -> self.mark(s)
+            _ -> ()
+end Reach
+
+// By function and by global of `m`, whether it is reached from the roots (D672).
+reached_symbols(m: &Module) -> (Buf[bool], Buf[bool])
+    var r = Reach(buf_filled(m.funcs.len(), false), buf_filled(m.globals.len(), false), buf())
+
+    for k in 0..<m.funcs.len()
+        val f = m.funcs[k]
+
+        if f.used || (f.is_defined() && !(f.linkage is LkInternal)) then r.mark(SymFunc(FuncId(u32(k))))
+
+    for k in 0..<m.globals.len()
+        val g = m.globals[k]
+
+        if g.used || (!g.is_extern() && !(g.linkage is LkInternal)) then r.mark(SymGlobal(GlobalId(u32(k))))
+
+    while !r.work.is_empty()
+        val s = r.work[r.work.len() - 1]
+
+        r.work.pop()
+
+        s match
+            SymFunc(id) ->
+                val f = m.func_at(id)
+
+                for v in f.values
+                    v.def match
+                        DConst(c) -> r.named(m, c)
+                        _ -> ()
+
+                for x in f.insts
+                    x.op match
+                        OpCall(callee) -> r.mark(SymFunc(callee))
+                        OpTailCall(callee) -> r.mark(SymFunc(callee))
+                        _ -> ()
+            SymGlobal(id) ->
+                val g = m.globals[id.ix()]
+
+                g.init match
+                    Some(c) -> r.named(m, c)
+                    None -> ()
+
+                g.pieces match
+                    Some(ps) ->
+                        for p in ps
+                            p.value match
+                                PvConst(c) -> r.named(m, c)
+                                _ -> ()
+                    None -> ()
+    end while
+
+    (r.funcs, r.globals)
+end reached_symbols
+
+// The new index of each kept entry of `live`, in order, `NONE` for one removed, and how many are removed.
+private renumbered(live: Buf[bool]) -> (Buf[u32], usize)
+    var out: Buf[u32] = buf_filled(live.len(), NONE)
+    var next: u32 = 0
+
+    for k in 0..<live.len()
+        if live[k]
+            out[k] = next
+            next += 1
+
+    (out, live.len() - usize(next))
+
+// `m` without what the roots do not reach, in place: how many functions and globals went (D672).
+prune(m: &Module) -> (usize, usize)
+    val (fl, gl) = reached_symbols(m)
+    val (fmap, fdead) = renumbered(fl)
+    val (gmap, gdead) = renumbered(gl)
+
+    if fdead == 0 && gdead == 0 then return (0, 0)
+
+    // An address of what is removed is named by nothing kept; it becomes `null` so no constant names a
+    // symbol the module no longer has.
+    for k in 0..<m.consts.len()
+        m.consts[k] match
+            CAddr(t, SymFunc(f), off) -> m.consts[k] = if fmap[f.ix()] != NONE then CAddr(t, SymFunc(FuncId(fmap[f.ix()])), off) else CNull(t)
+            CAddr(t, SymGlobal(g), off) -> m.consts[k] = if gmap[g.ix()] != NONE then CAddr(t, SymGlobal(GlobalId(gmap[g.ix()])), off) else CNull(t)
+            _ -> ()
+
+    m.const_ids = map()
+
+    for k in 0..<m.consts.len()
+        if m.const_ids.get(m.consts[k]).is_none() then m.const_ids.put(m.consts[k], ConstId(u32(k)))
+
+    var funcs: Buf[&Function] = buf()
+    var globals: Buf[Global] = buf()
+
+    for k in 0..<m.funcs.len()
+        if !fl[k] then continue
+
+        val f = m.funcs[k]
+
+        for i in 0..<f.insts.len()
+            var x = f.insts[i]
+
+            x.op match
+                OpCall(c) ->
+                    x.op = OpCall(FuncId(fmap[c.ix()]))
+                    f.insts[i] = x
+                OpTailCall(c) ->
+                    x.op = OpTailCall(FuncId(fmap[c.ix()]))
+                    f.insts[i] = x
+                _ -> ()
+
+        funcs.push(f)
+
+    for k in 0..<m.globals.len()
+        if gl[k] then globals.push(m.globals[k])
+
+    m.funcs = funcs
+    m.globals = globals
+    (fdead, gdead)
+end prune
+
+// -- constant globals ------------------------------------------------------------------------------
+
+// Whether operand `j` of an operation `op` is an address it writes through.
+private writes_through(op: Op, j: u32) -> bool = op match
+    OpStore(_, _) -> j == 1
+    OpCopy(_, _) -> j == 0
+    OpFill(_) -> j == 0
+    _ -> false
+
+// By global of `m`, whether nothing can write it (D673): internal, defined here, its address escaping
+// nowhere, and no operation of the module writing through it.
+unwritten_globals(m: &Module) -> Buf[bool]
+    val escaped = escaped_globals(m)
+    var out: Buf[bool] = buf_filled(m.globals.len(), false)
+
+    for g in 0..<m.globals.len()
+        out[g] = !escaped[g]
+
+    for f in m.funcs
+        if !f.is_defined() then continue
+
+        val base = u32(f.slots.len())
+
+        for k in 0..<f.insts.len()
+            val i = InstId(u32(k))
+            val x = f.inst_at(i)
+
+            for j in 0..<x.args_len
+                val a = alloc_key(m, f, f.arg(i, j))
+
+                if a != NONE && a >= base && writes_through(x.op, j) then out[usize(a - base)] = false
+
+    out
+end unwritten_globals
+
+// The value of integer constant `v` of `f`, sign-extended from its width, when it is one of at most 64
+// bits.
+private small_int(m: &Module, f: &Function, v: ValueId) -> Option[i64] = f.value_at(v).def match
+    DConst(c) -> m.const_at(c) match
+        CInt(t, w) ->
+            val n = m.int_bits(t)
+
+            if n > 64 then None
+            else
+                val shift = u64(64 - n)
+
+                Some(i64.wrap(w[0] << shift) >> i64(shift))
+        _ -> None
+    _ -> None
+
+// Offsets beyond this are never folded; no object is that large, and sums of them cannot overflow.
+private val FAR: i64 = 1 << 40
+
+// The global and the byte offset address `v` of `f` is, through `ptr.add`s of constants; `None` for any
+// other address.
+global_address(m: &Module, f: &Function, v: ValueId) -> Option[(u32, i64)]
+    var at = v
+    var off: i64 = 0
+
+    loop
+        f.value_at(at).def match
+            DConst(c) ->
+                return m.const_at(c) match
+                    CAddr(_, SymGlobal(g), o) -> if o > FAR || o < -FAR then None else Some((u32(g.ix()), off + o))
+                    _ -> None
+            DResult(i, _) ->
+                f.inst_at(i).op match
+                    OpPtrAdd(_) ->
+                        small_int(m, f, f.arg(i, 1)) match
+                            Some(k) ->
+                                if k > FAR || k < -FAR then return None
+
+                                off += k
+                                at = f.arg(i, 0)
+                            None -> return None
+                    _ -> return None
+            DParam(_, _) -> return None
+end global_address
+
+// The bytes constant `c` stores, least significant first, when it is a number or `null`.
+private bytes_of(m: &Module, c: ConstId) -> Option[Buf[u8]]
+    val (t, words) = m.const_at(c) match
+        CInt(t, w) -> (t, w)
+        CFloat(t, w) -> (t, w)
+        CNull(t) -> (t, buf_filled(1, u64(0)))
+        _ -> return None
+    val n = m.store_size(t)
+    var out: Buf[u8] = buf()
+
+    for k in 0..<usize(n)
+        val w = if k / 8 < words.len() then words[k / 8] else 0
+
+        out.push(u8((w >> u64((k % 8) * 8)) & 255))
+
+    Some(out)
+end bytes_of
+
+// The constant a load of type `t` reads from byte `off` of global `g` of `m`, when its initialiser
+// says (D674): a piece of type `t` at `off` is itself; otherwise the bytes, when every one of them is a
+// number's, `null`'s or zero, make an integer or a float, and all-zero bytes make `null`.
+read_constant(m: &Module, g: Global, t: TypeId, off: i64) -> Option[ConstId]
+    val size = m.elem_size(g.object())
+    val n = m.store_size(t)
+
+    if off < 0 || u64(off) + n > size then return None
+
+    var pieces: Buf[Piece] = buf()
+
+    g.init match
+        Some(c) -> pieces.push(Piece(0, PvConst(c)))
+        None ->
+            g.pieces match
+                Some(ps) -> pieces = ps
+                None -> return None
+
+    for p in pieces
+        p.value match
+            PvConst(c) -> if p.offset == u64(off) && const_type(m.const_at(c)) == t then return Some(c)
+            _ -> ()
+
+    var bytes: Buf[u8] = buf_filled(usize(size), u8(0))
+    var opaque: Buf[bool] = buf_filled(usize(size), false)
+
+    for p in pieces
+        val at = usize(p.offset)
+
+        p.value match
+            PvBytes(bs) ->
+                for k in 0..<bs.len()
+                    bytes[at + k] = bs[k]
+            PvConst(c) ->
+                bytes_of(m, c) match
+                    Some(bs) ->
+                        for k in 0..<bs.len()
+                            bytes[at + k] = bs[k]
+                    None ->
+                        for k in 0..<usize(m.elem_size(LeType(const_type(m.const_at(c)))))
+                            opaque[at + k] = true
+
+    val from = usize(off)
+
+    for k in from..<from + usize(n)
+        if opaque[k] then return None
+
+    val bits = m.type_at(t) match
+        TInt(b) -> b
+        TFloat(f) -> float_bits(f)
+        TPtr(_) ->
+            for k in from..<from + usize(n)
+                if bytes[k] != 0 then return None
+
+            return Some(m.null_ptr(t))
+        _ -> return None
+    var words: Buf[u64] = buf_filled((usize(bits) + 63) / 64, u64(0))
+
+    for k in 0..<usize(n)
+        words[k / 8] = words[k / 8] | (u64(bytes[from + k]) << u64((k % 8) * 8))
+
+    // A load ignores the bits above the type's width (D90).
+    if bits % 64 != 0 then words[words.len() - 1] = words[words.len() - 1] & ((u64(1) << u64(bits % 64)) - 1)
+
+    Some(m.constant(if m.type_at(t) is TFloat(_) then CFloat(t, words) else CInt(t, words)))
+end read_constant
+
+// By operation of `f`, the constant a load of an unwritten global reads (`unwritten`), or `NONE`; and
+// how many there are.
+private folds_of(m: &Module, f: &Function, unwritten: Buf[bool]) -> (Buf[u32], usize)
+    var out: Buf[u32] = buf_filled(f.insts.len(), NONE)
+    var count: usize = 0
+
+    for k in 0..<f.insts.len()
+        val i = InstId(u32(k))
+
+        f.inst_at(i).op match
+            OpLoad(t, _, volatile) ->
+                if volatile then continue
+
+                global_address(m, f, f.arg(i, 0)) match
+                    Some((g, off)) ->
+                        if unwritten[usize(g)]
+                            read_constant(m, m.globals[usize(g)], t, off) match
+                                Some(c) ->
+                                    out[k] = u32(c)
+                                    count += 1
+                                None -> ()
+                    None -> ()
+            _ -> ()
+
+    (out, count)
+end folds_of
+
+// Every load of an unwritten global at a known offset made its constant, and each unwritten global
+// that is not thread-local marked `constant`, in place: how many loads, and how many globals (D673).
+constant_globals(m: &Module) -> (usize, usize)
+    val unwritten = unwritten_globals(m)
+    var folded: usize = 0
+    var made: usize = 0
+
+    for k in 0..<m.funcs.len()
+        val f = m.funcs[k]
+
+        if !f.is_defined() then continue
+
+        val (folds, count) = folds_of(m, f, unwritten)
+
+        if count == 0 then continue
+
+        m.funcs[k] = folded_copy(m, f, folds)
+        folded += count
+
+    for g in 0..<m.globals.len()
+        var x = m.globals[g]
+
+        if unwritten[g] && !x.thread_local && !x.constant
+            x.constant = true
+            m.globals[g] = x
+            made += 1
+
+    (folded, made)
+end constant_globals
+
+// -- the copy --------------------------------------------------------------------------------------
+
+// The blocks of region `r` of `f` reachable from its entry, in reverse postorder.
+private reverse_postorder(f: &Function, r: RegionId) -> Buf[BlockId]
+    var post: Buf[BlockId] = buf()
+    var seen: Buf[bool] = buf_filled(f.blocks.len(), false)
+    var stack: Buf[(BlockId, u32)] = buf()
+    val e = f.region_at(r).entry()
+
+    seen[e.ix()] = true
+    stack.push((e, 0))
+
+    while !stack.is_empty()
+        val (b, k) = stack[stack.len() - 1]
+        val n = f.last(b) match
+            Some(i) -> f.inst_at(i).succ_len
+            None -> 0
+
+        if k < n
+            stack[stack.len() - 1] = (b, k + 1)
+
+            val s = f.succ(f.last(b).unwrap(), k).block
+
+            if !seen[s.ix()]
+                seen[s.ix()] = true
+                stack.push((s, 0))
+        else
+            stack.pop()
+            post.push(b)
+
+    var order: Buf[BlockId] = buf()
+
+    for k in 0..<post.len()
+        order.push(post[post.len() - 1 - k])
+
+    order
+end reverse_postorder
+
+// A function written again with each load `folds` names replaced by its constant.
+private struct Folder
+    m: &Module
+    f: &Function
+    g: &Function
+    folds: Buf[u32]
+    // By original `ValueId`, `BlockId` and `RegionId`, what each became.
+    vals: Buf[u32]
+    blocks: Buf[u32]
+    regions: Buf[u32]
+    // The block being written.
+    at: BlockId
+
+    value(*self, v: ValueId) -> ValueId
+        if self.vals[v.ix()] != NONE then return ValueId(self.vals[v.ix()])
+
+        val made = self.f.value_at(v).def match
+            DConst(c) -> self.g.constant(c, self.f.type_of(v))
+            _ -> panic(s"@${self.f.name}: value ${u32(v)} is used before it is defined")
+
+        self.vals[v.ix()] = u32(made)
+        made
+
+    values(*self, vs: []const ValueId) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+
+        for v in vs
+            out.push(self.value(v))
+
+        out
+
+    bind(*self, v: ValueId, to: ValueId)
+        val name = self.f.value_at(v).name
+
+        if name != "" then self.g.name_value(to, name)
+
+        self.vals[v.ix()] = u32(to)
+
+    // Original region `sr` written into `dr`: its blocks a path reaches, each made first so a branch may
+    // name one written after it, then their operations in reverse postorder, so every operand is
+    // written before its use.
+    region(*self, sr: RegionId, dr: RegionId)
+        self.regions[sr.ix()] = u32(dr)
+
+        val order = reverse_postorder(self.f, sr)
+        var reached: Buf[bool] = buf_filled(self.f.blocks.len(), false)
+
+        for b in order
+            reached[b.ix()] = true
+
+        for sb in self.f.region_at(sr).blocks
+            if !reached[sb.ix()] then continue
+
+            val blk = self.f.block_at(sb)
+            var ts: Buf[TypeId] = buf()
+
+            for k in 0..<blk.nparams
+                ts.push(self.f.type_of(blk.param(k)))
+
+            // The body's entry was made with the function.
+            val db = if sb == self.f.entry() then self.g.entry() else self.g.block(dr, ts.view(), blk.name)
+
+            self.blocks[sb.ix()] = u32(db)
+
+            for k in 0..<blk.nparams
+                self.bind(blk.param(k), self.g.block_at(db).param(k))
+
+        for sb in order
+            for i in self.f.block_at(sb).insts
+                self.at = BlockId(self.blocks[sb.ix()])
+                self.inst(i)
+    end region
+
+    // Original operation `i` written at the end of the block being written, or its constant bound.
+    inst(*self, i: InstId)
+        val x = self.f.inst_at(i)
+
+        if self.folds[i.ix()] != NONE
+            self.vals[x.result(0).ix()] = u32(self.g.constant(ConstId(self.folds[i.ix()]), self.f.type_of(x.result(0))))
+            return
+
+        val op = x.op match
+            OpBreak(r) -> OpBreak(RegionId(self.regions[r.ix()]))
+            OpContinue(r) -> OpContinue(RegionId(self.regions[r.ix()]))
+            o -> o
+        val args = self.values(self.f.args(i))
+        var succs: Buf[(BlockId, []const ValueId)] = buf()
+        var keep: Buf[Buf[ValueId]] = buf()
+        var ts: Buf[TypeId] = buf()
+
+        for k in 0..<x.succ_len
+            val s = self.f.succ(i, k)
+            val sa = self.values(self.f.succ_args(s))
+
+            keep.push(sa)
+            succs.push((BlockId(self.blocks[s.block.ix()]), sa.view()))
+
+        for k in 0..<x.nresults
+            ts.push(self.f.type_of(x.result(k)))
+
+        val label = if x.nregions == 0 then "" else self.f.region_at(x.region(0)).label
+        val at = self.at
+        val j = self.g.inst(at, op, args.view(), ts.view(), succs.view(), x.nregions, label, x.loc)
+
+        for k in 0..<x.nresults
+            self.bind(x.result(k), self.g.inst_at(j).result(k))
+
+        for k in 0..<x.nregions
+            self.region(x.region(k), self.g.inst_at(j).region(k))
+
+        self.at = at
+    end inst
+end Folder
+
+// `f` written again, every load `folds` names (by operation, a `ConstId` or `NONE`) replaced by that
+// constant; what no path from its entry reaches is not written.
+folded_copy(m: &Module, f: &Function, folds: Buf[u32]) -> &Function
+    val g = new_function(f.name, f.sig, f.linkage, m.sig_at(f.sig).params.view())
+
+    g.effects = f.effects
+    g.file = f.file
+    g.used = f.used
+
+    for l in 1..<f.locs.len()
+        val at = f.locs[l]
+
+        g.loc(at.file, at.line, at.col)
+
+    for s in f.slots
+        g.slot(s.name, s.size, s.align)
+
+    var p = Folder(m, f, g, folds, buf_filled(f.values.len(), NONE), buf_filled(f.blocks.len(), NONE), buf_filled(f.regions.len(), NONE), g.entry())
+
+    p.region(f.body(), g.body())
+    g
+end folded_copy

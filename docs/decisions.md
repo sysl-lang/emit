@@ -6147,3 +6147,116 @@ refused from C11 on, as before.
 *Keep it under `-ffreestanding`* — §4p6 does not require `<threads.h>` there, but cmit supplies it, and
 a macro saying it does not would be false.
 **Why:** the macro states a fact about the implementation, and the fact changed.
+
+## D670. The module phase's cleanup runs on every whole unit at every level; the function phase keeps every function
+*2026-12-13 · `optimizer.md § (e)`, `opt/module.sysl`, `driver/cli.sysl` · Decided (Claude, 2026-12-13, D670)*
+
+**Question:** cmit lowers every `static inline` function of `<fenv.h>`, `<threads.h>`, `<stdatomic.h>` and
+the complex runtime into each unit that includes the header, used or not, so objects carry dead code.
+Who removes it, and at which levels?
+**Decision:** one mechanism for every front end: `module_phase(m, level)` in `opt`. It removes what
+nothing reaches (D672) at **every** level, `-O0` included, and above `-O0` also makes unwritten internal
+globals constants (D673) and removes again. It is run by whoever holds a whole translation unit — `cmit`
+on each C file, right after lowering and before `--emit-ir`, `-S` or the object, the verifier reading
+what it made unless `--no-verify` — not by `optimise` or the back end's object path, which keep every
+function they are handed.
+**Alternatives:** *cmit lowers lazily* (clang's way: a `static inline` is emitted on first use): every
+front end would carry the same machinery, and dead code a later decision makes (a call in a branch the
+front end folds) would still need a module pass. *Inside `optimise`/the object path*: the back end
+cannot know a module is a whole unit — an IR text compiled by a test or a JIT names its entry points by
+name, and `internal` is the IR's default linkage, so hundreds of such modules would compile to nothing.
+*Only at `-O1` and above* (LLVM's GlobalDCE): `-O0` objects would keep the dead code clang never emits.
+**Why:** the unit's owner is the one place that knows the roots; the work is a linear walk of the
+reference graph, cheap enough for `-O0` (measured: the bench corpus's `-O0` compile times are within
+noise of the run before it, while unused header code costs every later stage).
+
+## D671. `used` is a first-class attribute of a function or global definition
+*2026-12-13 · `ir.md § Functions, globals and attributes`, `ir/func.sysl`, `ir/module.sysl` · Decided (Claude, 2026-12-13, D671)*
+
+**Question:** a front end must be able to pin a definition the module does not name — C's
+`__attribute__((used))`, a table found by section, a symbol named only from assembly. How?
+**Decision:** `used` on a `func` (written after its linkage) or a `global` (after `thread_local`): a root
+of the module phase whatever its linkage. Refused on a `decl` and on an `extern` global, which are defined
+elsewhere. Every pass that writes a function again keeps it (promote, rotate, the e-graph, legalisation,
+flattening, selection). The object writers do not mark it yet: Mach-O's `N_NO_DEAD_STRIP` matters only to a
+linker that dead-strips, and arrives with one.
+**Alternatives:** *LLVM's `@llvm.used`*, a magic global array of addresses: a symbol's property stored as
+data elsewhere, kept consistent by hand through every rename and removal, and readable only by knowing
+the name. *No attribute until a front end needs one*: the pass would have no way to be told, and the first
+front end to need it would change the phase's roots.
+**Why:** a property of a definition belongs on the definition; it costs one flag and one word.
+
+## D672. Removal walks the reference graph from the roots; declarations die when unnamed
+*2026-12-13 · `optimizer.md § (e)`, `opt/module.sysl` · Decided (Claude, 2026-12-13, D672)*
+
+**Question:** what does the module phase keep, and how is the rest removed?
+**Decision:** the roots are every defined function and global that is not `internal` (`export`, `weak`,
+`common`) and every `used` one. A worklist follows the reference graph to a fixpoint: a function reaches
+each function it calls (`call`, `tail call`) and every function or global a constant of its body names
+(an address taken, at any offset); a global reaches what its initialiser or pieces name. A
+thread-local or atomic global is followed like any other. Everything not reached is removed —
+declarations (`decl`, `extern` globals) too, whatever their linkage, since an unnamed import is nothing.
+The kept functions and globals keep their order and are numbered again: each `call`'s callee is
+renumbered in place, the module's address constants are rewritten, and an address of something removed
+(which only removed code named) becomes `null`, so no constant names a symbol the module lacks; the
+interning table is rebuilt.
+**Alternatives:** *a single sweep of what has no reference* (misses a dead chain or a dead cycle, and a
+global only dead code reads). *Tombstones instead of renumbering*: every later stage would skip them.
+*Writing each function again for the renumbering* (D281): the callee id is the module's name for a
+function, not the function's code; nothing about the function changes, so it is edited in place.
+**Why:** reachability from roots is the only definition that removes cycles; layouts, which are no
+symbols, are left (an unused layout costs a printed line and no byte of the object).
+
+## D673. An internal global nothing writes is a constant: its loads fold and it moves to read-only memory
+*2026-12-13 · `optimizer.md § (e)`, `opt/module.sysl` · Decided (Claude, 2026-12-13, D673)*
+
+**Question:** when may a never-written internal global be treated as a constant, and what changes?
+**Decision:** above `-O0`, a global that is `internal`, defined here, whose address escapes nowhere (D460:
+not stored, passed, returned, carried, held by an initialiser, exposed, or used by an atomic) and through
+which no `store`, `copy` destination or `fill` writes, is never written. Each load from it that is not
+volatile, at an offset made of constants, becomes the constant its initialiser holds there (D674); the
+global is marked `constant`, so the back end places it in `__TEXT,__const`. A volatile load is kept as
+it is. A thread-local's loads fold too — each thread's copy starts as the initialiser and nothing writes
+it — but it stays `thread_local` and is not marked `constant`. The order is: remove, fold, remove, so a
+store in dead code does not keep a global and a global all of whose loads folded is removed.
+**Alternatives:** *only mark it `constant`, leave folding to the e-graph*: the e-graph does not read
+initialisers, and the fold is exact here and needs no session. *Fold atomic loads too*: an atomic is a
+statement about concurrency; it stays an escape until a case for it is measured. *Also fold at `-O0`*:
+`-O0` keeps every access the program makes.
+**Why:** sound by construction (the escape analysis is the one the e-graph already trusts), and a static
+lookup table read with a variable index — the case folding cannot help — still gains read-only memory.
+
+## D674. What a load of a constant global reads
+*2026-12-13 · `opt/module.sysl` (`read_constant`) · Decided (Claude, 2026-12-13, D674)*
+
+**Question:** given a global's initialiser, a load type and a byte offset, which constant is read?
+**Decision:** a piece (or a scalar global's constant) of exactly the load's type at exactly its offset is
+itself — an address, a float or poison included. Otherwise the bytes are assembled little-endian from
+the integer, float and `null` pieces, the byte strings and the zeros no piece names, into an integer
+(its bits above the width ignored, D90) or a float; a pointer only from all-zero bytes, as `null`. Any
+byte of an address or poison piece read at another type or in part, a vector type, or a load not wholly
+inside the object, folds nothing.
+**Alternatives:** *only the exact piece*: C's `table[i]` of a struct field, or a `char` read of an `int`,
+would never fold. *Pointer from bytes*: provenance cannot be made from integers (`ir.md § Pointers`).
+**Why:** it is exactly what the interpreter's memory reads, and refuses wherever provenance or poison
+would make the answer a guess.
+
+## D675. A folded function is written again; what no path reaches is left out
+*2026-12-13 · `opt/module.sysl` (`folded_copy`) · Decided (Claude, 2026-12-13, D675)*
+
+**Question:** folding a load removes an operation; does the module phase edit the function or write it
+again?
+**Decision:** written again (D281), only when it has a load to fold: each region's reachable blocks are
+made first and their operations written in reverse postorder, with names, slots, locations, effects, file
+and `used` kept. A plain block no path reaches is not written, as legalisation does.
+**Why:** an IR pass never leaves orphan operations in a function's arenas; the copy is linear.
+
+## D676. The tests' native runs go through the module phase as `cmit` does
+*2026-12-13 · `cmit/tests_lower_support.sysl` · Decided (Claude, 2026-12-13, D676)*
+
+**Question:** how is "removal does not change behaviour" (D191) tested beyond the phase's own tests?
+**Decision:** every cmit program run (`ran_with`) runs the interpreter on the unit as lowered — the
+reference — then the interpreter at `-O1` and the native build at `-O0` and `-O1` each after the module
+phase, and all must agree. The driver's library writers (`write_object_at`) keep the module as given,
+since its object tests read every symbol of a hand-written module.
+**Why:** thousands of existing programs then hold the phase to the reference, with headers included.
