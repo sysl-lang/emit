@@ -226,8 +226,10 @@ the tools around them.
 | `legal/` | legalisation and flattening |
 | `backend/` | what every target shares: the `Target` trait, the allocator, the frame layout, the bit patterns |
 | `a64/` | the AArch64 target, down to its encoder and its relocation table |
-| `obj/` | object files for every target and format: the model, a module's data, the Mach-O writer (D179) |
-| `driver/` | a module to an object file on disk and a linked executable; the native tests (D185) |
+| `obj/` | object files for every target and format: the model, a module's data, the Mach-O writer (D179), EMIT's own format and its relocation engine (`toolchain.md`, D561) |
+| `ld/` | `emit-ld`, EMIT's linker: EMIT objects to a signed macOS/arm64 executable (D560–D571) |
+| `objdump/` | `emit-objdump`, `emit-nm` and `emit-size`, for EMIT objects of any target |
+| `driver/` | a module to an object file on disk and a linked executable, through the system's linker or EMIT's (D572); the native tests (D185) |
 
 The specification is in `docs/`:
 
