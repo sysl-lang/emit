@@ -36,6 +36,9 @@ struct Budget
     nodes: u32
     // Partitions of memory, "everything else" included; past it the rest merge into that one (D460).
     partitions: u32 = 16
+    // Sessions over one function, counting the first: each after the first is over the flow graph
+    // with the dead arms the one before found removed (D751).
+    rounds: u32 = 4
 
 budget_of(level: OptLevel) -> Budget = if level == O2 then Budget(8, 5, 16, 32) else Budget(4, 3, 4, 16)
 
@@ -220,6 +223,16 @@ struct Session
     mem: &Memory
     // The facts on values and what the loop phase made of them (`recur.sysl`).
     x: &Phase
+    // Dead arms (`arms.sysl`, D750): by `InstId`, the side each branch an earlier round settled takes,
+    // `NONE` for the rest; the same with what this session settled added; each region that is the
+    // live arm of a settled `if`, and so part of the region around it; each such arm whose one `yield`
+    // the build read as the `if`'s results; and the block each arm written as blocks of the region
+    // around it goes on to.
+    choice: Buf[u32]
+    found: Buf[u32]
+    flat: Buf[bool]
+    fwd: Buf[bool]
+    cont: Buf[u32]
 
     push(*self, v: GVal) -> u32
         self.vals.push(v)
@@ -640,13 +653,18 @@ struct Session
                         self.depth = 0
                         self.of[x.result(0).ix()] = self.node(x.op, args, self.f.type_of(x.result(0)))
                     else
-                        if !self.settled_pinned(i, n, u32(k)) && !self.redundant(i, n, u32(k), ver)
+                        if !self.settled_pinned(i, n, u32(k)) && !self.redundant(i, n, u32(k), ver) && !self.forwards(i, n, u32(k))
                             for j in 0..<x.args_len
                                 self.use(self.operand(i, j, n, u32(k)), n, address_bytes(self.m, self.f, i, j))
 
+                            // A settled branch does not read what it passes the side it does not
+                            // take. Its condition is a constant, which costs nothing to read.
+                            val side = self.choice[i.ix()]
+
                             for s in 0..<x.succ_len
-                                for v in self.f.succ_args(self.f.succ(i, s))
-                                    self.use(self.gval(v), n, 0)
+                                if side == NONE || u32(s) == side
+                                    for v in self.f.succ_args(self.f.succ(i, s))
+                                        self.use(self.gval(v), n, 0)
 
                             note_branch(self, i, n)
 
@@ -701,6 +719,23 @@ struct Session
         self.x.untrapped += 1
         true
     end settled_pinned
+
+    // Whether skeleton operation `i`, operation `k` of flow node `n`, is the one `yield` a path reaches
+    // in the live arm of a settled `if`, and so is not written: the `if`'s results are its operands,
+    // read where it stands, and whatever follows the `if` is reached through it alone (D753).
+    private forwards(*self, i: InstId, n: u32, k: u32) -> bool
+        val x = self.f.inst_at(i)
+        val r = self.f.block_at(x.block).region
+
+        if x.op != OpYield || !self.flat[r.ix()] || ways_out(self, r) != 1 then return false
+
+        val owner = self.f.region_at(r).parent.unwrap()
+
+        for j in 0..<x.args_len
+            self.of[self.f.inst_at(owner).result(j).ix()] = self.operand(i, j, n, k)
+
+        self.fwd[r.ix()] = true
+        true
 
     // The graph value skeleton operation `i`, operation `k` of flow node `n`, reads as its operand `j`:
     // an `i1` condition known where the operation stands is that constant (D697). A use is placed where
@@ -982,8 +1017,15 @@ struct Session
 
     // -- placement -----------------------------------------------------------------------------------
 
-    // The region flow node `n` is in.
-    private region_of(self, n: u32) -> RegionId = self.f.block_at(self.flow.nodes[usize(n)].block).region
+    // The region flow node `n` is in, as it is written: the live arm of a settled `if` is part of the
+    // region around it (D752).
+    private region_of(self, n: u32) -> RegionId
+        var r = self.f.block_at(self.flow.nodes[usize(n)].block).region
+
+        while self.flat[r.ix()]
+            r = self.f.block_at(self.f.inst_at(self.f.region_at(r).parent.unwrap()).block).region
+
+        r
 
     // Whether region `inner` is `outer` or inside it.
     private within(self, inner: RegionId, outer: RegionId) -> bool
@@ -1131,10 +1173,13 @@ struct Session
         if self.of[v.ix()] != NONE then self.out[usize(self.of[v.ix()])] = u32(to)
 
     private region(*self, sr: RegionId, nr: RegionId)
-        val order = self.reach[sr.ix()]
-
         self.regions[sr.ix()] = u32(nr)
+        self.make_blocks(self.reach[sr.ix()], nr, NONE)
+        self.write_blocks(self.reach[sr.ix()])
 
+    // A block of region `nr` for each of the blocks `order`, the first written into block `into`
+    // instead where that is not `NONE`.
+    private make_blocks(*self, order: Buf[BlockId], nr: RegionId, into: u32)
         for sb in order
             val blk = self.f.block_at(sb)
             // A loop's head keeps the parameters something still reads and gains the ones the loop
@@ -1149,7 +1194,7 @@ struct Session
             for j in added
                 ts.push(self.type_of(self.x.ivs[usize(j)].leaf))
 
-            val db = if sb == self.f.entry() then self.g.entry() else self.g.block(nr, ts.view(), blk.name)
+            val db = if into != NONE && sb == order[0] then BlockId(into) else if sb == self.f.entry() then self.g.entry() else self.g.block(nr, ts.view(), blk.name)
 
             self.blocks[sb.ix()] = u32(db)
 
@@ -1158,7 +1203,10 @@ struct Session
 
             for q in 0..<added.len()
                 self.out[usize(self.x.ivs[usize(added[q])].leaf)] = u32(self.g.block_at(db).param(u32(keep.len() + q)))
+    end make_blocks
 
+    // The operations of the blocks `order`, each into the block made for it.
+    private write_blocks(*self, order: Buf[BlockId])
         for sb in order
             val blk = self.f.block_at(sb)
             var k: usize = 0
@@ -1170,7 +1218,74 @@ struct Session
             while !self.done && k < blk.insts.len()
                 self.inst(blk.insts[k], u32(k))
                 k += 1
-    end region
+
+    // A settled `if` (D750): its live arm is written where the `if` stands, its blocks after the first
+    // becoming blocks of the region around it. An arm of one block whose `yield` gave the results goes
+    // on in the block it ends in; any other arm that falls out goes on in a new block, which its
+    // `yield`s branch to and whose parameters are the results the build did not read off a `yield`. An
+    // `if` with no `else` whose condition is 0 writes nothing.
+    private settled_if(*self, i: InstId)
+        val x = self.f.inst_at(i)
+        val side = self.choice[i.ix()]
+        val after = self.node_at + 1
+        var cont = NONE
+
+        if side < x.nregions
+            val r = x.region(side)
+            val order = self.reach[r.ix()]
+            val nr = self.g.block_at(self.at).region
+
+            self.make_blocks(order, nr, u32(self.at))
+
+            // An arm of one block that falls out ends in its one `yield`, which gave the results.
+            if self.dom.reached(after) && order.len() > 1
+                var ts: Buf[TypeId] = buf()
+
+                if !self.fwd[r.ix()]
+                    for k in 0..<x.nresults
+                        ts.push(self.f.type_of(x.result(k)))
+
+                cont = u32(self.g.block(nr, ts.view(), ""))
+                self.cont[r.ix()] = cont
+
+            self.write_blocks(order)
+
+        if self.dom.reached(after)
+            self.done = false
+            self.node_at = after
+
+            if cont != NONE
+                self.at = BlockId(cont)
+
+                if !self.fwd[x.region(side).ix()]
+                    for k in 0..<x.nresults
+                        self.bind_leaf(x.result(k), self.g.block_at(self.at).param(u32(k)))
+        else
+            self.done = true
+    end settled_if
+
+    // The `yield` `i` out of the live arm of a settled `if`: a branch to the block after the arm, passing
+    // the results the build did not read off it, or nothing where the arm is written in line.
+    private leave_arm(*self, i: InstId, r: RegionId)
+        if self.cont[r.ix()] == NONE then return
+
+        var args: Buf[ValueId] = buf()
+
+        if !self.fwd[r.ix()] then args = self.operands(i)
+
+        var succs: Buf[(BlockId, []const ValueId)] = buf()
+
+        succs.push((BlockId(self.cont[r.ix()]), args.view()))
+        self.g.inst(self.at, OpBr, [], [], succs.view(), 0, "", self.f.inst_at(i).loc)
+
+    // A settled `br.if` or `switch`: a branch to the side it takes.
+    private taken(*self, i: InstId)
+        val s = self.f.succ(i, self.choice[i.ix()])
+        val sa = carried_args(self, s.block, self.f.succ_args(s))
+        var succs: Buf[(BlockId, []const ValueId)] = buf()
+
+        succs.push((BlockId(self.blocks[s.block.ix()]), sa.view()))
+        self.g.inst(self.at, OpBr, [], [], succs.view(), 0, "", self.f.inst_at(i).loc)
 
     private inst(*self, i: InstId, k: u32)
         val x = self.f.inst_at(i)
@@ -1181,6 +1296,16 @@ struct Session
                 self.emit(v)
 
         if self.in_graph(i) || self.dropped[i.ix()] then return
+
+        val r = self.f.block_at(x.block).region
+
+        if self.choice[i.ix()] != NONE
+            if x.op == OpIf then self.settled_if(i) else self.taken(i)
+            return
+
+        if x.op == OpYield && self.flat[r.ix()]
+            self.leave_arm(i, r)
+            return
 
         x.op match
             OpIf -> self.structured(i)
@@ -1545,15 +1670,36 @@ session_for(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopFore
 
 // The same, with which of the module's globals escaped (`escaped_globals`) already known.
 session_in(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs, globals: Buf[bool]) -> &Session
+    var s = one_session(m, f, flow, dom, forest, rules, budget, costs, globals, buf_filled(f.insts.len(), NONE))
+    var rounds: u32 = 1
+
+    // Each round settles what it can, and the next is over the flow graph without the sides those
+    // branches never take, so its dominators, loops, memory and facts are of the paths left (D751).
+    while rounds < budget.rounds && settle_branches(s) > 0
+        val g = pruned_flow(f, s.found)
+        val d = dominators(g)
+
+        s = one_session(m, f, g, d, loop_forest(g, d), rules, budget, costs, globals, s.found)
+        rounds += 1
+
+    s
+
+// One session over `f` whose flow graph is `flow`, with the branches `choice` settles settled.
+private one_session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs, globals: Buf[bool], choice: Buf[u32]) -> &Session
     var reach: Buf[Buf[BlockId]] = buf()
+    var flat: Buf[bool] = buf_filled(f.regions.len(), false)
 
     for _ in 0..<f.regions.len()
         reach.push(buf())
 
+    for k in 0..<f.insts.len()
+        if choice[k] != NONE && f.insts[k].op == OpIf && choice[k] < f.insts[k].nregions then flat[f.insts[k].region(choice[k]).ix()] = true
+
     val s: &Session = Session(m, f, flow, dom, forest, rules, budget, buf(), map(), map(), buf_filled(f.values.len(), NONE),
         buf_filled(f.insts.len(), NONE), buf(), NOWHERE, 0, m.bool_type(), 0, 0, 0, buf(), buf(), buf(), buf(), buf(), buf(), f, reach,
         buf_filled(f.blocks.len(), NONE), buf_filled(f.regions.len(), NONE), 0, f.entry(), false, map(), buf(),
-        buf_filled(f.insts.len(), false), 0, memory_of(m, f, flow, globals, budget.partitions), phase(costs))
+        buf_filled(f.insts.len(), false), 0, memory_of(m, f, flow, globals, budget.partitions), phase(costs), choice, buf(),
+        flat, buf_filled(f.regions.len(), false), buf_filled(f.regions.len(), NONE))
 
     s.build_graph()
     s.extract()
@@ -1565,7 +1711,7 @@ session_in(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopFores
     s.settled()
     s.place_nodes()
     s
-end session_in
+end one_session
 
 // Whether a session may rewrite `f`: every operation that holds regions is one the flow graph knows,
 // and every cycle is a natural loop, so "deeper in a loop" means something everywhere (D282).
