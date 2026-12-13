@@ -1,6 +1,7 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_lossy
 import sh.sysl.parsing.Span
 
 // Expressions (C99 §6.5) and integer constant expressions (§6.6), at the target's widths (16-bit `int`
@@ -97,8 +98,10 @@ float_value_builtin(name: string) -> Option[(FloatKind, real)]
         "__builtin_huge_vall" -> Some((LDouble, inf))
         "__builtin_inf" -> Some((Double, inf))
         "__builtin_inff" -> Some((Float, inf))
+        "__builtin_infl" -> Some((LDouble, inf))
         "__builtin_nan" -> Some((Double, nan))
         "__builtin_nanf" -> Some((Float, nan))
+        "__builtin_nanl" -> Some((LDouble, nan))
         _ -> None
 
 // Whether `name` is one of clang's floating-point classification builtins, or one of its quiet
@@ -461,7 +464,12 @@ impl Checker
     end selected
 
     // The type a type name names.
-    type_name(*self, tn: TypeName) -> CType = self.declarator(tn.decl, self.specs_type(tn.specs, false), false).ty
+    // Its attributes, which declare nothing, change nothing (D766).
+    type_name(*self, tn: TypeName) -> CType
+        self.loose_attributes(tn.specs.attrs)
+        self.loose_attributes(decl_attrs(tn.decl))
+        self.declarator(tn.decl, self.specs_type(tn.specs, false), false).ty
+    end type_name
 
     // The same for the type name of `e`, a cast, a `sizeof` or a compound literal: a variably modified
     // one is recorded with the sizes it reads (`type_names`), which are evaluated where `e` is.
@@ -1328,17 +1336,76 @@ impl Checker
             self.err(at, s"too ${if args.len() < wanted then "few" else "many"} arguments to function call, expected ${wanted}, have ${args.len()}")
             return bad()
 
+        // The string is the NaN's payload as a C integer, which the quiet NaN's significand takes below
+        // its quiet bit: the SDK's `NAN` is `__builtin_nanf("0x7fc00000")`, whose payload there is 0
+        // (D765). Only the canonical quiet NaN, whose payload is 0, is made.
         if nan
-            val empty = args[0].kind match
-                StrLit(bytes, _) -> bytes.is_empty()
+            val canonical = args[0].kind match
+                StrLit(bytes, _) ->
+                    if bytes.is_empty() then true
+                    else parse_int(from_utf8_lossy(bytes.view())) match
+                        Ok(n) ->
+                            val bits: u64 = if self.tables.target.single(k) then 22 else 51
+
+                            n.value & ((u64(1) << bits) - 1) == 0
+                        Err(_) -> false
                 _ -> false
 
-            if !empty
-                self.err(args[0].span, s"'${name}' takes the empty string here: cmit makes only the canonical quiet NaN")
+            if !canonical
+                self.err(args[0].span, s"'${name}' takes the empty string or a payload of 0 here: cmit makes only the canonical quiet NaN")
                 return bad()
 
         float_value(t_float_of(k), v)
     end value_builtin
+
+    // A call of the plain builtin `name`, which takes `arity` arguments (D765): each converted to its
+    // parameter's type (`plain_types`), and the value folded where the argument is a constant.
+    // `__builtin_constant_p` is 1 when its argument is an integer or floating constant and 0
+    // otherwise, an integer constant expression either way.
+    private plain_call(*self, name: string, arity: usize, args: Buf[Expr], at: Span) -> EInfo
+        if args.len() != arity then
+            for i in 0..<args.len() do self.expr(args[i])
+
+            self.err(at, s"'${name}' takes ${counted_args(arity)}, not ${args.len()}")
+            return bad()
+
+        if name == "__builtin_trap" || name == "__builtin_unreachable" then return einfo(t_void())
+
+        if name == "__builtin_constant_p" then
+            val v = self.expr(args[0])
+
+            return int_value(t_int(), if v.value.is_some() || v.fval.is_some() then 1 else 0)
+
+        val (param, ret) = plain_types(name)
+        var vs: Buf[EInfo] = buf()
+
+        for i in 0..<args.len()
+            val v = self.rvalue(args[i])
+
+            if is_error(v.ty) then return bad()
+
+            if !is_arithmetic(v.ty) then
+                self.err(args[i].span, s"argument ${i + 1} of '${name}' must be a number, not '${self.show(v.ty)}'")
+                return bad()
+
+            vs.push(v)
+
+        if is_floating(ret) then
+            return vs[0].fval match
+                Some(x) -> float_value(ret, if x < 0.0 then -x elif x == 0.0 then 0.0 else x)
+                None -> einfo(ret)
+
+        val k = self.tables.int_kind(ret)
+        val bytes = self.tables.target.size(k)
+
+        vs[0].value match
+            Some(x) ->
+                val wrapped = u64.wrap(self.tables.target.wrap(k, x))
+                val folded = if name == "__builtin_expect" then wrapped else byte_swapped(wrapped, bytes)
+
+                int_value(ret, self.tables.target.wrap(k, i64.wrap(folded)))
+            None -> einfo(ret)
+    end plain_call
 
     private call(*self, callee: Expr, args: Buf[Expr], at: Span) -> EInfo
         callee.kind match
@@ -1364,6 +1431,10 @@ impl Checker
 
                 atomic_form(n) match
                     Some(form) -> return self.atomic_builtin(n, form, args, at)
+                    None -> ()
+
+                plain_builtin(n) match
+                    Some(arity) -> return self.plain_call(n, arity, args, at)
                     None -> ()
             _ -> ()
 

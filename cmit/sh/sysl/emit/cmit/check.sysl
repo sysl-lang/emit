@@ -64,6 +64,13 @@ struct Sym
     // object is aligned to this or to its type's, whichever is stricter.
     align: u64 = 0
 
+    // The name its symbol has in an object, the target's prefix aside: an assembler label's (D770), or
+    // `""` where no declaration gave one and the symbol is `name`.
+    label: string = ""
+
+    // The name of the symbol the generator makes for it.
+    link_name(self) -> string = if self.label != "" then self.label else self.name
+
     // A function with external linkage every file-scope declaration of which so far says `inline` and
     // none `extern`: its definition is an inline definition, which provides no external definition and
     // is emitted nowhere — a call or `&f` names the symbol another unit defines (§6.7.4p7).
@@ -276,6 +283,9 @@ impl Checker
     // -- the translation unit ---------------------------------------------------------------------
 
     unit(*self, u: Unit)
+        self.builtin_typedefs()
+        self.loose_attributes(u.loose_attrs)
+
         for i in 0..<u.items.len()
             u.items[i] match
                 ExtDecl(d) -> self.declaration(d, true)
@@ -299,12 +309,29 @@ impl Checker
             TypedefName(name) -> self.names.lookup(name) match
                 Some(i) -> if self.syms[i].kind == SymKind.Typedef then self.syms[i].ty else t_error()
                 None -> t_error()
-            Record(is_union, tag, members) -> self.record_type(is_union, tag, members, s.span, alone)
-            EnumType(tag, items) -> self.enum_type(tag, items, s.span, alone)
+            Record(is_union, tag, members) ->
+                val h = self.attributes(s.record_attrs)
+
+                self.ignored(h, true, true, true, true)
+                self.record_type(is_union, tag, members, s.span, alone, RecordRules(s.pack, h.packed, h.aligned))
+            EnumType(tag, items) ->
+                val h = self.attributes(s.record_attrs)
+
+                // GCC's packed enumeration is as small as its values allow, a type cmit does not make.
+                h.packed_at match
+                    Some(at) -> self.err(at, "the 'packed' attribute is not supported on an enumeration: its size would be its values'")
+                    None -> ()
+
+                self.ignored(h, false, true, true, true)
+                self.enum_type(tag, items, s.span, alone)
             AtomicOf(tn, at) ->
                 val t = self.type_name(*tn)
 
                 if self.atomic_refused(t, at, true) then t_error() else atomic_of(t)
+            // The type named, or the expression's own, unconverted: an array stays an array and an
+            // lvalue keeps its qualifiers, as GCC's `__typeof__` gives it (D769).
+            TypeofType(tn) -> self.type_name(*tn)
+            TypeofExpr(e) -> self.expr(e).ty
             NoType -> t_error()
 
         if s.is_restrict && !is_ptr(base) && !is_error(base) then
@@ -364,7 +391,8 @@ impl Checker
 
     // -- structs and unions -----------------------------------------------------------------------
 
-    private record_type(*self, is_union: bool, tag: string, members: Option[Buf[MemberDecl]], at: Span, alone: bool) -> CType
+    private record_type(*self, is_union: bool, tag: string, members: Option[Buf[MemberDecl]], at: Span, alone: bool,
+            rules: RecordRules) -> CType
         val kw = if is_union then "union" else "struct"
 
         members match
@@ -384,12 +412,12 @@ impl Checker
                                 self.err(at, s"redefinition of '${kw} ${tag}'")
                                 return t_error()
 
-                            self.define_members(was.id, ms, at)
+                            self.define_members(was.id, ms, at, rules)
                             return ctype(TRecord(was.id))
                         None -> ()
 
                 self.tables.records.push(Record(is_union, tag, false, false, buf(), 0, at))
-                self.define_members(id, ms, at)
+                self.define_members(id, ms, at, rules)
                 ctype(TRecord(id))
             None ->
                 if !alone then
@@ -428,10 +456,17 @@ impl Checker
     // type would be, `_Alignas` included, and no name may be declared twice across the levels. When
     // this record is one (`self.anonymous`), it may end in a flexible array member with no named
     // member before it, the enclosing struct ending in it and holding another (DR 502).
-    private define_members(*self, id: usize, ms: Buf[MemberDecl], at: Span)
+    //
+    // `rules` adds GCC's and clang's layout controls (D768): a `packed` record lays its members out as
+    // Bitty8 does every record, and `#pragma pack(n)` caps each member's own alignment at `n` — what
+    // an alignment specifier or an `aligned` attribute asks for still holds — so the record's alignment
+    // is at most `n` unless one asked for more. A member's `packed` makes its own alignment 1, and its
+    // `aligned` raises it. The record's `aligned` raises the record's alignment, and so its size.
+    private define_members(*self, id: usize, ms: Buf[MemberDecl], at: Span, rules: RecordRules)
         val rec = self.tables.records[id]
         val anonymous = self.anonymous
-        val packed = self.tables.target.platform == Platform.Bitty8
+        val bitty8 = self.tables.target.platform == Platform.Bitty8
+        val packed = bitty8 || rules.packed
         var bits: u64 = 0
         var size: u64 = 0
         var align: u64 = 1
@@ -468,6 +503,9 @@ impl Checker
 
             val req = self.alignment_requested(md.specs)
             val aligned = req.is_some()
+            val md_asks = self.attributes(md.specs.attrs)
+
+            self.ignored(md_asks, true, true, false, false)
 
             if anon then
                 val rid = base.kind match
@@ -495,7 +533,7 @@ impl Checker
 
                 named += names.len()
 
-                val ma = max(inner.align, self.specified_alignment(req, base))
+                val ma = member_alignment(inner.align, self.specified_alignment(req, base), rules, md_asks)
 
                 align = max(align, ma)
 
@@ -505,7 +543,7 @@ impl Checker
                     members.push(Member("", base, 0, None, 0, md.span))
                     continue
 
-                if !packed && (bits / 8 > limit || inner.size > limit - bits / 8) then
+                if !bitty8 && (bits / 8 > limit || inner.size > limit - bits / 8) then
                     too_large = true
                     break
 
@@ -535,6 +573,13 @@ impl Checker
                 val dd = item.decl match
                     Some(d) -> self.declarator(d, base, false)
                     None -> Declared("", base, md.span, buf(), None)
+                val own = item.decl match
+                    Some(d) ->
+                        val h = self.attributes(decl_attrs(d))
+
+                        self.ignored(h, true, true, false, false)
+                        md_asks.with(h)
+                    None -> md_asks
                 val last = i + 1 == ms.len() && j + 1 == md.items.len()
                 var width: Option[u64] = None
 
@@ -586,8 +631,8 @@ impl Checker
                 // The member's alignment: a bit-field's is its type's when it is named and 1 when
                 // not; any other member's is its type's, or its specifiers' when stricter.
                 val ma = width match
-                    Some(_) -> if dd.name != "" then natural else 1
-                    None -> max(natural, self.specified_alignment(req, dd.ty))
+                    Some(_) -> if dd.name != "" then member_alignment(natural, 0, rules, own) else 1
+                    None -> member_alignment(natural, self.specified_alignment(req, dd.ty), rules, own)
 
                 align = max(align, ma)
 
@@ -605,7 +650,7 @@ impl Checker
 
                 // Darwin's sizes reach 2⁶¹ bytes, past which a `u64` cannot count the bits: a struct
                 // that would grow past the largest object is refused before it overflows.
-                if !packed && (bits / 8 > limit || sz > limit - bits / 8) then
+                if !bitty8 && (bits / 8 > limit || sz > limit - bits / 8) then
                     too_large = true
                     break
 
@@ -632,6 +677,7 @@ impl Checker
 
             if too_large then break
 
+        align = max(align, rules.aligned)
         rec.members = members
         rec.align = align
         rec.complete = true
@@ -875,6 +921,11 @@ impl Checker
                     val pt = self.specs_type(params[i].specs, false)
                     var pd = self.declarator(params[i].decl, pt, true)
 
+                    // A parameter's attributes change nothing cmit makes (D766).
+                    self.loose_attributes(params[i].specs.attrs)
+                    self.loose_attributes(decl_attrs(params[i].decl))
+                    self.no_label(params[i].decl, "a parameter")
+
                     if is_void(pd.ty) then
                         self.err(params[i].span, "a parameter cannot have the type 'void'")
                         pd.ty = t_error()
@@ -941,10 +992,15 @@ impl Checker
 
         if d.items.is_empty() then self.declares_no_declarator(d.specs)
 
+        val spec_asks = self.attributes(d.specs.attrs)
+
+        if d.items.is_empty() then self.ignored(spec_asks, false, false, false, false)
+
         for i in 0..<d.items.len()
             val item = d.items[i]
             val (read, lo, hi) = self.declarator_dims(item.decl, base, false)
             var dd = read
+            val asks = spec_asks.with(self.attributes(decl_attrs(item.decl)))
 
             if d.specs.inline && storage != "typedef" && !is_func(dd.ty) then
                 self.err(d.specs.span, s"'inline' on '${dd.name}', which is not a function")
@@ -981,6 +1037,15 @@ impl Checker
             var declared: Option[usize] = None
 
             if storage == "typedef" then
+                // A type's alignment is its own in cmit's types; an aligned typedef would need one of its
+                // own beside it (D768).
+                asks.aligned_at match
+                    Some(at) -> self.err(at, "the 'aligned' attribute on a typedef is not supported: a type's alignment is its own")
+                    None -> ()
+
+                self.ignored(asks, true, false, false, false)
+                self.no_label(item.decl, "a typedef")
+
                 val s: &Sym = Sym(dd.name, SymKind.Typedef, dd.ty, 0, dd.span, Linkage.NoLinkage, true, false, false)
                 val idx = self.declare_ordinary(s)
 
@@ -990,12 +1055,18 @@ impl Checker
 
                 declared = Some(idx)
             elif is_func(dd.ty) then
-                self.func_decl(dd, d.specs, file_scope, false)
+                self.ignored(asks, false, false, true, true)
+
+                val idx = self.func_decl(dd, d.specs, file_scope, false, asks)
+
+                self.set_label(idx, item.decl)
 
                 item.init match
                     Some(init) -> self.err(init.span, s"the function '${dd.name}' cannot have an initializer")
                     None -> ()
             else
+                self.ignored(asks, true, false, false, false)
+
                 val idx = self.object_decl(dd, storage, file_scope, item.init, d.specs.storage_span,
                     first_size(item.decl).unwrap_or(dd.span), thread)
 
@@ -1008,6 +1079,11 @@ impl Checker
                     if item.init.is_some() then
                         self.syms[idx].init_at = Some(dd.span)
                         self.syms[idx].init_aligned = aligned
+
+                    // GCC's `aligned` only raises an object's alignment, and asks nothing of its other
+                    // declarations (D768).
+                    self.syms[idx].align = max(self.syms[idx].align, asks.aligned)
+                    self.set_label(idx, item.decl)
 
                 declared = Some(idx)
 
@@ -1110,7 +1186,7 @@ impl Checker
 
     // The refusal of an alignment of `n` bytes, stricter than the target honours: clang's words with
     // cmit's limit on Darwin (D79); Bitty8 aligns nothing.
-    private too_strict(self, n: u64) -> string = self.tables.target.platform match
+    too_strict(self, n: u64) -> string = self.tables.target.platform match
         DarwinArm64 -> s"requested alignment must be ${self.tables.target.align_limit} bytes or smaller"
         Bitty8 -> s"an alignment of ${n} bytes is not supported: every alignment is 1"
 
@@ -1177,8 +1253,11 @@ impl Checker
 
     // A function declared with the specifiers `specs`. Whether its definition is an inline one is
     // known only at the end of the unit: each file-scope declaration without `inline`, or with
-    // `extern`, makes it external (§6.7.4p7), before the definition or after it.
-    private func_decl(*self, dd: Declared, specs: Specs, file_scope: bool, defined: bool) -> usize
+    // `extern`, makes it external (§6.7.4p7), before the definition or after it. Under its
+    // `gnu_inline` attribute an `inline` declaration follows GCC's rules instead (D773): with `extern`
+    // it makes an inline definition, without it an external one. Its `noreturn` attribute is
+    // `_Noreturn`.
+    private func_decl(*self, dd: Declared, specs: Specs, file_scope: bool, defined: bool, asks: AttrAsks) -> usize
         val storage = specs.storage
 
         if !file_scope && storage == "static" then
@@ -1199,9 +1278,16 @@ impl Checker
         if idx < self.syms.len() && self.syms[idx].kind == SymKind.Function then
             if specs.inline then self.syms[idx].inline_seen = true
 
-            if specs.noreturn then self.syms[idx].noreturn_seen = true
+            if specs.noreturn || asks.noreturn then self.syms[idx].noreturn_seen = true
 
-            if file_scope && (!specs.inline || storage == "extern") then self.syms[idx].external_def = true
+            val gnu = asks.gnu_inline && specs.inline
+
+            if !specs.inline then
+                asks.gnu_inline_at match
+                    Some(at) -> self.warn(at, "'gnu_inline' attribute requires function to be marked 'inline', attribute ignored")
+                    None -> ()
+
+            if file_scope && (!specs.inline || (storage == "extern") != gnu) then self.syms[idx].external_def = true
 
         idx
     end func_decl
@@ -1445,7 +1531,14 @@ impl Checker
         if !is_void(ret) && !self.tables.is_complete(ret) then
             self.err(dd.span, s"the function '${dd.name}' returns the incomplete type '${self.show(ret)}'")
 
-        self.func = Some(self.func_decl(dd, f.specs, true, true))
+        val asks = self.attributes(f.specs.attrs).with(self.attributes(decl_attrs(f.decl)))
+
+        self.ignored(asks, false, false, true, true)
+
+        val defined = self.func_decl(dd, f.specs, true, true, asks)
+
+        self.set_label(defined, f.decl)
+        self.func = Some(defined)
         self.names.open()
         self.tags.open()
 

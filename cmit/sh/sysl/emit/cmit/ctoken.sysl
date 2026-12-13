@@ -21,6 +21,8 @@ enum CKind
     Punct
     // A standard pragma (`#pragma STDC FENV_ACCESS ON`, D550): its name and switch, `FENV_ACCESS ON`.
     Pragma
+    // A GNU attribute list, `__attribute__((…))`, whole: its attributes are the token's `attrs` (D766).
+    Attr
     End
 end CKind
 
@@ -58,6 +60,11 @@ struct CTok
     bytes: Buf[u8]
     // How a string literal's elements are stored: the prefix of the literals joined into it (`StrEnc`).
     enc: StrEnc = StrEnc.Narrow
+    // An attribute list's attributes, in order.
+    attrs: Buf[Attr] = buf()
+    // On a `struct` or `union` keyword, the largest alignment `#pragma pack` lets a member have at that
+    // point, 0 for none (D768).
+    pack: u64 = 0
 
     is(self, p: string) -> bool = (self.kind == CKind.Punct || self.kind == CKind.Keyword) && self.text == p
 
@@ -66,8 +73,32 @@ struct CTok
         End -> "the end of the input"
         Str -> "a string literal"
         Pragma -> s"'#pragma STDC ${self.text}'"
+        Attr -> "'__attribute__'"
         _ -> s"'${self.text}'"
 end CTok
+
+// The keyword a GNU alternate spelling stands for (D769): `__inline` and `__inline__` are `inline`,
+// and likewise `__restrict`, `__signed`, `__const`, `__volatile` and `__alignof` with or without the
+// trailing underscores; `__typeof` and `__typeof__` are cmit's `__typeof__`, `__asm` and `__asm__` its
+// `__asm`, and `__thread` is `_Thread_local`. The nullability qualifiers are keywords of their own
+// spelling. `None` for every other name.
+alternate_keyword(name: string) -> Option[string] = name match
+    "__inline" | "__inline__" -> Some("inline")
+    "__restrict" | "__restrict__" -> Some("restrict")
+    "__signed" | "__signed__" -> Some("signed")
+    "__const" | "__const__" -> Some("const")
+    "__volatile" | "__volatile__" -> Some("volatile")
+    "__alignof" | "__alignof__" -> Some("_Alignof")
+    "__typeof" | "__typeof__" -> Some("__typeof__")
+    "__asm" | "__asm__" -> Some("__asm")
+    "__thread" -> Some("_Thread_local")
+    "_Nonnull" | "_Nullable" | "_Null_unspecified" | "_Nullable_result" -> Some(name)
+    _ -> None
+
+// Whether `t` is one of the nullability qualifiers, which say whether a pointer may be null and change
+// nothing about it (D771).
+is_nullability(t: CTok) -> bool =
+    t.kind == CKind.Keyword && (t.text == "_Nonnull" || t.text == "_Nullable" || t.text == "_Null_unspecified" || t.text == "_Nullable_result")
 
 // The keywords of C17 (§6.4.1), in every edition: C11's seven are reserved identifiers in C99 already
 // (C99 §7.1.3p1), so reading them as keywords there changes no conforming program.
@@ -78,6 +109,96 @@ private val keywords: []string = ["auto", "break", "case", "char", "const", "con
     "_Imaginary", "_Noreturn", "_Static_assert", "_Thread_local"]
 
 is_keyword(name: string) -> bool = keywords.contains(name)
+
+// The index of the `)` that closes the `(` at `toks[open]`, or `toks.len()` where none does.
+private close_of(toks: Buf[Token], open: usize) -> usize
+    var depth = 0
+    var k = open
+
+    while k < toks.len()
+        if toks[k].is_punct("(") then depth += 1
+
+        if toks[k].is_punct(")") then
+            depth -= 1
+
+            if depth == 0 then return k
+
+        k += 1
+
+    toks.len()
+end close_of
+
+// The attribute list whose `__attribute__` is `toks[i]`, read as one token, and the index past its
+// closing `))` (D766). Between the two pairs of parentheses are attributes separated by commas, an
+// empty one being none (GCC's grammar); each is a name — an identifier, or a keyword such as `const` —
+// with or without its arguments in parentheses, each argument the tokens up to a comma outside any
+// parentheses. A list not written `((…))` is refused, and so is a name that is not one.
+private attribute_list(toks: Buf[Token], i: usize, report: *Report) -> (CTok, usize)
+    val head = toks[i]
+    var attrs: Buf[Attr] = buf()
+
+    if i + 2 >= toks.len() || !toks[i + 1].is_punct("(") || !toks[i + 2].is_punct("(") then
+        report.add(error(head.span, s"expected '((' after '${head.text}'"))
+        return (attr_token(head.span, attrs), i + 1)
+
+    val outer = close_of(toks, i + 1)
+    val inner = close_of(toks, i + 2)
+
+    if outer >= toks.len() || inner + 1 != outer then
+        report.add(error(head.span, s"the attribute list of '${head.text}' is not closed by '))'"))
+        return (attr_token(head.span, attrs), if outer >= toks.len() then toks.len() else outer + 1)
+
+    val span = head.span.to(toks[outer].span)
+    var k = i + 3
+
+    while k < inner
+        val t = toks[k]
+
+        if t.is_punct(",") then
+            k += 1
+            continue
+
+        if t.kind != Kind.Ident then
+            report.add(error(t.span, s"expected an attribute name, found '${t.text}'"))
+            return (attr_token(span, attrs), outer + 1)
+
+        var args: Buf[Buf[Token]] = buf()
+
+        k += 1
+
+        if k < inner && toks[k].is_punct("(") then
+            val close = close_of(toks, k)
+            var arg: Buf[Token] = buf()
+            var depth = 0
+
+            for j in k + 1..<close
+                val a = toks[j]
+
+                if a.is_punct(",") && depth == 0 then
+                    args.push(arg)
+                    arg = buf()
+                    continue
+
+                if a.is_punct("(") then depth += 1
+
+                if a.is_punct(")") then depth -= 1
+
+                arg.push(a)
+
+            if !arg.is_empty() || !args.is_empty() then args.push(arg)
+
+            k = close + 1
+
+        if k < inner && !toks[k].is_punct(",") then
+            report.add(error(toks[k].span, s"expected ',' or ')' after the attribute '${t.text}', found '${toks[k].text}'"))
+            return (attr_token(span, attrs), outer + 1)
+
+        attrs.push(Attr(t.text, t.span, args))
+
+    (attr_token(span, attrs), outer + 1)
+end attribute_list
+
+private attr_token(span: Span, attrs: Buf[Attr]) -> CTok = CTok(CKind.Attr, "__attribute__", span, 0, buf(), attrs = attrs)
 
 private digraph(p: string) -> string = p match
     "<:" -> "["
@@ -103,6 +224,8 @@ private plain(kind: CKind, text: string, span: Span) -> CTok = CTok(kind, text, 
 convert(toks: Buf[Token], report: *Report, target: Target = default_target()) -> Buf[CTok]
     var out: Buf[CTok] = buf()
     var i = 0
+    // The largest alignment `#pragma pack` lets a member have from here on, 0 for none.
+    var pack: u64 = 0
 
     while i < toks.len()
         val t = toks[i]
@@ -110,7 +233,29 @@ convert(toks: Buf[Token], report: *Report, target: Target = default_target()) ->
         t.kind match
             Ident ->
                 if t.text.starts_with(PRAGMA_MARK) then out.push(plain(CKind.Pragma, t.text[PRAGMA_MARK.len..<t.text.len], t.span))
-                else out.push(plain(if is_keyword(t.text) then CKind.Keyword else CKind.Ident, t.text, t.span))
+                elif t.text.starts_with(PACK_MARK) then
+                    val digits = t.text[PACK_MARK.len..<t.text.len - 1]
+
+                    pack = if digits == "" then 0 else parse_int(digits) match
+                        Ok(n) -> n.value
+                        Err(_) -> 0
+                // `__extension__` only quiets a pedantic compiler, which cmit is not (D769).
+                elif t.text == "__extension__" then ()
+                elif t.text == "__attribute__" || t.text == "__attribute" then
+                    val (tok, next) = attribute_list(toks, i, report)
+
+                    out.push(tok)
+                    i = next
+                    continue
+                else
+                    alternate_keyword(t.text) match
+                        Some(k) -> out.push(plain(CKind.Keyword, k, t.span))
+                        None ->
+                            var tok = plain(if is_keyword(t.text) then CKind.Keyword else CKind.Ident, t.text, t.span)
+
+                            if t.text == "struct" || t.text == "union" then tok.pack = pack
+
+                            out.push(tok)
             Number ->
                 if is_float_spelling(t.text) then
                     if !float_ok(t.text) then report.add(error(t.span, s"'${t.text}' is not a valid floating constant"))

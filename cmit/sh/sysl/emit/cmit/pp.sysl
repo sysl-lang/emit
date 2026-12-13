@@ -91,6 +91,9 @@ struct Pp
     // The index in `dirs` each file read through a search of them was found in, by its file index:
     // where `#include_next` and `__has_include_next` go on from.
     found_in: Map[usize, usize]
+    // `#pragma pack`'s alignment now, 0 for none, and those `push` saved (D768).
+    pack: u64 = 0
+    pack_stack: Buf[u64] = buf()
 
     active(self) -> bool = self.conds.is_empty() || self.conds[self.conds.len() - 1].active
 
@@ -229,9 +232,13 @@ impl Pp
                     "include" -> self.include(name, line, fi, false)
                     "include_next" -> self.include(name, line, fi, true)
                     "error" -> self.fail(name.span, s"#error${join_spelling(line, 1)}")
+                    // C23's, and every compiler's before it: `#error`'s words as a warning (D763).
+                    "warning" -> self.report.add(warning(name.span, s"#warning${join_spelling(line, 1)}"))
                     "pragma" ->
                         if line.len() >= 2 && line[1].is_ident("once") then
                             self.once.push(normalize(self.sources.name(fi)))
+                        else if line.len() >= 2 && line[1].is_ident("pack") then
+                            self.pack_pragma(line)
                         else if line.len() >= 2 && line[1].is_ident("STDC") then
                             var words: Buf[string] = buf()
                             var spans: Buf[Span] = buf()
@@ -251,6 +258,75 @@ impl Pp
 
                         self.fail(name.span, s"unknown preprocessing directive '#${shown}'")
     end directive
+
+    // `#pragma pack` (D768), as clang reads it: `pack(n)` caps each later struct member's alignment at
+    // `n`, one of 1, 2, 4, 8 and 16; `pack()` lifts the cap; `pack(push)` and `pack(push, n)` save the
+    // cap before setting one, `pack(pop)` and `pack(pop, n)` take the saved one back before setting
+    // one; `pack(show)` tells the cap as a warning. Each change goes to the parser as a token no source
+    // can spell (`PACK_MARK`) and then the cap. A malformed one is warned of in clang's words and
+    // changes nothing; so is a label, which cmit does not keep.
+    pack_pragma(*self, line: Buf[Token])
+        val at = line[1].span
+
+        if line.len() < 3 || !line[2].is_punct("(") then
+            self.report.add(warning(at, "missing '(' after '#pragma pack' - ignoring"))
+            return
+
+        if !line[line.len() - 1].is_punct(")") || line.len() < 4 then
+            self.report.add(warning(at, "missing ')' after '#pragma pack' - ignoring"))
+            return
+
+        var words: Buf[Token] = buf()
+
+        for k in 3..<line.len() - 1
+            words.push(line[k])
+
+        var next = self.pack
+        var value: Option[Token] = None
+
+        if words.is_empty() then
+            next = 0
+        elif words[0].kind == Kind.Number && words.len() == 1 then
+            value = Some(words[0])
+        elif words[0].is_ident("show") && words.len() == 1 then
+            self.report.add(warning(words[0].span, s"value of #pragma pack(show) == ${self.pack}"))
+            return
+        elif words[0].is_ident("push") || words[0].is_ident("pop") then
+            if words.len() == 3 && words[1].is_punct(",") && words[2].kind == Kind.Number then
+                value = Some(words[2])
+            elif words.len() != 1 then
+                val shown = if words.len() >= 3 && words[2].kind == Kind.Ident then s"a label, '${words[2].text}', in '#pragma pack' is not kept" else "expected an alignment after ',' in '#pragma pack'"
+
+                self.report.add(warning(words[0].span, s"${shown} - ignoring"))
+                return
+
+            if words[0].is_ident("push") then
+                self.pack_stack.push(self.pack)
+            elif self.pack_stack.is_empty() then
+                self.report.add(warning(words[0].span, "#pragma pack(pop, ...) failed: stack empty"))
+                if value.is_none() then return
+            else
+                next = self.pack_stack.pop().unwrap()
+        else
+            self.report.add(warning(words[0].span, "unknown action for '#pragma pack' - ignoring"))
+            return
+
+        value match
+            Some(v) ->
+                val n = parse_int(v.text) match
+                    Ok(x) -> x.value
+                    Err(_) -> 0
+
+                if n != 1 && n != 2 && n != 4 && n != 8 && n != 16 then
+                    self.report.add(warning(v.span, "expected #pragma pack parameter to be '1', '2', '4', '8', or '16'"))
+                    return
+
+                next = n
+            None -> ()
+
+        self.pack = next
+        self.out.push(Token(Kind.Ident, s"${PACK_MARK}${if next == 0 then "" else s"${next}"})", at, true, false, ""))
+    end pack_pragma
 
     // A standard pragma, `#pragma STDC` then `words` (C17 §6.10.6p2): `FENV_ACCESS`, `FP_CONTRACT` or
     // `CX_LIMITED_RANGE` and its switch, `ON`, `OFF` or `DEFAULT`, written to `out` as one token the
@@ -956,10 +1032,78 @@ impl Pp
             self.fail(name.span, s"'#${name.text}' has no expression")
             return false
 
-        val toks = self.expand(pre)
+        // A query is answered before expansion, so its operand is never a macro's, and again after it,
+        // where a macro's body held one.
+        val asked = self.answer_queries(pre) match
+            Some(a) -> a
+            None -> return false
+        val expanded = self.answer_queries(self.expand(asked)) match
+            Some(a) -> a
+            None -> return false
+        val toks = self.defined_after_expansion(expanded) match
+            Some(a) -> a
+            None -> return false
 
         eval_condition(toks, name.span, &self.report, self.target)
     end eval_if
+
+    // `toks`, a condition's expanded tokens, with each `defined X` and `defined ( X )` a macro's body
+    // made replaced by 1 or 0 (D763). C17 §6.10.1p4 leaves such a `defined` undefined; GCC and clang
+    // answer it as if written, and the SDK's headers rely on that (`__is_modern_darwin`,
+    // `_PTHREAD_SWIFT_IMPORTER_NULLABILITY_COMPAT`). `None` after the diagnostic for one with no name.
+    defined_after_expansion(*self, toks: Buf[Token]) -> Option[Buf[Token]]
+        var out: Buf[Token] = buf()
+        var i = 0
+
+        while i < toks.len()
+            val t = toks[i]
+
+            if !t.is_ident("defined") then
+                out.push(t)
+                i += 1
+                continue
+
+            val paren = i + 1 < toks.len() && toks[i + 1].is_punct("(")
+            val at = if paren then i + 2 else i + 1
+
+            if at >= toks.len() || toks[at].kind != Kind.Ident || (paren && (at + 1 >= toks.len() || !toks[at + 1].is_punct(")"))) then
+                self.fail(t.span, "'defined' needs a macro name")
+                return None
+
+            val yes = self.macros.has(toks[at].text) || is_builtin(toks[at].text)
+
+            out.push(Token(Kind.Number, if yes then "1" else "0", t.span, false, t.space, ""))
+            i = if paren then at + 2 else at + 1
+
+        Some(out)
+    end defined_after_expansion
+
+    // `toks` with each of the compiler's queries — `__has_feature(name)`, `__has_extension`,
+    // `__has_attribute`, `__has_builtin`, `__has_c_attribute` — replaced by its answer, 1 or 0
+    // (`dialect.sysl`, D764); `None` after the diagnostic for one with no name in parentheses.
+    answer_queries(*self, toks: Buf[Token]) -> Option[Buf[Token]]
+        var out: Buf[Token] = buf()
+        var i = 0
+
+        while i < toks.len()
+            val t = toks[i]
+
+            if t.kind != Kind.Ident || !is_query(t.text) then
+                out.push(t)
+                i += 1
+                continue
+
+            if i + 3 >= toks.len() || !toks[i + 1].is_punct("(") || toks[i + 2].kind != Kind.Ident || !toks[i + 3].is_punct(")") then
+                self.fail(t.span, s"'${t.text}' needs a name in parentheses")
+                return None
+
+            val yes = query_answer(t.text, toks[i + 2].text)
+
+            out.push(Token(Kind.Number, if yes then "1" else "0", t.span, false, t.space, ""))
+            i += 4
+
+        Some(out)
+    end answer_queries
 end Pp
 
 // The name a variadic macro's body gives what its `...` gathered.
@@ -968,9 +1112,11 @@ private val va_args = "__VA_ARGS__"
 // What the use of `__VA_ARGS__` anywhere else is told.
 private val va_args_misplaced = "'__VA_ARGS__' can appear only in the body of a variadic macro"
 
-// Whether `name` is one of the macros the preprocessor itself answers, `__has_include` and
-// `__has_include_next` among them, which `#ifdef` sees as defined (as clang has them).
-is_builtin(name: string) -> bool = name == "__FILE__" || name == "__LINE__" || name == "__has_include" || name == "__has_include_next"
+// Whether `name` is one of the macros the preprocessor itself answers, `__has_include`,
+// `__has_include_next` and the compiler's queries (`is_query`) among them, which `#ifdef` sees as
+// defined (as clang has them).
+is_builtin(name: string) -> bool =
+    name == "__FILE__" || name == "__LINE__" || name == "__has_include" || name == "__has_include_next" || is_query(name)
 
 // Whether `name` is one of the predefined macros C99 §6.10.8 forbids a program to define or undefine.
 private is_standard_macro(name: string) -> bool =
@@ -993,6 +1139,10 @@ private top(stack: Buf[Token], n: usize) -> Token = stack[stack.len() - 1 - n]
 // What a standard pragma becomes for the parser: an identifier no source can spell, this and then its
 // name and switch, `#pragma STDC FENV_ACCESS ON` (D550).
 val PRAGMA_MARK = "#pragma STDC "
+
+// What `#pragma pack` becomes for the parser, followed by the cap in decimal, none for no cap, and `)`
+// (D768): `#pragma pack(4)`, which is also what `-E` writes.
+val PACK_MARK = "#pragma pack("
 
 // The words of `_Pragma`'s string literal `lit`, its quotes removed and `\"` and `\\` read as the
 // characters they escape (C17 §6.10.9p1), split at white space.
