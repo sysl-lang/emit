@@ -858,6 +858,11 @@ global @zero : %pair = {}, align 8
   treat it as any global's. A `thread_local` global is never `common`. The target decides how it is
   reached (on Darwin, a call through the variable's descriptor). **Decided (Claude, 2026-12-13, D610,
   D611, D612).**
+- **`used`** on a `func` or a defined `global` keeps it through the module phase though nothing in
+  the module names it (C's `__attribute__((used))`, a table found by section, a symbol named from
+  assembly), whatever its linkage. A `decl` or an `extern` global is defined elsewhere and is never
+  `used`; the parser refuses it. A function writes it after its linkage, a global after
+  `thread_local`. **Decided (Claude, 2026-12-13, D671).**
 - **Function attributes**: `effects(…)` (its effect set; omitted means every effect), `noreturn`,
   `allocates` (a returned pointer is a fresh allocation), `inline.always`, `inline.never`, `cold`,
   `denormals(preserve | flush)`. Two more arrive with their features: `personality @p` with
@@ -966,7 +971,7 @@ numbers of threads, write identical object bytes, and a test checks it.
   printer writes decimal up to 64 bits, negative when the top bit is set (`i8 -1`), `i1` as `0` or
   `1`, and hex above 64 bits, where decimal would be long and hard to check against the bits.
 - A `func` and a `decl` write the same attributes after the signature, each only when it is not the
-  default: linkage, `effects(…)`, then `file "name"`. A declaration's file says where the front end
+  default: linkage, `used` (a `func` only), `effects(…)`, then `file "name"`. A declaration's file says where the front end
   saw it (a header), so a round trip keeps it as it keeps a definition's.
 - **Float literals.** A finite `f32` or `f64` is written in decimal, as the fewest digits that read
   back to the same bits (`0.1`, `-1.5`, `16777216`). Where it is strictly shorter, the printer writes
