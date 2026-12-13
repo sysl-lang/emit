@@ -516,11 +516,30 @@ are also what `-O0` wants for debugging. So `promote` is one pass, run at `-O1` 
 inlining:
 
 - It splits a slot into the byte ranges its accesses use, when every use of the slot's address is
-  a `load`, a `store`, or a `ptr.add` by a constant feeding one, and the ranges do not partly
-  overlap (scalar replacement). A `copy` or `fill` of a whole promotable range becomes loads and
-  stores of its parts only when no part holds a pointer read as an integer (`ir.md § Poison and
-  freeze`).
-- Each range whose loads and stores agree on one type becomes SSA values, with block parameters
+  a `load`, a `store`, a `copy` or `fill` pointer with a constant length, or a `ptr.add` by a
+  constant feeding one (scalar replacement). The ranges of the loads and stores are joined where
+  they overlap, each joined range a **piece**; a `copy` or `fill` cuts the slot at its ends, and a
+  `copy` between two split slots makes their pieces agree across it. A piece whose accesses do not
+  all convert exactly stays in memory as a slot of its own, and the rest of the slot still splits
+  (**Decided (Claude, 2026-12-13, D730)**). Volatile and atomic accesses, a variable offset or
+  length, an access outside the slot and a copy from the slot to itself keep the whole slot
+  (**Decided (Claude, 2026-12-13, D735)**); so does an index that is not a constant (**Decided
+  (Claude, 2026-12-13, D737)**).
+- A `copy` touching a split slot is cut where either side's pieces are cut, and each part becomes a
+  move of a value, a load of memory at the piece's type, a store of a value, or a `copy` of that
+  part. A part is moved at its piece's type, which never reads a pointer as an integer; bytes no
+  access gives a type stay a `copy` (`ir.md § Poison and freeze`); and memory copied into a value
+  is read there only when every later read of the piece is that same read and nothing copies it on,
+  since one typed read would otherwise stand for bytes whose poison and provenance are kept apart
+  (**Decided (Claude, 2026-12-13, D733)**). A `fill` of a whole piece with a constant byte is that
+  piece's constant: zero is every integer's, float's and pointer's; another byte an integer's
+  whose bits fill its bytes, or a float's (**Decided (Claude, 2026-12-13, D734)**).
+- A piece nothing reads goes with its writes; a piece nothing writes is poison at every read, and a
+  copy of it writes nothing (**Decided (Claude, 2026-12-13, D732)**). A piece kept in memory is
+  aligned as its offset allows (**Decided (Claude, 2026-12-13, D736)**) and named by its offset
+  (**Decided (Claude, 2026-12-13, D738)**).
+- Each piece's type is its widest store's, an integer among several as wide (**Decided (Claude,
+  2026-12-13, D731)**), and its values are SSA values, with block parameters
   placed on dominance frontiers; for structured regions those are the `loop` parameters and `if`
   results. Parameters are pruned by liveness. A structured operation also gets a result for a slot
   whose value after it was stored or joined inside it, even where one path alone leaves it and
@@ -528,8 +547,10 @@ inlining:
   (**Decided (Claude, 2026-12-11, D284)**).
 - A range that is read before any store yields `poison T`, which is what the IR says fresh memory
   holds. LLVM's `mem2reg` yields `undef` here, the value EMIT does not have.
-- A range read at a different type than it was written stays in memory, unless both are integers
-  and the read is a truncation or an exact reinterpretation. A range ever holding a pointer that is
+- A range read at a different type than it was written stays in memory, unless the read is exact:
+  an integer read anywhere inside an integer (`shr.u`, then `trunc` or `ext.u`), or an integer and
+  a float of one width (`bitcast`); a store converts by the same two, or as a narrower integer of the
+  same store size zero-extended, as memory holds it (D731). A range ever holding a pointer that is
   read as an integer is not promoted: that load exposes (D94).
 
 Effect: this removes most of matmul's 25 instructions' loads and stores and is the largest single
@@ -545,8 +566,10 @@ loops; an edge into a cycle with two entries is listed and makes no loop.
 **What is built. Decided (Claude, 2026-12-11, D283):** the first landing promotes a slot whose
 address is only loaded from and stored to, non-volatile, whole, at one type that fits it; every
 other use of the address, any operation the pass has no case for included, keeps the slot in
-memory. Splitting a slot into byte ranges, `copy`/`fill` of a range and the integer
-reinterpretations above are built on it next. **Decided (Claude, 2026-12-11, D285):** the rewritten
+memory. Splitting a slot into byte ranges, `copy`/`fill` of a range and the reinterpretations above
+are built on it (D730–D738, `opt/split.sysl`): at `-O1`, a C struct local, a struct parameter copied
+to a local, a struct returned through `sret`, a union read through another member and an array
+indexed by constants leave no slot. **Decided (Claude, 2026-12-11, D285):** the rewritten
 function holds only what a path reaches, and a function with nothing to promote is not rewritten.
 
 **Measured (2026-12-11, the twelve kernels of `bench.md`, timed by hand: CPU time, median of five):**

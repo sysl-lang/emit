@@ -6459,3 +6459,148 @@ in normal memory, as plain loads do.
 **Why:** an AArch64 load or store of normal memory takes any alignment at no cost inside a cache
 line; the accesses that need alignment (exclusive and atomic ones) are already required to state it.
 **Revisit when:** a target that faults on misalignment, or vectorisation, wants it.
+
+## D730. Scalar replacement cuts a slot into pieces: joined overlapping accesses, cut by copies and fills
+*2026-12-13 · `optimizer.md` § (a) · Decided (Claude, 2026-12-13, D730)*
+
+**Question:** how does `promote` divide a slot into the ranges it makes values of, and what happens
+where the ranges of its accesses partly overlap?
+**Decision:** the ranges of a slot's loads and stores are joined wherever two overlap; each joined
+range is a **piece**. A `copy` or `fill` cuts the slot at its two ends, and what it covers outside
+every joined range is a piece of its own, cut there. A `copy` between two split slots carries each
+side's ranges and cuts to the other until neither gains one, so the pieces agree across it. A piece
+whose accesses overlap at different offsets or types is judged as one by the type rules (D731); if
+they do not all convert exactly, **that piece alone** stays in memory, as a slot of its own, and the
+rest of the slot still splits.
+**Alternatives:** *LLVM's SROA* — slices, partitions over "splittable" intervals, and pre-splitting
+of loads and stores that straddle partitions; it is one of LLVM's largest and most patched passes.
+*Keep the whole slot whenever two ranges partly overlap* — the earlier spec text; one union member
+read at another offset would keep every other field of the struct in memory.
+**Why:** joining overlaps is one sort and sweep, and each piece is then decided on its own, so a
+failure is local. The C shapes cmit emits never need one access split across pieces: fields, arrays
+by constant index, unions, bit-field storage units (loaded and stored whole), struct assignment and
+`memset`-style initialisers all fall on piece boundaries or inside one piece.
+**Revisit when:** a front end emits accesses that straddle fields (a vectorised copy), which would
+want pre-splitting.
+
+## D731. A piece's type, and the conversions that keep an access exact
+*2026-12-13 · `optimizer.md` § (a) · Decided (Claude, 2026-12-13, D731)*
+
+**Question:** what type do a piece's values have, and when may a load or store of another type read
+or write it as a value?
+**Decision:** the type is the widest store's, an integer among several as wide (else the first);
+with no store, the type a copy brings from a piece a store typed; with neither, the widest load's,
+chosen the same way. A load converts when it is the same type, an integer and a float of one width
+(`bitcast`), or any integer read inside an integer at any offset (`shr.u` by eight times the offset,
+then `trunc` or `ext.u`). A store converts when it writes the whole piece as the same type, an
+integer or float of one width (`bitcast`), or a narrower integer of the same store size (`ext.u`,
+since memory holds the bits above as zero, D90). A pointer is read only as a pointer (D94). Anything
+else keeps the piece in memory.
+**Alternatives:** *Integer widening* — LLVM merges partial stores into a wide integer with masks;
+in EMIT a mask-merge needs a `freeze` of the old value to keep per-byte poison right, and the shapes
+it serves are rare in locals. *Leave every disagreement in memory* — the earlier spec text, which
+kept every union read through another member.
+**Why:** each conversion is exactly what memory would have done, so promotion is a refinement of
+the program and the interpreter's answers do not change (D191). An integer is preferred as the type
+because every other type of its width converts to it and every narrower read is cut from it.
+**Spec change:** § (a) said a different-type read stays in memory "unless both are integers and the
+read is a truncation or an exact reinterpretation"; it now names the offset read, the float
+reinterpretation and the store conversions.
+
+## D732. A piece is a value, stays in memory, is dead or is poison
+*2026-12-13 · `optimizer.md` § (a) · Decided (Claude, 2026-12-13, D732)*
+
+**Question:** what becomes of a piece that cannot be a value, one nothing reads, and one nothing
+writes?
+**Decision:** a piece nothing reads is **dead** and its writes go; one nothing writes is **poison**,
+each read of it poison of the type read and a copy out of it writing nothing. A copy carries
+written-ness forwards and read-ness backwards, so a copy of an unwritten piece leaves the piece it
+lands in unwritten too. Every other piece is a value or stays in memory as a slot of its own, the
+size of the piece. A slot whose every piece would stay in memory stays whole, as it was.
+**Alternatives:** *Keep the whole original slot for any piece left in memory* — simpler addressing,
+but the frame keeps every promoted byte and the alias analysis sees one partition where it could see
+several (D460).
+**Why:** dead stores into a struct and the copies of unwritten padding go for free; writing nothing
+where poison would be written is a refinement; a piece's own slot shrinks the frame and gives the
+alias analysis a partition of its own.
+
+## D733. A `copy` touching a split slot is moved part by part, exactly
+*2026-12-13 · `optimizer.md` § (a), `ir.md` § Poison and freeze · Decided (Claude, 2026-12-13, D733)*
+
+**Question:** what does a `copy` into, out of or between split slots become, and when may its bytes
+be moved as typed values?
+**Decision:** the copy is cut wherever either side's pieces are cut. A part between two values is a
+move, converted as a store would be; from memory into a value, a load at the value's type; from a
+value into memory, a store; between memory and memory (a piece kept in memory, or a pointer into no
+split slot), a `copy` of that part, of the same kind. Everything is read before anything is written.
+Memory copied into a value is read there only when every read of the piece is that same type and
+nothing copies the piece on; otherwise the piece stays in memory. Bytes no access gives a type stay
+a `copy`. A copy from a slot to itself keeps the slot.
+**Alternatives:** *Move every part as an integer of its size* — reads a pointer among the bytes as an
+integer (an exposure, and a provenance lost, D94) and makes one poison byte poison the whole part.
+*Never split a copy touching memory* — keeps every struct parameter copied to a local in memory.
+**Why:** a part is moved only at a type some access of the program already reads it at, so nothing
+new is exposed and no poison spreads; a pointer field moves as a `ptr` load or store, which exposes
+nothing. A struct parameter copied to a local and a local returned through `sret` become loads and
+stores of their fields.
+**Spec change:** § (a) said a copy splits "only when no part holds a pointer read as an integer";
+it now says how each part is moved, which never reads a pointer as an integer.
+
+## D734. A `fill` of a whole piece with a constant byte is that piece's constant
+*2026-12-13 · `optimizer.md` § (a) · Decided (Claude, 2026-12-13, D734)*
+
+**Question:** which fills become constants of the pieces they cover?
+**Decision:** a fill of a constant byte over a whole piece: zero is every integer's, float's and
+pointer's zero (`null`); another byte is an integer's whose bits fill its bytes, or a float's,
+every byte that byte. A byte that is not a constant, a fill of part of a piece, a non-zero byte over
+a pointer or an integer whose bits do not fill its bytes, and any vector piece stay in memory.
+**Alternatives:** *Mask-merge a partial fill* — the poison problem of D731's widening.
+**Why:** each constant is exactly the memory the fill leaves. An `i13` filled with `0xff` holds ones
+in bits a `store` of it would write as zero, so its value cannot stand for the memory; a vector has
+no constant form in the IR (D12).
+
+## D735. What keeps a slot whole
+*2026-12-13 · `optimizer.md` § (a) · Decided (Claude, 2026-12-13, D735)*
+
+**Question:** which uses of a slot keep it in memory as it was?
+**Decision:** any use of its address, or of a `ptr.add` of it, but a `load`'s or `store`'s address,
+a `copy`'s or `fill`'s pointer, or the base of a `ptr.add` by a constant; a volatile access; any
+atomic; a variable offset, a variable copy or fill length; an offset outside the slot or an access
+past its end; a copy from the slot to itself; and more than 1024 ranges and cuts in one slot while
+copies carry them across.
+**Alternatives:** *No limit* — two slots copied into each other at an offset of one would gain a range
+a byte each round.
+**Why:** each is a use whose bytes the pass cannot follow, or one the IR forbids splitting
+(`load.volatile`, atomics); the limit bounds the carrying at the product of the ranges, and no C
+local comes near it.
+
+## D736. A piece kept in memory is aligned as its offset allows
+*2026-12-13 · `optimizer.md` § (a) · Decided (Claude, 2026-12-13, D736)*
+
+**Question:** what alignment does a piece's own slot take, and what may an access through it state?
+**Decision:** the slot's alignment is the original slot's, or the lowest set bit of the piece's
+offset where that is smaller; each access through it states the smaller of its own alignment and
+the piece slot's.
+**Why:** an access the original program stated as aligned to `A` at offset `o` of a slot aligned to
+`S` has `min(A, S)` dividing `o`; through a slot aligned to `min(S, lowbit(lo))`, at `o − lo`, the
+smaller of `A` and that alignment still holds. Stating less than the original is always allowed.
+
+## D737. An index that is not a constant keeps the slot
+*2026-12-13 · `optimizer.md` § (a) · Decided (Claude, 2026-12-13, D737)*
+
+**Question:** should an array local indexed by a variable be split?
+**Decision:** no; the whole slot stays in memory.
+**Alternatives:** *A chain of `select`s over the elements* — more instructions than the load it
+replaces once there are more than two. *A vector register indexed dynamically* — AArch64 has no
+indexed lane read without going through memory.
+**Why:** the memory access is the cheapest form on the targets EMIT has.
+**Revisit when:** vectorisation (§ (f)) wants small arrays in vector registers.
+
+## D738. A piece's name is its slot's, with its offset after a dot
+*2026-12-13 · `optimizer.md` § (a) · Decided (Claude, 2026-12-13, D738)*
+
+**Question:** what are the values and slots a split slot becomes called?
+**Decision:** the piece at the slot's start keeps the slot's name; another is `name.<offset>` (`%s.4`,
+`$s.8`), for its parameters and results and for its slot if it stays in memory.
+**Why:** a reader finds the field by its offset, as LLVM's `.sroa.` names do without saying which;
+the printer's numbering of a clash (`%s.1`) is for people only, as every name is.
