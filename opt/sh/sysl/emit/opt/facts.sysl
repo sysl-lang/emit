@@ -1,0 +1,820 @@
+module sh.sysl.emit.opt
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+import sh.sysl.emit.interp.{IVal, int_val}
+
+// The facts on a session's values (`docs/optimizer.md § Facts`, D401, D690–D695): data made with each
+// value from its operands' facts, never a query that walks the graph.
+//
+// - **Known bits** of an integer of 64 bits or fewer, and of a pointer's address: the bits known to be
+//   0 and the bits known to be 1. A pointer's alignment is its address's known low zeros (D691).
+// - **Ranges** (`recur.sysl`'s `Range`), of integers and of pointers' addresses: "not null" is an
+//   address whose unsigned range starts above 0 (D691).
+// - **Sound**: the value is never poison (D692).
+//
+// Known bits and ranges hold of the value the program as written computes, wherever that value is not
+// poison. A union's are what either side says, since where the side it refines is not poison the two
+// are the same value; its soundness is that side's alone (D690).
+
+// The bits of a value known to be 0 and known to be 1, below its width; nothing above it.
+struct Bits
+    zero: u64
+    one: u64
+
+no_bits() -> Bits = Bits(0, 0)
+
+// The bits of the constant `u` of `w` bits.
+exact_bits(u: u64, w: u32) -> Bits = Bits(~u & umax_of(w), u & umax_of(w))
+
+// The width facts are kept at for type `t`: an integer's bits, a pointer's address's, or 0 for any
+// other type and for anything wider than 64 bits.
+fact_width(s: *Session, t: TypeId) -> u32
+    val w = s.width(t)
+
+    if w > 64 then 0 else w
+
+// How many bits of `m` are set in a row from bit 0, up to `w`.
+low_run(m: u64, w: u32) -> u32
+    var n: u32 = 0
+
+    while n < w && (m >> u64(n)) & 1 == 1
+        n += 1
+
+    n
+
+// How many bits of `m` are set in a row from bit `w` − 1 down.
+high_run(m: u64, w: u32) -> u32
+    var n: u32 = 0
+
+    while n < w && (m >> u64(w - 1 - n)) & 1 == 1
+        n += 1
+
+    n
+
+// The top `n` of `w` bits.
+private high_mask(n: u32, w: u32) -> u64 = umax_of(w) & ~umax_of(w - (if n > w then w else n))
+
+// How many bits it takes to write `n`.
+private bit_length(n: u32) -> u32
+    var k: u32 = 0
+
+    while k < 32 && (n >> k) != 0
+        k += 1
+
+    k
+
+private sign_of(w: u32) -> u64 = u64(1) << u64(w - 1)
+
+// -- known bits of each operation ------------------------------------------------------------------
+
+bits_and(a: Bits, b: Bits) -> Bits = Bits(a.zero | b.zero, a.one & b.one)
+
+bits_or(a: Bits, b: Bits) -> Bits = Bits(a.zero & b.zero, a.one | b.one)
+
+bits_xor(a: Bits, b: Bits) -> Bits = Bits((a.zero & b.zero) | (a.one & b.one), (a.zero & b.one) | (a.one & b.zero))
+
+bits_not(a: Bits) -> Bits = Bits(a.one, a.zero)
+
+// What both say: a value that is one or the other of two.
+bits_meet(a: Bits, b: Bits) -> Bits = Bits(a.zero & b.zero, a.one & b.one)
+
+// What either says: one value two ways.
+bits_join(a: Bits, b: Bits) -> Bits = Bits(a.zero | b.zero, a.one | b.one)
+
+// `a + b + carry`, where the carry in is known 0, known 1, or neither. A bit of the sum is known where
+// both operands' bits and the carry into it are: the carry into each bit is read off the largest and
+// the smallest sums the known bits allow.
+private bits_carry(a: Bits, b: Bits, carry_zero: bool, carry_one: bool, w: u32) -> Bits
+    val m = umax_of(w)
+    val most = ((~a.zero & m) +% (~b.zero & m) +% (if carry_zero then 0 else 1)) & m
+    val least = (a.one +% b.one +% (if carry_one then 1 else 0)) & m
+    val carry_known_zero = ~(most ^ a.zero ^ b.zero) & m
+    val carry_known_one = (least ^ a.one ^ b.one) & m
+    val known = (a.zero | a.one) & (b.zero | b.one) & (carry_known_zero | carry_known_one)
+
+    Bits(~most & known & m, least & known)
+
+bits_add(a: Bits, b: Bits, w: u32) -> Bits = bits_carry(a, b, true, false, w)
+
+// `a − b` is `a + ~b + 1`.
+bits_sub(a: Bits, b: Bits, w: u32) -> Bits = bits_carry(a, bits_not(b), false, true, w)
+
+// The low bits of a product are the product of the operands' low bits, so where both operands' low
+// `k` bits are known so are the product's; and its low zeros are at least both operands' together.
+bits_mul(a: Bits, b: Bits, w: u32) -> Bits
+    val m = umax_of(w)
+    val ka = low_run(a.zero | a.one, w)
+    val kb = low_run(b.zero | b.one, w)
+    val low = umax_of(if ka < kb then ka else kb)
+    val prod = (a.one *% b.one) & low
+    val tz = low_run(a.zero, w) + low_run(b.zero, w)
+    val zeros = umax_of(if tz > w then w else tz)
+
+    Bits(((~prod & low) | zeros) & m, prod & ~zeros)
+
+// The amount a shift's operand `b` is known to be, where it is a known constant below `w` once the
+// mode has had its say: `mod` takes it modulo `w`; `poison` gives poison for `w` or more, and then
+// nothing need be known.
+private known_amount(b: Bits, w: u32, m: Amount) -> Option[u32]
+    if (b.zero | b.one) != umax_of(w) then return None
+
+    if m == AmMod then return Some(u32(b.one % u64(w)))
+
+    if b.one >= u64(w) then None else Some(u32(b.one))
+
+bits_shift(k: ShiftKind, m: Amount, a: Bits, b: Bits, w: u32) -> Bits
+    val mask = umax_of(w)
+    val amt = known_amount(b, w, m)
+
+    if amt.is_some()
+        val c = u64(amt.unwrap())
+
+        return k match
+            ShShl -> Bits(((a.zero << c) | umax_of(u32(c))) & mask, (a.one << c) & mask)
+            ShShrU -> Bits((a.zero >> c) | high_mask(u32(c), w), a.one >> c)
+            ShShrS ->
+                val fill = high_mask(u32(c), w)
+                val z = (a.zero >> c) | (if a.zero & sign_of(w) != 0 then fill else 0)
+                val o = (a.one >> c) | (if a.one & sign_of(w) != 0 then fill else 0)
+
+                Bits(z, o)
+
+    // Any amount below the width: a left shift keeps the low zeros, a right one the high bits that
+    // equal what fills in.
+    k match
+        ShShl -> Bits(umax_of(low_run(a.zero, w)), 0)
+        ShShrU -> Bits(high_mask(high_run(a.zero, w), w), 0)
+        ShShrS -> Bits(high_mask(high_run(a.zero, w), w), high_mask(high_run(a.one, w), w))
+
+// `a` of `from` bits extended to `to`.
+bits_ext(signed: bool, a: Bits, from: u32, to: u32) -> Bits
+    val high = umax_of(to) & ~umax_of(from)
+
+    if !signed || a.zero & sign_of(from) != 0 then return Bits(a.zero | high, a.one)
+
+    if a.one & sign_of(from) != 0 then Bits(a.zero, a.one | high) else a
+
+bits_trunc(a: Bits, to: u32) -> Bits = Bits(a.zero & umax_of(to), a.one & umax_of(to))
+
+// `clz`, `ctz` and `popcnt` count to at most `w`; nothing is known of the rest.
+bits_count(k: Count, w: u32) -> Bits = k match
+    CtClz | CtCtz | CtPopcnt -> Bits(umax_of(w) & ~umax_of(bit_length(w)), 0)
+    _ -> no_bits()
+
+// An unsigned quotient is at most its dividend; a remainder is at most its dividend and below its
+// divisor.
+bits_div(k: DivKind, a: Bits, b: Bits, w: u32) -> Bits = k match
+    DvDivU -> Bits(high_mask(high_run(a.zero, w), w), 0)
+    DvRemU ->
+        val ha = high_run(a.zero, w)
+        val hb = high_run(b.zero, w)
+
+        Bits(high_mask(if ha > hb then ha else hb, w), 0)
+    _ -> no_bits()
+
+// -- ranges and known bits, each from the other ----------------------------------------------------
+
+// What known bits say of the range of a value of `w` bits.
+range_of_bits(b: Bits, w: u32) -> Range
+    if w == 0 then return full_range(0)
+
+    val m = umax_of(w)
+    val sign = sign_of(w)
+    val lo = if b.zero & sign != 0 then b.one else b.one | sign
+    val hi = if b.one & sign != 0 then ~b.zero & m else ~b.zero & m & ~sign
+
+    Range(true, b.one, ~b.zero & m, signed_of(lo, w), signed_of(hi, w))
+
+// What an unsigned range says of the bits: the high bits its two ends share.
+bits_of_range(r: Range, w: u32) -> Bits
+    if !r.known || w == 0 then return no_bits()
+
+    val same = high_run(~(r.ulo ^ r.uhi) & umax_of(w), w)
+    val top = high_mask(same, w)
+
+    Bits(~r.ulo & top, r.ulo & top)
+
+// The range `[lo, hi]` read as unsigned numbers, with what it says of the signed range.
+range_u(lo: u128, hi: u128, w: u32) -> Range
+    val full = full_range(w)
+
+    if !full.known || lo > hi || hi > u128(umax_of(w)) then return full
+
+    val l = u64(lo)
+    val h = u64(hi)
+    val smax = u64(smax_of(w))
+
+    if h <= smax || l > smax then Range(true, l, h, signed_of(l, w), signed_of(h, w)) else Range(true, l, h, full.slo, full.shi)
+
+// The range `[lo, hi]` read as signed numbers, with what it says of the unsigned range.
+range_s(lo: i128, hi: i128, w: u32) -> Range
+    val full = full_range(w)
+
+    if !full.known || lo > hi || lo < i128(full.slo) || hi > i128(full.shi) then return full
+
+    val m = umax_of(w)
+    val l = u64.wrap(i64(lo)) & m
+    val h = u64.wrap(i64(hi)) & m
+
+    if lo >= 0 || hi < 0 then Range(true, l, h, i64(lo), i64(hi)) else Range(true, 0, m, i64(lo), i64(hi))
+
+// What both `a` and `b` say.
+both_ranges(a: Range, b: Range) -> Range
+    if !a.known then return b
+
+    if !b.known then return a
+
+    Range(true, if a.ulo > b.ulo then a.ulo else b.ulo, if a.uhi < b.uhi then a.uhi else b.uhi, if a.slo > b.slo then a.slo else b.slo,
+        if a.shi < b.shi then a.shi else b.shi)
+
+// What holds of a value that is one of two.
+hull(a: Range, b: Range) -> Range
+    if !a.known || !b.known then return Range(false, 0, 0, 0, 0)
+
+    Range(true, if a.ulo < b.ulo then a.ulo else b.ulo, if a.uhi > b.uhi then a.uhi else b.uhi, if a.slo < b.slo then a.slo else b.slo,
+        if a.shi > b.shi then a.shi else b.shi)
+
+private min_u(a: u128, b: u128) -> u128 = if a < b then a else b
+
+private max_i(a: i128, b: i128) -> i128 = if a > b then a else b
+
+private min_i(a: i128, b: i128) -> i128 = if a < b then a else b
+
+// Whether overflow mode `m` makes an overflow judged as unsigned (or as signed) poison.
+private poisons(m: Ovf, signed: bool) -> bool = m match
+    OvPoison(sg) -> sg match
+        SgS -> signed
+        SgU -> !signed
+        SgSU -> true
+    _ -> false
+
+// The range of `k` over `a` and `b` in mode `m`: the exact interval where it cannot wrap, and where it
+// can but wrapping is poison, the part of the interval the type holds.
+range_arith(k: Arith, m: Ovf, a: Range, b: Range, w: u32) -> Range
+    if !a.known || !b.known then return full_range(w)
+
+    val umax = u128(umax_of(w))
+    var ulo: u128 = 0
+    var uhi: u128 = umax
+    var ok = true
+
+    k match
+        ArAdd ->
+            ulo = u128(a.ulo) + u128(b.ulo)
+            uhi = u128(a.uhi) + u128(b.uhi)
+        ArSub ->
+            if a.ulo >= b.uhi
+                ulo = u128(a.ulo - b.uhi)
+                uhi = u128(a.uhi - b.ulo)
+            else if poisons(m, false) && a.uhi >= b.ulo
+                ulo = 0
+                uhi = u128(a.uhi - b.ulo)
+            else
+                ok = false
+        ArMul ->
+            ulo = u128(a.ulo) * u128(b.ulo)
+            uhi = u128(a.uhi) * u128(b.uhi)
+
+    val un = if !ok then full_range(w) else if uhi <= umax then range_u(ulo, uhi, w) else if poisons(m, false) && ulo <= umax then range_u(ulo, umax, w) else full_range(w)
+    val smin = i128(smin_of(w))
+    val smax = i128(smax_of(w))
+    var slo: i128 = 0
+    var shi: i128 = 0
+
+    k match
+        ArAdd ->
+            slo = i128(a.slo) + i128(b.slo)
+            shi = i128(a.shi) + i128(b.shi)
+        ArSub ->
+            slo = i128(a.slo) - i128(b.shi)
+            shi = i128(a.shi) - i128(b.slo)
+        ArMul ->
+            val p1 = i128(a.slo) * i128(b.slo)
+            val p2 = i128(a.slo) * i128(b.shi)
+            val p3 = i128(a.shi) * i128(b.slo)
+            val p4 = i128(a.shi) * i128(b.shi)
+
+            slo = min_i(min_i(p1, p2), min_i(p3, p4))
+            shi = max_i(max_i(p1, p2), max_i(p3, p4))
+
+    val sn = if slo >= smin && shi <= smax then range_s(slo, shi, w) else if poisons(m, true) && slo <= smax && shi >= smin then range_s(max_i(slo, smin), min_i(shi, smax), w) else full_range(w)
+
+    both_ranges(un, sn)
+end range_arith
+
+// Whether `k` over `a` and `b` cannot overflow as `signed` says, by their ranges.
+no_overflow(k: Arith, signed: bool, a: Range, b: Range, w: u32) -> bool
+    if !a.known || !b.known || w == 0 then return false
+
+    if signed
+        val lo = k match
+            ArAdd -> i128(a.slo) + i128(b.slo)
+            ArSub -> i128(a.slo) - i128(b.shi)
+            ArMul -> min_i(min_i(i128(a.slo) * i128(b.slo), i128(a.slo) * i128(b.shi)), min_i(i128(a.shi) * i128(b.slo), i128(a.shi) * i128(b.shi)))
+        val hi = k match
+            ArAdd -> i128(a.shi) + i128(b.shi)
+            ArSub -> i128(a.shi) - i128(b.slo)
+            ArMul -> max_i(max_i(i128(a.slo) * i128(b.slo), i128(a.slo) * i128(b.shi)), max_i(i128(a.shi) * i128(b.slo), i128(a.shi) * i128(b.shi)))
+
+        return lo >= i128(smin_of(w)) && hi <= i128(smax_of(w))
+
+    k match
+        ArAdd -> u128(a.uhi) + u128(b.uhi) <= u128(umax_of(w))
+        ArSub -> a.ulo >= b.uhi
+        ArMul -> u128(a.uhi) * u128(b.uhi) <= u128(umax_of(w))
+
+// Whether an overflow mode's operation over `a` and `b` adds no poison of its own.
+exact_arith(k: Arith, m: Ovf, a: Range, b: Range, w: u32) -> bool = m match
+    OvWrap -> true
+    OvPoison(sg) -> sg match
+        SgS -> no_overflow(k, true, a, b, w)
+        SgU -> no_overflow(k, false, a, b, w)
+        SgSU -> no_overflow(k, true, a, b, w) && no_overflow(k, false, a, b, w)
+    _ -> false
+
+// `ext` of a value in range `a` to `w` bits.
+range_ext(signed: bool, a: Range, w: u32) -> Range =
+    if !a.known then full_range(w) else if signed then range_s(i128(a.slo), i128(a.shi), w) else range_u(u128(a.ulo), u128(a.uhi), w)
+
+// `trunc` of a value in range `a` to `w` bits: what the range says where it fits the narrower type.
+range_trunc(a: Range, w: u32) -> Range
+    if !a.known then return full_range(w)
+
+    both_ranges(if a.uhi <= umax_of(w) then range_u(u128(a.ulo), u128(a.uhi), w) else full_range(w),
+        if a.slo >= smin_of(w) && a.shi <= smax_of(w) then range_s(i128(a.slo), i128(a.shi), w) else full_range(w))
+
+// `min` or `max` of values in `a` and `b`: one of the two, and the bound the operation sets.
+range_min_max(k: MinMax, a: Range, b: Range, w: u32) -> Range
+    if !a.known || !b.known then return full_range(w)
+
+    val r = k match
+        MmMinU -> range_u(min_u(u128(a.ulo), u128(b.ulo)), min_u(u128(a.uhi), u128(b.uhi)), w)
+        MmMaxU -> range_u(if a.ulo > b.ulo then u128(a.ulo) else u128(b.ulo), if a.uhi > b.uhi then u128(a.uhi) else u128(b.uhi), w)
+        MmMinS -> range_s(min_i(i128(a.slo), i128(b.slo)), min_i(i128(a.shi), i128(b.shi)), w)
+        MmMaxS -> range_s(max_i(i128(a.slo), i128(b.slo)), max_i(i128(a.shi), i128(b.shi)), w)
+
+    both_ranges(hull(a, b), r)
+
+// An unsigned quotient or remainder of values in `a` and `b`. A zero divisor is poison, so where the
+// result is not, the divisor is at least 1.
+range_div(k: DivKind, a: Range, b: Range, w: u32) -> Range
+    if !a.known || !b.known || b.uhi == 0 then return full_range(w)
+
+    k match
+        DvDivU -> range_u(u128(a.ulo / b.uhi), u128(a.uhi / (if b.ulo == 0 then 1 else b.ulo)), w)
+        DvRemU -> range_u(0, min_u(u128(a.uhi), u128(b.uhi - 1)), w)
+        _ -> full_range(w)
+
+// `shr.u` of a value in `a` by an amount in `b`, where the amount is below the width: always with
+// `mod`, wherever the result is not poison with `poison`.
+range_shr_u(m: Amount, a: Range, b: Range, w: u32) -> Range
+    if !a.known || !b.known || b.ulo >= u64(w) || (m == AmMod && b.uhi >= u64(w)) then return full_range(w)
+
+    range_u(u128(a.ulo >> (if b.uhi >= u64(w) then u64(w - 1) else b.uhi)), u128(a.uhi >> b.ulo), w)
+
+// Whether a shift in mode `m` by an amount in `b` adds no poison.
+exact_shift(m: Amount, b: Range, w: u32) -> bool = m == AmMod || b.known && b.uhi < u64(w)
+
+// Whether a division of a value in `a` (of `w` bits) by one in `b` adds no poison: the divisor is
+// never 0, and a signed one does not divide MIN by −1.
+exact_div(k: DivKind, a: Range, b: Range, w: u32) -> bool
+    val signed = k == DvDivS || k == DvRemS
+    val nonzero = b.known && (b.ulo > 0)
+    val no_min = a.known && a.slo > smin_of(w)
+    val no_minus_one = b.known && (b.shi < -1 || b.slo > -1)
+
+    nonzero && (!signed || no_min || no_minus_one)
+
+// Whether `trunc` in mode `m` of a value in `a` to `w` bits adds no poison.
+exact_trunc(m: TruncMode, a: Range, w: u32) -> bool = m match
+    TrWrap -> true
+    TrPoisonU -> a.known && a.uhi <= umax_of(w)
+    TrPoisonS -> a.known && a.slo >= smin_of(w) && a.shi <= smax_of(w)
+
+// Whether `neg` or `abs` in mode `m` of a value in `a` adds no poison.
+exact_neg(m: Ovf, a: Range, w: u32) -> bool = exact_arith(ArSub, m, range_u(0, 0, w), a, w)
+
+exact_abs(m: Ovf, a: Range, w: u32) -> bool = m == OvWrap || a.known && a.slo > smin_of(w)
+
+// `clz`, `ctz` and `popcnt` of a value with known bits `b`.
+range_count(k: Count, b: Bits, w: u32) -> Range
+    val top_one = high_run(~b.one & umax_of(w), w)
+    val low_one = low_run(~b.one & umax_of(w), w)
+
+    k match
+        CtClz -> range_u(u128(high_run(b.zero, w)), u128(if b.one == 0 then w else top_one), w)
+        CtCtz -> range_u(u128(low_run(b.zero, w)), u128(if b.one == 0 then w else low_one), w)
+        CtPopcnt -> range_u(u128(popcount(b.one)), u128(w - popcount(b.zero & umax_of(w))), w)
+        _ -> full_range(w)
+
+private popcount(m: u64) -> u32
+    var n: u32 = 0
+    var x = m
+
+    while x != 0
+        n += u32(x & 1)
+        x = x >> 1
+
+    n
+
+// -- the facts of a value as it is made ------------------------------------------------------------
+
+// Operand `k` of node `v`.
+private arg(v: GVal, k: u32) -> u32 = if k == 0 then v.a else if k == 1 then v.b else v.c
+
+// Whether the global or function `sym` names has an address that is never null, and the alignment
+// of the global, or 1. A weak definition may be replaced by one elsewhere, and a weak reference may
+// be to nothing; anything else is an object or a function that exists.
+private sym_facts(s: *Session, sym: Sym) -> (bool, u32) = sym match
+    SymGlobal(g) ->
+        val x = s.m.globals[g.ix()]
+
+        if x.linkage == LkWeak then (false, 1) else (true, if x.align == 0 then 1 else x.align)
+    SymFunc(f) -> (s.m.funcs[f.ix()].linkage != LkWeak, 1)
+
+// The low zeros an alignment of `a` bytes gives an address.
+private aligned(a: u32, w: u32) -> Bits
+    var k: u32 = 0
+
+    while k < 31 && (u32(1) << (k + 1)) <= a
+        k += 1
+
+    Bits(umax_of(if k > w then w else k), 0)
+
+// The known bits of constant `c` of `w` bits.
+private const_bits(s: *Session, c: ConstId, w: u32) -> Bits = s.m.const_at(c) match
+    CInt(_, ws) -> exact_bits(ws[0], w)
+    CNull(_) -> exact_bits(0, w)
+    CAddr(_, sym, off) ->
+        val (_, al) = sym_facts(s, sym)
+        val low = aligned(al, w)
+
+        // The global's start is aligned; the offset sets the bits below the alignment.
+        Bits(low.zero & ~u64.wrap(off), low.zero & u64.wrap(off))
+    _ -> no_bits()
+
+// The range of constant `c` of `w` bits.
+private const_range(s: *Session, c: ConstId, w: u32) -> Range = s.m.const_at(c) match
+    CInt(_, ws) -> range_u(u128(ws[0] & umax_of(w)), u128(ws[0] & umax_of(w)), w)
+    CNull(_) -> range_u(0, 0, w)
+    CAddr(_, sym, off) ->
+        val (whole, _) = sym_facts(s, sym)
+        // An offset into the global or one past its end is never at address 0.
+        val size = sym match
+            SymGlobal(g) ->
+                val x = s.m.globals[g.ix()]
+
+                x.layout match
+                    Some(l) -> i64(s.m.layout_at(l).size)
+                    None -> i64(s.m.store_size(x.ty))
+            SymFunc(_) -> 0
+
+        if whole && off >= 0 && off <= size then range_u(1, u128(umax_of(w)), w) else full_range(w)
+    _ -> full_range(w)
+
+// The operation that defines leaf `v`, if an operation of the function does: a parameter the loop
+// phase adds is no value of the function.
+private leaf_op(s: *Session, v: GVal) -> Option[Op]
+    if usize(v.a) >= s.f.values.len() then return None
+
+    s.f.value_at(ValueId(v.a)).def match
+        DResult(i, _) -> Some(s.f.inst_at(i).op)
+        _ -> None
+
+// The known bits of value `v`, about to be made in `s`, of `w` bits.
+private made_bits(s: *Session, v: GVal, w: u32) -> Bits
+    if v.kind == K_CONST then return const_bits(s, ConstId(v.a), w)
+
+    if v.kind == K_UNION then return bits_join(s.x.bits[usize(v.a)], s.x.bits[usize(v.b)])
+
+    if v.kind == K_LEAF
+        return leaf_op(s, v) match
+            Some(OpAlloca(al)) -> aligned(al, w)
+            _ -> no_bits()
+
+    val a = if v.n > 0 then s.x.bits[usize(v.a)] else no_bits()
+    val b = if v.n > 1 then s.x.bits[usize(v.b)] else no_bits()
+    // An operand of another width than the result's, or 0 where facts are not kept for it.
+    val wa = if v.n > 0 then fact_width(s, s.type_of(v.a)) else 0
+    val wb = if v.n > 1 then fact_width(s, s.type_of(v.b)) else 0
+
+    v.op match
+        OpBit(k) -> k match
+            BwAnd -> bits_and(a, b)
+            BwOr -> bits_or(a, b)
+            BwXor -> bits_xor(a, b)
+        OpNot -> bits_not(a)
+        OpArith(k, _) -> k match
+            ArAdd -> bits_add(a, b, w)
+            ArSub -> bits_sub(a, b, w)
+            ArMul -> bits_mul(a, b, w)
+        OpNeg(_) -> bits_sub(exact_bits(0, w), a, w)
+        OpShift(k, m) -> if wb == 0 then no_bits() else bits_shift(k, m, a, b, w)
+        OpExt(signed, _) -> if wa == 0 then no_bits() else bits_ext(signed, a, wa, w)
+        OpTrunc(_, _) -> if wa == 0 then no_bits() else bits_trunc(a, w)
+        OpSelect -> bits_meet(b, s.x.bits[usize(v.c)])
+        OpMinMax(_) -> bits_meet(a, b)
+        OpCount(k) -> bits_count(k, w)
+        OpDiv(k, _) -> bits_div(k, a, b, w)
+        OpPtrAdd(_) -> if wb == w then bits_add(a, b, w) else no_bits()
+        OpPtrAddr -> if wa == w then a else no_bits()
+        OpPtrWithAddr -> if wb == w then b else no_bits()
+        OpAddr(slot) -> aligned(s.f.slots[slot.ix()].align, w)
+        _ -> no_bits()
+end made_bits
+
+// The range the shape of value `v`, about to be made in `s`, gives it, before its known bits are read.
+private made_range(s: *Session, v: GVal, w: u32) -> Range
+    if v.kind == K_CONST then return const_range(s, ConstId(v.a), w)
+
+    if v.kind == K_UNION then return both_ranges(s.x.ranges[usize(v.a)], s.x.ranges[usize(v.b)])
+
+    if v.kind == K_LEAF
+        return leaf_op(s, v) match
+            Some(OpAlloca(_)) -> range_u(1, u128(umax_of(w)), w)
+            _ -> full_range(w)
+
+    val a = if v.n > 0 then s.x.ranges[usize(v.a)] else full_range(0)
+    val b = if v.n > 1 then s.x.ranges[usize(v.b)] else full_range(0)
+    val wa = if v.n > 0 then fact_width(s, s.type_of(v.a)) else 0
+
+    v.op match
+        OpArith(k, m) -> range_arith(k, m, a, b, w)
+        OpNeg(m) -> range_arith(ArSub, m, range_u(0, 0, w), a, w)
+        OpExt(signed, _) -> range_ext(signed, a, w)
+        OpTrunc(_, _) -> if wa == 0 then full_range(w) else range_trunc(a, w)
+        OpSelect -> hull(b, s.x.ranges[usize(v.c)])
+        OpMinMax(k) -> range_min_max(k, a, b, w)
+        OpCount(k) -> if wa == 0 then full_range(w) else range_count(k, s.x.bits[usize(v.a)], w)
+        OpDiv(k, _) -> range_div(k, a, b, w)
+        OpShift(k, m) -> if k == ShShrU then range_shr_u(m, a, b, w) else full_range(w)
+        OpPtrAddr -> if wa == w then a else full_range(w)
+        OpPtrWithAddr -> if fact_width(s, s.type_of(v.b)) == w then b else full_range(w)
+        OpAddr(_) -> range_u(1, u128(umax_of(w)), w)
+        _ -> full_range(w)
+end made_range
+
+// Whether value `v`, about to be made in `s`, is never poison: a constant that is not `poison`; a
+// leaf of an operation that never gives poison; a node whose operands are never poison and whose
+// operation adds none of its own, by its mode or by its operands' ranges. A union is as the side it
+// refines is: the other side being sound says nothing of what the program as written computes.
+private made_sound(s: *Session, v: GVal, w: u32) -> bool
+    if v.kind == K_CONST
+        return s.m.const_at(ConstId(v.a)) match
+            CPoison(_) -> false
+            _ -> true
+
+    if v.kind == K_UNION then return s.x.sound[usize(v.a)]
+
+    if v.kind == K_LEAF
+        // A `trap`-mode operation's poison operand is undefined behaviour, so where it gives a value
+        // the value is not poison.
+        return leaf_op(s, v) match
+            Some(OpFreeze) -> true
+            Some(OpAlloca(_)) -> true
+            Some(OpArith(_, m)) -> m is OvTrap(_)
+            Some(OpNeg(m)) -> m is OvTrap(_)
+            Some(OpAbs(m)) -> m is OvTrap(_)
+            Some(OpDiv(_, m)) -> m == DmTrap
+            _ -> false
+
+    if v.kind != K_NODE then return false
+
+    for k in 0..<v.n
+        if !s.x.sound[usize(arg(v, k))] then return false
+
+    val a = if v.n > 0 then s.x.ranges[usize(v.a)] else full_range(0)
+    val b = if v.n > 1 then s.x.ranges[usize(v.b)] else full_range(0)
+
+    v.op match
+        OpArith(k, m) -> exact_arith(k, m, a, b, w)
+        OpNeg(m) -> exact_neg(m, a, w)
+        OpAbs(m) -> exact_abs(m, a, w)
+        OpBit(_) -> true
+        OpNot -> true
+        OpCmp(_) -> true
+        OpSelect -> true
+        OpMinMax(_) -> true
+        OpCount(_) -> true
+        OpExt(_, _) -> true
+        OpTrunc(m, _) -> exact_trunc(m, a, w)
+        OpShift(_, m) -> exact_shift(m, b, w)
+        OpDiv(k, _) -> w > 0 && exact_div(k, a, b, w)
+        OpAddr(_) -> true
+        OpPtrAdd(inbounds) -> !inbounds
+        OpPtrAddr -> true
+        OpPtrWithAddr -> true
+        _ -> false
+end made_sound
+
+// The facts of value `v`, about to be made in `s`, recorded beside it. Its known bits and its range
+// each narrow the other once.
+note_facts(s: *Session, v: GVal)
+    val w = fact_width(s, v.ty)
+
+    if w == 0
+        s.x.bits.push(no_bits())
+        s.x.ranges.push(full_range(0))
+        s.x.sound.push(made_sound(s, v, w))
+        return
+
+    val shaped = made_bits(s, v, w)
+    val r = both_ranges(made_range(s, v, w), range_of_bits(shaped, w))
+
+    s.x.bits.push(bits_join(shaped, bits_of_range(r, w)))
+    s.x.ranges.push(r)
+    s.x.sound.push(made_sound(s, v, w))
+
+// Whether the facts of `x` and `y`, with no scope, say `x` `cc` `y` wherever neither is poison: by
+// their ranges, or by a bit one knows 0 and the other 1.
+facts_say(s: *Session, cc: Cc, x: u32, y: u32) -> bool
+    val a = s.x.bits[usize(x)]
+    val b = s.x.bits[usize(y)]
+    val differ = (a.one & b.zero) | (a.zero & b.one) != 0
+
+    if cc == CcNe && differ then return true
+
+    ranges_say(s, cc, x, y)
+
+// Sample `x` of leaf `v`, of `n` bits, made to fit the leaf's facts, so that class consistency holds a
+// union a fact allowed to the inputs the fact allows: never poison where the leaf is sound, its known
+// bits as they are known, and not below where its unsigned range starts.
+fitted_sample(s: *Session, v: u32, x: IVal, n: u32) -> IVal
+    if n == 0 || n > 64 then return x
+
+    if x.poison && !s.x.sound[usize(v)] then return x
+
+    val b = s.x.bits[usize(v)]
+    val r = s.x.ranges[usize(v)]
+    var w = if x.poison then 0 else (x.w[0] & ~b.zero) | b.one
+
+    if r.known && w < r.ulo
+        val step = umax_of(low_run(b.zero, n))
+
+        w = ((r.ulo +% step) & ~step & umax_of(n)) | b.one
+
+    int_val(n, int_words(n, i64.wrap(w)))
+
+// -- scoped facts ---------------------------------------------------------------------------------
+
+// Whether graph value `v` is the null pointer.
+private is_null(s: *Session, v: u32) -> bool
+    val c = s.const_in(v)
+
+    c != NONE && s.m.const_at(ConstId(s.vals[usize(c)].a)) is CNull(_)
+
+// Skeleton operation `i`, operation `k` of flow node `n`, goes through an address: after it the
+// address is not null, since an access through null is undefined behaviour (`ir.md`, item 1).
+note_access(s: *Session, i: InstId, n: u32, k: u32)
+    val x = s.f.inst_at(i)
+    val j = x.op match
+        OpLoad(_, _, _) -> 0
+        OpStore(_, _) -> 1
+        _ -> NONE
+
+    if j != NONE then s.x.accessed.push((s.gval(s.f.arg(i, j)), n, k + 1))
+
+// Whether `x` `cc` `y` is known at operation `pos` of flow node `at` because one is `null` and the
+// other an address an earlier access went through.
+accessed_say(s: *Session, cc: Cc, x: u32, y: u32, at: u32, pos: u32) -> bool
+    if cc != CcNe then return false
+
+    val p = if is_null(s, y) then x else if is_null(s, x) then y else NONE
+
+    if p == NONE then return false
+
+    for (v, since, from) in s.x.accessed
+        if v == p && s.dom.dominates(since, at) && (since != at || from <= pos) then return true
+
+    false
+
+// What condition `c` is known to be at operation `pos` of flow node `at`: 1, 0 or `NONE` — by a truth
+// of that value, or, for a comparison, by what holds there of its operands (D697).
+condition_at(s: *Session, c: u32, at: u32, pos: u32) -> u32
+    val t = truth_at(s, c, at, pos)
+
+    if t != NONE then return t
+
+    val r = s.vals[usize(root_of(s, c))]
+
+    if r.kind != K_NODE then return NONE
+
+    r.op match
+        OpCmp(cc) ->
+            if holds_at(s, cc, r.a, r.b, at, pos) then 1
+            else if holds_at(s, inverse_cc(cc), r.a, r.b, at, pos) then 0
+            else NONE
+        _ -> NONE
+
+// Whether `x` plus (or minus, with `minus`) the constant 1 cannot wrap as `signed` says at operation
+// `pos` of flow node `at`, by a known condition that bounds `x` strictly on the side it moves to: a
+// value below another is not the largest, and one above another is not the least.
+private stepped_safely(s: *Session, x: u32, minus: bool, signed: bool, at: u32, pos: u32) -> bool
+    for j in 0..<s.x.known.len()
+        val (c, since, what) = s.x.known[j]
+
+        if s.dom.dominates(since, at) && (since != at || s.x.known_from[j] <= pos)
+            val y = s.vals[usize(root_of(s, c))]
+
+            if y.kind == K_NODE
+                y.op match
+                    OpCmp(cc) ->
+                        var rel = if y.a == x then cc else if y.b == x then swapped_cc(cc) else CcEq
+
+                        if !what then rel = inverse_cc(rel)
+
+                        val want = if minus then (if signed then CcSgt else CcUgt) else if signed then CcSlt else CcUlt
+
+                        if (y.a == x || y.b == x) && rel == want then return true
+                    _ -> ()
+
+    false
+
+// Whether graph value `v` is the integer constant 1.
+private is_one(s: *Session, v: u32) -> bool
+    val c = s.const_in(v)
+
+    if c == NONE then return false
+
+    s.m.const_at(ConstId(s.vals[usize(c)].a)) match
+        CInt(_, ws) -> ws[0] == 1 && (ws.len() == 1 || ws[1] == 0)
+        _ -> false
+
+// Whether `trap`-mode operation `i`, operation `pos` of flow node `at`, over the graph values `args`,
+// cannot trap there (D694): its operands' facts, or what the conditions known there say of them, rule
+// out the overflow, the zero divisor or MIN / −1 it would trap on. Its operands are not poison, or it
+// is undefined behaviour.
+cannot_trap(s: *Session, op: Op, args: Buf[u32], at: u32, pos: u32) -> bool
+    val a = args[0]
+    val w = fact_width(s, s.type_of(a))
+
+    if w == 0 then return false
+
+    val ra = s.x.ranges[usize(a)]
+
+    op match
+        OpArith(k, OvTrap(sg)) ->
+            val b = args[1]
+            val rb = s.x.ranges[usize(b)]
+            val one_b = is_one(s, b)
+            val one_a = is_one(s, a)
+            // `x + 1`, `1 + x` and `x − 1` are safe where a condition bounds `x` on that side. An
+            // `i1`'s 1 is −1 as a signed number.
+            val stepped = if w < 2 then false else if k == ArSub then one_b && stepped_safely(s, a, true, true, at, pos) else if k == ArAdd then one_b && stepped_safely(s, a, false, true, at, pos) || one_a && stepped_safely(s, b, false, true, at, pos) else false
+            val stepped_u = if k == ArSub then one_b && stepped_safely(s, a, true, false, at, pos) else if k == ArAdd then one_b && stepped_safely(s, a, false, false, at, pos) || one_a && stepped_safely(s, b, false, false, at, pos) else false
+            val safe_s = no_overflow(k, true, ra, rb, w) || stepped
+            val safe_u = no_overflow(k, false, ra, rb, w) || stepped_u
+
+            sg match
+                SgS -> safe_s
+                SgU -> safe_u
+                SgSU -> safe_s && safe_u
+        OpNeg(OvTrap(sg)) ->
+            val zero = range_u(0, 0, w)
+
+            sg match
+                SgS -> no_overflow(ArSub, true, zero, ra, w)
+                _ -> no_overflow(ArSub, false, zero, ra, w)
+        OpAbs(OvTrap(_)) -> ra.known && ra.slo > smin_of(w)
+        OpDiv(k, DmTrap) ->
+            val b = args[1]
+            val zero = s.const_int(s.type_of(b), 0)
+            val nonzero = holds_at(s, CcNe, b, zero, at, pos)
+
+            if k == DvDivU || k == DvRemU then return nonzero
+
+            val minus_one = s.const_int(s.type_of(b), -1)
+            val least = s.const_int(s.type_of(a), smin_of(w))
+
+            nonzero && (holds_at(s, CcNe, b, minus_one, at, pos) || holds_at(s, CcNe, a, least, at, pos))
+        _ -> false
+end cannot_trap
+
+// The mode of `trap`-mode operation `op` that gives poison where it would trap.
+poison_mode(op: Op) -> Op = op match
+    OpArith(k, OvTrap(sg)) -> OpArith(k, OvPoison(sg))
+    OpNeg(OvTrap(sg)) -> OpNeg(OvPoison(sg))
+    OpAbs(OvTrap(sg)) -> OpAbs(OvPoison(sg))
+    OpDiv(k, DmTrap) -> OpDiv(k, DmPoison)
+    _ -> op
+
+// The facts of graph value `v` as text: its known bits, its range and whether it is sound.
+facts_text(s: *Session, v: u32) -> string
+    val b = s.x.bits[usize(v)]
+    val w = fact_width(s, s.type_of(v))
+    var bits = ""
+
+    if w == 0 then bits = "-"
+    else
+        var k = w
+
+        while k > 0
+            k -= 1
+
+            val m = u64(1) << u64(k)
+
+            bits = bits + (if b.zero & m != 0 && b.one & m != 0 then "!" else if b.zero & m != 0 then "0" else if b.one & m != 0 then "1" else "x")
+
+    s"${bits} ${range_text(s, v)}${if s.x.sound[usize(v)] then " sound" else ""}"
+end facts_text

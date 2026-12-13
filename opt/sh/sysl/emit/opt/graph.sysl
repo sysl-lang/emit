@@ -223,7 +223,7 @@ struct Session
 
     push(*self, v: GVal) -> u32
         self.vals.push(v)
-        self.x.ranges.push(range_of(self, v))
+        note_facts(self, v)
         self.x.first.push(first_of(self, v))
         u32(self.vals.len() - 1)
 
@@ -257,6 +257,14 @@ struct Session
     range(*self, v: ValueId) -> string = range_text(self, self.of[v.ix()])
 
     range_of_value(*self, v: u32) -> string = range_text(self, v)
+
+    // The facts of a value as text (`facts.sysl`): known bits from the top, the range, and "sound".
+    facts(*self, v: ValueId) -> string = facts_text(self, self.of[v.ix()])
+
+    facts_of_value(*self, v: u32) -> string = facts_text(self, v)
+
+    // Whether the facts of `x` and `y`, with no scope, say `x` `cc` `y`.
+    facts_say_of(*self, cc: Cc, x: u32, y: u32) -> bool = facts_say(self, cc, x, y)
 
     says_of(*self, cc: Cc, x: u32, y: u32, at: u32) -> bool = holds(self, cc, x, y, at)
 
@@ -391,6 +399,13 @@ struct Session
                 cur = self.union(cur, rep, u32(k))
                 alts += 1
 
+        // An integer its facts pin to one number is that number, wherever it is not poison (D695). A
+        // pointer is not: an address says nothing of what the pointer may reach.
+        val known = self.x.ranges[usize(cur)]
+
+        if known.known && known.ulo == known.uhi && self.bits(ty) != 0 && self.const_in(cur) == NONE && alts < self.budget.alternatives
+            cur = self.union(cur, self.const_int(ty, i64.wrap(known.ulo)), RULE_KNOWN)
+
         if cur != id then self.table.put(key, cur)
 
         cur
@@ -446,6 +461,8 @@ struct Session
                 val x = self.ival(c)
 
                 x.is_some() && !x.unwrap().poison && same(x.unwrap().w, int_words(x.unwrap().bits, lit))
+        // A left side names no width.
+        XWidth(_) -> false
         XOp(op, ts) -> self.matches_op(op, ts, v, b)
 
     // Whether some alternative of `v` is `op` over terms `ts`. A failed attempt leaves `b` as it was.
@@ -498,6 +515,7 @@ struct Session
         XVar(k) -> b[usize(k)]
         XConst(k) -> b[usize(k)]
         XLit(v) -> self.const_int(want, v)
+        XWidth(slot) -> self.const_int(want, i64(self.bits(self.slot_type(slot, b))))
         XOp(op, ts) ->
             var args: Buf[u32] = buf()
             var types: Buf[TypeId] = buf()
@@ -512,8 +530,11 @@ struct Session
 
                     if first == NONE && !(op == OpSelect && k == 0) then first = x
 
+            // Where every operand is a literal, they are as wide as the place the operation stands in.
+            val lit_ty = if first == NONE then want else self.type_of(first)
+
             for k in 0..<ts.len()
-                if term_is_lit(ts[k]) then args[k] = self.build(ts[k], b, if op == OpSelect && k == 0 then self.m.bool_type() else self.type_of(first))
+                if term_is_lit(ts[k]) then args[k] = self.build(ts[k], b, if op == OpSelect && k == 0 then self.m.bool_type() else lit_ty)
 
                 types.push(self.type_of(args[k]))
 
@@ -535,8 +556,11 @@ struct Session
 
         widths.push(self.bits(self.type_of(id)))
 
+        // A rule that takes pointers proves them as integers of their width (D698).
         for v in 0..<r.vars
-            widths.push(self.bits(self.type_of(b[usize(v)])))
+            val t = self.type_of(b[usize(v)])
+
+            widths.push(if r.ptrs then self.width(t) else self.bits(t))
 
         for s in 0..<r.tos
             widths.push(self.bits(TypeId(b[usize(SLOT_TO + s)])))
@@ -556,6 +580,25 @@ struct Session
                     x.is_some() && !x.unwrap().poison && x.unwrap().bits == 1 && x.unwrap().w[0] == 1
                 CNarrower(x, y) -> self.bits(self.slot_type(x, b)) < self.bits(self.slot_type(y, b))
                 CSame(x, y) -> self.slot_type(x, b) == self.slot_type(y, b)
+                // Facts are read, never worked out here (D693).
+                CZero(k, m) ->
+                    val x = b[usize(k)]
+                    val mask = self.ival(self.build(m, b, self.type_of(x)))
+
+                    mask.is_some() && !mask.unwrap().poison && self.x.bits[usize(x)].zero & mask.unwrap().w[0] == mask.unwrap().w[0]
+                CDisjoint(k, j) ->
+                    val x = b[usize(k)]
+                    val y = b[usize(j)]
+                    val all = umax_of(fact_width(self, self.type_of(x)))
+
+                    self.type_of(x) == self.type_of(y) && all != 0 && (self.x.bits[usize(x)].zero | self.x.bits[usize(y)].zero) & all == all
+                CHolds(cc, a, t) ->
+                    val x = self.build(a, b, self.root_ty)
+                    val y = self.build(t, b, self.type_of(x))
+
+                    self.type_of(x) == self.type_of(y) && facts_say(self, cc, x, y)
+                CSound(k) -> self.x.sound[usize(b[usize(k)])]
+                CVaries(k) -> self.const_in(b[usize(k)]) == NONE
 
             if !ok then return NONE
 
@@ -596,20 +639,99 @@ struct Session
                         self.loc = x.loc
                         self.depth = 0
                         self.of[x.result(0).ix()] = self.node(x.op, args, self.f.type_of(x.result(0)))
-                    else if !self.redundant(i, n, u32(k), ver)
-                        for j in 0..<x.args_len
-                            self.use(self.gval(self.f.arg(i, j)), n, address_bytes(self.m, self.f, i, j))
+                    else
+                        if !self.settled_pinned(i, n, u32(k)) && !self.redundant(i, n, u32(k), ver)
+                            for j in 0..<x.args_len
+                                self.use(self.operand(i, j, n, u32(k)), n, address_bytes(self.m, self.f, i, j))
 
-                        for s in 0..<x.succ_len
-                            for v in self.f.succ_args(self.f.succ(i, s))
-                                self.use(self.gval(v), n, 0)
+                            for s in 0..<x.succ_len
+                                for v in self.f.succ_args(self.f.succ(i, s))
+                                    self.use(self.gval(v), n, 0)
 
-                        note_branch(self, i, n)
+                            note_branch(self, i, n)
 
-                        ver = self.after(i, n, ver)
+                            ver = self.after(i, n, ver)
+
+                        note_access(self, i, n, u32(k))
 
             self.mem.ver_out[usize(n)] = ver
     end build_graph
+
+    // Whether pinned operation `i`, operation `k` of flow node `n`, is settled by facts where it stands,
+    // and so is not written there (D694): a `trap`-mode operation that cannot trap there becomes the
+    // pure `poison`-mode node, which gives the same value wherever the first does not trap; a `freeze`
+    // of a value that is never poison is that value; an `assume` is read.
+    private settled_pinned(*self, i: InstId, n: u32, k: u32) -> bool
+        val x = self.f.inst_at(i)
+
+        // An `assume` makes its condition known from the next operation on, in all it dominates, and
+        // is read, not written: its condition is never computed for it (D696).
+        if x.op == OpAssume
+            know(self, self.gval(self.f.arg(i, 0)), n, k + 1, true)
+            self.dropped[i.ix()] = true
+            return true
+
+        if x.nresults != 1 then return false
+
+        if x.op == OpFreeze
+            val v = self.gval(self.f.arg(i, 0))
+
+            if !self.x.sound[usize(v)] then return false
+
+            self.of[x.result(0).ix()] = v
+            self.dropped[i.ix()] = true
+            self.x.unfrozen += 1
+            return true
+
+        val op = poison_mode(x.op)
+
+        if op == x.op || self.m.inst_effects(self.f, i) != EFF_TRAPS then return false
+
+        var args: Buf[u32] = buf()
+
+        for v in self.f.args(i)
+            args.push(self.gval(v))
+
+        if !cannot_trap(self, x.op, args, n, k) then return false
+
+        self.loc = x.loc
+        self.depth = 0
+        self.of[x.result(0).ix()] = self.node(op, args, self.f.type_of(x.result(0)))
+        self.dropped[i.ix()] = true
+        self.x.untrapped += 1
+        true
+    end settled_pinned
+
+    // The graph value skeleton operation `i`, operation `k` of flow node `n`, reads as its operand `j`:
+    // an `i1` condition known where the operation stands is that constant (D697). A use is placed where
+    // its operation is, so what holds there holds of it, though the condition's node is everywhere.
+    private operand(*self, i: InstId, j: u32, n: u32, k: u32) -> u32
+        val g = self.gval(self.f.arg(i, j))
+
+        if self.type_of(g) != self.m.bool_type() || self.const_in(g) != NONE then return g
+
+        val known = condition_at(self, g, n, k)
+
+        if known == NONE then return g
+
+        val c = self.const_int(self.m.bool_type(), i64(known))
+
+        self.x.settled_args.put((u64(i.ix()) << 16) | u64(j), c)
+        self.x.settled_uses += 1
+        c
+
+    // The operands of skeleton operation `i` in the function being written.
+    private operands(*self, i: InstId) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+
+        for j in 0..<self.f.inst_at(i).args_len
+            val c = self.x.settled_args.get((u64(i.ix()) << 16) | u64(j)) match
+                Some(v) -> v
+                None -> NONE
+
+            out.push(if c != NONE then self.emit(c) else self.value(self.f.arg(i, j)))
+
+        out
 
     // The skeleton uses `v` in flow node `n`: as the address of a load or a store of `bytes` bytes, or
     // with `bytes` 0 as anything else.
@@ -999,14 +1121,6 @@ struct Session
 
     value(*self, v: ValueId) -> ValueId = self.emit(self.res[usize(self.gval(v))])
 
-    private values(*self, vs: []const ValueId) -> Buf[ValueId]
-        var out: Buf[ValueId] = buf()
-
-        for v in vs
-            out.push(self.value(v))
-
-        out
-
     // The skeleton's value `v` is `to` in the function being written.
     private bind_leaf(*self, v: ValueId, to: ValueId)
         val name = self.f.value_at(v).name
@@ -1081,7 +1195,7 @@ struct Session
         val x = self.f.inst_at(i)
         val args = x.op match
             OpContinue(r) -> carried_args(self, self.f.region_at(r).entry(), self.f.args(i))
-            _ -> self.values(self.f.args(i))
+            _ -> self.operands(i)
         var succs: Buf[(BlockId, []const ValueId)] = buf()
         var keep: Buf[Buf[ValueId]] = buf()
         var ts: Buf[TypeId] = buf()
@@ -1106,7 +1220,7 @@ struct Session
         val x = self.f.inst_at(i)
         val after = self.node_at + 1
         val at = self.at
-        val args = if x.op == OpLoop then carried_args(self, self.f.region_at(x.region(0)).entry(), self.f.args(i)) else self.values(self.f.args(i))
+        val args = if x.op == OpLoop then carried_args(self, self.f.region_at(x.region(0)).entry(), self.f.args(i)) else self.operands(i)
         var ts: Buf[TypeId] = buf()
 
         for k in 0..<x.nresults
@@ -1168,7 +1282,7 @@ struct Session
     end elaborate
 
     // What rule `k` is called; the loop phase's two unions are by no rule of the table.
-    rule_name(self, k: u32) -> string = if k == RULE_REC then "recurrence" else if k == RULE_EXIT then "exit" else self.rules[usize(k)].name
+    rule_name(self, k: u32) -> string = if k == RULE_REC then "recurrence" else if k == RULE_EXIT then "exit" else if k == RULE_KNOWN then "known" else self.rules[usize(k)].name
 
     // The graph as text, a line a value: `g3 = add.wrap g0 g1`, `g5 = union g3 g4 by <rule>`.
     text(self) -> string
@@ -1220,6 +1334,11 @@ struct Session
                     val why = loop_union_error(self, u32(v))
 
                     if why != "" then return s"g${v}: ${why}"
+                else if x.c == RULE_KNOWN
+                    val r = self.x.ranges[usize(x.a)]
+                    val c = self.ival(x.b)
+
+                    if c.is_none() || c.unwrap().poison || !r.known || r.ulo != r.uhi || c.unwrap().w[0] != r.ulo then return s"g${v}: g${x.b} is not the one number the facts of g${x.a} allow"
                 else if self.apply(usize(x.c), root) != x.b then return s"g${v}: rule '${self.rules[usize(x.c)].name}' does not make g${x.b} of g${root}"
 
         memory_audit(self)
@@ -1280,7 +1399,7 @@ struct Session
     // it goes round as many times as the sample says, so a parameter the loop phase added is held to
     // the node it stands for on that arrival (D405). The first union whose refinement is poison or
     // another value where the original is a value, or "".
-    consistent(self, samples: u32) -> string
+    consistent(*self, samples: u32) -> string
         val pw = self.m.ptr_bits
 
         for k in 0..<samples
@@ -1296,7 +1415,7 @@ struct Session
                 if x.kind == K_LEAF
                     if n != 0
                         ok = true
-                        value = self.sample(v, k, n)
+                        value = fitted_sample(self, u32(v), self.sample(v, k, n), n)
 
                     for (leaf, op, by) in self.x.steps
                         if usize(leaf) == v

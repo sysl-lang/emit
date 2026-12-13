@@ -1,6 +1,7 @@
 module sh.sysl.emit.opt
 
 import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
 import sh.sysl.emit.ir.*
 import sh.sysl.emit.interp.{op_name}
 
@@ -30,6 +31,8 @@ import sh.sysl.emit.interp.{op_name}
 // The unions the loop phase makes are by no rule of the table.
 val RULE_REC: u32 = 0xfffffffe
 val RULE_EXIT: u32 = 0xfffffffd
+// A union of a value with the one number its facts allow (`facts.sysl`, D695).
+val RULE_KNOWN: u32 = 0xfffffffc
 
 // The most recurrences of one loop the choice looks at, and the most parameters it adds to one loop.
 val CHOICE_CANDIDATES: usize = 24
@@ -64,45 +67,6 @@ signed_of(u: u64, bits: u32) -> i64 = if u <= u64(smax_of(bits)) then i64(u) els
 
 // Everything a type of `bits` bits holds; nothing is known of a type that is no integer of 1 to 64 bits.
 full_range(bits: u32) -> Range = if bits == 0 || bits > 64 then Range(false, 0, 0, 0, 0) else Range(true, 0, umax_of(bits), smin_of(bits), smax_of(bits))
-
-private point(u: u64, bits: u32) -> Range = Range(true, u, u, signed_of(u, bits), signed_of(u, bits))
-
-// What both `a` and `b` say.
-private both_ranges(a: Range, b: Range) -> Range
-    if !a.known then return b
-
-    if !b.known then return a
-
-    Range(true, if a.ulo > b.ulo then a.ulo else b.ulo, if a.uhi < b.uhi then a.uhi else b.uhi, if a.slo > b.slo then a.slo else b.slo,
-        if a.shi < b.shi then a.shi else b.shi)
-
-// The range of value `v`, about to be made in `s`.
-range_of(s: *Session, v: GVal) -> Range
-    val bits = s.bits(v.ty)
-
-    if v.kind == K_CONST
-        return s.m.const_at(ConstId(v.a)) match
-            CInt(_, w) -> if bits == 0 || bits > 64 then full_range(bits) else point(w[0], bits)
-            _ -> full_range(bits)
-
-    if v.kind == K_UNION then return both_ranges(s.x.ranges[usize(v.a)], s.x.ranges[usize(v.b)])
-
-    if v.kind == K_NODE
-        v.op match
-            OpExt(signed, _) ->
-                val r = s.x.ranges[usize(v.a)]
-
-                if !r.known || bits > 64 then return full_range(bits)
-
-                if !signed then return Range(true, r.ulo, r.uhi, i64(r.ulo), i64(r.uhi))
-
-                if r.slo >= 0 then return Range(true, u64(r.slo), u64(r.shi), r.slo, r.shi)
-
-                return Range(true, 0, umax_of(bits), r.slo, r.shi)
-            _ -> ()
-
-    full_range(bits)
-end range_of
 
 // The first flow node where value `v`, about to be made in `s`, can be computed: where the last of
 // the leaves it reads is defined.
@@ -205,6 +169,23 @@ struct Phase
     moved: Buf[Moved]
     // How each parameter with a recurrence goes round: its leaf, the operation, and its second operand.
     steps: Buf[(u32, Op, u32)]
+    // By graph value, made with the value (`facts.sysl`): known bits, and whether it is never poison.
+    bits: Buf[Bits]
+    sound: Buf[bool]
+    // By entry of `known`, the operation of its flow node from which it holds: 0 for a branch's, which
+    // holds from the node's start; one past an `assume` for the `assume`'s (D696).
+    known_from: Buf[u32]
+    // Each address a load or a store goes through, so is not null after it: the value, the flow
+    // node, and the operation of the node from which that holds (D697).
+    accessed: Buf[(u32, u32, u32)]
+    // How many `trap`-mode operations became `poison`-mode nodes, how many `freeze`s of a value never
+    // poison were dropped, and how many uses of the skeleton read a condition known where they stand.
+    untrapped: u32
+    unfrozen: u32
+    settled_uses: u32
+    // By skeleton operation and operand, as `operation << 16 | operand`: the constant a condition known
+    // where the operation stands reads as (D697).
+    settled_args: Map[u64, u32]
 
     rec(self, v: u32) -> u32 = if usize(v) < self.rec_of.len() then self.rec_of[usize(v)] else NONE
 
@@ -214,7 +195,7 @@ struct Phase
 end Phase
 
 phase(costs: Costs) -> &Phase
-    val p: &Phase = Phase(costs, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf())
+    val p: &Phase = Phase(costs, buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), 0, 0, 0, map())
 
     p
 
@@ -245,19 +226,37 @@ note_branch(s: *Session, i: InstId, n: u32)
 
     val c = s.gval(s.f.arg(i, 0))
 
-    if yes != no && s.flow.preds[usize(yes)].len() == 1 then s.x.known.push((c, yes, true))
+    if yes != no && s.flow.preds[usize(yes)].len() == 1 then know(s, c, yes, 0, true)
 
-    if yes != no && s.flow.preds[usize(no)].len() == 1 then s.x.known.push((c, no, false))
+    if yes != no && s.flow.preds[usize(no)].len() == 1 then know(s, c, no, 0, false)
 end note_branch
 
-// What condition `c` is known to be in flow node `at`: 1, 0, or `NONE`.
-truth(s: *Session, c: u32, at: u32) -> u32
+// Condition `c` is `what` in flow node `since` from its operation `from` on, and in everything that
+// node dominates.
+know(s: *Session, c: u32, since: u32, from: u32, what: bool)
+    s.x.known.push((c, since, what))
+    s.x.known_from.push(from)
+
+// Whether entry `k` of the known conditions holds at operation `pos` of flow node `at`; `pos` 0 asks at
+// the node's start.
+known_here(s: *Session, k: usize, at: u32, pos: u32) -> bool
+    val (_, since, _) = s.x.known[k]
+
+    s.dom.dominates(since, at) && (since != at || s.x.known_from[k] <= pos)
+
+// What condition `c` is known to be from the start of flow node `at`: 1, 0, or `NONE`.
+truth(s: *Session, c: u32, at: u32) -> u32 = truth_at(s, c, at, 0)
+
+// What condition `c` is known to be at operation `pos` of flow node `at`.
+truth_at(s: *Session, c: u32, at: u32, pos: u32) -> u32
     val k = s.ival(c)
 
     if k.is_some() then return if k.unwrap().poison then NONE else u32(k.unwrap().w[0] & 1)
 
-    for (v, since, what) in s.x.known
-        if v == c && s.dom.dominates(since, at) then return if what then 1 else 0
+    for j in 0..<s.x.known.len()
+        val (v, _, what) = s.x.known[j]
+
+        if v == c && known_here(s, j, at, pos) then return if what then 1 else 0
 
     NONE
 
@@ -287,8 +286,9 @@ swapped_cc(cc: Cc) -> Cc = cc match
     CcUgt -> CcUlt
     CcUge -> CcUle
 
-// Whether the comparison `cc` of `x` with `y`, as the graph holds it, is known to be `want` in `at`.
-private known_cmp(s: *Session, cc: Cc, x: u32, y: u32, at: u32, want: bool) -> bool
+// Whether the comparison `cc` of `x` with `y`, as the graph holds it, is known to be `want` at
+// operation `pos` of `at`.
+private known_cmp(s: *Session, cc: Cc, x: u32, y: u32, at: u32, pos: u32, want: bool) -> bool
     if s.vals[usize(x)].kind == K_CONST && s.vals[usize(y)].kind == K_CONST
         var cs: Buf[ConstId] = buf()
 
@@ -303,10 +303,10 @@ private known_cmp(s: *Session, cc: Cc, x: u32, y: u32, at: u32, want: bool) -> b
 
     val v = s.made(OpCmp(cc), x, y)
 
-    v != NONE && truth(s, v, at) == (if want then 1 else 0)
+    v != NONE && truth_at(s, v, at, pos) == (if want then 1 else 0)
 
 // Whether the two ranges alone say `cc` of `x` with `y`.
-private ranges_say(s: *Session, cc: Cc, x: u32, y: u32) -> bool
+ranges_say(s: *Session, cc: Cc, x: u32, y: u32) -> bool
     val a = s.x.ranges[usize(x)]
     val b = s.x.ranges[usize(y)]
 
@@ -324,12 +324,16 @@ private ranges_say(s: *Session, cc: Cc, x: u32, y: u32) -> bool
         CcUgt -> a.ulo > b.uhi
         CcUge -> a.ulo >= b.uhi
 
-// Whether `x` `cc` `y` is known in flow node `at`, wherever neither is poison: by a branch on that
-// comparison, on its inverse, or on either with the operands the other way round; by folding; or by
-// the ranges of the two.
-holds(s: *Session, cc: Cc, x: u32, y: u32, at: u32) -> bool =
-    known_cmp(s, cc, x, y, at, true) || known_cmp(s, inverse_cc(cc), x, y, at, false) || known_cmp(s, swapped_cc(cc), y, x, at, true) ||
-        known_cmp(s, inverse_cc(swapped_cc(cc)), y, x, at, false) || ranges_say(s, cc, x, y)
+// Whether `x` `cc` `y` is known from the start of flow node `at`, wherever neither is poison: by a
+// branch on that comparison, on its inverse, or on either with the operands the other way round; by
+// folding; or by the facts of the two.
+holds(s: *Session, cc: Cc, x: u32, y: u32, at: u32) -> bool = holds_at(s, cc, x, y, at, 0)
+
+// Whether `x` `cc` `y` is known at operation `pos` of flow node `at`: what `holds` asks, and for a
+// pointer and `null`, by an access through the pointer that comes before (D697).
+holds_at(s: *Session, cc: Cc, x: u32, y: u32, at: u32, pos: u32) -> bool =
+    known_cmp(s, cc, x, y, at, pos, true) || known_cmp(s, inverse_cc(cc), x, y, at, pos, false) || known_cmp(s, swapped_cc(cc), y, x, at, pos, true) ||
+        known_cmp(s, inverse_cc(swapped_cc(cc)), y, x, at, pos, false) || facts_say(s, cc, x, y) || accessed_say(s, cc, x, y, at, pos)
 
 // -- loops and recurrences ---------------------------------------------------------------------------
 
@@ -511,8 +515,10 @@ private bounded(s: *Session, g: u32, next: u32, a: u32, b: i64, signed: bool, at
 
     if bits == 0 || bits > 64 || b == 0 then return false
 
-    for (c, since, what) in s.x.known
-        if s.dom.dominates(since, at)
+    for j in 0..<s.x.known.len()
+        val (c, _, what) = s.x.known[j]
+
+        if known_here(s, j, at, 0)
             val y = s.vals[usize(root_of(s, c))]
             val cmp = y.op match
                 OpCmp(cc) -> Some(cc)
@@ -1422,8 +1428,10 @@ exits_text(s: *Session) -> string
 truths_text(s: *Session) -> string
     var out = ""
 
-    for (c, since, what) in s.x.known
-        val line = s"${shown(s, c)} is ${if what then 1 else 0} from ${node_name(s.f, s.flow, since)}"
+    for j in 0..<s.x.known.len()
+        val (c, since, what) = s.x.known[j]
+        val from = s.x.known_from[j]
+        val line = s"${shown(s, c)} is ${if what then 1 else 0} from ${node_name(s.f, s.flow, since)}${if from == 0 then "" else s" after operation ${from - 1}"}"
 
         out = if out == "" then line else out + "\n" + line
 
