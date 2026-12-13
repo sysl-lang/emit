@@ -194,6 +194,11 @@ explored here. They are explored by a **separate tool**, later, reusing the inte
 function: stateless model checking of RC11 (the IR's model) in the GenMC style. The AArch64 atomic
 mapping is checked on its own against the published RC11-to-Armv8 mappings with `herd7` litmus tests.
 
+A `thread_local` global is, today, one allocation like any global: the interpreter runs one thread, and
+that thread's copy is the global, so a single-threaded program using thread-locals runs as it does on
+the machine. When threads arrive, each needs its own copy made from the initialiser.
+**Decided (Claude, 2026-12-13, D613).**
+
 ## Calls out of the module
 
 A `decl` without a body is looked up among the **host functions**, written in sysl inside the

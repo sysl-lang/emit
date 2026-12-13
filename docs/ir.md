@@ -843,9 +843,13 @@ global @zero : %pair = {}, align 8
 - **Linkage**: `export`, `internal` (the default), `weak`, `common`; imports are `decl`s, and an
   imported global is `global @errno_val : i32, extern`.
 - **`thread_local`** on a global gives each thread its own copy (C's `_Thread_local`). Its address,
-  `@name`, is the current thread's copy, so it is not a constant: it may appear only as an operand of
-  an operation, never in a global's initialiser or a constant expression. The target decides how it
-  is reached (on Darwin, a call through the variable's descriptor).
+  `@name`, is the current thread's copy, so it is not a link-time constant: it may appear as an operand
+  of an operation, alone or as `ptr.add(@name, k)`, and never in a global's initialiser or pieces,
+  which the verifier refuses. Within code it is a constant: a function runs on one thread, and a call
+  on its caller's, so every evaluation one activation makes is the same address, and every pass may
+  treat it as any global's. A `thread_local` global is never `common`. The target decides how it is
+  reached (on Darwin, a call through the variable's descriptor). **Decided (Claude, 2026-12-13, D610,
+  D611, D612).**
 - **Function attributes**: `effects(…)` (its effect set; omitted means every effect), `noreturn`,
   `allocates` (a returned pointer is a fresh allocation), `inline.always`, `inline.never`, `cold`,
   `denormals(preserve | flush)`. Two more arrive with their features: `personality @p` with

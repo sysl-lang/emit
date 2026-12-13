@@ -5798,3 +5798,86 @@ instruction natively too; worth doing for speed later, but it changes code gener
 item's benchmark holds still, and the host function is needed for a program that takes `fma`'s address.
 **Why:** the reference interpreter must run what the machine runs (D191); one host entry per function
 the corpus reaches is the existing pattern.
+
+## D610. A thread-local's address is an operand, at an offset too, and never an initialiser
+*2026-12-13 · `ir.md § Functions, globals and attributes` · Decided (Claude, 2026-12-13, D610)*
+
+**Question:** `ir.md` let `@x` of a `thread_local` global appear "only as an operand of an operation,
+never in a global's initialiser or a constant expression". Is `ptr.add(@x, k)` as an operand a constant
+expression it forbids, and who checks the rule?
+**Decision:** `@x` and `ptr.add(@x, k)` are both operands, meaning the running thread's copy (plus `k`);
+the verifier refuses either in a global's initialiser or piece, naming both globals (`` `@p`: the
+initialiser holds the address of the thread-local `@t`, which is no constant ``). The attribute is
+written `thread_local` among a global's others, in any order, and printed after `constant`.
+**Alternatives:** *Refuse `ptr.add(@x, k)` as an operand*: the optimiser folds `ptr.add @x, k` into
+that form, so every folding rule would need a thread-local exception, and the back end adds `k` to the
+thread's address either way. *An explicit `tls.addr @x` operation* (LLVM 17's `llvm.threadlocal.address`):
+it exists in LLVM because a coroutine may resume on another thread, so the address must be recomputed
+after a suspension; EMIT has no suspension, so the operation would carry nothing the constant does not.
+**Why:** one rule, at one place (the initialiser), where the address really is not a constant; in code
+the address is constant for the run of one function (D612).
+**Revisit when:** a suspension point (coroutines, fibers that migrate) arrives: then the address must
+be an operation whose result is not reused across one.
+
+## D611. A thread-local is never `common`; a tentative one is a zero definition
+*2026-12-13 · `ir.md § Functions, globals and attributes`, `c17.md § 3.3` · Decided (Claude, 2026-12-13, D611)*
+
+**Question:** C17 allows `_Thread_local int x;` at file scope as a tentative definition. Is it common?
+**Decision:** no. cmit makes every tentative definition an ordinary zero definition already, and the
+verifier refuses a `thread_local` global with `common` linkage (`` `@t`: a thread-local global cannot
+be `common` ``).
+**Alternatives:** *Common thread-locals*: Mach-O has no thread-local common symbol, and clang (which
+defaults to `-fno-common`) emits `_Thread_local int x;` as a definition in `__thread_bss` (checked with
+`clang -c` and `nm -m`).
+**Why:** what clang does, what the object formats can say, and two definitions of one thread-local in
+two units are then the duplicate-symbol error they should be.
+
+## D612. Inside the code a thread-local's address is a constant
+*2026-12-13 · `ir.md § Functions, globals and attributes`, `opt/` · Decided (Claude, 2026-12-13, D612)*
+
+**Question:** may the optimiser treat `@x` of a thread-local as it treats any global's address —
+fold, compare, hoist, propagate it into a callee through inlining?
+**Decision:** yes, everywhere in code. A function runs on one thread from entry to return, and a call
+runs on its caller's thread, so every evaluation of `@x` that one activation (and everything it calls)
+makes is the same address. The thread changes only across a thread boundary, which is no IR operation:
+`pthread_create` takes a function's address and runs it elsewhere, and that function computes its own
+`@x`. Memory analysis needs nothing either: a thread-local whose address does not escape is reachable
+by no other thread at all, which is stronger than for an ordinary global.
+**Alternatives:** *Treat it as unknown per evaluation*: forbids hoisting it out of a loop, the one
+optimisation that matters for it (D616), and buys nothing in a model with no suspension.
+**Why:** sound in EMIT's model, and it makes the address an ordinary value for every pass, which is the
+point of not giving it its own operation (D610).
+**Revisit when:** coroutines (D610's revisit).
+
+## D613. The interpreter runs one thread, so a thread-local is one object
+*2026-12-13 · `interpreter.md § Memory` · Decided (Claude, 2026-12-13, D613)*
+
+**Question:** what does the reference interpreter do with a thread-local?
+**Decision:** it lays it out and initialises it as any global: the interpreter runs one thread, and a
+program's one thread sees one copy. Its address is the same from every function; an imported one has an
+address and no bytes, and a constant one is read-only, as for any global.
+**Alternatives:** *A copy per simulated thread*: the interpreter has no threads to give copies to.
+**Why:** a single-threaded program that uses thread-locals must run identically in the interpreter and
+on the machine (D191), and it does when the one thread's copy is the global.
+**Revisit when:** the interpreter hosts `pthread_create` (each thread then needs its own copy, made
+fresh from the initialiser).
+
+## D614. `_Thread_local`'s refusals speak as clang does; the rest as cmit already did
+*2026-12-13 · `c17.md` row 7 · Decided (Claude, 2026-12-13, D614)*
+
+**Question:** what does cmit say of each misuse of `_Thread_local`?
+**Decision:** clang's words where clang has them: `cannot combine with previous 'X' declaration
+specifier` beside `typedef`, `auto` or `register` (at the later word); `'_Thread_local' is only allowed
+on variable declarations` on a function and on a parameter; `'_Thread_local' variables must have
+global storage` in a block without `static` or `extern`; `thread-local declaration of 'x' follows
+non-thread-local declaration` and its converse; `invalid storage class specifier in function declarator`
+in an old-style declaration list; `'_Thread_local' ignored on this declaration` on one with no
+declarator. Where cmit already has its own words for every storage class they stand: a second
+`_Thread_local` is an error (`'_Thread_local' after '_Thread_local': a declaration has at most one storage
+class`, where clang only warns, but C17 §6.7.1p2 allows one storage class besides the `static` or `extern`
+beside it); in a member declaration, `'_Thread_local' cannot appear in a member declaration`; and `&x` of
+a thread-local in a static initializer is the existing `the initializer of an object with static storage
+must be a constant` (clang: `initializer element is not a compile-time constant`), since a thread-local's
+address is no address constant (§6.6p9).
+**Why:** the brief's rule (clang's words where it has them) without making one storage class speak
+differently from the others where cmit has its own.
