@@ -219,6 +219,10 @@ or with legalisation's, each `i128` two `i64` limbs least significant first, `(i
 minimum and −1, is undefined behaviour (item 7, `@__udivti3's divisor is zero`, `@__divti3
 overflows: MIN / -1`), since compiler-rt leaves both undefined.
 
+**Provided (D600):** the C library's `fmod`/`fmodf`, `sqrt`/`sqrtf`, `fabs`/`fabsf` and `fma`/`fmaf`,
+each the IR's operation (`frem`, `fsqrt`, `fabs`, `fma`) in `dyn observe`: it rounds in the mode in
+force and raises its flags there, as libSystem's do (Annex F). `fma` rounds once.
+
 The `__atomic_*` ABI is among the host functions (`ir.md § Atomics`, D71). That covers the generic
 functions (`__atomic_load(n, p, ret, order)`, `__atomic_store`, `__atomic_exchange`,
 `__atomic_compare_exchange`) and the sized ones that a wide atomic lowers to. Each call is one

@@ -5566,3 +5566,34 @@ does not define the macro on Darwin. Bitty8's soft-float target does not define 
 predicates); `==`, `!=`, a truth test, `isless` and its kin are quiet; the classification macros
 (`isnan`, `fpclassify`) ignore the flags, raising nothing even for a signalling NaN (IEEE 754 §5.7.2).
 **Why:** what F.3 and IEEE 754 say, and what clang's strict mode does on every case the tests hold.
+
+## D559. A standard pragma's diagnostics stand where clang's do
+*2026-12-13 · `cmit.md` § Floating point · Decided (Claude, 2026-12-13, D559). Refines D550.*
+
+**Question:** D550 took clang's words for a misplaced or malformed standard pragma; at which column
+does each diagnostic stand?
+**Decision:** clang's, measured with `clang -fsyntax-only` on this machine. A misplaced `#pragma STDC`
+is refused at the pragma's name (`#pragma STDC FENV_ACCESS ON` at `FENV_ACCESS`), however the
+directive is spaced; an unknown name is warned of at the name, a bad switch at the switch, a word after
+the switch at that word, and a missing name or switch just past the last word. A `_Pragma` operator's
+every diagnostic stands at the operator, as clang's first line does (clang adds a note into its scratch
+buffer, which cmit has no counterpart of). The words stay D550's, `'#pragma STDC FP_CONTRACT'` among
+them where clang says `'#pragma fp_contract'`.
+**Alternatives:** *Every diagnostic at `STDC`* — what was built first: one place for all, but a reader
+of a long directive is pointed at the wrong word, and the column differs from the tool beside it.
+**Why:** a diagnostic points at what is wrong; clang already chose those places, and agreeing with it
+costs a span per word.
+
+## D600. The C library's floating functions the interpreter hosts include `fma`
+*2026-12-13 · `interpreter.md` § Calls out of the module · Decided (Claude, 2026-12-13, D600)*
+
+**Question:** cmit's `<math.h>` declares `fma` and `fmaf`, which a program reaching the environment
+calls (C17 §7.12.13, Annex F.10.10.1) and which the interpreter did not host, so such a program ran
+natively but not in the reference. Lower `fma` to the IR's `fma` in the front end, or host it?
+**Decision:** host it, as `fmod`, `sqrt` and `fabs` are: `fma`/`fmaf` are the IR's `fma` in `dyn
+observe`, rounding once in the mode in force and raising there, which is what libSystem's do.
+**Alternatives:** *A builtin in the header* (`#define fma __builtin_fma`) — would make the call an
+instruction natively too; worth doing for speed later, but it changes code generation, which this
+item's benchmark holds still, and the host function is needed for a program that takes `fma`'s address.
+**Why:** the reference interpreter must run what the machine runs (D191); one host entry per function
+the corpus reaches is the existing pattern.

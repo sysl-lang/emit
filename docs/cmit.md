@@ -394,7 +394,12 @@ written a part at a time.
   libSystem's are built with contraction, and fuse `a*c + b*d`, so a quotient there can differ from
   cmit's in its last bit — `(1e300 + 1e300i) / (1e300 + 1e300i)` is exactly `1 + 0i` here and
   `1 - 1.2e-17i` from libSystem. cmit's value is compiler-rt's source built without contraction,
-  which is what the tests hold it to.
+  which is what the tests hold it to. **Known limit:** the functions are compiled with
+  `FENV_ACCESS` off whatever the unit says, so their operations are `rne ignore` (D545): run while a
+  directed mode is in force, the interpreter rounds them to nearest and the machine by `FPCR`, so a
+  complex `*` or `/` there may differ between the two in its last bits and in the flags it leaves —
+  the case §7.6.1p2 makes undefined for code translated with the pragma off, as compiler-rt's
+  `__muldc3` is. A test pins it (`fenv_the_complex_runtime_is_compiled_with_the_pragma_off`).
 - **`#pragma STDC CX_LIMITED_RANGE ON`** is read and dropped: it permits the plain formulas
   (§7.3.4) and cmit does not take the permission.
 - **Refused**, each a constraint of the standard: `<` `<=` `>` `>=` with a complex or imaginary
