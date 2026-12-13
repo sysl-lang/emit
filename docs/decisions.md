@@ -5872,7 +5872,10 @@ count); `thrd_equal` answers `pthread_equal`'s 1 or 0.
 `EAGAIN` is "the system lacked the resources", which is what `thrd_nomem` reports, as musl has it.
 *Letting `thrd_busy` or `thrd_nomem` escape from a function not listed for them* — §7.26 says which
 answers each function has; a caller's `switch` should not meet an answer the standard rules out.
-**Why:** exact, per paragraph, and the run tests hold every reachable answer.
+**Why:** exact, per paragraph, and the run tests hold every answer. The failures libSystem will not
+produce on demand are injected: a clang-built unit defines each function the header calls, the
+static linker binds cmit's references to those before libSystem's, and each answers the code a test
+sets or forwards through `dlsym(RTLD_NEXT, …)` (`tests_threads_native.sysl` § failures, injected).
 
 ## D643. `mtx_timedlock` is a `trylock` that naps until the deadline
 *2026-12-13 · `cmit.md` § Headers · Decided (Claude, 2026-12-13, D643)*
