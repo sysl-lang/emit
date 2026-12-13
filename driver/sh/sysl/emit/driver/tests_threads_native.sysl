@@ -733,6 +733,311 @@ threads_thread_local_objects_are_per_thread()
 
     assert_eq(threaded(src), "exit 0\n21 5\n")
 
+// -- failures, injected ----------------------------------------------------------------------------
+
+// A clang-built unit that defines every libSystem function `<threads.h>` calls. The static linker
+// binds cmit's references to the executable's own definitions before libSystem's, so each one counts
+// its calls, keeps its arguments, and answers the code the test puts in its `inj_` variable, or else
+// forwards to libSystem's through `dlsym(RTLD_NEXT, …)`. That makes every error path reachable on
+// demand: the answers D642 maps, `malloc` failing in `thrd_create`, and the calls with no answer.
+private val INJECT_C = raw"""
+    #include <dlfcn.h>
+    #include <stddef.h>
+    #define REAL(name, type) ((type)dlsym(RTLD_NEXT, #name))
+    #define WRAP1(name) \
+        int inj_##name, n_##name; \
+        void *a_##name; \
+        int name(void *a) { \
+            n_##name++; \
+            a_##name = a; \
+            if (inj_##name) return inj_##name; \
+            return REAL(name, int (*)(void *))(a); \
+        }
+    #define WRAP2(name, T2) \
+        int inj_##name, n_##name; \
+        void *a_##name; \
+        T2 b_##name; \
+        int name(void *a, T2 b) { \
+            n_##name++; \
+            a_##name = a; \
+            b_##name = b; \
+            if (inj_##name) return inj_##name; \
+            return REAL(name, int (*)(void *, T2))(a, b); \
+        }
+    typedef void (*dtor_t)(void *);
+    typedef void **value_t;
+    typedef const void *cptr_t;
+    WRAP1(pthread_cond_broadcast)
+    WRAP1(pthread_cond_destroy)
+    WRAP2(pthread_cond_init, cptr_t)
+    WRAP1(pthread_cond_signal)
+    WRAP2(pthread_cond_wait, void *)
+    WRAP1(pthread_mutex_destroy)
+    WRAP1(pthread_mutexattr_init)
+    WRAP2(pthread_mutexattr_settype, int)
+    WRAP1(pthread_mutexattr_destroy)
+    WRAP2(pthread_mutex_init, cptr_t)
+    WRAP1(pthread_mutex_lock)
+    WRAP1(pthread_mutex_trylock)
+    WRAP1(pthread_mutex_unlock)
+    WRAP1(pthread_detach)
+    WRAP2(pthread_join, value_t)
+    WRAP2(pthread_key_create, dtor_t)
+    WRAP2(pthread_setspecific, cptr_t)
+    int inj_pthread_cond_timedwait, n_pthread_cond_timedwait;
+    int pthread_cond_timedwait(void *c, void *m, const void *ts) {
+        n_pthread_cond_timedwait++;
+        if (inj_pthread_cond_timedwait) return inj_pthread_cond_timedwait;
+        return REAL(pthread_cond_timedwait, int (*)(void *, void *, const void *))(c, m, ts);
+    }
+    int inj_pthread_create, n_pthread_create;
+    int pthread_create(void *t, const void *attr, void *(*f)(void *), void *arg) {
+        n_pthread_create++;
+        if (inj_pthread_create) return inj_pthread_create;
+        return REAL(pthread_create, int (*)(void *, const void *, void *(*)(void *), void *))(t, attr, f, arg);
+    }
+    int n_pthread_key_delete;
+    unsigned long a_pthread_key_delete;
+    int pthread_key_delete(unsigned long k) {
+        n_pthread_key_delete++;
+        a_pthread_key_delete = k;
+        return REAL(pthread_key_delete, int (*)(unsigned long))(k);
+    }
+    int n_sched_yield;
+    int sched_yield(void) {
+        n_sched_yield++;
+        return REAL(sched_yield, int (*)(void))();
+    }
+    int inj_timespec_get, n_timespec_get;
+    int timespec_get(void *ts, int base) {
+        n_timespec_get++;
+        if (inj_timespec_get) return 0;
+        return REAL(timespec_get, int (*)(void *, int))(ts, base);
+    }
+    int inj_malloc, n_malloc, n_free;
+    void *last_malloc, *last_free;
+    void *malloc(size_t n) {
+        n_malloc++;
+        if (inj_malloc) return 0;
+        last_malloc = REAL(malloc, void *(*)(size_t))(n);
+        return last_malloc;
+    }
+    void free(void *p) {
+        n_free++;
+        last_free = p;
+        REAL(free, void (*)(void *))(p);
+    }
+    """
+
+// What every injected program declares of the injection unit.
+private val INJECTED = raw"""
+    #include <threads.h>
+    #include <stdio.h>
+    extern int inj_pthread_create, n_pthread_create, inj_malloc, n_malloc, n_free;
+    extern void *last_malloc, *last_free;
+    extern int inj_pthread_cond_init, n_pthread_cond_init;
+    extern void *a_pthread_cond_init;
+    extern const void *b_pthread_cond_init;
+    extern int inj_pthread_mutexattr_init, n_pthread_mutexattr_init, n_pthread_mutexattr_destroy, n_pthread_mutexattr_settype, b_pthread_mutexattr_settype;
+    extern void *a_pthread_mutexattr_init, *a_pthread_mutexattr_destroy;
+    extern int inj_pthread_mutex_init, n_pthread_mutex_init;
+    extern int inj_pthread_mutex_lock, inj_pthread_mutex_unlock, inj_pthread_mutex_trylock, inj_timespec_get;
+    extern int inj_pthread_cond_signal, inj_pthread_cond_broadcast, inj_pthread_cond_wait, inj_pthread_cond_timedwait;
+    extern int inj_pthread_detach, inj_pthread_join, n_pthread_join, inj_pthread_key_create, inj_pthread_setspecific;
+    extern int n_pthread_mutex_destroy, n_pthread_cond_destroy, n_sched_yield, n_pthread_key_delete;
+    extern void *a_pthread_mutex_destroy, *a_pthread_cond_destroy;
+    extern unsigned long a_pthread_key_delete;
+    """
+
+// `main` (after `INJECTED`) compiled by cmit and linked with the injection unit through the system's
+// linker, and run.
+private injected(main: string) -> string
+    val d = dir_with([("t.c", INJECTED + main), ("inject.c", INJECT_C)])
+    var got = run_tool("clang", ["-arch", "arm64", "-O1", "-w", "-c", d + "/inject.c", "-o", d + "/inject.o"])
+
+    if got == "exit 0\n"
+        val l = cmit_in(d, ["t.c", "inject.o", "-o", "p"])
+
+        got = if l.code == 0 then run_tool(d + "/p", []) else s"link: ${l.err}"
+    else
+        got = s"clang inject.c: ${got}"
+
+    remove_dir_all(d).unwrap()
+    got
+end injected
+
+// `thrd_create` (D642, D644): `pthread_create`'s `EAGAIN` (35) and `ENOMEM` (12) are `thrd_nomem`,
+// any other code (`EINVAL`, `EPERM`) `thrd_error`; each failure frees the start record `malloc` gave,
+// once, leaves `*thr` as it was and never runs the function. A `malloc` that fails is `thrd_nomem`,
+// with `pthread_create` never called and nothing freed. A thread that does start frees the record
+// itself.
+@test
+threads_thrd_create_failures_answer_and_clean_up()
+    val main = raw"""
+        static int ran;
+        static int start(void *a) { ran++; return 7; }
+        int main(void) {
+            static int sentinel;
+            thrd_t t = (thrd_t)&sentinel;
+            int codes[] = { 35, 12, 22, 1 }, r = 0;
+            for (int i = 0; i < 4; i++) {
+                int nc = n_pthread_create, nm = n_malloc, nf = n_free;
+                inj_pthread_create = codes[i];
+                printf("%d ", thrd_create(&t, start, NULL));
+                printf("%d %d %d %d %d\n", n_pthread_create - nc, n_malloc - nm, n_free - nf, last_free == last_malloc, t == (thrd_t)&sentinel);
+            }
+            inj_pthread_create = 0;
+            {
+                int nc = n_pthread_create, nm = n_malloc, nf = n_free;
+                inj_malloc = 1;
+                printf("%d ", thrd_create(&t, start, NULL));
+                inj_malloc = 0;
+                printf("%d %d %d %d\n", n_pthread_create - nc, n_malloc - nm, n_free - nf, t == (thrd_t)&sentinel);
+            }
+            {
+                int nf = n_free;
+                void *record;
+                printf("ran %d ", ran);
+                printf("%d ", thrd_create(&t, start, NULL));
+                record = last_malloc;
+                thrd_join(t, &r);
+                printf("%d %d %d %d\n", r, ran, n_free - nf, last_free == record);
+            }
+            return 0;
+        }
+        """
+
+    assert_eq(injected(main), "exit 0\n3 1 1 1 1 1\n3 1 1 1 1 1\n2 1 1 1 1 1\n2 1 1 1 1 1\n3 0 1 0 1\nran 0 0 7 1 1 1\n")
+
+// `cnd_init` (D642) passes a null attribute and answers `thrd_nomem` for `ENOMEM` and `EAGAIN`,
+// `thrd_error` for anything else. `mtx_init` answers `thrd_error` when the attribute cannot be made
+// (and calls nothing more) or the mutex cannot (destroying the attribute it made, once), `ENOMEM`
+// included, as §7.26.4.2 has no `thrd_nomem`; it sets the type to `PTHREAD_MUTEX_RECURSIVE` (2) only
+// for `mtx_recursive`.
+@test
+threads_init_failures_answer_as_their_paragraphs_allow()
+    val main = raw"""
+        int main(void) {
+            cnd_t c;
+            mtx_t m;
+            int codes[] = { 12, 35, 22 };
+            for (int i = 0; i < 3; i++) {
+                inj_pthread_cond_init = codes[i];
+                printf("%d ", cnd_init(&c));
+            }
+            inj_pthread_cond_init = 0;
+            printf("%d %d %d\n", n_pthread_cond_init, a_pthread_cond_init == (void *)&c, b_pthread_cond_init == NULL);
+            inj_pthread_mutexattr_init = 12;
+            printf("%d %d %d\n", mtx_init(&m, mtx_plain), n_pthread_mutex_init, n_pthread_mutexattr_destroy);
+            inj_pthread_mutexattr_init = 0;
+            for (int i = 0; i < 3; i++) {
+                int nd = n_pthread_mutexattr_destroy;
+                inj_pthread_mutex_init = codes[i];
+                printf("%d %d %d ", mtx_init(&m, mtx_plain), n_pthread_mutexattr_destroy - nd, a_pthread_mutexattr_destroy == a_pthread_mutexattr_init);
+            }
+            inj_pthread_mutex_init = 0;
+            printf("\n%d %d ", mtx_init(&m, mtx_timed), n_pthread_mutexattr_settype);
+            mtx_destroy(&m);
+            printf("%d %d %d\n", mtx_init(&m, mtx_timed | mtx_recursive), n_pthread_mutexattr_settype, b_pthread_mutexattr_settype);
+            mtx_destroy(&m);
+            return 0;
+        }
+        """
+
+    assert_eq(injected(main), "exit 0\n3 3 2 3 1 1\n2 0 0\n2 1 1 2 1 1 2 1 1 \n0 0 0 1 2\n")
+
+// Every other failure is `thrd_error` (D642): of `mtx_lock`, `mtx_unlock`, `mtx_trylock` (for a code
+// other than `EBUSY`), `mtx_timedlock` (a failed try, or a clock `timespec_get` cannot read), the four
+// condition-variable calls (`cnd_timedwait` for a code other than `ETIMEDOUT`, `EINTR` among them),
+// `thrd_detach`, `thrd_join` (leaving `*res` alone), `tss_create` (`EAGAIN` too, which §7.26.6.1 does
+// not name) and `tss_set` (`ENOMEM` too).
+@test
+threads_every_other_failure_is_thrd_error()
+    val main = raw"""
+        static void p(int v) { printf("%d ", v); }
+        int main(void) {
+            mtx_t m;
+            cnd_t c;
+            thrd_t t;
+            tss_t k;
+            int r = 99;
+            struct timespec far = { 4000000000L, 0 };
+            mtx_init(&m, mtx_timed);
+            cnd_init(&c);
+            inj_pthread_mutex_lock = 22;
+            p(mtx_lock(&m));
+            inj_pthread_mutex_lock = 0;
+            inj_pthread_mutex_unlock = 1;
+            p(mtx_unlock(&m));
+            inj_pthread_mutex_unlock = 0;
+            inj_pthread_mutex_trylock = 22;
+            p(mtx_trylock(&m));
+            p(mtx_timedlock(&m, &far));
+            inj_pthread_mutex_trylock = 16;
+            p(mtx_trylock(&m));
+            inj_timespec_get = 1;
+            p(mtx_timedlock(&m, &far));
+            inj_timespec_get = 0;
+            inj_pthread_mutex_trylock = 0;
+            printf("\n");
+            inj_pthread_cond_signal = 22;
+            p(cnd_signal(&c));
+            inj_pthread_cond_broadcast = 22;
+            p(cnd_broadcast(&c));
+            inj_pthread_cond_wait = 22;
+            p(cnd_wait(&c, &m));
+            inj_pthread_cond_timedwait = 22;
+            p(cnd_timedwait(&c, &m, &far));
+            inj_pthread_cond_timedwait = 4;
+            p(cnd_timedwait(&c, &m, &far));
+            inj_pthread_cond_timedwait = 60;
+            p(cnd_timedwait(&c, &m, &far));
+            printf("\n");
+            inj_pthread_detach = 3;
+            p(thrd_detach(thrd_current()));
+            inj_pthread_join = 3;
+            p(thrd_join(thrd_current(), &r));
+            p(r);
+            p(n_pthread_join);
+            inj_pthread_key_create = 35;
+            p(tss_create(&k, NULL));
+            inj_pthread_key_create = 0;
+            tss_create(&k, NULL);
+            inj_pthread_setspecific = 12;
+            p(tss_set(k, &r));
+            printf("\n");
+            return 0;
+        }
+        """
+
+    assert_eq(injected(main), "exit 0\n2 2 2 2 1 2 \n2 2 2 2 2 4 \n2 2 99 1 2 2 \n")
+
+// The calls with no answer reach libSystem once each with the right argument: `mtx_destroy` is
+// `pthread_mutex_destroy` of the mutex, `cnd_destroy` `pthread_cond_destroy` of the condition variable,
+// `tss_delete` `pthread_key_delete` of the key, and `thrd_yield` `sched_yield`.
+@test
+threads_the_calls_with_no_answer_reach_libsystem_once()
+    val main = raw"""
+        int main(void) {
+            mtx_t m;
+            cnd_t c;
+            tss_t k;
+            mtx_init(&m, mtx_plain);
+            cnd_init(&c);
+            tss_create(&k, NULL);
+            printf("%d %d %d %d ", n_pthread_mutex_destroy, n_pthread_cond_destroy, n_pthread_key_delete, n_sched_yield);
+            mtx_destroy(&m);
+            cnd_destroy(&c);
+            tss_delete(k);
+            thrd_yield();
+            printf("%d %d %d %d ", n_pthread_mutex_destroy, n_pthread_cond_destroy, n_pthread_key_delete, n_sched_yield);
+            printf("%d %d %d\n", a_pthread_mutex_destroy == (void *)&m, a_pthread_cond_destroy == (void *)&c, a_pthread_key_delete == k);
+            return 0;
+        }
+        """
+
+    assert_eq(injected(main), "exit 0\n0 0 0 0 1 1 1 1 1 1 1\n")
+
 // -- with clang ------------------------------------------------------------------------------------
 
 // A clang-built unit that knows only `<pthread.h>`: its objects are the same sizes as cmit's, and it
