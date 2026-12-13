@@ -1,0 +1,323 @@
+module sh.sysl.emit.driver
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{remove_dir_all, make_dir_all}
+import sysl.text.{cstring, str_builder, replace_all}
+import sysl.process.{fork, exit_now, InChild, InParent, Exited, Signalled, TimedOut}
+
+// `cmit` against the macOS SDK's own headers (D776–D782): every C17 header and the common POSIX ones
+// preprocess, compile, link and run; a program using the platform's libc prints what the same program
+// built by clang prints; an assembler label names the symbol the object refers to, as clang's does; and
+// the sysroot is found as `--sysroot`, `SDKROOT` or `xcrun` says, or refused.
+
+// The 29 headers of C17 (§7.1.2p2), the optional ones among them, and `cmit`'s for those Darwin lacks.
+private val C17_HEADERS = ["assert.h", "complex.h", "ctype.h", "errno.h", "fenv.h", "float.h", "inttypes.h", "iso646.h", "limits.h",
+    "locale.h", "math.h", "setjmp.h", "signal.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbool.h", "stddef.h", "stdint.h", "stdio.h",
+    "stdlib.h", "stdnoreturn.h", "string.h", "tgmath.h", "threads.h", "time.h", "uchar.h", "wchar.h", "wctype.h"]
+
+private val POSIX_HEADERS = ["unistd.h", "pthread.h", "sys/types.h", "sys/stat.h", "fcntl.h", "errno.h", "signal.h", "dirent.h"]
+
+@test
+sdk_there_are_29_c17_headers()
+    assert_eq(C17_HEADERS.len, 29)
+
+// `header` alone in a program: `-E` makes tokens with no diagnostic, and the program builds both ways
+// and runs.
+private header_alone(header: string) -> string
+    val d = dir_with([("t.c", s"#include <${header}>\n#include <${header}>\nint main(void) { return 0; }\n")])
+    val e = cmit_in(d, ["-E", "t.c"])
+    val built = both_ways(d, ["t.c"])
+
+    remove_dir_all(d).unwrap()
+
+    if e.code != 0 || e.err != "" || !e.out.contains("int main ( void )") && !e.out.contains("int main(void)") then
+        return s"-E of ${header}: ${e.code} ${e.err}"
+
+    built
+end header_alone
+
+@test
+sdk_every_c17_header_preprocesses_compiles_and_runs()
+    for h in C17_HEADERS
+        assert_eq(s"${h}: ${header_alone(h)}", s"${h}: exit 0\n")
+
+@test
+sdk_every_common_posix_header_preprocesses_compiles_and_runs()
+    for h in POSIX_HEADERS
+        assert_eq(s"${h}: ${header_alone(h)}", s"${h}: exit 0\n")
+
+@test
+sdk_every_header_together()
+    var b = str_builder()
+
+    for h in C17_HEADERS
+        b.push(s"#include <${h}>\n")
+
+    for h in POSIX_HEADERS
+        b.push(s"#include <${h}>\n")
+
+    b.push("int main(void) { return 0; }\n")
+
+    val d = dir_with([("t.c", b.finish())])
+    val got = both_ways(d, ["t.c"])
+
+    remove_dir_all(d).unwrap()
+    assert_eq(got, "exit 0\n")
+
+// The platform's libc through its own headers: `errno`, `assert`, `setjmp`/`longjmp`, `<ctype.h>`,
+// `PRId64`, `getpid`, `pthread_create`, a signal, `<sys/stat.h>`, `<fcntl.h>` and `<dirent.h>`.
+private val POSIX_PROGRAM = raw"""
+    #include <assert.h>
+    #include <ctype.h>
+    #include <errno.h>
+    #include <inttypes.h>
+    #include <setjmp.h>
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include <unistd.h>
+    #include <pthread.h>
+    #include <signal.h>
+    #include <sys/stat.h>
+    #include <fcntl.h>
+    #include <dirent.h>
+    static jmp_buf env;
+    static void jump(int v) { longjmp(env, v); }
+    static void *worker(void *arg) { *(int *)arg += 41; return arg; }
+    static volatile sig_atomic_t got;
+    static void on_signal(int s) { got = s; }
+    int main(void) {
+        volatile int stage = 0;
+        int r = setjmp(env);
+        if (r == 0) { stage = 1; jump(7); }
+        printf("setjmp %d %d\n", r, stage);
+        errno = 0;
+        strtol("99999999999999999999", NULL, 10);
+        printf("errno %d %d %s\n", errno == ERANGE, ERANGE, strerror(EDOM));
+        printf("ctype %d %d %c %d\n", isalpha('a') != 0, isdigit('x') != 0, toupper('q'), isspace('\t') != 0);
+        int64_t big = -1234567890123LL;
+        printf("PRId64 %" PRId64 " %" PRIx32 " %" PRIu8 "\n", big, (uint32_t)255, (uint8_t)7);
+        printf("getpid %d\n", getpid() > 0);
+        pthread_t t; int v = 1; void *res;
+        pthread_create(&t, NULL, worker, &v);
+        pthread_join(t, &res);
+        printf("pthread %d %d\n", v, res == &v);
+        assert(v == 42);
+        signal(SIGUSR1, on_signal);
+        raise(SIGUSR1);
+        printf("signal %d\n", got == SIGUSR1);
+        struct stat sb;
+        printf("stat %d %d\n", stat("/", &sb) == 0, S_ISDIR(sb.st_mode));
+        int fd = open("/dev/null", O_RDONLY);
+        printf("open %d\n", fd >= 0);
+        close(fd);
+        DIR *d = opendir("/");
+        printf("dir %d\n", d != NULL && readdir(d) != NULL);
+        closedir(d);
+        return 3;
+    }
+    """
+
+private val POSIX_OUTPUT = "exit 3\nsetjmp 7 1\nerrno 1 34 Numerical argument out of domain\nctype 1 0 Q 1\nPRId64 -1234567890123 ff 7\ngetpid 1\n" +
+    "pthread 42 1\nsignal 1\nstat 1 1\nopen 1\ndir 1\n"
+
+@test
+sdk_a_program_using_the_platforms_libc_runs()
+    val d = dir_with([("t.c", POSIX_PROGRAM)])
+    val got = both_ways(d, ["t.c"])
+
+    remove_dir_all(d).unwrap()
+    assert_eq(got, POSIX_OUTPUT)
+
+@test
+sdk_the_program_prints_what_clangs_build_prints()
+    val d = dir_with([("t.c", POSIX_PROGRAM)])
+
+    assert_eq(run_tool("clang", ["-w", "-o", d + "/clang.out", d + "/t.c"]), "exit 0\n")
+
+    val theirs = run_tool(d + "/clang.out", [])
+
+    remove_dir_all(d).unwrap()
+    assert_eq(theirs, POSIX_OUTPUT)
+
+// An assertion that fails names its expression, file, line and function, as the SDK's `assert` does,
+// and aborts; `NDEBUG` removes it.
+@test
+sdk_assert_fails_with_the_functions_name()
+    val d = dir_with([("t.c", "#include <assert.h>\nint check(int v) { assert(v > 1); return v; }\nint main(void) { return check(0); }\n")])
+    val r = cmit_in(d, ["-o", "a", "t.c"])
+    val ran = run_tool(d + "/a", [])
+    val off = cmit_in(d, ["-DNDEBUG", "-o", "b", "t.c"])
+    val quiet = run_tool(d + "/b", [])
+
+    remove_dir_all(d).unwrap()
+    assert_eq(r.code, 0)
+    assert_eq(ran, "signal 6\nAssertion failed: (v > 1), function check, file t.c, line 2.\n")
+    assert_eq(off.code, 0)
+    assert_eq(quiet, "exit 0\n")
+
+// `<threads.h>` and `<uchar.h>` are cmit's own over the platform's: a thread made with `thrd_create`,
+// and a character outside the Basic Multilingual Plane through `mbrtoc16` and `c16rtomb`.
+@test
+sdk_threads_and_uchar_over_the_platform()
+    val d = dir_with([("t.c", raw"""
+        #include <threads.h>
+        #include <uchar.h>
+        #include <locale.h>
+        #include <stdio.h>
+        #include <string.h>
+        #include <pthread.h>
+        static int run(void *p) { return *(int *)p * 2; }
+        int main(void) {
+            thrd_t t; int v = 21, res = 0;
+            thrd_create(&t, run, &v);
+            thrd_join(t, &res);
+            pthread_t same = t;
+            printf("thrd %d %d\n", res, pthread_equal(same, t) != 0);
+            setlocale(LC_CTYPE, "en_US.UTF-8");
+            const char *s = "\xF0\x9F\x98\x80";
+            char16_t c[2]; char32_t w = 0; mbstate_t st, st2, st3;
+            memset(&st, 0, sizeof st); memset(&st2, 0, sizeof st2); memset(&st3, 0, sizeof st3);
+            size_t a = mbrtoc16(&c[0], s, 4, &st), b = mbrtoc16(&c[1], s + 4, 0, &st);
+            char out[8];
+            size_t x = c16rtomb(out, c[0], &st2), y = c16rtomb(out, c[1], &st2);
+            size_t z = mbrtoc32(&w, s, 4, &st3);
+            printf("uchar %zu %x %d %x %zu %zu %d %zu %x\n", a, c[0], (int)b, c[1], x, y, memcmp(out, s, 4) == 0, z, w);
+            printf("bad %d\n", (int)c16rtomb(out, 0xDC00, &st2));
+            return 0;
+        }
+        """ + "\n")])
+    val got = both_ways(d, ["t.c"])
+
+    remove_dir_all(d).unwrap()
+    assert_eq(got, "exit 0\nthrd 42 1\nuchar 4 d83d -3 de00 0 4 1 4 1f600\nbad -1\n")
+
+// The symbols a unit's object refers to: `nm -u`'s list.
+private undefined_of(d: string, compiler: string, args: []const string) -> string
+    var all: Buf[string] = buf()
+
+    all.extend(args)
+
+    val r = if compiler == "cmit" then run_cmit_c(d, all) else run_tool("clang", all.view())
+
+    if r != "" then return r
+
+    run_tool("nm", ["-u", d + "/t.o"])
+
+private run_cmit_c(d: string, args: Buf[string]) -> string
+    val r = cmit_in(d, args.view())
+
+    if r.code == 0 then "" else s"cmit ${r.code}: ${r.err}"
+
+// The SDK's labels rename the symbols a call refers to (`fopen` is `_fopen$DARWIN_EXTSN`), and cmit's
+// object refers to the same symbols clang's does.
+@test
+sdk_calls_name_the_symbols_clangs_object_names()
+    val d = dir_with([("t.c", raw"""
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include <unistd.h>
+        #include <time.h>
+        #include <dirent.h>
+        #include <sys/stat.h>
+        int main(void) {
+            FILE *f = fopen("/dev/null", "r");
+            FILE *p = popen("true", "r");
+            struct stat sb;
+            DIR *dd = opendir("/");
+            readdir(dd);
+            closedir(dd);
+            pclose(p);
+            fputs("x", stdout);
+            stat("/", &sb);
+            return f != 0 && time(0) > 0 && strlen("ab") == 2;
+        }
+        """ + "\n")])
+    val ours = undefined_of(d, "cmit", ["-c", "-o", "t.o", "t.c"])
+    val theirs = undefined_of(d, "clang", ["-c", "-o", d + "/t.o", d + "/t.c"])
+
+    remove_dir_all(d).unwrap()
+    assert(ours.contains("_fopen$DARWIN_EXTSN"))
+    assert_eq(ours, theirs)
+
+// A unit's own `__asm` label names the symbol its object refers to and the link resolves.
+@test
+sdk_an_asm_label_renames_the_symbol_and_links()
+    val d = dir_with([("t.c", "int say(const char *) __asm(\"_puts\");\nint main(void) { say(\"renamed\"); return 4; }\n")])
+    val syms = undefined_of(d, "cmit", ["-c", "-o", "t.o", "t.c"])
+    val got = both_ways(d, ["t.c"])
+
+    remove_dir_all(d).unwrap()
+    assert_eq(syms, "exit 0\n_puts\n")
+    assert_eq(got, "exit 4\nrenamed\n")
+
+// -- the sysroot (D778) --------------------------------------------------------------------------------
+
+private extern "setenv" c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+
+// `cmit` with `args` in directory `d`, with `SDKROOT` set to `sdkroot`.
+private cmit_with_sdkroot(d: string, args: []const string, sdkroot: string) -> Ran
+    flush()
+
+    fork().unwrap() match
+        InChild ->
+            val name = cstring("SDKROOT")
+            val value = cstring(sdkroot)
+
+            c_setenv(name.ptr, value.ptr, 1)
+            exit_now(cmit_in(d, args).code)
+        InParent(child) ->
+            val code = child.wait().unwrap() match
+                Exited(c) -> c
+                Signalled(n) -> 1000 + n
+                TimedOut -> 2000
+
+            Ran(code, "", "")
+end cmit_with_sdkroot
+
+// The SDK `xcrun` names.
+private xcrun_sdk() -> string = replace_all(run_tool("xcrun", ["--sdk", "macosx", "--show-sdk-path"]), "exit 0\n", "").trim()
+
+@test
+sdk_sysroot_names_the_sdk()
+    val sdk = xcrun_sdk()
+    val d = dir_with([("t.c", "#include <stdio.h>\nint main(void) { puts(\"sysroot\"); return 0; }\n")])
+
+    assert_eq(both_ways(d, ["--sysroot", sdk, "t.c"]), "exit 0\nsysroot\n")
+    assert_eq(both_ways(d, ["--sysroot=" + sdk, "t.c"]), "exit 0\nsysroot\n")
+    remove_dir_all(d).unwrap()
+
+@test
+sdk_a_sysroot_that_cannot_be_is_refused()
+    val d = dir_with([("t.c", "int main(void) { return 0; }\n")])
+
+    make_dir_all(d + "/empty").unwrap()
+
+    val missing = cmit_in(d, ["--sysroot", "/no/such/sdk", "t.c"])
+    val empty = cmit_in(d, ["--sysroot", d + "/empty", "t.c"])
+    val twice = cmit_in(d, ["--sysroot", "a", "--sysroot", "b", "t.c"])
+    val bare = cmit_in(d, ["t.c", "--sysroot"])
+
+    remove_dir_all(d).unwrap()
+    assert_eq(missing.err, "cmit: error: the sysroot '/no/such/sdk' from --sysroot is not a directory\n")
+    assert_eq(missing.code, 1)
+    assert_eq(empty.err, "cmit: error: the sysroot 'D/empty' from --sysroot has no 'usr/include': it holds no headers of the system C library\n")
+    assert_eq(twice.err, "cmit: error: '--sysroot' is given twice\n")
+    assert_eq(bare.err, "cmit: error: '--sysroot' needs a directory\n")
+
+@test
+sdk_sdkroot_is_read_when_no_sysroot_is_given()
+    val d = dir_with([("t.c", "#include <stdio.h>\nint main(void) { return 0; }\n")])
+
+    make_dir_all(d + "/empty").unwrap()
+    assert_eq(cmit_with_sdkroot(d, ["-c", "t.c"], xcrun_sdk()).code, 0)
+    assert_eq(cmit_with_sdkroot(d, ["-c", "t.c"], d + "/empty").code, 1)
+    // `--sysroot` comes before `SDKROOT`.
+    assert_eq(cmit_with_sdkroot(d, ["-c", "--sysroot", xcrun_sdk(), "t.c"], d + "/empty").code, 0)
+    remove_dir_all(d).unwrap()
+
+@test
+sdk_the_help_names_sysroot()
+    assert(cmit(["--help"]).out.contains("--sysroot <dir>     the C library's headers and libraries are under <dir> (else $SDKROOT, else\n"))
