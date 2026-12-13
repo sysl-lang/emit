@@ -1,0 +1,350 @@
+module sh.sysl.emit.ld
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.{push_u32_le, get_u32_le, get_u64_le}
+import sh.sysl.emit.obj.{Object, Symbol, Reloc, EmitFile, emit_reloc_type, new_object, SkText, SkConst, SkConstRel, SkCString, SkData, SkZero, BdLocal,
+                         BdGlobal, BdWeak, DfSection, DfUndefined, DfCommon, TargetDesc, RelocHow, BitField, FmAbs, CkNone,
+                         RlStub, RlIsland}
+import sh.sysl.emit.a64.{a64_target}
+
+// The link of hand-made objects (`docs/toolchain.md § The linker`): what each relocation, stub, GOT entry
+// and pointer becomes, where the sections go, and every refusal, by its exact message.
+
+private lib() -> Dylib = dylib(["printf", "puts", "environ"], [])
+
+private linked(inputs: Buf[Input]) -> Result[Image, Buf[string]] = link(inputs, lib(), LinkOptions())
+
+// A text section of `words`, with `main` defined over it.
+private code(words: []const u32) -> Object
+    var o = new_object()
+    var t = sec(SkText, 0, 4)
+
+    for w in words
+        push_u32_le(t.bytes, w)
+
+    t.size = u64(t.bytes.len())
+    o.sections.push(t)
+    o.symbols.push(Symbol("main", DfSection(0, 0, t.size), BdGlobal))
+    o
+end code
+
+private word_at(img: Image, o: Out, off: u64) -> u32 = get_u32_le(img.outs[out_index(o)].bytes.view()[usize(off)..]).unwrap()
+
+private text_addr(img: Image) -> u64 = img.outs[out_index(OText)].addr
+
+@test
+link_no_inputs_is_refused()
+    assert_eq(errors_of(linked(buf())), "no input files")
+
+@test
+link_inputs_of_another_target_are_refused()
+    var other = a64_target()
+
+    other.name = "riscv64-linux"
+
+    var changed = a64_target()
+
+    changed.page_log2 = 14
+    assert_eq(errors_of(link(inputs_of([obj_input("a.o", code([0xd65f03c0])), Input("b.o", EmitFile(new_object(), other))]), lib(), LinkOptions())), "b.o: its target is 'riscv64-linux', and a.o's is 'aarch64-darwin'")
+    assert_eq(errors_of(link(inputs_of([obj_input("a.o", code([0xd65f03c0])), Input("b.o", EmitFile(new_object(), changed))]), lib(), LinkOptions())), "b.o: its target 'aarch64-darwin' is described differently from a.o's")
+
+@test
+link_the_entry_point_must_be_defined_and_in_code()
+    var o = new_object()
+
+    o.sections.push(sec(SkData, 4, 4))
+    o.symbols.push(Symbol("main", DfSection(0, 0, 4), BdGlobal))
+    assert_eq(errors_of(linked(inputs_of([obj_input("a.o", o)]))), "the entry point 'main' is not in code")
+    assert_eq(errors_of(linked(inputs_of([obj_input("a.o", new_object())]))), "the entry point 'main' is not defined")
+    assert_eq(errors_of(link(inputs_of([obj_input("a.o", code([0xd65f03c0]))]), lib(), LinkOptions(entry = "start"))), "the entry point 'start' is not defined")
+
+@test
+link_a_local_main_is_not_the_entry_point()
+    var o = code([0xd65f03c0])
+
+    o.symbols[0] = Symbol("main", DfSection(0, 0, 4), BdLocal)
+    assert_eq(errors_of(linked(inputs_of([obj_input("a.o", o)]))), "the entry point 'main' is not defined")
+
+@test
+link_another_entry_point_is_taken()
+    var o = code([0xd65f03c0, 0xd65f03c0])
+
+    o.symbols.push(Symbol("start", DfSection(0, 4, 4), BdGlobal))
+
+    val img = link(inputs_of([obj_input("a.o", o)]), lib(), LinkOptions(entry = "start")).unwrap()
+
+    assert_eq(img.entry, text_addr(img) + 4)
+
+@test
+link_a_call_within_the_text_is_direct()
+    // main: bl f; f: ret.
+    var o = code([0x94000000, 0xd65f03c0])
+
+    o.symbols.push(Symbol("f", DfSection(0, 4, 4), BdLocal))
+    o.sections[0].relocs.push(rel(0, 1, 1, 0))
+
+    val img = linked(inputs_of([obj_input("a.o", o)])).unwrap()
+
+    assert_eq(word_at(img, OText, 0), 0x94000001)
+    assert_eq(img.stubs.len(), 0)
+    assert_eq(img.got.len(), 0)
+
+@test
+link_a_call_to_an_import_goes_through_its_stub_and_got_entry()
+    var o = code([0x94000000, 0x94000000, 0xd65f03c0])
+
+    o.symbols.push(Symbol("puts", DfUndefined, BdGlobal))
+    o.sections[0].relocs.push(rel(0, 1, 1, 0))
+    o.sections[0].relocs.push(rel(4, 1, 1, 0))
+
+    val img = linked(inputs_of([obj_input("a.o", o)])).unwrap()
+    val stub = img.stub_off
+
+    // One stub after the code (12 bytes in, 4-aligned), both calls to it.
+    assert_eq(stub, 12)
+    assert_eq(word_at(img, OText, 0), 0x94000003)
+    assert_eq(word_at(img, OText, 4), 0x94000002)
+    assert_eq(img.stubs.view().map((k) -> img.imports[usize(k)].name).join(","), "puts")
+    assert_eq(img.got.len(), 1)
+    assert(img.got[0] == TgImport(0))
+    // The stub's `ldr` reads the GOT entry's offset in its page, over 8.
+    val g = img.outs[out_index(OGot)].addr
+
+    assert_eq(u64((word_at(img, OText, stub + 4) >> 10) & 0xfff), (g & 0xfff) / 8)
+    assert_eq(word_at(img, OText, stub + 8), 0xd61f0200)
+    assert_eq(img.fixups.len(), 1)
+    assert(img.fixups[0] == Fixup(u32(out_index(OGot)), 0, true, 0, 0, 0))
+
+@test
+link_got_loads_share_one_entry_per_target()
+    // adrp/ldr through the GOT, twice to `environ` (an import) and once to `d` (defined here).
+    var o = code([0x90000010, 0xf9400210, 0x90000010, 0xf9400210, 0x90000010, 0xf9400210, 0xd65f03c0])
+
+    o.sections.push(sec(SkData, 8, 8))
+    o.symbols.push(Symbol("environ", DfUndefined, BdGlobal))
+    o.symbols.push(Symbol("d", DfSection(1, 0, 8), BdGlobal))
+
+    for k in 0..<3
+        val sym: u32 = if k == 2 then 2 else 1
+
+        o.sections[0].relocs.push(rel(u64(8 * k), sym, 4, 0))
+        o.sections[0].relocs.push(rel(u64(8 * k + 4), sym, 5, 0))
+
+    val img = linked(inputs_of([obj_input("a.o", o)])).unwrap()
+
+    assert_eq(img.got.len(), 2)
+    assert_eq(img.fixups.len(), 2)
+    assert(img.fixups[0].bind)
+    assert(!img.fixups[1].bind)
+    assert_eq(img.fixups[1].value, img.outs[out_index(OData)].addr)
+    assert_eq(word_at(img, OText, 4), word_at(img, OText, 12))
+    assert(word_at(img, OText, 4) != word_at(img, OText, 20))
+
+@test
+link_a_pointer_in_data_is_a_rebase_or_a_bind()
+    var o = code([0xd65f03c0])
+    var d = sec(SkData, 24, 8)
+
+    d.relocs.push(rel(0, 1, 0, 4))
+    d.relocs.push(rel(8, 2, 0, 255))
+    d.relocs.push(rel(16, 3, 0, 7))
+    o.sections.push(d)
+    o.sections.push(sec(SkConst, 4, 4))
+    o.symbols.push(Symbol("k", DfSection(2, 0, 4), BdLocal))
+    o.symbols.push(Symbol("printf", DfUndefined, BdGlobal))
+    o.symbols.push(Symbol("gone", DfUndefined, BdWeak))
+
+    val img = linked(inputs_of([obj_input("a.o", o)])).unwrap()
+    val data = u32(out_index(OData))
+
+    assert_eq(img.fixups.len(), 2)
+    assert(img.fixups[0] == Fixup(data, 0, false, img.outs[out_index(OConst)].addr + 4, 0, 0))
+    assert(img.fixups[1] == Fixup(data, 8, true, 0, 0, 255))
+    // A weak symbol found nowhere is 0: the pointer is its addend, and nothing is fixed up.
+    assert_eq(get_u64_le(img.outs[usize(data)].bytes.view()[16..]).unwrap(), 7)
+
+@test
+link_pointer_refusals()
+    var o = code([0xd65f03c0])
+    var d = sec(SkData, 16, 8)
+    var c = sec(SkConst, 8, 8)
+
+    d.relocs.push(rel(0, 1, 0, 256))
+    d.relocs.push(rel(8, 1, 0, -1))
+    c.relocs.push(rel(0, 0, 0, 0))
+    o.sections.push(d)
+    o.sections.push(c)
+    o.symbols.push(Symbol("printf", DfUndefined, BdGlobal))
+    assert_eq(errors_of(linked(inputs_of([obj_input("a.o", o)]))), "a.o: data+0x0: 'printf': the addend 256 of a pointer to an import does not fit the loader's 8 bits\na.o: data+0x8: 'printf': the addend -1 of a pointer to an import does not fit the loader's 8 bits\na.o: const+0x0: 'main': a pointer in const, which the loader cannot write")
+
+@test
+link_a_misaligned_pointer_is_refused()
+    var o = code([0xd65f03c0])
+    var d = sec(SkData, 16, 1)
+
+    d.relocs.push(rel(2, 0, 0, 0))
+    o.sections.push(d)
+    assert_eq(errors_of(linked(inputs_of([obj_input("a.o", o)]))), "a.o: data+0x2: 'main': a pointer the loader fills in must be at a multiple of 4")
+
+@test
+link_a_pointer_must_be_a_pointers_size()
+    var t = a64_target()
+    var fields: Buf[BitField] = buf()
+
+    fields.push(BitField(0, 32, 0))
+    t.hows.push(RelocHow("abs32", FmAbs, 4, 0, 32, CkNone, false, fields))
+
+    var o = code([0xd65f03c0])
+    var d = sec(SkData, 4, 4)
+
+    d.relocs.push(Reloc(0, 0, emit_reloc_type(t, 6), 0))
+    o.sections.push(d)
+    assert_eq(errors_of(linked(inputs_of([Input("a.o", EmitFile(o, t))]))), "a.o: data+0x0: 'main': abs32 is absolute over 4 bytes, not a pointer's 8, and a position-independent executable has no place for it")
+
+@test
+link_a_page_reference_cannot_reach_an_import_or_a_missing_weak_symbol()
+    var o = code([0x90000010, 0x91000210, 0x90000010, 0xd65f03c0])
+
+    o.symbols.push(Symbol("puts", DfUndefined, BdGlobal))
+    o.symbols.push(Symbol("gone", DfUndefined, BdWeak))
+    o.sections[0].relocs.push(rel(0, 1, 2, 0))
+    o.sections[0].relocs.push(rel(4, 1, 3, 0))
+    o.sections[0].relocs.push(rel(8, 2, 2, 0))
+    assert_eq(errors_of(linked(inputs_of([obj_input("a.o", o)]))), "a.o: text+0x0: 'puts': page21 cannot reach an import, whose address only the loader knows\na.o: text+0x4: 'puts': pageoff12 cannot reach an import, whose address only the loader knows\na.o: text+0x8: 'gone': page21: the symbol is weak and defined nowhere, so its address is 0, which a pc-relative reference cannot take")
+
+@test
+link_a_got_entry_of_a_missing_weak_symbol_holds_zero()
+    var o = code([0x90000010, 0xf9400210, 0xd65f03c0])
+
+    o.symbols.push(Symbol("gone", DfUndefined, BdWeak))
+    o.sections[0].relocs.push(rel(0, 1, 4, 0))
+    o.sections[0].relocs.push(rel(4, 1, 5, 0))
+
+    val img = linked(inputs_of([obj_input("a.o", o)])).unwrap()
+
+    assert_eq(img.got.len(), 1)
+    assert(img.got[0] == TgZero)
+    assert_eq(img.fixups.len(), 0)
+    assert_eq(get_u64_le(img.outs[out_index(OGot)].bytes.view()).unwrap(), 0)
+
+@test
+link_a_relocation_out_of_range_names_its_place()
+    // A GOT load with an addend, which its kind refuses.
+    var o = code([0x90000010, 0xd65f03c0])
+
+    o.sections.push(sec(SkData, 8, 8))
+    o.symbols.push(Symbol("d", DfSection(1, 0, 8), BdGlobal))
+    o.sections[0].relocs.push(rel(0, 1, 4, 8))
+    assert_eq(errors_of(linked(inputs_of([obj_input("a.o", o)]))), "a.o: text+0x0: 'd': got.page21 takes no addend, and it has 8")
+
+@test
+link_a_call_to_data_out_of_reach_is_refused()
+    // A branch to data is not planned through islands; one that cannot reach is refused at its place.
+    var o = code([0x94000000, 0xd65f03c0])
+
+    o.sections.push(sec(SkZero, u64(1) << 28, 16))
+    o.symbols.push(Symbol("far", DfSection(1, (u64(1) << 28) - 16, 16), BdGlobal))
+    o.sections[0].relocs.push(rel(0, 1, 1, 0))
+
+    val e = errors_of(linked(inputs_of([obj_input("a.o", o)])))
+
+    assert(e.starts_with("a.o: text+0x0: 'far': call26: the value "))
+    assert(e.ends_with(" is outside -134217728..134217724"))
+
+@test
+link_sections_are_laid_out_by_kind_in_input_order_at_their_alignment()
+    var a = code([0xd65f03c0])
+    var b = new_object()
+
+    a.sections.push(sec(SkData, 3, 1))
+    a.sections.push(sec(SkConst, 5, 1))
+    b.sections.push(sec(SkData, 4, 16))
+    b.sections.push(sec(SkCString, 2, 1))
+    b.sections.push(sec(SkConstRel, 8, 8))
+    b.sections.push(sec(SkZero, 32, 32))
+
+    val img = linked(inputs_of([obj_input("a.o", a), obj_input("b.o", b)])).unwrap()
+    val o = img.outs
+
+    // b's data at 16 after a's 3 bytes; each output section's alignment is its largest input's.
+    assert_eq(o[out_index(OData)].size, 20)
+    assert_eq(o[out_index(OData)].align, 16)
+    assert_eq(o[out_index(OConst)].size, 5)
+    assert_eq(o[out_index(OCString)].size, 2)
+    assert_eq(o[out_index(OConstRel)].size, 8)
+    assert_eq(o[out_index(OZero)].size, 32)
+    assert_eq(o[out_index(OZero)].align, 32)
+    assert_eq(o[out_index(OZero)].bytes.len(), 0)
+    // Addresses rise in the order of the kinds, each at its alignment.
+    var last: u64 = 0
+
+    for k in 0..<o.len()
+        if o[k].size == 0 then continue
+
+        assert(o[k].addr >= last)
+        assert_eq(o[k].addr % o[k].align, 0)
+        last = o[k].addr + o[k].size
+
+@test
+link_commons_follow_the_zero_sections_at_their_alignment()
+    var a = code([0xd65f03c0])
+
+    a.sections.push(sec(SkZero, 3, 1))
+    a.symbols.push(Symbol("c1", DfCommon(5, 1), BdGlobal))
+    a.symbols.push(Symbol("c2", DfCommon(8, 64), BdGlobal))
+
+    val img = linked(inputs_of([obj_input("a.o", a)])).unwrap()
+    val z = img.outs[out_index(OZero)]
+
+    assert_eq(z.size, 72)
+    assert_eq(z.align, 64)
+    assert_eq(img.symbols.len(), 3)
+    assert_eq(s"${img.symbols[1].name}@${img.symbols[1].addr - z.addr} ${img.symbols[2].name}@${img.symbols[2].addr - z.addr}", "c1@3 c2@64")
+    assert(img.symbols[1].global && img.symbols[2].global)
+
+@test
+link_symbols_of_the_executable()
+    var a = code([0xd65f03c0, 0xd65f03c0])
+
+    a.sections.push(sec(SkCString, 3, 1))
+    a.symbols.push(Symbol("helper", DfSection(0, 4, 4), BdLocal))
+    a.symbols.push(Symbol("str", DfSection(1, 0, 3), BdLocal))
+
+    var b = new_object()
+
+    b.sections.push(sec(SkText, 4, 4))
+    b.symbols.push(Symbol("main", DfUndefined, BdGlobal))
+    b.symbols.push(Symbol("w", DfSection(0, 0, 4), BdWeak))
+
+    val img = linked(inputs_of([obj_input("a.o", a), obj_input("b.o", b)])).unwrap()
+
+    // A local string is left out; a global appears once, from its definition.
+    assert_eq(img.symbols.view().map((y) -> s"${y.name}:${y.global}:${y.addr - text_addr(img)}").join(","), "main:true:0,helper:false:4,w:true:8")
+
+@test
+link_errors_of_every_step_are_reported_together()
+    var a = code([0x94000000, 0xd65f03c0])
+    var d = sec(SkData, 8, 8)
+
+    d.relocs.push(rel(0, 1, 0, 300))
+    a.sections.push(d)
+    a.symbols.push(Symbol("puts", DfUndefined, BdGlobal))
+    a.sections[0].relocs.push(rel(0, 1, 2, 0))
+    assert_eq(errors_of(linked(inputs_of([obj_input("a.o", a)]))), "a.o: text+0x0: 'puts': page21 cannot reach an import, whose address only the loader knows\na.o: data+0x0: 'puts': the addend 300 of a pointer to an import does not fit the loader's 8 bits")
+
+@test
+link_island_and_stub_templates_are_required_when_used()
+    var t = a64_target()
+
+    t.templates.clear()
+
+    var o = code([0x94000000, 0xd65f03c0])
+
+    o.symbols.push(Symbol("puts", DfUndefined, BdGlobal))
+    o.sections[0].relocs.push(rel(0, 1, 1, 0))
+    assert_eq(errors_of(linked(inputs_of([Input("a.o", EmitFile(o, t))]))), "target 'aarch64-darwin' has no stub template, and a branch reaches an import")
+
+@test
+link_out_names()
+    assert_eq(OUTS[..].map((o) -> out_name(o)).join(","), "text,const,cstring,got,const.rel,data,zero")
