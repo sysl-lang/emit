@@ -5452,3 +5452,18 @@ extern (`N_PEXT`) and refuses a thread-local one; EMIT's executable exports only
 **Decision:** equal strings of two objects stay two copies.
 **Why:** merging needs offsets of each string within a section mapped through relocation addends; the
 saving is small next to the rest of this work. **Revisit when:** a benchmark's size matters.
+
+## D575. An alignment above the 16 KiB segment page is reduced to the page, with a warning
+*2026-12-13 · `toolchain.md § Mach-O executable` · Decided (Claude, 2026-12-13, D575)*
+
+**Question:** a test of `_Alignas(65536)` data linked by EMIT's linker ran with the object at 16384
+modulo 65536: the layout aligned the link-time address, but the loader slides a position-independent
+executable by whole 16 KiB pages, which undoes any alignment above a page. What does the linker do?
+**Decision:** a section or common symbol asking for more than 16 KiB is placed at 16 KiB, and the link
+says so as a warning (`… asks for alignment 65536, and an executable the loader slides keeps only
+16384; it is aligned to 16384`); `emit-ld` and `cmit --ld=emit` print it and the link succeeds.
+**Alternatives:** *Refuse the link* — valid C would not link where the system's linker links it.
+*Keep laying out the larger alignment* — the bug found: the claim is false at run time.
+**Why:** Apple's linker does the same ("reducing alignment of section … because it exceeds segment
+maximum alignment"), checked with clang on this machine; a warning keeps the program working and the
+reduction visible.

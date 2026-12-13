@@ -269,7 +269,9 @@ section-level collector would find almost nothing to drop; it waits for per-func
 | `__DATA` | `__data`, `__bss` | rw- |
 | `__LINKEDIT` | chained fixups, exports trie, symbols, strings, signature | r-- |
 
-A segment with no section is left out. The load commands are those segments, `LC_DYLD_CHAINED_FIXUPS`,
+A segment with no section is left out (an empty section is no section). The loader slides the
+executable by whole 16 KiB pages, so an input aligned above 16 KiB is aligned to 16 KiB and the link
+warns, as Apple's linker does (D575). The load commands are those segments, `LC_DYLD_CHAINED_FIXUPS`,
 `LC_DYLD_EXPORTS_TRIE` (exporting `__mh_execute_header`), `LC_SYMTAB`, `LC_DYSYMTAB` (with the
 indirect symbols of `__stubs` and `__got`), `LC_LOAD_DYLINKER` (`/usr/lib/dyld`), `LC_UUID` (from a
 SHA-256 of the image, so equal links are equal files), `LC_BUILD_VERSION` (macOS, minimum 12.0, the
