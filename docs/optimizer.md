@@ -293,8 +293,18 @@ conventional passes, a short fixed list, run in a fixed order before the build.
 | `dse` | deletes a store whose version is overwritten before any read | `-O1` |
 | `unswitch`, `unroll`, `vectorise` | loop transformations that copy a body | `-O2`, later |
 
-During the build, a branch whose condition has become a constant drops its dead arm, since the
-walk visits the condition before the arms. So the claim about phase ordering is exact and
+**Decided (Claude, 2026-12-13, D750–D755):** a branch whose condition a session writes as a
+constant — an `if`, a `br.if`, a `switch`, settled by a constant, a rule, a fact where it stands, an
+`assume` or the loop phase — keeps only the side it takes. The session that found it is followed by
+another over the flow graph without the edges to the sides not taken, so the dead side never enters
+its graph and its dominators, loops, memory and truths are those of the paths left; it writes a
+settled `if` as its live arm in line, its results the arm's one `yield`'s operands (or a block
+parameter where several are reached), and a settled `br.if` or `switch` as a `br`. A branch on
+poison is left. At most `Budget.rounds` (4) sessions run, each only when the one before settled
+something new. This was first written as happening during the build, because the walk visits a
+condition before its arms; it is a round instead because every analysis the walk reads is computed
+over the whole graph before the walk starts, and a condition the loop phase settles is known only
+after it (D750). So the claim about phase ordering is exact and
 limited: **rewrites of pure values have no order; skeleton passes do, and there are few of them.**
 A skeleton pass that needs facts from a session (unrolling by a proved trip count) runs between
 two sessions at `-O2`, under a budget.

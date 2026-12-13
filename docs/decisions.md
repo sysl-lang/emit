@@ -6459,3 +6459,95 @@ in normal memory, as plain loads do.
 **Why:** an AArch64 load or store of normal memory takes any alignment at no cost inside a cache
 line; the accesses that need alignment (exclusive and atomic ones) are already required to state it.
 **Revisit when:** a target that faults on misalignment, or vectorisation, wants it.
+
+## D750. A settled branch keeps one side, found by a session and dropped by the next round
+*2026-12-13 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-13, D750);
+corrects the spec's "during the build" claim*
+
+**Question:** the spec said a branch whose condition has become a constant drops its dead arm
+during the build, since the walk visits the condition first. It was not built. Where does it
+happen, and for which forms?
+**Decision:** after a session has extracted, every reached `if`, `br.if` and `switch` whose
+condition it writes as an integer constant — through a constant, a rule, a fact at the branch's
+position (D697), an `assume` (D696) or the loop phase — is **settled** to the side it takes. If any
+was, the session is built again over the flow graph without the edges to the sides not taken
+(`arms.sysl`), and that session writes a settled `if` as its live arm in line (one block spliced
+where the `if` stood; several become blocks of the region around it, with a new block after them
+that their `yield`s branch to), a settled `br.if` or `switch` as a `br`, and an `if` with no `else`
+settled to 0 as nothing. A `switch` matches its selector against each case on every word, so wide
+selectors work; no case is the default.
+**Alternatives:** *drop the arm in the walk, as the spec said* — the walk does see the condition
+first, but the dominator tree, loop forest, memory versions and the reach of each truth are all
+computed over the whole flow graph before it; dropping mid-walk leaves each of them describing
+paths that no longer exist (a join with one live predecessor would still be dominated by the
+branch, so the live arm's facts and memory would not reach it), and a condition the loop phase
+settles is found only after the walk. *A `simplify-cfg` skeleton pass after the session* — it
+would drop the arm, but nothing the dead arm kept from the graph (a store blocking a load after
+the join, a guard keeping a load in its loop) would be recovered until another session ran, which
+is the round this decision runs anyway. *Write the dead arm as `unreachable`* — keeps the `if` and
+its cost for nothing.
+**Out of scope:** a `loop` whose continue test is 0 on the first trip (it needs peeling, a
+transformation that copies a body, `unroll`'s class); a `select` on a constant, which the rules
+already fold.
+**Why:** a later round sees exactly the paths left, so every analysis is right without a special
+case, and the cost is paid only by a function that has a settled branch.
+
+## D751. At most four rounds, each only when the one before settled something new
+*2026-12-13 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-13, D751)*
+
+**Question:** settling a branch can make another constant (a branch on a settled `if`'s result,
+D753). How many rounds?
+**Decision:** `Budget.rounds`, 4 at both levels, counting the first session; a round runs only when
+the session before settled a branch the rounds before had not. The settled sides are carried into
+each round, so a later round never un-settles one, whatever its own budget reaches.
+**Alternatives:** *to a fixed point* — unbounded on a long chain. *One extra round* — misses the
+chained case, which an inlined helper returning a flag makes common.
+**Why:** each round costs a whole session, and chains longer than three are rare; the budget is
+counted like the session's own (D270).
+
+## D752. The live arm of a settled `if` is part of the region around it
+*2026-12-13 · `optimizer.md` § Extraction and elaboration · Decided (Claude, 2026-12-13, D752)*
+
+**Question:** placement and pinned redundancy read "a region's values are not seen after it". The
+live arm is written in line; is it still a region?
+**Decision:** no: the session reads the flow node of the live arm as in the region around the
+`if`, so a node may be placed in the arm for uses after it, and a load after the arm takes the
+value of the same load inside it.
+**Why:** that is where the arm's operations are written; holding it apart would place nodes
+higher than needed and miss the redundancy.
+
+## D753. A settled `if`'s results are its live arm's one `yield`'s operands
+*2026-12-13 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-13, D753)*
+
+**Question:** what do the results of a settled `if` become?
+**Decision:** where a path reaches one `yield` of the live arm, the build reads the `if`'s results
+as that `yield`'s operands, read where it stands, so a use of them folds through (a branch on one
+is settled by the next round). Where several are reached, the results are parameters of the block
+after the arm, and each `yield` passes its operands to it.
+**Why:** one `yield` reached alone means everything after the `if` is reached through it, so the
+operands are the results at every use; the block parameter is the join when there are several.
+
+## D754. A branch on poison is left as it is
+*2026-12-13 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-13, D754)*
+
+**Question:** a branch whose condition is poison is undefined behaviour. Settle it?
+**Decision:** no: neither side is settled and the branch is written as it was.
+**Alternatives:** *write `unreachable`* (LLVM folds a branch on poison or undef to it) — right by
+the semantics, but a front end that produces such a branch almost always has a bug, and keeping
+the branch keeps the program's shape for the person reading the IR. *Pick a side* — as sound, and
+as uninformative.
+**Revisit when:** UB-driven pruning is wanted as a policy for every operation at once.
+
+## D755. What a settled branch makes unreachable goes with it, and its truths with it
+*2026-12-13 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-13, D755)*
+
+**Question:** what happens to code only the dead side reached, and to facts scoped to it?
+**Decision:** removed in the same step: in the next round no path reaches it, so it never enters
+the graph and no block of it is written; an operation after a region nothing falls out of ends with
+`unreachable`, as already. The dead side's truths are never made, and the readers of the flow graph
+count only reached predecessors: a branch makes its condition known on a side whose one reached
+predecessor is the branch (an edge cut away may leave a side with one predecessor that is not the
+branch, which must not be read as "0 after an `if` with no `else`"); a join's memory walk does not
+count what an unreached node writes; and the loop phase reads no exit through a settled `if`.
+**Why:** each of those read the flow graph as if every edge in it were taken; with cut edges that
+was no longer true, and the first would have made a condition known to be what it is not.
