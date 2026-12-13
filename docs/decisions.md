@@ -5243,3 +5243,26 @@ loop, its new value converted to `_Bool` (§6.3.1.2); the tests take their value
 the same program on a plain `_Bool`.
 **Why:** the standard is unambiguous (§6.5.16.2p3 is `E1 = E1 op E2` done indivisibly), and a byte
 holding 2 is not a value of `_Bool`.
+
+## D520. The benchmark's median is `sysl.buf.median`: the lower of the middle two
+*2026-12-12 · `bench/report.sysl`, `docs/bench.md` · Decided (Claude, 2026-12-12, D520)*
+
+**Question:** sysl 0.20.0's library has `median`, which answers an element of the data and, for an even
+count, the lower of the middle two. bench's own median answered the mean of the middle two, rounded
+down. Delete the private copy and take the library's?
+**Decision:** yes. The report's median is `sysl.buf.median(times.view())`; for the default five runs
+(an odd count) nothing changes, and for an even `--runs` the shown value is the lower middle run.
+**Alternatives:** *Keep the mean* — a private copy of general-purpose machinery the library now has.
+*`median_by` with an averaging step* — the library's answers are elements of the slice, so an average
+cannot come out of it without a second pass written here.
+**Why:** a measured value that was actually observed is no worse a summary than an interpolated one;
+the numbers are measurements, not contracts, and the middle runs of an even count differ by noise.
+
+## D521. Operands after `--` are input files whatever they start with
+*2026-12-12 · `driver/cli.sysl` · Decided (Claude, 2026-12-12, D521)*
+
+**Question:** an operand after `--` such as `-x.o` is an object file, but the link step treated any
+input starting with `-` as a linker flag (`-l<name>`, `-L<dir>`) and skipped the readability check.
+**Decision:** such an operand is kept as an input file by writing it as `./-x.o` for the linker, and is
+checked for readability like any other file.
+**Why:** `--` exists to say "this is a file"; the linker must be handed it as one.
