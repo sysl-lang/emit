@@ -50,11 +50,23 @@ directory `<cmit>` after every `-I` (D187): `stddef.h`, `stdbool.h`, `stdint.h`,
 (with the `v…printf` family), `stdlib.h` (with `atof` and the `strto` functions of the floating types),
 `string.h`, `stdarg.h` (Darwin's `va_list`, a `char *`, and the four macros over cmit's
 `__builtin_va_*`, D220), `float.h` and `math.h` (§ Floating point), `complex.h` and `tgmath.h`
-(§ Complex numbers) and `stdatomic.h` (§ Atomics), written for libSystem on arm64; the tests link
-every function they declare.
+(§ Complex numbers), `stdatomic.h` (§ Atomics), `fenv.h` (§ Floating point), `time.h` and
+`threads.h`, written for libSystem on arm64; the tests link every function they declare.
 The SDK's own headers are not read: they need clang's extensions (`__attribute__`, `__asm` labels,
 nullability, `__has_include`) and its predefined architecture macros. Not there yet: `ctype.h`,
-`errno.h`, `assert.h`, `time.h`, `signal.h`, `setjmp.h`, `locale.h`, `wchar.h`, `iso646.h`, `fenv.h`.
+`errno.h`, `assert.h`, `signal.h`, `setjmp.h`, `locale.h`, `wchar.h`, `iso646.h`.
+
+`time.h` is C17 §7.27 with the SDK's layouts (`struct tm` carries Darwin's `tm_gmtoff` and `tm_zone`),
+`CLOCKS_PER_SEC` 1000000 and `TIME_UTC` 1. **`threads.h` (§7.26) is cmit's own, as libSystem has
+none**: each type is its pthread counterpart's layout (`thrd_t` a `pthread_t`, `mtx_t` a
+`pthread_mutex_t`, `cnd_t`, `once_flag`, `tss_t` likewise), so a clang unit using `<pthread.h>` shares
+cmit's mutexes, condition variables, threads, once flags and keys, and every function is `static
+inline` over libSystem's pthreads, declared inside the body that calls it so no POSIX name reaches the
+file scope (D640, D641). Errors map to §7.26's answers per function (D642); `mtx_timedlock`, which
+Darwin's pthreads lack, tries and naps until the deadline (D643); results travel through a trampoline
+as the thread's `void *` (D644); `thrd_exit` in the first thread lets the others finish (D645). The
+reference interpreter refuses the first pthread call by name (D646), so threaded programs are tested
+natively. `__STDC_NO_THREADS__` is not defined (D647). **Decided (Claude, 2026-12-13, D640–D647).**
 
 ## Where lowering sits
 

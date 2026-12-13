@@ -223,6 +223,12 @@ overflows: MIN / -1`), since compiler-rt leaves both undefined.
 each the IR's operation (`frem`, `fsqrt`, `fabs`, `fma`) in `dyn observe`: it rounds in the mode in
 force and raises its flags there, as libSystem's do (Annex F). `fma` rounds once.
 
+**Not provided (D646):** libSystem's pthread functions, which cmit's `<threads.h>` calls. The
+interpreter runs one thread, so a program's first pthread call ends the run as any unknown function's
+does (`error: @pthread_create has no body and is not a host function this interpreter provides; …`),
+rather than imitate threads by running each to completion, which would deadlock where the machine
+does not.
+
 The `__atomic_*` ABI is among the host functions (`ir.md § Atomics`, D71). That covers the generic
 functions (`__atomic_load(n, p, ret, order)`, `__atomic_store`, `__atomic_exchange`,
 `__atomic_compare_exchange`) and the sized ones that a wide atomic lowers to. Each call is one

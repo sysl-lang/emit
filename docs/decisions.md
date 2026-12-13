@@ -5798,3 +5798,157 @@ instruction natively too; worth doing for speed later, but it changes code gener
 item's benchmark holds still, and the host function is needed for a program that takes `fma`'s address.
 **Why:** the reference interpreter must run what the machine runs (D191); one host entry per function
 the corpus reaches is the existing pattern.
+
+## D640. `<threads.h>` is cmit's own: `static inline` over libSystem's pthreads, with pthreads' layouts
+*2026-12-13 · `c17.md` § 2 (12) and § 4 (b8), `cmit.md` § Headers · Decided (Claude, 2026-12-13, D640)*
+
+**Question:** libSystem has no `<threads.h>` and the SDK none, so clang on Darwin defines
+`__STDC_NO_THREADS__`. cmit is to have every optional part of C17. How do §7.26's functions exist at
+link time, and what are its types?
+**Decision:** cmit's header, compiled into cmit like the others (D187), defines every type as its
+pthread counterpart's layout — `thrd_t` a pointer (`pthread_t`), `mtx_t` a `long` and 56 bytes
+(`pthread_mutex_t`), `cnd_t` a `long` and 40 (`pthread_cond_t`), `once_flag` a `long` and 8
+(`pthread_once_t`, with `ONCE_FLAG_INIT` its `PTHREAD_ONCE_INIT`), `tss_t` an `unsigned long`
+(`pthread_key_t`) — and every function as a `static inline` one over the matching pthread call, as
+`<fenv.h>` is over the IR's environment operations (D553). The enumeration constants are numbered as
+glibc, musl and yalibc number them (`mtx_plain` 0, `mtx_recursive` 1, `mtx_timed` 2; `thrd_success`
+0 to `thrd_timedout` 4); `TSS_DTOR_ITERATIONS` is libSystem's `PTHREAD_DESTRUCTOR_ITERATIONS`, 4.
+**Alternatives:** *(a) inline wrappers over types of cmit's own* — a clang unit, which can only speak
+pthreads on Darwin, could not share a mutex or a thread with cmit's code. *(b) a runtime object cmit
+links into every program* (a C file it compiles, or IR) — a second artifact for the driver, both
+linkers and every test harness to carry, for functions of one or two lines each; it would also be a
+second definition of `thrd_create` the day a libc supplies one. *(c) a `pthread.h` of cmit's own with
+`threads.h` over it* — the SDK's renames and attributes are what D187 keeps out, and a program
+asking for `<threads.h>` should not get POSIX's names. yalibc's `<threads.h>` is single-threaded and
+built for Bitty8 with types of its own (`thrd_t` a byte); its ABI is not Darwin's and cannot be, but
+its constants and the shape of its answers (`mtx_init` refusing an unknown type with `thrd_error`,
+`mtx_timedlock` not reading the deadline of a mutex it can take) are kept the same.
+**Why:** on Darwin the only thread ABI is pthreads', so being layout-identical to it is what lets C
+code of any compiler share cmit's objects, and the test that a clang unit locks cmit's mutex, joins its
+threads and reads its keys holds it so. Inline functions need nothing at link time beyond libSystem,
+so both linkers (D572) and every existing build path work unchanged. As with `<fenv.h>` and
+`<stdatomic.h>` (D509), `&thrd_create` in two units are two addresses; C's library-function address
+rule (§7.1.4) is met within a unit. LLVM's world answers this with a libc's own `threads.h`
+(glibc's types are unions over pthread's, the same choice); where the platform has none, clang has
+no answer at all, which is the point to improve on.
+
+## D641. The pthread functions are declared inside the bodies that call them
+*2026-12-13 · `cmit.md` § Headers · Decided (Claude, 2026-12-13, D641)*
+
+**Question:** the header's functions call `pthread_create`, `nanosleep`, `sched_yield` and the rest,
+names ISO C does not reserve, so a strictly conforming program may use them. Where are they declared?
+**Decision:** each as a block-scope `extern` declaration inside the body that calls it, every pointer
+parameter `void *` (so one declaration fits every caller, and none needs a pthread type's name); the
+parameters of the header's own functions are spelled in the implementation's namespace (`__mtx`).
+None of POSIX's names is then visible at file scope: a program may name its own types, tags, members
+and block-scope objects after them, or declare one compatibly. What is left is pinned by tests: a
+file-scope declaration of one with another type, or an object of the name, is refused (they share a
+linkage with the header's), and an object-like macro of the name defined *before* the header rewrites
+its declaration.
+**Alternatives:** *file-scope declarations* — every name visible and clashing with a program's own
+use of it anywhere. *A link name in the implementation's namespace* (`__asm("_pthread_create")` on a
+`__cmit_pthread_create`, or a reserved-prefix rule in lowering) — would close the last two gaps, at
+the price of a front-end feature D187 chose not to need; libSystem exports no reserved aliases of its
+own, so the symbol is `_pthread_create` either way and a program defining a function of that name
+still interposes at link time, as it would under any C library on Darwin.
+**Why:** it removes the visible pollution with no compiler change, and the remaining cases are ones
+the program would meet against any libc that implements `<threads.h>` inline. **Revisit when:** cmit
+grows link names for another reason; the header then moves to them.
+
+## D642. Darwin's errors map to §7.26's answers as each function's paragraph allows
+*2026-12-13 · `cmit.md` § Headers · Decided (Claude, 2026-12-13, D642)*
+
+**Question:** pthread calls answer `errno` codes; §7.26 answers `thrd_success`, `thrd_busy`,
+`thrd_error`, `thrd_nomem` or `thrd_timedout`, but each function only some of them. What maps to what?
+**Decision:** per function, only to the answers its paragraph lists: `EBUSY` (16) is `thrd_busy` for
+`mtx_trylock`; `ETIMEDOUT` (60) is `thrd_timedout` for `cnd_timedwait`; `ENOMEM` (12) and `EAGAIN`
+(35) are `thrd_nomem` for `thrd_create` and `cnd_init` (and a failed `malloc` of the start record
+is `thrd_nomem`); everything else, in every function, is `thrd_error`. `mtx_init` answers
+`thrd_error` for any type but `mtx_plain` and `mtx_timed`, each with or without `mtx_recursive`,
+touching nothing. `thrd_sleep` answers -1 when `nanosleep` fails with `EINTR` (read through libSystem's
+`__error`) and -2 for any other failure (a nanosecond count outside [0, 10⁹), a negative second
+count); `thrd_equal` answers `pthread_equal`'s 1 or 0.
+**Alternatives:** *glibc's one table for all* (`EAGAIN` is `thrd_error` there) — `pthread_create`'s
+`EAGAIN` is "the system lacked the resources", which is what `thrd_nomem` reports, as musl has it.
+*Letting `thrd_busy` or `thrd_nomem` escape from a function not listed for them* — §7.26 says which
+answers each function has; a caller's `switch` should not meet an answer the standard rules out.
+**Why:** exact, per paragraph, and the run tests hold every reachable answer.
+
+## D643. `mtx_timedlock` is a `trylock` that naps until the deadline
+*2026-12-13 · `cmit.md` § Headers · Decided (Claude, 2026-12-13, D643)*
+
+**Question:** Darwin has no `pthread_mutex_timedlock`. How does `mtx_timedlock` wait?
+**Decision:** it tries the lock; when the mutex is busy it reads `TIME_UTC` through `timespec_get`
+and answers `thrd_timedout` once the deadline has passed, else sleeps the lesser of the time left and
+a nap that starts at 1 µs and doubles to 1 ms, and tries again. A free mutex is locked whatever the
+deadline, without reading it (as POSIX's `pthread_mutex_timedlock` does and yalibc's); a malformed
+deadline (`tv_nsec` outside [0, 10⁹)) is `thrd_error` only when the call would have to wait.
+**Alternatives:** *a timed mutex of a condition variable and a flag* — waits without polling, but
+`mtx_t` would stop being `pthread_mutex_t` (D640), and a clang unit locking it with
+`pthread_mutex_lock` would then be wrong. *Polling at a fixed interval* — either burns the processor
+(short) or overshoots short deadlines (long). *Dispatch semaphores* — another layout again.
+**Why:** it keeps the pthreads layout, which is worth more than a wake-up latency that is bounded by
+1 ms; the lock is not fair to a timed waiter against plain lockers, which C does not ask it to be.
+
+## D644. `thrd_create` runs through a trampoline; `int` results travel as the thread's `void *`
+*2026-12-13 · `cmit.md` § Headers · Decided (Claude, 2026-12-13, D644)*
+
+**Question:** a `thrd_start_t` is `int (*)(void *)`, a pthread start routine `void *(*)(void *)`.
+**Decision:** `thrd_create` puts the function and its argument in a 16-byte record from `malloc`, and
+starts the header's own `__cmit_thrd_run`, which copies and frees the record, calls the function, and
+returns its `int` widened to `long` and converted to `void *`; `thrd_exit(res)` is
+`pthread_exit((void *)(long)res)`, and `thrd_join` narrows the value back. Every `int`, `INT_MIN` and
+`INT_MAX` among them, comes back unchanged, and a clang unit's `pthread_join` of cmit's thread reads
+the result as `(long)value`.
+**Alternatives:** *calling the `int` function through a `void *(*)(void *)` pointer* — undefined
+behaviour, and on AArch64 the upper half of `x0` would be garbage. *A static table of start records*
+— a limit on threads in flight for no gain.
+**Why:** the one allocation is freed before the user's function runs, and the value round-trips
+exactly.
+
+## D645. `thrd_exit` in the first thread lets the others run on
+*2026-12-13 · `cmit.md` § Headers · Decided (Claude, 2026-12-13, D645)*
+
+**Question:** C17 is silent on `thrd_exit` called by the thread running `main`; C23 §7.28.5.5p3
+says the program then ends normally after the last thread, as if by `exit(EXIT_SUCCESS)`.
+**Decision:** `thrd_exit` is `pthread_exit` in every thread. In the first one it ends that thread
+alone: its thread-specific destructors run, the other threads run to their ends, and the process
+exits with status 0 — not `res` — when the last one does, flushing standard output, which is what
+libSystem does and what C23 now writes down.
+**Alternatives:** *`exit(res)` from the first thread* — kills the other threads, and contradicts C23.
+**Why:** the pthreads behaviour is C23's rule, so there is nothing to add; a run test pins it.
+
+## D646. In the reference interpreter, the first pthread call stops the run
+*2026-12-13 · `interpreter.md` § Calls out of the module · Decided (Claude, 2026-12-13, D646)*
+
+**Question:** the interpreter runs one thread (D191 holds the machine to it). What does a program
+calling `thrd_create` do there?
+**Decision:** the header's functions are ordinary C the interpreter runs; the first pthread function
+one reaches is a declaration with no body that the interpreter does not host, so the run stops as for
+any such function: `error: @pthread_create has no body and is not a host function this interpreter
+provides; "<cmit>/threads.h":155:11 in @thrd_create`. A path that answers before reaching libSystem (`mtx_init` refusing a type) runs, and a
+program that includes the header and calls nothing runs. A run that stops says nothing a native run is
+held to, so such a program is tested natively only.
+**Alternatives:** *running each new thread to completion inside `thrd_create`* — wrong for any
+program whose threads wait on each other (a deadlock in the reference that the machine never has),
+and "interpreter equals native" would then hold for the programs that do not matter. *Hosting the
+single-threaded functions* (`mtx_*`, `tss_*`, `call_once`, `thrd_current`) — honest only up to the
+first `thrd_create`, and a reference that runs half of a threaded program invites believing it.
+**Why:** a refusal by name is exact and cannot be mistaken for a result. **Revisit when:** the
+interpreter models threads (interleavings it chooses, for testing races), which is where it could
+beat a machine run rather than imitate one.
+
+## D647. `__STDC_NO_THREADS__` is not defined on any target
+*2026-12-13 · `c17.md` § 2 (12) and § 4 (b8) · Decided (Claude, 2026-12-13, D647); supersedes `c17.md`'s
+"`__STDC_NO_THREADS__` is permanent"*
+
+**Question:** `c17.md` held `__STDC_NO_THREADS__` at 1 from C11 on, permanently, because libSystem
+has no `<threads.h>`. With D640, which targets define it?
+**Decision:** none. Darwin has cmit's header; Bitty8 has yalibc's (single-threaded, its
+`thrd_create` answering `thrd_error`, which §7.26.5.1 allows), and freestanding units, whose
+programs may include it too, are the same. The macro stays reserved: defining or undefining it is
+refused from C11 on, as before.
+**Alternatives:** *keep it on Bitty8* — yalibc ships the header and implements every function of it.
+*Keep it under `-ffreestanding`* — §4p6 does not require `<threads.h>` there, but cmit supplies it, and
+a macro saying it does not would be false.
+**Why:** the macro states a fact about the implementation, and the fact changed.
