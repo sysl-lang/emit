@@ -278,12 +278,23 @@ type and rounded to it.
 | `float` ↔ `double` | `fext`, `ftrunc` |
 | `x += y`, `++`, `--` | the operation in the common type, converted back to `x`'s type; `++` adds the constant 1 of the type |
 
-- **Every operation is `rne ignore`, and none carries `contract`** (D381). `#pragma STDC
-  FENV_ACCESS` and `FP_CONTRACT` are read and dropped: a program that changes the rounding mode or
-  reads the status flags is outside what cmit translates, and a product in a sum is two operations
-  rounded twice, on every target. This page once said `FENV_ACCESS ON` became `dyn observe` and
-  that `FP_CONTRACT ON` was the default; neither was built, and contraction by default would let
-  the machine's result differ from the interpreter's, which the tests hold equal (D191).
+- **`#pragma STDC FENV_ACCESS`** (§7.6.1) is honoured with C17's scoping (D550): at file scope it
+  holds until the next of its name; at the start of a compound statement, before every declaration
+  and statement of it, until the statement ends; anywhere else it is refused, in clang's words
+  (`'#pragma STDC FENV_ACCESS' can only appear at file scope or at the start of a compound
+  statement`). `_Pragma("STDC …")` is the same directive. Off — the default, and `DEFAULT` — every
+  operation is `rne ignore`. On, every floating operation is `dyn observe`; `<`, `<=`, `>` and `>=`
+  are `fcmp.P.signal` and `==`, `!=` and the truth tests quiet (D558); a conversion to an integer is
+  `ftoi.*.sat`, which raises invalid and gives the range's nearest end (F.4, D556); a constant
+  expression outside a static initializer folds only where folding raises nothing, and is otherwise
+  computed where it stands (F.8.4, D555); an atomic floating `+=` is the exchange loop's sum.
+- **`FP_CONTRACT`** is parsed and placed as `FENV_ACCESS` is, and nothing is contracted whatever its
+  state (D551): a product in a sum is two operations rounded twice, on every target, so the machine's
+  result is the interpreter's, which the tests hold equal (D191). **`CX_LIMITED_RANGE`** is parsed and
+  placed, and Annex G's algorithms are kept in every state (D552).
+- **`<fenv.h>`** is cmit's own, `static inline` over the IR's environment operations, with Darwin's
+  values and layouts (D553); `FLT_ROUNDS` reads the mode in force (D554); `__STDC_IEC_559__` is
+  defined (D557).
 - **A floating value converted to an integer type that cannot hold its truncation** — or an
   infinity, or a NaN — is undefined in C (§6.3.1.4p1). It is poison, as every other undefined
   arithmetic result is, and under `-fcheck` it traps where the conversion is written (D380). The

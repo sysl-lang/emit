@@ -229,7 +229,7 @@ The selection rules cover, among others:
 | `ext`, `trunc` | `sxtb`/`uxtb`/…, or free (a 32-bit write zeroes the upper half) |
 | `ftoi.s.sat`, `ftoi.u.sat` | `fcvtzs`/`fcvtzu` alone — the hardware saturates and gives 0 for NaN, exactly the `sat` mode |
 | `fma` | `fmadd`; `contract` lets `fmul`+`fadd` fuse into it |
-| float rounding modes | `frintn`/`frintz`/`frintp`/`frintm`/`frinta` for rounding operations; `dyn` reads `fpcr` |
+| float rounding modes | every arithmetic instruction rounds by `FPCR.RMode`: `dyn` and `rne` are the instruction; a static directed mode is `FPCR` set around it by legalisation (D547); `rna` is refused (no environment holds it) |
 | `load`/`store` with `ptr.add` of a constant | the scaled 12-bit unsigned offset form, or the unscaled 9-bit `ldur`/`stur` |
 | `load`/`store` with `ptr.add` of a scaled index | the register-offset form (`ldr w0, [x1, x2, lsl #2]`) |
 | two adjacent loads/stores | `ldp`/`stp` (a post-selection peephole) |
@@ -284,8 +284,26 @@ that does:
 | `load`, `store` of a float | `ldr`/`str` of an `s` or `d` register, in every addressing mode an integer access has |
 | a float constant | +0: `fmov d, xzr`; one of the 256 `fmov` immediates: that `fmov`; any other: its bits in a general register, then `fmov d, x`. No literal pool (D365) |
 
-A rounding operation is its instruction in `rne` and `dyn` and refused by name in `rtz`, `rup`, `rdn`
-and `rna`; `observe`, `nnan`, `ninf`, `nsz` and the permissions select the same instruction (D371).
+A rounding operation is its instruction in `rne` and `dyn`; in `rtz`, `rup` or `rdn` legalisation has
+made it `dyn` between `fenv.round`/`fenv.set.round`, and selection refuses one handed to it as it
+stands; `rna` is refused by legalisation. `observe`, `nnan`, `ninf`, `nsz` and the permissions select
+the same instruction (D371, D547).
+
+**The environment** (**Decided (Claude, 2026-12-12, D548)**):
+
+| IR | AArch64 |
+|---|---|
+| `fenv.round` | `mrs x, fpcr`; `ubfx x, x, #22, #2` |
+| `fenv.set.round %m` | `ubfx x1, %m, #0, #2`; `mrs x, fpcr`; `and x, x, #~(3 << 22)`; `orr x, x, x1, lsl #22`; `msr fpcr, x` |
+| `fenv.flags` | `mrs x, fpsr`; `ubfx x, x, #0, #5` |
+| `fenv.set.flags %f` | the same over `fpsr`'s bits 0 to 4 |
+| `fcmp.P.signal` | `fcmpe` in place of `fcmp`, as a value and as a condition |
+
+The registers' other bits — flush-to-zero, default-NaN, the trap enables, `FPSR`'s input-denormal and
+saturation flags — are left as they were. `mrs` and `msr` have the `fpenv` effect in MIR, and selection
+defers a pure operation that rounds to its user only where nothing between them touches the
+environment. The MIR interpreter holds `FPCR` and `FPSR`, rounds by `FPCR.RMode` and raises into `FPSR`.
+
 `contract` does not yet fuse a multiply and an add, the rounding operations (`frint*`) have no IR
 operation yet, and `fcmp` against zero does not use the immediate form. `f16`, `bf16` and `f128` are
 refused by legalisation (D361).

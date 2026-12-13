@@ -83,6 +83,84 @@ impl Lowerer
     // Whether the checker gave `e` a constant value, integer or floating.
     folded(self, e: Expr) -> bool = self.value_of(e).is_some() || self.fvalue_of(e).is_some() || self.cvalue_of(e).is_some()
 
+    // -- folds where `FENV_ACCESS` is on (F.8.4, D555) --------------------------------------------
+
+    // The folded value of `x`, integer or floating, in the floating type `t`.
+    private real_in(self, x: Expr, t: CType) -> real
+        self.fvalue_of(x) match
+            Some(v) -> return convert_float_value(self.single(unqual(self.type_of(x))), self.single(t), v)
+            None -> ()
+
+        float_of_int(self.t, self.tables.int_kind(unqual(self.type_of(x))), self.value_of(x).unwrap_or(0), self.single(t))
+
+    // Whether the folded `x` converts to the floating type `t` raising nothing.
+    private converts_exactly(self, x: Expr, t: CType) -> bool
+        val xt = unqual(self.type_of(x))
+
+        self.fvalue_of(x) match
+            Some(v) -> return float_converts_exactly(self.single(xt), self.single(t), v)
+            None -> ()
+
+        self.value_of(x) match
+            Some(n) -> int_converts_exactly(self.t, self.tables.int_kind(xt), n, self.single(t))
+            None -> false
+
+    // Whether the floating constant the checker folded `e` to stands for `e`: a constant does, as do
+    // `<math.h>`'s values; an operation does where its operands do and computing it raised nothing; a
+    // conversion where it is exact. Anything else is computed where it stands.
+    exact_fold(self, e: Expr) -> bool = e.kind match
+        FloatLit(_) -> true
+        IntLit(_, _) -> true
+        CharLit(_, _) -> true
+        Name(_) -> true
+        Call(_, _) -> true
+        SizeofExpr(_) -> true
+        SizeofType(_) -> true
+        AlignofType(_) -> true
+        Unary(op, x) -> (op == "+" || op == "-" || op == "~" || op == "!") && self.int_fold_ok(x) && self.exact_fold(x)
+        Cast(_, x) -> self.exact_fold(x) && self.int_fold_ok(x) && (!is_floating(unqual(self.type_of(e))) || self.converts_exactly(x, unqual(self.type_of(e))))
+        Binary(op, l, r) ->
+            val t = unqual(self.type_of(e))
+
+            if !self.exact_fold(l) || !self.exact_fold(r) || !self.int_fold_ok(l) || !self.int_fold_ok(r) then return false
+
+            if !is_floating(t) || !(op == "+" || op == "-" || op == "*" || op == "/") then return true
+
+            self.converts_exactly(l, t) && self.converts_exactly(r, t) && folds_exactly(self.single(t), op, self.real_in(l, t), self.real_in(r, t))
+        Cond(c, y, n) -> self.exact_fold(c) && self.exact_fold(y) && self.exact_fold(n)
+        Generic(_, _) -> self.exact_fold(self.c.checker.selected(e))
+        _ -> false
+
+    // Whether the integer constant the checker folded `e` to stands for `e`: one computed from floating
+    // values only where those stand for themselves, a relational comparison with no NaN (which would
+    // raise invalid), and a floating value converted to an integer only where it is a whole number the
+    // type holds.
+    int_fold_ok(self, e: Expr) -> bool = e.kind match
+        Binary(op, l, r) ->
+            val floats = is_floating(unqual(self.type_of(l))) || is_floating(unqual(self.type_of(r)))
+
+            if !floats then return true
+
+            if !self.exact_fold(l) || !self.exact_fold(r) then return false
+
+            val relational = op == "<" || op == "<=" || op == ">" || op == ">="
+            val nan = (x: Expr) -> self.fvalue_of(x) match
+                Some(v) -> v != v
+                None -> false
+
+            !(relational && (nan(l) || nan(r)))
+        Cast(_, x) ->
+            if !is_floating(unqual(self.type_of(x))) || is_floating(unqual(self.type_of(e))) then return true
+
+            if !self.exact_fold(x) then return false
+
+            val v = self.fvalue_of(x).unwrap_or(0.0)
+            val k = self.tables.int_kind(unqual(self.type_of(e)))
+
+            k == Bool || (v == v.trunc() && real(int_of_float(self.t, k, v)) == v)
+        Unary(op, x) -> if op == "!" && is_floating(unqual(self.type_of(x))) then self.exact_fold(x) else true
+        _ -> true
+
     // Whether the floating C type `t` is binary32 on the target.
     single(self, t: CType) -> bool = self.t.single(float_kind(t))
 
@@ -128,13 +206,18 @@ impl Lowerer
     // A constant operand becoming a floating value is converted here, as the checker folds it, not
     // by an operation.
     float_conv(*self, x: V, to: CType) -> ir.ValueId
-        val env = ir.fp_default()
+        val env = self.fenv()
 
         if !is_floating(x.ty)
             if !is_integer(x.ty) then return self.placeholder(to).v
 
+            // Where `FENV_ACCESS` is on a constant is converted here only when that is exact (F.8.4,
+            // D555); otherwise the conversion runs, rounding by the mode in force and raising inexact.
             self.const_int(x.v, x.ty) match
-                Some(n) -> return self.float_value(to, float_of_int(self.t, self.tables.int_kind(x.ty), n, self.single(to)))
+                Some(n) ->
+                    val f = float_of_int(self.t, self.tables.int_kind(x.ty), n, self.single(to))
+
+                    if !self.strict || int_converts_exactly(self.t, self.tables.int_kind(x.ty), n, self.single(to)) then return self.float_value(to, f)
                 None -> ()
 
             return self.b.itof(self.signed(x.ty), self.value_type(to, Span(0, 0)), env, x.v)
@@ -147,14 +230,18 @@ impl Lowerer
             if have == want then return x.v
 
             self.const_float(x.v, x.ty) match
-                Some(c) -> return self.float_value(to, convert_float_value(have, want, c))
+                Some(c) -> if !self.strict || float_converts_exactly(have, want, c) then return self.float_value(to, convert_float_value(have, want, c))
                 None -> ()
 
             return if want then self.b.ftrunc(self.value_type(to, Span(0, 0)), env, x.v) else self.b.fext(self.value_type(to, Span(0, 0)), env, x.v)
 
         if !is_integer(to) then return self.placeholder(to).v
 
-        self.b.ftoi(self.signed(to), if self.opts.check then ir.FiTrap else ir.FiPoison, self.value_type(to, Span(0, 0)), env, x.v)
+        // Where `FENV_ACCESS` is on, a value the integer cannot hold raises invalid and gives an
+        // unspecified value (F.4): the saturated one, not poison (D556).
+        val mode = if self.opts.check then ir.FiTrap else if self.strict then ir.FiSat else ir.FiPoison
+
+        self.b.ftoi(self.signed(to), mode, self.value_type(to, Span(0, 0)), env, x.v)
     end float_conv
 
     // A fresh stack slot for `t`'s bytes, and its address.
@@ -271,14 +358,15 @@ impl Lowerer
 
         if is_error(ty) then return self.placeholder(t_int())
 
+        // Where `FENV_ACCESS` is on, a fold stands only where it raised nothing (F.8.4, D555).
         self.value_of(e) match
-            Some(v) -> return V(self.int_value(unqual(ty), v), unqual(ty))
+            Some(v) -> if !self.strict || self.int_fold_ok(e) then return V(self.int_value(unqual(ty), v), unqual(ty))
             None -> ()
 
         // A floating constant, and an arithmetic constant expression the checker folded in its type's
         // format (§6.6p8), is its value.
         self.fvalue_of(e) match
-            Some(x) -> return V(self.float_value(unqual(ty), x), unqual(ty))
+            Some(x) -> if !self.strict || self.exact_fold(e) then return V(self.float_value(unqual(ty), x), unqual(ty))
             None -> ()
 
         // A complex or imaginary constant is its parts.
@@ -855,7 +943,7 @@ impl Lowerer
         if is_floating(ct)
             val k = if op == "+" then ir.FbAdd elif op == "-" then ir.FbSub elif op == "*" then ir.FbMul else ir.FbDiv
 
-            return V(self.b.fbin(k, ir.fp_default(), x, y), ct)
+            return V(self.b.fbin(k, self.fenv(), x, y), ct)
 
         V(self.arith(op, x, y, ct), ct)
     end arith_of
@@ -894,7 +982,7 @@ impl Lowerer
 
         // A floating value is true unless it compares equal to zero: a NaN is true, and so is its `!`
         // false.
-        if is_floating(v.ty) then return self.b.fcmp(if want then ir.FpUne else ir.FpOeq, ir.fp_default(), v.v, self.float_value(v.ty, 0.0))
+        if is_floating(v.ty) then return self.b.fcmp(if want then ir.FpUne else ir.FpOeq, self.fenv(), v.v, self.float_value(v.ty, 0.0))
 
         if is_fp(v.ty) then return self.complex_truth(v, want)
 
@@ -935,7 +1023,13 @@ impl Lowerer
             x = self.conv(a, ct, e.span)
             y = self.conv(b, ct, e.span)
 
-            return self.b.fcmp(if want then p else finverse(p), ir.fp_default(), x, y)
+            // Where `FENV_ACCESS` is on a relational operator is IEEE 754's signalling comparison,
+            // raising invalid for a NaN, and `==` and `!=` the quiet one (F.3, D558).
+            val pred = if want then p else finverse(p)
+
+            if self.strict && !(op == "==" || op == "!=") then return self.b.fcmp_signal(pred, self.fenv(), x, y)
+
+            return self.b.fcmp(pred, self.fenv(), x, y)
         else
             val ct = self.tables.common(a.ty, b.ty)
 
@@ -1157,6 +1251,34 @@ impl Lowerer
 
         V(self.conv(V(v, pt), t, e.span), t)
 
+    // `<fenv.h>`'s and `<float.h>`'s builtins (D553, D554): the IR's environment operations over
+    // `int`s. `__builtin_flt_rounds` is the mode's code moved to C's numbering, `(code + 1) & 3`: 0
+    // toward zero, 1 to nearest, 2 upward, 3 downward.
+    fenv_call(*self, name: string, args: Buf[Expr], e: Expr) -> V
+        var vs: Buf[ir.ValueId] = buf()
+
+        for a in args
+            vs.push(self.conv(self.rv(a), t_int(), a.span))
+
+        self.at(e.span.start)
+
+        if name == "__cmit_fenv_round" then return V(self.b.fenv_round(), t_int())
+
+        if name == "__cmit_fenv_flags" then return V(self.b.fenv_flags(), t_int())
+
+        if name == "__cmit_fenv_set_round"
+            self.b.fenv_set_round(vs[0])
+            return V(NO_VALUE, t_void())
+
+        if name == "__cmit_fenv_set_flags"
+            self.b.fenv_set_flags(vs[0])
+            return V(NO_VALUE, t_void())
+
+        val next = self.b.arith(ir.ArAdd, ir.OvWrap, self.b.fenv_round(), self.int_value(t_int(), 1))
+
+        V(self.b.bit(ir.BwAnd, next, self.int_value(t_int(), 3)), t_int())
+    end fenv_call
+
     call(*self, callee: Expr, args: Buf[Expr], e: Expr) -> V
         val ret = unqual(self.type_of(e))
 
@@ -1165,6 +1287,8 @@ impl Lowerer
                 if is_overflow_builtin(n) then return self.overflow(n, args, e)
 
                 if is_float_builtin(n) then return self.classify(n, args, e)
+
+                if fenv_builtin(n).is_some() then return self.fenv_call(n, args, e)
 
                 complex_builtin(n) match
                     Some((what, k)) -> return self.part_builtin(what, k, args[0], e)
@@ -1322,8 +1446,11 @@ impl Lowerer
                 elif name == "__builtin_islessgreater" then ir.FpOne
                 else ir.FpUno
 
-            return self.truth_value(self.b.fcmp(p, env, self.conv(vs[0], ct, e.span), self.conv(vs[1], ct, e.span)))
+            // Quiet comparisons, raising invalid only for a signalling NaN where `FENV_ACCESS` is on.
+            return self.truth_value(self.b.fcmp(p, self.fenv(), self.conv(vs[0], ct, e.span), self.conv(vs[1], ct, e.span)))
 
+        // The classifications raise nothing, a signalling NaN's invalid included (IEEE 754 § 5.7.2), so
+        // they ignore the flags wherever they are.
         val x = vs[vs.len() - 1]
         val single = self.single(x.ty)
         val inf = self.float_value(x.ty, real.from_bits(0x7FF0_0000_0000_0000))

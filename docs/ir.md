@@ -132,7 +132,8 @@ There is one deferred-error value, **poison**. There is no `undef`.
 - Using poison where a decision is made is **undefined behaviour** (below): a branch condition, a
   `switch` selector, an `if` condition, a load or store address, a call target, a `copy`'s or
   `fill`'s pointers and length (even a length of zero), an `alloca`'s size, a `stack.restore`'s
-  mark, a host function's argument, and a byte a host function decides on (`strlen`, `memcmp`). A
+  mark, a `fenv.set.round`'s or `fenv.set.flags`'s operand, a host function's argument, and a byte a
+  host function decides on (`strlen`, `memcmp`). A
   value stored, or a `fill`'s byte, is not a decision: it writes poison bytes. A poison operand of
   an operation in a `trap` mode, a division's divisor among them, is undefined behaviour too, as an
   item of its own (8, below).
@@ -375,9 +376,28 @@ Every float operation carries its **environment**:
 - a rounding mode: `rne` (round to nearest, ties to even), `rtz`, `rup`, `rdn`, `rna`, or `dyn`
   (read the current mode at run time);
 - an exception mode: `ignore` (status flags are not observed) or `observe` (the operation reads and
-  writes the status flags and has the `fpenv` effect).
+  writes the status flags).
+
+An operation in `dyn` or in `observe` has the `fpenv` effect, since it reads the environment or writes
+it; one in a static mode that ignores the flags has none (**Decided (Claude, 2026-12-12, D540)**).
 
 The default is `rne ignore` and is not printed: `fadd %a, %b` is `fadd.rne.ignore %a, %b`.
+
+**What each mode promises** (**Decided (Claude, 2026-12-12, D545)**). A static directed mode (`rtz`,
+`rup`, `rdn`, `rna`) rounds as it says whatever mode is in force, and `dyn` by the mode in force. `rne`
+may assume the mode in force is round-to-nearest: run while another mode is, its result is rounded
+either to nearest or by that mode — C's `FENV_ACCESS OFF` contract, which spares every target a mode
+change around each operation. An `ignore` operation's effect on the flags is unspecified: the machine
+may raise them, the interpreter raises nothing. An `observe` operation raises exactly IEEE 754's flags,
+and **underflow is detected before rounding** — raised when the result is inexact and the exact value is
+below the smallest normal, even where it rounds up to it — as AArch64 detects it while `FPCR.AH` is clear
+(**Decided (Claude, 2026-12-12, D546)**). The exact operations raise only for a signalling NaN, `frem`
+also for an infinite dividend or a zero divisor, `ftoi` invalid out of its result type's range and
+inexact for a dropped fraction.
+
+`fcmp.P.signal` is IEEE 754's signalling comparison: it raises invalid for any NaN operand, where
+`fcmp.P` raises it only for a signalling NaN. The predicate's value is the same (**Decided (Claude,
+2026-12-12, D543)**).
 
 A NaN result's sign and payload are **not specified**: each execution gives some quiet NaN, and the
 interpreter may give any. IEEE 754 leaves the choice between two NaN operands' payloads open, and
@@ -411,6 +431,24 @@ four minimum and maximum operations — do not read their rounding mode.
 An assumption applies to every float operand and to a float result of every float operation, the
 sign operations, comparisons and conversions included; where the result is not a float (`fcmp`,
 `ftoi`) it is poison when an operand breaks the assumption (**Decided (Claude, 2026-12-11, D307)**).
+
+### The floating-point environment
+
+The environment is a dynamic rounding mode and five sticky status flags, as IEEE 754 defines them. A
+program starts with the mode round-to-nearest and no flag raised. Four operations read and write it,
+each with the `fpenv` effect alone:
+
+| operation | what it does |
+|---|---|
+| `%m = fenv.round` | the mode in force, as an `i32` code: `rne` 0, `rup` 1, `rdn` 2, `rtz` 3 |
+| `fenv.set.round %m` | makes the mode the one `%m`'s low two bits name |
+| `%f = fenv.flags` | the flags raised, as an `i32`: invalid 1, divide-by-zero 2, overflow 4, underflow 8, inexact 16 |
+| `fenv.set.flags %f` | makes the flags `%f`'s low five bits |
+
+A writing's operand being poison is undefined behaviour (a decision, item 3 below); every other operand
+is defined. The codes are AArch64's `FPCR.RMode` order and `FPSR`'s bit order, so the first target moves
+them with no table; no code names `rna`, which no environment holds, or `dyn`, which is no mode
+(**Decided (Claude, 2026-12-12, D541)**).
 
 ### Pointers and provenance
 

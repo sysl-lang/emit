@@ -55,7 +55,7 @@ into a loop.
 | IR value | interpreter value |
 |---|---|
 | `iN` | its bits (one `u64` per 64, as the module's constants are held) and a poison flag |
-| `f32`, `f64` | its IEEE bits in an integer's words, a poison flag and a float mark; arithmetic in the format's own precision, rounding to nearest with ties to even; a NaN result by the rule above |
+| `f32`, `f64` | its IEEE bits in an integer's words, a poison flag and a float mark; arithmetic in the format's own precision, rounding in the operation's mode and raising its flags (D542, D544); a NaN result by the rule above |
 | `f16`, `bf16`, `f128` | not interpreted: an operation reading or making one is refused by name |
 | `ptr` | an address, a provenance (an allocation, or none, or "wildcard over the exposed set" for `ptr.from_exposed` before it is resolved), and a poison flag |
 | vector | one of the above per lane |
@@ -73,10 +73,16 @@ D300–D304):** an `f32` or `f64` is its bits in the same words with a float mar
 that only moves a value keeps a NaN's payload; the rounding operations are the host's own arithmetic
 in the value's format, and `itof` and `ftoi` are computed on the bits for an integer of any width; an
 arithmetic NaN result is always the canonical quiet NaN (the earlier text's host-dependent choice and
-its `--nan=random` are not built); a rounding operation runs in `rne` and in `dyn` — nothing in the
-interpreter changes the dynamic mode — and is refused by name in `rtz`, `rup`, `rdn` and `rna`
-(`` `fadd.rtz` is not interpreted: the interpreter rounds to nearest, ties to even ``), while an
-exact operation runs in every mode; `observe` computes the same value, its flags having no reader.
+its `--nan=random` are not built). **Decided (Claude, 2026-12-12, D542, D544, D545), superseding
+D303:** the machine holds the floating-point environment — the rounding mode's code and the five flags,
+starting from the default — which the four `fenv.*` operations read and write; a `dyn` operation rounds
+in the mode held and an `observe` one raises its flags into those held, while an `ignore` one's are
+dropped. The four modes the hardware has are the host's own arithmetic in a `@strict_fp` body, the
+host's mode set through `sysl.fenv` and its flags read back; `rna` is computed in a wider format and
+rounded by hand (`round_bits`), which also rounds `itof` from an integer of any width in every mode;
+the exact operations' flags are computed from their operands. Underflow is detected before rounding,
+as the AArch64 host detects it (D546). The C library's functions the interpreter hosts (`sqrt`,
+`fmod`, `fabs`) follow the environment and raise their flags, as libSystem's do.
 A `ftoi.*.trap` out of range ends the run as `trap (conversion)`. **Decided (Claude, 2026-12-10, D90):**
 a pointer is its address in the same words, the target's pointer width (8 to 64 bits, whole bytes),
 and its provenance, an allocation or none; `ptr.from_exposed` resolves at the cast (D91), so no

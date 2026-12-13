@@ -3594,6 +3594,8 @@ without more care than this item has; it is the route to take when the modes are
 **Why:** a refusal by name is safe; a silently wrong rounding in the reference is the worst
 failure a reference can have.
 
+*Superseded by D542 (every mode, the environment as machine state) and D544 (`rna`).*
+
 ## D304. `f16`, `bf16` and `f128` are not interpreted
 *2026-12-11 · `interpreter.md` § Values · Decided (Claude, 2026-12-11, D304)*
 
@@ -4094,6 +4096,8 @@ which are rare and say `dyn`.
 **Why:** the same boundary as the reference (D303), so nothing is selected that cannot be
 checked against it.
 
+*Superseded by D547 (legalisation sets a directed mode around the operation) and D548.*
+
 ## D372. Floats at Darwin's boundary: `v0`–`v7`, the stack at their own size, variadic ones in slots
 *2026-12-12 · `aarch64.md` § The calling convention · Decided (Claude, 2026-12-12, D372)*
 
@@ -4152,6 +4156,9 @@ rules of §7.6.1 and §7.12.2 need the pragma to reach the parser as a token, an
 runs `dyn` and `observe` in the default environment anyway (D303), so nothing could be tested.
 **Why:** one result for a C expression on every target and at every level is worth more than a
 fused multiply nobody asked for; a program that wants one calls `fma`.
+
+*Superseded in part by D550 (the pragmas are honoured), D553 (`<fenv.h>`) and D554 (`FLT_ROUNDS`);
+D551 keeps `contract` off.*
 
 ## D382. `va_arg(ap, float)` reads the low four bytes of the `double` that was passed
 *2026-12-12 · `cmit.md` § Functions, calls, globals · Decided (Claude, 2026-12-12, D382)*
@@ -5266,3 +5273,296 @@ input starting with `-` as a linker flag (`-l<name>`, `-L<dir>`) and skipped the
 **Decision:** such an operand is kept as an input file by writing it as `./-x.o` for the linker, and is
 checked for readability like any other file.
 **Why:** `--` exists to say "this is a file"; the linker must be handed it as one.
+
+## D540. `dyn` is the `fpenv` effect, as `observe` is
+*2026-12-12 · `ir.md` § Floating point · Decided (Claude, 2026-12-12, D540)*
+
+**Question:** `ir.md` gave the `fpenv` effect to an `observe` operation only. A `dyn ignore` operation
+reads the rounding mode in force, which a `fenv.set.round` or a call may change: may it be merged with a
+twin, hoisted out of a loop or moved past a call?
+**Decision:** no. An operation in `dyn` or `observe` has the `fpenv` effect (`fp_touches`); one in a
+static mode that ignores the flags is pure. The optimiser keeps every operation with the effect in the
+skeleton, where it was written, and selection does not move one.
+**Alternatives:** *A read/write split* — `dyn ignore` a reader of the environment that two of may
+share across nothing that writes it, as loads share a memory version. More precise, and what LLVM's
+constrained intrinsics cannot say; but code that reaches `dyn` is code that asked for the environment
+(C's `FENV_ACCESS ON`), where clang's strict mode gives up the same rewrites, and a second effect bit
+for one class of operation is cost every pass pays. Revisit when a front end that leans on `dyn` for
+speed arrives. *No effect, as before* — an operation that reads the mode could cross the write that
+sets it, which is wrong.
+**Why:** the environment is state, and an operation that reads it is ordered against what writes it.
+One bit, already in the effect set, says it; `rne ignore` code keeps every rewrite it had, which the
+benchmark shows unmoved.
+
+## D541. The environment's four operations, in AArch64's encodings
+*2026-12-12 · `ir.md` § The floating-point environment · Decided (Claude, 2026-12-12, D541)*
+
+**Question:** how does IR read and write the rounding mode and the status flags — operations, or calls
+of a host ABI (`fegetround` and its kin)?
+**Decision:** four operations, each with the `fpenv` effect alone: `fenv.round` and `fenv.flags` give an
+`i32`, `fenv.set.round %m` and `fenv.set.flags %f` take one. A rounding mode's code is `FPCR.RMode`'s
+order — `rne` 0, `rup` 1, `rdn` 2, `rtz` 3; the flags are IEEE 754's order, which is `FPSR` from bit 0 —
+invalid 1, divide-by-zero 2, overflow 4, underflow 8, inexact 16. A writing reads its operand's low two
+(five) bits, so every operand is defined; a poison operand is undefined behaviour (a decision, item 3).
+There is no code for `rna` or `dyn`: no environment holds the one, and the other is not a mode.
+**Alternatives:** *Calls of the C library's functions* — the optimiser would see a call's every effect
+for what is one register access, and the interpreter would need host functions that are a front end's
+library, not the IR's. *A whole-environment value* (`fenv.get` of an opaque `fenv_t`) — what is in it is
+a target's (`FPCR`'s flush-to-zero and trap enables, x86's `MXCSR` masks), and the IR would have to
+define the parts it cannot see. *Codes of the IR's own order* — every target would then pay a table;
+AArch64's order costs AArch64 nothing and x86 or RISC-V four entries.
+**Why:** the environment the IR defines is two things, a mode and five flags; four operations name
+exactly them, with an effect the optimiser already understands, and the first target moves the bits
+with no table.
+
+## D542. The interpreter's environment is machine state; the four hardware modes are the host's
+*2026-12-12 · `interpreter.md` § Values · Decided (Claude, 2026-12-12, D542). Supersedes D303.*
+
+**Question:** how does the interpreter run every rounding mode and raise the five flags?
+**Decision:** the machine holds the rounding mode's code and the flags, starting from the default
+environment; a `dyn` operation rounds in the mode held, an `observe` one ORs its flags into those held,
+and the four environment operations read and write them. An operation in `rne`, `rup`, `rdn` or `rtz`
+is computed by the host's own `f32` or `f64` arithmetic in a sysl `@strict_fp` body, the host's mode set
+to the operation's through `sysl.fenv` and its flags read back and cleared, the host's mode put back.
+The exact operations' flags are computed from the operands (a signalling NaN's invalid, `frem`'s, a
+comparison's), and `itof` and `ftoi` round and raise on the bits, for an integer of any width.
+**Alternatives:** *A software float for everything* — exact in every mode, but `sysl.softfloat` rounds
+to nearest only and raises nothing, so it would be a private copy of the standard library's machinery
+(the user's rule of 2026-12-11) for the four modes the host's unit already gives bit for bit. *The rne
+result and an error-free transformation* (D303's alternative) — needs the same care at underflow the
+host already takes.
+**Why:** IEEE 754 fixes each mode's result and flags to the bit, so the host's unit is an oracle, and
+`sysl.fenv` is the standard library's way to reach it. The interpreter runs on AArch64, so its
+tininess is the machine's (D546).
+
+## D543. A signalling comparison is a flag on `fcmp`
+*2026-12-12 · `ir.md` § Floating point · Decided (Claude, 2026-12-12, D543)*
+
+**Question:** IEEE 754 has a quiet and a signalling form of each ordered comparison, and C's `<` is the
+signalling one where `isless` is quiet. Does the IR need both?
+**Decision:** yes: `fcmp.P.signal` raises invalid for any NaN operand, where `fcmp.P` raises it only for
+a signalling NaN. The predicate is the same fourteen, `signal` a field of `OpFCmp`; it changes no value,
+only the flags an `observe` comparison raises. AArch64 selects it as `fcmpe`.
+**Alternatives:** *Signalling by predicate* — `olt` signalling, `ult` quiet: `!(a < b)`, which a front
+end writes as the unordered opposite `uge`, must signal too, so the kind is not the predicate's. *A
+flag among the assumptions* — it is no assumption or permission, and would be printed among them.
+**Why:** the two forms are distinct IEEE operations; the bit costs nothing where flags are ignored.
+
+## D544. `rna` is computed in a wider format and rounded by hand
+*2026-12-12 · `interpreter.md` § Values · Decided (Claude, 2026-12-12, D544)*
+
+**Question:** `rna`, ties away from zero, is no hardware mode: how does the interpreter compute it?
+**Decision:** an operation whose round-to-nearest result is exact is the same in every mode. Otherwise
+the operation is computed in a wider format — `f64` for `f32`, sysl's software `f128` for `f64` — where
+a product is exact, a sum's error is found by two-sum, and a quotient that lands on a boundary of the
+narrower format is exact there (one that does not lands on the same side of every boundary as the true
+quotient); the wider result, carrying two more bits with the error's side in the lowest, is rounded to
+the narrower format by `round_bits`, which handles every mode, overflow and subnormals. A square root is
+never halfway between two floats, so its `rna` is its `rne`. `round_bits` also rounds `itof` from an
+integer of any width, in every mode. The tests hold `round_bits` to the host in the four modes the host
+has, on random operands across the whole range.
+**Alternatives:** *Refuse `rna`* — the IR names it (RISC-V's `RMM`, C23's `FE_TONEARESTFROMZERO`), and
+the reference must run what the IR names. *Drop it from the IR* — the same, and a target that has it
+in hardware (RISC-V) would have no way to say it.
+**Why:** exact, short, and checked against the host on every mode the host has.
+
+## D545. `ignore` leaves the flags unspecified, and `rne` assumes the default mode
+*2026-12-12 · `ir.md` § Floating point · Decided (Claude, 2026-12-12, D545)*
+
+**Question:** what does an `ignore` operation do to the flags, and what does an `rne` operation round to
+while another mode is in force?
+**Decision:** an `ignore` operation's effect on the flags is unspecified: the machine may raise them
+(AArch64's instructions do), the interpreter raises nothing, and a program that reads flags an `ignore`
+operation could have raised cannot count on either. An operation in `rne` may assume the mode in force
+is round-to-nearest: run while another is, its result is rounded either to nearest or by the mode in
+force. A static directed mode (`rtz`, `rup`, `rdn`, `rna`) rounds as it says whatever is in force, and
+`dyn` by what is.
+**Alternatives:** *`rne` rounds to nearest always* — every AArch64 arithmetic instruction rounds by
+`FPCR`, so each `rne` operation would need the mode set around it, or every function a prologue setting
+it: a cost on all code for what C calls undefined (§7.6.1p2, `FENV_ACCESS OFF` code run in another
+mode). *`ignore` raises nothing* — the same cost, to clear what the machine raised.
+**Why:** this is C's `FENV_ACCESS OFF` contract, which is what `rne ignore` is for; a target with static
+rounding (RISC-V) honours `rne` exactly, and nothing the default code does changes.
+
+## D546. Underflow is detected before rounding, as AArch64 detects it
+*2026-12-12 · `ir.md` § Floating point · Decided (Claude, 2026-12-12, D546)*
+
+**Question:** IEEE 754 lets an implementation detect tininess before or after rounding. Which does the
+IR's underflow flag follow? (This item's brief said AArch64 detects it after rounding.)
+**Decision:** before rounding: underflow is raised when the result is inexact and the exact value is
+below the smallest normal, even where it rounds up to it. AArch64 does this while `FPCR.AH` is clear,
+which Darwin leaves it — measured: `(1 + 2^-52) × (2^-1022 − 2^-1074)`, which rounds to `2^-1022`,
+raises underflow and inexact in clang's code on this machine. x86 and RISC-V detect after rounding; a
+target that differs differs only at that one boundary, and its back end says so when it arrives.
+**Alternatives:** *After rounding* — what the brief expected, and x86's; the reference would then
+disagree with the machine it is held to.
+**Why:** the reference and the first machine must agree to the bit, flags included.
+
+## D547. A static directed mode is the mode set around the operation, in legalisation
+*2026-12-12 · `mir.md` § Legalisation · Decided (Claude, 2026-12-12, D547)*
+
+**Question:** AArch64 has no instruction that names a rounding mode (but `frint*` and `fcvt*` for
+rounding to an integer, which the IR has no operation for). How is `fadd.rtz` lowered?
+**Decision:** where the target's table says no instruction names a mode (`static_rounding` false),
+legalisation writes an operation that rounds in `rtz`, `rup` or `rdn` as `%old = fenv.round;
+fenv.set.round <code>; <the operation in dyn>; fenv.set.round %old`. The exception mode and the
+assumptions are kept; the flags are not touched, so an `observe` one raises what it would. `rna`, which
+no environment holds, is refused by name. The legality checker refuses a static directed mode left in
+legal code. An exact operation in any mode passes through.
+**Alternatives:** *In selection* — the bracket is target-neutral IR, and every target without static
+rounding (AArch64, x86-64's SSE) would write it again. *Merge adjacent brackets of one mode* — a
+peephole for later; a static directed mode is rare in what front ends write.
+**Why:** IR to IR with the IR's own operations, so the interpreter checks it (the legalised code runs
+as the original does) and selection needs nothing new for it.
+
+## D548. AArch64: `mrs`/`msr` of `FPCR` and `FPSR`, `fcmpe`, and nothing that rounds moves past them
+*2026-12-12 · `aarch64.md` § Selection · Decided (Claude, 2026-12-12, D548)*
+
+**Question:** how does AArch64 select the environment, and what keeps the machine's rounding where the
+IR's is?
+**Decision:** `fenv.round` is `mrs x, fpcr` and `ubfx x, x, #22, #2`; `fenv.set.round %m` is `ubfx` of
+`%m`'s low two bits, `mrs`, `and` clearing the field, `orr … lsl #22`, `msr fpcr`; the flags the same
+over `FPSR`'s bits 0 to 4. The other bits of both registers are left as they were. A signalling
+comparison is `fcmpe`. `mrs` and `msr` have the `fpenv` effect in MIR. Selection defers a pure operation
+to its one user only where nothing between them touches the environment, if it rounds: an `rne`
+operation feeding the `dyn` operation of a static mode's bracket is computed before the bracket.
+The MIR interpreter holds `FPCR` and `FPSR`, rounds by `FPCR.RMode` and raises into `FPSR`, with the
+reference interpreter's rounding. Encodings are pinned from `clang -arch arm64 -c` and `otool -t`.
+**Alternatives:** *`bfi` for the insertion* — one instruction fewer, a new MIR operation; `and` and
+`orr` with a shifted operand exist. *Every float MIR operation with the `fpenv` effect* — nothing in MIR
+moves an operation today, and selection is where order is decided.
+**Why:** the cheapest correct sequences, and the environment's other controls (flush-to-zero, trap
+enables a C library may set) survive cmit's writes.
+
+## D549. An observed conversion to a narrow integer raises what the narrow conversion raises
+*2026-12-12 · `mir.md` § Legalisation · Decided (Claude, 2026-12-12, D549)*
+
+**Question:** `ftoi` raises invalid when the value is out of the result type's range and inexact when it
+drops a fraction. Legalisation converts to the register's width first: `ftoi.s.sat i8, 300.5` is
+`fcvtzs w` (in range, inexact) then a clamp — the wrong flags. What does it write under `observe`?
+**Decision:** the flags are read before the register's conversion; after it, where the value is out of
+the narrow range, the flags are written back as those from before with invalid added, and elsewhere
+left as the conversion left them. A `poison` conversion's value is frozen for the test. A `trap` mode
+traps there instead and needs nothing.
+**Alternatives:** *Define `ftoi`'s flags by the register's conversion* — the IR's semantics would then
+depend on the target's register widths.
+**Why:** the IR's `ftoi` says what its own type does; legalisation keeps it.
+
+## D550. cmit follows `FENV_ACCESS`; standard pragmas reach the parser as tokens
+*2026-12-12 · `cmit.md` § Floating point · Decided (Claude, 2026-12-12, D550). Supersedes D381's pragma half.*
+
+**Question:** how does cmit honour `#pragma STDC FENV_ACCESS` and its scoping (§6.10.6p2, §7.6.1p2)?
+**Decision:** the preprocessor turns a standard pragma (`#pragma STDC` or `_Pragma("STDC …")`) into one
+token — an identifier no source can spell — that the parser reads where the pragma stands: at file
+scope an external item, at the start of a compound statement a statement; anywhere else it is refused
+with clang's words (`'#pragma STDC FENV_ACCESS' can only appear at file scope or at the start of a
+compound statement`, and the same for the other two, where clang says `'#pragma fp_contract'` for
+`FP_CONTRACT`). A malformed or unknown one is warned of with clang's words and dropped; its words are
+not macro-expanded. Lowering follows the state: on, every floating operation is `dyn observe`, a
+relational comparison signals, a conversion to an integer saturates (D556), constants fold only where
+exact (D555), and an atomic floating step is the exchange loop's; off (and `DEFAULT`), `rne ignore` as
+before. A compound statement's pragma holds to its end.
+**Alternatives:** *Keep the pragmas dropped* (D381) — a program that sets the mode or reads the flags
+would be outside what cmit translates, and C17's optional Annex F could not be claimed.
+**Why:** the pragma is part of C17; the token is the smallest path from the preprocessor to the scope.
+
+## D551. `FP_CONTRACT ON` is accepted and contracts nothing
+*2026-12-12 · `cmit.md` § Floating point · Decided (Claude, 2026-12-12, D551)*
+
+**Question:** honour `FP_CONTRACT ON` by emitting `contract` and fusing a product into a sum?
+**Decision:** no; the pragma is parsed and placed as the others, and in every state a product in a sum is
+two operations, each rounded.
+**Alternatives:** *Emit `contract`* — the IR's interpreter computes the unfused value whatever the
+permission says, AArch64 would fuse, and the run tests hold the two equal (D191); a program's answer
+would depend on the back end.
+**Why:** §7.12.2 permits contraction and never requires it, so contracting nothing conforms in every
+state, and the interpreter stays the reference.
+
+## D552. `CX_LIMITED_RANGE ON` is accepted and changes nothing
+*2026-12-12 · `cmit.md` § Complex · Decided (Claude, 2026-12-12, D552)*
+
+**Question:** use the textbook complex formulas under `CX_LIMITED_RANGE ON`?
+**Decision:** no; Annex G's algorithms (D442) in every state.
+**Alternatives:** *The textbook formulas* — faster, and wrong exactly where the infinities and NaNs
+Annex G recovers appear; the pragma permits them, it does not ask for them.
+**Why:** one answer per program, the same as clang's `__muldc3`/`__divdc3` give.
+
+## D553. `<fenv.h>` is inline over four builtins, with Darwin's values and layouts
+*2026-12-12 · `c17.md` § 3.7 · Decided (Claude, 2026-12-12, D553)*
+
+**Question:** `c17.md` said `<fenv.h>` would come "through the SDK": declare libSystem's `fe*`
+functions, or lower them inline?
+**Decision:** inline. cmit's header defines each of §7.6's eleven functions `static inline` over four
+builtins, `__cmit_fenv_round`, `__cmit_fenv_set_round`, `__cmit_fenv_flags` and `__cmit_fenv_set_flags`,
+which are the IR's environment operations. The macros are Darwin's values (an exception macro is its
+`FPSR` bit, a rounding macro its `FPCR.RMode` field at bit 22); `fenv_t` is Darwin's `{ __fpsr, __fpcr }`
+holding the flags and the mode, `fexcept_t` an `unsigned short`; `fesetround` of a mode it does not know
+answers that mode (non-zero) and changes nothing, as libSystem's does. `FE_DFL_ENV` points at a default
+`fenv_t` of the header's own. `FE_FLUSHTOZERO` is not defined and `FE_ALL_EXCEPT` is the five's OR
+(§7.6p6): the IR keeps subnormals. `HUGE_VAL`, `INFINITY` and `NAN` become clang's value builtins, which
+raise nothing where `FENV_ACCESS` is on, where the constant quotients they were (D384) raised
+divide-by-zero and invalid.
+**Alternatives:** *libSystem's functions* — a call per `fetestexcept`, and the interpreter would need
+host functions for a library; libSystem's `_FE_DFL_ENV` has no copy in the interpreter.
+**Why:** the environment is the machine's registers, which both cmit's and clang's code read; inline
+code is shorter than a call and runs in the reference interpreter as everything else does. A `fenv_t`
+crossing between cmit's and libSystem's functions carries the mode and the flags; `FPCR`'s other
+controls are left alone by cmit's writes.
+
+## D554. `FLT_ROUNDS` reads the mode in force
+*2026-12-12 · `cmit.md` § Floating point · Decided (Claude, 2026-12-12, D554)*
+
+**Question:** `<float.h>`'s `FLT_ROUNDS` was the constant 1. What is it now the mode can change?
+**Decision:** `(__builtin_flt_rounds())`, as clang's header has it: the mode's code read, `(code + 1) &
+3`, which is C's numbering (0 toward zero, 1 nearest, 2 upward, 3 downward).
+**Why:** §5.2.4.2.2p8 makes `FLT_ROUNDS` the mode in force.
+
+## D555. Where `FENV_ACCESS` is on, a constant expression folds only where folding raises nothing
+*2026-12-12 · `cmit.md` § Floating point · Decided (Claude, 2026-12-12, D555)*
+
+**Question:** F.8.4 says an arithmetic constant expression outside a static initializer is evaluated
+as if while the program runs where the pragma is on. Does cmit stop folding?
+**Decision:** the checker still folds every constant expression in its type's format, to nearest; a
+static initializer takes the fold (F.8.5's translation time). Elsewhere, where the pragma is on,
+lowering uses a fold only where computing it raised no flag: a floating constant, a value builtin, an
+operation over such that is exact, a conversion that is exact, and an integer from floating values only
+where those stand and a relational comparison has no NaN. Anything else is lowered as operations, which
+round in the mode in force and raise their flags. Exactness is tested on the host with `sysl.fenv`'s
+flags.
+**Alternatives:** *Never fold under the pragma* — `1.0 + 2.0` would become an addition for nothing; an
+exact result is the same in every mode and raises nothing, so folding it is "as if".
+**Why:** F.8.4 and F.8.5 to the letter (clang agrees on every case the tests hold), with no folding
+lost where the result could not differ.
+
+## D556. Where `FENV_ACCESS` is on, a value out of an integer's range converts saturated
+*2026-12-12 · `cmit.md` § Floating point · Decided (Claude, 2026-12-12, D556)*
+
+**Question:** C leaves converting a floating value an integer cannot hold undefined (cmit: poison,
+D380); Annex F (F.4) says it raises invalid and gives an unspecified value. What does cmit give?
+**Decision:** where the pragma is on, `ftoi.*.sat` with `observe`: the nearest end of the integer's range
+(0 for a NaN) and invalid, for every integer width, `char` and `short` included; `-fcheck` still traps.
+Off, poison as before. clang converts to `int` and truncates for a narrow type, raising nothing for
+`(signed char)300.0` (44); cmit gives 127 and raises invalid, which Annex F asks for.
+**Alternatives:** *Poison* — not an unspecified value: a later decision on it would be undefined.
+**Why:** a defined value and the flag Annex F promises, at no cost on AArch64 (`fcvtzs` saturates).
+
+## D557. `__STDC_IEC_559__` is defined on Darwin
+*2026-12-12 · `cmit.md` § Floating point · Decided (Claude, 2026-12-12, D557)*
+
+**Question:** may cmit claim Annex F?
+**Decision:** yes, on Darwin: `float` and `double` are binary32 and binary64, the operators and
+conversions are IEEE's in every mode with their flags, `FENV_ACCESS` and `<fenv.h>` are whole, constant
+expressions follow F.8, a relational comparison signals, a conversion out of range raises invalid, and
+libSystem's maths functions are Annex F's. `long double` is `double`'s format, which F.2 allows. Clang
+does not define the macro on Darwin. Bitty8's soft-float target does not define it.
+**Alternatives:** *Leave it undefined, as clang does* — the user asked for every optional part of C17.
+**Why:** each requirement of Annex F is met and tested; the claim is honest.
+
+## D558. Where `FENV_ACCESS` is on, a relational operator is the signalling comparison
+*2026-12-12 · `cmit.md` § Floating point · Decided (Claude, 2026-12-12, D558)*
+
+**Question:** which comparison does each C operator lower to where the flags are observed?
+**Decision:** `<`, `<=`, `>`, `>=` and their negations are `fcmp.P.signal` (F.3, IEEE 754's relational
+predicates); `==`, `!=`, a truth test, `isless` and its kin are quiet; the classification macros
+(`isnan`, `fpclassify`) ignore the flags, raising nothing even for a signalling NaN (IEEE 754 §5.7.2).
+**Why:** what F.3 and IEEE 754 say, and what clang's strict mode does on every case the tests hold.

@@ -118,7 +118,7 @@ the table exist.
 
 **Floats.** The table lists the float widths the target computes in a register (`floats`: 32 and 64
 on AArch64). A value of a listed format is legal as it is, so every float operation is copied
-untouched, with its environment, but three:
+untouched, with its environment, but these:
 
 - **`frem`** is a call of the C library's `fmod` (`fmodf` for `f32`), declared as the runtime
   divisions are and refused by name where the module declares it with another signature. Its operands
@@ -128,8 +128,16 @@ untouched, with its environment, but three:
   `min`/`max`; `trap` re-raises the trap by the same operation on a NaN exactly when the register's
   value is outside them, so its kind, name and place survive; `poison` adds nothing. Under `nnan` or
   `ninf` the register's conversion may be poison where the original is poison too, so the limits are
-  judged on a frozen value and only for a finite operand.
+  judged on a frozen value and only for a finite operand. Observed (and not `trap`), the flags are
+  read before the conversion and, where the value is outside the narrow type, written back with
+  invalid added, so the narrow conversion raises what IR says it does (**Decided (Claude, 2026-12-12,
+  D549)**).
 - **`itof` from an integer narrower than a register** extends it first, by the conversion's sign.
+- **An operation that rounds in a static directed mode** (`rtz`, `rup`, `rdn`), on a target whose
+  table says no instruction names a mode (AArch64), is the mode set around it: `%old = fenv.round`,
+  `fenv.set.round <code>`, the operation in `dyn`, `fenv.set.round %old`; `rna`, which no environment
+  holds, is refused by name, and `legal_errors` refuses a static directed mode left behind
+  (**Decided (Claude, 2026-12-12, D547)**).
 
 Selection therefore converts only between a float register and a 32- or 64-bit one. `ftoi` to and
 `itof` from an integer wider than a register are runtime routines (`__fixdfti`, `__floattidf` and
