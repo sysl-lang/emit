@@ -5739,7 +5739,7 @@ does not.
 (an import libSystem lists as thread-local too). A weak undefined symbol that nothing defines is address
 0: a GOT entry or a pointer may hold it, a pc-relative reference refuses it.
 **Why:** a wrong program must not link; TLV descriptors wait for cmit's thread-locals to reach the back
-end.
+end. **Superseded for thread-locals by D619** (the weak-symbol half stands).
 
 ## D572. `--obj=<macho|emit>` and `--ld=<system|emit>`
 *2026-12-12 · `toolchain.md § cmit`, `driver/cli.sysl` · Decided (Claude, 2026-12-12, D572)*
@@ -5881,3 +5881,112 @@ must be a constant` (clang: `initializer element is not a compile-time constant`
 address is no address constant (§6.6p9).
 **Why:** the brief's rule (clang's words where it has them) without making one storage class speak
 differently from the others where cmit has its own.
+
+## D615. A thread-local's access is one operation the allocator sees as no call
+*2026-12-13 · `aarch64.md § Selection`, `a64/ops.sysl`, `backend/target.sysl` · Decided (Claude, 2026-12-13, D615)*
+
+**Question:** Darwin reaches a thread-local by loading its descriptor's address into `x0` and calling
+through the descriptor's first word, which answers the address in `x0` and keeps every register but `x0`,
+`x16`, `x17` and `x30` (dyld's `tlv_get_addr`; LLVM's `CSR_Darwin_AArch64_TLS`). How does the back end
+model it, and does the allocator exploit the narrow clobber set?
+**Decision:** one MIR operation, `tlv @x + off`, whose result is any 64-bit register. It encodes as
+`adrp x0`/`ldr x0` (the descriptor's slot, `TLVP_LOAD_*`), `ldr x16, [x0]`, `blr x16`, then the offset
+added into the result; when the result is not `x0`, `x0` is pushed before (`str x0, [sp, #-16]!`) and
+popped after, so the operation destroys no register the allocator hands out. To the allocator it is
+therefore no call at all (`is_call` false): no value is spilled or moved to a callee-saved register around
+it. A new `Target` hook, `calls_out`, tells the frame pass that it writes below `sp` and returns through
+`x30`, so a function whose only call is a `tlv` keeps its frame record and gets no red zone. The flags are
+clobbered (`FuClobbers`), its memory effects none. The call goes through `x16`, not clang's `x8`, so it
+destroys only what the ABI lets it (spec fix: `aarch64.md` said `x8`).
+**Alternatives:** *A call with a register mask and a fixed `x0` result* (LLVM): the allocator here splits
+each bank into call-clobbered and callee-saved parts (D130) and cannot move a value out of a register an
+operation fixes (D488), so a fixed `x0` would have to be a full call, destroying `x0`–`x17` and the
+vector temporaries. *A full call*: correct but wasteful in exactly the loops thread-locals live in.
+**Why:** the narrow clobber set is honoured without teaching the allocator per-operation masks; the cost
+is three instructions when the result is not `x0`.
+**Revisit when:** the allocator learns per-operation clobber masks or register hints: then the result can
+be pinned to `x0` when free and the push dropped.
+
+## D616. The address is computed once per function at -O1, at its entry
+*2026-12-13 · `aarch64.md § Selection`, `a64/select.sysl` · Decided (Claude, 2026-12-13, D616)*
+
+**Question:** where is a thread-local's address computed — at each use, or shared?
+**Decision:** at `-O0` each use is its own `tlv`. Above `-O0`, selection emits one `tlv` per thread-local
+the function names, in its entry after the arguments, and every use reads it (an offset added with
+`add`/`sub`, or through a register when it does not encode). Sound because a function runs on one thread
+(D612); a loop over a thread-local makes no call.
+**Alternatives:** *At the nearest common dominator of the uses*: saves the call on paths that never touch
+the variable, at the cost of dominator trees in selection; *an IR operation the optimiser hoists*:
+rejected with D610.
+**Why:** simplest placement that turns every repeated access into a register read; the call is a few
+instructions on its fast path.
+**Revisit when:** a function touches a thread-local only on a cold path often enough to matter.
+
+## D617. The object model holds a thread-local as its image; a format makes the descriptors
+*2026-12-13 · `toolchain.md § Thread-locals`, `obj/object.sysl`, `obj/macho.sysl` · Decided (Claude, 2026-12-13, D617)*
+
+**Question:** clang's Mach-O object holds a descriptor per thread-local (`_x` in `__thread_vars`) and the
+image under `_x$tlv$init`. Does EMIT's object model hold descriptors?
+**Decision:** no. The model has two section kinds for thread-local images, `tdata` and `tzero`, and the
+existing symbol flag `tls`: a thread-local symbol is defined at its image. The Mach-O writer makes the
+descriptors when it writes (`__tlv_bootstrap`, a zero key, the image's address, two `UNSIGNED`
+relocations), renames the image `x$tlv$init` (local) and gives `x` to the descriptor, so the code's
+`TLVP_LOAD_*` name it — byte for byte what clang writes in the images, the descriptor relocations and the
+symbols (checked with `otool -s`, `otool -rv`, `nm -m`). A third kind, `tlv`, exists only for a writer's
+or linker's descriptors; the EMIT format refuses it. `__thread_vars` is 8-aligned where clang writes 1:
+it holds pointers the loader writes. A constant thread-local goes to the image too, as clang does.
+**Alternatives:** *Descriptors in the model* (Mach-O's shape everywhere): the descriptor is Darwin's
+run-time ABI, not what a thread-local is; ELF's TLS would need a different shape.
+**Why:** the model says what a thread-local is; each format says how its platform reaches one.
+
+## D618. In EMIT's format a thread-local kind reads the descriptor's slot
+*2026-12-13 · `toolchain.md § The target block`, `obj/target.sysl`, `obj/emit_format.sysl` · Decided (Claude, 2026-12-13, D618)*
+
+**Question:** how does the EMIT format say a code reference reaches a thread-local?
+**Decision:** section kinds 6 `tdata` and 7 `tzero`; a relocation kind's flag bit 1 marks it thread-local.
+Such a kind uses a GOT formula (`got.page`, `got.pageoff`): the linker gives each thread-local a slot
+holding its descriptor's address, which the formula's G is. AArch64's table gains `tlv.page21` (6) and
+`tlv.pageoff12` (7). The rules, each refused by name: a thread-local kind names only thread-local symbols
+and only such a kind names one; a thread-local symbol is defined in `tdata`/`tzero` and only it lies there;
+a thread-local is never common; a thread-local kind uses a GOT formula and is no branch.
+**Alternatives:** *New formulas `tlv.page`/`tlv.pageoff`*: the arithmetic is the GOT's exactly; *relaxing
+the `ldr` to `add` in the linker, as Apple's does*: per-target instruction knowledge, which the linker
+carries none of (D564).
+**Why:** no new arithmetic, one flag, and the linker stays target-blind.
+
+## D619. EMIT's linker lays out the descriptors and keeps the load form
+*2026-12-13 · `toolchain.md § Thread-locals`, `ld/link.sysl`, `ld/macho_exe.sysl` · Decided (Claude, 2026-12-13, D619)*
+
+**Question:** what does `emit-ld` do with thread-locals, which D571 refused?
+**Decision:** every symbol of one name is thread-local or none is (`symbol 'x' is thread-local in a.o and
+not in b.o`); a thread-local import from the dylib is still refused (libSystem exports none). Each
+thread-local definition the link keeps gets a descriptor in `__DATA,__thread_vars`
+(`S_THREAD_LOCAL_VARIABLES`): its first word a chained bind to libSystem's `__tlv_bootstrap`, its third the
+image's offset from the start of the images; the images go to `__thread_data` (`S_THREAD_LOCAL_REGULAR`)
+then `__thread_bss` (`S_THREAD_LOCAL_ZEROFILL`), before `__bss`, and the header says
+`MH_HAS_TLV_DESCRIPTORS` — Apple's layout, checked with `otool -lv` and `dyld_info -fixups`. A
+thread-local kind's slot is a GOT entry rebased to the descriptor; a pointer in an image is a rebase.
+The executable's symbols are `x` at its descriptor and `x$tlv$init` at its image, as Apple's.
+A thread-local kind against a weak thread-local defined nowhere is refused. D571's refusal is lifted.
+**Alternatives:** *Relax `ldr` to `add` of the descriptor* (Apple's): saves a load, but the linker would
+need to know the instruction (D618).
+**Why:** programs with thread-locals link and run on several threads with EMIT's linker as with Apple's.
+
+## D620. Thread-locals in an EMIT object `emit-objdump` shows
+*2026-12-13 · `toolchain.md § The dumper` · Decided (Claude, 2026-12-13, D620)*
+
+**Decision:** `nm` letters `d`/`b` for `tdata`/`tzero` (as GNU `nm` shows `.tdata`/`.tbss`); `size` counts
+them as data and bss; a kind's line says `thread-local`.
+
+## D621. A thread-local's alignment above 16 is the loader's to keep, as for clang
+*2026-12-13 · `c17.md § 3.3` · Decided (Claude, 2026-12-13, D621)*
+
+**Question:** `_Alignas(4096) _Thread_local char a;` — can EMIT promise the alignment?
+**Decision:** cmit and both linkers lay the image out at the asked alignment within the template, as
+clang and Apple's linker do; each thread's copy is allocated by dyld, which keeps 16 (a clang-built program
+printed `&a % 4096 == 2048` in secondary threads, checked). EMIT neither refuses nor warns, as clang does
+not; the run tests hold alignments up to 16.
+**Alternatives:** *Refuse above 16*: valid C that clang accepts would not compile. *Warn*: no platform
+tool warns, and EMIT cannot fix it.
+**Why:** a platform limit EMIT cannot lift; matching clang keeps programs portable between the two.
+**Revisit when:** EMIT allocates thread storage itself (its own loader or ELF).

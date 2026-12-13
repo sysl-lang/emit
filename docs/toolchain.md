@@ -83,7 +83,7 @@ Every one of tags 1–8 is present, even empty.
 
 | offset | field |
 |---|---|
-| 0 | u8 kind: 0 text, 1 const, 2 const.rel, 3 cstring, 4 data, 5 zero |
+| 0 | u8 kind: 0 text, 1 const, 2 const.rel, 3 cstring, 4 data, 5 zero, 6 tdata, 7 tzero (D618) |
 | 1 | u8 alignment, log₂ of bytes, at most 28 (D79's limit) |
 | 2 | u16 flags, 0 |
 | 4 | u32 name (strings offset): the kind's name |
@@ -153,7 +153,7 @@ A **relocation kind** (32 bytes) says how the value is computed and where its bi
 | 6 | u8 scale: the value must be a multiple of 2^scale, and is shifted right by it |
 | 7 | u8 bits: the width of the value after scaling |
 | 8 | u8 check: 0 none (the value wraps), 1 signed, 2 unsigned |
-| 9 | u8 flags: bit 0 a branch (a call may go to a stub or an island) |
+| 9 | u8 flags: bit 0 a branch (a call may go to a stub or an island), bit 1 thread-local (D618) |
 | 10 | u8 field count, 1 to 4 |
 | 11 | u8 reserved |
 | 12 | 4 × (u8 low bit of the value, u8 width, u8 low bit in the patched bytes, u8 reserved) |
@@ -192,6 +192,8 @@ AArch64's table (`a64/object.sysl`):
 | 3 | `pageoff12` | pageoff | 4 | 0 | 12 | unsigned | 0–11 → 10 |
 | 4 | `got.page21` | got.page | 4 | 12 | 21 | signed | 0–1 → 29, 2–20 → 5 |
 | 5 | `got.pageoff12` | got.pageoff | 4 | 3 | 9 | unsigned | 0–11 → 10 |
+| 6 | `tlv.page21` | got.page, thread-local | 4 | 12 | 21 | signed | 0–1 → 29, 2–20 → 5 |
+| 7 | `tlv.pageoff12` | got.pageoff, thread-local | 4 | 3 | 9 | unsigned | 0–11 → 10 |
 
 **Templates** (48 bytes): u8 role (0 import stub, 1 branch island), u8 relocation count (≤ 4), u16
 reserved, u32 size, u64 data offset (the bytes, in the data blob), then four (u32 offset, u16 kind, u16
@@ -221,8 +223,8 @@ not just the first, and nothing is written when there is one.
 2. **Resolve** (D566). A local is seen only in its own object, so locals of one name in two objects
    never clash. Among globals a strong definition beats a weak one, which beats a common one; two
    strong definitions are an error naming both objects; of two weak ones the first wins; common
-   symbols of one name merge to the largest size and alignment. A thread-local symbol is refused
-   (D571).
+   symbols of one name merge to the largest size and alignment. Every symbol of one name is
+   thread-local or none is (D619).
 3. **Import.** A global no object defines is looked up in libSystem's exports, read from the SDK's
    text stub `usr/lib/libSystem.B.tbd` (every document of it, the entries for `arm64` and `arm64e`
    macOS). Found, it is an import, bound by two-level namespace to libSystem; not found, it is an error
@@ -295,10 +297,21 @@ accepts it, which the tests check.
 
 ## Thread-locals and weak references
 
-**Decided (Claude, 2026-12-12, D571):** the format marks a thread-local symbol, and the linker refuses
-one by name (`a.o: symbol 'x' is thread-local, and the EMIT linker does not lay out thread-local
-storage`); a weak undefined symbol that nothing defines is address 0, which a GOT entry or a pointer
-may hold and a pc-relative reference refuses.
+A thread-local symbol (flag bit 0) is defined at its image in a `tdata` or `tzero` section; only such a
+symbol lies there, and it is never common. Code reaches it only through a thread-local relocation kind
+(kind flag bit 1), which uses a GOT formula: its G is a slot the linker fills with the address of the
+symbol's descriptor. Every symbol of one name is thread-local or none is.
+
+The linker makes one descriptor per thread-local definition it keeps, in `__DATA,__thread_vars`: a
+chained bind to libSystem's `__tlv_bootstrap`, a zero key, and the image's offset from the start of the
+images, which follow as `__thread_data` and `__thread_bss`; the header carries
+`MH_HAS_TLV_DESCRIPTORS`. The slot is a rebased GOT entry (the linker does not relax the `ldr` to an
+`add`, as Apple's does, since that needs the instruction). A thread-local import is refused, and so is a
+thread-local kind against a weak thread-local defined nowhere. **Decided (Claude, 2026-12-13, D617,
+D618, D619)**, superseding D571 for thread-locals.
+
+**Decided (Claude, 2026-12-12, D571):** a weak undefined symbol that nothing defines is address 0, which
+a GOT entry or a pointer may hold and a pc-relative reference refuses.
 
 ## The dumper
 
