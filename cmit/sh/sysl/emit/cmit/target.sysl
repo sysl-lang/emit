@@ -86,6 +86,12 @@ struct Target derives Eq
     max_align: u64 = 1
     // The strictest alignment an alignment specifier may ask for (§6.7.5p3); a stricter one is refused.
     align_limit: u64 = 1
+    // The widest atomic object, in bytes, the target accesses lock-free: an atomic type up to it is
+    // padded to a power of two and aligned to its size, and one above it, or of no power-of-two size,
+    // is reached through the generic `__atomic_*` functions (`c17.md` § 3.2, D56, D57). 16 on Darwin
+    // arm64, through LSE and LSE2; 0 on Bitty8, whose every alignment is 1, so no atomic type is
+    // padded there and every atomic access is a call (D502).
+    atomic_max: u64 = 0
 end Target
 
 // The rules a target's records are laid out by.
@@ -170,7 +176,7 @@ default_target() -> Target = darwin_arm64()
 // Darwin on arm64 (`docs/c17.md` § 1 and § 3.1), as `clang -target arm64-apple-macos` has it.
 // Alignments up to 2²⁸ are honoured (D79).
 darwin_arm64() -> Target = Target(true, 2, 4, 8, 8, 8, 2, 4, 8, 8, 8, ULong, Long, 8, 4, 8, 8, 4, 8, 8,
-    wchar_type = IInt, wint_type = IInt, platform = Platform.DarwinArm64, max_align = 8, align_limit = u64(1) << 28)
+    wchar_type = IInt, wint_type = IInt, platform = Platform.DarwinArm64, max_align = 8, align_limit = u64(1) << 28, atomic_max = 16)
 
 // Bitty8's ABI (`docs/abi.md`).
 bitty8() -> Target = Target(false, 2, 2, 4, 8, 2, 1, 1, 1, 1, 1, UInt, IInt, 2, 4, 8, 8, 1, 1, 1,
@@ -225,7 +231,7 @@ private darwin_problem(t: Target) -> Option[string]
         ("the alignment of float", t.float_align, d.float_align), ("the alignment of double", t.double_align, d.double_align),
         ("the alignment of long double", t.long_double_align, d.long_double_align),
         ("the strictest fundamental alignment", t.max_align, d.max_align),
-        ("the strictest alignment", t.align_limit, d.align_limit)]
+        ("the strictest alignment", t.align_limit, d.align_limit), ("the widest lock-free atomic", t.atomic_max, d.atomic_max)]
 
     for i in 0..<facts.len
         val (name, got, want) = facts[i]
@@ -270,6 +276,9 @@ private bitty8_problem(t: Target) -> Option[string]
 
     if t.max_align != 1 || t.align_limit != 1 then
         return Some(s"an alignment of ${if t.max_align != 1 then t.max_align else t.align_limit} bytes is not supported: every alignment is 1")
+
+    if t.atomic_max != 0 then
+        return Some(s"lock-free atomics of ${t.atomic_max} bytes are not supported: every alignment is 1, so every atomic is a call")
 
     if t.size_type != unsigned_of(t.size_type) || t.size(t.size_type) != t.ptr_size then
         return Some(s"size_t cannot be '${int_name(t.size_type)}': it must be the unsigned integer type as wide as a pointer")
@@ -483,9 +492,10 @@ impl Target
     // which `b8config.h` checks. First come the macros of §6.10.8 (`__STDC__`, `__STDC_VERSION__` of the
     // edition, `__STDC_HOSTED__` 1 when `hosted` and 0 when freestanding, and `__DATE__` and `__TIME__`
     // of `epoch`, in UTC), and from C11 on the conditional-feature macros of §6.10.8.3 for what cmit
-    // does not have: atomics not yet, and threads never, since libSystem has no `<threads.h>`
-    // (`docs/c17.md` § 4, b8). Complex types it has, so `__STDC_NO_COMPLEX__` is not defined; nor is
-    // `__STDC_IEC_559_COMPLEX__`, which promises all of Annex G (D449).
+    // does not have: threads, never, since libSystem has no `<threads.h>` (`docs/c17.md` § 4, b8).
+    // Atomics and complex types it has, so `__STDC_NO_ATOMICS__` and `__STDC_NO_COMPLEX__` are not
+    // defined; nor is `__STDC_IEC_559_COMPLEX__`, which promises all of Annex G (D449). Last come the
+    // atomic builtins' macros (`atomic_macros`).
     predefined(self) -> string
         var b = str_builder()
 
@@ -495,9 +505,7 @@ impl Target
         b.push(s"#define __DATE__ \"${date_text(self.epoch)}\"\n")
         b.push(s"#define __TIME__ \"${time_text(self.epoch)}\"\n")
 
-        if self.std != CStd.C99 then
-            b.push("#define __STDC_NO_ATOMICS__ 1\n")
-            b.push("#define __STDC_NO_THREADS__ 1\n")
+        if self.std != CStd.C99 then b.push("#define __STDC_NO_THREADS__ 1\n")
 
         if !self.char_signed then b.push("#define __CHAR_UNSIGNED__ 1\n")
 
@@ -538,6 +546,7 @@ impl Target
         float_macros(&b, "DBL", "", self.limits_of(Double))
         float_macros(&b, "LDBL", "L", self.limits_of(LDouble))
         b.push("#define __DECIMAL_DIG__ __LDBL_DECIMAL_DIG__\n")
+        self.atomic_macros(&b)
 
         if self.small_math_tier() then b.push("#define __B8_MATH_SMALL__ 1\n")
 
@@ -556,6 +565,31 @@ impl Target
 
         b.push(s"#define __${name}_WIDTH__ ${self.bits(k)}\n")
     end char_type_macros
+
+    // clang's macros for the atomic builtins, in every edition as clang defines them: the memory
+    // orders `__ATOMIC_RELAXED` to `__ATOMIC_SEQ_CST` (0 to 5), `__CLANG_ATOMIC_*_LOCK_FREE` and
+    // `__GCC_ATOMIC_*_LOCK_FREE` for each type `<stdatomic.h>` names (2, always lock-free, for a type
+    // no wider than `atomic_max`, else 1, sometimes), and `__GCC_ATOMIC_TEST_AND_SET_TRUEVAL` 1.
+    private atomic_macros(self, b: *StrBuilder)
+        val orders = [("RELAXED", 0), ("CONSUME", 1), ("ACQUIRE", 2), ("RELEASE", 3), ("ACQ_REL", 4), ("SEQ_CST", 5)]
+
+        for i in 0..<orders.len
+            val (name, v) = orders[i]
+
+            b.push(s"#define __ATOMIC_${name} ${v}\n")
+
+        val kinds = [("BOOL", self.size(Bool)), ("CHAR", 1), ("CHAR16_T", self.size(self.char16_type)), ("CHAR32_T", self.size(self.char32_type)),
+            ("WCHAR_T", self.size(self.wchar_type)), ("SHORT", self.short_size), ("INT", self.int_size), ("LONG", self.long_size),
+            ("LLONG", self.long_long_size), ("POINTER", self.ptr_size)]
+
+        for family in ["CLANG", "GCC"]
+            for i in 0..<kinds.len
+                val (name, n) = kinds[i]
+
+                b.push(s"#define __${family}_ATOMIC_${name}_LOCK_FREE ${if n <= self.atomic_max then 2 else 1}\n")
+
+        b.push("#define __GCC_ATOMIC_TEST_AND_SET_TRUEVAL 1\n")
+    end atomic_macros
 
     // The suffix that gives a constant of `k`'s value the type `k`.
     private suffix(self, k: IntKind) -> string = k match

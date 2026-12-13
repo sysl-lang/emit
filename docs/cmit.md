@@ -50,7 +50,8 @@ directory `<cmit>` after every `-I` (D187): `stddef.h`, `stdbool.h`, `stdint.h`,
 (with the `v…printf` family), `stdlib.h` (with `atof` and the `strto` functions of the floating types),
 `string.h`, `stdarg.h` (Darwin's `va_list`, a `char *`, and the four macros over cmit's
 `__builtin_va_*`, D220), `float.h` and `math.h` (§ Floating point), `complex.h` and `tgmath.h`
-(§ Complex numbers), written for libSystem on arm64; the tests link every function they declare.
+(§ Complex numbers) and `stdatomic.h` (§ Atomics), written for libSystem on arm64; the tests link
+every function they declare.
 The SDK's own headers are not read: they need clang's extensions (`__attribute__`, `__asm` labels,
 nullability, `__has_include`) and its predefined architecture macros. Not there yet: `ctype.h`,
 `errno.h`, `assert.h`, `time.h`, `signal.h`, `setjmp.h`, `locale.h`, `wchar.h`, `iso646.h`, `fenv.h`.
@@ -423,12 +424,49 @@ written a part at a time.
   macros of §7.25 as generic selections; an imaginary argument is taken as the complex one of its
   type, not by §G.7's finer rule (D448).
 
+## Atomics
+
+C11's atomics are complete (`c17.md` § 3.2, parts 7, 9 and 13): `_Atomic` as a qualifier and as the
+specifier `_Atomic(T)`, clang's `__c11_atomic_*` and GCC's `__atomic_*` builtins, `<stdatomic.h>`,
+and `__STDC_NO_ATOMICS__` left undefined.
+
+- **Types** (`check.sysl`, `check_atomic.sysl`). `_Atomic` is a qualifier of cmit's types that is part
+  of a type's identity (D500): lvalue conversion drops it, but `int *` and `_Atomic int *` are
+  incompatible and `void f(int)` does not redeclare `void f(_Atomic int)`, as clang judges both; a
+  call's value is never atomic (D501). The specifier refuses an array, a function, an atomic, a
+  qualified or an incomplete `T`, the qualifier an array, a function or an incomplete type, each in
+  clang's words. Member access on an atomic struct or union and an atomic bit-field are refused. An
+  atomic object takes an expression as its initializer, never braces (D508).
+- **Layout** follows clang (D56): up to 16 bytes padded to a power of two and aligned to it
+  (`_Atomic struct { char a, b, c; }` is 4 bytes aligned 4), above that the type's own.
+- **Accesses** (`lower_atomic.sysl`). An object of a power-of-two size of at most 16 bytes, aligned
+  to it, is moved by the IR's atomics; a struct, union or complex number as the integer of its padded
+  size through a zeroed temporary, so padding is zero and a compare-exchange compares its members'
+  bytes (D503). Every other object is reached through libSystem's generic `__atomic_load`,
+  `__atomic_store`, `__atomic_exchange` and `__atomic_compare_exchange`, the lock a clang-built unit
+  takes too (D57, D502). Reads, writes, `++`, `--` and compound assignments are `seq_cst`; an
+  integer's `+ - & | ^` by an integer is one `rmw`, a float's `+` and `-` in its own type `rmw.fadd` or
+  `fsub`, and everything else — a pointer's steps among it, which keep their provenance — a weak
+  `cmpxchg` loop (D58, D506). `volatile _Atomic` adds `.volatile`. An atomic `_Bool` converts every
+  result to 0 or 1, where clang 21 does not (D511).
+- **Builtins.** Both families are type-checked as clang checks them; an order the operation may not
+  take draws clang's warning and is `seq_cst`, as is one that is not a constant; `consume` is
+  `acquire`; a `relaxed` fence is nothing (D504). The lock-free questions fold for 1, 2, 4, 8 and 16
+  bytes, and otherwise ask libSystem's `__atomic_is_lock_free` when the program runs (D505), which
+  the interpreter does not host.
+- **`<stdatomic.h>`** is cmit's, over the `__c11` builtins, its fences and flag functions also
+  `static inline` functions (D509); clang's own header reads unchanged, which needed `__has_include`,
+  `__has_include_next` and `#include_next` in the preprocessor (D510).
+- An atomic struct, union or complex number as a parameter or a result is refused in lowering
+  (D507).
+
 ## Not lowered yet
 
 Each of these is refused at its place with `cmit cannot lower <what> yet` (D112):
-wide string literals, an integer converted to a pointer in a static initializer, and a `case`
+wide string literals, an integer converted to a pointer in a static initializer, a `case`
 label inside a nested statement of a structured
-function. `_Atomic` and `_Thread_local` are refused by the parser before lowering.
+function, and an atomic struct, union or complex number as a parameter or result (D507).
+`_Thread_local` is refused by the parser before lowering.
 
 ## Testing
 

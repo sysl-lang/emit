@@ -5064,3 +5064,182 @@ slots aligned to a limb: the functions take any alignment.
 but a loop where LSE has one instruction.
 **Revisit when:** the allocator moves live-through values out of fixed registers; then `casp` is no
 call, and a function using it may be a leaf again.
+
+## D500. `_Atomic` is a qualifier on cmit's types, and part of a type's identity
+*2026-12-12 · `cmit.md` § Atomics, `c17.md` § 3.2 · Decided (Claude, 2026-12-12, D500)*
+
+**Question:** is `_Atomic T` a type constructor (clang's `AtomicType`) or a qualifier beside `const`?
+**Decision:** a qualifier, `Quals.is_atomic`, which both the specifier `_Atomic(T)` and the qualifier
+set. Lvalue conversion drops it with the others (`unqual`); compatibility, `_Generic`, sizes and
+alignments read it; setting the outermost qualifiers aside (`compatible_unqual`, a parameter's
+qualifiers) keeps it, so `int *` and `_Atomic int *` point to incompatible types and `void f(int)`
+does not redeclare `void f(_Atomic int)`, as clang judges both.
+**Alternatives:** *A `TAtomic(of)` type kind* — every predicate (`is_integer`, `is_scalar`, …) and
+every `match` on a kind would need a case, and an atomic `int` would stop being an integer for `++`,
+`+=` and the checks that ask; C itself calls `_Atomic` a qualifier (§6.7.3).
+**Why:** the qualifier is what the standard says and what lets the checker's existing rules apply to
+an atomic object unchanged; the few places where it differs from `const` are named functions
+(`uncv`, `compatible_unqual`, `quals_within`'s comment).
+
+## D501. Function types keep `_Atomic`; a call's value does not
+*2026-12-12 · `cmit.md` § Atomics · Decided (Claude, 2026-12-12, D501)*
+
+**Question:** §6.7.6.3p15 compares parameters "unqualified", and p5 makes a function return "the
+unqualified version" of its type. Does that drop `_Atomic`?
+**Decision:** not from the function's type: a parameter's or a result's `_Atomic` stays, so
+declarations must agree on it, as clang requires (and the atomic layout is what crosses the
+boundary). The value of a call is the non-atomic type, so `_Generic(g(), int: …)` picks `int`
+where clang's picks `default`.
+**Alternatives:** *clang's atomic call value* — an rvalue of atomic type would reach every operator
+in the checker, which lvalue conversion otherwise guarantees never sees one, for a difference only
+`_Generic` can observe. *Dropping it from the function type too (GCC)* — two declarations clang
+refuses would be accepted, and a unit's ABI would no longer say how the object is laid out.
+**Why:** compatibility is ABI and follows clang; the value of an expression that is not an lvalue
+has no business being atomic, which is p5's point.
+
+## D502. Which atomics are IR atomics: a power-of-two size, aligned, up to the target's widest
+*2026-12-12 · `c17.md` § 3.2, `cmit.md` § Atomics · Decided (Claude, 2026-12-12, D502)*
+
+**Question:** D480 refuses odd widths, and D57 calls the generic functions "above 16 bytes". Where
+exactly does cmit stop writing IR atomics?
+**Decision:** an object is moved by the IR's atomics when its size is a power of two of at most the
+target's `atomic_max` bytes (16 on Darwin arm64) and its alignment is at least its size; every other
+object — 17, 24 or 32 bytes, or a GCC builtin on an under-aligned struct — is reached by cmit's own
+calls of the generic `__atomic_*` functions, declared exactly as legalisation declares them (D486).
+A 32-byte struct is a call, not an `i256` atomic legalisation would turn into the same call. Bitty8's
+`atomic_max` is 0: its every alignment is 1, nothing is padded, and every atomic is a call.
+**Alternatives:** *IR atomics for every power of two* — `i256` for a 32-byte struct reaches the same
+call through legalisation, through a type no other part of cmit holds. *Calls for under-aligned
+objects through `__atomic_load_4`* — libSystem has the sized functions, but D486 keeps EMIT to the
+generic four.
+**Why:** one rule decides, on numbers the layout already has; the boundary is the hardware's, and
+the alignment clause is the one D480's verifier states.
+
+## D503. An atomic struct moves as one integer through a zeroed temporary
+*2026-12-12 · `c17.md` § 3.2, `cmit.md` § Atomics · Decided (Claude, 2026-12-12, D503)*
+
+**Question:** how does a struct, a union or a complex number of up to 16 bytes reach an IR atomic,
+and what is in its padding?
+**Decision:** as the integer of its padded size (`i32` for a 3-byte struct, `i128` for 16 bytes),
+loaded from a temporary it was copied into. The temporary is zeroed first wherever the object is
+smaller than the atomic (a store's value, a compare-exchange's expected and desired values, a local
+initialization), so padding is always zero, and a compare-exchange compares the members' bytes plus
+zeros (DR 431's object representation). Only the object's own bytes are copied back out.
+**Alternatives:** *clang's temporaries*, whose padding is whatever the stack held — checked: a
+four-thread loop of `__c11_atomic_compare_exchange_weak` on a padded 3-byte struct built by clang 21
+never ends, because the expected value's padding never matches; the same program built by cmit
+finishes with exact totals. *Comparing members* — no instruction does.
+**Why:** a compare-exchange loop must terminate when the members match; zero padding is the only
+choice that makes it so for every writer that also zeroes, and loads of padding cost nothing.
+
+## D504. Memory orders: constants as named, `consume` as `acquire`, everything doubtful `seq_cst`
+*2026-12-12 · `c17.md` § 3.2 · Decided (Claude, 2026-12-12, D504)*
+
+**Question:** what does a builtin do with an order it may not take, one outside 0–5, one that is not
+a constant, and a GCC compare-exchange's `weak` that is not a constant?
+**Decision:** a constant order is the IR ordering of its name, `consume` `acquire`. One the operation
+may not take draws clang's `-Watomic-memory-ordering` warning, in its words, and is `seq_cst`; one
+that is not a constant is `seq_cst` silently. A fence takes any order without a warning, as clang's
+does; `relaxed` makes no fence, and any value outside 0–5 is `seq_cst`. A failure order may be
+stronger than the success order (D481). A `weak` that is not a constant makes a strong exchange.
+**Alternatives:** *Refusing an invalid order* — clang and GCC compile it; a refusal would reject
+working programs. *A run-time switch over a computed order* (what clang emits) — eight-way code for
+every builtin in a loop, where `seq_cst` is always correct.
+**Why:** every choice is a strengthening, which C permits; the warning keeps clang's information.
+
+## D505. The lock-free questions fold where they can, and ask libSystem where they cannot
+*2026-12-12 · `c17.md` § 3.2 · Decided (Claude, 2026-12-12, D505)*
+
+**Question:** when do `__c11_atomic_is_lock_free`, `__atomic_is_lock_free` and
+`__atomic_always_lock_free` fold, and what does `atomic_is_lock_free` call?
+**Decision:** a constant size of 1, 2, 4, 8 or 16 bytes folds to 1 for all three — an integer
+constant expression, so `_Static_assert` can use it. `always` folds every other size to 0, a size
+that is not a constant included. `is` with any other size is libSystem's `__atomic_is_lock_free(n,
+p)` at run time (the c11 form passes a null `p`). cmit's `atomic_is_lock_free(obj)` passes the
+object's size and address.
+**Alternatives:** *Folding `is` to 0 above 16 bytes* — libSystem knows the object's address, and
+answers for it; *clang's header's `__c11_atomic_is_lock_free(sizeof *obj)`* — the address is lost.
+**Why:** what the compiler knows it answers at once; what only the platform knows, the platform
+answers, through the function a clang-built unit would call.
+
+## D506. Pointer arithmetic on an atomic pointer is a loop over `ptr`; the rest of D58 holds
+*2026-12-12 · `c17.md` § 3.2 · Decided (Claude, 2026-12-12, D506) · refines D58*
+
+**Question:** `c17.md` § 3.2 lowered `p += n` on an atomic pointer as `rmw.add` of the byte count,
+and listed "an integer right side on a float" among the loops. Keep both?
+**Decision:** no to both. An atomic pointer's `++`, `--`, `+=`, `-=` and the builtins' `fetch_add` and
+`fetch_sub` on a pointer are a weak-`cmpxchg` loop over `ptr`, the new value made by `ptr.add`. A
+float's `+=` and `-=` are `rmw.fadd` and `fsub` whenever the operation is done in the float's own type
+— an integer operand included, which converts to it first — and loop only when the common type is
+wider (a `double` added to a `float`). An integer's `+ - & | ^` by an integer stay one `rmw`, except a
+`_Bool` and, under `-fcheck`, a signed `+` or `-` whose computing type could overflow.
+**Alternatives:** *clang's `atomicrmw add` on the pointer's bits* — the IR's `rmw.add` takes an
+integer, so the new pointer would be made from an integer and keep no provenance (D91), and the
+interpreter could no longer say which object it points into. *Extending `rmw.add` to pointers* — an IR
+operation for one C idiom, with legalisation, selection and the interpreter to follow.
+**Why:** provenance is the IR's model of pointers, and a loop keeps it at the cost of a `cas` where
+LSE has `ldadd`; atomic pointer stepping is rare next to counters. The float rule is exact by C's
+usual arithmetic conversions.
+**Revisit when:** a program's hot loop steps an atomic pointer under contention.
+
+## D507. An atomic struct, union or complex number at a function boundary waits for its ABI
+*2026-12-12 · `cmit.md` § Atomics · Decided (Claude, 2026-12-12, D507)*
+
+**Question:** how is an `_Atomic struct` passed or returned by value?
+**Decision:** lowering refuses it by name (`an atomic struct, union or complex number as a parameter
+or result`). An atomic scalar crosses as its type does.
+**Alternatives:** *Passing the padded layout `byval`* — unverified against clang, whose AArch64
+classification of an atomic aggregate this item did not probe; a guess would be an ABI break found
+later.
+**Why:** a refusal is honest and tested; no program in sight passes an atomic struct by value.
+**Revisit when:** a program does, with clang's classification checked through `tests_struct_abi`.
+
+## D508. An atomic object is initialized by an expression, never by braces
+*2026-12-12 · `cmit.md` § Atomics · Decided (Claude, 2026-12-12, D508)*
+
+**Question:** may an atomic struct take `= { 1, 2, 3 }`, and an atomic scalar `= { 1 }`?
+**Decision:** no, as clang has it: an atomic type is neither an aggregate nor a scalar a brace may
+surround (`illegal initializer type '_Atomic(struct S3)'`). An array of atomic structs takes one
+expression per element, and braces left out never reach inside one. Initialization is a plain store,
+not an atomic access (§7.17.2.2p2), padding zeroed.
+**Alternatives:** *GCC's reading*, which initializes an atomic struct's members — a program clang
+refuses would be accepted, and §6.2.5p21's "structure types" does not obviously cover an atomic one.
+**Why:** clang is the platform's compiler and the stricter reading; a program written for it
+compiles here unchanged.
+
+## D509. `<stdatomic.h>`'s non-generic functions are `static inline` as well as macros
+*2026-12-12 · `cmit.md` § Atomics, `c17.md` § 3.8 · Decided (Claude, 2026-12-12, D509)*
+
+**Question:** `atomic_thread_fence`, `atomic_signal_fence` and the four `atomic_flag` functions are
+functions (§7.17.4, §7.17.8): `(atomic_thread_fence)(mo)` must call one. libSystem has none.
+**Decision:** cmit's header defines each as a `static inline` function over the builtins, then
+defines the macro of the same name over the builtin directly.
+**Alternatives:** *Declarations only, as clang's header has* — `(atomic_thread_fence)(mo)` fails to
+link on Darwin. *Definitions in `emitrt`* — a runtime library for six one-line functions.
+**Why:** each unit gets a working function at no cost when unused, and the macro keeps every direct
+call inline with its constant order.
+
+## D510. The preprocessor has `__has_include`, `__has_include_next` and `#include_next`
+*2026-12-12 · `cmit.md` § The preprocessor · Decided (Claude, 2026-12-12, D510)*
+
+**Question:** clang's `<stdatomic.h>` opens with `#if __STDC_HOSTED__ && __has_include_next(<stdatomic.h>)`,
+which cmit could not read. Add the three?
+**Decision:** yes, as clang and C23 have them: `__has_include(name)` answers whether `#include` would
+find the file; the `_next` forms search the directories after the one the current file was found in
+(each file remembers it), and in a file no search found they search them all. The operators are
+answered before macro expansion, as `defined` is, and `#ifdef` sees them.
+**Alternatives:** *Defining `__has_include_next` away* — the header would read differently from what
+clang reads.
+**Why:** D59's oracle needs clang's header unchanged, and both features are C23's and every system
+header's.
+
+## D511. An atomic `_Bool` converts every result, as C says, where clang does not
+*2026-12-12 · `c17.md` § 3.2 · Decided (Claude, 2026-12-12, D511)*
+
+**Question:** clang 21 applies `b += 1` on an `_Atomic _Bool` to its byte (giving 2) and later spins
+in `b--`. Match it?
+**Decision:** no. Every compound assignment, `++` and `--` of an atomic `_Bool` is the compare-exchange
+loop, its new value converted to `_Bool` (§6.3.1.2); the tests take their values from clang's build of
+the same program on a plain `_Bool`.
+**Why:** the standard is unambiguous (§6.5.16.2p3 is `E1 = E1 op E2` done indivisibly), and a byte
+holding 2 is not a value of `_Bool`.
