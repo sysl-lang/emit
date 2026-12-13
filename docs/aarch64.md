@@ -464,6 +464,12 @@ object back with `nm -m`, `otool -l`, `otool -rv` and `objdump -d --reloc` (D185
 compact unwind and `__eh_frame` (with unwinding, D20), thread-local sections, `SUBTRACTOR` and
 `POINTER_TO_GOT` (no fixup asks for them yet), and DWARF.
 
+**EMIT's own format (D560–D572).** Beside Mach-O, A64 writes EMIT objects (`toolchain.md`) from the same
+code and data, each fixup a kind of its own table: `abs64`, `call26`, `page21`, `pageoff12`,
+`got.page21` and `got.pageoff12` (`a64_target`, `a64/object.sysl`), with its stub (`adrp`/`ldr`/`br x16`
+through the GOT) and its branch island (`adrp`/`add`/`br x16`). `cmit --ld=emit` links them with EMIT's
+linker instead of `clang`; Mach-O and the system linker stay the default.
+
 ## Runtime (`emitrt`)
 
 What the AArch64 lowering calls rather than emits: `i128` and wider division and remainder, `f128`

@@ -1,0 +1,326 @@
+# EMIT's own toolchain — object format, linker, dumper
+
+EMIT compiles to object files in two formats: the **platform's** (Mach-O today, linked by `clang`, the
+default) and **its own** (this page), linked by **its own linker** into a native executable. The goal it
+serves is a C compiler with no dependency outside sysl from front to back; the system path stays
+beside it, and the default, until EMIT's path does everything the system's does.
+
+**Decided (Claude, 2026-12-12, D560):** EMIT has its own relocatable format, linker and dumper, as an
+option beside the system path. This supersedes D37 ("no general linker").
+
+## The tools
+
+One workspace member per tool, as in bitty8 and isa79, each a library with its commands in `bin/`,
+and each working for every target the format describes (D561):
+
+| member | module | commands | what |
+|---|---|---|---|
+| `obj/` | `sh.sysl.emit.obj` | — | the object model, the Mach-O writer, and the EMIT format: writer, reader, verifier, and the relocation engine |
+| `ld/` | `sh.sysl.emit.ld` | `emit-ld` | the linker: EMIT objects to a macOS/arm64 executable |
+| `objdump/` | `sh.sysl.emit.objdump` | `emit-objdump`, `emit-nm`, `emit-size` | the dumper |
+
+There is no archiver yet: libSystem is the only library a program links, and it is a dylib (D561).
+`cmit` reaches both through two options (D572): `--obj=emit` writes EMIT objects, `--ld=emit` links
+through `emit-ld`'s library (and implies `--obj=emit`).
+
+**Decided (Claude, 2026-12-12, D561):** the format lives in `obj/`, beside the Mach-O writer, because
+both read one object model (D179); the linker and the dumper are members of their own; an archiver
+waits for the first library EMIT builds.
+
+## The object format
+
+An EMIT object is a **header and a directory of tables**. Every table is an array of fixed-size
+records (or a blob) at an 8-aligned offset, so a reader can use a mapped file in place with no
+parsing pass; every number is little-endian. A file is self-describing: it carries its target's
+relocation kinds and the code the linker synthesises for it (§ The target block).
+
+**Decided (Claude, 2026-12-12, D562):** a header and a directory of typed, fixed-record tables,
+8-aligned, with a PNG-style magic, a major version, critical and ancillary table tags, and a record
+size per table.
+
+### Header (64 bytes)
+
+| offset | field | value |
+|---|---|---|
+| 0 | magic | `89 45 4D 4F 0D 0A 1A 0A` (`\x89EMO\r\n\x1a\n`) |
+| 8 | u16 version | `1`; a reader refuses any other |
+| 10 | u16 header size | `64` |
+| 12 | u32 flags | `0`; a reader refuses a bit it does not know |
+| 16 | u32 table count | the directory's entries |
+| 20 | u32 reserved | `0` |
+| 24 | u64 directory offset | where the directory starts (8-aligned) |
+| 32 | u64 file size | the whole file's size |
+| 40 | 24 bytes reserved | zeros |
+
+The magic catches a file carried through a text transformation (CR/LF, a lost high bit, a DOS EOF),
+as PNG's does. The version is a **major** version: a reader refuses a file of a version it does not
+know. Growth that old readers may ignore goes in new ancillary tables or longer records, never in a
+version bump.
+
+### Directory
+
+Per table, 24 bytes: u32 tag, u32 record size, u64 offset, u64 count (records, or bytes for a blob).
+A tag with its high bit set is **ancillary**: a reader that does not know it skips it (debug
+information will be one). Any other unknown tag is refused. A record size larger than a reader knows
+is accepted, and the reader reads the prefix it knows; a smaller one is refused. Each critical tag
+appears at most once; a table's bytes lie inside the file, at an 8-aligned offset, and no two tables
+overlap.
+
+| tag | table | record |
+|---|---|---|
+| 1 | strings | blob: NUL-terminated names; offset 0 is the empty name |
+| 2 | data | blob: every section's bytes, each 16-aligned |
+| 3 | sections | 32 bytes |
+| 4 | symbols | 32 bytes |
+| 5 | relocations | 24 bytes |
+| 6 | target | 32 bytes, one record |
+| 7 | relocation kinds | 32 bytes |
+| 8 | templates | 48 bytes |
+
+Every one of tags 1–8 is present, even empty.
+
+### Sections (32 bytes)
+
+| offset | field |
+|---|---|
+| 0 | u8 kind: 0 text, 1 const, 2 const.rel, 3 cstring, 4 data, 5 zero |
+| 1 | u8 alignment, log₂ of bytes, at most 28 (D79's limit) |
+| 2 | u16 flags, 0 |
+| 4 | u32 name (strings offset): the kind's name |
+| 8 | u64 data offset: into the data blob, 0 for a zero section |
+| 16 | u64 size in bytes |
+| 24 | u32 first relocation |
+| 28 | u32 relocation count |
+
+A section's relocations are a contiguous run of the relocation table, in ascending offset. A zero
+section has no bytes in the data blob and no relocations. A kind appears at most once per object
+(D180). A section may be empty.
+
+### Symbols (32 bytes)
+
+| offset | field |
+|---|---|
+| 0 | u32 name |
+| 4 | u8 binding: 0 local, 1 global, 2 weak |
+| 5 | u8 definition: 0 in a section, 1 undefined, 2 common |
+| 6 | u8 visibility: 0 default, 1 hidden |
+| 7 | u8 flags: bit 0 thread-local |
+| 8 | u32 section (a defined symbol's; 0 otherwise) |
+| 12 | u32 reserved, 0 |
+| 16 | u64 value: the offset in the section, or a common symbol's size |
+| 24 | u64 size, or a common symbol's alignment |
+
+Names are C names; a format adds its own prefix (Mach-O's `_`) when it writes one. A defined symbol
+lies inside its section (a symbol at the very end, with size 0, is allowed); a local is never
+undefined or common; a common symbol has a size and a power-of-two alignment up to 2²⁸; no two
+non-local symbols share a name.
+
+### Relocations (24 bytes)
+
+| offset | field |
+|---|---|
+| 0 | u64 offset of the patched bytes in the section |
+| 8 | u32 symbol |
+| 12 | u16 kind (an index into the relocation kinds) |
+| 14 | u16 flags, 0 |
+| 16 | i64 addend |
+
+**The addend is always in the record** (RELA), and the patched field holds zeros in the file: one rule
+for every target, no pairs (Mach-O's `ADDEND`) and no addend hidden in an instruction's bits. The
+patched bytes lie inside the section.
+
+**Decided (Claude, 2026-12-12, D563):** explicit addends in every relocation record; the field holds
+zeros. Mach-O's in-place and paired addends are what the Mach-O writer translates to (D181).
+
+### The target block
+
+**Decided (Claude, 2026-12-12, D564):** an object carries its target's link description — the
+relocation kinds as a table of formulas and bit fields, the kind used for a pointer, and the code the
+linker writes for a call through an import and for a far branch. The linker and the dumper carry **no
+per-target code**: they read the table. Every input of a link must carry an identical description.
+
+Target record (32 bytes): u32 name (`aarch64-darwin`), u8 log₂ pointer size, u8 log₂ page size (the
+page of the page formulas), u16 the pointer kind (an absolute relocation of the pointer's size), u16
+the kind count, 22 bytes reserved.
+
+A **relocation kind** (32 bytes) says how the value is computed and where its bits go:
+
+| offset | field |
+|---|---|
+| 0 | u32 name |
+| 4 | u8 formula (below) |
+| 5 | u8 bytes patched: 1, 2, 4 or 8 |
+| 6 | u8 scale: the value must be a multiple of 2^scale, and is shifted right by it |
+| 7 | u8 bits: the width of the value after scaling |
+| 8 | u8 check: 0 none (the value wraps), 1 signed, 2 unsigned |
+| 9 | u8 flags: bit 0 a branch (a call may go to a stub or an island) |
+| 10 | u8 field count, 1 to 4 |
+| 11 | u8 reserved |
+| 12 | 4 × (u8 low bit of the value, u8 width, u8 low bit in the patched bytes, u8 reserved) |
+| 28 | u32 reserved |
+
+The formulas, with S the symbol's address, A the addend, P the patched bytes' address, G the address
+of S's GOT entry, and Page(x) = x with its low log₂-page bits cleared:
+
+| # | formula | value |
+|---|---|---|
+| 0 | `abs` | S + A |
+| 1 | `pcrel` | S + A − P |
+| 2 | `page` | Page(S + A) − Page(P) |
+| 3 | `pageoff` | (S + A) mod page |
+| 4 | `got.page` | Page(G) − Page(P); A must be 0 |
+| 5 | `got.pageoff` | G mod page; A must be 0 |
+
+Applying a kind is one routine for every target: compute the value, check it is a multiple of
+2^scale, shift, check it fits `bits` (signed or unsigned), then clear each field in the little-endian
+patched bytes and write the value's bits there. A value out of range is a link error naming the
+object, the place, the symbol, the kind, the value and the range.
+
+**Decided (Claude, 2026-12-12, D565):** six formulas, a scale, a width with a check, and up to four
+scattered fields describe every relocation EMIT's targets use: AArch64's five plus the pointer, a
+32-bit target's split immediates, RISC-V's `hi20`/`lo12` pairs (as `page`-like formulas over a 4 KiB
+page with a rounding bias, when RISC-V comes, which will add a formula). BFD's `howto` had the same
+idea but kept a special function per target beside it; EMIT has none.
+
+AArch64's table (`a64/object.sysl`):
+
+| # | kind | formula | bytes | scale | bits | check | fields |
+|---|---|---|---|---|---|---|---|
+| 0 | `abs64` | abs | 8 | 0 | 64 | none | value 0–63 → 0 |
+| 1 | `call26` | pcrel, branch | 4 | 2 | 26 | signed | 0–25 → 0 |
+| 2 | `page21` | page | 4 | 12 | 21 | signed | 0–1 → 29, 2–20 → 5 |
+| 3 | `pageoff12` | pageoff | 4 | 0 | 12 | unsigned | 0–11 → 10 |
+| 4 | `got.page21` | got.page | 4 | 12 | 21 | signed | 0–1 → 29, 2–20 → 5 |
+| 5 | `got.pageoff12` | got.pageoff | 4 | 3 | 9 | unsigned | 0–11 → 10 |
+
+**Templates** (48 bytes): u8 role (0 import stub, 1 branch island), u8 relocation count (≤ 4), u16
+reserved, u32 size, u64 data offset (the bytes, in the data blob), then four (u32 offset, u16 kind, u16
+reserved). A template's relocations name the symbol it is made for. AArch64's stub is `adrp x16,
+G@page; ldr x16, [x16, G@pageoff]; br x16`, and its island `adrp x16, S@page; add x16, x16,
+S@pageoff; br x16`.
+
+### What the reader refuses
+
+Each with the byte offset it was found at and an exact message: a short file, a wrong magic, an
+unknown version, a header size other than 64, an unknown flag, a file size that is not the file's, a
+directory or table outside the file or unaligned, overlapping tables, a missing or repeated critical
+table, an unknown critical tag, a record size too small, a name outside the strings or not
+NUL-terminated, a kind number or alignment out of range, a section repeated, section data outside the
+blob or unaligned, relocations outside their table, out of order, past their section's bytes, in a zero
+section, or naming a symbol or kind that does not exist, a symbol outside its section, a local that is
+undefined or common, a bad common alignment, two non-local symbols of one name, a relocation kind
+with no fields, a field outside the patched bytes or the value, and a template outside the blob.
+
+## The linker
+
+`emit-ld [-o <file>] [-e <symbol>] [--syslibroot <dir>] <object>...` links EMIT objects into a
+macOS/arm64 executable, by default `a.out` entered at `main`. Every error a step finds is reported,
+not just the first, and nothing is written when there is one.
+
+1. **Read** every input; check every target block is the first's.
+2. **Resolve** (D566). A local is seen only in its own object, so locals of one name in two objects
+   never clash. Among globals a strong definition beats a weak one, which beats a common one; two
+   strong definitions are an error naming both objects; of two weak ones the first wins; common
+   symbols of one name merge to the largest size and alignment. A thread-local symbol is refused
+   (D571).
+3. **Import.** A global no object defines is looked up in libSystem's exports, read from the SDK's
+   text stub `usr/lib/libSystem.B.tbd` (every document of it, the entries for `arm64` and `arm64e`
+   macOS). Found, it is an import, bound by two-level namespace to libSystem; not found, it is an error
+   naming every object that refers to it. A weak undefined symbol found nowhere is address 0 (D567,
+   D571).
+4. **Lay out.** The code region is every input's text in input order, the branch islands (below),
+   then one stub per import that a branch reaches. Then read-only data and strings, the GOT (one
+   entry per symbol a GOT kind names, and per stubbed import) and relocated constants, writable data,
+   and zero data with the common symbols last. Each input section keeps its alignment.
+5. **Relocate** with the table (D565). A branch to an import goes to its stub; a branch out of reach
+   goes through an island. A pointer in data, and every GOT entry, becomes a fixup for the loader: a
+   rebase for a defined target, a bind for an import.
+6. **Write** the executable (§ Mach-O executable) and sign it (§ The signature).
+
+**Decided (Claude, 2026-12-12, D566):** strong over weak over common, duplicates of strong refused,
+locals private, every error reported. ld64 and ELF linkers disagree on whether a weak definition
+beats a common symbol; EMIT says it does, since a weak definition is a definition and a common symbol
+is only a tentative one.
+
+**Decided (Claude, 2026-12-12, D567):** undefined symbols are resolved against the SDK's `.tbd` text
+stub of libSystem, so an unknown name fails at link time with its referrers named, as `ld` does,
+instead of at launch.
+
+**Branch islands** (D570). Branches reach ±128 MiB. When the code region is larger than that, it is
+cut into spans of at most 64 MiB at input-section boundaries, and an island area follows each span,
+holding one island per far target of that span's branches; a far branch goes to its span's island,
+which reaches anywhere through `adrp`. The plan repeats until the layout stops changing (islands only
+ever get added). A single input's code larger than half the branch's reach is refused.
+
+**Dead stripping** is not done (D570): EMIT's objects hold one text section per unit, so a
+section-level collector would find almost nothing to drop; it waits for per-function sections.
+
+**Decided (Claude, 2026-12-12, D570):** islands as above, and no dead stripping yet.
+
+### Mach-O executable
+
+`MH_EXECUTE`, `MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE`, segments on 16 KiB pages:
+
+| segment | sections | protection |
+|---|---|---|
+| `__PAGEZERO` | — (4 GiB, no file) | none |
+| `__TEXT` | header and load commands, `__text`, `__stubs`, `__const`, `__cstring` | r-x |
+| `__DATA_CONST` | `__got`, `__const` | rw-, `SG_READ_ONLY` after fixups |
+| `__DATA` | `__data`, `__bss` | rw- |
+| `__LINKEDIT` | chained fixups, exports trie, symbols, strings, signature | r-- |
+
+A segment with no section is left out (an empty section is no section). The loader slides the
+executable by whole 16 KiB pages, so an input aligned above 16 KiB is aligned to 16 KiB and the link
+warns, as Apple's linker does (D575). The load commands are those segments, `LC_DYLD_CHAINED_FIXUPS`,
+`LC_DYLD_EXPORTS_TRIE` (exporting `__mh_execute_header`), `LC_SYMTAB`, `LC_DYSYMTAB` (with the
+indirect symbols of `__stubs` and `__got`), `LC_LOAD_DYLINKER` (`/usr/lib/dyld`), `LC_UUID` (from a
+SHA-256 of the image, so equal links are equal files), `LC_BUILD_VERSION` (macOS, minimum 12.0, the
+SDK's version), `LC_MAIN`, `LC_LOAD_DYLIB` (`/usr/lib/libSystem.B.dylib`, the `.tbd`'s version), and
+`LC_CODE_SIGNATURE`.
+
+**Decided (Claude, 2026-12-12, D568):** chained fixups in `DYLD_CHAINED_PTR_64_OFFSET`, imports by
+`DYLD_CHAINED_IMPORT`, every import reached through `__got` — non-lazy stubs, no lazy binding, no
+`__stub_helper`. The minimum macOS is 12.0, the first that reads this pointer format. An import's
+addend must fit the bind's 8 bits, and every fixup must sit at a 4-aligned place; the rest is refused.
+
+### The signature
+
+arm64 macOS runs no unsigned code. `emit-ld` signs ad hoc, as `ld` does: a SuperBlob holding one
+CodeDirectory (version `0x20400`, flags `adhoc | linker-signed`, SHA-256 of every 4 KiB page of the
+file up to the signature, the identifier the output's file name, the executable segment `__TEXT` with
+the main-binary flag). The hashes come from `sysl.crypto.sha256`.
+
+**Decided (Claude, 2026-12-12, D569):** EMIT builds the linker signature itself; `codesign -v`
+accepts it, which the tests check.
+
+## Thread-locals and weak references
+
+**Decided (Claude, 2026-12-12, D571):** the format marks a thread-local symbol, and the linker refuses
+one by name (`a.o: symbol 'x' is thread-local, and the EMIT linker does not lay out thread-local
+storage`); a weak undefined symbol that nothing defines is address 0, which a GOT entry or a pointer
+may hold and a pc-relative reference refuses.
+
+## The dumper
+
+`emit-objdump [-h] [-t] [-r] [-x] [-s] <object>...` prints the header and target (`-x` is everything),
+the sections (`-h`), the symbols (`-t`), the relocations by kind name (`-r`), and the section bytes in
+hex (`-s`). `emit-nm` lists symbols as `nm` does (`T`, `D`, `B`, `R`, `C`, `U`, `W`, lower case for a
+local); `emit-size` prints text, data and zero sizes and their total, as `size` does. All three read
+any target, since the kinds' names come from the file.
+
+## cmit
+
+**Decided (Claude, 2026-12-12, D572):** `--obj=<macho|emit>` chooses the object format, `--ld=<system|emit>`
+the linker. `--ld=emit` implies `--obj=emit`; `--obj=emit` with the system linker, and `--obj=macho`
+with `--ld=emit`, are refused, since neither linker reads the other's objects. With `--ld=emit`, `-lc`,
+`-lm` and `-lSystem` name libSystem and are accepted, `-L` is accepted, and archives and other libraries
+are refused.
+
+## Not built yet
+
+Reading Mach-O or ELF objects (an interop link stays on the system path), ELF output, DWARF, archives,
+string merging of `cstring` sections (D574), exporting more than `__mh_execute_header`, GOT-load
+relaxation, and yalibc.
+
+**Decided (Claude, 2026-12-12, D574):** `cstring` sections are not merged across objects yet; equal
+strings of two objects are two copies.

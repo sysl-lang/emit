@@ -1,0 +1,780 @@
+module sh.sysl.emit.ld
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.fmt
+import sysl.math.max
+import sysl.slices.align_up
+import sh.sysl.emit.obj.{EmitFile, Object, Section, Symbol, Reloc, SecKind, SkText, SkConst, SkConstRel, SkCString, SkData,
+                         SkZero, sec_kind_name, Bind, BdLocal, BdGlobal, BdWeak, DfSection, DfUndefined, DfCommon, TargetDesc,
+                         RelocHow, RelocAt, Role, RlStub, RlIsland, Template, FmAbs, FmGotPage, FmGotPageOff, uses_got,
+                         apply_how, how_range}
+
+// EMIT's linker (`docs/toolchain.md § The linker`, D566–D571): EMIT objects resolved against each other
+// and against a dylib's exports, laid out, and relocated by their target's table, ready for an
+// executable writer. It holds no per-target code: what a relocation does, and the code of a stub and an
+// island, come from the objects (D564). Every error a step finds is reported; a step that found one ends
+// the link.
+
+// One input: its name, for messages, and what it holds.
+struct Input
+    name: string
+    file: EmitFile
+
+// What a symbol of an input stands for once the link is resolved.
+enum Target derives Eq, Hash
+    // Byte `off` of section `sec` of input `input`.
+    TgPlace(input: u32, sec: u32, off: u64)
+    // The common block of global `g`, which the linker places.
+    TgCommon(g: u32)
+    // Import `k` of the dylib.
+    TgImport(k: u32)
+    // Address 0: a weak symbol nothing defines.
+    TgZero
+
+// A symbol the dylib gives: its C name, and whether every reference to it is weak.
+struct Import derives Eq
+    name: string
+    weak_ref: bool
+
+// The output sections, in the order they are laid out (§ Lay out).
+enum Out derives Hash
+    OText
+    OConst
+    OCString
+    OGot
+    OConstRel
+    OData
+    OZero
+
+val OUTS: [7]Out = [OText, OConst, OCString, OGot, OConstRel, OData, OZero]
+
+out_index(o: Out) -> usize = OUTS[..].position((x) -> x == o).unwrap()
+
+private out_of(k: SecKind) -> Out = k match
+    SkText -> OText
+    SkConst -> OConst
+    SkCString -> OCString
+    SkConstRel -> OConstRel
+    SkData -> OData
+    SkZero -> OZero
+
+// An output section: its bytes (none for the zero section), its size, its alignment, and the address the
+// executable writer gives it.
+struct OutSec
+    kind: Out
+    bytes: Buf[u8]
+    size: u64
+    align: u64
+    addr: u64
+
+// A pointer the loader fills in: at byte `off` of output section `out`, either the address `value`
+// (a rebase) or import `imp` plus `addend` (a bind).
+struct Fixup derives Eq
+    out: u32
+    off: u64
+    bind: bool
+    value: u64
+    imp: u32
+    addend: i64
+
+// A symbol of the executable's symbol table: its name, where it is, and whether it is global.
+struct ExeSym derives Eq
+    name: string
+    out: u32
+    addr: u64
+    global: bool
+
+// A linked program, every byte placed and relocated, ready for an executable writer.
+struct Image
+    target: TargetDesc
+    // One per `OUTS`, in that order, empty ones included.
+    outs: Buf[OutSec]
+    // Where the stubs start in the text section, and the import each stub calls.
+    stub_off: u64
+    stub_size: u64
+    stubs: Buf[u32]
+    // What each GOT entry holds.
+    got: Buf[Target]
+    imports: Buf[Import]
+    fixups: Buf[Fixup]
+    symbols: Buf[ExeSym]
+    entry: u64
+    // What the link changed and says so: an alignment the executable cannot keep (D575).
+    warnings: Buf[string]
+
+// The alignment an input asking for `al` gets (D575): its own, up to the executable's segment page.
+// Above it, the loader's slide (a multiple of the page) would undo it, so it is the page, and
+// `warnings` says so of `what`.
+private kept_align(al: u64, what: string, warnings: Buf[string]) -> u64
+    if al <= SEG_PAGE then return al
+
+    warnings.push(s"${what} asks for alignment ${al}, and an executable the loader slides keeps only ${SEG_PAGE}; it is aligned to ${SEG_PAGE}")
+    SEG_PAGE
+
+// What a link is told beside its inputs.
+struct LinkOptions
+    // The symbol the program starts at.
+    entry: string = "main"
+
+// -- resolution ------------------------------------------------------------------------------------------
+
+// A global name as resolution sees it: the definition that won (input, symbol) and how strong it is (0
+// none, 1 common, 2 weak, 3 strong), a common block's size and alignment, whether any reference to it is
+// strong, and the inputs that refer to it.
+private struct Global
+    name: string
+    input: u32
+    sym: u32
+    strength: u8
+    size: u64
+    align: u64
+    strong_ref: bool
+    refs: Buf[u32]
+
+// What resolution makes: the target of every symbol of every input, the imports, and the commons.
+struct Resolved
+    targets: Buf[Buf[Target]]
+    imports: Buf[Import]
+    // Each common block: its global's name, size and alignment.
+    commons: Buf[(string, u64, u64)]
+
+private quote(s: string) -> string = "'" + s + "'"
+
+// The inputs resolved against each other and against `exports`, a dylib's names (D566, D567, D571).
+resolve(inputs: Buf[Input], d: Dylib) -> Result[Resolved, Buf[string]]
+    var errors: Buf[string] = buf()
+    var index: Map[string, u32] = map()
+    var globals: Buf[Global] = buf()
+
+    for i in 0..<inputs.len()
+        val o = inputs[i].file.obj
+
+        for k in 0..<o.symbols.len()
+            val y = o.symbols[k]
+
+            if y.tls
+                errors.push(s"${inputs[i].name}: symbol ${quote(y.name)} is thread-local, and the EMIT linker does not lay out thread-local storage")
+                continue
+
+            if y.bind == BdLocal then continue
+
+            val g = index.get(y.name) match
+                Some(g) -> g
+                None ->
+                    globals.push(Global(y.name, 0, 0, 0, 0, 0, false, buf()))
+                    index.put(y.name, u32(globals.len() - 1))
+                    u32(globals.len() - 1)
+
+            var x = globals[usize(g)]
+
+            y.def match
+                DfUndefined ->
+                    if y.bind != BdWeak then x.strong_ref = true
+
+                    if !x.refs.contains(u32(i)) then x.refs.push(u32(i))
+                DfCommon(size, align) ->
+                    if x.strength == 0
+                        x.input = u32(i)
+                        x.sym = u32(k)
+                        x.strength = 1
+                        x.size = size
+                        x.align = align
+                    else if x.strength == 1
+                        x.size = max(x.size, size)
+                        x.align = max(x.align, align)
+                DfSection(_, _, _) ->
+                    val s: u8 = if y.bind == BdWeak then 2 else 3
+
+                    if s == 3 && x.strength == 3
+                        errors.push(s"duplicate symbol ${quote(y.name)}: defined in ${inputs[usize(x.input)].name} and ${inputs[i].name}")
+                    else if s > x.strength
+                        x.input = u32(i)
+                        x.sym = u32(k)
+                        x.strength = s
+
+            globals[usize(g)] = x
+
+    // Each global's target, and the imports in the order they are first met.
+    var gtarget: Buf[Target] = buf()
+    var imports: Buf[Import] = buf()
+    var commons: Buf[(string, u64, u64)] = buf()
+
+    for g in 0..<globals.len()
+        val x = globals[g]
+
+        if x.strength >= 2
+            val y = inputs[usize(x.input)].file.obj.symbols[usize(x.sym)]
+
+            gtarget.push(y.def match
+                DfSection(sec, off, _) -> TgPlace(x.input, sec, off)
+                _ -> TgZero)
+        else if x.strength == 1
+            gtarget.push(TgCommon(u32(commons.len())))
+            commons.push((x.name, x.size, x.align))
+        else if d.exports.has(x.name)
+            if d.tls.has(x.name) then errors.push(s"symbol ${quote(x.name)} of ${d.install_name} is thread-local, and the EMIT linker does not lay out thread-local storage")
+
+            gtarget.push(TgImport(u32(imports.len())))
+            imports.push(Import(x.name, !x.strong_ref))
+        else if !x.strong_ref
+            gtarget.push(TgZero)
+        else
+            errors.push(s"undefined symbol ${quote(x.name)}, referenced from ${x.refs.map((r) -> inputs[usize(r)].name).join(", ")}")
+            gtarget.push(TgZero)
+
+    if errors.len() > 0 then return Err(errors)
+
+    var targets: Buf[Buf[Target]] = buf()
+
+    for i in 0..<inputs.len()
+        val o = inputs[i].file.obj
+        var ts: Buf[Target] = buf()
+
+        for y in o.symbols
+            if y.bind == BdLocal
+                ts.push(y.def match
+                    DfSection(sec, off, _) -> TgPlace(u32(i), sec, off)
+                    _ -> TgZero)
+            else
+                ts.push(gtarget[usize(index.get(y.name).unwrap())])
+
+        targets.push(ts)
+
+    Ok(Resolved(targets, imports, commons))
+end resolve
+
+// -- the code region and its islands -------------------------------------------------------------------
+
+// Where a branch in the code region goes: byte `off` of code item `item`, or stub `k`.
+enum CodeTarget derives Eq, Hash
+    CtItem(item: u32, off: u64)
+    CtStub(k: u32)
+
+// A branch the plan must make reach: at byte `at` of code item `item`, to `to` + `addend`.
+struct Branch derives Eq
+    item: u32
+    at: u64
+    to: CodeTarget
+    addend: i64
+
+// Where everything of the code region goes: each item's offset, each island area's offset and the
+// targets of its islands, the stubs' offset and the region's size, and for each branch the island it
+// goes through, as (area, island), if any.
+struct CodePlan
+    item_off: Buf[u64]
+    area_off: Buf[u64]
+    islands: Buf[Buf[(CodeTarget, i64)]]
+    stub_off: u64
+    size: u64
+    via: Buf[Option[(u32, u32)]]
+
+// What the code region is made of: each item's name (for messages), size and alignment, the stubs' count
+// and size, an island's size, the alignment of stubs and islands, and the branch's reach.
+struct CodeShape
+    names: Buf[string]
+    sizes: Buf[u64]
+    aligns: Buf[u64]
+    nstubs: u64
+    stub_size: u64
+    island_size: u64
+    align: u64
+    lo: i128
+    hi: i128
+
+// The offsets of `p`'s items and island areas for the islands so far; the stubs' offset and the region's
+// size are the answer.
+private plan_offsets(c: CodeShape, spans: Buf[u32], islands: Buf[Buf[(CodeTarget, i64)]], p: CodePlan) -> (u64, u64)
+    p.item_off.clear()
+    p.area_off.clear()
+
+    var at: u64 = 0
+
+    for k in 0..<c.sizes.len()
+        at = align_up(at, c.aligns[k])
+        p.item_off.push(at)
+        at += c.sizes[k]
+
+        // An island area closes each span, after its last item.
+        if k + 1 == c.sizes.len() || spans[k + 1] != spans[k]
+            at = align_up(at, c.align)
+            p.area_off.push(at)
+            at += c.island_size * u64(islands[usize(spans[k])].len())
+
+    at = align_up(at, c.align)
+    (at, at + c.stub_size * c.nstubs)
+end plan_offsets
+
+private code_offset(p: CodePlan, c: CodeShape, t: CodeTarget) -> i128 = t match
+    CtItem(item, off) -> i128(p.item_off[usize(item)] + off)
+    CtStub(k) -> i128(p.stub_off + c.stub_size * u64(k))
+
+// The code region of `c` laid out so that every branch of `branches` reaches its target, directly or
+// through an island (D570): items in spans of at most half the reach, an island area after each span, and
+// the layout repeated until no branch needs a new island.
+plan_code(c: CodeShape, branches: Buf[Branch]) -> Result[CodePlan, string]
+    val span_max = u64(if c.hi < -c.lo then c.hi else -c.lo) / 2
+    var spans: Buf[u32] = buf()
+    var span: u32 = 0
+    var used: u64 = 0
+
+    for k in 0..<c.sizes.len()
+        if c.sizes[k] > span_max then return Err(s"${c.names[k]}: its ${c.sizes[k]} bytes of code are more than half a branch's reach, ${span_max} bytes")
+
+        if used > 0 && used + c.sizes[k] > span_max
+            span += 1
+            used = 0
+
+        spans.push(span)
+        used += c.sizes[k]
+
+    var islands: Buf[Buf[(CodeTarget, i64)]] = buf()
+
+    for _ in 0..<(if c.sizes.len() == 0 then 0 else usize(span) + 1)
+        islands.push(buf())
+
+    var p = CodePlan(buf(), buf(), islands, 0, 0, buf())
+
+    loop
+        val (stub_off, size) = plan_offsets(c, spans, islands, p)
+
+        p.stub_off = stub_off
+        p.size = size
+
+        var changed = false
+
+        for b in branches
+            val site = i128(p.item_off[usize(b.item)] + b.at)
+            val d = code_offset(p, c, b.to) + i128(b.addend) - site
+
+            if d < c.lo || d > c.hi
+                val list = islands[usize(spans[usize(b.item)])]
+
+                if !list.contains((b.to, b.addend))
+                    list.push((b.to, b.addend))
+                    changed = true
+
+        if !changed then break
+
+    for b in branches
+        val site = i128(p.item_off[usize(b.item)] + b.at)
+        val d = code_offset(p, c, b.to) + i128(b.addend) - site
+
+        if d >= c.lo && d <= c.hi
+            p.via.push(None)
+            continue
+
+        val area = spans[usize(b.item)]
+        val k = islands[usize(area)].position((x) -> x == (b.to, b.addend)).unwrap()
+        val at = i128(p.area_off[usize(area)] + c.island_size * u64(k))
+
+        if at - site < c.lo || at - site > c.hi then return Err(s"${c.names[usize(b.item)]}: a branch at ${b.at} cannot reach its island, ${at - site} bytes away")
+
+        p.via.push(Some((area, u32(k))))
+
+    Ok(p)
+end plan_code
+
+// -- the link ---------------------------------------------------------------------------------------------
+
+// Where an input section was placed: its output section and its offset there.
+private struct Placed
+    out: u32
+    off: u64
+
+private hex_of(v: u64) -> string = "0x" + fmt.hex(v)
+
+// Inputs `inputs` linked against dylib `d` into an image for an executable, or every error found.
+link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[string]]
+    if inputs.len() == 0 then return Err(one("no input files"))
+
+    val t = inputs[0].file.target
+
+    for i in 1..<inputs.len()
+        val u = inputs[i].file.target
+
+        if u.name != t.name then return Err(one(s"${inputs[i].name}: its target is ${quote(u.name)}, and ${inputs[0].name}'s is ${quote(t.name)}"))
+
+        if u != t then return Err(one(s"${inputs[i].name}: its target ${quote(u.name)} is described differently from ${inputs[0].name}'s"))
+
+    val r = resolve(inputs, d)?
+    var errors: Buf[string] = buf()
+    var warnings: Buf[string] = buf()
+
+    // The output sections, and each input section's place in them.
+    var outs: Buf[OutSec] = buf()
+
+    for o in OUTS
+        outs.push(OutSec(o, buf(), 0, 1, 0))
+
+    var placed: Buf[Buf[Placed]] = buf()
+
+    for i in 0..<inputs.len()
+        var ps: Buf[Placed] = buf()
+
+        for _ in inputs[i].file.obj.sections
+            ps.push(Placed(0, 0))
+
+        placed.push(ps)
+
+    // The stubs: one per import a branch reaches; the GOT: one entry per target a GOT kind names, and per
+    // stubbed import.
+    var stub_of: Map[u32, u32] = map()
+    var stubs: Buf[u32] = buf()
+    var got_of: Map[Target, u32] = map()
+    var got: Buf[Target] = buf()
+
+    for i in 0..<inputs.len()
+        val o = inputs[i].file.obj
+
+        for s in o.sections
+            for x in s.relocs
+                val h = t.hows[usize(x.rel.kind)]
+                val to = r.targets[i][usize(x.sym)]
+
+                if h.branch
+                    to match
+                        TgImport(k) ->
+                            if stub_of.get(k).is_none()
+                                stub_of.put(k, u32(stubs.len()))
+                                stubs.push(k)
+                        _ -> ()
+
+                if uses_got(h.formula) then add_got(got_of, got, to)
+
+    for k in stubs
+        add_got(got_of, got, TgImport(k))
+
+    // The code region: every input's text, the islands, the stubs.
+    val stub_t = t.template(RlStub)
+    val island_t = t.template(RlIsland)
+    val stub_size = stub_t.map((x) -> u64(x.bytes.len())).unwrap_or(0)
+    var shape = CodeShape(buf(), buf(), buf(), u64(stubs.len()), stub_size, island_t.map((x) -> u64(x.bytes.len())).unwrap_or(0), 4, 0, 0)
+    // Which code item each input's text is, and the branches between code items.
+    var item_of: Buf[Option[u32]] = buf()
+    var branches: Buf[Branch] = buf()
+    // Each branch's (input, relocation) key.
+    var branch_key: Map[u64, u32] = map()
+
+    for i in 0..<inputs.len()
+        val o = inputs[i].file.obj
+        var it: Option[u32] = None
+
+        for k in 0..<o.sections.len()
+            if o.sections[k].kind == SkText
+                it = Some(u32(shape.sizes.len()))
+                shape.names.push(inputs[i].name)
+                shape.sizes.push(o.sections[k].size)
+                shape.aligns.push(kept_align(o.sections[k].align, s"${inputs[i].name}: section text", warnings))
+
+        item_of.push(it)
+
+    val call = t.hows.position((h) -> h.branch)
+
+    if call.is_some()
+        val (lo, hi) = how_range(t.hows[call.unwrap()])
+
+        shape.lo = lo
+        shape.hi = hi
+
+        if stubs.len() > 0 && stub_t.is_none() then return Err(one(s"target ${quote(t.name)} has no stub template, and a branch reaches an import"))
+
+    for i in 0..<inputs.len()
+        val o = inputs[i].file.obj
+
+        for k in 0..<o.sections.len()
+            val s = o.sections[k]
+
+            if s.kind != SkText then continue
+
+            for j in 0..<s.relocs.len()
+                val x = s.relocs[j]
+                val h = t.hows[usize(x.rel.kind)]
+
+                if !h.branch then continue
+
+                val to = r.targets[i][usize(x.sym)] match
+                    TgImport(m) -> Some(CtStub(stub_of.get(m).unwrap()))
+                    TgPlace(pi, ps, off) ->
+                        if inputs[usize(pi)].file.obj.sections[usize(ps)].kind == SkText then Some(CtItem(item_of[usize(pi)].unwrap(), off)) else None
+                    _ -> None
+
+                to match
+                    Some(ct) ->
+                        branch_key.put((u64(i) << 32) | u64(j), u32(branches.len()))
+                        branches.push(Branch(item_of[i].unwrap(), x.at, ct, x.addend))
+                    None -> ()
+
+    val plan = if call.is_some() then plan_code(shape, branches) else plan_code(shape, buf())
+    val p = plan match
+        Ok(v) -> v
+        Err(e) -> return Err(one(e))
+
+    if p.islands.any((l) -> l.len() > 0) && island_t.is_none() then return Err(one(s"target ${quote(t.name)} has no island template, and a branch needs one"))
+
+    // The text section's bytes: items at their offsets, islands and stubs left as their templates.
+    var text = outs[out_index(OText)]
+
+    text.bytes.resize(usize(p.size), 0)
+    text.size = p.size
+
+    for i in 0..<inputs.len()
+        val o = inputs[i].file.obj
+
+        for k in 0..<o.sections.len()
+            if o.sections[k].kind == SkText
+                val at = p.item_off[usize(item_of[i].unwrap())]
+
+                placed[i][k] = Placed(u32(out_index(OText)), at)
+                copy_into(text.bytes, at, o.sections[k].bytes)
+                text.align = max(text.align, shape.aligns[usize(item_of[i].unwrap())])
+
+    for a in 0..<p.islands.len()
+        for k in 0..<p.islands[a].len()
+            copy_into(text.bytes, p.area_off[a] + shape.island_size * u64(k), island_t.unwrap().bytes)
+
+    for k in 0..<stubs.len()
+        copy_into(text.bytes, p.stub_off + stub_size * u64(k), stub_t.unwrap().bytes)
+
+    outs[out_index(OText)] = text
+
+    // Every other kind: its input sections in input order, each at its alignment.
+    for i in 0..<inputs.len()
+        val o = inputs[i].file.obj
+
+        for k in 0..<o.sections.len()
+            val s = o.sections[k]
+
+            if s.kind == SkText then continue
+
+            val oi = out_index(out_of(s.kind))
+            var x = outs[oi]
+            val al = kept_align(s.align, s"${inputs[i].name}: section ${sec_kind_name(s.kind)}", warnings)
+            val at = align_up(x.size, al)
+
+            if s.kind != SkZero
+                x.bytes.resize(usize(at), 0)
+                x.bytes.extend(s.bytes.view())
+
+            x.size = at + s.size
+            x.align = max(x.align, al)
+            outs[oi] = x
+            placed[i][k] = Placed(u32(oi), at)
+
+    // The commons, after the zero sections.
+    var common_at: Buf[u64] = buf()
+    var zero = outs[out_index(OZero)]
+
+    for (name, size, align) in r.commons
+        val al = kept_align(align, s"common symbol ${quote(name)}", warnings)
+        val at = align_up(zero.size, al)
+
+        common_at.push(at)
+        zero.size = at + size
+        zero.align = max(zero.align, al)
+
+    outs[out_index(OZero)] = zero
+
+    // The GOT, one pointer per entry.
+    val ptr = u64(1) << u64(t.ptr_log2)
+    var gs = outs[out_index(OGot)]
+
+    gs.bytes.resize(usize(ptr * u64(got.len())), 0)
+    gs.size = ptr * u64(got.len())
+    gs.align = ptr
+    outs[out_index(OGot)] = gs
+
+    // The executable writer's layout gives every output section its address.
+    layout_macho(outs, p.stub_off, u64(stubs.len()), stub_size, d.install_name)
+
+    val base_of = (pl: Placed) -> outs[usize(pl.out)].addr + pl.off
+    val addr_of = (to: Target) -> to match
+        TgPlace(ti, ts, off) -> Some(base_of(placed[usize(ti)][usize(ts)]) + off)
+        TgCommon(c) -> Some(outs[out_index(OZero)].addr + common_at[usize(c)])
+        TgImport(_) -> None
+        TgZero -> Some(u64(0))
+    val got_addr = (to: Target) -> got_of.get(to).map((k) -> outs[out_index(OGot)].addr + ptr * u64(k)).unwrap_or(0)
+    val stub_addr = (k: u32) -> outs[out_index(OText)].addr + p.stub_off + stub_size * u64(k)
+    var fixups: Buf[Fixup] = buf()
+
+    // Every input relocation.
+    for i in 0..<inputs.len()
+        val o = inputs[i].file.obj
+
+        for k in 0..<o.sections.len()
+            val s = o.sections[k]
+            val pl = placed[i][k]
+            val out = outs[usize(pl.out)]
+
+            for j in 0..<s.relocs.len()
+                val x = s.relocs[j]
+                val h = t.hows[usize(x.rel.kind)]
+                val to = r.targets[i][usize(x.sym)]
+                val name = o.symbols[usize(x.sym)].name
+                val where = s"${inputs[i].name}: ${sec_kind_name(s.kind)}+${hex_of(x.at)}: ${quote(name)}"
+                val at = pl.off + x.at
+                val pc = out.addr + at
+
+                if h.formula == FmAbs
+                    val bad = pointer_fixup(fixups, out.bytes, h, ptr, pl.out, out.kind, at, to, x.addend, addr_of(to))
+
+                    if bad != "" then errors.push(s"${where}: ${bad}")
+
+                    continue
+
+                var s_addr: u64 = 0
+                var addend = x.addend
+
+                if uses_got(h.formula)
+                    ()
+                else if h.branch && branch_key.get((u64(i) << 32) | u64(j)).is_some()
+                    val b = branch_key.get((u64(i) << 32) | u64(j)).unwrap()
+
+                    p.via[usize(b)] match
+                        Some((a, n)) ->
+                            s_addr = outs[out_index(OText)].addr + p.area_off[usize(a)] + shape.island_size * u64(n)
+                            addend = 0
+                        None ->
+                            s_addr = to match
+                                TgImport(m) -> stub_addr(stub_of.get(m).unwrap())
+                                _ -> addr_of(to).unwrap()
+                else
+                    to match
+                        TgImport(_) ->
+                            errors.push(s"${where}: ${h.name} cannot reach an import, whose address only the loader knows")
+                            continue
+                        TgZero ->
+                            errors.push(s"${where}: ${h.name}: the symbol is weak and defined nowhere, so its address is 0, which a pc-relative reference cannot take")
+                            continue
+                        _ -> s_addr = addr_of(to).unwrap()
+
+                apply_how(h, t.page_log2, RelocAt(s_addr, addend, pc, got_addr(to)), out.bytes, usize(at)) match
+                    Ok(_) -> ()
+                    Err(e) -> errors.push(s"${where}: ${e}")
+
+    // The islands and the stubs, through their templates' relocations.
+    val code = outs[out_index(OText)]
+
+    for a in 0..<p.islands.len()
+        for n in 0..<p.islands[a].len()
+            val (ct, addend) = p.islands[a][n]
+            val at = p.area_off[a] + shape.island_size * u64(n)
+            val target = ct match
+                CtItem(item, off) -> code.addr + p.item_off[usize(item)] + off
+                CtStub(m) -> stub_addr(m)
+
+            for tr in island_t.unwrap().relocs
+                apply_how(t.hows[usize(tr.kind)], t.page_log2, RelocAt(target, addend, code.addr + at + u64(tr.at), 0), code.bytes, usize(at + u64(tr.at))) match
+                    Ok(_) -> ()
+                    Err(e) -> errors.push(s"an island at text+${hex_of(at)}: ${e}")
+
+    for k in 0..<stubs.len()
+        val at = p.stub_off + stub_size * u64(k)
+        val g = got_addr(TgImport(stubs[k]))
+
+        for tr in stub_t.unwrap().relocs
+            apply_how(t.hows[usize(tr.kind)], t.page_log2, RelocAt(0, 0, code.addr + at + u64(tr.at), g), code.bytes, usize(at + u64(tr.at))) match
+                Ok(_) -> ()
+                Err(e) -> errors.push(s"the stub of ${quote(r.imports[usize(stubs[k])].name)}: ${e}")
+
+    // The GOT's entries, each filled by the loader but a weak symbol's 0.
+    for k in 0..<got.len()
+        val off = ptr * u64(k)
+
+        got[k] match
+            TgImport(m) -> fixups.push(Fixup(u32(out_index(OGot)), off, true, 0, m, 0))
+            TgZero -> ()
+            to -> fixups.push(Fixup(u32(out_index(OGot)), off, false, addr_of(to).unwrap(), 0, 0))
+
+    // The entry point, and the symbols of the executable's table.
+    var entry: u64 = 0
+    var symbols: Buf[ExeSym] = buf()
+
+    for i in 0..<inputs.len()
+        val o = inputs[i].file.obj
+
+        for k in 0..<o.symbols.len()
+            val y = o.symbols[k]
+
+            y.def match
+                DfSection(sec, off, _) ->
+                    val pl = placed[i][usize(sec)]
+                    val global = y.bind != BdLocal
+
+                    // A global appears once, from the definition that won.
+                    if global && r.targets[i][k] != TgPlace(u32(i), sec, off) then continue
+
+                    // A local string is a label of the strings, not a symbol (D182).
+                    if !global && o.sections[usize(sec)].kind == SkCString then continue
+
+                    symbols.push(ExeSym(y.name, pl.out, base_of(pl) + off, global))
+
+                    if global && y.name == opts.entry
+                        if o.sections[usize(sec)].kind != SkText then errors.push(s"the entry point ${quote(opts.entry)} is not in code")
+
+                        entry = base_of(pl) + off
+                _ -> ()
+
+    for c in 0..<r.commons.len()
+        val (name, _, _) = r.commons[c]
+
+        symbols.push(ExeSym(name, u32(out_index(OZero)), outs[out_index(OZero)].addr + common_at[c], true))
+
+    if entry == 0 && !errors.any((e) -> e.contains("entry point")) then errors.push(s"the entry point ${quote(opts.entry)} is not defined")
+
+    if errors.len() > 0 then return Err(errors)
+
+    Ok(Image(t, outs, p.stub_off, stub_size, stubs, got, r.imports, fixups, symbols, entry, warnings))
+end link
+
+private one(e: string) -> Buf[string]
+    var b: Buf[string] = buf()
+
+    b.push(e)
+    b
+
+private add_got(got_of: Map[Target, u32], got: Buf[Target], to: Target)
+    if got_of.get(to).is_none()
+        got_of.put(to, u32(got.len()))
+        got.push(to)
+
+private copy_into(dst: Buf[u8], at: u64, src: Buf[u8])
+    for k in 0..<src.len()
+        dst[usize(at) + k] = src[k]
+
+// A pointer of kind `h` at byte `at` of output section `out` (of kind `kind`), to `to` + `addend`, made a
+// fixup for the loader: "" or why it cannot be one.
+private pointer_fixup(fixups: Buf[Fixup], bytes: Buf[u8], h: RelocHow, ptr: u64, out: u32, kind: Out, at: u64, to: Target, addend: i64, addr: Option[u64]) -> string
+    if u64(h.bytes) != ptr then return s"${h.name} is absolute over ${h.bytes} bytes, not a pointer's ${ptr}, and a position-independent executable has no place for it"
+
+    if kind != OConstRel && kind != OData then return s"a pointer in ${out_name(kind)}, which the loader cannot write"
+
+    if at % 4 != 0 then return s"a pointer the loader fills in must be at a multiple of 4"
+
+    to match
+        TgImport(m) ->
+            if addend < 0 || addend > 255 then return s"the addend ${addend} of a pointer to an import does not fit the loader's 8 bits"
+
+            fixups.push(Fixup(out, at, true, 0, m, addend))
+        TgZero ->
+            // A weak symbol nothing defines is 0: the pointer is the addend, and the loader leaves it.
+            for j in 0..<ptr
+                bytes[usize(at + j)] = u8((u64.wrap(addend) >> u64(8 * j)) & 0xff)
+        _ ->
+            val v = i128(addr.unwrap()) + i128(addend)
+
+            if v < 0 || v >= (i128(1) << 64) then return s"the pointer's value ${v} is outside the address space"
+
+            fixups.push(Fixup(out, at, false, u64(v), 0, 0))
+
+    ""
+end pointer_fixup
+
+out_name(o: Out) -> string = o match
+    OText -> "text"
+    OConst -> "const"
+    OCString -> "cstring"
+    OGot -> "got"
+    OConstRel -> "const.rel"
+    OData -> "data"
+    OZero -> "zero"

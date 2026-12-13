@@ -49,7 +49,7 @@ does not compile yet (floating point, VLAs, K&R definitions, variadic definition
 
 ## What it measures
 
-Each program is built six ways. Every build compiles to an object first (`-c`), so the size is the
+Each program is built seven ways. Every build compiles to an object first (`-c`), so the size is the
 code that gets linked:
 
 - **emit**: cmit with its checkers on (D195).
@@ -58,6 +58,10 @@ code that gets linked:
 - **emit -O1**: cmit at `-O1`, checkers on: the optimiser's passes before the back end
   (`optimizer.md § Opt levels`). The run tables show `emit -O1 / -O2`, and the compile table
   `-O1 / emit`, the ratio the compile-time contract bounds at 2.
+- **emit --ld=emit**: cmit writing EMIT's own object (`-c --obj=emit`), linked by EMIT's linker
+  (`toolchain.md`, D572), and run. Its code is emit's, so its size (read from the EMIT object) must be
+  emit's too, and its output is held to clang -O0's like every build's; the table **EMIT's linker**
+  shows its run time beside emit's, and **ld / system** their ratio.
 - **clang -O0, -O1, -O2**: `clang -arch arm64 -O<n> -w -c`.
 
 The columns:
