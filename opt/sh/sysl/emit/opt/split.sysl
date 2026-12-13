@@ -1,0 +1,753 @@
+module sh.sysl.emit.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.slices.partition_point
+import sh.sysl.emit.ir.*
+
+// Scalar replacement (`docs/optimizer.md § (a) Promotion`, D730–D738): which byte ranges of each stack
+// slot `promote` makes values of their own, and what becomes of the rest.
+//
+// **Which slots split (D735).** A slot splits when every use of its address, and of every `ptr.add` of
+// it by a constant, is the address of a `load` or `store` that is not volatile, or a pointer of a `copy`
+// or `fill` whose length is a constant, every access inside the slot. Anything else — the address
+// stored, passed, compared, handed to a block, offset by a variable, used by an atomic or by any
+// operation this pass has never heard of, a `copy` from the slot to itself — keeps the whole slot in
+// memory, as it was.
+//
+// **Pieces (D730).** The byte ranges the loads and stores of a slot touch are joined where they overlap;
+// each joined range is a piece. A `copy` or `fill` cuts the slot at its two ends, and what it covers
+// outside every joined range is a piece of its own, cut there. A `copy` between two split slots makes
+// their pieces agree across it: each side's ranges and cuts are carried to the other until neither
+// gains one.
+//
+// **Fates (D732).** A piece nothing reads is dead and its writes go; one nothing writes is poison. Every
+// other piece is a value — its type fixed as D731 says and every access converting exactly — or stays
+// in memory as a slot of its own. A slot whose every piece would stay in memory stays whole.
+
+// What becomes of one piece of a split slot (D732).
+enum Fate derives Eq
+    // Its value lives in SSA values.
+    FaValue
+    // It stays in memory, as a slot of its own.
+    FaMemory
+    // Nothing reads it: its writes go.
+    FaDead
+    // Nothing writes it: each read is poison and a copy out of it writes nothing.
+    FaPoison
+
+// Bytes `[lo, hi)` of slot `slot`, what becomes of them, and the type their values have where one was
+// found.
+struct SlotPiece
+    slot: u32
+    lo: u64
+    hi: u64
+    fate: Fate
+    typed: bool
+    ty: TypeId
+
+enum AccKind derives Eq
+    AkLoad
+    AkStore
+    AkCopy
+    AkFill
+
+// An operation touching a split slot. A `load` or `store` touches `size` bytes at `doff` of slot `dslot`
+// at type `ty`, inside piece `piece` at `rel` bytes from its start. A `copy` moves `size` bytes from
+// `soff` of slot `sslot` to `doff` of `dslot`, a side that is no split slot being `NONE`; a `fill` writes
+// `byte` (`NONE` when it is not a constant) over `size` bytes at `doff`. A `copy` or `fill` is cut into
+// `segs[first ..< first + count]`.
+struct Acc
+    inst: InstId
+    kind: AccKind
+    dslot: u32
+    doff: u64
+    sslot: u32
+    soff: u64
+    size: u64
+    ty: TypeId
+    byte: u32
+    piece: u32
+    rel: u64
+    first: u32
+    count: u32
+
+// Bytes `[lo, hi)` of a `copy` or `fill`, counted from its start, lying in one piece on each split side:
+// `dst` and `src` are pieces, or `NONE` for a side that is no split slot (a `fill`'s `src` always).
+struct Seg
+    lo: u64
+    hi: u64
+    dst: u32
+    src: u32
+
+// The split of one function's slots.
+struct Split
+    // By `SlotId`, whether the slot is split; one that is not stays whole, as it was.
+    split: Buf[bool]
+    // By `SlotId`, its pieces `pieces[first[s] ..< first[s] + count[s]]`, in order of offset.
+    first: Buf[u32]
+    count: Buf[u32]
+    pieces: Buf[SlotPiece]
+    accs: Buf[Acc]
+    segs: Buf[Seg]
+    // By `InstId`, the access an operation makes of a split slot, or `NONE`.
+    acc_of: Buf[u32]
+    // By `ValueId`, the split slot a pointer points into, or `NONE`, and its offset there.
+    vslot: Buf[u32]
+    voff: Buf[u64]
+
+    // Whether any slot is split.
+    any(self) -> bool
+        for b in self.split
+            if b then return true
+
+        false
+
+    // The piece of slot `s` holding byte `o`, or `NONE`.
+    piece_at(self, s: u32, o: u64) -> u32
+        val first = usize(self.first[usize(s)])
+        val ps = self.pieces.view()[first..<first + usize(self.count[usize(s)])]
+        val k = partition_point(ps, (p) -> p.hi <= o)
+
+        if k < ps.len && ps[k].lo <= o then u32(first + k) else NONE
+
+// More ranges and cuts than this in one slot keep it whole: carrying them across copies costs their
+// product (D735).
+private val MOST_MARKS: usize = 1024
+
+// The bits of `t`: an integer's width, a float's format, a pointer's width, a vector's lanes'.
+private width(m: &Module, t: TypeId) -> u64 = m.type_at(t) match
+    TInt(n) -> u64(n)
+    TFloat(fm) -> u64(float_bits(fm))
+    TPtr(_) -> u64(m.ptr_bits)
+    TVec(n, e) -> u64(n) * width(m, e)
+
+private is_int(m: &Module, t: TypeId) -> bool = m.int_bits(t) != 0
+
+private is_float(m: &Module, t: TypeId) -> bool = m.type_at(t) match
+    TFloat(_) -> true
+    _ -> false
+
+// Whether a value of `u` becomes one of `t` holding the same bytes: the same type, an integer and a
+// float of one width (`bitcast`), or a narrower integer of the same store size, whose bytes above its
+// bits memory holds as zero (`ext.u`) (D731).
+store_converts(m: &Module, u: TypeId, t: TypeId) -> bool
+    if u == t then return true
+
+    if m.store_size(u) != m.store_size(t) then return false
+
+    if is_int(m, u) && is_int(m, t) then return m.int_bits(u) < m.int_bits(t)
+
+    (is_int(m, u) || is_float(m, u)) && (is_int(m, t) || is_float(m, t)) && width(m, u) == width(m, t)
+
+// Whether a `load` of `u` at `rel` bytes into a piece holding a `t` reads exactly what the value says:
+// the same type at its start, an integer and a float of one width (`bitcast`), or any integer read
+// inside an integer (`shr.u`, then `trunc` or `ext.u`) (D731). A pointer is read only as a pointer: an
+// integer read of its bytes exposes it (D94).
+load_converts(m: &Module, u: TypeId, rel: u64, t: TypeId) -> bool
+    if rel + m.store_size(u) > m.store_size(t) then return false
+
+    if is_int(m, u) && is_int(m, t) then return true
+
+    if rel != 0 then return false
+
+    if u == t then return true
+
+    (is_int(m, u) || is_float(m, u)) && (is_int(m, t) || is_float(m, t)) && width(m, u) == width(m, t)
+
+// Whether a `fill` of `byte` over a whole piece holding a `t` is a constant of `t` (D734): zero is
+// every integer's, float's and pointer's zero; another byte is an integer's only where its bits fill
+// its bytes (memory would hold the bits above as written, a `store` writes them zero) and a float's.
+fill_converts(m: &Module, byte: u32, t: TypeId) -> bool
+    if byte == NONE then return false
+
+    m.type_at(t) match
+        TInt(n) -> byte == 0 || n % 8 == 0
+        TFloat(_) -> true
+        TPtr(_) -> byte == 0
+        TVec(_, _) -> false
+
+// The integer constant `v` is, read as signed, where it is one of 64 bits or fewer.
+private const_signed(m: &Module, f: &Function, v: ValueId) -> Option[i64]
+    f.value_at(v).def match
+        DConst(k) ->
+            m.const_at(k) match
+                CInt(t, w) ->
+                    val bits = m.int_bits(t)
+
+                    if bits == 64 then return Some(i64.wrap(w[0]))
+
+                    if bits < 64
+                        val x = w[0]
+                        val neg = (x >> u64(bits - 1)) & 1 == 1
+
+                        return Some(if neg then i64.wrap(x | (~u64(0) << u64(bits))) else i64.wrap(x))
+                _ -> ()
+        _ -> ()
+
+    None
+
+// The integer constant `v` is, read as unsigned, where it is one of 64 bits or fewer.
+private const_unsigned(m: &Module, f: &Function, v: ValueId) -> Option[u64]
+    f.value_at(v).def match
+        DConst(k) ->
+            m.const_at(k) match
+                CInt(t, w) -> if m.int_bits(t) <= 64 then return Some(w[0])
+                _ -> ()
+        _ -> ()
+
+    None
+
+private refuse(refused: Buf[bool], s: u32)
+    if s != NONE then refused[usize(s)] = true
+
+private add_range(rs: Buf[(u64, u64)], r: (u64, u64)) -> bool
+    for x in rs
+        if x == r then return false
+
+    rs.push(r)
+    true
+
+private add_cut(cs: Buf[u64], c: u64) -> bool
+    for x in cs
+        if x == c then return false
+
+    cs.push(c)
+    true
+
+// Carries slot `a`'s ranges and cuts inside the `n` bytes at `ao` to slot `b`'s at `bo`; whether `b`
+// gained one.
+private mirror(solids: Buf[Buf[(u64, u64)]], cuts: Buf[Buf[u64]], a: u32, ao: u64, b: u32, bo: u64, n: u64) -> bool
+    var gained = false
+    val rs = solids[usize(a)].copy()
+    val cs = cuts[usize(a)].copy()
+
+    for (lo, hi) in rs
+        if hi > ao && lo < ao + n
+            val l = if lo > ao then lo else ao
+            val h = if hi < ao + n then hi else ao + n
+
+            if add_range(solids[usize(b)], (l - ao + bo, h - ao + bo)) then gained = true
+
+    for c in cs
+        if c > ao && c < ao + n
+            if add_cut(cuts[usize(b)], c - ao + bo) then gained = true
+
+    gained
+
+// The slots of `f` split into pieces, and each piece's fate.
+split_slots(m: &Module, f: &Function) -> Split
+    val nslots = f.slots.len()
+    var refused: Buf[bool] = buf_filled(nslots, false)
+    var vslot: Buf[u32] = buf_filled(f.values.len(), NONE)
+    var voff: Buf[u64] = buf_filled(f.values.len(), 0)
+    var changed = true
+
+    // Where each pointer points: an `addr`, and a `ptr.add` by a constant of one, however chained.
+    while changed
+        changed = false
+
+        for k in 0..<f.insts.len()
+            val i = InstId(u32(k))
+            val x = f.insts[k]
+
+            x.op match
+                OpAddr(s) ->
+                    if vslot[x.result(0).ix()] == NONE
+                        vslot[x.result(0).ix()] = u32(s)
+                        changed = true
+                OpPtrAdd(_) ->
+                    val base = f.arg(i, 0)
+                    val s = vslot[base.ix()]
+                    val r = x.result(0).ix()
+
+                    if s != NONE && vslot[r] == NONE
+                        vslot[r] = s
+                        changed = true
+
+                        val size = i64.wrap(f.slots[usize(s)].size)
+
+                        const_signed(m, f, f.arg(i, 1)) match
+                            Some(c) ->
+                                val at = i64.wrap(voff[base.ix()])
+
+                                if c < -at || c > size - at then refuse(refused, s) else voff[r] = u64.wrap(at + c)
+                            None -> refuse(refused, s)
+                _ -> ()
+
+    var accs: Buf[Acc] = buf()
+    var acc_of: Buf[u32] = buf_filled(f.insts.len(), NONE)
+
+    // Every use of a pointer into a slot: an access recorded, or the slot refused.
+    for k in 0..<f.insts.len()
+        val i = InstId(u32(k))
+        val x = f.insts[k]
+        var kept_acc = Acc(i, AkLoad, NONE, 0, NONE, 0, 0, TypeId(0), NONE, NONE, 0, 0, 0)
+        var record = false
+
+        x.op match
+            OpAddr(_) -> ()
+            OpPtrAdd(_) -> refuse(refused, vslot[f.arg(i, 1).ix()])
+            OpLoad(t, _, volatile) ->
+                val p = f.arg(i, 0)
+                val s = vslot[p.ix()]
+                val n = m.store_size(t)
+
+                if s != NONE
+                    if volatile || voff[p.ix()] + n > f.slots[usize(s)].size
+                        refuse(refused, s)
+                    else
+                        kept_acc = Acc(i, AkLoad, s, voff[p.ix()], NONE, 0, n, t, NONE, NONE, 0, 0, 0)
+                        record = true
+            OpStore(_, volatile) ->
+                val v = f.arg(i, 0)
+                val p = f.arg(i, 1)
+                val s = vslot[p.ix()]
+                val t = f.type_of(v)
+                val n = m.store_size(t)
+
+                refuse(refused, vslot[v.ix()])
+
+                if s != NONE
+                    if volatile || voff[p.ix()] + n > f.slots[usize(s)].size
+                        refuse(refused, s)
+                    else
+                        kept_acc = Acc(i, AkStore, s, voff[p.ix()], NONE, 0, n, t, NONE, NONE, 0, 0, 0)
+                        record = true
+            OpCopy(_, _) ->
+                val dp = f.arg(i, 0)
+                val sp = f.arg(i, 1)
+                val d = vslot[dp.ix()]
+                val s = vslot[sp.ix()]
+
+                refuse(refused, vslot[f.arg(i, 2).ix()])
+
+                if d != NONE || s != NONE
+                    const_unsigned(m, f, f.arg(i, 2)) match
+                        Some(n) ->
+                            val dfits = d == NONE || n <= f.slots[usize(d)].size - voff[dp.ix()]
+                            val sfits = s == NONE || n <= f.slots[usize(s)].size - voff[sp.ix()]
+
+                            if d == s || !dfits || !sfits
+                                refuse(refused, d)
+                                refuse(refused, s)
+                            else
+                                kept_acc = Acc(i, AkCopy, d, if d == NONE then 0 else voff[dp.ix()], s, if s == NONE then 0 else voff[sp.ix()], n,
+                                    TypeId(0), NONE, NONE, 0, 0, 0)
+                                record = true
+                        None ->
+                            refuse(refused, d)
+                            refuse(refused, s)
+            OpFill(_) ->
+                val dp = f.arg(i, 0)
+                val d = vslot[dp.ix()]
+
+                refuse(refused, vslot[f.arg(i, 1).ix()])
+                refuse(refused, vslot[f.arg(i, 2).ix()])
+
+                if d != NONE
+                    const_unsigned(m, f, f.arg(i, 2)) match
+                        Some(n) ->
+                            if n > f.slots[usize(d)].size - voff[dp.ix()]
+                                refuse(refused, d)
+                            else
+                                val byte = const_unsigned(m, f, f.arg(i, 1)) match
+                                    Some(b) -> u32(b)
+                                    None -> NONE
+
+                                kept_acc = Acc(i, AkFill, d, voff[dp.ix()], NONE, 0, n, TypeId(0), byte, NONE, 0, 0, 0)
+                                record = true
+                        None -> refuse(refused, d)
+            _ ->
+                for a in f.args(i)
+                    refuse(refused, vslot[a.ix()])
+
+        for j in 0..<x.succ_len
+            for a in f.succ_args(f.succ(i, j))
+                refuse(refused, vslot[a.ix()])
+
+        if record
+            acc_of[k] = u32(accs.len())
+            accs.push(kept_acc)
+
+    // Ranges no cut may fall inside (the loads' and stores'), and cuts (a copy's or fill's ends).
+    var solids: Buf[Buf[(u64, u64)]] = buf()
+    var cuts: Buf[Buf[u64]] = buf()
+    var windows: Buf[Buf[(u64, u64)]] = buf()
+
+    for _ in 0..<nslots
+        solids.push(buf())
+        cuts.push(buf())
+        windows.push(buf())
+
+    for a in accs
+        val d = usize(a.dslot)
+
+        if a.kind == AkLoad || a.kind == AkStore
+            if !refused[d] then add_range(solids[d], (a.doff, a.doff + a.size))
+        else if a.size != 0
+            if a.dslot != NONE && !refused[d]
+                add_cut(cuts[d], a.doff)
+                add_cut(cuts[d], a.doff + a.size)
+                windows[d].push((a.doff, a.doff + a.size))
+
+            if a.sslot != NONE && !refused[usize(a.sslot)]
+                val s = usize(a.sslot)
+
+                add_cut(cuts[s], a.soff)
+                add_cut(cuts[s], a.soff + a.size)
+                windows[s].push((a.soff, a.soff + a.size))
+
+    // A copy between two split slots makes their pieces agree across it.
+    changed = true
+
+    while changed
+        changed = false
+
+        for a in accs
+            if a.kind == AkCopy && a.size != 0 && a.dslot != NONE && a.sslot != NONE && !refused[usize(a.dslot)] && !refused[usize(a.sslot)]
+                if mirror(solids, cuts, a.dslot, a.doff, a.sslot, a.soff, a.size) then changed = true
+
+                if mirror(solids, cuts, a.sslot, a.soff, a.dslot, a.doff, a.size) then changed = true
+
+                for s in [usize(a.dslot), usize(a.sslot)]
+                    if solids[s].len() + cuts[s].len() > MOST_MARKS then refused[s] = true
+
+    var sp = Split(buf(), buf(), buf(), buf(), accs, buf(), acc_of, vslot, voff)
+
+    pieces_of(sp, refused, solids, cuts, windows)
+    segments_of(m, sp)
+    fates_of(m, sp)
+
+    // A slot whose every piece stays in memory stays whole.
+    for s in 0..<nslots
+        if !refused[s] && sp.count[s] != 0
+            var all = true
+
+            for p in sp.first[s]..<sp.first[s] + sp.count[s]
+                if sp.pieces[usize(p)].fate != FaMemory then all = false
+
+            if all then refused[s] = true
+
+    forget(sp, refused)
+    sp
+end split_slots
+
+// Each split slot's pieces, in order of offset.
+private pieces_of(sp: Split, refused: Buf[bool], solids: Buf[Buf[(u64, u64)]], cuts: Buf[Buf[u64]], windows: Buf[Buf[(u64, u64)]])
+    for s in 0..<refused.len()
+        sp.first.push(u32(sp.pieces.len()))
+        sp.split.push(!refused[s])
+
+        if refused[s]
+            sp.count.push(0)
+            continue
+
+        var rs = solids[s].copy()
+        var clusters: Buf[(u64, u64)] = buf()
+
+        rs.sort_stable_by((a, b) -> a.0 < b.0 || (a.0 == b.0 && a.1 < b.1))
+
+        for (lo, hi) in rs
+            if !clusters.is_empty() && lo < clusters[clusters.len() - 1].1
+                val last = clusters[clusters.len() - 1]
+
+                if hi > last.1 then clusters[clusters.len() - 1] = (last.0, hi)
+            else
+                clusters.push((lo, hi))
+
+        // The points a piece may begin or end at.
+        var points = cuts[s].copy()
+
+        for (lo, hi) in clusters
+            points.push(lo)
+            points.push(hi)
+
+        points.sort_stable()
+        points.dedup()
+
+        var out: Buf[(u64, u64)] = clusters.copy()
+
+        for k in 1..<points.len()
+            val lo = points[k - 1]
+            val hi = points[k]
+            var inside = false
+            var covered = false
+
+            for (a, b) in clusters
+                if a <= lo && hi <= b then inside = true
+
+            for (a, b) in windows[s]
+                if a <= lo && hi <= b then covered = true
+
+            if covered && !inside then out.push((lo, hi))
+
+        out.sort_stable_by((a, b) -> a.0 < b.0)
+
+        for (lo, hi) in out
+            sp.pieces.push(SlotPiece(u32(s), lo, hi, FaMemory, false, TypeId(0)))
+
+        sp.count.push(u32(out.len()))
+end pieces_of
+
+// Each access's piece, and each `copy` and `fill` cut into segments.
+private segments_of(m: &Module, sp: Split)
+    for k in 0..<sp.accs.len()
+        var a = sp.accs[k]
+
+        if a.dslot != NONE && !sp.split[usize(a.dslot)] then a.dslot = NONE
+
+        if a.sslot != NONE && !sp.split[usize(a.sslot)] then a.sslot = NONE
+
+        if a.kind == AkLoad || a.kind == AkStore
+            if a.dslot != NONE
+                a.piece = sp.piece_at(a.dslot, a.doff)
+                a.rel = a.doff - sp.pieces[usize(a.piece)].lo
+        else
+            var points: Buf[u64] = buf()
+
+            a.first = u32(sp.segs.len())
+
+            if a.size != 0
+                points.push(0)
+                points.push(a.size)
+
+                for (s, off) in [(a.dslot, a.doff), (a.sslot, a.soff)]
+                    if s != NONE
+                        for p in sp.first[usize(s)]..<sp.first[usize(s)] + sp.count[usize(s)]
+                            val pc = sp.pieces[usize(p)]
+
+                            if pc.lo > off && pc.lo < off + a.size then points.push(pc.lo - off)
+
+                            if pc.hi > off && pc.hi < off + a.size then points.push(pc.hi - off)
+
+                points.sort_stable()
+                points.dedup()
+
+            for j in 1..<points.len()
+                val lo = points[j - 1]
+                val d = if a.dslot == NONE then NONE else sp.piece_at(a.dslot, a.doff + lo)
+                val s = if a.sslot == NONE then NONE else sp.piece_at(a.sslot, a.soff + lo)
+
+                sp.segs.push(Seg(lo, points[j], d, s))
+
+            a.count = u32(sp.segs.len()) - a.first
+
+        sp.accs[k] = a
+end segments_of
+
+// Whether segment `g` of an access at `off` covers piece `p` whole.
+private whole(sp: Split, p: u32, off: u64, g: Seg) -> bool =
+    sp.pieces[usize(p)].lo == off + g.lo && sp.pieces[usize(p)].hi == off + g.hi
+
+// Each piece's fate and type (D731–D734).
+private fates_of(m: &Module, sp: Split)
+    val np = sp.pieces.len()
+    var written: Buf[bool] = buf_filled(np, false)
+    var read: Buf[bool] = buf_filled(np, false)
+    var partial: Buf[bool] = buf_filled(np, false)
+
+    for a in sp.accs
+        if a.kind == AkLoad && a.dslot != NONE then read[usize(a.piece)] = true
+
+        if a.kind == AkStore && a.dslot != NONE then written[usize(a.piece)] = true
+
+        if a.kind == AkCopy || a.kind == AkFill
+            for j in a.first..<a.first + a.count
+                val g = sp.segs[usize(j)]
+
+                if g.dst != NONE
+                    if a.kind == AkFill || g.src == NONE then written[usize(g.dst)] = true
+
+                    if !whole(sp, g.dst, a.doff, g) then partial[usize(g.dst)] = true
+
+                if g.src != NONE
+                    if g.dst == NONE then read[usize(g.src)] = true
+
+                    if !whole(sp, g.src, a.soff, g) then partial[usize(g.src)] = true
+
+    // What a copy carries: written-ness forwards, read-ness backwards.
+    var changed = true
+
+    while changed
+        changed = false
+
+        for g in sp.segs
+            if g.dst != NONE && g.src != NONE
+                if written[usize(g.src)] && !written[usize(g.dst)]
+                    written[usize(g.dst)] = true
+                    changed = true
+
+                if read[usize(g.dst)] && !read[usize(g.src)]
+                    read[usize(g.src)] = true
+                    changed = true
+
+    for p in 0..<np
+        var pc = sp.pieces[p]
+
+        pc.fate = if !read[p] then FaDead elif !written[p] then FaPoison else FaValue
+        sp.pieces[p] = pc
+
+    type_pieces(m, sp)
+
+    // A value piece whose accesses do not all convert exactly stays in memory; that can change what
+    // a copy out of it carries, so until nothing changes.
+    var bad: Buf[bool] = buf_filled(np, false)
+
+    for p in 0..<np
+        val pc = sp.pieces[p]
+
+        if pc.fate == FaValue && (partial[p] || !pc.typed || m.store_size(pc.ty) != pc.hi - pc.lo) then bad[p] = true
+
+    changed = true
+
+    while changed
+        changed = false
+
+        var mem_in: Buf[bool] = buf_filled(np, false)
+        var out: Buf[bool] = buf_filled(np, false)
+        var inexact: Buf[bool] = buf_filled(np, false)
+        var fail: Buf[bool] = buf_filled(np, false)
+
+        for a in sp.accs
+            if a.kind == AkLoad || a.kind == AkStore
+                if a.dslot != NONE && sp.pieces[usize(a.piece)].fate == FaValue && !bad[usize(a.piece)]
+                    val p = usize(a.piece)
+                    val t = sp.pieces[p].ty
+
+                    if a.kind == AkLoad
+                        if a.ty != t then inexact[p] = true
+
+                        if !load_converts(m, a.ty, a.rel, t) then fail[p] = true
+                    else if a.rel != 0 || a.size != sp.pieces[p].hi - sp.pieces[p].lo || !store_converts(m, a.ty, t)
+                        fail[p] = true
+            else
+                for j in a.first..<a.first + a.count
+                    val g = sp.segs[usize(j)]
+
+                    if g.dst != NONE && sp.pieces[usize(g.dst)].fate == FaValue && !bad[usize(g.dst)]
+                        val q = usize(g.dst)
+
+                        if a.kind == AkFill
+                            if !fill_converts(m, a.byte, sp.pieces[q].ty) then fail[q] = true
+                        elif g.src == NONE
+                            mem_in[q] = true
+                        else
+                            val s = usize(g.src)
+                            val sf = sp.pieces[s].fate
+
+                            if sf == FaValue && !bad[s]
+                                if !store_converts(m, sp.pieces[s].ty, sp.pieces[q].ty) then fail[q] = true
+                            elif sf != FaPoison
+                                mem_in[q] = true
+
+                    if g.src != NONE && (g.dst == NONE || sp.pieces[usize(g.dst)].fate != FaDead) then out[usize(g.src)] = true
+
+        for p in 0..<np
+            if sp.pieces[p].fate == FaValue && !bad[p]
+                // Memory copied in is read once, at the copy, at the piece's type: exact only when every
+                // later read is that same read and nothing copies the bytes on (D733).
+                if fail[p] || (mem_in[p] && (out[p] || inexact[p]))
+                    bad[p] = true
+                    changed = true
+
+    for p in 0..<np
+        if bad[p]
+            var pc = sp.pieces[p]
+
+            pc.fate = FaMemory
+            sp.pieces[p] = pc
+end fates_of
+
+// Each piece's type (D731): its stores' widest (the first of several as wide); with no store, the type
+// a copy brings it from a typed piece; with neither, its loads' widest.
+private type_pieces(m: &Module, sp: Split)
+    // By piece: 0 untyped, 1 typed by a store or a copy, 2 typed by a load.
+    var how: Buf[u8] = buf_filled(sp.pieces.len(), 0)
+
+    for a in sp.accs
+        if a.dslot != NONE && a.kind == AkStore then type_piece(m, sp, how, a.piece, a.ty, 1)
+
+    var changed = true
+
+    while changed
+        changed = false
+
+        for g in sp.segs
+            if g.dst != NONE && g.src != NONE && how[usize(g.src)] == 1 && how[usize(g.dst)] == 0
+                type_piece(m, sp, how, g.dst, sp.pieces[usize(g.src)].ty, 1)
+                changed = true
+
+    for a in sp.accs
+        if a.dslot != NONE && a.kind == AkLoad then type_piece(m, sp, how, a.piece, a.ty, 2)
+
+// Piece `p` typed `t` by a source of rank `rank`, unless a source of a better rank typed it or one of
+// its rank typed it at least as wide.
+private type_piece(m: &Module, sp: Split, how: Buf[u8], p: u32, t: TypeId, rank: u8)
+    val k = usize(p)
+    var pc = sp.pieces[k]
+
+    if how[k] == 0 || (how[k] == rank && width(m, t) > width(m, pc.ty))
+        pc.typed = true
+        pc.ty = t
+        sp.pieces[k] = pc
+        how[k] = rank
+
+// The slots kept whole forgotten: no pointer points into them, no access is theirs, and a copy with one
+// treats that side as any pointer.
+private forget(sp: Split, refused: Buf[bool])
+    for s in 0..<refused.len()
+        if refused[s] && sp.split[s]
+            sp.split[s] = false
+
+    for v in 0..<sp.vslot.len()
+        if sp.vslot[v] != NONE && !sp.split[usize(sp.vslot[v])] then sp.vslot[v] = NONE
+
+    for k in 0..<sp.accs.len()
+        var a = sp.accs[k]
+
+        if a.dslot != NONE && !sp.split[usize(a.dslot)] then a.dslot = NONE
+
+        if a.sslot != NONE && !sp.split[usize(a.sslot)] then a.sslot = NONE
+
+        sp.accs[k] = a
+
+        if a.dslot == NONE && a.sslot == NONE then sp.acc_of[a.inst.ix()] = NONE
+
+    for k in 0..<sp.segs.len()
+        var g = sp.segs[k]
+
+        if g.dst != NONE && !sp.split[usize(sp.pieces[usize(g.dst)].slot)] then g.dst = NONE
+
+        if g.src != NONE && !sp.split[usize(sp.pieces[usize(g.src)].slot)] then g.src = NONE
+
+        sp.segs[k] = g
+end forget
+
+// The split of `f` as text, a line a slot: `$x whole`, or its pieces, each `[lo, hi) type fate`.
+split_text(m: &Module, f: &Function) -> string
+    val sp = split_slots(m, f)
+    var out = ""
+
+    for s in 0..<f.slots.len()
+        var line = "$" + f.slots[s].name
+
+        if !sp.split[s]
+            line = line + " whole"
+        elif sp.count[s] == 0
+            line = line + " gone"
+        else
+            for p in sp.first[s]..<sp.first[s] + sp.count[s]
+                val pc = sp.pieces[usize(p)]
+                val ty = if pc.typed then type_text(m, pc.ty) else "-"
+                val fate = pc.fate match
+                    FaValue -> "value"
+                    FaMemory -> "memory"
+                    FaDead -> "dead"
+                    FaPoison -> "poison"
+
+                line = line + s"${if p == sp.first[s] then " " else ", "}[${pc.lo}, ${pc.hi}) ${ty} ${fate}"
+
+        out = out + line + "\n"
+
+    out
+end split_text
