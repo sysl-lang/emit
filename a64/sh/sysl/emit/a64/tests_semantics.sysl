@@ -1,0 +1,210 @@
+module sh.sysl.emit.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.backend.{forms, Form, OkReg, OkAnyReg, OkImm, OkLabel, reads_value, writes_value, int_operand, Sem, SoModel, sem_text,
+    bind_sem}
+import sh.sysl.emit.ir.{new_module, new_func, SigId, LkInternal, NOWHERE, ValueId, BlockId, scalar_global, InstId}
+
+// Each A64 form's semantics (`semantics.sysl`, D930–D939) against the match over `MOp` it replaces: every
+// form, at every legal filling of its immediates, on boundary values of every width and kind, with every
+// flag setting and every rounding mode, must leave the same results, branch, end, flags, `FPCR`, `FPSR`
+// and memory both ways (`steps_agree`).
+
+// Boundary values: of each integer width, of each float format (a quiet and a signalling NaN, the
+// infinities, the smallest denormal, one, a power of two past the integers a mantissa holds), and two
+// addresses in memory, aligned and not.
+private val EDGES: []const u64 = [0, 1, 2, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000, 0xffffffff,
+    0x7fffffffffffffff, 0x8000000000000000, 0xffffffffffffffff, 0x7ff8000000000000, 0x7ff0000000000001, 0x7ff0000000000000,
+    0xfff0000000000000, 0x3ff0000000000000, 0x4330000000000000, 0xc3e0000000000000, 0x000fffffffffffff, 0x7fc00000, 0x7f800001,
+    0x7f800000, 0xff800000, 0x3f800000, 0x007fffff, 0x4b000000, 0xcf000000, MEM_BASE + 0x100, MEM_BASE + 0x101]
+
+// Each rounding mode, and flush-to-zero with default NaNs in the last.
+private val FPCRS: []const u64 = [0, 1 << 22, 2 << 22, 3 << 22, 3 << 24]
+
+// The fillings the immediates are tried at.
+private val FILLS: []const i64 = [0, 1, 2, 8, 12, 16, 31, 32, 63, -1, -8, -16, -256, 255, 4095, 4096]
+
+// Whether every immediate of `op` is one its form allows.
+private legal(op: MOp) -> bool
+    for o in describe(op).operands
+        o.kind match
+            OkImm(r) ->
+                val v = int_operand(op, o.name)
+
+                if v < i128(r.lo) || v > i128(r.hi) || v % i128(r.scale) != 0 then return false
+            _ -> ()
+
+    true
+
+// A function holding one instance of `op`, its operands made by `arg`, each label a block of its own,
+// with a global and a slot for the forms that name them.
+private probe(op: MOp) -> (MirModule, &MFunc, InstId)
+    val m = new_module(64)
+
+    m.global(scalar_global("g", m.int(32), None, 4, false, LkInternal))
+
+    val f = new_func[A64]("p", SigId(0), LkInternal, [])
+
+    f.slot("buf", 16, 8)
+
+    val e = f.entry()
+    var args: Buf[ValueId] = buf()
+    var rs: Buf[RegClass] = buf()
+    var ts: Buf[(BlockId, []const ValueId)] = buf()
+    var r: u8 = 0
+
+    for o in describe(op).operands
+        val c = o.kind match
+            OkReg(k) -> k
+            _ -> RcGpr64
+
+        if o.kind is OkLabel(_)
+            val t = f.block(f.body(), [], "t")
+
+            f.inst(t, MBrk(0), [], [], [], 0, "", NOWHERE)
+            ts.push((t, []))
+        else if writes_value(o)
+            rs.push(c)
+        else if reads_value(o)
+            args.push(f.inst_at(f.inst(e, MArg(r), [], [c], [], 0, "", NOWHERE)).result(0))
+            r += 1
+
+    val i = f.inst(e, op, args.view(), rs.view(), ts.view(), 0, "", NOWHERE)
+    var fs: Buf[&MFunc] = buf()
+
+    fs.push(f)
+    (MirModule(m, fs), f, i)
+
+// Whether `op` is the machine model's (D931).
+private modelled(op: MOp) -> bool
+    val s = semantics(op)
+
+    s.steps.len() == 1 && s.steps[0].op is SoModel(_)
+
+// The cases for an instruction reading `n` values: none; each edge; or every pair of edges, in its odd
+// and even operands.
+private cases_of(n: usize, diagonal: bool) -> Buf[Buf[u64]]
+    var out: Buf[Buf[u64]] = buf()
+
+    if n == 0
+        out.push(one(0))
+
+        return out
+
+    for x in EDGES
+        if n == 1 || diagonal
+            out.push(one(x))
+        else
+            for y in EDGES
+                var c: Buf[u64] = buf()
+
+                c.push(x)
+                c.push(y)
+                out.push(c)
+
+    out
+
+private one(x: u64) -> Buf[u64]
+    var c: Buf[u64] = buf()
+
+    c.push(x)
+    c
+
+// The first disagreement over forms `from` to `to` of `MOp`, or "".
+private agree_over(from: usize, to: usize) -> string
+    val fs = forms[MOp]()
+    var flags: Buf[u8] = buf()
+
+    for k in 0..<16
+        flags.push(u8(k))
+
+    for j in from..<to
+        var tried: Buf[MOp] = buf()
+
+        for k in FILLS
+            val op = filled(fs[j].op, k)
+
+            if modelled(op) || !legal(op) || tried.contains(op) then continue
+
+            tried.push(op)
+
+            val (mm, f, i) = probe(op)
+            val n = f.args(i).len
+
+            // Every pair of edges; each edge under every flag setting; each edge under every mode.
+            var why = steps_agree(mm, f, i, cases_of(n, false), [0], [0])
+
+            if why == "" then why = steps_agree(mm, f, i, cases_of(n, true), flags.view(), [0])
+
+            if why == "" then why = steps_agree(mm, f, i, cases_of(n, true), [0], FPCRS)
+
+            if why != "" then return s"${fs[j].name}: ${why}"
+
+    ""
+
+// The forms in ten slices, so they run side by side.
+private val SLICE: usize = 97
+
+@test
+semantics_agree_with_the_match_0()
+    assert_eq(agree_over(0, SLICE), "")
+
+@test
+semantics_agree_with_the_match_1()
+    assert_eq(agree_over(SLICE, 2 * SLICE), "")
+
+@test
+semantics_agree_with_the_match_2()
+    assert_eq(agree_over(2 * SLICE, 3 * SLICE), "")
+
+@test
+semantics_agree_with_the_match_3()
+    assert_eq(agree_over(3 * SLICE, 4 * SLICE), "")
+
+@test
+semantics_agree_with_the_match_4()
+    assert_eq(agree_over(4 * SLICE, 5 * SLICE), "")
+
+@test
+semantics_agree_with_the_match_5()
+    assert_eq(agree_over(5 * SLICE, 6 * SLICE), "")
+
+@test
+semantics_agree_with_the_match_6()
+    assert_eq(agree_over(6 * SLICE, 7 * SLICE), "")
+
+@test
+semantics_agree_with_the_match_7()
+    assert_eq(agree_over(7 * SLICE, 8 * SLICE), "")
+
+@test
+semantics_agree_with_the_match_8()
+    assert_eq(agree_over(8 * SLICE, 9 * SLICE), "")
+
+@test
+semantics_agree_with_the_match_9()
+    assert_eq(agree_over(9 * SLICE, forms[MOp]().len()), "")
+
+@test
+semantics_slices_cover_every_form()
+    assert_eq(forms[MOp]().len(), 967)
+    assert(9 * SLICE < 967 && 10 * SLICE >= 967, "ten slices")
+
+// Every form is tried: each has a legal filling, and only the model's twenty forms (fourteen variants) are
+// left to the match.
+@test
+semantics_every_form_has_a_legal_filling()
+    var model = 0
+
+    for f in forms[MOp]()
+        var any = false
+
+        for k in FILLS
+            if legal(filled(f.op, k)) then any = true
+
+        assert(any, f.name)
+
+        if modelled(f.op) then model += 1
+
+    assert_eq(model, 20)
