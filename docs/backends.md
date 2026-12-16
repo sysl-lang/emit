@@ -59,7 +59,16 @@ The trait has no other methods.
 An instruction **form** is a variant of the target's op enum, for example `MMadd(sz: Sz)` or
 `MAlu(k: AluKind, sz: Sz)`. An op's parameters are **finite enums only** (size, kind, condition,
 extend). Immediates, shift amounts and labels are operands, not parameters, so the set of forms can be
-enumerated and every check below can visit all of them (D151). The description is a total function:
+enumerated and every check below can visit all of them (D151).
+
+**Decided (Claude, 2026-12-16, D850, D856):** an operand the instance carries stays a named, typed
+field of its variant, marked `@immediate` (an integer the instruction holds) or `@operand` (a symbol, a
+frame slot, a physical register a pseudo names): `MMovz(sz: Sz, @immediate imm: u16, @immediate shift:
+u8)`. Register operands are the instruction's values and labels its successors, so neither is a field.
+`backend.forms[F]()` lists the forms by reflection — a variant with its parameters fixed, its operand
+fields holding placeholders — and names any field that is neither finite nor marked. This keeps
+Cranelift's named operand fields, which read better than LLVM's positional `MachineOperand`s, and adds
+the enumerability neither has. The description is a total function:
 
 ```
 describe(op: MOp) -> Desc = op match
@@ -84,8 +93,17 @@ Each operand is a `def`, `use` or `usedef`. Its kind is one of the following:
 - a logical-immediate predicate (A64's bitmask immediates): a named predicate with its encode and decode
   functions, one of the few places where a function rather than plain data is needed;
 - a label or symbol that a fixup kind can resolve;
-- a condition;
 - a memory operand, which is a composite of the above with its addressing mode named.
+
+**Decided (Claude, 2026-12-16, D852, D855):** a condition is not an operand kind. It is a finite
+parameter, as D151 lists it, so `b.eq` and `b.ne` are two forms, each checked on its own; this list
+named it as an operand by mistake. An immediate or a label is one shape, a range `lo..hi` and a
+power-of-two `scale`: its field holds the value divided by the scale, in two's complement when `lo` is
+negative, and a "shifted" field (`movz`'s `hw`, a 12-bit immediate shifted by 12) is a scaled one, so
+there is no separate shift. The kinds built so far are a register of a class, an immediate and a label
+(`backend/desc.sysl`); symbols, frame objects and fixed-register lists get kinds when step 3 describes
+the forms that carry them. Each immediate of a description names an `@immediate` field of the op, and
+`verify_target` checks the two agree both ways (D851).
 
 The constraints are data: `tied(def, use)` (two-address machines, and accumulators), `fixed(reg)` (a
 `div` into one register, Bitty8's accumulator), `early_clobber`, and implicit defs and uses (the flags,
@@ -213,6 +231,17 @@ message naming the form, the key or the register:
 | **semantics**: every form has semantics, or a declared `opaque` with a reason (the system registers, barriers); every expression is width-correct | the interpreter and the checks reach every form |
 | **dead forms**: every form is reached by a rule, a role, a hook or an alias, or is marked `asm_only` | no description rots unused |
 
+**Decided (Claude, 2026-12-16, D853, D858, D859):** `verify_target(t)` (`backend/verify.sysl`)
+answers every defect, one line each, naming its subject, in a fixed order: the op type's forms, each
+form described once, the banks, the classes, each form's operands, constraints, syntax and encoding,
+then every overlapping pair, with a word both match. A form with a defect is left out of the overlap
+check, so one mistake is one line. The checks the description's present fields can decide exist now
+— forms, register file, operands, constraints, syntax holes, encoding completeness and field widths,
+overlap — and the generic encoder (`encode_form`) refuses a value out of range or off its scale. The
+rest arrive with the fields they read: the rule checks with step 5, the round trips with the decoder
+and parser (step 6), semantics with step 4, roles and dead forms with step 8, the CC with step 7. Until
+step 6 declares aliases and decode priority, every overlap is refused.
+
 ## Register file
 
 The register file is described in **register units**, the leaves that can alias: A64's `x3`/`w3`
@@ -224,6 +253,11 @@ interference is exact and fast. LLVM still spreads the description across `.td` 
 
 Reserved registers (A64 `x18` on Darwin, `x29`, `sp`) and callee-saved ones are not in the register
 file. They come from the CC and the platform, because they are facts about the platform, not the ISA.
+
+**Decided (Claude, 2026-12-16, D857):** until units arrive, a description holds banks and classes: a
+bank carries the platform's allocatable, reserved and callee-saved sets beside the ISA's facts, and a
+class is a bank and a list of register numbers, each the value its encoding field holds. Units and
+sub-registers come with the first class pair whose aliasing the numbers do not show.
 
 ## Calling conventions
 
@@ -367,9 +401,13 @@ green and adds the description's tests beside them. No step is big-bang.
 
 1. **Build the shared description types and `verify_target`** in the shared back-end member, together
    with a toy target in its tests (four registers, five forms) that proves each check refuses its
-   defect with its message.
-2. **Move immediates from op parameters to operands** (`MMovz(sz, imm, shift)` → `MMovz(sz)` with
-   operands), so the forms are enumerable (D151). This is a refactor, and the existing tests are its gate.
+   defect with its message. **Done (D850–D854, D857):** `backend/forms.sysl`, `desc.sysl`,
+   `verify.sysl`; the toy is in `tests_desc_support.sysl`.
+2. **Mark immediates and other operands in the op's variants** (`MMovz(sz, @immediate imm, @immediate
+   shift)`), so the forms are enumerable (D151). This is a refactor, and the existing tests are its gate.
+   **Decided (Claude, 2026-12-16, D856):** the operands stay where they are, marked, rather than moving
+   out of the variant as this step first said; `a64/tests_forms.sysl` lists all 967 forms and each
+   variant's operands.
 3. **Write `describe` for A64**, with operands, constraints and syntax first. Derive `op_name`,
    `op_operands` and `op_rule` from it, and assert they equal the hand-written ones for every form
    before deleting the hand-written ones. Then derive the printer the same way against `print.sysl`.

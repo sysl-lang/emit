@@ -7314,3 +7314,145 @@ in one function needs `__label__`.
 `__builtin_constant_p` 1, as GCC and clang answer; a pointer object holding one does not. D765's
 answer is widened by this, and `swift_newtype` joins the ignored notes for Swift.
 **Why:** every `os_log()` asserts `_Static_assert(__builtin_constant_p(format), …)`.
+
+## D850. Forms are listed from the op type by reflection; a field is a parameter or an `@operand`
+*2026-12-16 · `backends.md` § Instructions · refines D151*
+
+**Decision:** the shared back end lists a target's forms from its op enum alone (`forms[F]()`, in
+`backend/forms.sysl`), with sysl's `T::Variants`, `c::Fields`, `T::Make` and field annotations. A
+variant's field is either a **parameter** — a `bool`, a simple enum, or a data enum whose own fields are
+parameters or operands — or an **operand**, marked `@immediate` (an integer the instruction holds) or
+`@operand` (anything else: a symbol, a slot, a physical register a pseudo names; a `new` integer type
+such as `SlotId` and a plain alias such as `PReg` look alike to reflection, so the mark, not the type,
+says which is an immediate). Parameters multiply the forms; operands
+do not, and hold a placeholder in the listed form (`Placeholder`, else a data enum's first variant, else
+the zero value). A form's name is its variant's followed by its parameters' (`MAlu(AlAdd, SzX, SkLsl)`).
+A field that is neither finite nor an operand is named by `form_defects` ("parameter 'n' of BadOp.BWide
+is uint, which is neither finite nor an @operand"), and so is a field marked both, or an `@immediate`
+that is not an integer; `verify_target` reports them.
+**Alternatives:** *A hand-kept `all_forms()` list*: falls out of date silently, which is the mistake
+D151 exists to avoid. *A table of opcode numbers* (LLVM): loses the exhaustive `match`. *A generator*:
+a second tool for what reflection already does when the compiler is built.
+**Why:** the op type is the one statement of the forms; reflection makes the list a function of it, and
+the annotation makes the parameter/operand split checkable rather than a convention.
+**Revisit when:** a target needs a form set reflection cannot reach (a parameter whose values are
+computed, not declared).
+
+## D851. An immediate of a description names an `@immediate` field of the op, both ways
+*2026-12-16 · `backends.md` § Operands and constraints*
+
+**Decision:** each immediate operand of a form's description has the name of an `@immediate` field of
+the op's variant (a field inside a parameter is named by its path, `mode.off`), and each such field is
+an immediate of the description; `verify_target` refuses either half ("immediate 'k' is no @immediate
+of the op", "@immediate 'imm' has no immediate in the description"). Register operands
+are the instruction's values and labels its successors, so neither is a field.
+**Alternatives:** *Positional immediates* (LLVM's `MachineOperand` list): an index typed nowhere, the
+classic `getOperand(2).getImm()` bug. *No link*: the description and the op could disagree on what an
+instance carries.
+**Why:** the link is what lets shared code read an instance's immediates by name, and it is checked
+from both sides when the compiler is tested.
+
+## D852. An immediate is a range and a power-of-two scale; a shifted field is a scaled one
+*2026-12-16 · `backends.md` § Operands and constraints, § Encoding*
+
+**Decision:** an immediate or a label states `lo`, `hi` and `scale`: its values are the multiples of
+`scale` in `lo..hi`. Its field holds the value divided by the scale, in two's complement sign-extended
+to the field's width when `lo` is negative, so signedness is a fact of the range, not a flag. There is
+no separate shift attribute: `movz`'s `lsl #16·hw` is a range `0..48` of scale 16, a 12-bit immediate
+shifted by 12 a scale of 4096. A scale must be a power of two and each end a multiple of it;
+`verify_target` checks that, and that the field is wide enough for the range (`range_bits`). The generic
+encoder (`encode_form`) refuses a value outside the range or off the scale by message.
+**Alternatives:** *`imm`/`simm`/`uimm` kinds with a separate shift* (TableGen's operand classes):
+three spellings of one idea, and a shift that is a scale in disguise. *Arbitrary scales*: no ISA has a
+non-power-of-two scale, and allowing one hides typos.
+**Why:** one shape covers every A64 immediate the selector makes, and the checks fall out of
+arithmetic on it.
+**Revisit when:** a predicate immediate (A64's bitmask, D155's named predicate) is described; it is a
+kind of its own, not a range.
+
+## D853. `verify_target` answers every defect, one line each, in a fixed order
+*2026-12-16 · `backends.md` § Checks on the description itself · refines D154*
+
+**Decision:** `verify_target(t)` returns every defect as a line naming its subject (`target 'x'`,
+`form 'TLd': …`, `class 'low' …`, `bank 'gpr' …`, `forms 'A' and 'B' both match 0x…`), in the order:
+the op type, the forms described (each once, none unknown), the banks, the classes, each form's
+operands, constraints, syntax and encoding, then every overlapping pair. A form with any defect is left
+out of the overlap check, whose witness is a word both forms match. A target's test asserts the list is
+empty; a test of a check asserts the exact list.
+**Alternatives:** *The first defect only*: a new target finds its gaps one run at a time. *A structured
+error type*: the messages are the interface a person reads, and exact text is what the tests assert.
+**Why:** a description is written in bulk, so every gap at once is what its author needs; skipping a
+broken form's overlaps keeps one mistake from becoming many lines.
+
+## D854. The toy target: four registers, five forms, every check refused on purpose
+*2026-12-16 · `backends.md` § Migrating the A64 member, step 1*
+
+**Decision:** `backend`'s tests hold a toy target (`tests_desc_support.sysl`): registers 0–3 in one
+bank (3 reserved, 2 callee-saved), classes `gpr` (0–3) and `low` (0–1), and an op type of four variants
+and five forms — `mov` of two registers, `add` with an 8-bit immediate and a tie, `ld` with a
+scaled signed offset and a `low` base, and `j.eq`/`j.ne`, one variant whose condition is a parameter,
+with a label. It is sound; each test changes one fact and asserts the exact defect list, and the
+generic encoder is checked at every range boundary, one past each, and off its scale.
+**Alternatives:** *Prove the checks on A64 directly*: A64 has no description until step 3, and a real
+target cannot be broken in every way on purpose.
+**Why:** a check that has never refused anything is not known to work; the toy makes each one fire.
+
+## D855. A condition is a parameter, so each condition is its own form; three operand kinds for now
+*2026-12-16 · `backends.md` § Operands and constraints · follows D151*
+
+**Decision:** a condition code is a finite parameter, as D151 already lists it, not an operand kind:
+`b.eq` and `b.ne` are two forms, each with its own encoding constant, syntax and (later) semantics. The
+description's operand kinds are a register of a class, an immediate, and a label. Symbols, frame objects
+and the fixed-register lists of `ret`/`call` get kinds when step 3 describes the forms that carry them.
+**Alternatives:** *A condition operand* (LLVM's `CondCode` operand): the semantics of a form then
+branches on an operand, and the checks see one form where the machine has sixteen.
+**Why:** sixteen small forms are cheap to list, and each can be checked on its own.
+
+## D856. A64's operands stay in their variants, marked `@operand`
+*2026-12-16 · `backends.md` § Migrating the A64 member, step 2 · refines D151, D163*
+
+**Decision:** migration step 2 marks each immediate, symbol, slot, callee name, stack size and named
+physical register of `MOp` (and of `AMode`, `FrameRef` and `Callee`, which stay parameters) as
+`@immediate` or `@operand`, instead of moving them out to a separate operand list: `MMovz(sz: Sz,
+@immediate imm: u16, @immediate shift: u8)`. `forms[MOp]()` lists all 967 forms; no use site changes.
+Two spellings depend on an operand today — `MBfx`'s word (`bfx_word` of `lsb` and `width`) and
+`MSaveRegs`/`MLoadRegs`'s `str`/`stp` (whether `b` is `NOREG`) — and step 3 makes each an alias or
+splits it into two forms, since a form's syntax may not depend on an operand.
+**Alternatives:** *`MMovz(sz)` with the immediates in a list beside the op* (the spec's first wording):
+every one of A64's ~1100 uses of `MOp` rewritten, the immediates read back by position and type-checked
+nowhere. *A second, finite "form" enum mirroring `MOp`*: the same variants stated twice.
+**Why:** named, typed operand fields are Cranelift's `MInst` design, which reads far better than LLVM's
+positional operands; the annotation adds the enumerability neither has. A form is still exactly the
+variant with its parameters fixed.
+
+## D857. The description's register file: banks with the platform's sets, classes as register lists
+*2026-12-16 · `backends.md` § Register file*
+
+**Decision:** for now a description holds its banks — each with the allocatable, reserved and
+callee-saved registers, which are the platform's facts (D129) carried beside the ISA's — and its
+classes, each a bank and a list of register numbers, the number being what an encoding field holds.
+`verify_target` checks every class value is described once, names a bank, is non-empty, lists each
+register once and has an allocatable one; each bank's sets list registers once, allocatable and reserved
+are apart, callee-saved ⊆ allocatable, and every allocatable register is in a class of its bank.
+Register units and sub-registers (D162) come with the first class pair that aliases in a way numbers do
+not show.
+**Alternatives:** *Units first*: nothing reads them yet, and A64's `w`/`x` views share numbers.
+**Why:** these are the facts the allocator already assumes, now checked.
+
+## D858. Which of D154's checks exist now, and which arrive with later steps
+*2026-12-16 · `backends.md` § Checks on the description itself*
+
+**Decision:** step 1 builds the checks the description's present fields decide: forms, register file,
+operands, constraints, syntax holes, encoding completeness and widths, overlap, and out-of-range
+refusal in the generic encoder. Legal coverage and rule output arrive with the rule check (step 5),
+encode/decode and print/parse round trips with the decoder and parser (step 6), semantics with step 4,
+roles and dead forms with step 8, the CC with step 7.
+**Why:** a check over a field nothing fills cannot fail, and a check that cannot fail proves nothing.
+
+## D859. An overlap is refused outright until aliases and decode priority exist
+*2026-12-16 · `backends.md` § Checks on the description itself*
+
+**Decision:** any two sound forms whose fixed bits agree are refused, with a word both match. Declared
+aliases and subset-priority pairs (D154's exceptions) arrive with the decoder in step 6, together with
+the data that names them.
+**Why:** an exception with nothing to declare it is an unchecked hole.
