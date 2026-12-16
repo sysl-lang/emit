@@ -1,0 +1,289 @@
+# EMIT — a foundation audit
+
+*2026-12-16. Written as a hostile review, against the tree at `e1c570e`.*
+
+The user's priority for EMIT is a principled foundation over run-time speed: a design that fixes
+LLVM's design problems, takes in what research has learned since, and so gives fewer miscompiles at
+high optimisation and back ends that perform well without their authors writing optimisations. The
+user would also like to say, truthfully, that EMIT has the best design of any compiler back end.
+This page is the evidence for that claim and against it.
+
+It has three parts and a ranked list of follow-up work:
+
+1. **LLVM's known design problems**, each with EMIT's answer and a verdict.
+2. **Newer results in computer science**, each with EMIT's position.
+3. **Corners cut**: places where the code takes a shortcut the design does not sanction.
+
+A verdict is one of:
+
+- **solved, with evidence**: built, and a named test shows it;
+- **decided, not built**: the design is in `decisions.md`, the code is not there yet;
+- **weak**: built or decided, but with a hole, which the verdict names;
+- **undecided**: nothing in the design answers it;
+- **same as LLVM**: with a word on whether that is right.
+
+"Built" means a file under the workspace and a test that would fail without it. A decision with no
+code is not counted as an answer.
+
+## The short answer
+
+EMIT is ahead of LLVM, GCC and Cranelift **by design** in one area, and that area is the one that
+decides miscompiles: **what the IR means, and how a rewrite is checked against that meaning.** It
+has one deferred-error value, poison, and no `undef`. Poison is tracked per byte in memory. Every
+integer operation states its overflow mode in its name. The provenance model is stated, and it is
+executed. The undefined-behaviour list is closed. An interpreter runs the semantics. Every mid-end
+rewrite rule is proved as a refinement, both exhaustively and by z3, and fires only at the widths
+it was proved for. A directed e-graph keeps rewrites sound under poison. Seven checkers run in every
+compile by default. No production back end has all of these, and most have none.
+
+EMIT is **not** ahead, and on some points is behind, in the area that decides how cheap a good back
+end is to write: **the target side.** Instruction selection is about 50 hand-written rule functions
+over 90 keys. None of them is proved. They see one tree at a time, and they repeat optimisations the
+mid-end already makes. The A64 member is about 7,600 lines of hand-written code against 3,700 shared.
+Selection by extraction, rules derived from instruction semantics, and costs read from the
+description are all decided and all unbuilt. Until a second target exists, "a back end is cheap and
+good on arrival" is a design claim with no measurement behind it. Cranelift's ISLE, with VeriISLE
+and Crocus proving its lowering rules, is ahead of EMIT here today.
+
+Three smaller gaps are real:
+
+- **Debug information:** no DWARF, and no fused locations, though the user decided them.
+- **Concurrency semantics:** the interpreter has no threads, so data races, UB item 4, are not
+  detected.
+- **The spec overstates the code:** `noalias`, `nonnull`, `deref`, `readonly`, `nocapture` and
+  `!class` are in `ir.md`, but none of them exists in the IR.
+
+So the claim "EMIT has the best design of any compiler back end" is **not yet true as a whole**. It
+is defensible, today, for the IR's semantics and the mid-end's correctness discipline. It becomes
+defensible for the whole only when three things land: the selection rules proved (follow-up 1),
+selection done by extraction from described semantics (follow-ups 7 and 11), and a second target
+written with no hand-written optimisation.
+
+---
+
+## 1. LLVM's known design problems
+
+| # | LLVM's problem | EMIT's answer | decisions | where built (file · test) | verdict |
+|---|---|---|---|---|---|
+| 1.1 | `undef` vs `poison`, and `freeze`: a decade of semantic churn, rules right under one and wrong under the other | poison only, no `undef`; `freeze` merges but never duplicates; poison per byte in memory; uninitialised memory is poison; `copy` kept whole so padding stays defined | D13, D14, D483 | `interp/machine.sysl`, `interp/memory.sysl` · `tests_freeze.sysl` `every_use_of_one_freeze_sees_the_same_choice`, `each_execution_of_a_freeze_chooses_anew`; `opt/tests_pinned.sysl` `pinned_a_freeze_dominated_by_its_twin_takes_its_value` | **solved, with evidence**, with one weak point: `--freeze=random` is never used by a differential run (D272 item 3 asks for it), so a pass that depends on `freeze` choosing zero would pass every test |
+| 1.2 | pointer provenance unspecified; `inttoptr(ptrtoint p)` round trips and pointer comparisons miscompile | PNVI-ae: `ptr.addr` drops provenance without exposing it; `ptr.expose` and `ptr.from_exposed` are effects; `ptr.with_addr` exists; comparisons look at addresses only; an integer load of a pointer's bytes exposes (D94), which answers LLVM's open "byte type" problem | D91, D94 | `interp/memory.sysl` · `interp/tests_ptr.sysl` (27 tests: `ptr_addr_does_not_expose`, `from_exposed_chooses_among_exposed_allocations_by_address`, `a_dead_allocation_is_no_longer_exposed`); `opt/graph.sysl:1052` keeps an exposing load; cmit lowers `(T*)i` to `ptr.from_exposed` | **solved, with evidence**. Ahead of LLVM and GCC, which have no executable model, and of Cranelift, which has no provenance semantics at all |
+| 1.3 | type-based alias analysis: metadata that passes drop, and that miscompiles through unions | `!class` on accesses, stated by the front end, never invented by EMIT, a field the verifier checks | D47, D265, D465 | not built: `OpLoad` and `OpStore` carry no class; cmit emits none | **weak**: the spec (`ir.md:532`) gives `!class` no undefined-behaviour item, so under the closed UB list a class promises nothing and could never be used soundly. A spec bug; see D970 and §3 |
+| 1.4 | the memory model and atomics | C11/RC11 orderings; `seq_cst` as repaired by C++20; odd widths refused (D480); wide atomics through the shared `__atomic_*` ABI; every atomic pinned by `sync` alone (D487) | D17, D480–D488 | `legal/atomic.sysl`, `a64/atomic.sysl` · `ir/tests_atomic.sysl`, `legal/tests_atomic.sysl`, `a64/tests_atomic.sysl` | **weak**: the semantics are stated and lowered, but the interpreter runs one thread (D482, D613, D646). Races (UB item 4) are not detected, `relaxed` outcomes are not explored, and the A64 mapping is not checked against `herd7` (D50). Same as LLVM in practice; better on paper |
+| 1.5 | the semantics of `noalias` and `restrict`: Rust's `noalias` turned off and on for years | rule 5 of alias analysis waits for an exact promise, stated together with its interpreter check | D265, D465 | not built: no parameter promise exists in the IR (`ir/parse.sysl:746` reads only `byval`, `sext`, `zext`) | **decided, not built**. The decision to wait is right. But `ir.md:836` and `:879` show `noalias`, `nonnull`, `align`, `deref`, `readonly` and `nocapture` as if they existed, and `interpreter.md:164` claims to check them. A spec bug; D970 |
+| 1.6 | `alloca` lifetimes: `lifetime.start`/`end` underspecified, and stack colouring miscompiles | `alloca` lives until a `stack.restore` of a mark, exactly (D68, D240, D241); fixed slots live for the whole activation | D68, D240–D242, D323 | `interp/machine.sysl` · `interp/tests_stack.sysl`; `a64/tests_dynamic.sysl` | **solved, with evidence** for `alloca`. **Undecided** for slots: a block-scoped C local has no lifetime shorter than its function, so slot colouring can never be done (`mir.md:384`). Sound, but it shuts a door. Open item O3 |
+| 1.7 | an implicit or global context (`LLVMContext`, `cl::opt`) | no global state; a module is a value; the target is chosen through one `Backend` seam in an explicit list | D129, D186 | the only module-level `var` in the core members is `a64/describe.sysl:296`, a per-thread cache (D900) | **solved, with evidence**. "Functions compile in parallel" is still only a promise: the pipeline is sequential |
+| 1.8 | typed pointers, then the long migration to opaque ones | one `ptr` type with an address space; aggregates live only in memory, as layouts | D9, D102 | `ir/types.sysl`, `ir/layout.sysl` · `ir/tests_layout.sysl` | **solved, with evidence** |
+| 1.9 | implicit UB in integer operations (`nsw`/`nuw` flags that passes forget to drop) | every operation names its mode (`wrap`, `poison.s`, `trap.u`, `flag`, …); a missing mode is a verifier error; the mode is part of the hash key | D87, ir.md § Integer arithmetic | `ir/ops.sysl` · `ir/tests_ops.sysl` `ops_every_overflow_mode_has_its_name`; `opt/tests_rules.sysl` `rules_a_swapped_mode_or_signedness_is_refused` | **solved, with evidence**. Ahead of every other back end |
+| 1.10 | pass order and repeated simplifiers (InstCombine run about eight times at `-O2`) | an acyclic e-graph with directed unions, so pure rewrites have no order; three skeleton passes (`promote`, `rotate`, `egraph`) in a fixed order; at most four dead-arm rounds | D250, D251, D257, D750, D751 | `opt/manager.sysl:88` (the whole pipeline is three passes) · `opt/tests_checks.sysl` `checks_the_order_of_the_rules_does_not_change_the_cost` | **solved, with evidence**, for pure code. The claim's limit is stated honestly in `optimizer.md:307`. A phase boundary remains that the design says it removes; see 1.12 |
+| 1.11 | InstCombine's unproved rules | 140 rules as data; each proved as a refinement, exhaustively at `i1`–`i8` and by z3 at 1, 8, 16, 32 and 64 bits; a rule fires only at proved widths | D260, D261, D343, D347, D693, D701 | `opt/rules.sysl`, `opt/smt.sysl` · `opt/tests_rules.sysl` `every_rule_of_the_table_is_proved`, `rules_a_dropped_condition_is_refused`; `driver/tests_solver.sysl` `solver_every_recorded_proof_is_proved` (132 rules at 64 bits, 8 at 32) | **solved, with evidence**, for the rule table. **Weak** for everything else that rewrites: the fact transfer functions (held only at `i1`–`i4`, then used up to 64 bits, D695); the loop phase's unions (`RULE_REC`, `RULE_EXIT`), which come from no rule; the scoped-fact rewrites made at uses (D694, D697); and the settled branches (D750). None of these is proved, and the last two leave no audit record. See §3 C4 and C5 |
+| 1.12 | SelectionDAG, FastISel and GlobalISel, and the DAG combiner as a second optimiser | one selector at every level; one rule table for legalisation and selection; the e-graph runs again after legalisation as a "back session" | D120, D253, D258 | one selector: `a64/select.sysl`, `a64/rules.sysl` · `a64/tests_arith.sysl`, `tests_pipeline.sysl` | **weak**. There is one selector, but no back session: the optimiser runs before legalisation (`a64/pipeline.sysl:138` against `:146`), so nothing simplifies what legalisation expands. The selector also repeats mid-end rewrites by hand: multiplication by a power of two becomes a shift at `a64/rules.sysl:125`; folds inside one tree; constant divisors skip their checks at `:234`. That is a small DAG combiner, written by the target |
+| 1.13 | TableGen, and target hooks: how much optimisation a target must hand-write | a target description in sysl (D150–D163); a closed list of nine hooks (D158); everything derivable is derived | D150–D163, D850–D904 | `backend/desc.sysl`, `backend/verify.sysl`, `a64/describe.sysl` · `backend/tests_desc.sysl`, `a64/tests_describe.sysl` (967 forms; mnemonics, operand rules and the printer derived) | **weak**. The `Target` trait (`backend/target.sysl:20`) has **28 members**, not "roles as data plus nine hooks", and 27 of them are required. Semantics (step 4), the selection check (step 5), encodings (step 6), the CC as data (step 7) and roles (step 8) are not done. Hand-written today: selection (≈1,560 lines), the MIR interpreter step (`run.sysl`, 931), the encoder (931), the ABI classifier (348), the frame (278), and the selector's folding heuristics. Today a target is hand-written: about 7,600 lines for A64 against 3,700 shared |
+| 1.14 | cost models that guess at each other (`InlineCost`, the vectoriser, LSR asking TTI) | one cost model; the inliner reads the extraction cost of the callee's *optimised* body; LSR is an extraction choice | D259, D266, D872, D873 | `opt/inline.sysl` · `opt/tests_inline.sysl` `inline_the_call_cost_is_the_targets` | **weak**. The inliner has no estimator, which is a real improvement. But the "target's cost" is `Costs` (`opt/recur.sysl:47`): two booleans and three integers, set by A64 in `a64/pipeline.sysl:64` to mirror what `select.sysl` happens to fold. That is TTI in miniature. Extraction is unit cost (D344), not the DAG-greedy, frequency-weighted extraction of D259 |
+| 1.15 | metadata dropped by passes; debug info through optimisation | every operation has a location or `nowhere` (D21); inlined scopes (D877); fused locations for merges (user, D22); variable locations as a side table (D23) | D21–D23, D45, D877 | locations and inlined scopes: `ir/verify.sysl` · `ir/tests_inlining.sysl`, `opt/tests_inline.sysl` | **weak**. Fused locations are not built: when hash-consing merges two operations, the first one's location wins (`opt/graph.sysl:545`). The verifier checks that a location is *present*, not that it *survived*, so `design.md:25` overstates. There is no DWARF and no variable binding. LLVM is far ahead in practice; EMIT's design is better on paper |
+| 1.16 | verifier coverage | IR verifier, legality checker, MIR verifier, allocation checker, final register checker, frame checker, union audit and memory audit, all on by default (D195), each wired and shown to fire by a planted fault (D196); `verify_target` on the description (D853) | D194–D196, D272, D349, D466, D853 | `ir/verify.sysl`, `legal/check.sysl`, `a64/level.sysl`, `backend/check.sysl`, `a64/final.sysl`, `opt/graph.sysl:1641` · `ir/tests_verify.sysl`, `a64/tests_pipeline.sysl` `pipe_the_legality_checker_refuses_the_legalised_ir`, `a64/tests_alloc_check.sysl`, `opt/tests_checks.sysl` | **solved, with evidence**. Ahead of LLVM, whose verifier is off in release builds and has no allocation checker. On a par with Cranelift's regalloc2 checker, and broader |
+| 1.17 | miscompile detection: Alive2-style refinement checking, translation validation | rules proved (1.11); class consistency (sampled translation validation of every union); memory judgments sampled; the allocation checker validates allocation; differential runs of every cmit test at `-O0` and `-O1`, in the interpreter and natively (D191, D286) | D261, D272, D349, D405, D466 | `opt/graph.sysl:1730` `consistent` · `opt/tests_checks.sysl` `checks_the_consistency_check_refuses_a_wrong_rule`, `..._a_union_seen_from_the_wrong_side` | **weak**. The parts that exist are good. Missing: the IR fuzzer and reducer (D272 item 6, not built: nothing in the tree generates programs); `--freeze=random` in differential runs; the interpreter's enumeration of choices (`interpreter.md:36`, not built, so comparisons are equality, not set inclusion); any validation of `promote`, `split`, `rotate` and `inline`, which are destructive passes checked only by the verifier and end-to-end runs; and the selection check (D153). Class consistency also skips `RULE_EXIT` unions (`opt/graph.sysl:1814`) and every float operation |
+
+### What the table says
+
+EMIT has **solved** the problems that come from the IR's meaning: 1.1, 1.2, 1.8, 1.9 and 1.16, with
+1.6 for `alloca`. These are the problems that produce LLVM's long-lived miscompiles. EMIT is ahead
+of every production back end on them.
+
+EMIT is **weak** where the design reaches the target (1.12, 1.13, 1.14) and in the checking of
+anything that is not a rule (1.11's remainder, 1.17). It is **weak or unbuilt** on the promises a
+front end makes (1.3, 1.5) and on concurrency (1.4). None of these weaknesses is a design error. Each
+is decided work not yet done, or a check not yet extended to code that was built after the check.
+Two of them are spec bugs, where the spec describes things that do not exist (1.3, 1.5).
+
+---
+
+## 2. Newer results in computer science
+
+| result | EMIT's position | where |
+|---|---|---|
+| **MLIR regions** | **adopted**: structured `if`/`loop`/`block` in the IR, nested regions, one skeleton shared by IR and MIR (`Func[L]`) | user decision; D4, D19; `ir/func.sysl`, `ir/level.sysl` |
+| **MLIR dialects** | **rejected**: the operation set is closed. The reason is sound and is the core of the design: an open dialect breaks the interpreter, the poison and provenance model, and the prover | `design.md:140` |
+| **e-graphs: egg** (full saturation) | **rejected** for the default path: unbounded, slow, and an NP-hard extraction. Still sound | D250, `optimizer.md:60` |
+| **Cranelift's acyclic ægraph** | **adopted and extended**: directed unions make it sound under poison, which Cranelift's is not asked to be; scoped facts; memory versions; a loop phase | D250–D256; `opt/graph.sysl` |
+| **Ruler, Isaria** (rule synthesis) | **planned**, as derivation level 3: offline, candidates found at `i4` by the interpreter, then proved | D262 |
+| **Alive2 and refinement proofs** | **adopted** for the mid-end rule table, in two tiers. The refinement relation is Alive2's. The generic tier (width as a variable) is not built, so no rule fires at `i13` or `i128` | D261, D343, D347; `opt/rules.sysl`, `driver/tests_solver.sysl` |
+| **VeriISLE, Crocus** (verified selection) | **planned, not started**. The selection check (D153) is step 5 of the A64 migration. Cranelift is ahead here today | D153, `backends.md:458` |
+| **Souper, Minotaur** | **planned**, as level 3 synthesis against the corpus | D262 |
+| **Hydride** (rules from vendor ISA semantics) | **planned in spirit**: semantics in the description, written in the IR's own vocabulary (D152), and rules derived from it (levels 0–2). Not started: no form has a `sem` yet | D152, D262 |
+| **PNVI-ae-udi** | **adopted and executed** (1.2). The `udi` case never arises in the interpreter, which leaves gaps between allocations; that is a sound simplification | D91, D94 |
+| **CHERI** (capabilities) | **not addressed**. The provenance model is the right base: `ptr.with_addr` and `ptr.addr` are CHERI-shaped. But nothing says what a capability target's `ptr` is, or whether `ptr.from_exposed` can exist there. Open item O5, triggered by a CHERI target | — |
+| **SSA-based register allocation** (chordal graphs; spilling with SSA kept) | **adopted and built**: MIN spilling, a dominance-order walk, parallel copies, checked after allocation | D31, D130–D140; `backend/spill.sysl`, `backend/assign.sysl`, `backend/check.sysl` |
+| **Sea of nodes** | **rejected**; V8's retreat to Turboshaft is the evidence. Sound | `optimizer.md:63` |
+| **RVSDG** | **rejected as the IR's form**; its two ideas, explicit state and structure, are kept as derived views (memory SSA, regions). Sound | D7; `opt/memory.sysl` |
+| **SCCP inside the e-graph** | **decided as a skeleton pass**, not built (D257). An acyclic graph cannot be optimistic across a back edge. Nothing built today does optimistic propagation; the loop phase recovers induction variables only. The open question, whether the fact lattice could iterate optimistically over a loop (as Click and Cooper's combined analyses do), is not asked anywhere. Open item O4 | D257 |
+| **Translation validation** | **partly adopted**: sampled checking of each union, of memory judgments, and of allocation. Not for the conventional passes | D272, D349, D466 |
+| **Vellvm, CompCert-style semantics** | **not adopted**: there is no mechanised semantics. The interpreter is the executable one, and z3's queries are a second statement of the semantics, held to it at small widths (`opt/smt.sysl:11`). That is the right trade for now, since a mechanised IR semantics costs years. Revisit if the rule table and the facts are ever proved generically | — |
+| **Learned cost models** (MLGO) | **rejected for decisions**, deliberately: budgets are counted, never timed, and output is deterministic (D270). A learned policy may later supply *numbers* through the one cost interface, never a decision procedure. Sound | D270, `design.md:92` |
+| **The interpreter as the semantics oracle** | **adopted, with gaps**. It defines folding (`eval_int`, D340), the exhaustive proofs, the samples, and the differential runs. It does not run threads, `f16`, `bf16` or `f128` (D304), or `observe` rounding in every mode (D303). It cannot enumerate choices, and nothing uses its random freeze. So it is the oracle for single-threaded scalar code, and only a sampler for nondeterminism | `interp/`; `interpreter.md` |
+| **Stacked and Tree Borrows** (aliasing as a provenance extension) | **named, not chosen**. D465 says `noalias` needs per-pointer tags checked by the interpreter; Tree Borrows is the current best model of exactly that. Open item O2 | D465 |
+| **GenMC and herd7** (weak-memory model checking) | **decided** as a separate tool reusing the interpreter's step function. Not built | D50 |
+| **Copy-and-patch** (Xu and Kjolstad) | **decided** as the future `-O0` and JIT path, instead of a second allocator. Not built. Today's `-O0` is already fast (0.11× clang's compile time) | D31, `bench.md` |
+| **Lee et al., "Taming UB in LLVM"** (poison and freeze), and the "byte type" proposal | **adopted** (1.1), and the byte-type problem is **answered** by D94 and by keeping `copy` whole | D13, D94 |
+| **Equality-saturation extraction by ILP** | **decided** as an offline yardstick for the greedy extractor. Not built, and the greedy extractor itself is not built either (extraction is unit cost) | D259, D344 |
+| **Diospyros-style vectorisation by rewriting** | **planned**: SLP as graph rules | D268 |
+
+### What this part says
+
+EMIT has adopted the results that bear on **soundness**: refinement, poison and freeze, PNVI-ae,
+the ægraph made sound for refinement, and SSA allocation with a checker. It has planned, but not
+started, the results that bear on **target effort**: verified selection, rules derived from ISA
+semantics, and synthesis. That matches part 1. The foundation is strong where meaning is decided
+and thin where machines are described.
+
+---
+
+## 3. Corners cut
+
+Severity: **high** means a miscompile could pass every check today, or the spec misstates what the
+code does. **Medium** means a design rule is broken in a way a second target, or a later feature,
+will pay for. **Low** means a local inconsistency.
+
+| # | where | what | severity |
+|---|---|---|---|
+| C1 | `a64/rules.sysl:13–77` | About 50 selection rule functions over 90 keys, hand-written and unproved. D153's check (`backends.md:458`, step 5) is not turned on. This is the largest unproved surface on every compile path, at every level | **high** |
+| C2 | `ir.md:836`, `ir.md:879`, `ir.md:163`, `interpreter.md:164` | The parameter promises `noalias`, `nonnull`, `align`, `deref`, `readonly` and `nocapture` are specified, listed in UB item 7, and said to be checked by the interpreter. None exists: `ir/parse.sysl:746` reads `byval`, `sext` and `zext` only. A front end written from the spec is refused | **high** (spec) |
+| C3 | `ir.md:532` | `!class` (alias classes) is specified, with no UB item. Under the closed UB list (D14) it therefore promises nothing, and rule 4 of D265 would be unsound if built as written. The spec is wrong, not just ahead of the code | **high** (spec) |
+| C4 | `opt/facts.sysl`, D695 | The fact transfer functions (known bits, ranges, soundness) are tested exhaustively at `i1`–`i4` and then used at every width up to 64. Rules are gated on proved widths (D343); facts are not. This is where LLVM's `computeKnownBits` bugs live | **high** |
+| C5 | `opt/recur.sysl:32–35`, `opt/graph.sysl:1661`, `:1814` | The loop phase's unions (`RULE_REC`, `RULE_EXIT`) and `RULE_KNOWN` come from no rule of the table. The audit re-derives them with the same code, and the samples skip `RULE_EXIT`. LSR and IndVars are LLVM's most frequent miscompile sources; this is EMIT's version of them, and it is the least checked | **high** |
+| C6 | `opt/facts.sysl`, `opt/arms.sysl`; D694, D697, D750 | Scoped-fact rewrites at uses (a `trap` made `poison`, a condition read as a constant) and settled branches are not unions, so they leave no record. Neither the audit nor class consistency sees them. Only end-to-end runs do | **high** |
+| C7 | no file | No IR fuzzer or reducer (D272 item 6), and `--freeze=random` is not used by any differential run (D272 item 3; `interp/machine.sysl:21` is read by no test outside `interp/`) | **medium** |
+| C8 | `a64/pipeline.sysl:131–178` | The stage sequence, the checker for each stage and the optimiser call live in the A64 member. D129 says the pass manager is written once, generic over `T: Target`. A second target would copy this file | **medium** |
+| C9 | `a64/pipeline.sysl:138` against `:146`; D253 | `-O1` runs the e-graph **before** legalisation. D253 puts `-O1`'s session on legal IR, extracting MIR. So wide-integer expansions are never simplified. This disagrees with the spec, and it is the gap the back session exists to close | **medium** |
+| C10 | `opt/recur.sysl:47`, `a64/pipeline.sysl:61–64` | `Costs` is two booleans that mirror `select.sysl`'s folding by hand, plus three integers. It is the target's cost guessed at by the mid-end, which is the TTI pattern D259 rejects | **medium** |
+| C11 | `a64/rules.sysl:119–125`, `:234`, `:241` | The selector strength-reduces multiplication by one and by a power of two, and skips division checks for known divisors. Both are mid-end rewrites that already exist as proved rules (`mul.wrap %x, C ⇒ shl`) and as D694. A target author writing optimisation is what the design says should not happen | **medium** |
+| C12 | `a64/select.sysl:282` (`hoist_tls`, D616) | Hoisting a thread-local address to the function entry is a CSE and hoist done in the target selector. The graph would do it if the address were a node | **low** |
+| C13 | `opt/graph.sysl:545` | A merged node keeps the first location; fused locations (a user decision) are not built; the verifier cannot tell a dropped location from a kept one | **medium** |
+| C14 | `legal/table.sysl:128–161` | `aarch64_table()` lives in the shared `legal/` member. D129: shared members name no target | **low** |
+| C15 | `a64/describe.sysl:270–271` | The description reads its register file from the `Target` impl. `backends.md` intends the reverse: the trait derived from the description. The facts are stated once, but in the wrong place | **low** (migration step 8) |
+| C16 | `backend/target.sysl:20–91` | 28 trait members against D158's "roles as data, nine hooks". Copy, spill, reload and jump are code, not role data | **low** (migration step 8) |
+| C17 | `optimizer.md:5` | "Nothing on this page is built yet." Most of it is built | **low** (spec) |
+| C18 | `design.md:21` | "Target descriptions … folded at compile time": struck by D900 | **low** (spec) |
+| C19 | `ir.md:150`, `interpreter.md:161` | "The interpreter detects every item", but item 4 (races) needs threads, which the interpreter does not have (D482, D646) | **medium** (spec) |
+| C20 | `design.md:25` | "the verifier checks it survives": it checks presence only (C13) | **low** (spec) |
+| C21 | `driver/tests_opt.sysl:45` | A skipped test waiting on a `sysl.args` gap (an option whose value is joined to it). A sysl gap, already marked | **low** |
+| C22 | `cmit/tests_lower_support.sysl:224`, `driver/tests_headers.sysl:339`, `:394`, `:451`, `cmit/tests_c99kr.sysl:171` | Tests skipped when the A64 back end refuses a construct. Correctly marked as `TODO: un-ignore`. Listed for completeness | **low** |
+| C23 | ir.md § Functions | `noreturn`, `allocates`, `cold` and `denormals` are specified function attributes that the parser does not read (`ir/parse.sysl:715–726` reads `used`, `inline.*`, `effects`). D269's frequency estimate names `cold` | **medium** (spec) |
+
+No core member (`ir`, `opt`, `legal`, `backend`, `a64`, `interp`) has an ignored test or a TODO
+comment. That is unusual, and to the project's credit.
+
+### Spec bugs found
+
+These are cases where the spec, not the code, is wrong. They are reported here and left for a
+follow-up, since this job edits no other page.
+
+1. `ir.md` lists parameter promises and `!class` that the IR does not have, and gives `!class` no
+   meaning (C2, C3). Decided by D970.
+2. `ir.md:150` and `interpreter.md` claim race detection (C19).
+3. `optimizer.md:5` and `design.md:21`, `:25` are stale (C17, C18, C20).
+4. D253 (the back session at `-O1`) disagrees with the pipeline as built (C9). Either the spec says
+   `-O1` is a mid session until the back session lands, or the back session is built. Follow-up 6.
+
+---
+
+## Decisions this audit made
+
+- **D970.** A promise enters the IR only together with its UB item and its interpreter check. Until
+  then the spec lists it as reserved, not as part of the IR.
+- **D971.** Every rewrite that is not a rule of the table leaves a judgment that the checked compile
+  re-checks and the samples evaluate.
+- **D972.** Fact transfer functions get a solver tier, so that facts and rules are held to one
+  standard of proof.
+- **D973.** The stage pipeline is shared code, generic over `T: Target`, and a target's legal table
+  lives in its own member.
+
+Each is logged in full in `decisions.md`.
+
+## Open items
+
+These are undecided and not cheap to decide. Each needs a design of its own.
+
+- **O1. What `!class` promises.** A "last writer's class" rule does not justify moving a load above
+  a store of another class. An effective-type rule changes with every store and has the same
+  problem. This is why LLVM's TBAA semantics have never been written down.
+- **O2. `noalias` semantics.** Is it Tree Borrows, or C `restrict`'s "based on" with per-byte write
+  tags (D465's sketch)? What does the interpreter record, and what does it cost?
+- **O3. Slot lifetimes.** Slots shorter than their function would allow stack colouring. They meet
+  the same `goto` problem as D240.
+- **O4. Optimistic analysis across back edges.** Is it a skeleton SCCP, as D257 says, or an
+  optimistic iteration of the fact lattice over loops?
+- **O5. Capability targets (CHERI).** What a `ptr` is there, and whether `ptr.from_exposed` exists.
+
+---
+
+## Ranked follow-up items
+
+Each item is one bounded deliverable, sized for one agent. They are ordered by how much each
+strengthens the foundation, not by run-time speed.
+
+1. **Prove the A64 selection rules (D153, migration step 5).** Run every rule on its template IR,
+   compare with the MIR semantics, first at the boundary tier, then exhaustively at `i1`–`i8`.
+   Every refutation is a bug, fixed in the same item. This needs step 4 (the form semantics), which
+   is running now. It closes C1, the largest unproved surface.
+2. **Write the IR fuzzer and reducer (D272 item 6).** Generate valid IR with no UB by construction:
+   every operation, mode and width, nested regions, slots and globals. Run it at `-O0` and `-O1`
+   through the interpreter, the MIR interpreter and natively, with `--freeze=random`, and reduce
+   whatever disagrees. It closes C7, and it is the net under C4, C5 and C6 until those are proved.
+3. **Record and check every non-rule rewrite (D971).** Loop unions, known-number unions, scoped-fact
+   rewrites at uses, and settled branches each record a judgment. The audit re-checks it, and class
+   consistency samples it, including `RULE_EXIT` on reached arrivals. It closes C5 and C6.
+4. **Prove the fact transfer functions with z3 (D972).** For each transfer function, query "for all
+   operands meeting their facts, the result meets its fact" at 8, 16, 32 and 64 bits, with a
+   mutation pass. It closes C4.
+5. **Make the spec true (D970, and the spec bugs above).** In `ir.md`, mark the parameter
+   promises, `!class` and the unread function attributes as reserved. Correct the race-detection
+   claim, `optimizer.md:5`, and `design.md:21` and `:25`. Docs only. It closes C2, C3, C17–C20
+   and C23.
+6. **Build the back session on legal IR (D253).** Run the e-graph after legalisation with the same
+   rule table, so wide-integer expansions are simplified; or, if that is measured to cost too much,
+   supersede D253. It closes C9, and it is the prerequisite of item 11.
+7. **Move the pipeline into `backend/` (D973).** Make the stage sequence and checker wiring generic
+   over `T: Target`, and move `aarch64_table()` into `a64/`. Mechanical. It closes C8 and C14.
+8. **Fused locations, and a survival check (user decision, D22).** Hash-consing and elaboration fuse
+   the locations of what they merge. A test asserts that every source location before a pass
+   appears after it, alone or fused. It closes C13 and C20.
+9. **Interpreter threads and race detection (UB item 4).** Seeded scheduling at `sync` operations,
+   vector clocks, and per-byte last-access records. It closes C19.
+10. **Choice enumeration in the interpreter.** Enumerate every `freeze` of `i1`–`i8`, every
+    `from_exposed` candidate, and every NaN choice, and compare by set inclusion, as
+    `interpreter.md` § What a comparison checks specifies.
+11. **Selection by extraction, with derived level-0 rules (D258, D262).** Machine nodes in the back
+    session's graph, forms with `sem` inverted into rules, and the hand rules kept as fallbacks.
+    This needs items 1 and 6. It closes C10 and C11, and it is the first measurement of "a back end
+    with no hand-written optimisation".
+12. **Costs from the description (D259, D160).** Replace `Costs`' booleans with the cost and size of
+    the cheapest covering form. This follows item 11.
+13. **Design `noalias` (O2), then build it with its interpreter check.** Decide the model, then add
+    the attribute, the UB item, the interpreter tags and alias rule 5.
+14. **Validate the destructive passes.** In test builds, run each function before and after
+    `promote`, `split`, `rotate` and `inline` on sampled arguments through the interpreter, as class
+    consistency does for unions.
+15. **Move thread-local hoisting out of the selector** and into the graph, as a node the session
+    places (C12).
+16. **Description-first register file and roles (migration step 8).** Derive the `Target` trait's
+    register sets and role operations from the description (C15, C16).
+17. **Check the atomic mapping with `herd7` litmus tests (D50).**
+18. **The generic proof tier**, for ring and lattice identities at every width, so rules fire at
+    `i13` and `i128`.
+19. **Decide slot lifetimes (O3).**
+20. **Bitty8, the second target (D8).** It comes after items 1, 11 and 16, as the test of the
+    "good on arrival" claim (the 90% derived-rule share in `optimizer.md`).
+
+### Where EMIT stands against each peer, by design
+
+| | ahead | not ahead |
+|---|---|---|
+| **LLVM** | IR semantics (poison only, modes, provenance, closed UB list); proved rewrites; directed e-graph instead of a pass pipeline; checkers on in every compile; no global state; any-width integers; structured control flow; an inliner with no estimator | everything practical (vectorisation, debug info, breadth of idioms, profiles, LTO); alias-analysis power (no TBAA, no `noalias`); target maturity. Today's selector is no more principled than SelectionDAG's patterns |
+| **GCC** | all of LLVM's column | GCC's `match.pd` and `combine` already do what EMIT's level 0 plans; GCC's descriptions carry semantics (RTL), which EMIT's do not yet |
+| **Cranelift** | soundness under poison (directed unions); rules proved for the mid-end; memory versions and scoped facts in the graph; a loop phase; a provenance model; checkers beyond the allocator | verified lowering (VeriISLE, Crocus over ISLE); an ISLE lowering language already shared by several targets; production hardening and fuzzing (Cranelift fuzzes continuously; EMIT has no fuzzer) |
+
+**Verdict.** EMIT's semantic core is, as far as this review can tell, the best-specified and
+best-checked of any back end meant for production use. Its target layer is not yet better than
+Cranelift's and is not yet cheaper than LLVM's. The claim "the best design of any compiler back end"
+becomes defensible when follow-ups 1, 3, 4, 6, 11 and 20 land. Speed is not the gate for any of
+them.

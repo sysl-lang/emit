@@ -210,3 +210,25 @@ functions are inlined and their `byval` and `sret` slots dissolve; `cross`, whos
 its call, stays a call and keeps `vec3` at 3.7× clang -O2's size: it is `-O2`'s trials' to take. `fib`
 is recursive and stays as it was. `interp`'s run time moved 190.9 → 170.5 ms with an object of the
 same size, which is noise on a shared machine.
+
+## Region results — 2026-12-16
+
+Seeing through a region's results and writing a straight-line `block` in line (D910–D914), against
+the base `d574929`, built and run back to back on one machine (base, branch, base). Only `emit -O1`
+can move.
+
+| program | -O1 size base | branch | -O1 run ms base (two runs) | branch |
+|---|---:|---:|---:|---:|
+| `bits` | 584 | 572 | 133.8, 132.4 | 134.6 |
+| `crc32` | 692 | 684 | 223.6, 228.1 | 224.8 |
+| `bytes` | 780 | 804 | 107.5, 112.2 | 111.7 |
+| `sort` | 844 | 888 | 151.0, 158.6 | 152.3 |
+| every other | unchanged | unchanged | | within the base's own spread |
+
+No program ran slower than the base's own spread. Two grew: cmit's `block 'body` around each loop
+body is now written in line (D912), so the loop phase sees the body's address arithmetic as the loop's
+own and strength-reduces it — `bytes`'s `fill` and `sort`'s inner `while` loops gain a pointer
+induction variable and an end-pointer test, computed in a preheader. In `fill` the new pointer runs
+beside the old one, one byte ahead (`continue 'while %6, %8` where `%p.1` is always `%6 - 1`): the
+loop phase keeps both instead of deriving one from the other. That is the loop phase's choice to
+revisit, not this change's; it is what the extra bytes are.
