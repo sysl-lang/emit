@@ -309,6 +309,18 @@ limited: **rewrites of pure values have no order; skeleton passes do, and there 
 A skeleton pass that needs facts from a session (unrolling by a proved trip count) runs between
 two sessions at `-O2`, under a budget.
 
+**Decided (Claude, 2026-12-16, D910–D914):** the build sees through a region's results. Each reached
+`yield` and `break` records what it passes; a result every reached exit gives one graph value is that
+value wherever what follows may use it, an exit passing poison taking no part (D910, D911). Such a
+result is not written, and its exits pass nothing for it (D913). An `if` or `block` left with no
+results, each of whose regions is one block doing nothing but leave, is not written at all, nor its
+condition (D914); a `loop` always is. A `block` a path enters at one block and leaves by at most one
+exit, through regions that are themselves in line, is written in line and is part of the region
+around it (D912). With the dead-arm rounds, an inlined body with several `ret`s whose arguments settle
+its branches folds to its value in the caller: `return clamp(300, 0, 255) + sign(-7) * 10;` is
+`ret i32 245`. LLVM gets there by iterating phi simplification and SimplifyCFG across passes; here
+one session's rounds do it.
+
 ### Extraction and elaboration
 
 Extraction picks one alternative for every value the skeleton needs. Elaboration places each

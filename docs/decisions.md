@@ -7693,3 +7693,92 @@ sorted by index, components in reverse topological order (callees first).
 **Alternatives:** *the standard library* — it has no graph algorithms (`sysl/library/sysl/` has no
 SCC, topological sort or graph type), so there was nothing to use; a candidate for it.
 **Why:** iterative, so a deep call chain cannot exhaust the stack.
+
+## D910. A region's result is the value every reached exit gives it
+*2026-12-16 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-16, D910)*
+
+**Question:** an `if`, `block` or `loop` result was a leaf of the graph, so `block 'f {break 'f 10}`
+followed by `+ 32` stayed unfolded — the gap D874 named for inlined bodies with several `ret`s. Where
+does a result that is known on every exit become that value?
+**Decision:** in the session's build. Each `yield` and `break` a path reaches records, for each result
+of the operation it leaves, the graph value it passes (its operand as the build reads it, so a
+condition known where the exit stands passes its constant, D697). Where every reached exit passed one
+graph value, and the nodes written after the operation may use it (it dominates them and is not inside
+a region they are outside of), the result *is* that value: a use of it folds through, a branch on it is
+settled by the next round, and its facts are the value's. The walk is in reverse postorder and every
+edge to an operation's continuation is a forward edge, so each exit is built before any use of the
+result. "One value" is the same graph value: two computations of one expression are one node by
+hash-consing, so exits computing `a + b` separately agree.
+**Composes with dead arms:** an exit a settled branch leaves unreached is not on the next round's
+flow graph, so it records nothing; a `block` that two `ret`s became, one of them behind a branch the
+first round settles, has one value in the second.
+**Alternatives:** *LLVM's way* — phi simplification (`SimplifyInstruction` on a phi with one incoming
+value) inside InstCombine and SimplifyCFG's folding, iterated by the pass pipeline until they stop
+finding work; the result only folds on the next pass over the function. *A skeleton pass* before the
+session that rewrites such results — it could not see agreement the graph's rewrites produce (two
+different expressions that rules make equal), nor a condition known by a fact. *Union the result's
+leaf with the value* — unions are directed refinements, and a leaf whose every use could take the
+value gains nothing from being kept as an alternative.
+**Why:** the build is the one place that already knows every exit's value as a graph value; doing it
+there costs a word per result and needs no iteration.
+
+## D911. A poison exit takes the other exits' value
+*2026-12-16 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-16, D911)*
+
+**Decision:** an exit passing a poison constant does not take part: the result is what the other
+exits agree on, and poison where every exit passed poison. Poison beside two different values decides
+nothing.
+**Alternatives:** *count poison as a value of its own* — sound, and throws away the refinement every
+poison allows. **Matches LLVM** (`PHINode::hasConstantValue` skips `undef` and poison), and matching is
+right: poison may be refined to any value, so choosing the other exits' is a refinement.
+
+## D912. A `block` a path runs straight through is written in line
+*2026-12-16 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-16, D912)*
+
+**Question:** after D910 an inlined body whose settled branch leaves one exit still printed as
+`block 'twice { break 'twice 10 }` around nothing. When does a `block` stop being one?
+**Decision:** a reached `block` whose region a path enters at exactly one block of its own, and
+leaves by at most one exit — its `yield` or a `break` to it — reached through regions that are
+themselves written in line and of one block each (a settled `if`'s live arm, D750; another such
+`block`), is written in line: its one block is written where the `block` stands, its exit writes
+nothing, and what follows goes on in the same block. Like a settled `if`'s live arm, its region is
+part of the region around it for placement and pinned redundancy (D752), so a twin inside stands for
+one after it. A region that is in line may hold another; the set is found to a fixed point before the
+build.
+**Alternatives:** *every `block` with one exit*, its blocks becoming blocks of the region around and
+its exit a branch to a new block after it (what D750 does for a live arm of several blocks) — the
+structured form is lost for nothing a later pass can use (D874's reason). *A `simplify-cfg` skeleton
+pass* — it would run before the session, so it could not see the exits a session's rounds leave
+unreached; the shape this decision removes is the shape those rounds make.
+**Why:** a `block` with one block and one way out is only a label; removing it loses no structure and
+puts its operations in the region of what follows.
+
+## D913. A result its exits give is not written
+*2026-12-16 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-16, D913)*
+
+**Decision:** once the graph is built, each result D910 gives a value (whether or not anything used
+it) is dropped from the operation as written: the operation has one result fewer, and each exit passes
+nothing for it, and the uses those exits listed are withdrawn so nothing is placed for them. A loop
+whose every exit passed one outer value loses that result too. A result that is unused but differs
+between exits is kept.
+**Alternatives:** *keep the result and let it go unused* (LLVM leaves a dead phi to a later DCE) — the
+exits would still read their operands, keeping values alive and placed in the arms for nothing.
+**Open:** dropping results nothing reads whatever the exits pass — dead-result elimination for every
+structured operation — is a separate change, with its own test churn.
+**Why:** a result that is a value is not a join, and writing it as one costs a move per exit.
+
+## D914. An `if` or `block` that does nothing is not written
+*2026-12-16 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-16, D914)*
+
+**Decision:** a reached, unsettled `if` or `block` none of whose results is written (D913), each of
+whose regions is one reached block holding nothing written (pure operations, operations a session
+drops, and operations of this kind) but an exit that goes on inside or after it, is not written, and
+neither is anything inside it; the use of an `if`'s condition is withdrawn, so the condition is not
+computed for it. A `loop` is never dropped: whether it ends is something it does. A region of several
+blocks is kept.
+**Alternatives:** *SimplifyCFG's empty-diamond folding* (LLVM) — a separate pass after the value
+is known, which must find the empty blocks again; here the session that dropped the results knows.
+*Turn a two-armed `if` of pure values into `select`* — `simplify-cfg`'s row; a different question
+(cost), left to it.
+**Why:** an `if` whose arms both yield the value it already has is the common shape after D910, and
+writing it would leave a branch on nothing in the native code.
