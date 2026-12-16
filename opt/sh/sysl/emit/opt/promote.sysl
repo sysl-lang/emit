@@ -3,15 +3,17 @@ module sh.sysl.emit.opt
 import sysl.buf.{Buf, buf, buf_filled}
 import sh.sysl.emit.ir.*
 
-// Promotion (`docs/optimizer.md § (a) Promotion`, D263): a stack slot whose address is only ever
-// loaded from and stored to, whole and at one type, becomes SSA values. Its loads become the value
-// last stored, its stores and its `addr` go, and where two paths bring different values a parameter
-// joins them: a plain block's parameter, a `loop`'s parameter, or a result of a structured operation.
+// Promotion (`docs/optimizer.md § (a) Promotion`, D263): the pieces of stack slots that `split.sysl`
+// finds can be values (scalar replacement, D730) become SSA values. A load of one becomes the value
+// last stored, converted where it reads another type (D731); its stores, its `addr` and the `ptr.add`s
+// into it go; a `copy` or `fill` touching it becomes moves of its pieces (D733, D734); and where two
+// paths bring different values a parameter joins them: a plain block's parameter, a `loop`'s
+// parameter, or a result of a structured operation.
 //
-// **Which slots.** Every use of a value made by `addr $s` must be the address of a `load` or of a
-// `store` that is not volatile, and all of them must read or write one type that fits the slot. An
-// address that is stored, passed to a call, offset, compared, handed to a block, or used by any other
-// operation — one this pass has never heard of included — keeps the slot in memory (D283).
+// **Which slots.** `split.sysl` decides (D735): a slot whose address is used by anything but a `load`,
+// a `store`, a `copy`, a `fill` or a constant `ptr.add` feeding them stays whole and is written again as
+// it was. A piece of a split slot that cannot be a value stays in memory as a slot of its own (D732),
+// and each access of it is made through that slot's address (D736).
 //
 // **Where parameters go.** On the function's flow graph (`flow.sysl`), a slot gets a parameter at each
 // node of the iterated dominance frontier of its stores where it is live — read on some path before
@@ -25,79 +27,58 @@ import sh.sysl.emit.ir.*
 // plain block nothing branches to, and what follows a structured operation that never falls out, where
 // an `unreachable` is left (D285). A function with no slot to promote is not rewritten at all.
 
-// What the scan of a function found about one slot.
-struct SlotUse
-    // Whether every use of its address is one promotion understands.
-    ok: bool
-    // Whether a load or a store has fixed its type, and the type.
-    typed: bool
-    ty: TypeId
+// The alignment an address stated as aligned to `align` keeps `off` bytes further on.
+private align_at(align: u32, off: u64) -> u32
+    if off == 0 then return align
 
-// By `ValueId`, the slot whose address the value is (the result of an `addr`), or `NONE`.
-private addresses(f: &Function) -> Buf[u32]
-    var of: Buf[u32] = buf_filled(f.values.len(), NONE)
+    val low = off & (~off + 1)
 
-    for k in 0..<f.insts.len()
-        f.insts[k].op match
-            OpAddr(s) -> of[f.insts[k].result(0).ix()] = u32(s)
-            _ -> ()
+    if low < u64(align) then u32(low) else align
 
-    of
+// The words of a `bits`-wide constant whose every byte is `byte`, least significant first, the bits
+// above the width zero.
+private replicated(bits: u32, byte: u32) -> Buf[u64]
+    var word: u64 = 0
+    var w: Buf[u64] = buf()
+    val n = (usize(bits) + 63) / 64
 
-private refuse(uses: Buf[SlotUse], s: u32)
-    if s == NONE then return
+    for _ in 0..<8
+        word = (word << 8) | u64(byte)
 
-    var u = uses[usize(s)]
+    for _ in 0..<n
+        w.push(word)
 
-    u.ok = false
-    uses[usize(s)] = u
+    if bits % 64 != 0 then w[n - 1] = word & ((u64(1) << u64(bits % 64)) - 1)
 
-// An access of slot `s` at type `t`.
-private access(m: &Module, f: &Function, uses: Buf[SlotUse], s: u32, t: TypeId, volatile: bool)
-    var u = uses[usize(s)]
+    w
 
-    if volatile || m.store_size(t) > f.slots[usize(s)].size
-        u.ok = false
-    else if !u.typed
-        u.typed = true
-        u.ty = t
-    else if u.ty != t
-        u.ok = false
+// Whether a `copy` segment going to piece `dst` (`NONE` for memory no split slot holds) writes anything:
+// a dead piece's writes go, and nothing is written to one no write reaches.
+private writes_to(sp: Split, dst: u32) -> bool =
+    dst == NONE || (sp.pieces[usize(dst)].fate != FaDead && sp.pieces[usize(dst)].fate != FaPoison)
 
-    uses[usize(s)] = u
+// What access `a` does to the promoted pieces, in order: each `(index, true)` a write, `(index, false)` a
+// read. `pidx` gives each piece's promoted index, or `NONE`. A `copy` reads all it moves before it writes.
+private events(sp: Split, pidx: Buf[u32], a: u32) -> Buf[(u32, bool)]
+    val c = sp.accs[usize(a)]
+    var out: Buf[(u32, bool)] = buf()
 
-// What each slot of `f` is used for, by `SlotId`.
-slot_uses(m: &Module, f: &Function) -> Buf[SlotUse]
-    var uses: Buf[SlotUse] = buf_filled(f.slots.len(), SlotUse(true, false, TypeId(0)))
-    val of = addresses(f)
+    if c.kind == AkLoad || c.kind == AkStore
+        if c.dslot != NONE && pidx[usize(c.piece)] != NONE then out.push((pidx[usize(c.piece)], c.kind == AkStore))
 
-    for k in 0..<f.insts.len()
-        val i = InstId(u32(k))
-        val x = f.insts[k]
+        return out
 
-        x.op match
-            OpAddr(_) -> ()
-            OpLoad(t, _, volatile) ->
-                val s = of[f.arg(i, 0).ix()]
+    for j in c.first..<c.first + c.count
+        val g = sp.segs[usize(j)]
 
-                if s != NONE then access(m, f, uses, s, t, volatile)
-            OpStore(_, volatile) ->
-                val v = f.arg(i, 0)
-                val s = of[f.arg(i, 1).ix()]
+        if g.src != NONE && pidx[usize(g.src)] != NONE && writes_to(sp, g.dst) then out.push((pidx[usize(g.src)], false))
 
-                refuse(uses, of[v.ix()])
+    for j in c.first..<c.first + c.count
+        val g = sp.segs[usize(j)]
 
-                if s != NONE then access(m, f, uses, s, f.type_of(v), volatile)
-            _ ->
-                for a in f.args(i)
-                    refuse(uses, of[a.ix()])
+        if g.dst != NONE && pidx[usize(g.dst)] != NONE then out.push((pidx[usize(g.dst)], true))
 
-        for j in 0..<x.succ_len
-            for a in f.succ_args(f.succ(i, j))
-                refuse(uses, of[a.ix()])
-
-    uses
-end slot_uses
+    out
 
 // Whether node `n` is inside a region of operation `i`, however deep.
 private within(f: &Function, g: Flow, n: u32, i: InstId) -> bool
@@ -111,10 +92,9 @@ private within(f: &Function, g: Flow, n: u32, i: InstId) -> bool
 
                 r = f.block_at(f.inst_at(p).block).region
 
-// For each node of `g`, the promoted slots (by promoted index, ascending) that get a parameter there.
-// `pof` gives, by `ValueId`, the promoted index of the slot a value is the address of; `count` is how
-// many slots are promoted.
-private place(f: &Function, g: Flow, d: DomTree, pof: Buf[u32], count: usize) -> Buf[Buf[u32]]
+// For each node of `g`, the promoted pieces (by promoted index, ascending) that get a parameter there.
+// `pidx` gives each piece of `sp` its promoted index, or `NONE`; `count` is how many are promoted.
+private place(f: &Function, g: Flow, d: DomTree, sp: Split, pidx: Buf[u32], count: usize) -> Buf[Buf[u32]]
     val df = frontiers(g, d)
     var out: Buf[Buf[u32]] = buf()
     // Per slot, the nodes that store to it, and the nodes that read it before storing to it.
@@ -135,22 +115,17 @@ private place(f: &Function, g: Flow, d: DomTree, pof: Buf[u32], count: usize) ->
         val is = f.blocks[node.block.ix()].insts
 
         for k in node.first..<node.last
-            val i = is[usize(k)]
+            val a = sp.acc_of[is[usize(k)].ix()]
 
-            f.inst_at(i).op match
-                OpLoad(_, _, _) ->
-                    val j = pof[f.arg(i, 0).ix()]
-
-                    if j != NONE && stored[usize(j)] != u32(n) && read[usize(j)] != u32(n)
+            if a != NONE
+                for (j, def) in events(sp, pidx, a)
+                    if def
+                        if stored[usize(j)] != u32(n)
+                            stored[usize(j)] = u32(n)
+                            defs[usize(j)].push(u32(n))
+                    else if stored[usize(j)] != u32(n) && read[usize(j)] != u32(n)
                         read[usize(j)] = u32(n)
                         reads[usize(j)].push(u32(n))
-                OpStore(_, _) ->
-                    val j = pof[f.arg(i, 1).ix()]
-
-                    if j != NONE && stored[usize(j)] != u32(n)
-                        stored[usize(j)] = u32(n)
-                        defs[usize(j)].push(u32(n))
-                _ -> ()
 
     // Each array is stamped with the slot being placed, so none is cleared between slots.
     var live: Buf[u32] = buf_filled(g.len(), NONE)
@@ -254,11 +229,15 @@ private struct Promoter
     vals: Buf[u32]
     blocks: Buf[u32]
     regions: Buf[u32]
-    // By original `ValueId`, the promoted index of the slot it is the address of.
-    pof: Buf[u32]
-    // By original `SlotId`, the slot a kept one became.
+    // The split of the original's slots; by piece, its promoted index or `NONE`, and for one that stays
+    // in memory, the slot it became and that slot's alignment.
+    sp: Split
+    pidx: Buf[u32]
+    pslot: Buf[u32]
+    palign: Buf[u32]
+    // By original `SlotId`, the slot one kept whole became.
     kept: Buf[u32]
-    // By promoted index: the slot's type, its name, and the value an unwritten one reads.
+    // By promoted index: the piece's type, its name, and the value an unwritten one reads.
     types: Buf[TypeId]
     names: Buf[string]
     poison: Buf[u32]
@@ -375,20 +354,19 @@ private struct Promoter
     inst(*self, i: InstId)
         val x = self.src.inst_at(i)
 
+        val a = self.sp.acc_of[i.ix()]
+
         x.op match
             OpAddr(s) ->
-                if self.pof[x.result(0).ix()] == NONE
+                if self.sp.vslot[x.result(0).ix()] == NONE
                     val j = self.g.inst(self.at, OpAddr(SlotId(self.kept[s.ix()])), [], [self.src.type_of(x.result(0))], [], 0, "", x.loc)
 
                     self.bind(x.result(0), self.g.inst_at(j).result(0))
-            OpLoad(_, _, _) ->
-                val j = self.pof[self.src.arg(i, 0).ix()]
-
-                if j != NONE then self.vals[x.result(0).ix()] = self.cur[usize(j)] else self.plain(i)
-            OpStore(_, _) ->
-                val j = self.pof[self.src.arg(i, 1).ix()]
-
-                if j != NONE then self.cur[usize(j)] = u32(self.value(self.src.arg(i, 0))) else self.plain(i)
+            OpPtrAdd(_) -> if self.sp.vslot[x.result(0).ix()] == NONE then self.plain(i)
+            OpLoad(_, _, _) -> if a != NONE then self.load(i, a) else self.plain(i)
+            OpStore(_, _) -> if a != NONE then self.store(i, a) else self.plain(i)
+            OpCopy(_, _) -> if a != NONE then self.copy(i, a) else self.plain(i)
+            OpFill(_) -> if a != NONE then self.fill(i, a) else self.plain(i)
             OpIf -> self.structured(i)
             OpLoop -> self.structured(i)
             OpBlock -> self.structured(i)
@@ -397,6 +375,198 @@ private struct Promoter
             OpContinue(r) -> self.leave(i, OpContinue(RegionId(self.regions[r.ix()])), self.flow.entry_of(self.src, r))
             _ -> self.plain(i)
     end inst
+
+    // A new operation `op` over `args` with one result of type `t`, at the end of the block being written.
+    emit(*self, op: Op, args: []const ValueId, t: TypeId, loc: LocId) -> ValueId
+        val j = self.g.inst(self.at, op, args, [t], [], 0, "", loc)
+
+        self.g.inst_at(j).result(0)
+
+    // A new operation `op` over `args` with no result.
+    effect(*self, op: Op, args: []const ValueId, loc: LocId)
+        val _ = self.g.inst(self.at, op, args, [], [], 0, "", loc)
+
+    // The integer constant `n` of type `t`.
+    int_const(*self, t: TypeId, n: u64) -> ValueId = self.g.constant(self.m.const_int(t, i64.wrap(n)), t)
+
+    // `v`, the `t` a piece holds, read as a `u` at `rel` bytes into it (D731).
+    read_as(*self, v: ValueId, t: TypeId, u: TypeId, rel: u64, loc: LocId) -> ValueId
+        if u == t then return v
+
+        if self.m.int_bits(u) == 0 || self.m.int_bits(t) == 0 then return self.emit(OpBitcast(u), [v], u, loc)
+
+        var x = v
+
+        if rel != 0 then x = self.emit(OpShift(ShShrU, AmMod), [x, self.int_const(t, rel * 8)], t, loc)
+
+        if self.m.int_bits(u) < self.m.int_bits(t) then return self.emit(OpTrunc(TrWrap, u), [x], u, loc)
+
+        if self.m.int_bits(u) > self.m.int_bits(t) then return self.emit(OpExt(false, u), [x], u, loc)
+
+        x
+
+    // `v`, a `u`, as the `t` a piece holds (D731).
+    write_as(*self, v: ValueId, u: TypeId, t: TypeId, loc: LocId) -> ValueId
+        if u == t then return v
+
+        if self.m.int_bits(u) != 0 && self.m.int_bits(t) != 0 then return self.emit(OpExt(false, t), [v], t, loc)
+
+        self.emit(OpBitcast(t), [v], t, loc)
+
+    // What a `fill` of `byte` over a whole piece holding a `t` leaves there (D734).
+    fill_value(*self, t: TypeId, byte: u32) -> ValueId
+        val c = self.m.type_at(t) match
+            TInt(n) -> self.m.constant(CInt(t, replicated(n, byte)))
+            TFloat(fm) -> self.m.constant(CFloat(t, replicated(float_bits(fm), byte)))
+            _ -> self.m.null_ptr(t)
+
+        self.g.constant(c, t)
+
+    // The address `rel` bytes into piece `p`, which stays in memory as a slot of its own; `t` is the
+    // pointer type.
+    piece_ptr(*self, p: u32, rel: u64, t: TypeId, loc: LocId) -> ValueId
+        val base = self.emit(OpAddr(SlotId(self.pslot[usize(p)])), [], t, loc)
+
+        if rel == 0 then base else self.emit(OpPtrAdd(true), [base, self.int_const(self.m.int(self.m.ptr_bits), rel)], t, loc)
+
+    // The alignment an access to piece `p` stated as `align` keeps through the piece's own slot (D736).
+    piece_align(self, p: u32, align: u32) -> u32 = if align < self.palign[usize(p)] then align else self.palign[usize(p)]
+
+    // The address of byte `lo` of a `copy` or `fill` on one side, and the alignment it keeps: through
+    // piece `p` where that side's bytes there stay in memory as a piece (`off` being the side's offset in
+    // its slot), else `orig`, the side's pointer, moved on.
+    side(*self, p: u32, off: u64, orig: ValueId, lo: u64, align: u32, loc: LocId) -> (ValueId, u32)
+        val t = self.src.type_of(orig)
+        val al = align_at(align, lo)
+
+        if p != NONE then return (self.piece_ptr(p, off + lo - self.sp.pieces[usize(p)].lo, t, loc), self.piece_align(p, al))
+
+        val base = self.value(orig)
+
+        if lo == 0 then (base, al) else (self.emit(OpPtrAdd(true), [base, self.int_const(self.m.int(self.m.ptr_bits), lo)], t, loc), al)
+
+    // A `load` of a split slot: the piece's value, converted; poison from a piece nothing writes; or a
+    // load through the slot a piece in memory became.
+    load(*self, i: InstId, a: u32)
+        val x = self.src.inst_at(i)
+        val c = self.sp.accs[usize(a)]
+        val pc = self.sp.pieces[usize(c.piece)]
+
+        pc.fate match
+            FaValue ->
+                val v = ValueId(self.cur[usize(self.pidx[usize(c.piece)])])
+
+                if c.ty == pc.ty then self.vals[x.result(0).ix()] = u32(v) else self.bind(x.result(0), self.read_as(v, pc.ty, c.ty, c.rel, x.loc))
+            FaPoison -> self.vals[x.result(0).ix()] = u32(self.g.constant(self.m.poison(c.ty), c.ty))
+            _ ->
+                val align = x.op match
+                    OpLoad(_, al, _) -> al
+                    _ -> 1
+                val p = self.piece_ptr(c.piece, c.rel, self.src.type_of(self.src.arg(i, 0)), x.loc)
+
+                self.bind(x.result(0), self.emit(OpLoad(c.ty, self.piece_align(c.piece, align), false), [p], c.ty, x.loc))
+
+    // A `store` to a split slot: the piece's new value, a store through the slot a piece in memory
+    // became, or nothing for a piece nothing reads.
+    store(*self, i: InstId, a: u32)
+        val x = self.src.inst_at(i)
+        val c = self.sp.accs[usize(a)]
+        val pc = self.sp.pieces[usize(c.piece)]
+
+        pc.fate match
+            FaValue -> self.cur[usize(self.pidx[usize(c.piece)])] = u32(self.write_as(self.value(self.src.arg(i, 0)), c.ty, pc.ty, x.loc))
+            FaMemory ->
+                val align = x.op match
+                    OpStore(al, _) -> al
+                    _ -> 1
+                val p = self.piece_ptr(c.piece, c.rel, self.src.type_of(self.src.arg(i, 1)), x.loc)
+
+                self.effect(OpStore(self.piece_align(c.piece, align), false), [self.value(self.src.arg(i, 0)), p], x.loc)
+            _ -> ()
+
+    // A `copy` touching a split slot, segment by segment (D733): a value moved, memory read at a piece's
+    // type, a value stored, or bytes copied. Everything is read before anything is written.
+    copy(*self, i: InstId, a: u32)
+        val x = self.src.inst_at(i)
+        val c = self.sp.accs[usize(a)]
+        val dp = self.src.arg(i, 0)
+        val sv = self.src.arg(i, 1)
+        val nt = self.src.type_of(self.src.arg(i, 2))
+        var align: u32 = 1
+        var overlap = false
+
+        x.op match
+            OpCopy(al, ov) ->
+                align = al
+                overlap = ov
+            _ -> ()
+
+        // Each segment that writes, and what it writes: a value, or `NONE` for bytes copied.
+        var which: Buf[u32] = buf()
+        var moved: Buf[u32] = buf()
+
+        for j in c.first..<c.first + c.count
+            val g = self.sp.segs[usize(j)]
+            val into = g.dst != NONE && self.sp.pieces[usize(g.dst)].fate == FaValue
+            val sf = if g.src == NONE then FaMemory else self.sp.pieces[usize(g.src)].fate
+            var v = NONE
+
+            if !writes_to(self.sp, g.dst) || (sf == FaPoison && !into) then continue
+
+            if sf == FaPoison
+                val t = self.sp.pieces[usize(g.dst)].ty
+
+                v = u32(self.g.constant(self.m.poison(t), t))
+            elif sf == FaValue
+                v = self.cur[usize(self.pidx[usize(g.src)])]
+
+                if into then v = u32(self.write_as(ValueId(v), self.sp.pieces[usize(g.src)].ty, self.sp.pieces[usize(g.dst)].ty, x.loc))
+            elif into
+                val t = self.sp.pieces[usize(g.dst)].ty
+                val (p, al) = self.side(g.src, c.soff, sv, g.lo, align, x.loc)
+
+                v = u32(self.emit(OpLoad(t, al, false), [p], t, x.loc))
+
+            which.push(j)
+            moved.push(v)
+
+        for k in 0..<which.len()
+            val g = self.sp.segs[usize(which[k])]
+
+            if g.dst != NONE && self.sp.pieces[usize(g.dst)].fate == FaValue
+                self.cur[usize(self.pidx[usize(g.dst)])] = moved[k]
+            elif moved[k] != NONE
+                val (p, al) = self.side(g.dst, c.doff, dp, g.lo, align, x.loc)
+
+                self.effect(OpStore(al, false), [ValueId(moved[k]), p], x.loc)
+            else
+                val (d, dal) = self.side(g.dst, c.doff, dp, g.lo, align, x.loc)
+                val (s, sal) = self.side(g.src, c.soff, sv, g.lo, align, x.loc)
+
+                self.effect(OpCopy(if dal < sal then dal else sal, overlap), [d, s, self.int_const(nt, g.hi - g.lo)], x.loc)
+    end copy
+
+    // A `fill` of a split slot, segment by segment (D734): a piece's value made the filled constant, a
+    // fill through the slot a piece in memory became, or nothing for a piece nothing reads.
+    fill(*self, i: InstId, a: u32)
+        val x = self.src.inst_at(i)
+        val c = self.sp.accs[usize(a)]
+        val align = x.op match
+            OpFill(al) -> al
+            _ -> 1
+
+        for j in c.first..<c.first + c.count
+            val g = self.sp.segs[usize(j)]
+            val pc = self.sp.pieces[usize(g.dst)]
+
+            pc.fate match
+                FaValue -> self.cur[usize(self.pidx[usize(g.dst)])] = u32(self.fill_value(pc.ty, c.byte))
+                FaMemory ->
+                    val (p, al) = self.side(g.dst, c.doff, self.src.arg(i, 0), g.lo, align, x.loc)
+
+                    self.effect(OpFill(al), [p, self.value(self.src.arg(i, 1)), self.int_const(self.src.type_of(self.src.arg(i, 2)), g.hi - g.lo)], x.loc)
+                _ -> ()
+    end fill
 
     // An operation with nothing of a slot's in it: its operands and targets renamed, and each branch
     // passing its target's slot parameters.
@@ -500,9 +670,15 @@ promote_func(pm: &Manager, k: usize) -> Option[&Function]
     for x in f.insts
         if x.nregions != 0 && !is_structured(x.op) then return None
 
-    val uses = slot_uses(m, f)
+    val sp = split_slots(m, f)
+
+    if !sp.any() then return None
+
     val g = new_function(f.name, f.sig, f.linkage, m.sig_at(f.sig).params.view())
-    var index: Buf[u32] = buf_filled(f.slots.len(), NONE)
+    val np = sp.pieces.len()
+    var pidx: Buf[u32] = buf_filled(np, NONE)
+    var pslot: Buf[u32] = buf_filled(np, NONE)
+    var palign: Buf[u32] = buf_filled(np, 0)
     var kept: Buf[u32] = buf_filled(f.slots.len(), NONE)
     var types: Buf[TypeId] = buf()
     var names: Buf[string] = buf()
@@ -511,17 +687,27 @@ promote_func(pm: &Manager, k: usize) -> Option[&Function]
     for s in 0..<f.slots.len()
         val sl = f.slots[s]
 
-        if uses[s].ok
-            index[s] = u32(types.len())
-            types.push(uses[s].ty)
-            names.push(sl.name)
-            poison.push(if uses[s].typed then u32(g.constant(m.poison(uses[s].ty), uses[s].ty)) else NONE)
-        else
+        if !sp.split[s]
             kept[s] = u32(g.slot(sl.name, sl.size, sl.align))
+            continue
+
+        for q in sp.first[s]..<sp.first[s] + sp.count[s]
+            val pc = sp.pieces[usize(q)]
+            // A piece at the slot's start keeps its name; another adds its offset (D738).
+            val name = if pc.lo == 0 || sl.name == "" then sl.name else s"${sl.name}.${pc.lo}"
+
+            if pc.fate == FaValue
+                pidx[usize(q)] = u32(types.len())
+                types.push(pc.ty)
+                names.push(name)
+                poison.push(u32(g.constant(m.poison(pc.ty), pc.ty)))
+            elif pc.fate == FaMemory
+                val align = align_at(sl.align, pc.lo)
+
+                palign[usize(q)] = align
+                pslot[usize(q)] = u32(g.slot(name, pc.hi - pc.lo, align))
 
     val count = types.len()
-
-    if count == 0 then return None
 
     g.effects = f.effects
     g.file = f.file
@@ -534,12 +720,6 @@ promote_func(pm: &Manager, k: usize) -> Option[&Function]
 
     val flow = pm.flow(k)
     val dom = pm.dom(k)
-    val of = addresses(f)
-    var pof: Buf[u32] = buf_filled(f.values.len(), NONE)
-
-    for v in 0..<of.len()
-        if of[v] != NONE then pof[v] = index[usize(of[v])]
-
     var reach: Buf[Buf[BlockId]] = buf()
 
     for _ in 0..<f.regions.len()
@@ -550,8 +730,8 @@ promote_func(pm: &Manager, k: usize) -> Option[&Function]
 
         if node.seg == 0 then reach[f.block_at(node.block).region.ix()].push(node.block)
 
-    var p = Promoter(m, f, g, flow, dom, place(f, flow, dom, pof, count), reach, buf_filled(f.values.len(), NONE),
-        buf_filled(f.blocks.len(), NONE), buf_filled(f.regions.len(), NONE), pof, kept, types, names, poison, count,
+    var p = Promoter(m, f, g, flow, dom, place(f, flow, dom, sp, pidx, count), reach, buf_filled(f.values.len(), NONE),
+        buf_filled(f.blocks.len(), NONE), buf_filled(f.regions.len(), NONE), sp, pidx, pslot, palign, kept, types, names, poison, count,
         buf_filled(flow.len() * count, NONE), buf_filled(count, NONE), 0, g.entry(), false)
 
     p.region(f.body(), g.body())

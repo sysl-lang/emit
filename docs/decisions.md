@@ -6459,3 +6459,260 @@ in normal memory, as plain loads do.
 **Why:** an AArch64 load or store of normal memory takes any alignment at no cost inside a cache
 line; the accesses that need alignment (exclusive and atomic ones) are already required to state it.
 **Revisit when:** a target that faults on misalignment, or vectorisation, wants it.
+
+## D701. A proof that finishes only on an idle machine is not recorded
+*2026-12-13 · `optimizer.md` § What is proved; `opt/rules.sysl` `solved_to_32` · Decided (Claude, 2026-12-13, D701)*
+
+**Question:** `div.u.poison x, (shl.mod 1, y) => shr.u.mod x, y` was recorded as proved at 64 bits
+(D699). z3 settled it inside its 60-second limit while the machine was idle, then answered
+"unknown" in two later workspace gates while other jobs were running, once on unchanged dev. Is the
+64-bit record kept?
+**Decision:** no. The rule joins the other division rules that are proved to 32 bits, and it fires at
+1, 8, 16 and 32 bits. A recorded width has to be one the solver proves on whatever machine runs
+the gate.
+**Alternatives:** *raise the time limit* — that moves the line without removing it, and every gate
+pays the wait. *Keep it at 64 and retry on "unknown"* — the tier would then depend on the machine's
+load. *A hand proof or lemmas for z3* — worth doing, and also for the seven division rules already at
+32, as one piece of work rather than a special case.
+**Why:** a proof tier whose verdict depends on the machine's load gives no guarantee, and its
+failures would be blamed on whatever branch happened to be gating. What is lost is a 64-bit
+`x / (1 << y)` with `y` unknown, which is rare in C.
+**Revisit when:** the division rules get lemmas or a bit-width-generic proof, which would bring all
+eight to 64 bits together.
+
+## D730. Scalar replacement cuts a slot into pieces: joined overlapping accesses, cut by copies and fills
+*2026-12-13 · `optimizer.md` § (a) · Decided (Claude, 2026-12-13, D730)*
+
+**Question:** how does `promote` divide a slot into the ranges it makes values of, and what happens
+where the ranges of its accesses partly overlap?
+**Decision:** the ranges of a slot's loads and stores are joined wherever two overlap; each joined
+range is a **piece**. A `copy` or `fill` cuts the slot at its two ends, and what it covers outside
+every joined range is a piece of its own, cut there. A `copy` between two split slots carries each
+side's ranges and cuts to the other until neither gains one, so the pieces agree across it. A piece
+whose accesses overlap at different offsets or types is judged as one by the type rules (D731); if
+they do not all convert exactly, **that piece alone** stays in memory, as a slot of its own, and the
+rest of the slot still splits.
+**Alternatives:** *LLVM's SROA* — slices, partitions over "splittable" intervals, and pre-splitting
+of loads and stores that straddle partitions; it is one of LLVM's largest and most patched passes.
+*Keep the whole slot whenever two ranges partly overlap* — the earlier spec text; one union member
+read at another offset would keep every other field of the struct in memory.
+**Why:** joining overlaps is one sort and sweep, and each piece is then decided on its own, so a
+failure is local. The C shapes cmit emits never need one access split across pieces: fields, arrays
+by constant index, unions, bit-field storage units (loaded and stored whole), struct assignment and
+`memset`-style initialisers all fall on piece boundaries or inside one piece.
+**Revisit when:** a front end emits accesses that straddle fields (a vectorised copy), which would
+want pre-splitting.
+
+## D731. A piece's type, and the conversions that keep an access exact
+*2026-12-13 · `optimizer.md` § (a) · Decided (Claude, 2026-12-13, D731)*
+
+**Question:** what type do a piece's values have, and when may a load or store of another type read
+or write it as a value?
+**Decision:** the type is the widest store's, an integer among several as wide (else the first);
+with no store, the type a copy brings from a piece a store typed; with neither, the widest load's,
+chosen the same way. A load converts when it is the same type, an integer and a float of one width
+(`bitcast`), or any integer read inside an integer at any offset (`shr.u` by eight times the offset,
+then `trunc` or `ext.u`). A store converts when it writes the whole piece as the same type, an
+integer or float of one width (`bitcast`), or a narrower integer of the same store size (`ext.u`,
+since memory holds the bits above as zero, D90). A pointer is read only as a pointer (D94). Anything
+else keeps the piece in memory.
+**Alternatives:** *Integer widening* — LLVM merges partial stores into a wide integer with masks;
+in EMIT a mask-merge needs a `freeze` of the old value to keep per-byte poison right, and the shapes
+it serves are rare in locals. *Leave every disagreement in memory* — the earlier spec text, which
+kept every union read through another member.
+**Why:** each conversion is exactly what memory would have done, so promotion is a refinement of
+the program and the interpreter's answers do not change (D191). An integer is preferred as the type
+because every other type of its width converts to it and every narrower read is cut from it.
+**Spec change:** § (a) said a different-type read stays in memory "unless both are integers and the
+read is a truncation or an exact reinterpretation"; it now names the offset read, the float
+reinterpretation and the store conversions.
+
+## D732. A piece is a value, stays in memory, is dead or is poison
+*2026-12-13 · `optimizer.md` § (a) · Decided (Claude, 2026-12-13, D732)*
+
+**Question:** what becomes of a piece that cannot be a value, one nothing reads, and one nothing
+writes?
+**Decision:** a piece nothing reads is **dead** and its writes go; one nothing writes is **poison**,
+each read of it poison of the type read and a copy out of it writing nothing. A copy carries
+written-ness forwards and read-ness backwards, so a copy of an unwritten piece leaves the piece it
+lands in unwritten too. Every other piece is a value or stays in memory as a slot of its own, the
+size of the piece. A slot whose every piece would stay in memory stays whole, as it was.
+**Alternatives:** *Keep the whole original slot for any piece left in memory* — simpler addressing,
+but the frame keeps every promoted byte and the alias analysis sees one partition where it could see
+several (D460).
+**Why:** dead stores into a struct and the copies of unwritten padding go for free; writing nothing
+where poison would be written is a refinement; a piece's own slot shrinks the frame and gives the
+alias analysis a partition of its own.
+
+## D733. A `copy` touching a split slot is moved part by part, exactly
+*2026-12-13 · `optimizer.md` § (a), `ir.md` § Poison and freeze · Decided (Claude, 2026-12-13, D733)*
+
+**Question:** what does a `copy` into, out of or between split slots become, and when may its bytes
+be moved as typed values?
+**Decision:** the copy is cut wherever either side's pieces are cut. A part between two values is a
+move, converted as a store would be; from memory into a value, a load at the value's type; from a
+value into memory, a store; between memory and memory (a piece kept in memory, or a pointer into no
+split slot), a `copy` of that part, of the same kind. Everything is read before anything is written.
+Memory copied into a value is read there only when every read of the piece is that same type and
+nothing copies the piece on; otherwise the piece stays in memory. Bytes no access gives a type stay
+a `copy`. A copy from a slot to itself keeps the slot.
+**Alternatives:** *Move every part as an integer of its size* — reads a pointer among the bytes as an
+integer (an exposure, and a provenance lost, D94) and makes one poison byte poison the whole part.
+*Never split a copy touching memory* — keeps every struct parameter copied to a local in memory.
+**Why:** a part is moved only at a type some access of the program already reads it at, so nothing
+new is exposed and no poison spreads; a pointer field moves as a `ptr` load or store, which exposes
+nothing. A struct parameter copied to a local and a local returned through `sret` become loads and
+stores of their fields.
+**Spec change:** § (a) said a copy splits "only when no part holds a pointer read as an integer";
+it now says how each part is moved, which never reads a pointer as an integer.
+
+## D734. A `fill` of a whole piece with a constant byte is that piece's constant
+*2026-12-13 · `optimizer.md` § (a) · Decided (Claude, 2026-12-13, D734)*
+
+**Question:** which fills become constants of the pieces they cover?
+**Decision:** a fill of a constant byte over a whole piece: zero is every integer's, float's and
+pointer's zero (`null`); another byte is an integer's whose bits fill its bytes, or a float's,
+every byte that byte. A byte that is not a constant, a fill of part of a piece, a non-zero byte over
+a pointer or an integer whose bits do not fill its bytes, and any vector piece stay in memory.
+**Alternatives:** *Mask-merge a partial fill* — the poison problem of D731's widening.
+**Why:** each constant is exactly the memory the fill leaves. An `i13` filled with `0xff` holds ones
+in bits a `store` of it would write as zero, so its value cannot stand for the memory; a vector has
+no constant form in the IR (D12).
+
+## D735. What keeps a slot whole
+*2026-12-13 · `optimizer.md` § (a) · Decided (Claude, 2026-12-13, D735)*
+
+**Question:** which uses of a slot keep it in memory as it was?
+**Decision:** any use of its address, or of a `ptr.add` of it, but a `load`'s or `store`'s address,
+a `copy`'s or `fill`'s pointer, or the base of a `ptr.add` by a constant; a volatile access; any
+atomic; a variable offset, a variable copy or fill length; an offset outside the slot or an access
+past its end; a copy from the slot to itself; and more than 1024 ranges and cuts in one slot while
+copies carry them across.
+**Alternatives:** *No limit* — two slots copied into each other at an offset of one would gain a range
+a byte each round.
+**Why:** each is a use whose bytes the pass cannot follow, or one the IR forbids splitting
+(`load.volatile`, atomics); the limit bounds the carrying at the product of the ranges, and no C
+local comes near it.
+
+## D736. A piece kept in memory is aligned as its offset allows
+*2026-12-13 · `optimizer.md` § (a) · Decided (Claude, 2026-12-13, D736)*
+
+**Question:** what alignment does a piece's own slot take, and what may an access through it state?
+**Decision:** the slot's alignment is the original slot's, or the lowest set bit of the piece's
+offset where that is smaller; each access through it states the smaller of its own alignment and
+the piece slot's.
+**Why:** an access the original program stated as aligned to `A` at offset `o` of a slot aligned to
+`S` has `min(A, S)` dividing `o`; through a slot aligned to `min(S, lowbit(lo))`, at `o − lo`, the
+smaller of `A` and that alignment still holds. Stating less than the original is always allowed.
+
+## D737. An index that is not a constant keeps the slot
+*2026-12-13 · `optimizer.md` § (a) · Decided (Claude, 2026-12-13, D737)*
+
+**Question:** should an array local indexed by a variable be split?
+**Decision:** no; the whole slot stays in memory.
+**Alternatives:** *A chain of `select`s over the elements* — more instructions than the load it
+replaces once there are more than two. *A vector register indexed dynamically* — AArch64 has no
+indexed lane read without going through memory.
+**Why:** the memory access is the cheapest form on the targets EMIT has.
+**Revisit when:** vectorisation (§ (f)) wants small arrays in vector registers.
+
+## D738. A piece's name is its slot's, with its offset after a dot
+*2026-12-13 · `optimizer.md` § (a) · Decided (Claude, 2026-12-13, D738)*
+
+**Question:** what are the values and slots a split slot becomes called?
+**Decision:** the piece at the slot's start keeps the slot's name; another is `name.<offset>` (`%s.4`,
+`$s.8`), for its parameters and results and for its slot if it stays in memory.
+**Why:** a reader finds the field by its offset, as LLVM's `.sroa.` names do without saying which;
+the printer's numbering of a clash (`%s.1`) is for people only, as every name is.
+
+## D750. A settled branch keeps one side, found by a session and dropped by the next round
+*2026-12-13 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-13, D750);
+corrects the spec's "during the build" claim*
+
+**Question:** the spec said a branch whose condition has become a constant drops its dead arm
+during the build, since the walk visits the condition first. It was not built. Where does it
+happen, and for which forms?
+**Decision:** after a session has extracted, every reached `if`, `br.if` and `switch` whose
+condition it writes as an integer constant — through a constant, a rule, a fact at the branch's
+position (D697), an `assume` (D696) or the loop phase — is **settled** to the side it takes. If any
+was, the session is built again over the flow graph without the edges to the sides not taken
+(`arms.sysl`), and that session writes a settled `if` as its live arm in line (one block spliced
+where the `if` stood; several become blocks of the region around it, with a new block after them
+that their `yield`s branch to), a settled `br.if` or `switch` as a `br`, and an `if` with no `else`
+settled to 0 as nothing. A `switch` matches its selector against each case on every word, so wide
+selectors work; no case is the default.
+**Alternatives:** *drop the arm in the walk, as the spec said* — the walk does see the condition
+first, but the dominator tree, loop forest, memory versions and the reach of each truth are all
+computed over the whole flow graph before it; dropping mid-walk leaves each of them describing
+paths that no longer exist (a join with one live predecessor would still be dominated by the
+branch, so the live arm's facts and memory would not reach it), and a condition the loop phase
+settles is found only after the walk. *A `simplify-cfg` skeleton pass after the session* — it
+would drop the arm, but nothing the dead arm kept from the graph (a store blocking a load after
+the join, a guard keeping a load in its loop) would be recovered until another session ran, which
+is the round this decision runs anyway. *Write the dead arm as `unreachable`* — keeps the `if` and
+its cost for nothing.
+**Out of scope:** a `loop` whose continue test is 0 on the first trip (it needs peeling, a
+transformation that copies a body, `unroll`'s class); a `select` on a constant, which the rules
+already fold.
+**Why:** a later round sees exactly the paths left, so every analysis is right without a special
+case, and the cost is paid only by a function that has a settled branch.
+
+## D751. At most four rounds, each only when the one before settled something new
+*2026-12-13 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-13, D751)*
+
+**Question:** settling a branch can make another constant (a branch on a settled `if`'s result,
+D753). How many rounds?
+**Decision:** `Budget.rounds`, 4 at both levels, counting the first session; a round runs only when
+the session before settled a branch the rounds before had not. The settled sides are carried into
+each round, so a later round never un-settles one, whatever its own budget reaches.
+**Alternatives:** *to a fixed point* — unbounded on a long chain. *One extra round* — misses the
+chained case, which an inlined helper returning a flag makes common.
+**Why:** each round costs a whole session, and chains longer than three are rare; the budget is
+counted like the session's own (D270).
+
+## D752. The live arm of a settled `if` is part of the region around it
+*2026-12-13 · `optimizer.md` § Extraction and elaboration · Decided (Claude, 2026-12-13, D752)*
+
+**Question:** placement and pinned redundancy read "a region's values are not seen after it". The
+live arm is written in line; is it still a region?
+**Decision:** no: the session reads the flow node of the live arm as in the region around the
+`if`, so a node may be placed in the arm for uses after it, and a load after the arm takes the
+value of the same load inside it.
+**Why:** that is where the arm's operations are written; holding it apart would place nodes
+higher than needed and miss the redundancy.
+
+## D753. A settled `if`'s results are its live arm's one `yield`'s operands
+*2026-12-13 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-13, D753)*
+
+**Question:** what do the results of a settled `if` become?
+**Decision:** where a path reaches one `yield` of the live arm, the build reads the `if`'s results
+as that `yield`'s operands, read where it stands, so a use of them folds through (a branch on one
+is settled by the next round). Where several are reached, the results are parameters of the block
+after the arm, and each `yield` passes its operands to it.
+**Why:** one `yield` reached alone means everything after the `if` is reached through it, so the
+operands are the results at every use; the block parameter is the join when there are several.
+
+## D754. A branch on poison is left as it is
+*2026-12-13 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-13, D754)*
+
+**Question:** a branch whose condition is poison is undefined behaviour. Settle it?
+**Decision:** no: neither side is settled and the branch is written as it was.
+**Alternatives:** *write `unreachable`* (LLVM folds a branch on poison or undef to it) — right by
+the semantics, but a front end that produces such a branch almost always has a bug, and keeping
+the branch keeps the program's shape for the person reading the IR. *Pick a side* — as sound, and
+as uninformative.
+**Revisit when:** UB-driven pruning is wanted as a policy for every operation at once.
+
+## D755. What a settled branch makes unreachable goes with it, and its truths with it
+*2026-12-13 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-13, D755)*
+
+**Question:** what happens to code only the dead side reached, and to facts scoped to it?
+**Decision:** removed in the same step: in the next round no path reaches it, so it never enters
+the graph and no block of it is written; an operation after a region nothing falls out of ends with
+`unreachable`, as already. The dead side's truths are never made, and the readers of the flow graph
+count only reached predecessors: a branch makes its condition known on a side whose one reached
+predecessor is the branch (an edge cut away may leave a side with one predecessor that is not the
+branch, which must not be read as "0 after an `if` with no `else`"); a join's memory walk does not
+count what an unreached node writes; and the loop phase reads no exit through a settled `if`.
+**Why:** each of those read the flow graph as if every edge in it were taken; with cut edges that
+was no longer true, and the first would have made a condition known to be what it is not.
