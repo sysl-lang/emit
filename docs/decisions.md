@@ -7895,3 +7895,197 @@ from 64, so step 6 must map a class's register number to its field (`v3` is 67 h
 encoding); D857's "the number is what the field holds" becomes a per-class offset then.
 **Why:** `verify_target(a64_description())` checks every operand class and every fixed register against
 it now.
+
+## D930. A form's semantics is a straight-line program of IR operations over bit-vectors
+*2026-12-16 · `backends.md` § The semantic vocabulary · refines D152*
+
+**Question:** what shape does a form's `sem` take, so that one statement of an instruction serves the
+interpreter now and the selection check (step 5), the simulator and an SMT encoding later?
+**Decision:** a `Sem` is a list of **steps** in SSA order (`backend/sem.sysl`). Each value step names
+its operation, the earlier steps it reads and its width in bits, 1 to 128; an effect step has width 0.
+The operations are the IR's own (`Arith`, `DivKind`, `Bitwise`, `ShiftKind`, `Count`, `Cc`, `FBin`,
+`FPred` are reused, not copied), plus `const`, `r` (an operand), `state`, `unspec`, `select`,
+`zext`/`sext`/`trunc`, `extract`/`concat`, `load`/`store` (atomic or not), `frame` and `sym` addresses,
+one `float` step for every floating-point operation, `raised`, and the effects `set`, `set_state`,
+`require`, `branch`, `branch_if`, `trap` and `model`. A builder (`s.add(a, b)`) returns a handle with the
+step's index and width, so a description reads as expressions and the width rules are applied as it is
+written. A step is printed one a line: `%4:32 = add %0, %1`.
+**Alternatives:** expression trees (LLVM's DAG patterns, GCC's RTL): a shared subterm is repeated or
+needs a `let`, and evaluating one recurses. An effect list over a typed expression language, as this
+page first sketched (`flag`, `let x = e`): two grammars where one suffices. Sail or ASL: see D939.
+SMT-LIB terms: right for the solver, wrong for the interpreter, and derivable from steps.
+**Why:** a step list is evaluated by one loop with no recursion and no allocation (`eval_sem`), its
+sharing is explicit, every width is on the step so the checks never infer one, and the same list is
+what an SMT encoder walks term by term (D153). Reusing the IR's enums makes "the instruction does what
+the IR operation does" literally the same name.
+
+## D931. The machine model keeps what the convention and the frame own: fourteen forms say why
+*2026-12-16 · `backends.md` § Semantics · refines D152*
+
+**Question:** which forms have no semantics of their own, and how is that stated?
+**Decision:** a form whose meaning is the shared machine model's is described by one step,
+`model(reason)`: A64's `arg`, `ret`, `call`, `sub.sp`, `add.sp`, the register saves and restores, `set
+fp`, the stack probe, `sp` from `fp`, `alloca`, the `sp` save and restore, and `tlv`. The interpreter runs
+those through the match over `MOp` that remains for them (`body` in `run.sysl`); every other form runs by
+its semantics. `model` must be the only step and must give a reason. Everything else has semantics,
+including the system registers (`mrs`/`msr` read and write the `fpcr`/`fpsr` state) and `dmb` (an empty
+semantics: one thread has nothing to order), which the page had expected to be `opaque`.
+**Alternatives:** semantics for calls and the frame in the vocabulary (`call`, `ret`, `sp`): they read
+the convention, the frame layout and the probe floor, which are the model's, so the vocabulary would
+grow a second machine model. An `opaque` form left to nothing: then the interpreter could not run it.
+**Why:** what a call or a frame instruction does is defined by the convention and the frame pass, which
+the model already applies (D124, D128); naming it the model's, with the reason, keeps the check honest
+about what it covers.
+
+## D932. Machine state is named, with a width; a class says its value's width
+*2026-12-16 · `backends.md` § The semantic vocabulary · spec change*
+
+**Question:** the page had `flag(name)`, one bit each. What about A64's `nzcv`, `FPCR` and `FPSR`?
+**Decision:** a target declares its **states** in its description (`TargetDesc.states`, a name and a
+width): A64 has `nzcv` (4 bits), `fpcr` and `fpsr` (64). `state(name, w)` reads one and
+`set_state(name, v)` writes it, whole. A register class states its value's width (`ClassDesc.bits`:
+A64's `gpr32` and `fpr32` 32, `gpr64` and `fpr64` 64), which `r` and `set` must use. A single flag is a
+1-bit state, so `flag(name)` is gone from the vocabulary.
+**Alternatives:** 1-bit flags only, with `nzcv` as four of them: A64's `fccmp` and `ccmp` move an
+immediate's four bits into the flags at once, and `FPCR` is a field-structured register; four steps
+where one says it. Per-bit names over a register (`fpcr.rmode`): `extract` already reads a field.
+**Why:** the effects (D903) already name state by string; the semantics names the same strings, so the
+check that the two agree is a comparison of names (D937).
+
+## D933. Semantics is written once per form and bound to each instruction
+*2026-12-16 · `backends.md` § Semantics*
+
+**Question:** a form's semantics names its operands; an instruction has values, numbers and indices.
+Who connects them, and when?
+**Decision:** `bind_sem(sem, desc, op, states)` rewrites a description's steps for one instance: a read
+of a value operand becomes `arg k`, its place among the values the form reads; a read of an immediate,
+predicate or attribute becomes a constant of the read's width; a `set` becomes `put k`, its place among
+the values written; a label becomes `go k`, its successor; a state its index; a symbol `global #n` or
+`func #n`; a slot `slot #n`. The interpreter binds each instruction the first time it runs and keeps the
+result, by function and instruction.
+**Alternatives:** semantics as a function of the instance (`semantics(op)` evaluated each step): the
+names would be resolved again on every step, and the description's text form would not exist for the
+checks. A closure per form: opaque to the checks and to an SMT encoder.
+**Why:** the description stays data, checked once (D937); an instance costs one rewrite.
+
+## D934. The machine a semantics acts on is the target's `SemHost`
+*2026-12-16 · `backends.md` § Semantics · refines D128*
+
+**Question:** what does `eval_sem` need from the machine, and what stays target code?
+**Decision:** a trait of ten methods: an instance's values and results, a state by index, a load and a
+store (each answering why it faults, in the target's own words), a frame object's and a symbol's
+address, one floating-point operation, and what a failed `require` of a kind means. A64's `SemCtx` in
+`run.sysl` implements it over the memory, globals and frame areas the match's machine uses, with `fp.sysl`
+for the arithmetic.
+**Alternatives:** the evaluator owning memory and the frame: it would repeat D128's model, which the
+match still uses for the fourteen model forms (D931).
+**Why:** one machine model, shared by both steps; the evaluator is the target-independent half.
+
+## D935. The interpreter's step is derived, and runs beside the match until a per-form test retires it
+*2026-12-16 · `backends.md` § Migrating the A64 member, step 4 · follows D128*
+
+**Decision:** every non-model instruction can run by its bound semantics (`sem_step`). Every D128 run
+now runs twice — by the match over `MOp` (`by_match`) and by the semantics — and `run_with` requires the
+same end, the same `FPCR` and `FPSR` and every byte of memory the same; all 575 a64 tests pass that way.
+The match is retired only after a per-form property test has run each of the 967 forms' legal instances
+through both on boundary values of every width and float kind, every flag setting and every rounding
+mode: the suite's programs reach only some forms at some values, and once the match is gone nothing is
+left to compare with. Both steps are kept out of `body`, whose frame each call of the program nests on
+the host's stack: the deepest-recursion test runs 6144 levels, and one more spill slot in `body`
+overflowed it. The a64 suite took 80.6 s summed (38.6 s wall) with the match alone and 175.5 s (62 s)
+with both.
+**Alternatives:** retiring the match on the suite's equivalence alone, as step 4 first said: a form no
+test program selects would have been retired unchecked.
+**Why:** the equivalence on the existing suite is the migration's gate (step 4); the property test
+reaches the forms and edges no program in the suite reaches.
+
+## D936. The evaluator is total; a description selects the architecture's value where the IR's is undefined
+*2026-12-16 · `backends.md` § The semantic vocabulary · refines D152*
+
+**Question:** the vocabulary is the IR's operations, but a machine has no poison: what do a division by
+zero, a signed `MIN / −1`, a shift by the width or more, and `unspec` evaluate to?
+**Decision:** in the vocabulary a division by zero answers 0 and `MIN / −1` the wrapped quotient (its
+remainder 0); a shift's amount is taken modulo the width (the IR's `mod` shifts); `unspec` is any value,
+and the interpreter picks 0. A description that means a value at those edges says so: A64's `sdiv`
+selects 0 for a zero divisor and `MIN` for `MIN / −1` itself, so it reads right whatever the
+vocabulary's defaults are.
+**Alternatives:** poison in machine semantics: a machine has none, and the selection check needs the
+machine side total to compare as refinement. Trapping in the evaluator: then the interpreter would trap
+where the hardware does not.
+**Why:** every step answers a value, so `eval_sem` has no failure but a memory fault; the checks treat
+`unspec` as any value (D153), so picking 0 in the interpreter decides nothing they rely on.
+
+## D937. The checks on semantics, and when a description owes them
+*2026-12-16 · `backends.md` § Checks on the description itself · refines D858, D903*
+
+**Decision:** `verify_target` refuses, each with its message: a step reading a step not before it or one
+with no value; an effect with a width or a value outside 1 to 128 bits; operands of two widths, or a
+result not their width; a condition not 1 bit; a widening that does not widen or a narrowing that does
+not narrow; an `extract` past its value; a `concat` not the sum; an address or offset not 64 bits; memory
+not in whole bytes; `bswap` not in whole bytes; a `frame` or `sym` naming what is not a frame object or a
+symbol; a float step with the wrong number of operands, of two widths, rounding without a mode or naming
+one where nothing rounds, a mode not 2 bits, or answering the wrong width; `raised` of a non-float step;
+a read of what is not an operand, of a list, label, symbol or frame object, of a value the form only
+writes, or at a width its class does not have; a write of what the form does not write, or at the wrong
+width; an undeclared state or one at the wrong width; a branch to what is not a label; a bound step in a
+description; a value never written or written twice; a label never branched to; state read or written
+that the effects do not say, and effects the semantics does not do; a `model` beside other steps or with
+no reason. A form's semantics is checked only when the form has no other defect, so one mistake is one
+line. Once any form of a target has semantics, a form without any is a defect (`has no semantics`): a
+target owes semantics everywhere or nowhere, so a target can be brought up without it.
+**Alternatives:** checking semantics beside the other defects: a misnamed operand would be reported
+twice. Requiring semantics of every target from the start: the toy and a new target's first steps would
+carry filler.
+**Why:** the description is checked when the compiler is tested (D154); these are what makes a bound
+step safe to evaluate without checks of its own.
+
+## D938. Floating point: the IR's operations, the target's arithmetic, the mode and the flags as state
+*2026-12-16 · `backends.md` § The semantic vocabulary · keeps D540–D559*
+
+**Question:** how does semantics state rounding, NaNs and the status flags, without losing what D540–D559
+built?
+**Decision:** a `float` step names the IR's operation (`fadd` … `fmaxnum`, `fsqrt`, `fma`, `fcvt`,
+`itof`, `ftoi.sat`, `fcmp.<pred>` quiet or signalling, D543) and hands its operands to the host, which
+computes it with the target's NaN rules (`fp.sysl`, D1, D2). A step that rounds names its mode as an
+operand — A64 reads `FPCR` bits 22–23 (`extract(state fpcr, 22, 2)`) — and the checks require it exactly
+where the operation rounds. The flags a step raises are read by `raised(step)` and A64 ORs them into
+`fpsr` (`set_state`), which the form's effects declare (it reads `FPCR` and reads and sets `FPSR`, D548).
+`fcmp` sets `nzcv` from four predicates (`olt`, `oeq`, `uge`, `uno` are N, Z, C, V). `fneg` and `fabs` are
+bit operations, as the hardware's are, and raise nothing. The evaluator keeps a step's flags apart from
+its value, so a value read later is only its bits.
+**Alternatives:** a rounding mode fixed per form (LLVM's constrained intrinsics carry it on the call):
+A64's dynamic mode is machine state, as D542 made it. Flags implicit in every float step: the effects
+would not say them and the check of D937 could not compare.
+**Why:** the D540–D559 interpreter results are what the equivalence held to (D935); the mode and the
+flags are explicit data, so the selection check sees the environment as the IR's `fpenv` effect does.
+
+## D939. Why the vocabulary is far smaller than Sail or ASL
+*2026-12-16 · `backends.md` § The semantic vocabulary*
+
+**Decision:** about forty step kinds, with no loops, no functions, no types beyond a width, no
+exceptions but a fault from memory and `require`, and no decode or encode — the description's encoding
+does that. Sail and ASL describe a whole architecture, its privilege levels and its decoder; a code
+generator needs what one selected instruction does to its operands, its state and memory.
+**Alternatives:** importing ARM's ASL for A64: every target would need such a source, and its loops and
+exceptions make it a program to run, not terms to compare with the IR's.
+**Why:** a vocabulary that is the IR's own plus a dozen primitives makes the selection check a
+comparison of like with like, and keeps a target's description short (A64's 967 forms are 430 lines).
+
+## D940. The interpreter's addresses wrap as the machine's do
+*2026-12-16 · `backends.md` § Semantics · fixes D128's model*
+
+**Decision:** a register base plus an offset or a shifted index wraps modulo 2⁶⁴, and the memory check
+cannot overflow: `[x, #-1]` with `x` 0 is the address `0xffffffffffffffff`, refused as outside memory.
+**Why:** the match added in `u64` and trapped (a debug-build overflow) where the machine wraps, which
+the semantics' `add` does not; a step that faults where the other wraps is a disagreement D935 refuses.
+
+## D941. `require` states a condition the machine checks, and the host says what failing it means
+*2026-12-16 · `backends.md` § The semantic vocabulary*
+
+**Decision:** `require(c, kind)` holds where `c` is 1; where it is 0 the host answers what that means
+for `kind`, or nothing. A64's frame forms through `sp` require it 16-byte aligned (`sp_align`), which
+the host checks only in final code, as the match did.
+**Alternatives:** a trap: the machine faults, it does not run a `brk`. The check in the host's frame
+code: then it would not be in the description.
+**Why:** an alignment fault is the architecture's, so it belongs to the form; whether the run models
+it is the machine's.
