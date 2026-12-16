@@ -7079,6 +7079,91 @@ or `#import`) and marks it as `#pragma once` marks it, so it is never read again
 uses it.
 **Why:** clang's meaning in C, and the one Apple's headers are written to.
 
+## D790. A piece one copy writes from memory nothing writes before its reads is forwarded
+*2026-12-16 · `optimizer.md` § (a) · Decided (Claude, 2026-12-16, D790)*
+
+**Question:** `v = make(3); use(v)` lowers to a copy from the `sret` temporary into `v` and a copy
+from `v` into the `byval` argument; `v` is never written another way, yet stays in memory. When may
+a piece be read from the memory it was copied from instead?
+**Decision:** a piece that would otherwise stay in memory is **forwarded** (a fifth fate) when exactly
+one write reaches it, that write is a `copy` covering it whole, its source is memory no split piece
+holds or another forwarded piece, and every read of it (a load, a copy out, a part of a load across
+pieces) comes after the copy in the copy's own block, or in the entry block of an `if` or `block`
+nested there, with nothing between that may write the source's bytes. "May write" is: a store,
+copy or fill not shown apart from the source (D793); any other operation that writes or
+synchronises, a call included unless its effects say it writes nothing; a nested region holding
+either. Accesses to split pieces never write the source, since a split slot's address goes nowhere.
+Each read becomes the same read of the source, at the root copy's alignment; the copy in goes. A
+chain `a → b → c` forwards to `a`.
+**Alternatives:** *A dominance-and-memory-SSA walk across blocks* (LLVM's MemCpyOpt with MemorySSA) —
+finds more, at a cost the pass does not otherwise pay, and the cases it adds (a read in a later
+block, or in a loop) are where a write between is hardest to rule out. *Forward only whole slots* —
+misses a struct of which one field is stored and the rest copied.
+**Why:** the reads stay in one straight run of code from the copy, so "nothing writes between" is a
+walk of the operations in order, with no join to reason about; the entry block of a nested `if` or
+`block` runs only after everything before it, so it is the same run. Every rewritten read sees the
+bytes the copy would have put there, so the rewrite is exact, poison and provenance included.
+
+## D791. A range a store writes in part is cut into pieces, not mask-merged
+*2026-12-16 · `optimizer.md` § (a) · Decided (Claude, 2026-12-16, D791)*
+
+**Question:** a byte stored into an `i32` and the `i32` read back kept the slot (D731 left widening
+out). Reconstruct, or refuse?
+**Decision:** reconstruct, by **loosening**: a joined range that a store writes in part, or that a
+copy or fill cuts inside, whose every load and store is a scalar of its own width (an integer, or a
+float as wide as its store size), is cut at the ends of every access, and each run of bytes between
+cuts is a piece. A store across pieces is split into integer parts (`bitcast` a float first, `ext.u`
+to its store size, `shr.u` and `trunc` for each part); a load across pieces is the parts put back
+together (`ext.u`, `shl`, `or`, then `trunc` or `bitcast`), and any part that is poison makes the load
+poison. A loosened range carries its cuts across a copy between two split slots, to a fixpoint. A
+pointer or vector access keeps the range as before.
+**Alternatives:** *Mask-merge into the wide value* (LLVM's SROA "integer widening": `and` out the
+bytes, `or` in the new ones) — needs a `freeze` of the old value, since a byte never written is
+poison and would poison the merged whole, and that `freeze` picks a value where memory had none: a
+later narrower read of the bytes that were written stays exact, but one of the unwritten bytes is
+now a fixed value, which is a refinement but loses information the e-graph can use. *Refuse* — the
+union idiom (`u.w = x; u.b[1] = y; return u.w`) and byte-patching are common in C.
+**Why:** a piece per byte run keeps per-byte poison exactly as memory does, needs no `freeze`, and
+reuses every conversion D731 already has; the assembly is only made where a load spans parts, and
+constant parts fold. The integer load of a poison byte is poison by the IR's rule, so making the
+whole load poison is exact, not a choice. **Supersedes** D731's widening alternative and D734's "a
+fill of part of a piece stays in memory" for the scalar case.
+
+## D792. Forwarding is part of scalar replacement, not a pass of its own
+*2026-12-16 · `optimizer.md` § (a) · Decided (Claude, 2026-12-16, D792)*
+
+**Question:** LLVM splits this work between SROA (pieces) and MemCpyOpt (copy forwarding and the
+call-slot optimisation), each with its own walk and its own aliasing questions. Where does EMIT do it?
+**Decision:** in the same pass: forwarding is one more fate a piece can have, decided after the
+others, from the same accesses, pieces and copy segments. The call-slot optimisation (a callee
+writing its `sret` straight into the copy's destination) is not done; the temporary and the `byval`
+argument a call needs stay, and the local between them goes.
+**Alternatives:** *A separate memcpy pass* — re-finds every copy and every access of the slots
+scalar replacement already classified, and runs in an order that has to be tuned (LLVM runs
+MemCpyOpt both before and after SROA for this reason).
+**Why:** a piece's accesses are already listed, cut and typed when its fate is chosen; forwarding is
+a question about exactly those accesses. One pass means one place where a slot's fate is decided,
+and no ordering between two passes that each undo what the other needs. The call-slot rewrite needs
+to know the callee neither reads the destination nor lets it escape before the return, which is the
+interprocedural effect summary's to answer, not this pass's.
+
+## D793. When two byte ranges are shown apart
+*2026-12-16 · `optimizer.md` § (a) · Decided (Claude, 2026-12-16, D793)*
+
+**Question:** forwarding asks whether a write may touch the source, and a copy out of a forwarded
+piece whether it may overlap the source. What is shown?
+**Decision:** each address is read as a base plus a constant (through `ptr.add` by constants). Two
+ranges are the **same** when base and offset agree; **apart** when the bases agree and the ranges do
+not meet, when the bases are two different slots, or when one is a slot and the other a parameter of
+the function's entry block (a slot is fresh, so no pointer passed in can reach it). Anything else
+**may** overlap. A copy out landing on the same bytes is dropped; apart, it is a `copy`; may
+overlap, a `copy.overlap`, and then only when the copy out moves no more than one written part of
+the piece, since a copy split into parts reads each part when it writes it.
+**Alternatives:** *Ask the alias analysis* (D460) — it runs after this pass, on the promoted
+function, and its answers for the shapes here (a slot, a parameter, constant offsets) are these.
+**Why:** these three rules are exact and cheap, cover the C shapes (a local, a temporary, an
+argument), and never claim apart wrongly; `copy.overlap` is always correct where they say nothing.
+
 ## D810. An enum with a fixed underlying type is read in a header, as C23 has it
 *2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D810)*
 

@@ -543,7 +543,8 @@ inlining:
   since one typed read would otherwise stand for bytes whose poison and provenance are kept apart
   (**Decided (Claude, 2026-12-13, D733)**). A `fill` of a whole piece with a constant byte is that
   piece's constant: zero is every integer's, float's and pointer's; another byte an integer's
-  whose bits fill its bytes, or a float's (**Decided (Claude, 2026-12-13, D734)**).
+  whose bits fill its bytes, or a float's (**Decided (Claude, 2026-12-13, D734)**). A fill of part
+  of an integer loosens it (below), so the part filled becomes a whole piece of its own.
 - A piece nothing reads goes with its writes; a piece nothing writes is poison at every read, and a
   copy of it writes nothing (**Decided (Claude, 2026-12-13, D732)**). A piece kept in memory is
   aligned as its offset allows (**Decided (Claude, 2026-12-13, D736)**) and named by its offset
@@ -562,6 +563,25 @@ inlining:
   a float of one width (`bitcast`); a store converts by the same two, or as a narrower integer of the
   same store size zero-extended, as memory holds it (D731). A range ever holding a pointer that is
   read as an integer is not promoted: that load exposes (D94).
+- A joined range that a store writes in part, or that a copy or fill cuts inside, is **loosened**
+  when every load and store in it is a scalar of its own width (an integer, or a float filling its
+  store size): it is cut at the ends of every access, so each run of bytes between cuts is a piece
+  of its own. A store over several pieces is split into an integer part for each (`bitcast` first for
+  a float); a load over several is put back together (`ext.u`, `shl`, `or`, then `trunc` or
+  `bitcast`), and a part nothing wrote makes it poison, as an integer load of a poison byte is. A
+  copy between two split slots carries the cuts across, so a loosened range loosens its partner. A
+  pointer or a vector among the accesses keeps the range in memory, since their bytes cannot be
+  integers (D94) (**Decided (Claude, 2026-12-16, D791)**).
+- A piece that would stay in memory is **forwarded** when one `copy` writes it, whole, from memory
+  no split piece holds (or from a forwarded piece, so chains collapse), and every read of it comes
+  after that copy in the same block, or in the entry block of an `if` or `block` nested there,
+  with nothing between that may write the bytes copied from: each read becomes a read of the source
+  and the copy in goes. A copy out of it becomes a copy from the source: none at all when it lands on
+  the same bytes, a plain `copy` when the two are shown apart (the same base at offsets that do not
+  meet, two slots, or a slot and a parameter; **Decided (Claude, 2026-12-16, D793)**), else
+  `copy.overlap` (**Decided (Claude, 2026-12-16, D790)**). So a struct returned into a local that is passed on is
+  copied once, from the temporary into the argument, and the local is gone (**Decided (Claude,
+  2026-12-16, D792)**).
 
 Effect: this removes most of matmul's 25 instructions' loads and stores and is the largest single
 step; `-O0`-to-`-O1` gains from register promotion alone are commonly two to three times on loop
@@ -579,8 +599,10 @@ other use of the address, any operation the pass has no case for included, keeps
 memory. Splitting a slot into byte ranges, `copy`/`fill` of a range and the reinterpretations above
 are built on it (D730–D738, `opt/split.sysl`): at `-O1`, a C struct local, a struct parameter copied
 to a local, a struct returned through `sret`, a union read through another member and an array
-indexed by constants leave no slot. **Decided (Claude, 2026-12-11, D285):** the rewritten
-function holds only what a path reaches, and a function with nothing to promote is not rewritten.
+indexed by constants leave no slot. Loosening and forwarding (D790–D793) are in the same pass, so an
+integer with a byte stored into it, and a struct local only copied in and out, leave none either.
+**Decided (Claude, 2026-12-11, D285):** the rewritten function holds only what a path reaches, and a
+function with nothing to promote is not rewritten.
 
 **Measured (2026-12-11, the twelve kernels of `bench.md`, timed by hand: CPU time, median of five):**
 geometric mean against clang `-O2` 3.76× at `-O0` and **1.79×** at `-O1`, inside the 2.5× target;

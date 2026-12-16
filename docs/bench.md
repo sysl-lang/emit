@@ -28,7 +28,7 @@ runs the harness's own tests and one end-to-end run of tiny programs.
 
 ## The corpus
 
-Twelve small C programs. Each prints a checksum and takes an optional iteration count as `argv[1]`;
+Fifteen small C programs. Each prints a checksum and takes an optional iteration count as `argv[1]`;
 the defaults take roughly 80–300 ms at clang `-O0` on the machine below. The corpus avoids what cmit
 does not compile yet (floating point, VLAs, K&R definitions, variadic definitions).
 
@@ -43,9 +43,12 @@ does not compile yet (floating point, VLAs, K&R definitions, variadic definition
 | `matmul` | an integer triple loop over static 2-D arrays |
 | `queens` | backtracking over bit masks |
 | `sieve` | strided byte stores, a counting scan |
+| `smallarr` | local arrays indexed by constants; a byte stored into a word through a union |
 | `sort` | quicksort and insertion sort over an LCG array |
 | `strhash` | `sprintf`, `strlen`, byte-at-a-time hashes |
+| `swap` | struct locals of mixed fields copied whole, swapped through temporaries |
 | `trees` | struct and pointer chasing over a static 48 MiB node pool |
+| `vec3` | structs passed and returned by value through small functions |
 
 ## What it measures
 
