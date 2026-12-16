@@ -33,9 +33,9 @@ completeness. Anything wrong with a backend shows up in its own test run, not in
 
 ## The target description
 
-A target member holds one value of the shared type `TargetDesc[T]`, built by module-level `val`s and
-helper functions (all of which fold at sysl compile time, so derived tables such as the decode tree
-are computed when the compiler is built, as TableGen's generator is, without a second tool):
+A target member holds one value of the shared type `TargetDesc[T]`, built by ordinary sysl functions,
+so derived tables such as the decode tree come from the same data with no second tool, as TableGen's
+generator's do:
 
 | part | what it states | section |
 |---|---|---|
@@ -50,6 +50,12 @@ are computed when the compiler is built, as TableGen's generator is, without a s
 | `ccs` | the calling conventions | Calling conventions |
 | `fixups`, `formats` | fixup kinds, and their relocation in each object format | Assembler and objects |
 | `sched` | optional: latency, throughput, size and cost | Scheduling |
+
+**Decided (Claude, 2026-12-16, D900):** this page first said the description folds at sysl compile
+time. It cannot: a table of forms is heap data, and sysl evaluates such a module `val` while compiling
+and then again at startup, so folding would only add build time (A64's 967 descriptions as a module
+`val` doubled the cold build of its tests, 19 s to 37 s). A member builds its forms' descriptions once
+per thread, on first use, and a derived fact is an index into that table.
 
 The `Target` trait from D129 hands this value to the shared passes, together with the closed hooks.
 The trait has no other methods.
@@ -100,10 +106,20 @@ parameter, as D151 lists it, so `b.eq` and `b.ne` are two forms, each checked on
 named it as an operand by mistake. An immediate or a label is one shape, a range `lo..hi` and a
 power-of-two `scale`: its field holds the value divided by the scale, in two's complement when `lo` is
 negative, and a "shifted" field (`movz`'s `hw`, a 12-bit immediate shifted by 12) is a scaled one, so
-there is no separate shift. The kinds built so far are a register of a class, an immediate and a label
-(`backend/desc.sysl`); symbols, frame objects and fixed-register lists get kinds when step 3 describes
-the forms that carry them. Each immediate of a description names an `@immediate` field of the op, and
+there is no separate shift. Each immediate of a description names an `@immediate` field of the op, and
 `verify_target` checks the two agree both ways (D851).
+
+**Decided (Claude, 2026-12-16, D893–D896):** the kinds (`backend/desc.sysl`) are a register of a class;
+a register of any class (a copy's), whose relation to the rest is the target's own; a register list
+(every remaining value read, or every result); an immediate with a range, or one a named predicate
+admits (`logical`, `fp8d`); a label; a physical register or a list of them; a symbol; a frame object;
+and an attribute, a number the passes read and the text does not show (a call's bytes of stack
+arguments). Each kind but a value and a label names an `@operand` field of the op, both ways, as an
+immediate does. Beside `Tied` and `Fixed`, `Placed(value, reg)` says a value sits in the physical
+register an operand names (a call's arguments). Effects on named machine state (`nzcv`) are listed with
+the form: `sets`, `reads`, or `clobbers` (leaves it unspecified). A form may say its operand classes are
+its target's own check (`own()`, as MLIR's `hasVerifier`), where a class depends on a relation no set
+states.
 
 The constraints are data: `tied(def, use)` (two-address machines, and accumulators), `fixed(reg)` (a
 `div` into one register, Bitty8's accumulator), `early_clobber`, and implicit defs and uses (the flags,
@@ -138,6 +154,17 @@ xzr, …`, `cset` = `csinc` with an inverted condition. Each alias has a conditi
 that the printer obeys, which is the ARM ARM's "preferred disassembly" made checkable. A target
 dialect (Apple's `@PAGE` against ELF's `:lo12:`) is a per-format table of operand-modifier spellings.
 
+**Decided (Claude, 2026-12-16, D890–D892):** the template (`backend/syntax.sysl`) has holes `{x}`,
+formats `{x:hex}` and `{x:+}` (a signed term), pairs `{v@r}` (each value with the register it is placed
+in), and optional parts `{?…}`, written only where a hole inside is present: an immediate other than
+0, a list that is not empty. Presence states the omissions every ISA's preferred text has (`, lsl 0`, a
+zero offset) as data, where TableGen's `AsmString` leaves them to per-operand C++. The first word is the
+mnemonic. Today's templates are the MIR text after the results, which the text form writes before ` = `
+for every form; the assembler's spelling is a dialect over the same holes, with the parser (step 6).
+An alias is `d.alias([holds("lsb", 0), holds("width", 8)], "sxtb.x {n}")`: equality conditions on the
+form's numbers, tried in order, the first that holds written; it may leave out what its conditions fix.
+Every alias today is preferred; a non-preferred one arrives with the parser.
+
 ### Semantics
 
 Each form has a `sem`: a list of **effects** over its operands and machine state. Pseudos that
@@ -148,8 +175,8 @@ The vocabulary is next.
 
 | artifact | derived from | written by hand today in A64 |
 |---|---|---|
-| mnemonic and printer | syntax, operand kinds | `ops.sysl` (`op_name`), `print.sysl` |
-| operand count, classes, flag use | operands, implicit defs | `ops.sysl` (`op_operands`, `op_rule`) |
+| mnemonic and printer | syntax, operand kinds | derived (D897, D902): `a64/describe.sysl`, `print.sysl`'s holes |
+| operand count, classes, flag use | operands, effects | derived (D897): `a64/describe.sysl` |
 | MIR verifier | operands | `level.sysl` |
 | MIR interpreter step | semantics | `run.sysl`'s match over every op |
 | encoder, decoder, disassembler | encoding, syntax | the encoder: `encode.sysl`, through the shared bit patterns (D171); no decoder yet |
@@ -241,6 +268,16 @@ overlap — and the generic encoder (`encode_form`) refuses a value out of range
 rest arrive with the fields they read: the rule checks with step 5, the round trips with the decoder
 and parser (step 6), semantics with step 4, roles and dead forms with step 8, the CC with step 7. Until
 step 6 declares aliases and decode priority, every overlap is refused.
+
+**Decided (Claude, 2026-12-16, D898, D903):** with syntax, constraints and every operand kind filled,
+it also refuses a template not starting with a mnemonic, an optional part with no hole, a format on a
+non-immediate or one no printer has, a pair whose value is not placed in its register, a printed
+attribute; an alias with no condition, testing what is not an operand or not a number, and an alias
+template's own defects; a non-value kind written; a predicate with no name; a list that is not the
+last value read or the only value written; an `@operand` field and an operand that do not match; a bad
+placing; an effect with no state or stated twice. A form may have no pattern yet (A64's live in
+`encode.sysl` until step 6): it is left out of the encoding and overlap checks, and a binding with no
+pattern, or a pattern binding a kind with no encoding, is refused.
 
 ## Register file
 
@@ -411,6 +448,10 @@ green and adds the description's tests beside them. No step is big-bang.
 3. **Write `describe` for A64**, with operands, constraints and syntax first. Derive `op_name`,
    `op_operands` and `op_rule` from it, and assert they equal the hand-written ones for every form
    before deleting the hand-written ones. Then derive the printer the same way against `print.sysl`.
+   **Done (D890–D904):** `a64/describe.sysl` describes all 967 forms; `mword`, `op_operands`, `op_rule`
+   and the printer are derived. Before the hand-written ones were deleted they were asserted equal for
+   every form at three operand fillings and every alias case (2985 instances); `a64/tests_describe.sysl`
+   pins the result. `MBfx`'s `sxtb`/`uxth`/`sxtw` and the lone-register `str`/`ldr` are aliases (D899).
 4. **Add semantics** to each form and derive the interpreter step. Run every existing D128 test through
    both `run.sysl` and the derived step, and require identical results before retiring `run.sysl`'s
    op match. The machine model (memory, frame slots, calls) stays shared code.
@@ -456,5 +497,7 @@ bitmask-immediate predicate and `frame`.
 
 ## Open
 
-- How large a description folds at sysl compile time without slowing the build. Measure it at
-  migration step 3.
+- **Decided (Claude, 2026-12-16, D900):** how large a description folds at sysl compile time without
+  slowing the build. Measured at step 3: none should. A module `val` of heap data is evaluated while
+  compiling, at about 1.6 ms an entry, and computed again at startup, so a description is built at run
+  time, once per thread.
