@@ -8059,8 +8059,9 @@ choice must count every reader D406 counts.
 
 **Decision:** a trial may move an exit's test to a parameter of the loop with a recurrence — not only
 to one the trial adds — where the exit's trip count gives it a value (D403's conditions); the test
-then reads that parameter, which keeps going round. These are tried first, so of two readings that
-cost the same, the one that adds nothing is taken.
+then reads that parameter, which keeps going round — or, where the parameter is shared (D950, D955),
+reads it as the taken value plus a constant, which the trial's cost counts. These are tried first,
+so of two readings that cost the same, the one that adds nothing is taken.
 **Why:** `fill`'s pointer is a parameter already; with the count's test moved to it the count is gone
 and nothing is added. Only a new parameter could take a test before, so the choice had to add a
 second pointer to drop the count.
