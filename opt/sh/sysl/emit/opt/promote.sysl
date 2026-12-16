@@ -53,9 +53,10 @@ private replicated(bits: u32, byte: u32) -> Buf[u64]
     w
 
 // Whether a `copy` segment going to piece `dst` (`NONE` for memory no split slot holds) writes anything:
-// a dead piece's writes go, and nothing is written to one no write reaches.
+// a dead piece's writes go, nothing is written to one no write reaches, and a forwarded piece's one
+// write goes (D790).
 private writes_to(sp: Split, dst: u32) -> bool =
-    dst == NONE || (sp.pieces[usize(dst)].fate != FaDead && sp.pieces[usize(dst)].fate != FaPoison)
+    dst == NONE || sp.pieces[usize(dst)].fate == FaValue || sp.pieces[usize(dst)].fate == FaMemory
 
 // What access `a` does to the promoted pieces, in order: each `(index, true)` a write, `(index, false)` a
 // read. `pidx` gives each piece's promoted index, or `NONE`. A `copy` reads all it moves before it writes.
@@ -64,7 +65,13 @@ private events(sp: Split, pidx: Buf[u32], a: u32) -> Buf[(u32, bool)]
     var out: Buf[(u32, bool)] = buf()
 
     if c.kind == AkLoad || c.kind == AkStore
-        if c.dslot != NONE && pidx[usize(c.piece)] != NONE then out.push((pidx[usize(c.piece)], c.kind == AkStore))
+        if c.dslot != NONE && c.count == 0 && pidx[usize(c.piece)] != NONE then out.push((pidx[usize(c.piece)], c.kind == AkStore))
+
+        // One cut across pieces touches each (D791).
+        for j in c.first..<c.first + c.count
+            val q = sp.segs[usize(j)].dst
+
+            if q != NONE && pidx[usize(q)] != NONE then out.push((pidx[usize(q)], c.kind == AkStore))
 
         return out
 
@@ -439,18 +446,112 @@ private struct Promoter
         val t = self.src.type_of(orig)
         val al = align_at(align, lo)
 
+        if p != NONE && self.sp.pieces[usize(p)].fate == FaForward then return self.fwd_ptr(p, off + lo - self.sp.pieces[usize(p)].lo, loc)
+
         if p != NONE then return (self.piece_ptr(p, off + lo - self.sp.pieces[usize(p)].lo, t, loc), self.piece_align(p, al))
 
         val base = self.value(orig)
 
         if lo == 0 then (base, al) else (self.emit(OpPtrAdd(true), [base, self.int_const(self.m.int(self.m.ptr_bits), lo)], t, loc), al)
 
-    // A `load` of a split slot: the piece's value, converted; poison from a piece nothing writes; or a
-    // load through the slot a piece in memory became.
+    // The address of byte `rel` of forwarded piece `p`, and the alignment it keeps: that byte of the
+    // memory the copy writing it read, however many forwarded pieces back, aligned as that copy says
+    // (D790).
+    fwd_ptr(*self, p: u32, rel: u64, loc: LocId) -> (ValueId, u32)
+        val (root, at) = forward_root(self.sp, p, rel)
+        val i = self.sp.accs[usize(root)].inst
+        val align = self.src.inst_at(i).op match
+            OpCopy(al, _) -> al
+            _ -> 1
+
+        self.side(NONE, 0, self.src.arg(i, 1), at, align, loc)
+
+    // Byte `rel` on of piece `q` read as `t`, an integer of the bytes a part of a `load` cut across
+    // pieces reads there (D791): from its value, its slot, or the memory it is forwarded from.
+    part(*self, q: u32, rel: u64, t: TypeId, align: u32, loc: LocId) -> ValueId
+        val pc = self.sp.pieces[usize(q)]
+
+        pc.fate match
+            FaValue -> self.read_as(ValueId(self.cur[usize(self.pidx[usize(q)])]), pc.ty, t, rel, loc)
+            FaForward ->
+                val (p, al) = self.fwd_ptr(q, rel, loc)
+
+                self.emit(OpLoad(t, al, false), [p], t, loc)
+            _ ->
+                val p = self.piece_ptr(q, rel, self.m.ptr(), loc)
+
+                self.emit(OpLoad(t, self.piece_align(q, align), false), [p], t, loc)
+
+    // A `load` cut across pieces (D791): poison where any piece it reads is, else each part read as an
+    // integer of its bytes, zero-extended, shifted to its place and joined by `or`, then made the type read.
+    load_parts(*self, i: InstId, c: Acc)
+        val x = self.src.inst_at(i)
+        val align = x.op match
+            OpLoad(_, al, _) -> al
+            _ -> 1
+        val wide = self.m.int(u32(8 * c.size))
+        var acc = NONE
+
+        for j in c.first..<c.first + c.count
+            if self.sp.pieces[usize(self.sp.segs[usize(j)].dst)].fate == FaPoison
+                self.vals[x.result(0).ix()] = u32(self.g.constant(self.m.poison(c.ty), c.ty))
+                return
+
+        for j in c.first..<c.first + c.count
+            val g = self.sp.segs[usize(j)]
+            val pt = self.m.int(u32(8 * (g.hi - g.lo)))
+            val v = self.part(g.dst, c.doff + g.lo - self.sp.pieces[usize(g.dst)].lo, pt, align_at(align, g.lo), x.loc)
+            var w = self.emit(OpExt(false, wide), [v], wide, x.loc)
+
+            if g.lo != 0 then w = self.emit(OpShift(ShShl, AmMod), [w, self.int_const(wide, 8 * g.lo)], wide, x.loc)
+
+            acc = if acc == NONE then u32(w) else u32(self.emit(OpBit(BwOr), [ValueId(acc), w], wide, x.loc))
+
+        val whole = ValueId(acc)
+        val out = if self.m.int_bits(c.ty) == 0 then self.emit(OpBitcast(c.ty), [whole], c.ty, x.loc)
+            elif self.m.int_bits(c.ty) < 8 * u32(c.size) then self.emit(OpTrunc(TrWrap, c.ty), [whole], c.ty, x.loc)
+            else whole
+
+        self.bind(x.result(0), out)
+
+    // A `store` cut across pieces (D791): the value as an integer of its bytes, zero above its bits as
+    // memory holds them, and each part shifted down and cut to its bytes, written to its piece.
+    store_parts(*self, i: InstId, c: Acc)
+        val x = self.src.inst_at(i)
+        val align = x.op match
+            OpStore(al, _) -> al
+            _ -> 1
+        val v = self.value(self.src.arg(i, 0))
+        val wide = self.m.int(u32(8 * c.size))
+        val w = if self.m.int_bits(c.ty) == 0 then self.emit(OpBitcast(wide), [v], wide, x.loc)
+            elif self.m.int_bits(c.ty) < 8 * u32(c.size) then self.emit(OpExt(false, wide), [v], wide, x.loc)
+            else v
+
+        for j in c.first..<c.first + c.count
+            val g = self.sp.segs[usize(j)]
+            val pc = self.sp.pieces[usize(g.dst)]
+
+            if pc.fate != FaValue && pc.fate != FaMemory then continue
+
+            val pt = self.m.int(u32(8 * (g.hi - g.lo)))
+            val s = if g.lo == 0 then w else self.emit(OpShift(ShShrU, AmMod), [w, self.int_const(wide, 8 * g.lo)], wide, x.loc)
+            val part = self.emit(OpTrunc(TrWrap, pt), [s], pt, x.loc)
+
+            if pc.fate == FaValue
+                self.cur[usize(self.pidx[usize(g.dst)])] = u32(self.write_as(part, pt, pc.ty, x.loc))
+            else
+                val p = self.piece_ptr(g.dst, c.doff + g.lo - pc.lo, self.m.ptr(), x.loc)
+
+                self.effect(OpStore(self.piece_align(g.dst, align_at(align, g.lo)), false), [part, p], x.loc)
+
+    // A `load` of a split slot: the piece's value, converted; poison from a piece nothing writes; a load
+    // of the memory a forwarded piece's bytes are; or a load through the slot a piece in memory became.
     load(*self, i: InstId, a: u32)
         val x = self.src.inst_at(i)
         val c = self.sp.accs[usize(a)]
         val pc = self.sp.pieces[usize(c.piece)]
+
+        if c.count != 0 then return self.load_parts(i, c)
 
         pc.fate match
             FaValue ->
@@ -458,6 +559,10 @@ private struct Promoter
 
                 if c.ty == pc.ty then self.vals[x.result(0).ix()] = u32(v) else self.bind(x.result(0), self.read_as(v, pc.ty, c.ty, c.rel, x.loc))
             FaPoison -> self.vals[x.result(0).ix()] = u32(self.g.constant(self.m.poison(c.ty), c.ty))
+            FaForward ->
+                val (p, al) = self.fwd_ptr(c.piece, c.rel, x.loc)
+
+                self.bind(x.result(0), self.emit(OpLoad(c.ty, al, false), [p], c.ty, x.loc))
             _ ->
                 val align = x.op match
                     OpLoad(_, al, _) -> al
@@ -472,6 +577,8 @@ private struct Promoter
         val x = self.src.inst_at(i)
         val c = self.sp.accs[usize(a)]
         val pc = self.sp.pieces[usize(c.piece)]
+
+        if c.count != 0 then return self.store_parts(i, c)
 
         pc.fate match
             FaValue -> self.cur[usize(self.pidx[usize(c.piece)])] = u32(self.write_as(self.value(self.src.arg(i, 0)), c.ty, pc.ty, x.loc))
@@ -540,10 +647,23 @@ private struct Promoter
 
                 self.effect(OpStore(al, false), [ValueId(moved[k]), p], x.loc)
             else
+                var ov = overlap
+
+                // Bytes forwarded are copied from where they were read (D790): not at all to those same
+                // bytes, and as a `copy.overlap` where the two may overlap.
+                if g.src != NONE && self.sp.pieces[usize(g.src)].fate == FaForward
+                    val (root, at) = forward_root(self.sp, g.src, c.soff + g.lo - self.sp.pieces[usize(g.src)].lo)
+                    val n = g.hi - g.lo
+                    val how = if g.dst != NONE then 1 else apart(self.m, self.src, dp, g.lo, n, self.src.arg(self.sp.accs[usize(root)].inst, 1), at, n)
+
+                    if how == 2 then continue
+
+                    ov = how == 0
+
                 val (d, dal) = self.side(g.dst, c.doff, dp, g.lo, align, x.loc)
                 val (s, sal) = self.side(g.src, c.soff, sv, g.lo, align, x.loc)
 
-                self.effect(OpCopy(if dal < sal then dal else sal, overlap), [d, s, self.int_const(nt, g.hi - g.lo)], x.loc)
+                self.effect(OpCopy(if dal < sal then dal else sal, ov), [d, s, self.int_const(nt, g.hi - g.lo)], x.loc)
     end copy
 
     // A `fill` of a split slot, segment by segment (D734): a piece's value made the filled constant, a

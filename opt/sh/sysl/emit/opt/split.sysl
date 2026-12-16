@@ -20,9 +20,15 @@ import sh.sysl.emit.ir.*
 // their pieces agree across it: each side's ranges and cuts are carried to the other until neither
 // gains one.
 //
-// **Fates (D732).** A piece nothing reads is dead and its writes go; one nothing writes is poison. Every
-// other piece is a value — its type fixed as D731 says and every access converting exactly — or stays
-// in memory as a slot of its own. A slot whose every piece would stay in memory stays whole.
+// **Loosened clusters (D791).** A joined range that a store writes in part, or that a copy or fill cuts
+// inside, is loosened when every load and store of it is an integer or a float as wide as its bytes: its
+// ranges become cuts, each byte range between two cuts a piece, and a load or store over several pieces
+// is cut into integer parts, assembled or split.
+//
+// **Fates (D732, D790).** A piece nothing reads is dead and its writes go; one nothing writes is poison.
+// Every other piece is a value — its type fixed as D731 says and every access converting exactly — or is
+// forwarded, when one copy writes it from memory nothing writes before its reads, or stays in memory as a
+// slot of its own. A slot whose every piece would stay in memory stays whole.
 
 // What becomes of one piece of a split slot (D732).
 enum Fate
@@ -34,6 +40,9 @@ enum Fate
     FaDead
     // Nothing writes it: each read is poison and a copy out of it writes nothing.
     FaPoison
+    // One copy writes it, from memory nothing may write before any read: each read is made of that
+    // memory instead, and the copy goes (D790).
+    FaForward
 
 // Bytes `[lo, hi)` of slot `slot`, what becomes of them, and the type their values have where one was
 // found.
@@ -52,7 +61,9 @@ enum AccKind
     AkFill
 
 // An operation touching a split slot. A `load` or `store` touches `size` bytes at `doff` of slot `dslot`
-// at type `ty`, inside piece `piece` at `rel` bytes from its start. A `copy` moves `size` bytes from
+// at type `ty`, starting in piece `piece` at `rel` bytes from its start; one reaching past that piece is
+// cut into `segs[first ..< first + count]` as a `copy` is, `count` being 0 for one inside it (D791),
+// each segment's `dst` the piece it touches. A `copy` moves `size` bytes from
 // `soff` of slot `sslot` to `doff` of `dslot`, a side that is no split slot being `NONE`; a `fill` writes
 // `byte` (`NONE` when it is not a constant) over `size` bytes at `doff`. A `copy` or `fill` is cut into
 // `segs[first ..< first + count]`.
@@ -94,6 +105,9 @@ struct Split
     // By `ValueId`, the split slot a pointer points into, or `NONE`, and its offset there.
     vslot: Buf[u32]
     voff: Buf[u64]
+    // By piece, for one forwarded (D790), the `copy` access that writes it and the segment of that copy.
+    from: Buf[u32]
+    from_seg: Buf[u32]
 
     // Whether any slot is split.
     any(self) -> bool
@@ -211,9 +225,16 @@ private add_cut(cs: Buf[u64], c: u64) -> bool
     cs.push(c)
     true
 
+// Whether `[lo, hi)` lies inside one of `rs`.
+private inside(rs: Buf[(u64, u64)], lo: u64, hi: u64) -> bool
+    for (a, b) in rs
+        if a <= lo && hi <= b then return true
+
+    false
+
 // Carries slot `a`'s ranges and cuts inside the `n` bytes at `ao` to slot `b`'s at `bo`; whether `b`
-// gained one.
-private mirror(solids: Buf[Buf[(u64, u64)]], cuts: Buf[Buf[u64]], a: u32, ao: u64, b: u32, bo: u64, n: u64) -> bool
+// gained one. A range landing inside a range `b` loosened is two cuts there (D791).
+private mirror(solids: Buf[Buf[(u64, u64)]], cuts: Buf[Buf[u64]], loose: Buf[Buf[(u64, u64)]], a: u32, ao: u64, b: u32, bo: u64, n: u64) -> bool
     var gained = false
     val rs = solids[usize(a)].copy()
     val cs = cuts[usize(a)].copy()
@@ -222,14 +243,85 @@ private mirror(solids: Buf[Buf[(u64, u64)]], cuts: Buf[Buf[u64]], a: u32, ao: u6
         if hi > ao && lo < ao + n
             val l = if lo > ao then lo else ao
             val h = if hi < ao + n then hi else ao + n
+            val r = (l - ao + bo, h - ao + bo)
 
-            if add_range(solids[usize(b)], (l - ao + bo, h - ao + bo)) then gained = true
+            if inside(loose[usize(b)], r.0, r.1)
+                if add_cut(cuts[usize(b)], r.0) then gained = true
+
+                if add_cut(cuts[usize(b)], r.1) then gained = true
+            elif add_range(solids[usize(b)], r)
+                gained = true
 
     for c in cs
         if c > ao && c < ao + n
             if add_cut(cuts[usize(b)], c - ao + bo) then gained = true
 
     gained
+
+// `rs` joined where they overlap, in order of offset.
+private clusters_of(rs: Buf[(u64, u64)]) -> Buf[(u64, u64)]
+    var sorted = rs.copy()
+    var out: Buf[(u64, u64)] = buf()
+
+    sorted.sort_stable_by((a, b) -> a.0 < b.0 || (a.0 == b.0 && a.1 < b.1))
+
+    for (lo, hi) in sorted
+        if !out.is_empty() && lo < out[out.len() - 1].1
+            val last = out[out.len() - 1]
+
+            if hi > last.1 then out[out.len() - 1] = (last.0, hi)
+        else
+            out.push((lo, hi))
+
+    out
+
+// Whether a `load` or `store` of `t` may be cut into whole bytes and put back together exactly (D791):
+// an integer, or a float exactly as wide as its bytes, through `bitcast`. A pointer may not (D94).
+is_scalar(m: &Module, t: TypeId) -> bool = is_int(m, t) || (is_float(m, t) && width(m, t) == 8 * m.store_size(t))
+
+// Loosens each cluster of slot `s`'s ranges that a store of its own covers in part, or that a cut falls
+// inside, where every load and store of the slot inside it is a scalar (D791); whether one was.
+private loosen_clusters(m: &Module, accs: Buf[Acc], s: u32, solids: Buf[(u64, u64)], cuts: Buf[u64], loose: Buf[(u64, u64)]) -> bool
+    var any = false
+
+    for (lo, hi) in clusters_of(solids)
+        var cut = false
+        var part = false
+        var scalar = true
+
+        for c in cuts
+            if c > lo && c < hi then cut = true
+
+        for a in accs
+            if (a.kind == AkLoad || a.kind == AkStore) && a.dslot == s && a.doff >= lo && a.doff + a.size <= hi
+                if !is_scalar(m, a.ty) then scalar = false
+
+                if a.kind == AkStore && (a.doff != lo || a.doff + a.size != hi) then part = true
+
+        if scalar && (cut || part)
+            loose.push((lo, hi))
+            any = true
+
+    any
+
+// Each of slot `s`'s ranges inside a range it loosened becomes two cuts, and the bytes between them a
+// window, so the bytes between every two cuts there are a piece; whether one did.
+private dissolve(solids: Buf[Buf[(u64, u64)]], cuts: Buf[Buf[u64]], windows: Buf[Buf[(u64, u64)]], loose: Buf[Buf[(u64, u64)]], s: usize) -> bool
+    var kept: Buf[(u64, u64)] = buf()
+    var any = false
+
+    for (lo, hi) in solids[s]
+        if inside(loose[s], lo, hi)
+            add_cut(cuts[s], lo)
+            add_cut(cuts[s], hi)
+            windows[s].push((lo, hi))
+            any = true
+        else
+            kept.push((lo, hi))
+
+    if any then solids[s] = kept
+
+    any
 
 // The slots of `f` split into pieces, and each piece's fate.
 split_slots(m: &Module, f: &Function) -> Split
@@ -394,26 +486,43 @@ split_slots(m: &Module, f: &Function) -> Split
                 add_cut(cuts[s], a.soff + a.size)
                 windows[s].push((a.soff, a.soff + a.size))
 
-    // A copy between two split slots makes their pieces agree across it.
-    changed = true
+    // By slot, the byte ranges loosened (D791): no range joins inside them, each range's ends a cut.
+    var loose: Buf[Buf[(u64, u64)]] = buf()
 
-    while changed
-        changed = false
+    for _ in 0..<nslots
+        loose.push(buf())
 
-        for a in accs
-            if a.kind == AkCopy && a.size != 0 && a.dslot != NONE && a.sslot != NONE && !refused[usize(a.dslot)] && !refused[usize(a.sslot)]
-                if mirror(solids, cuts, a.dslot, a.doff, a.sslot, a.soff, a.size) then changed = true
+    // A copy between two split slots makes their pieces agree across it, and a cluster loosened on one
+    // side brings its cuts to the other, which may loosen it there; until neither changes anything.
+    var again = true
 
-                if mirror(solids, cuts, a.sslot, a.soff, a.dslot, a.doff, a.size) then changed = true
+    while again
+        again = false
+        changed = true
 
-                for s in [usize(a.dslot), usize(a.sslot)]
-                    if solids[s].len() + cuts[s].len() > MOST_MARKS then refused[s] = true
+        while changed
+            changed = false
 
-    var sp = Split(buf(), buf(), buf(), buf(), accs, buf(), acc_of, vslot, voff)
+            for a in accs
+                if a.kind == AkCopy && a.size != 0 && a.dslot != NONE && a.sslot != NONE && !refused[usize(a.dslot)] && !refused[usize(a.sslot)]
+                    if mirror(solids, cuts, loose, a.dslot, a.doff, a.sslot, a.soff, a.size) then changed = true
+
+                    if mirror(solids, cuts, loose, a.sslot, a.soff, a.dslot, a.doff, a.size) then changed = true
+
+                    for s in [usize(a.dslot), usize(a.sslot)]
+                        if solids[s].len() + cuts[s].len() > MOST_MARKS then refused[s] = true
+
+        for s in 0..<nslots
+            if !refused[s]
+                if loosen_clusters(m, accs, u32(s), solids[s], cuts[s], loose[s]) then again = true
+
+                if dissolve(solids, cuts, windows, loose, s) then again = true
+
+    var sp = Split(buf(), buf(), buf(), buf(), accs, buf(), acc_of, vslot, voff, buf(), buf())
 
     pieces_of(sp, refused, solids, cuts, windows)
     segments_of(m, sp)
-    fates_of(m, sp)
+    fates_of(m, f, sp)
 
     // A slot whose every piece stays in memory stays whole.
     for s in 0..<nslots
@@ -439,18 +548,7 @@ private pieces_of(sp: Split, refused: Buf[bool], solids: Buf[Buf[(u64, u64)]], c
             sp.count.push(0)
             continue
 
-        var rs = solids[s].copy()
-        var clusters: Buf[(u64, u64)] = buf()
-
-        rs.sort_stable_by((a, b) -> a.0 < b.0 || (a.0 == b.0 && a.1 < b.1))
-
-        for (lo, hi) in rs
-            if !clusters.is_empty() && lo < clusters[clusters.len() - 1].1
-                val last = clusters[clusters.len() - 1]
-
-                if hi > last.1 then clusters[clusters.len() - 1] = (last.0, hi)
-            else
-                clusters.push((lo, hi))
+        val clusters = clusters_of(solids[s])
 
         // The points a piece may begin or end at.
         var points = cuts[s].copy()
@@ -499,6 +597,20 @@ private segments_of(m: &Module, sp: Split)
             if a.dslot != NONE
                 a.piece = sp.piece_at(a.dslot, a.doff)
                 a.rel = a.doff - sp.pieces[usize(a.piece)].lo
+                a.first = u32(sp.segs.len())
+
+                // One reaching past its piece is cut where the pieces it touches are (D791).
+                if a.doff + a.size > sp.pieces[usize(a.piece)].hi
+                    var o = a.doff
+
+                    while o < a.doff + a.size
+                        val q = sp.piece_at(a.dslot, o)
+                        val h = if sp.pieces[usize(q)].hi < a.doff + a.size then sp.pieces[usize(q)].hi else a.doff + a.size
+
+                        sp.segs.push(Seg(o - a.doff, h - a.doff, q, NONE))
+                        o = h
+
+                    a.count = u32(sp.segs.len()) - a.first
         else
             var points: Buf[u64] = buf()
 
@@ -536,17 +648,27 @@ end segments_of
 private whole(sp: Split, p: u32, off: u64, g: Seg) -> bool =
     sp.pieces[usize(p)].lo == off + g.lo && sp.pieces[usize(p)].hi == off + g.hi
 
-// Each piece's fate and type (D731–D734).
-private fates_of(m: &Module, sp: Split)
+// The integer type as wide as segment `g`'s bytes: what a `load` or `store` cut there moves (D791).
+private seg_type(m: &Module, g: Seg) -> TypeId = m.int(u32(8 * (g.hi - g.lo)))
+
+// Each piece's fate and type (D731–D734, D790, D791).
+private fates_of(m: &Module, f: &Function, sp: Split)
     val np = sp.pieces.len()
     var written: Buf[bool] = buf_filled(np, false)
     var read: Buf[bool] = buf_filled(np, false)
     var partial: Buf[bool] = buf_filled(np, false)
 
     for a in sp.accs
-        if a.kind == AkLoad && a.dslot != NONE then read[usize(a.piece)] = true
+        if (a.kind == AkLoad || a.kind == AkStore) && a.dslot != NONE
+            if a.count == 0
+                if a.kind == AkLoad then read[usize(a.piece)] = true else written[usize(a.piece)] = true
 
-        if a.kind == AkStore && a.dslot != NONE then written[usize(a.piece)] = true
+            for j in a.first..<a.first + a.count
+                val g = sp.segs[usize(j)]
+
+                if a.kind == AkLoad then read[usize(g.dst)] = true else written[usize(g.dst)] = true
+
+                if !whole(sp, g.dst, a.doff, g) then partial[usize(g.dst)] = true
 
         if a.kind == AkCopy || a.kind == AkFill
             for j in a.first..<a.first + a.count
@@ -606,7 +728,21 @@ private fates_of(m: &Module, sp: Split)
         var fail: Buf[bool] = buf_filled(np, false)
 
         for a in sp.accs
-            if a.kind == AkLoad || a.kind == AkStore
+            if (a.kind == AkLoad || a.kind == AkStore) && a.count != 0
+                // Each part of a load or store cut across pieces moves an integer of its bytes (D791).
+                for j in a.first..<a.first + a.count
+                    val g = sp.segs[usize(j)]
+                    val q = usize(g.dst)
+                    val pt = seg_type(m, g)
+
+                    if sp.pieces[q].fate == FaValue && !bad[q]
+                        if a.kind == AkLoad
+                            if pt != sp.pieces[q].ty then inexact[q] = true
+
+                            if !load_converts(m, pt, sp.pieces[q].ty) then fail[q] = true
+                        elif !store_converts(m, pt, sp.pieces[q].ty)
+                            fail[q] = true
+            elif a.kind == AkLoad || a.kind == AkStore
                 if a.dslot != NONE && sp.pieces[usize(a.piece)].fate == FaValue && !bad[usize(a.piece)]
                     val p = usize(a.piece)
                     val t = sp.pieces[p].ty
@@ -647,13 +783,274 @@ private fates_of(m: &Module, sp: Split)
                     bad[p] = true
                     changed = true
 
+    val fwd = forwarded(m, f, sp, bad)
+
     for p in 0..<np
         if bad[p]
             var pc = sp.pieces[p]
 
-            pc.fate = FaMemory
+            pc.fate = if fwd[p] then FaForward else FaMemory
             sp.pieces[p] = pc
 end fates_of
+
+// Whether operation `i` may write the `mn` bytes at value `mp` moved on `mo` (`mp` being `NONE` where they
+// are not known), or order a write of them from another thread (D790): a `store`, `copy` or `fill` not
+// shown apart from them, anything else with the `writes` or `sync` effect, or an operation holding one
+// in its regions. A `load`, and an access writing only split slots, may not.
+private clobbers(m: &Module, f: &Function, sp: Split, i: InstId, mp: u32, mo: u64, mn: u64) -> bool
+    val a = sp.acc_of[i.ix()]
+
+    if a != NONE && sp.accs[usize(a)].kind != AkLoad && sp.accs[usize(a)].dslot != NONE then return false
+
+    // A plain write, `n` bytes at `at`, that is shown apart from them.
+    val (at, n) = f.inst_at(i).op match
+        OpStore(_, false) -> (f.arg(i, 1), Some(m.store_size(f.type_of(f.arg(i, 0)))))
+        OpCopy(_, _) -> (f.arg(i, 0), const_unsigned(m, f, f.arg(i, 2)))
+        OpFill(_) -> (f.arg(i, 0), const_unsigned(m, f, f.arg(i, 2)))
+        _ -> (ValueId(0), None)
+
+    n match
+        Some(k) -> if mp != NONE && apart(m, f, at, 0, k, ValueId(mp), mo, mn) == 1 then return false
+        None -> ()
+
+    if m.inst_effects(f, i) & (EFF_WRITES | EFF_SYNC) != 0 then return true
+
+    val x = f.inst_at(i)
+
+    for k in 0..<x.nregions
+        for b in f.region_at(x.region(k)).blocks
+            for j in f.block_at(b).insts
+                if clobbers(m, f, sp, j, mp, mo, mn) then return true
+
+    false
+
+// Whether every path from operation `w` to operation `r` runs nothing that `clobbers` the `mn` bytes at
+// `mp` moved on `mo` (D790): `r` is after `w` in its block, or inside the entry block of an `if`'s or
+// `block`'s region there, however deep, with nothing that clobbers before it in each block on the way.
+// `pos` is each operation's place in its block.
+private untouched_between(m: &Module, f: &Function, sp: Split, pos: Buf[u32], w: InstId, r: InstId, mp: u32, mo: u64, mn: u64) -> bool
+    val wb = f.inst_at(w).block
+    var i = r
+    var b = f.inst_at(r).block
+
+    while b != wb
+        val reg = f.region_at(f.block_at(b).region)
+
+        if reg.entry() != b then return false
+
+        for k in 0..<pos[i.ix()]
+            if clobbers(m, f, sp, f.block_at(b).insts[usize(k)], mp, mo, mn) then return false
+
+        reg.parent match
+            None -> return false
+            Some(p) ->
+                f.inst_at(p).op match
+                    OpIf -> ()
+                    OpBlock -> ()
+                    _ -> return false
+
+                i = p
+                b = f.inst_at(p).block
+
+    if pos[w.ix()] >= pos[i.ix()] then return false
+
+    for k in pos[w.ix()] + 1..<pos[i.ix()]
+        if clobbers(m, f, sp, f.block_at(b).insts[usize(k)], mp, mo, mn) then return false
+
+    true
+
+// The value `v` is reached from, through `ptr.add`s by constants, and the bytes it is past that value.
+private base_of(m: &Module, f: &Function, v: ValueId) -> (ValueId, i64)
+    var x = v
+    var off: i64 = 0
+
+    loop
+        f.value_at(x).def match
+            DResult(i, _) ->
+                f.inst_at(i).op match
+                    OpPtrAdd(_) ->
+                        const_signed(m, f, f.arg(i, 1)) match
+                            Some(c) ->
+                                off = off +% c
+                                x = f.arg(i, 0)
+                            None -> return (x, off)
+                    _ -> return (x, off)
+            _ -> return (x, off)
+
+// How `xn` bytes at `x` moved on `xo` and `yn` bytes at `y` moved on `yo` lie (D790): `2` the same bytes,
+// `1` apart (one value at offsets far enough apart, the addresses of two slots, or a slot's and a
+// parameter's, which the caller made before the slot was), `0` either may be.
+apart(m: &Module, f: &Function, x: ValueId, xo: u64, xn: u64, y: ValueId, yo: u64, yn: u64) -> u8
+    val (bx, ox) = base_of(m, f, x)
+    val (by, oy) = base_of(m, f, y)
+
+    if bx == by
+        val d = (ox +% i64.wrap(xo)) -% (oy +% i64.wrap(yo))
+
+        if d == 0 && xn == yn then return 2
+
+        return if d >= i64.wrap(yn) || d <= -i64.wrap(xn) then 1 else 0
+
+    val sx = slot_of(f, bx)
+    val sy = slot_of(f, by)
+
+    if sx != NONE && sy != NONE then return if sx != sy then 1 else 0
+
+    if (sx != NONE && is_param(f, by)) || (sy != NONE && is_param(f, bx)) then 1 else 0
+
+// Whether `v` is a parameter of the function: one of its entry block's.
+private is_param(f: &Function, v: ValueId) -> bool = f.value_at(v).def match
+    DParam(b, _) -> b == f.entry()
+    _ -> false
+
+// The slot `v` is the `addr` of, or `NONE`.
+private slot_of(f: &Function, v: ValueId) -> u32 = f.value_at(v).def match
+    DResult(i, _) ->
+        f.inst_at(i).op match
+            OpAddr(s) -> u32(s)
+            _ -> NONE
+    _ -> NONE
+
+// The pieces whose bytes are forwarded (D790), among those `bad` marks as unable to be values. A piece is
+// forwarded when one `copy` writes it whole, from memory no split slot holds or from a piece forwarded in
+// turn, and nothing that may write that memory runs between the copy and any read of the piece. A copy
+// out of it into memory no split slot holds that may overlap the source must move that piece alone, so
+// that it is one `copy.overlap`.
+private forwarded(m: &Module, f: &Function, sp: Split, bad: Buf[bool]) -> Buf[bool]
+    val np = sp.pieces.len()
+    var ok: Buf[bool] = buf_filled(np, false)
+    var writes: Buf[u32] = buf_filled(np, 0)
+    var pos: Buf[u32] = buf_filled(f.insts.len(), 0)
+
+    for b in f.blocks
+        for k in 0..<b.insts.len()
+            pos[b.insts[k].ix()] = u32(k)
+
+    for p in 0..<np
+        sp.from.push(NONE)
+        sp.from_seg.push(NONE)
+
+    for k in 0..<sp.accs.len()
+        val a = sp.accs[k]
+
+        if a.kind == AkStore && a.dslot != NONE && a.count == 0 then writes[usize(a.piece)] += 1
+
+        for j in a.first..<a.first + a.count
+            val g = sp.segs[usize(j)]
+
+            if a.kind != AkLoad && g.dst != NONE
+                writes[usize(g.dst)] += 1
+
+                if a.kind == AkCopy
+                    sp.from[usize(g.dst)] = u32(k)
+                    sp.from_seg[usize(g.dst)] = j
+
+    for p in 0..<np
+        val w = sp.from[p]
+
+        ok[p] = bad[p] && writes[p] == 1 && w != NONE && whole(sp, u32(p), sp.accs[usize(w)].doff, sp.segs[usize(sp.from_seg[p])])
+
+    // The memory each piece would be forwarded from, where a chain of copies reaches some: its pointer
+    // (`NONE` where none does), the bytes past it, and how many.
+    var mp: Buf[u32] = buf_filled(np, NONE)
+    var mo: Buf[u64] = buf_filled(np, 0)
+
+    for p in 0..<np
+        if ok[p]
+            root_of(sp, u32(p), 0) match
+                Some((r, at)) ->
+                    mp[p] = u32(f.arg(sp.accs[usize(r)].inst, 1))
+                    mo[p] = at
+                None -> ()
+
+    // Every read after the write, with nothing between that may write the memory.
+    for k in 0..<sp.accs.len()
+        val a = sp.accs[k]
+        var read: Buf[u32] = buf()
+
+        if a.kind == AkLoad && a.dslot != NONE && a.count == 0 then read.push(a.piece)
+
+        if a.kind == AkLoad || a.kind == AkCopy
+            for j in a.first..<a.first + a.count
+                val g = sp.segs[usize(j)]
+                val p = if a.kind == AkLoad then g.dst else g.src
+                // A copy into a piece nothing reads moves nothing.
+                val moves = a.kind == AkLoad || g.dst == NONE || sp.pieces[usize(g.dst)].fate != FaDead
+
+                if p != NONE && moves then read.push(p)
+
+        for p in read
+            val q = usize(p)
+            val pc = sp.pieces[q]
+
+            if ok[q] && !untouched_between(m, f, sp, pos, sp.accs[usize(sp.from[q])].inst, a.inst, mp[q], mo[q], pc.hi - pc.lo) then ok[q] = false
+
+    // A source that is itself a piece must be forwarded; a copy out that may overlap must be one part.
+    var changed = true
+
+    while changed
+        changed = false
+
+        for p in 0..<np
+            if ok[p]
+                val g = sp.segs[usize(sp.from_seg[p])]
+
+                if g.src != NONE && !ok[usize(g.src)]
+                    ok[p] = false
+                    changed = true
+
+        for k in 0..<sp.accs.len()
+            val a = sp.accs[k]
+            // The parts of the copy that write anything: none comes from a piece nothing writes.
+            var writing: u32 = 0
+
+            if a.kind == AkCopy
+                for j in a.first..<a.first + a.count
+                    val g = sp.segs[usize(j)]
+
+                    if g.src == NONE || sp.pieces[usize(g.src)].fate != FaPoison then writing += 1
+
+            if writing > 1
+                for j in a.first..<a.first + a.count
+                    val g = sp.segs[usize(j)]
+
+                    if g.src != NONE && g.dst == NONE && ok[usize(g.src)]
+                        val n = g.hi - g.lo
+                        val shown = root_of(sp, g.src, a.soff + g.lo - sp.pieces[usize(g.src)].lo) match
+                            Some((r, at)) -> apart(m, f, f.arg(a.inst, 0), g.lo, n, f.arg(sp.accs[usize(r)].inst, 1), at, n) != 0
+                            None -> false
+
+                        if !shown
+                            ok[usize(g.src)] = false
+                            changed = true
+
+    ok
+end forwarded
+
+// Where byte `rel` of piece `p` comes from when each piece on the way is written by one copy: the
+// `copy` access that read it from memory no split slot holds, and the byte of that copy's source; `None`
+// where a piece on the way is written otherwise.
+private root_of(sp: Split, p: u32, rel: u64) -> Option[(u32, u64)]
+    var q = p
+    var at = rel
+
+    for _ in 0..<sp.pieces.len()
+        val k = sp.from[usize(q)]
+
+        if k == NONE then return None
+
+        val g = sp.segs[usize(sp.from_seg[usize(q)])]
+
+        if g.src == NONE then return Some((k, g.lo + at))
+
+        at = sp.accs[usize(k)].soff + g.lo + at - sp.pieces[usize(g.src)].lo
+        q = g.src
+
+    None
+
+// Where byte `rel` of forwarded piece `p` comes from: the `copy` access that first read it from memory
+// no split slot holds, and the byte of that copy's source.
+forward_root(sp: Split, p: u32, rel: u64) -> (u32, u64) = root_of(sp, p, rel).unwrap()
 
 // Each piece's type (D731): its stores' widest (of several as wide, an integer, else the first); with
 // no store, the type a copy brings it from a piece a store typed; with neither, its loads' widest,
@@ -662,8 +1059,13 @@ private type_pieces(m: &Module, sp: Split)
     // By piece: 0 untyped, 1 typed by a store or a copy, 2 typed by a load.
     var how: Buf[u8] = buf_filled(sp.pieces.len(), 0)
 
+    // A store cut across pieces types each as the integer of the bytes it writes there (D791).
     for a in sp.accs
-        if a.dslot != NONE && a.kind == AkStore then type_piece(m, sp, how, a.piece, a.ty, 1)
+        if a.dslot != NONE && a.kind == AkStore
+            if a.count == 0 then type_piece(m, sp, how, a.piece, a.ty, 1)
+
+            for j in a.first..<a.first + a.count
+                type_piece(m, sp, how, sp.segs[usize(j)].dst, seg_type(m, sp.segs[usize(j)]), 1)
 
     var changed = true
 
@@ -676,7 +1078,11 @@ private type_pieces(m: &Module, sp: Split)
                 changed = true
 
     for a in sp.accs
-        if a.dslot != NONE && a.kind == AkLoad then type_piece(m, sp, how, a.piece, a.ty, 2)
+        if a.dslot != NONE && a.kind == AkLoad
+            if a.count == 0 then type_piece(m, sp, how, a.piece, a.ty, 2)
+
+            for j in a.first..<a.first + a.count
+                type_piece(m, sp, how, sp.segs[usize(j)].dst, seg_type(m, sp.segs[usize(j)]), 2)
 
 // Piece `p` typed `t` by a source of rank `rank`, unless a source of a better rank typed it, or one of
 // its rank with a type at least as good: wider, or as wide and an integer where `t` is not, since an
@@ -744,6 +1150,7 @@ split_text(m: &Module, f: &Function) -> string
                     FaMemory -> "memory"
                     FaDead -> "dead"
                     FaPoison -> "poison"
+                    FaForward -> "forward"
 
                 line = line + s"${if p == sp.first[s] then " " else ", "}[${pc.lo}, ${pc.hi}) ${ty} ${fate}"
 
