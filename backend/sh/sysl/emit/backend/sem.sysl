@@ -1,0 +1,514 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{Arith, ArAdd, ArSub, ArMul, DivKind, DvDivS, DvDivU, DvRemS, DvRemU, Bitwise, BwAnd, BwOr, BwXor,
+    ShiftKind, ShShl, ShShrS, ShShrU, Count, CtClz, CtCtz, CtPopcnt, CtBswap, CtBitrev, CtRotl, CtRotr, Cc, CcEq, CcNe, CcSlt,
+    CcSle, CcSgt, CcSge, CcUlt, CcUle, CcUgt, CcUge, FBin, FPred, arith_name, div_name, bitwise_name, count_name, cc_name,
+    fbin_name, fpred_name}
+
+// A form's semantics (`docs/backends.md § The semantic vocabulary`, D930–D939): a straight-line program
+// of steps, each an IR operation on bit-vectors of 1 to 128 bits or a machine primitive, in the order the
+// machine does them. A step that answers a value has a width; an effect has width 0. A step names the
+// steps it reads by their index, which must come before it, so a value is named once and read as often
+// as it is needed (the `let` of the vocabulary). The interpreter of selected MIR runs these programs,
+// bound to each instruction (`bind_sem`), through `eval_sem`; the machine model they act on is the
+// target's own (`SemHost`).
+
+// The index a step reads where it reads no step.
+val NO_STEP: u32 = 0xffffffff
+
+// A frame object's base: a slot (its `@operand` named), the incoming or the outgoing argument area, or
+// the stack or frame pointer, which only allocated code has. The machine model places each (D128).
+enum FrameBase derives Eq
+    BaSlot(operand: string)
+    BaIn
+    BaOut
+    BaSp
+    BaFp
+
+// A floating-point operation, by the IR's names (`ir.md § Floating point`): a binary operation, a square
+// root, a fused multiply-add, a conversion between formats, an integer to a float and a float to an
+// integer (truncating and saturating, the IR's `sat`), and a comparison by one of the fourteen predicates,
+// quiet or signalling (D543). What a NaN result is follows the target's own rules (`SemHost.sem_float`).
+enum SemFloat derives Eq
+    SfBin(k: FBin)
+    SfSqrt
+    SfFma
+    SfCvt
+    SfIToF(signed: bool)
+    SfFToI(signed: bool)
+    SfCmp(p: FPred, signal: bool)
+
+// One step. The values: a constant; an operand of the instance (a register's value, an immediate's
+// number); named machine state; a value the architecture leaves unspecified; the IR's integer operations
+// (a shift's amount taken modulo the width, the IR's `mod`); a load; a frame object's or a symbol's address
+// plus an offset; a floating-point operation, rounding in the mode step `rm` holds; and the status flags
+// floating-point step `n` raised. The effects: writing a result or state, a store, a requirement the
+// machine faults without, a branch to a label (always, or where a value is 1), a trap, and handing the
+// whole instruction to the machine model. The `…At` and `Put`/`Go` steps are what `bind_sem` makes of the
+// named ones for one instance; a description never holds them.
+enum SemOp derives Eq
+    SoConst(v: u128)
+    SoRead(name: string)
+    SoState(name: string)
+    SoUnspec
+    SoArith(k: Arith, a: u32, b: u32)
+    SoDiv(k: DivKind, a: u32, b: u32)
+    SoBitwise(k: Bitwise, a: u32, b: u32)
+    SoShift(k: ShiftKind, a: u32, b: u32)
+    SoCount(k: Count, a: u32, b: u32)
+    SoCmp(c: Cc, a: u32, b: u32)
+    SoSelect(c: u32, a: u32, b: u32)
+    SoZext(a: u32)
+    SoSext(a: u32)
+    SoTrunc(a: u32)
+    SoExtract(a: u32, lo: u32)
+    SoConcat(hi: u32, lo: u32)
+    SoLoad(addr: u32, atomic: bool)
+    SoFrame(base: FrameBase, off: u32)
+    SoSym(name: string, off: u32)
+    SoFloat(k: SemFloat, a: u32, b: u32, c: u32, rm: u32)
+    SoRaised(n: u32)
+    SoSet(name: string, v: u32)
+    SoSetState(name: string, v: u32)
+    SoStore(addr: u32, v: u32, atomic: bool)
+    SoRequire(c: u32, kind: string)
+    SoBranch(label: string)
+    SoBranchIf(c: u32, label: string)
+    SoTrap(v: u32)
+    SoModel(reason: string)
+    // Bound to an instance.
+    SoArg(k: u32)
+    SoStateAt(i: u32)
+    SoSlotAt(slot: u32, off: u32)
+    SoSymAt(global: bool, n: u32, off: u32)
+    SoPut(k: u32, v: u32)
+    SoSetStateAt(i: u32, v: u32)
+    SoGo(k: u32)
+    SoGoIf(c: u32, k: u32)
+
+struct SemStep derives Eq
+    op: SemOp
+    w: u32
+
+// A value of a semantics: step `ix`, `w` bits wide.
+struct SV derives Eq
+    ix: u32
+    w: u32
+
+// A form's semantics, and the builder that writes it: each value method appends a step and answers its
+// value, each effect method appends one.
+struct Sem
+    steps: Buf[SemStep]
+
+    private push(self, op: SemOp, w: u32) -> SV
+        self.steps.push(SemStep(op, w))
+        SV(u32(self.steps.len() - 1), w)
+
+    private effect(self, op: SemOp) = self.steps.push(SemStep(op, 0))
+
+    // The constant `v`, `w` bits wide.
+    k(self, v: u128, w: u32) -> SV = self.push(SoConst(v), w)
+    // Operand `name` at `w` bits: a register's value, or an immediate's number wrapped to `w` bits.
+    r(self, name: string, w: u32) -> SV = self.push(SoRead(name), w)
+    // Machine state `name`, `w` bits wide.
+    state(self, name: string, w: u32) -> SV = self.push(SoState(name), w)
+    unspec(self, w: u32) -> SV = self.push(SoUnspec, w)
+    add(self, a: SV, b: SV) -> SV = self.push(SoArith(ArAdd, a.ix, b.ix), a.w)
+    sub(self, a: SV, b: SV) -> SV = self.push(SoArith(ArSub, a.ix, b.ix), a.w)
+    mul(self, a: SV, b: SV) -> SV = self.push(SoArith(ArMul, a.ix, b.ix), a.w)
+    div(self, k: DivKind, a: SV, b: SV) -> SV = self.push(SoDiv(k, a.ix, b.ix), a.w)
+    band(self, a: SV, b: SV) -> SV = self.push(SoBitwise(BwAnd, a.ix, b.ix), a.w)
+    bor(self, a: SV, b: SV) -> SV = self.push(SoBitwise(BwOr, a.ix, b.ix), a.w)
+    bxor(self, a: SV, b: SV) -> SV = self.push(SoBitwise(BwXor, a.ix, b.ix), a.w)
+    // Every bit of `a` flipped: `xor` with all ones.
+    bnot(self, a: SV) -> SV = self.bxor(a, self.k(mask(a.w), a.w))
+    shift(self, k: ShiftKind, a: SV, b: SV) -> SV = self.push(SoShift(k, a.ix, b.ix), a.w)
+    shl(self, a: SV, b: SV) -> SV = self.shift(ShShl, a, b)
+    lshr(self, a: SV, b: SV) -> SV = self.shift(ShShrU, a, b)
+    ashr(self, a: SV, b: SV) -> SV = self.shift(ShShrS, a, b)
+    count(self, k: Count, a: SV) -> SV = self.push(SoCount(k, a.ix, NO_STEP), a.w)
+    rotr(self, a: SV, b: SV) -> SV = self.push(SoCount(CtRotr, a.ix, b.ix), a.w)
+    rotl(self, a: SV, b: SV) -> SV = self.push(SoCount(CtRotl, a.ix, b.ix), a.w)
+    cmp(self, c: Cc, a: SV, b: SV) -> SV = self.push(SoCmp(c, a.ix, b.ix), 1)
+    select(self, c: SV, a: SV, b: SV) -> SV = self.push(SoSelect(c.ix, a.ix, b.ix), a.w)
+    zext(self, a: SV, w: u32) -> SV = self.push(SoZext(a.ix), w)
+    sext(self, a: SV, w: u32) -> SV = self.push(SoSext(a.ix), w)
+    trunc(self, a: SV, w: u32) -> SV = self.push(SoTrunc(a.ix), w)
+    // `w` bits of `a` from bit `lo`.
+    extract(self, a: SV, lo: u32, w: u32) -> SV = self.push(SoExtract(a.ix, lo), w)
+    // `hi`'s bits above `lo`'s.
+    concat(self, hi: SV, lo: SV) -> SV = self.push(SoConcat(hi.ix, lo.ix), hi.w + lo.w)
+    // `w` bits from memory at `addr`, in the target's byte order; an atomic access is one single-copy
+    // access, faulting unless the address is a multiple of its size.
+    load(self, addr: SV, w: u32, atomic: bool = false) -> SV = self.push(SoLoad(addr.ix, atomic), w)
+    // The address `off` bytes into frame object `base`.
+    frame(self, base: FrameBase, off: SV) -> SV = self.push(SoFrame(base, off.ix), 64)
+    // The address `off` bytes past symbol operand `name`.
+    sym(self, name: string, off: SV) -> SV = self.push(SoSym(name, off.ix), 64)
+    // Floating-point operation `k` answering `w` bits, rounding in the mode `rm` holds (`NO_STEP` where it
+    // rounds no way the mode chooses).
+    float(self, k: SemFloat, w: u32, a: SV, b: Option[SV], c: Option[SV], rm: Option[SV]) -> SV =
+        self.push(SoFloat(k, a.ix, ix_of(b), ix_of(c), ix_of(rm)), w)
+    // The five status flags floating-point step `n` raised, in IEEE 754's order (D541).
+    raised(self, n: SV) -> SV = self.push(SoRaised(n.ix), 5)
+    // Writes `v` as the value of operand `name`.
+    set(self, name: string, v: SV) = self.effect(SoSet(name, v.ix))
+    set_state(self, name: string, v: SV) = self.effect(SoSetState(name, v.ix))
+    store(self, addr: SV, v: SV, atomic: bool = false) = self.effect(SoStore(addr.ix, v.ix, atomic))
+    // The machine faults, as `kind` says, unless `c` is 1.
+    need(self, c: SV, kind: string) = self.effect(SoRequire(c.ix, kind))
+    branch(self, label: string) = self.effect(SoBranch(label))
+    branch_if(self, c: SV, label: string) = self.effect(SoBranchIf(c.ix, label))
+    trap(self, v: SV) = self.effect(SoTrap(v.ix))
+    // The instruction is the machine model's to carry out, for `reason` (D931).
+    model(self, reason: string) = self.effect(SoModel(reason))
+end Sem
+
+new_sem() -> Sem = Sem(buf())
+
+private ix_of(v: Option[SV]) -> u32 = v match
+    Some(x) -> x.ix
+    None -> NO_STEP
+
+// All ones in `w` bits, `w` from 0 to 128.
+mask(w: u32) -> u128 = if w >= 128 then ~u128(0) else (u128(1) << u128(w)) - 1
+
+// A state the target names, and how wide it is (D932).
+struct StateDesc derives Eq
+    name: string
+    bits: u32
+
+// -- binding ---------------------------------------------------------------------------------------
+
+// `s` bound to instance `op` of a form described as `d`: each operand read becomes the instance's value
+// (`SoArg`, by its place among the values read) or its field's number; each write a result (`SoPut`, by
+// its place among the values written); each label a successor (`SoGo`); each state its place in
+// `states`; each symbol and slot its index (D933).
+bind_sem[F, C](s: Sem, d: Desc[C], op: F, states: Buf[StateDesc]) -> Sem
+    var out: Buf[SemStep] = buf()
+
+    for st in s.steps
+        val w = st.w
+        val b = st.op match
+            SoRead(name) -> read_bound(d, op, name, w)
+            SoState(name) -> SoStateAt(state_index(states, name))
+            SoSetState(name, v) -> SoSetStateAt(state_index(states, name), v)
+            SoSet(name, v) -> SoPut(u32(place_of(d, name, false)), v)
+            SoBranch(l) -> SoGo(u32(label_index(d, l)))
+            SoBranchIf(c, l) -> SoGoIf(c, u32(label_index(d, l)))
+            SoSym(name, off) -> operand_value(op, name) match
+                Some(OvId(of, n)) -> SoSymAt(of == "Global", n, off)
+                _ -> SoSymAt(true, 0, off)
+            SoFrame(BaSlot(name), off) -> operand_value(op, name) match
+                Some(OvId(_, n)) -> SoSlotAt(n, off)
+                _ -> SoSlotAt(0, off)
+            x -> x
+
+        out.push(SemStep(b, w))
+
+    Sem(out)
+
+// What reading operand `name` at `w` bits is for `op`: its place among the values read, or its number.
+private read_bound[F, C](d: Desc[C], op: F, name: string, w: u32) -> SemOp
+    val k = place_of(d, name, true)
+
+    if k >= 0 then return SoArg(u32(k))
+
+    operand_value(op, name) match
+        Some(OvInt(v)) -> SoConst(u128.wrap(v) & mask(w))
+        Some(OvId(_, n)) -> SoConst(u128(n) & mask(w))
+        _ -> SoConst(0)
+
+// The place of value operand `name` among those `d` reads (`reads`) or writes, or -1.
+private place_of[C](d: Desc[C], name: string, reads: bool) -> i32
+    var k: i32 = 0
+
+    for o in d.operands
+        val counted = if reads then reads_value(o) else writes_value(o)
+
+        if counted
+            if o.name == name then return k
+
+            k += 1
+
+    -1
+
+// The place of label `name` among `d`'s labels, which is its successor's index, or 0.
+private label_index[C](d: Desc[C], name: string) -> i32
+    var k: i32 = 0
+
+    for o in d.operands
+        if o.kind is OkLabel(_)
+            if o.name == name then return k
+
+            k += 1
+
+    0
+
+private state_index(states: Buf[StateDesc], name: string) -> u32
+    for i in 0..<states.len()
+        if states[i].name == name then return u32(i)
+
+    0
+
+// -- evaluation ------------------------------------------------------------------------------------
+
+// The machine a bound semantics runs on (D934): the instance's values and results, named state by its
+// index, memory, frame objects and symbols, the target's floating-point arithmetic, and what a failed
+// requirement of each kind is.
+trait SemHost
+    // The `k`th value the instance reads.
+    sem_arg(*self, k: u32) -> u64
+    // Writes the instance's `k`th result.
+    sem_put(*self, k: u32, v: u64)
+    sem_state(*self, i: u32) -> u64
+    sem_set_state(*self, i: u32, v: u64)
+    // `bytes` bytes at `addr`, or why they cannot be read.
+    sem_load(*self, addr: u64, bytes: u32, atomic: bool) -> Result[u128, string]
+    // Stores `bytes` bytes of `v` at `addr`: "", or why it cannot.
+    sem_store(*self, addr: u64, bytes: u32, v: u128, atomic: bool) -> string
+    // The address `off` bytes into frame object `base` (slot `slot` for `BaSlot`).
+    sem_frame(*self, base: FrameBase, slot: u32, off: u64) -> u64
+    // The address `off` bytes past global (or function) `n`.
+    sem_sym(*self, global: bool, n: u32, off: u64) -> u64
+    // Floating-point operation `k` of `a`, `b`, `c` (each `aw` bits) answering `w` bits, rounding in mode
+    // `rm`: the result and the status flags it raises.
+    sem_float(*self, k: SemFloat, w: u32, aw: u32, a: u64, b: u64, c: u64, rm: u64) -> (u64, u32)
+    // The fault a failed requirement of `kind` is, or "" where this machine does not check it.
+    sem_fault(*self, kind: string) -> string
+
+// How a step of a bound semantics ended the instruction: it ran to its end, branched to successor `k`,
+// trapped with `v`, handed the instruction to the machine model, or faulted.
+enum SemEnd derives Eq
+    SeNext
+    SeGo(k: u32)
+    SeTrap(v: u64)
+    SeModel
+    SeFault(why: string)
+
+// `v`, `w` bits wide, sign-extended to 128.
+private signed_of(v: u128, w: u32) -> i128
+    if w >= 128 then return i128.wrap(v)
+
+    val x = v & mask(w)
+
+    if ((x >> u128(w - 1)) & 1) == 1 then i128.wrap(x | ~mask(w)) else i128.wrap(x)
+
+// Runs bound semantics `s` on `h`, keeping each step's value in `vals` (at least as long as `s`). A
+// floating-point step keeps the flags it raised above its value's 64 bits, where `SoRaised` reads them.
+eval_sem[H: SemHost](s: Sem, h: *H, vals: Buf[u128]) -> SemEnd
+    for i in 0..<s.steps.len()
+        val st = s.steps[i]
+        val w = st.w
+        val m = mask(w)
+        var v: u128 = 0
+
+        st.op match
+            SoConst(c) -> v = c & m
+            SoArg(k) -> v = u128(h.sem_arg(k)) & m
+            SoStateAt(j) -> v = u128(h.sem_state(j)) & m
+            SoUnspec -> v = 0
+            SoArith(k, a, b) ->
+                val x = vals[a]
+                val y = vals[b]
+
+                v = k match
+                    ArAdd -> (x +% y) & m
+                    ArSub -> (x -% y) & m
+                    ArMul -> (x *% y) & m
+            SoDiv(k, a, b) -> v = divide(k, vals[a], vals[b], w)
+            SoBitwise(k, a, b) ->
+                v = k match
+                    BwAnd -> vals[a] & vals[b]
+                    BwOr -> vals[a] | vals[b]
+                    BwXor -> vals[a] ^ vals[b]
+            SoShift(k, a, b) ->
+                val n = u32(vals[b] % u128(w))
+
+                v = k match
+                    ShShl -> (vals[a] << u128(n)) & m
+                    ShShrU -> vals[a] >> u128(n)
+                    ShShrS -> u128.wrap(signed_of(vals[a], w) >> i128(n)) & m
+            SoCount(k, a, b) -> v = counted(k, vals[a], if b == NO_STEP then 0 else vals[b], w)
+            SoCmp(c, a, b) -> v = if compare(c, vals[a], vals[b], s.steps[a].w) then 1 else 0
+            SoSelect(c, a, b) -> v = if vals[c] == 1 then vals[a] else vals[b]
+            SoZext(a) -> v = vals[a]
+            SoSext(a) -> v = u128.wrap(signed_of(vals[a], s.steps[a].w)) & m
+            SoTrunc(a) -> v = vals[a] & m
+            SoExtract(a, lo) -> v = (vals[a] >> u128(lo)) & m
+            SoConcat(hi, lo) -> v = ((vals[hi] << u128(s.steps[lo].w)) | vals[lo]) & m
+            SoLoad(a, atomic) -> h.sem_load(u64.wrap(vals[a]), w / 8, atomic) match
+                Ok(x) -> v = x & m
+                Err(why) -> return SeFault(why)
+            SoFrame(base, off) -> v = u128(h.sem_frame(base, 0, u64.wrap(vals[off])))
+            SoSlotAt(slot, off) -> v = u128(h.sem_frame(BaSlot(""), slot, u64.wrap(vals[off])))
+            SoSymAt(g, n, off) -> v = u128(h.sem_sym(g, n, u64.wrap(vals[off])))
+            SoFloat(k, a, b, c, rm) ->
+                val get = (j: u32) -> if j == NO_STEP then u64(0) else u64.wrap(vals[j])
+                val (x, fl) = h.sem_float(k, w, s.steps[a].w, get(a), get(b), get(c), get(rm))
+
+                v = (u128(x) & m) | (u128(fl & 31) << 64)
+            SoRaised(n) -> v = (vals[n] >> 64) & 31
+            SoPut(k, x) -> h.sem_put(k, u64.wrap(vals[x]))
+            SoSetStateAt(j, x) -> h.sem_set_state(j, u64.wrap(vals[x]))
+            SoStore(a, x, atomic) ->
+                val why = h.sem_store(u64.wrap(vals[a]), s.steps[x].w / 8, vals[x], atomic)
+
+                if why != "" then return SeFault(why)
+            SoRequire(c, kind) ->
+                if vals[c] != 1
+                    val why = h.sem_fault(kind)
+
+                    if why != "" then return SeFault(why)
+            SoGo(k) -> return SeGo(k)
+            SoGoIf(c, k) -> if vals[c] == 1 then return SeGo(k)
+            SoTrap(x) -> return SeTrap(u64.wrap(vals[x]))
+            SoModel(_) -> return SeModel
+            _ -> ()
+
+        vals[i] = v
+
+    SeNext
+end eval_sem
+
+// The IR's division `k` of `w`-bit `a` by `b`. Where the IR would give poison or undefined behaviour — a
+// zero divisor, a signed MIN / −1 — the machine's value is unspecified, and this answers 0 for a zero
+// divisor and the wrapped quotient for MIN / −1; a description that means a value there selects it (D936).
+private divide(k: DivKind, a: u128, b: u128, w: u32) -> u128
+    val m = mask(w)
+
+    if b == 0 then return 0
+
+    val signed = k == DvDivS || k == DvRemS
+    val sa = signed && ((a >> u128(w - 1)) & 1) == 1
+    val sb = signed && ((b >> u128(w - 1)) & 1) == 1
+    val x = if sa then (0 -% a) & m else a
+    val y = if sb then (0 -% b) & m else b
+    val q = x / y
+    val r = x % y
+
+    k match
+        DvDivU -> q
+        DvRemU -> r
+        DvDivS -> (if sa != sb then 0 -% q else q) & m
+        DvRemS -> (if sa then 0 -% r else r) & m
+
+// The IR's counting and rotating operation `k` of `w`-bit `a` (by `b`, a rotate's amount, modulo `w`).
+private counted(k: Count, a: u128, b: u128, w: u32) -> u128
+    val m = mask(w)
+
+    k match
+        CtClz -> u128(a.leading_zeros() - (128 - w))
+        CtCtz -> if a == 0 then u128(w) else u128(a.trailing_zeros())
+        CtPopcnt -> u128(a.count_ones())
+        CtBswap -> a.swap_bytes() >> u128(128 - w)
+        CtBitrev -> a.reverse_bits() >> u128(128 - w)
+        CtRotl ->
+            val n = u32(b % u128(w))
+
+            if n == 0 then a else ((a << u128(n)) | (a >> u128(w - n))) & m
+        CtRotr ->
+            val n = u32(b % u128(w))
+
+            if n == 0 then a else ((a >> u128(n)) | (a << u128(w - n))) & m
+
+// Integer comparison `c` of `w`-bit `a` and `b`.
+private compare(c: Cc, a: u128, b: u128, w: u32) -> bool
+    val sa = signed_of(a, w)
+    val sb = signed_of(b, w)
+
+    c match
+        CcEq -> a == b
+        CcNe -> a != b
+        CcSlt -> sa < sb
+        CcSle -> sa <= sb
+        CcSgt -> sa > sb
+        CcSge -> sa >= sb
+        CcUlt -> a < b
+        CcUle -> a <= b
+        CcUgt -> a > b
+        CcUge -> a >= b
+
+// -- text --------------------------------------------------------------------------------------------
+
+// A step as messages and listings write it: `%3 = add.32 %1, %2`, `set d, %4`.
+step_text(s: Sem, i: usize) -> string
+    val st = s.steps[i]
+    val p = (j: u32) -> s"%${j}"
+    val body = st.op match
+        SoConst(v) -> s"const ${v}"
+        SoRead(n) -> s"r ${n}"
+        SoState(n) -> s"state ${n}"
+        SoUnspec -> "unspec"
+        SoArith(k, a, b) -> s"${arith_name(k)} ${p(a)}, ${p(b)}"
+        SoDiv(k, a, b) -> s"${div_name(k)} ${p(a)}, ${p(b)}"
+        SoBitwise(k, a, b) -> s"${bitwise_name(k)} ${p(a)}, ${p(b)}"
+        SoShift(k, a, b) -> s"${shift_word(k)} ${p(a)}, ${p(b)}"
+        SoCount(k, a, b) -> if b == NO_STEP then s"${count_name(k)} ${p(a)}" else s"${count_name(k)} ${p(a)}, ${p(b)}"
+        SoCmp(c, a, b) -> s"icmp.${cc_name(c)} ${p(a)}, ${p(b)}"
+        SoSelect(c, a, b) -> s"select ${p(c)}, ${p(a)}, ${p(b)}"
+        SoZext(a) -> s"zext ${p(a)}"
+        SoSext(a) -> s"sext ${p(a)}"
+        SoTrunc(a) -> s"trunc ${p(a)}"
+        SoExtract(a, lo) -> s"extract ${p(a)}, ${lo}"
+        SoConcat(hi, lo) -> s"concat ${p(hi)}, ${p(lo)}"
+        SoLoad(a, at) -> s"load${if at then ".atomic" else ""} ${p(a)}"
+        SoFrame(b, off) -> s"frame ${frame_base_word(b)}, ${p(off)}"
+        SoSym(n, off) -> s"sym ${n}, ${p(off)}"
+        SoFloat(k, a, b, c, rm) ->
+            var args = p(a)
+
+            for j in [b, c]
+                if j != NO_STEP then args = args + ", " + p(j)
+
+            s"${float_word(k)} ${args}" + (if rm == NO_STEP then "" else s" round ${p(rm)}")
+        SoRaised(n) -> s"raised ${p(n)}"
+        SoSet(n, v) -> s"set ${n}, ${p(v)}"
+        SoSetState(n, v) -> s"set_state ${n}, ${p(v)}"
+        SoStore(a, v, at) -> s"store${if at then ".atomic" else ""} ${p(a)}, ${p(v)}"
+        SoRequire(c, k) -> s"require ${p(c)}, ${k}"
+        SoBranch(l) -> s"branch ${l}"
+        SoBranchIf(c, l) -> s"branch_if ${p(c)}, ${l}"
+        SoTrap(v) -> s"trap ${p(v)}"
+        SoModel(r) -> s"model ${r}"
+        SoArg(k) -> s"arg ${k}"
+        SoStateAt(j) -> s"state #${j}"
+        SoSlotAt(sl, off) -> s"slot #${sl}, ${p(off)}"
+        SoSymAt(g, n, off) -> s"${if g then "global" else "func"} #${n}, ${p(off)}"
+        SoPut(k, v) -> s"put ${k}, ${p(v)}"
+        SoSetStateAt(j, v) -> s"set_state #${j}, ${p(v)}"
+        SoGo(k) -> s"go ${k}"
+        SoGoIf(c, k) -> s"go_if ${p(c)}, ${k}"
+
+    if st.w == 0 then body else s"%${i}:${st.w} = ${body}"
+
+// Every step of `s`, one a line.
+sem_text(s: Sem) -> string
+    var out = ""
+
+    for i in 0..<s.steps.len()
+        out = out + step_text(s, i) + "\n"
+
+    out
+
+shift_word(k: ShiftKind) -> string = k match
+    ShShl -> "shl"
+    ShShrS -> "shr.s"
+    ShShrU -> "shr.u"
+
+frame_base_word(b: FrameBase) -> string = b match
+    BaSlot(n) -> n
+    BaIn -> "$in"
+    BaOut -> "$out"
+    BaSp -> "sp"
+    BaFp -> "fp"
+
+float_word(k: SemFloat) -> string = k match
+    SfBin(b) -> fbin_name(b)
+    SfSqrt -> "fsqrt"
+    SfFma -> "fma"
+    SfCvt -> "fcvt"
+    SfIToF(sg) -> if sg then "itof.s" else "itof.u"
+    SfFToI(sg) -> if sg then "ftoi.s.sat" else "ftoi.u.sat"
+    SfCmp(pr, sig) -> s"fcmp.${fpred_name(pr)}" + (if sig then ".signal" else "")

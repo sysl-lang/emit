@@ -1,0 +1,324 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{arith_name, div_name, bitwise_name, count_name, CtBswap}
+
+// The checks on a form's semantics (`docs/backends.md § Checks on the description itself`, D937): every
+// step reads only steps before it that answer values, at the widths its operation takes; every operand,
+// label, symbol, slot and state it names is one the form or the target has, read or written at its width;
+// each value the form writes is written once and each label branched to; the state it reads and writes is
+// what its effects say; and a form handed to the machine model says why, and is nothing else.
+
+// Every defect of semantics `s` of a form described as `d` in target `t`, without the form's name.
+sem_errors[F, C: Eq](t: TargetDesc[F, C], d: Desc[C], s: Sem) -> Buf[string]
+    var bad: Buf[string] = buf()
+    val n = s.steps.len()
+    var models = 0
+
+    for i in 0..<n
+        if s.steps[i].op is SoModel(_) then models += 1
+
+    if models > 0
+        for i in 0..<n
+            s.steps[i].op match
+                SoModel(r) -> if r == "" then bad.push(s"semantics step ${i} hands the instruction to the model for no reason")
+                _ -> ()
+
+        if n > 1 then bad.push(s"semantics hands the instruction to the model beside ${n - 1} other steps")
+
+        return bad
+
+    var reads_st: Buf[string] = buf()
+    var sets_st: Buf[string] = buf()
+    var written: Buf[string] = buf()
+    var branched: Buf[string] = buf()
+
+    for i in 0..<n
+        step_errors(t, d, s, i, bad, reads_st, sets_st, written, branched)
+
+    for o in d.operands
+        if writes_value(o)
+            var k = 0
+
+            for x in written
+                if x == o.name then k += 1
+
+            if k == 0 then bad.push(s"semantics never writes '${o.name}'")
+
+            if k > 1 then bad.push(s"semantics writes '${o.name}' ${k} times")
+
+        if o.kind is OkLabel(_) && !branched.contains(o.name) then bad.push(s"semantics never branches to '${o.name}'")
+
+    for st in reads_st
+        if !d.effects.contains(EfReads(st)) then bad.push(s"semantics reads state '${st}', which its effects do not say")
+
+    for st in sets_st
+        if !d.effects.contains(EfSets(st)) && !d.effects.contains(EfClobbers(st)) then bad.push(s"semantics writes state '${st}', which its effects do not say")
+
+    for e in d.effects
+        e match
+            EfReads(st) -> if !reads_st.contains(st) then bad.push(s"its effects say it reads '${st}', which its semantics does not")
+            EfSets(st) -> if !sets_st.contains(st) then bad.push(s"its effects say it sets '${st}', which its semantics does not")
+            EfClobbers(_) -> ()
+
+    bad
+end sem_errors
+
+// The defects of step `i`, and the state, values and labels it reads, writes and branches to.
+private step_errors[F, C: Eq](t: TargetDesc[F, C], d: Desc[C], s: Sem, i: usize, bad: Buf[string], reads_st: Buf[string],
+        sets_st: Buf[string], written: Buf[string], branched: Buf[string])
+    val st = s.steps[i]
+    val w = st.w
+    val at = s"semantics step ${i}"
+    var reads: Buf[u32] = buf()
+
+    st.op match
+        SoArith(_, a, b) -> reads.extend([a, b])
+        SoDiv(_, a, b) -> reads.extend([a, b])
+        SoBitwise(_, a, b) -> reads.extend([a, b])
+        SoShift(_, a, b) -> reads.extend([a, b])
+        SoCount(_, a, b) ->
+            reads.push(a)
+
+            if b != NO_STEP then reads.push(b)
+        SoCmp(_, a, b) -> reads.extend([a, b])
+        SoSelect(c, a, b) -> reads.extend([c, a, b])
+        SoZext(a) -> reads.push(a)
+        SoSext(a) -> reads.push(a)
+        SoTrunc(a) -> reads.push(a)
+        SoExtract(a, _) -> reads.push(a)
+        SoConcat(hi, lo) -> reads.extend([hi, lo])
+        SoLoad(a, _) -> reads.push(a)
+        SoFrame(_, off) -> reads.push(off)
+        SoSym(_, off) -> reads.push(off)
+        SoFloat(_, a, b, c, rm) ->
+            for j in [a, b, c, rm]
+                if j != NO_STEP then reads.push(j)
+        SoRaised(m) -> reads.push(m)
+        SoSet(_, v) -> reads.push(v)
+        SoSetState(_, v) -> reads.push(v)
+        SoStore(a, v, _) -> reads.extend([a, v])
+        SoRequire(c, _) -> reads.push(c)
+        SoBranchIf(c, _) -> reads.push(c)
+        SoTrap(v) -> reads.push(v)
+        _ -> ()
+
+    // A step reading a step that is not there, or no value, has no widths to check.
+    for j in reads
+        if usize(j) >= i
+            bad.push(s"${at} reads step ${j}, which does not come before it")
+
+            return
+
+        if s.steps[j].w == 0
+            bad.push(s"${at} reads step ${j}, which answers no value")
+
+            return
+
+    val wd = (j: u32) -> s.steps[j].w
+    val effect = st.op is SoSet(_, _) || st.op is SoSetState(_, _) || st.op is SoStore(_, _, _) || st.op is SoRequire(_, _) ||
+        st.op is SoBranch(_) || st.op is SoBranchIf(_, _) || st.op is SoTrap(_)
+
+    if effect && w != 0 then bad.push(s"${at} is an effect, ${w} bits wide")
+    else if !effect && (w == 0 || w > 128)
+        bad.push(s"${at} is ${w} bits wide; a value has 1 to 128")
+
+        return
+
+    // Two operands of one width, answering it.
+    val same = (what: string, a: u32, b: u32) ->
+        if wd(a) != wd(b) then bad.push(s"${at}: ${what} of ${wd(a)} and ${wd(b)} bits")
+        else if w != wd(a) then bad.push(s"${at}: ${what} of ${wd(a)} bits answers ${w}")
+    val answers = (what: string, want: u32) -> if w != want then bad.push(s"${at}: ${what} answers ${w} bits, not ${want}")
+    val cond = (c: u32) -> if wd(c) != 1 then bad.push(s"${at}: a condition of ${wd(c)} bits, not 1")
+    val address = (a: u32) -> if wd(a) != 64 then bad.push(s"${at}: an address of ${wd(a)} bits, not 64")
+
+    st.op match
+        SoRead(name) -> read_errors(t, d, name, w, at, bad)
+        SoState(name) ->
+            state_errors(t, name, w, s"${at} reads", bad)
+
+            if !reads_st.contains(name) then reads_st.push(name)
+        SoArith(k, a, b) -> same(arith_name(k), a, b)
+        SoDiv(k, a, b) -> same(div_name(k), a, b)
+        SoBitwise(k, a, b) -> same(bitwise_name(k), a, b)
+        SoShift(k, a, b) -> same(shift_word(k), a, b)
+        SoCount(k, a, b) ->
+            if b != NO_STEP then same(count_name(k), a, b)
+            else if w != wd(a) then bad.push(s"${at}: ${count_name(k)} of ${wd(a)} bits answers ${w}")
+
+            if k == CtBswap && w % 8 != 0 then bad.push(s"${at}: bswap of ${w} bits, not whole bytes")
+        SoCmp(_, a, b) ->
+            if wd(a) != wd(b) then bad.push(s"${at}: icmp of ${wd(a)} and ${wd(b)} bits")
+
+            answers("icmp", 1)
+        SoSelect(c, a, b) ->
+            cond(c)
+            same("select", a, b)
+        SoZext(a) -> if w <= wd(a) then bad.push(s"${at}: zext from ${wd(a)} to ${w} bits does not widen")
+        SoSext(a) -> if w <= wd(a) then bad.push(s"${at}: sext from ${wd(a)} to ${w} bits does not widen")
+        SoTrunc(a) -> if w >= wd(a) then bad.push(s"${at}: trunc from ${wd(a)} to ${w} bits does not narrow")
+        SoExtract(a, lo) -> if lo + w > wd(a) then bad.push(s"${at}: bits ${lo} to ${lo + w - 1} of a ${wd(a)}-bit value")
+        SoConcat(hi, lo) -> answers(s"concat of ${wd(hi)} and ${wd(lo)} bits", wd(hi) + wd(lo))
+        SoLoad(a, _) ->
+            address(a)
+
+            if w % 8 != 0 then bad.push(s"${at}: a load of ${w} bits, not whole bytes")
+        SoFrame(base, off) ->
+            if wd(off) != 64 then bad.push(s"${at}: an offset of ${wd(off)} bits, not 64")
+
+            answers("a frame address", 64)
+
+            base match
+                BaSlot(name) -> named_kind_errors(d, name, "frame object", at, bad)
+                _ -> ()
+        SoSym(name, off) ->
+            if wd(off) != 64 then bad.push(s"${at}: an offset of ${wd(off)} bits, not 64")
+
+            answers("a symbol's address", 64)
+            named_kind_errors(d, name, "symbol", at, bad)
+        SoFloat(k, a, b, c, rm) -> float_errors(s, i, k, a, b, c, rm, at, bad)
+        SoRaised(m) ->
+            if !(s.steps[m].op is SoFloat(_, _, _, _, _)) then bad.push(s"${at}: raised of step ${m}, which is no floating-point operation")
+
+            answers("raised", 5)
+        SoSet(name, v) ->
+            write_errors(t, d, name, wd(v), at, bad)
+            written.push(name)
+        SoSetState(name, v) ->
+            state_errors(t, name, wd(v), s"${at} writes", bad)
+
+            if !sets_st.contains(name) then sets_st.push(name)
+        SoStore(a, v, _) ->
+            address(a)
+
+            if wd(v) % 8 != 0 then bad.push(s"${at}: a store of ${wd(v)} bits, not whole bytes")
+        SoRequire(c, _) -> cond(c)
+        SoBranch(l) ->
+            label_errors(d, l, at, bad)
+            branched.push(l)
+        SoBranchIf(c, l) ->
+            cond(c)
+            label_errors(d, l, at, bad)
+            branched.push(l)
+        SoArg(_) -> bound(at, bad)
+        SoStateAt(_) -> bound(at, bad)
+        SoSlotAt(_, _) -> bound(at, bad)
+        SoSymAt(_, _, _) -> bound(at, bad)
+        SoPut(_, _) -> bound(at, bad)
+        SoSetStateAt(_, _) -> bound(at, bad)
+        SoGo(_) -> bound(at, bad)
+        SoGoIf(_, _) -> bound(at, bad)
+        _ -> ()
+end step_errors
+
+private bound(at: string, bad: Buf[string]) = bad.push(s"${at} is bound to an instance; a description names its operands")
+
+// The operand `name` of `d`, if it has one.
+private operand_named[C](d: Desc[C], name: string) -> Option[OperandDesc[C]]
+    for o in d.operands
+        if o.name == name then return Some(o)
+
+    None
+
+// The widths a value of any class may have: each class's.
+private class_widths[F, C: Eq](t: TargetDesc[F, C]) -> Buf[u32]
+    var out: Buf[u32] = buf()
+
+    for c in t.classes
+        if !out.contains(c.bits) then out.push(c.bits)
+
+    out
+
+// What is wrong with a value register `o` read or written at `w` bits: its class's width, unless the
+// target checks the form's classes itself or the register is of any class, where it is some class's.
+private width_error[F, C: Eq](t: TargetDesc[F, C], d: Desc[C], o: OperandDesc[C], w: u32, what: string) -> string
+    o.kind match
+        OkReg(c) ->
+            if !d.own_classes
+                class_of(t, c) match
+                    Some(k) -> if k.bits != w then return s"${what} '${o.name}' at ${w} bits, but its class has ${k.bits}"
+                    None -> ()
+
+                return ""
+        _ -> ()
+
+    if class_widths(t).contains(w) then "" else s"${what} '${o.name}' at ${w} bits, which no class has"
+
+private read_errors[F, C: Eq](t: TargetDesc[F, C], d: Desc[C], name: string, w: u32, at: string, bad: Buf[string])
+    operand_named(d, name) match
+        None -> bad.push(s"${at} reads '${name}', which is not an operand")
+        Some(o) ->
+            if is_value_kind(o.kind)
+                if o.kind is OkRegs then bad.push(s"${at} reads '${name}', a register list, which has no number")
+                else if !reads_value(o) then bad.push(s"${at} reads '${name}', which it does not read")
+                else
+                    val e = width_error(t, d, o, w, s"${at} reads")
+
+                    if e != "" then bad.push(e)
+            else if !is_imm_kind(o.kind) && !(o.kind is OkPReg(_)) && !(o.kind is OkAttr)
+                bad.push(s"${at} reads '${name}', a ${kind_word(o.kind)}, which has no number")
+
+private write_errors[F, C: Eq](t: TargetDesc[F, C], d: Desc[C], name: string, w: u32, at: string, bad: Buf[string])
+    operand_named(d, name) match
+        Some(o) ->
+            if !writes_value(o) || o.kind is OkRegs then bad.push(s"${at} writes '${name}', which is not a value it writes")
+            else
+                val e = width_error(t, d, o, w, s"${at} writes")
+
+                if e != "" then bad.push(e)
+        None -> bad.push(s"${at} writes '${name}', which is not a value it writes")
+
+private state_errors[F, C](t: TargetDesc[F, C], name: string, w: u32, what: string, bad: Buf[string])
+    for sd in t.states
+        if sd.name == name
+            if sd.bits != w then bad.push(s"${what} state '${name}' at ${w} bits, but it has ${sd.bits}")
+
+            return
+
+    bad.push(s"${what} state '${name}', which the target does not declare")
+
+// Operand `name` must be of kind `word` (a symbol, a frame object).
+private named_kind_errors[C](d: Desc[C], name: string, word: string, at: string, bad: Buf[string])
+    val ok = operand_named(d, name) match
+        Some(o) -> kind_word(o.kind) == word
+        None -> false
+
+    if !ok then bad.push(s"${at}: '${name}' is not a ${word} operand")
+
+private label_errors[C](d: Desc[C], name: string, at: string, bad: Buf[string])
+    val ok = operand_named(d, name) match
+        Some(o) -> o.kind is OkLabel(_)
+        None -> false
+
+    if !ok then bad.push(s"${at} branches to '${name}', which is not a label")
+
+// A floating-point step's operands: of one width, as many as `k` takes, a mode exactly where it rounds,
+// and its result's width where the kind fixes it.
+private float_errors(s: Sem, i: usize, k: SemFloat, a: u32, b: u32, c: u32, rm: u32, at: string, bad: Buf[string])
+    val w = s.steps[i].w
+    val word = float_word(k)
+    val want: u32 = k match
+        SfBin(_) -> 2
+        SfCmp(_, _) -> 2
+        SfFma -> 3
+        _ -> 1
+    var got: u32 = 1
+
+    for j in [b, c]
+        if j != NO_STEP
+            got += 1
+
+            if s.steps[j].w != s.steps[a].w then bad.push(s"${at}: ${word} of ${s.steps[a].w} and ${s.steps[j].w} bits")
+
+    if got != want then bad.push(s"${at}: ${word} of ${got} operands, not ${want}")
+
+    val rounds = !(k is SfCmp(_, _)) && !(k is SfFToI(_))
+
+    if rounds && rm == NO_STEP then bad.push(s"${at}: ${word} rounds, but names no mode")
+
+    if !rounds && rm != NO_STEP then bad.push(s"${at}: ${word} rounds no way a mode chooses, but names one")
+
+    if k is SfCmp(_, _) && w != 1 then bad.push(s"${at}: ${word} answers ${w} bits, not 1")
+
+    if (k is SfBin(_) || k is SfSqrt || k is SfFma) && w != s.steps[a].w then bad.push(s"${at}: ${word} of ${s.steps[a].w} bits answers ${w}")

@@ -1,0 +1,427 @@
+module sh.sysl.emit.a64
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.backend.{Sem, SV, new_sem, mask, FrameBase, BaSlot, BaIn, BaOut, BaSp, BaFp, SemFloat, SfBin, SfSqrt, SfFma,
+    SfCvt, SfIToF, SfFToI, SfCmp, StateDesc}
+import sh.sysl.emit.ir.{DvDivS, DvDivU, CtClz, CtBitrev, CtBswap, CcEq, CcNe, CcSlt, CcSle, CcSge, CcUlt, CcUle, CcUge, FBin,
+    FbAdd, FbSub, FbMul, FbDiv, FbMax, FbMin, FbMaxNum, FbMinNum, FPred, FpOlt, FpOeq, FpUge, FpUno}
+
+// What each AArch64 form does (`docs/backends.md § The semantic vocabulary`, D930–D939), in the IR's own
+// operations over the form's operands and the named state: the flags `nzcv` (N, Z, C, V from bit 3 down),
+// and `FPCR` and `FPSR` (D548), whose rounding mode an arithmetic instruction reads at bits 22 and 23 and
+// whose five cumulative flags it ORs what it raises into. The interpreter of selected MIR runs these
+// (`run.sysl`); the forms whose meaning is the machine model's — arguments, returns, calls, the frame
+// pass's own steps, `alloca`, the stack pointer's save and restore, and a thread-local's descriptor call
+// — say so (D931).
+
+val FPCR = "fpcr"
+val FPSR = "fpsr"
+
+// The state the description names: the flags and the floating-point control and status registers.
+a64_states() -> Buf[StateDesc]
+    var out: Buf[StateDesc] = buf()
+
+    out.push(StateDesc(NZCV, 4))
+    out.push(StateDesc(FPCR, 64))
+    out.push(StateDesc(FPSR, 64))
+    out
+
+// The bits a value of class `c` has.
+class_bits(c: RegClass) -> u32 = if c == RcGpr32 || c == RcFpr32 then 32 else 64
+
+// `n`, `z`, `c` and `v` as the four flags.
+private flags_of(s: Sem, n: SV, z: SV, c: SV, v: SV) -> SV = s.concat(n, s.concat(z, s.concat(c, v)))
+
+// The N and Z flags of result `r`.
+private sign_bit(s: Sem, r: SV) -> SV = s.extract(r, r.w - 1, 1)
+
+private is_zero(s: Sem, r: SV) -> SV = s.cmp(CcEq, r, s.k(0, r.w))
+
+// `x + y` and the flags `adds` sets: C the carry out of the top bit, V a signed overflow.
+private adds(s: Sem, x: SV, y: SV) -> (SV, SV)
+    val r = s.add(x, y)
+    val wide = s.add(s.zext(x, x.w + 1), s.zext(y, x.w + 1))
+    val v = sign_bit(s, s.band(s.bxor(x, r), s.bxor(y, r)))
+
+    (r, flags_of(s, sign_bit(s, r), is_zero(s, r), s.extract(wide, x.w, 1), v))
+
+// `x − y` and the flags `subs` sets: C no borrow, V a signed overflow.
+private subs(s: Sem, x: SV, y: SV) -> (SV, SV)
+    val r = s.sub(x, y)
+    val v = sign_bit(s, s.band(s.bxor(x, y), s.bxor(x, r)))
+
+    (r, flags_of(s, sign_bit(s, r), is_zero(s, r), s.cmp(CcUge, x, y), v))
+
+// `x` shifted as `k` says by `amt`.
+private shifted_by(s: Sem, k: ShiftK, x: SV, amt: SV) -> SV = k match
+    SkLsl -> s.shl(x, amt)
+    SkLsr -> s.lshr(x, amt)
+    SkAsr -> s.ashr(x, amt)
+    SkRor -> s.rotr(x, amt)
+
+// Whether condition `c` holds for the flags `f`.
+cond_sem(s: Sem, c: Cond, f: SV) -> SV
+    val one = s.k(1, 1)
+    val n = s.extract(f, 3, 1)
+    val z = s.extract(f, 2, 1)
+    val cy = s.extract(f, 1, 1)
+    val v = s.extract(f, 0, 1)
+    val hi = s.band(cy, s.bxor(z, one))
+    val gt = s.band(s.bxor(z, one), s.cmp(CcEq, n, v))
+
+    c match
+        CoEq -> z
+        CoNe -> s.bxor(z, one)
+        CoHs -> cy
+        CoLo -> s.bxor(cy, one)
+        CoMi -> n
+        CoPl -> s.bxor(n, one)
+        CoVs -> v
+        CoVc -> s.bxor(v, one)
+        CoHi -> hi
+        CoLs -> s.bxor(hi, one)
+        CoGe -> s.cmp(CcEq, n, v)
+        CoLt -> s.cmp(CcNe, n, v)
+        CoGt -> gt
+        CoLe -> s.bxor(gt, one)
+
+private cond_now(s: Sem, c: Cond) -> SV = cond_sem(s, c, s.state(NZCV, 4))
+
+// The rounding mode `FPCR.RMode` holds.
+private rmode(s: Sem) -> SV = s.extract(s.state(FPCR, 64), 22, 2)
+
+// ORs `fl`, five flags, into `FPSR`'s cumulative ones.
+private raise(s: Sem, fl: SV) = s.set_state(FPSR, s.bor(s.state(FPSR, 64), s.zext(fl, 64)))
+
+// The flags `fcmp`/`fcmpe` of `x` and `y` set — N less, Z equal, C greater, equal or unordered, V
+// unordered — and the status flags the four comparisons raise.
+private fcompare(s: Sem, x: SV, y: SV, signal: bool) -> (SV, SV)
+    val cmp = (p: FPred) -> s.float(SfCmp(p, signal), 1, x, Some(y), None, None)
+    val lt = cmp(FpOlt)
+    val eq = cmp(FpOeq)
+    val ge = cmp(FpUge)
+    val un = cmp(FpUno)
+    val fl = s.bor(s.bor(s.raised(lt), s.raised(eq)), s.bor(s.raised(ge), s.raised(un)))
+
+    (flags_of(s, lt, eq, ge, un), fl)
+
+// The IR's name for a two-operand floating-point instruction.
+private fbin_of(k: FAlu) -> FBin = k match
+    FaAdd -> FbAdd
+    FaSub -> FbSub
+    FaMul -> FbMul
+    FaDiv -> FbDiv
+    FaMax -> FbMax
+    FaMin -> FbMin
+    FaMaxNm -> FbMaxNum
+    FaMinNm -> FbMinNum
+
+// `x` made `w` bits wide: extended (with its sign when `signed`), cut, or as it is.
+private fit(s: Sem, x: SV, w: u32, signed: bool) -> SV =
+    if x.w < w then (if signed then s.sext(x, w) else s.zext(x, w)) else if x.w > w then s.trunc(x, w) else x
+
+// The address an addressing mode names, and a requirement that `sp` be 16-byte aligned where it is the
+// base, which the architecture's stack alignment check makes of an access (`run.sysl`'s model checks it
+// once the program owns `sp`).
+private address_of(s: Sem, mode: AMode) -> SV = mode match
+    AmOff(_) -> s.add(s.r("base", 64), s.r("mode.off", 64))
+    AmIdx(_) -> s.add(s.r("base", 64), s.shl(s.r("index", 64), s.r("mode.shift", 64)))
+    AmFrame(f, _) ->
+        val p = s.frame(frame_base_of(f, "mode.f.s"), s.r("mode.off", 64))
+
+        if f == FrSp then s.need(s.cmp(CcEq, s.band(s.frame(BaSp, s.k(0, 64)), s.k(15, 64)), s.k(0, 64)), SP_ALIGN)
+
+        p
+
+// What a failed `sp` alignment requirement is called.
+val SP_ALIGN = "sp_align"
+
+private frame_base_of(f: FrameRef, slot: string) -> FrameBase = f match
+    FrSlot(_) -> BaSlot(slot)
+    FrIn -> BaIn
+    FrOut -> BaOut
+    FrSp -> BaSp
+    FrFp -> BaFp
+
+// What an LSE read-modify-write `k` stores, from the old value `x` and the operand `y`.
+private ldop_sem(s: Sem, k: LdOpK, x: SV, y: SV) -> SV = k match
+    LkAdd -> s.add(x, y)
+    LkClr -> s.band(x, s.bnot(y))
+    LkEor -> s.bxor(x, y)
+    LkSet -> s.bor(x, y)
+    LkSmax -> s.select(s.cmp(CcSge, x, y), x, y)
+    LkSmin -> s.select(s.cmp(CcSle, x, y), x, y)
+    LkUmax -> s.select(s.cmp(CcUge, x, y), x, y)
+    LkUmin -> s.select(s.cmp(CcUle, x, y), x, y)
+    LkSwp -> y
+
+// The bits of the constant `fmov`'s immediate `abcdefgh` encodes (`VFPExpandImm`): sign `a`, an exponent
+// of `NOT(b)`, `b` repeated, `cd`, and a fraction `efgh` followed by zeros.
+private fp_imm_sem(s: Sem, z: Fz) -> SV
+    val i = s.r("imm", 8)
+    val b = s.extract(i, 6, 1)
+    val reps: u32 = if z == FzD then 8 else 5
+    val zeros: u32 = if z == FzD then 48 else 19
+    val tail = s.concat(s.extract(i, 4, 2), s.concat(s.extract(i, 0, 4), s.k(0, zeros)))
+
+    s.concat(s.extract(i, 7, 1), s.concat(s.bnot(b), s.concat(s.sext(b, reps), tail)))
+
+// What form `op` does.
+semantics(op: MOp) -> Sem
+    val s = new_sem()
+
+    op match
+        MCopy -> s.set("d", s.r("s", 64))
+        MArg(_) -> s.model("an argument is where the convention placed it")
+        MRet(_) -> s.model("a return hands the convention's registers to the caller")
+        MCall(_, _, _, _) -> s.model("a call runs the callee under the convention")
+        MBrk(_) -> s.trap(s.r("k", 16))
+        MSubSp(_) -> s.model("the frame pass moves sp, which the model checks against the stack")
+        MAddSp(_) -> s.model("the frame pass moves sp, which the model checks against the stack")
+        MSaveRegs(_, _, _, _) -> s.model("the frame pass saves registers through sp, which the model checks")
+        MLoadRegs(_, _, _, _) -> s.model("the frame pass restores registers through sp, which the model checks")
+        MSetFp(_) -> s.model("the frame pass sets the frame pointer from sp")
+        MProbe(_) -> s.model("a probe calls the platform's stack check")
+        MSpFromFp(_) -> s.model("the frame pass moves sp from the frame pointer")
+        MAlloca(_) -> s.model("alloca moves the stack the model owns")
+        MSpSave -> s.model("the stack pointer is the model's")
+        MSpRestore -> s.model("the stack pointer is the model's")
+        MTlv(_, _) -> s.model("a thread-local's address is a call through its descriptor")
+        MMovz(sz, _, _) ->
+            val w = sz_bits(sz)
+
+            s.set("d", s.shl(s.r("imm", w), s.r("shift", w)))
+        MMovn(sz, _, _) ->
+            val w = sz_bits(sz)
+
+            s.set("d", s.bnot(s.shl(s.r("imm", w), s.r("shift", w))))
+        MMovk(sz, _, _) ->
+            val w = sz_bits(sz)
+            val at = s.r("shift", w)
+            val kept = s.band(s.r("s", w), s.bnot(s.shl(s.k(0xffff, w), at)))
+
+            s.set("d", s.bor(kept, s.shl(s.r("imm", w), at)))
+        MMovI(sz, _) -> s.set("d", s.r("imm", sz_bits(sz)))
+        MAlu(k, sz, sh, _) ->
+            val w = sz_bits(sz)
+
+            alu_sem(s, k, s.r("n", w), shifted_by(s, sh, s.r("m", w), s.r("amount", w)))
+        MAluI(k, sz, _) ->
+            val w = sz_bits(sz)
+
+            alu_sem(s, k, s.r("n", w), s.r("imm", w))
+        MNeg(sz, fl) ->
+            val w = sz_bits(sz)
+            val (r, f) = subs(s, s.k(0, w), s.r("n", w))
+
+            s.set("d", r)
+
+            if fl then s.set_state(NZCV, f)
+        MMvn(sz) -> s.set("d", s.bnot(s.r("n", sz_bits(sz))))
+        MCmp(sz, sh, _) ->
+            val w = sz_bits(sz)
+
+            s.set_state(NZCV, subs(s, s.r("n", w), shifted_by(s, sh, s.r("m", w), s.r("amount", w))).1)
+        MCmpI(sz, _) -> s.set_state(NZCV, subs(s, s.r("n", sz_bits(sz)), s.r("imm", sz_bits(sz))).1)
+        MCmnI(sz, _) -> s.set_state(NZCV, adds(s, s.r("n", sz_bits(sz)), s.r("imm", sz_bits(sz))).1)
+        MTstI(sz, _) ->
+            val w = sz_bits(sz)
+            val r = s.band(s.r("n", w), s.r("imm", w))
+            val zero = s.k(0, 1)
+
+            s.set_state(NZCV, flags_of(s, sign_bit(s, r), is_zero(s, r), zero, zero))
+        MMul(sz) -> s.set("d", s.mul(s.r("n", sz_bits(sz)), s.r("m", sz_bits(sz))))
+        MMadd(sz) ->
+            val w = sz_bits(sz)
+
+            s.set("d", s.add(s.mul(s.r("n", w), s.r("m", w)), s.r("a", w)))
+        MMsub(sz) ->
+            val w = sz_bits(sz)
+
+            s.set("d", s.sub(s.r("a", w), s.mul(s.r("n", w), s.r("m", w))))
+        MMulh(signed) ->
+            val p = s.mul(fit(s, s.r("n", 64), 128, signed), fit(s, s.r("m", 64), 128, signed))
+
+            s.set("d", s.extract(p, 64, 64))
+        MMull(signed) -> s.set("d", s.mul(fit(s, s.r("n", 32), 64, signed), fit(s, s.r("m", 32), 64, signed)))
+        MDiv(signed, sz) -> div_sem(s, signed, sz_bits(sz))
+        MShiftV(k, sz) -> s.set("d", shifted_by(s, k, s.r("n", sz_bits(sz)), s.r("m", sz_bits(sz))))
+        MShiftI(k, sz, _) -> s.set("d", shifted_by(s, k, s.r("n", sz_bits(sz)), s.r("amount", sz_bits(sz))))
+        MBfx(signed, sz, _, _) ->
+            val w = sz_bits(sz)
+            val keep = s.sub(s.k(u128(w), w), s.r("width", w))
+            val field = s.band(s.lshr(s.r("n", w), s.r("lsb", w)), s.lshr(s.k(mask(w), w), keep))
+
+            s.set("d", if signed then s.ashr(s.shl(field, keep), keep) else field)
+        MClz(sz) -> s.set("d", s.count(CtClz, s.r("n", sz_bits(sz))))
+        MRbit(sz) -> s.set("d", s.count(CtBitrev, s.r("n", sz_bits(sz))))
+        MRev(sz) -> s.set("d", s.count(CtBswap, s.r("n", sz_bits(sz))))
+        MCset(c, sz) -> s.set("d", s.zext(cond_now(s, c), sz_bits(sz)))
+        MCsel(c, sz) -> s.set("d", s.select(cond_now(s, c), s.r("n", sz_bits(sz)), s.r("m", sz_bits(sz))))
+        MCneg(c, sz) ->
+            val w = sz_bits(sz)
+            val x = s.r("n", w)
+
+            s.set("d", s.select(cond_now(s, c), s.sub(s.k(0, w), x), x))
+        MFAlu(k, z) ->
+            val w = fz_bits(z)
+            val r = s.float(SfBin(fbin_of(k)), w, s.r("n", w), Some(s.r("m", w)), None, Some(rmode(s)))
+
+            s.set("d", r)
+            raise(s, s.raised(r))
+        MFUn(k, z) ->
+            val w = fz_bits(z)
+            val x = s.r("n", w)
+            val sign = u128(1) << u128(w - 1)
+
+            k match
+                FnNeg -> s.set("d", s.bxor(x, s.k(sign, w)))
+                FnAbs -> s.set("d", s.band(x, s.k(mask(w) ^ sign, w)))
+                FnSqrt ->
+                    val r = s.float(SfSqrt, w, x, None, None, Some(rmode(s)))
+
+                    s.set("d", r)
+                    raise(s, s.raised(r))
+        MFMadd(z) ->
+            val w = fz_bits(z)
+            val r = s.float(SfFma, w, s.r("n", w), Some(s.r("m", w)), Some(s.r("a", w)), Some(rmode(s)))
+
+            s.set("d", r)
+            raise(s, s.raised(r))
+        MFCmp(z) -> fcmp_sem(s, z, false)
+        MFCmpE(z) -> fcmp_sem(s, z, true)
+        MFCcmp(c, _, z) ->
+            val w = fz_bits(z)
+            val holds = cond_now(s, c)
+            val (f, fl) = fcompare(s, s.r("n", w), s.r("m", w), false)
+
+            s.set_state(NZCV, s.select(holds, f, s.r("nzcv", 4)))
+            raise(s, s.select(holds, fl, s.k(0, 5)))
+        MFCsel(c, z) -> s.set("d", s.select(cond_now(s, c), s.r("n", fz_bits(z)), s.r("m", fz_bits(z))))
+        MFCvt(to) ->
+            val from = if to == FzD then 32 else 64
+            val r = s.float(SfCvt, fz_bits(to), s.r("n", from), None, None, Some(rmode(s)))
+
+            s.set("d", r)
+            raise(s, s.raised(r))
+        MIToF(signed, sz, z) ->
+            val r = s.float(SfIToF(signed), fz_bits(z), s.r("n", sz_bits(sz)), None, None, Some(rmode(s)))
+
+            s.set("d", r)
+            raise(s, s.raised(r))
+        MFToI(signed, z, sz) ->
+            val r = s.float(SfFToI(signed), sz_bits(sz), s.r("n", fz_bits(z)), None, None, None)
+
+            s.set("d", r)
+            raise(s, s.raised(r))
+        MFMovI(z, _) -> s.set("d", fp_imm_sem(s, z))
+        MFZero(z) -> s.set("d", s.k(0, fz_bits(z)))
+        MFFromG(z) -> s.set("d", s.r("n", fz_bits(z)))
+        MGFromF(z) -> s.set("d", s.r("n", fz_bits(z)))
+        MMrs(r) -> s.set("d", s.state(if r == SrFpcr then FPCR else FPSR, 64))
+        MMsr(r) -> s.set_state(if r == SrFpcr then FPCR else FPSR, s.r("s", 64))
+        MLdr(a, sz, mode) ->
+            val p = address_of(s, mode)
+            val v = s.load(p, 8 * access_bytes(a))
+
+            s.set("d", fit(s, v, class_bits(access_class(a, sz)), access_signed(a)))
+        MStr(a, mode) ->
+            val t = s.r("t", class_bits(access_class(a, if a == AcX then SzX else SzW)))
+            val p = address_of(s, mode)
+
+            s.store(p, fit(s, t, 8 * access_bytes(a), false))
+        MFrameAddr(f, _) -> s.set("d", s.frame(frame_base_of(f, "f.s"), s.r("off", 64)))
+        MAdr(_, _) -> s.set("d", s.sym("sym", s.r("off", 64)))
+        MLdar(a, _) ->
+            val v = s.load(s.r("p", 64), 8 * access_bytes(a), true)
+
+            s.set("d", fit(s, v, class_bits(atomic_class(a)), false))
+        MStlr(a) -> s.store(s.r("p", 64), fit(s, s.r("v", class_bits(atomic_class(a))), 8 * access_bytes(a), false), true)
+        MLdOp(k, a, _, _) ->
+            val bits = 8 * access_bytes(a)
+            val cw = class_bits(atomic_class(a))
+            val p = s.r("p", 64)
+            val old = s.load(p, bits, true)
+
+            s.store(p, ldop_sem(s, k, old, fit(s, s.r("v", cw), bits, false)), true)
+            s.set("d", fit(s, old, cw, false))
+        MCas(a, _, _) ->
+            val bits = 8 * access_bytes(a)
+            val cw = class_bits(atomic_class(a))
+            val p = s.r("p", 64)
+            val old = s.load(p, bits, true)
+            val hit = s.cmp(CcEq, old, fit(s, s.r("e", cw), bits, false))
+
+            s.store(p, s.select(hit, fit(s, s.r("n", cw), bits, false), old), true)
+            s.set("d", fit(s, old, cw, false))
+        MCasp(_, _) ->
+            val p = s.r("p", 64)
+            val old = s.load(p, 128, true)
+            val lo = s.extract(old, 0, 64)
+            val hi = s.extract(old, 64, 64)
+            val hit = s.band(s.cmp(CcEq, lo, s.r("e0", 64)), s.cmp(CcEq, hi, s.r("e1", 64)))
+
+            s.store(p, s.select(hit, s.concat(s.r("n1", 64), s.r("n0", 64)), old), true)
+            s.set("d0", lo)
+            s.set("d1", hi)
+        MLdp ->
+            val v = s.load(s.r("p", 64), 128, true)
+
+            s.set("d0", s.extract(v, 0, 64))
+            s.set("d1", s.extract(v, 64, 64))
+        MStp -> s.store(s.r("p", 64), s.concat(s.r("b", 64), s.r("a", 64)), true)
+        MDmb(_) -> ()
+        MB -> s.branch("t")
+        MBcond(c) ->
+            s.branch_if(cond_now(s, c), "t")
+            s.branch("f")
+        MCb(nz, sz) ->
+            val w = sz_bits(sz)
+
+            s.branch_if(s.cmp(if nz then CcNe else CcEq, s.r("n", w), s.k(0, w)), "t")
+            s.branch("f")
+
+    s
+end semantics
+
+// `x k y` written to `d`, and the flags where `k` sets them.
+private alu_sem(s: Sem, k: Alu, x: SV, y: SV)
+    k match
+        AlAdd -> s.set("d", s.add(x, y))
+        AlSub -> s.set("d", s.sub(x, y))
+        AlAnd -> s.set("d", s.band(x, y))
+        AlOrr -> s.set("d", s.bor(x, y))
+        AlEor -> s.set("d", s.bxor(x, y))
+        AlAdds ->
+            val (r, f) = adds(s, x, y)
+
+            s.set("d", r)
+            s.set_state(NZCV, f)
+        AlSubs ->
+            val (r, f) = subs(s, x, y)
+
+            s.set("d", r)
+            s.set_state(NZCV, f)
+
+// `sdiv`/`udiv`: 0 for a zero divisor and, signed, MIN for MIN / −1, as the architecture defines them
+// where the IR's division does not.
+private div_sem(s: Sem, signed: bool, w: u32)
+    val x = s.r("n", w)
+    val y = s.r("m", w)
+    val zero = s.k(0, w)
+    var q = s.div(if signed then DvDivS else DvDivU, x, y)
+
+    if signed
+        val min = s.k(u128(1) << u128(w - 1), w)
+        val wraps = s.band(s.cmp(CcEq, x, min), s.cmp(CcEq, y, s.k(mask(w), w)))
+
+        q = s.select(wraps, min, q)
+
+    s.set("d", s.select(s.cmp(CcEq, y, zero), zero, q))
+
+private fcmp_sem(s: Sem, z: Fz, signal: bool)
+    val w = fz_bits(z)
+    val (f, fl) = fcompare(s, s.r("n", w), s.r("m", w), signal)
+
+    s.set_state(NZCV, f)
+    raise(s, fl)
