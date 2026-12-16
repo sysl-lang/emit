@@ -177,6 +177,12 @@ struct Checker
     goto_vms: Buf[Buf[usize]]
     // The association each generic selection chose, by the selection's identity (`selected`).
     chosen: Map[&ExprKind, Expr]
+    // The member of a transparent union each argument converted to initializes, by the argument's
+    // identity (D814); an argument of the union's own type has none.
+    transparent: Map[&ExprKind, usize] = map()
+    // The items of each `__builtin_os_log_format` buffer, by the identity of the call's first argument
+    // (D816).
+    os_logs: Map[&ExprKind, Buf[OsLogItem]] = map()
     // The symbol of the function whose body is being checked.
     func: Option[usize] = None
     // Whether the record whose members are defined next is an anonymous structure or union.
@@ -318,10 +324,17 @@ impl Checker
                 None -> t_error()
             Record(is_union, tag, members) ->
                 val h = self.attributes(s.record_attrs)
+                val t = self.record_type(is_union, tag, members, s.span, alone, RecordRules(s.pack, h.packed, h.aligned))
 
-                self.ignored(h, true, true, false, false)
-                self.record_type(is_union, tag, members, s.span, alone, RecordRules(s.pack, h.packed, h.aligned))
-            EnumType(tag, items) ->
+                // A union's definition takes `transparent_union` (D814).
+                if is_union && members.is_some() && h.transparent_at.is_some() then
+                    self.make_transparent(t, h.transparent_at.unwrap())
+                    self.ignored(h.without_transparent(), true, true, false, false)
+                else
+                    self.ignored(h, true, true, false, false)
+
+                t
+            EnumType(tag, items, under) ->
                 val h = self.attributes(s.record_attrs)
 
                 // GCC's packed enumeration is as small as its values allow, a type cmit does not make.
@@ -330,7 +343,10 @@ impl Checker
                     None -> ()
 
                 self.ignored(h, false, true, true, true)
-                self.enum_type(tag, items, s.span, alone)
+
+                under match
+                    Some(tn) -> self.fixed_enum_type(tag, items, *tn, s.span, alone)
+                    None -> self.enum_type(tag, items, s.span, alone)
             AtomicOf(tn, at) ->
                 val t = self.type_name(*tn)
 
@@ -361,6 +377,9 @@ impl Checker
             elif specifier && is_atomic(t) then "atomic"
             elif specifier && (t.q.is_const || t.q.is_volatile || t.q.is_restrict) then "qualified"
             elif !self.tables.is_complete(t) then "incomplete"
+            // GNU's empty struct or union holds no value to read or write atomically; clang makes it a
+            // byte (D812).
+            elif self.tables.is_empty_record(t) then "empty"
             else ""
 
         if why == "" then return false
@@ -572,7 +591,7 @@ impl Checker
                 md.specs.base match
                     Record(_, "", _) -> self.err(md.span, "an unnamed struct or union member is not C99: give it a name")
                     // An enumeration's constants alone, as clang lets them be declared here.
-                    EnumType("", _) -> ()
+                    EnumType("", _, _) -> ()
                     _ -> self.warn(md.specs.span, "declaration does not declare anything")
 
             for j in 0..<md.items.len()
@@ -693,7 +712,20 @@ impl Checker
             self.err(at, s"the record is too large for the ${self.address_bits()}-bit address space")
             return
 
-        if named == 0 then self.err(at, s"a ${if rec.is_union then "union" else "struct"} needs at least one named member")
+        // A record with no member at all — a `_Static_assert` is none (C11 §6.7.2.1p1 lists it beside
+        // them) — is GNU's empty one in a header: size 0, alignment 1 (D812). The unit's own file is
+        // held to C17, whose grammar has no such record.
+        var any = false
+
+        for md in ms
+            if md.assertion.is_none() then any = true
+
+        val kind = if rec.is_union then "union" else "struct"
+
+        if !any then
+            if !self.in_header(at) then self.err(at, s"a ${kind} needs at least one member")
+        elif named == 0 then
+            self.err(at, s"a ${kind} needs at least one named member")
 
         rec.size = align_up(if rec.is_union then size else (bits + 7) / 8, align)
 
@@ -771,6 +803,10 @@ impl Checker
 
                             if !was.is_enum then
                                 self.err(at, s"'${tag}' is already declared in this scope as another kind of tag")
+                            elif self.tables.enums[was.id].fixed.is_some() && !self.tables.enums[was.id].defined then
+                                val k = self.tables.enums[was.id].fixed.unwrap()
+
+                                self.err(at, s"'enum ${tag}' was declared with the underlying type '${int_name(k)}', so its definition must name it too")
                             else
                                 self.err(at, s"redefinition of 'enum ${tag}'")
 
@@ -820,8 +856,114 @@ impl Checker
                         None -> ()
 
                 info.complete = true
+                info.defined = true
                 ctype(TEnum(id))
     end enum_type
+
+    // `enum tag : under`, with its enumerators `items` when it is a definition: C23's enum with a fixed
+    // underlying type (§6.7.2.2, D810), read in a header only. It is complete from its first
+    // declaration; `enum tag : under;` alone declares it, every declaration names the same type, and
+    // each enumerator's value must be one that type holds. The enumerators have the enum's own type.
+    private fixed_enum_type(*self, tag: string, items: Option[Buf[Enumerator]], under: TypeName, at: Span, alone: bool) -> CType
+        if !self.in_header(under.span) then
+            self.err(under.span, "an enum with a fixed underlying type is C23, which cmit reads only in a header")
+
+        val k = self.underlying_type(under)
+
+        // C23 §6.7.2.2p6: with no enumerators, the form is a declaration of its own.
+        if items.is_none() && !alone then
+            self.err(at, s"'enum ${tag} : ${int_name(k)}' declares the enum only alone, as 'enum ${tag} : ${int_name(k)};': elsewhere write 'enum ${tag}'")
+
+        if tag != "" then
+            self.tags.declare(tag, TagRef(true, self.tables.enums.len())) match
+                Some(was) ->
+                    self.tags.declare(tag, was)
+
+                    if !was.is_enum then
+                        self.err(at, s"'${tag}' is already declared in this scope as another kind of tag")
+                        return t_error()
+
+                    val info = self.tables.enums[was.id]
+
+                    info.fixed match
+                        Some(j) ->
+                            if j != k then
+                                self.err(at, s"'enum ${tag}' is declared again with the underlying type '${int_name(k)}', not its '${int_name(j)}'")
+                                return t_error()
+                        None ->
+                            self.err(at, s"'enum ${tag}' was defined with no underlying type, so none may be named for it now")
+                            return t_error()
+
+                    items match
+                        Some(es) ->
+                            if info.defined then
+                                self.err(at, s"redefinition of 'enum ${tag}'")
+                                return t_error()
+
+                            self.fixed_enumerators(was.id, es)
+                        None -> ()
+
+                    return ctype(TEnum(was.id))
+                None -> ()
+
+        val id = self.tables.enums.len()
+
+        self.tables.enums.push(EnumInfo(tag, true, self.tables.target.signed(k), at, Some(k)))
+
+        items match
+            Some(es) -> self.fixed_enumerators(id, es)
+            None -> ()
+
+        ctype(TEnum(id))
+    end fixed_enum_type
+
+    // The integer kind the underlying type `under` names, its qualifiers set aside as C23 sets them
+    // (§6.7.2.2p5); `int` after a diagnostic. It may not be an enum, nor anything but an integer type.
+    private underlying_type(*self, under: TypeName) -> IntKind
+        val t = self.type_name(under)
+
+        t.kind match
+            TInt(k) -> return k
+            TError -> return IInt
+            TEnum(_) -> self.err(under.span, s"an enum's underlying type may not be an enum, as '${self.show(unqual(t))}' is")
+            _ -> self.err(under.span, s"an enum's underlying type must be an integer type, not '${self.show(t)}'")
+
+        IInt
+    end underlying_type
+
+    // The enumerators `es` of the fixed enum `id`, each a constant of the enum's own type (C23
+    // §6.7.2.2p15). A value written, or the one after the last, must be one the underlying type holds,
+    // as written: `-1` is not an `unsigned int`'s, and 256 is not an `unsigned char`'s.
+    private fixed_enumerators(*self, id: usize, es: Buf[Enumerator])
+        val info = self.tables.enums[id]
+        val k = info.fixed.unwrap()
+        val target = self.tables.target
+        val hi = i128(target.umax(k))
+        val lo = if target.signed(k) then -hi - 1 else i128(0)
+        var next: i128 = 0
+
+        info.defined = true
+
+        for i in 0..<es.len()
+            es[i].value match
+                Some(e) ->
+                    self.typed_constant(e, s"the value of enumerator '${es[i].name}'") match
+                        Some((v, ty)) ->
+                            val unsigned64 = v < 0 && !target.signed(self.tables.int_kind(ty))
+
+                            next = if unsigned64 then i128(v) + (i128(1) << 64) else i128(v)
+                        None -> next = lo
+                None -> ()
+
+            if next < lo || next > hi then
+                self.err(es[i].span, s"the value of enumerator '${es[i].name}' (${next}) does not fit the enum's underlying type '${int_name(k)}'")
+                next = lo
+
+            val s: &Sym = Sym(es[i].name, SymKind.EnumConst, ctype(TEnum(id)), i64.wrap(next), es[i].span, Linkage.NoLinkage, true, false, false)
+
+            self.declare_ordinary(s)
+            next += 1
+    end fixed_enumerators
 
     // -- declarators ------------------------------------------------------------------------------
 
@@ -1075,7 +1217,18 @@ impl Checker
                             self.err(at, s"the 'aligned' attribute on a typedef is supported only where it asks for the type's own alignment (${own}): a type's alignment is its own")
                     None -> ()
 
-                self.ignored(asks, true, false, false, false)
+                // A typedef naming the union its own specifiers define takes `transparent_union` for
+                // that union, as the SDK's `dispatch_object_t` is written (D814).
+                val defines_union = d.specs.base match
+                    Record(true, _, Some(_)) -> is_record(dd.ty) && self.tables.same_type(unqual(dd.ty), unqual(base))
+                    _ -> false
+
+                if defines_union && asks.transparent_at.is_some() then
+                    self.make_transparent(dd.ty, asks.transparent_at.unwrap())
+                    self.ignored(asks.without_transparent(), true, false, false, false)
+                else
+                    self.ignored(asks, true, false, false, false)
+
                 self.no_label(item.decl, "a typedef")
 
                 val s: &Sym = Sym(dd.name, SymKind.Typedef, dd.ty, 0, dd.span, Linkage.NoLinkage, true, false, false)
@@ -1248,7 +1401,7 @@ impl Checker
 
         val declares = s.base match
             Record(_, tag, _) -> tag != ""
-            EnumType(_, _) -> true
+            EnumType(_, _, _) -> true
             _ -> false
 
         if !declares then

@@ -87,14 +87,22 @@ with what cmit does, not what clang does (D760):
 | `__inline`, `__restrict`, `__signed`, `__const`, `__volatile`, `__alignof`, `__thread`, `__typeof__`, `__extension__` | the keywords they spell (D769) |
 | `__builtin_va_list`, `__int128_t`, `__uint128_t`, `_Float16` | `char *`; 16-byte storage with no arithmetic; an incomplete type (D772, D774, D775) |
 | `__builtin_expect`, `__builtin_constant_p`, `__builtin_bswap*`, `__builtin_fabs*`, `__builtin_trap`, `__builtin_unreachable` | the IR's operations (D765) |
-| in a header only: a repeated typedef under C99, an empty declaration, an enumerator past `int`, a zero-length array | accepted as clang accepts them in a system header; refused in the unit's own file (D782, D783, D787) |
+| `__builtin_os_log_format`, `__builtin_os_log_format_buffer_size` | clang's buffer, byte for byte; the size an integer constant expression; a format clang would warn of refused (D816) |
+| `transparent_union` | a parameter takes any member's type and every argument is passed as the first member, as clang passes it; the members checked as GCC checks them (D814, D815) |
+| in a header only: a repeated typedef under C99, an empty declaration, an enumerator past `int`, a zero-length array, an enum with a fixed underlying type, an empty struct or union | accepted as clang accepts them in a system header; refused in the unit's own file (D782, D783, D787, D810, D812). A fixed enum is C23's, a `bool` one converting as `bool` does, unlike clang (D811); an empty record has size 0 and is not passed on Darwin arm64 (D813) |
+| blocks (`^`) | not read: `__BLOCKS__` is never defined and a `^` declarator is refused (D817) |
 
-Not read, and why: blocks (`os/activity.h`'s `os_block_t`; cmit has none); `os/log.h`, which needs
-clang's `__builtin_os_log_format`; an enum with a fixed underlying type (`enum e : uint64_t`, C23,
-in `malloc/malloc.h` and `net/if_var_status.h`); a struct with no members (`sys/user.h`); headers
-of frameworks (`xcselect.h` reads `CoreFoundation/`). `notify.h` needs `bool` from
-`<dispatch/dispatch.h>`, which it includes only under `__BLOCKS__`; clang `-fno-blocks` stops there
-too.
+Not read, and why: blocks — `os/activity.h` names `os_block_t`, which `os/base.h` declares only
+under `__BLOCKS__`, and `AppleEXR.h` declares a block type unasked; clang `-fno-blocks` refuses both
+at the same places (D817). Headers of frameworks (`xcselect.h` reads `CoreFoundation/`). `notify.h`
+needs `bool` from `<dispatch/dispatch.h>`, which it includes only under `__BLOCKS__`; clang
+`-fno-blocks` stops there too. The `os_log()` macros of `os/log.h` do not compile in a unit, though the
+header does: they need GNU statement expressions and the `section` attribute, which cmit does not
+read; the builtins they call are cmit's (D816).
+
+**Decided (Claude, 2026-12-16, D810–D817):** fixed enums and empty records are read in a header,
+transparent unions and the os_log builtins anywhere, blocks nowhere; each entry in `decisions.md`
+says where EMIT differs from clang and why.
 
 `time.h` is the SDK's. **`threads.h` (§7.26) is cmit's own, as libSystem has none**: each type is
 its pthread counterpart (`thrd_t` a `pthread_t`, `mtx_t` a `pthread_mutex_t`, `cnd_t`, `once_flag`,

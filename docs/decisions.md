@@ -7078,3 +7078,105 @@ using the pattern would compile under.
 or `#import`) and marks it as `#pragma once` marks it, so it is never read again. `<dns_util.h>`
 uses it.
 **Why:** clang's meaning in C, and the one Apple's headers are written to.
+
+## D810. An enum with a fixed underlying type is read in a header, as C23 has it
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D810)*
+
+**Decision:** in a header, `enum e : T { … }` (C23 §6.7.2.2) has `T`'s size, alignment and
+conversions; `T` is the unqualified, non-atomic integer type named (an enum is refused, `an enum's
+underlying type may not be an enum`, and so is any other type). Each enumerator has the enum's type,
+which is compatible with `T` and promotes as `T` does, and must fit `T` (`the value of enumerator
+'X' (N) does not fit the enum's underlying type 'T'`). `enum e : T;` alone declares it; elsewhere it
+is `enum e`. A later declaration must name the same `T`, a definition of an enum first declared with a
+`T` must name it too, and an enum defined without one may not gain one. In the unit's own file the
+`:` is refused (`an enum with a fixed underlying type is C23, which cmit reads only in a header`).
+**Alternatives:** *accept it everywhere* — cmit is a C17 compiler, and D787 holds the unit to C17.
+*Clang's laxer rules* (`enum C : unsigned { C0 = -1 }` wraps, `enum H : int x;` is taken) — each is a
+silent change of value or a declaration C23 forbids; refusing costs no SDK header anything.
+**Why:** `malloc/malloc.h` and `net/if_var_status.h` write `enum : uint64_t`, and C23 says exactly
+what it means.
+
+## D811. A conversion to an enum whose underlying type is `bool` is a conversion to `bool`
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D811)*
+
+**Decision:** a value converted to `enum b : bool` becomes 0 or 1 by comparison with 0, as a
+conversion to `bool` does (`(enum b)2` and `(enum b)0.5` are 1). Clang 21 keeps the low bit instead
+(both are 0).
+**Alternatives:** *clang's low bit* — makes `(enum b)2` false, which no reading of C23 §6.3.1.2 gives.
+**Why:** C23 says the enum's conversions are its underlying type's; this is where EMIT differs from
+clang on purpose.
+
+## D812. A header's struct or union may be empty, of size 0, as GNU's is
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D812)*
+
+**Decision:** in a header, `struct s {};` (and a union) has size 0 and alignment 1; its objects take no
+room, so two may share an address. `{}` initializes one; an initializer that would brace-elide into one
+is refused (`an initializer for 'struct e', which has no members, needs braces of its own: '{}'`),
+as clang refuses it. `_Atomic` of one is refused (clang makes it size 1, which the plain type is not).
+The subtraction of two pointers to one is refused (`'-' between pointers to 'struct e', whose size is
+0: there is no count of elements between them`), as GCC's division by zero would be meaningless. In the
+unit's own file a record with no member is still refused (`a struct needs at least one member`); the
+parser no longer refuses it, so the checker can say where.
+**Alternatives:** *size 1, as C++* — differs from GCC and clang in C and breaks `sys/user.h`'s layout.
+*Accept pointer subtraction yielding 0* — a silent answer with no meaning.
+**Why:** `sys/user.h` declares one; GCC's rule is the platform's.
+
+## D813. An empty struct is not passed or returned on Darwin arm64
+*2026-12-16 · `aarch64.md` § The calling convention · Decided (Claude, 2026-12-16, D813)*
+
+**Decision:** an argument or result of size 0 takes no register and no stack slot, through `...` too,
+and `va_arg` of one reads nothing, as clang's Darwin ABI ignores it.
+**Why:** the platform's own compiler's answer, checked by cross-compiled callers and callees
+(`driver/tests_gnu_abi.sysl`).
+
+## D814. A transparent union parameter takes any member's type and is passed as its first member
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D814)*
+
+**Decision:** `__attribute__((transparent_union))` on a union's definition (in any file: it is not a
+grammar extension, and `__has_attribute` now answers 1) makes a parameter of the type take an
+argument of the union's own type or one assignable to a member: the first such member, where a null
+pointer constant or a `void *` goes to the first pointer member. Every argument and parameter of the
+type is passed as its first member is, as clang passes it. Anywhere but a parameter it is a plain
+union. On anything but a union's definition the attribute is ignored with a warning.
+**Alternatives:** *pass it as a union* — GCC's and clang's ABIs pass the first member; a union of a
+pointer passed in memory would break every `dispatch_*` call. *Clang's choice of member by
+compatibility first* — no case in the SDK tells them apart, and assignment's rules are C's own.
+**Why:** `dispatch/object.h`, `xpc/xpc.h`, `dns_sd.h` and `os/trace.h` declare their object types so.
+
+## D815. A transparent union's members are checked as GCC checks them
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D815)*
+
+**Decision:** a transparent union needs a member; each member must be an integer or a pointer (not
+atomic, not a bit-field) of the first member's size. Each is refused with its own message.
+**Why:** every member is passed as the first is; a member of another size or class could not be.
+
+## D816. Clang's os_log builtins are built, byte for byte
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D816)*
+
+**Decision:** `__builtin_os_log_format_buffer_size(fmt, …)` is an integer constant expression of
+type `size_t` whose arguments are not evaluated; `__builtin_os_log_format(buf, fmt, …)` writes the
+buffer to `buf` (any object pointer) and is `buf` as a `void *`. Both are in `__has_builtin`, in
+any file. The layout is clang's: a summary byte (1 private, 2 non-scalar), the item count, and each
+item's descriptor (kind << 4 | privacy), size and data; a mask, a `*` width, a `*` precision and a
+string's count are items before the argument's; arguments are default-promoted. Where clang warns
+and writes something, cmit refuses: a format not a plain string literal, a count of arguments the
+format does not take, an argument of the wrong class for its conversion, a mask type outside 1-8
+characters, `%n`, `%@`, `%1$d`, `%P` without a precision, an annotated `%%`, more than 255 items.
+**Alternatives:** *`__has_builtin` false* — `os/log.h` has no fallback but `#error`, so the header
+would stay unread. *Accept what clang warns of* — a buffer logd reads differently from what the
+program meant.
+**Why:** `os/log.h`, `os/signpost.h` and `os/trace.h` need them, and the buffer is read by libSystem,
+so only clang's layout is right. The `os_log()` macros themselves also need GNU statement expressions
+and the `section` attribute, which cmit does not read: the headers compile, and the builtins called
+directly match clang's bytes.
+
+## D817. Blocks are not read; the headers that need them stay unread
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D817)*
+
+**Decision:** cmit does not define `__BLOCKS__` and does not read `^` declarators; one is refused as
+`'^' declares a block, Apple's extension that cmit does not read (clang reads it with -fblocks)`.
+`os/activity.h` and `AppleEXR.h` stay unread: clang `-fno-blocks` refuses both at the same places.
+**Alternatives:** *implement blocks* — a closure ABI and a runtime (`_NSConcreteStackBlock`,
+copy/dispose helpers) for two headers. *Skip a `^` declarator silently* — a header's later use of
+the type would fail somewhere less clear.
+**Why:** blocks are not C; every other header asks `__BLOCKS__` before using them.

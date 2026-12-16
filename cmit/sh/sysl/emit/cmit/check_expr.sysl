@@ -728,6 +728,12 @@ impl Checker
                     self.err(at, s"'-' between pointers to the incomplete type '${self.show(pa)}'")
                     return bad()
 
+                // A difference counts elements, so it divides by their size: GNU's empty struct and a
+                // header's zero-length array have none (D813), and GCC refuses the same.
+                if self.tables.size_of(pa) == Some(u64(0)) then
+                    self.err(at, s"'-' between pointers to '${self.show(pa)}', whose size is 0: there is no count of elements between them")
+                    return bad()
+
                 return einfo(t_int_of(self.tables.target.ptrdiff_type))
 
         if op == "<" || op == ">" || op == "<=" || op == ">=" || op == "==" || op == "!=" then
@@ -869,37 +875,67 @@ impl Checker
     // Whether the value `v` may be assigned to an object of type `to` (§6.5.16.1p1); reports why
     // not, naming the context as `what`.
     assignable(*self, to: CType, v: EInfo, what: string, at: Span) -> bool
+        val problem = self.assign_problem(to, v, what)
+
+        if problem == "" then return true
+
+        self.err(at, problem)
+        false
+    end assignable
+
+    // Why the value `v` may not be assigned to an object of type `to` (§6.5.16.1p1), naming the
+    // context as `what`; `""` when it may.
+    assign_problem(self, to: CType, v: EInfo, what: string) -> string
         val t = unqual(to)
 
-        if is_error(t) || is_error(v.ty) then return true
+        if is_error(t) || is_error(v.ty) then return ""
 
-        if is_arithmetic(t) && is_arithmetic(v.ty) then return true
+        if is_arithmetic(t) && is_arithmetic(v.ty) then return ""
 
-        if t.kind is TInt(Bool) && is_ptr(v.ty) then return true
+        if t.kind is TInt(Bool) && is_ptr(v.ty) then return ""
 
-        if is_record(t) && self.tables.compatible_unqual(t, v.ty) then return true
+        if is_record(t) && self.tables.compatible_unqual(t, v.ty) then return ""
 
         if is_ptr(t) then
-            if v.is_null then return true
+            if v.is_null then return ""
 
             if is_ptr(v.ty) then
                 val lp = pointee(t)
                 val rp = pointee(v.ty)
                 val fits = self.tables.compatible_unqual(lp, rp) || (is_void(lp) && !is_func(rp)) || (is_void(rp) && !is_func(lp))
 
-                if !fits then
-                    self.err(at, s"incompatible pointer types in ${what}: '${self.show(to)}' from '${self.show(v.ty)}'")
-                    return false
+                if !fits then return s"incompatible pointer types in ${what}: '${self.show(to)}' from '${self.show(v.ty)}'"
 
-                if !quals_within(rp.q, lp.q) then
-                    self.err(at, s"${what} of '${self.show(to)}' from '${self.show(v.ty)}' discards qualifiers")
-                    return false
+                if !quals_within(rp.q, lp.q) then return s"${what} of '${self.show(to)}' from '${self.show(v.ty)}' discards qualifiers"
 
-                return true
+                return ""
 
-        self.err(at, s"incompatible types in ${what}: '${self.show(to)}' from '${self.show(v.ty)}'")
-        false
-    end assignable
+        s"incompatible types in ${what}: '${self.show(to)}' from '${self.show(v.ty)}'"
+    end assign_problem
+
+    // Argument `v`, written as `arg`, for a parameter of type `to` in a call with a prototype: as by
+    // assignment (§6.5.2.2p7), or, for a transparent union (D814) the argument's type is not, to the
+    // first member it may be assigned to — a pointer member takes a null pointer constant or a `void *`
+    // first — which `transparent` records for the lowering, as clang chooses it.
+    private argument(*self, to: CType, v: EInfo, arg: Expr, what: string)
+        if self.tables.transparent_first(to).is_none() || is_error(v.ty) || self.tables.compatible_unqual(unqual(to), v.ty) then
+            val _ = self.assignable(to, v, what, arg.span)
+            return
+
+        val members = to.kind match
+            TRecord(id) -> self.tables.records[id].members
+            _ -> return
+        val null_or_void = v.is_null || (is_ptr(v.ty) && is_void(pointee(v.ty)))
+
+        for k in 0..<members.len()
+            val m = members[k].ty
+
+            if (is_ptr(m) && null_or_void) || self.assign_problem(m, v, what) == "" then
+                self.transparent.put(arg.kind, k)
+                return
+
+        self.err(arg.span, s"incompatible type in ${what}: '${self.show(v.ty)}' is neither the transparent union '${self.show(to)}' nor assignable to any of its members")
+    end argument
 
     // `test ? yes : no`, the operands' values checked and converted.
     private conditional(*self, test: Expr, c: EInfo, y: EInfo, n: EInfo, at: Span) -> EInfo
@@ -1436,6 +1472,8 @@ impl Checker
                 plain_builtin(n) match
                     Some(arity) -> return self.plain_call(n, arity, args, at)
                     None -> ()
+
+                if is_os_log_builtin(n) then return self.os_log_call(n, args, at)
             _ -> ()
 
         val f = self.rvalue(callee)
@@ -1461,7 +1499,7 @@ impl Checker
                         return einfo(unqual(ret))
 
                     for i in 0..<params.len()
-                        self.assignable(params[i], vs[i], s"argument ${i + 1} of ${who}", args[i].span)
+                        self.argument(params[i], vs[i], args[i], s"argument ${i + 1} of ${who}")
                 else
                     // A function an old-style definition gives: each argument converted to its
                     // parameter's promotion as by assignment, any past them promoted (clang's reading
@@ -1582,6 +1620,13 @@ impl Checker
                 // surround. clang's words.
                 if is_atomic(ty) then
                     self.err(init.span, s"illegal initializer type '${self.show(ty)}'")
+                    return ty
+
+                // `{}`, which C17 has not: GNU's empty struct or union takes it, its only initializer
+                // (D812); anything else needs an item.
+                if items.is_empty() then
+                    if !self.tables.is_empty_record(ty) then self.err(init.span, "an initializer list needs at least one item")
+
                     return ty
 
                 if self.char_array_name(ty).is_some() && items.len() == 1 && items[0].designators.is_empty() then
@@ -1785,6 +1830,13 @@ impl Checker
                         if is_static && !is_error(v.ty) then
                             self.err(e.span, "the initializer of an object with static storage must be a constant")
 
+                        *i += 1
+                        return
+
+                    // An empty struct or union holds nothing an item could go to: the item is not
+                    // passed on to the next member, as clang refuses it too (D812).
+                    if self.tables.is_empty_record(ty) then
+                        self.err(e.span, s"an initializer for '${self.show(ty)}', which has no members, needs braces of its own: '{}'")
                         *i += 1
                         return
 
