@@ -8088,8 +8088,9 @@ a general one whose every rule needs its own proof.
 *2026-12-16 · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-16, D955)*
 
 **Decision:** a trial that takes a value shares every member of its family it does not take; it does
-not try each member shared and not shared. A value already shared, or one whose family holds the
-parameter a test was moved to, is not a candidate.
+not try each member shared and not shared. A value already shared is not a candidate. A parameter a
+test was moved to may be shared like any member: the test then reads it as the taken value plus a
+constant, and the trial's cost counts that add — no rule refuses the trial, the price does.
 **Alternatives:** *per-member choice* — a member whose offset does not fold might be cheaper left
 computing itself; that is a second search dimension of 2^members trials, for a case (a non-folding
 offset beside a free scaled index) where the greedy search already declines the whole sharing when
