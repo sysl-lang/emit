@@ -871,7 +871,9 @@ global @zero : %pair = {}, align 8
   after `used`, before the linkage. **Decided (Claude, 2026-12-16, D834).**
 - **Function attributes**: `effects(…)` (its effect set; omitted means every effect), `noreturn`,
   `allocates` (a returned pointer is a fresh allocation), `inline.always`, `inline.never`, `cold`,
-  `denormals(preserve | flush)`. Two more arrive with their features: `personality @p` with
+  `denormals(preserve | flush)`. `inline.always` and `inline.never` are written after `used`; a
+  `decl` takes neither (it has no body to inline), and one function does not take both
+  (**Decided (Claude, 2026-12-16, D871)**). Two more arrive with their features: `personality @p` with
   unwinding (Control flow, D20) and `protect(strong | all)` with stack protectors
   (`aarch64.md § The frame`, D43).
 - **Parameter attributes**: `noalias`, `nonnull`, `align A`, `deref N` (at least N bytes are
@@ -887,7 +889,18 @@ naming the pass.
 
 In the text a location follows the operation: `%x = add.wrap %a, %b  #12:7`, with the file taken
 from the function's `file`, `#"other.h":3:1` for another file, and `#12:7 in 4` for code inlined
-through scope 4 (scopes are declared in the function header).
+through scope 4.
+
+**Decided (Claude, 2026-12-16, D877):** the scopes are declared in the body, not the header, one
+line each after the slots and before the first block: `inlined 2 = @c  #"b.h":7:12 in 1` says scope
+2 is the body of `@c`, inlined at that call, whose own location is in scope 1. Scopes are numbered
+from 1 in order, and a scope's call is in an earlier scope or none, so the chain of call sites ends;
+the parser and the verifier refuse anything else, and an operation in a scope the function does not
+declare. A location's scope is part of the interned location, so two copies of one body at two
+calls are two locations. The interpreter reports a trap in the innermost inlined function, so a run
+says the same before and after inlining (D191). The spec had them in the header; a header line of
+twenty scopes is unreadable, and the scopes are body content, made and moved by the passes that
+move the body.
 
 An operation that a pass makes from several others (CSE, GVN, if-conversion, a merged store) gets a
 **fused** location: the set of the merged operations' locations, interned like any other. A debugger

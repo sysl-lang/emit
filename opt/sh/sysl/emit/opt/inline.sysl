@@ -20,10 +20,12 @@ import sh.sysl.emit.ir.*
 // a struct passed or returned by value. Never along an edge inside a component (recursion), never into
 // a callee that is `inline.never`, variadic, or holds a `tail call` (D875).
 //
-// **Splicing** (D874). A call becomes a `block` labelled with the callee's name whose region is the
-// callee's body: its parameters are the call's arguments, a `byval` parameter a fresh slot holding a copy
-// of the argument's struct; each `ret` is a `break` out of the block with the same values, which are the
-// block's results; the callee's slots become the caller's. A callee holding an `alloca` is bracketed by
+// **Splicing** (D874). A body of one block ending in its one `ret` is written where the call was, the
+// `ret`'s values standing for the call's results. Any other becomes a `block` labelled with the callee's
+// name whose region is the callee's body, each `ret` a `break` out of the block with the same values,
+// which are the block's results. Either way the parameters are the call's arguments, a `byval` parameter
+// a fresh slot holding a copy of the argument's struct, and the callee's slots become the caller's. A
+// callee holding an `alloca` is bracketed by
 // `stack.save` and `stack.restore`, so a call in a loop does not grow the stack each time round. A body
 // that never returns leaves the rest of its caller's block `unreachable`. Every location of the body
 // names a new inlined scope, whose call is the call's location (D877).
@@ -37,8 +39,9 @@ struct InlineReport
 
 // -- the call graph ---------------------------------------------------------------------------------
 
-// The functions each defined function of `m` calls directly, by index, one entry per call.
-call_edges(m: &Module) -> Buf[Buf[u32]]
+// The functions each defined function of `m` calls directly, by index, one entry per call; a `tail call`
+// counts when `tails` says so.
+call_edges(m: &Module, tails: bool) -> Buf[Buf[u32]]
     var out: Buf[Buf[u32]] = buf()
 
     for f in m.funcs
@@ -48,7 +51,7 @@ call_edges(m: &Module) -> Buf[Buf[u32]]
             for i in b.insts
                 f.inst_at(i).op match
                     OpCall(g) -> es.push(u32(g))
-                    OpTailCall(g) -> es.push(u32(g))
+                    OpTailCall(g) -> if tails then es.push(u32(g))
                     _ -> ()
 
         out.push(es)
@@ -218,14 +221,15 @@ private folded(uses: Buf[u32], addressed: Buf[u32], v: ValueId) -> bool = uses[v
 // -- the phase --------------------------------------------------------------------------------------
 
 // Module `m`'s calls inlined as D266 says `-O1` inlines them, the function pipeline of `level` run over
-// each copy a caller receives, with the target's `costs`; `verify` audits each session's graph. The
-// refusal of a check of EMIT's own work, or "", and what was done.
-inline_calls(m: &Module, level: OptLevel, costs: Costs, verify: bool) -> (string, InlineReport)
+// each copy a caller receives, with the target's `costs` and the rule table `rules`; `verify` audits
+// each session's graph. The refusal of a check of EMIT's own work, or "", and what was done.
+inline_calls(m: &Module, level: OptLevel, costs: Costs, verify: bool, rules: Buf[Rule] = rule_table()) -> (string, InlineReport)
     var report = InlineReport(0, 0)
     val n = m.funcs.len()
-    val edges = call_edges(m)
-    val (comps, comp) = components(edges)
-    // Whether a function outside its component calls each function.
+    // Recursion through a `tail call` is recursion; a `tail call` is not a call a body replaces.
+    val (comps, comp) = components(call_edges(m, true))
+    val edges = call_edges(m, false)
+    // Whether a function outside its component has a call of each function.
     var wanted: Buf[bool] = buf_filled(n, false)
     var may: Buf[bool] = buf_filled(n, false)
 
@@ -240,6 +244,7 @@ inline_calls(m: &Module, level: OptLevel, costs: Costs, verify: bool) -> (string
     pm.costs = costs
     pm.budget = budget_of(level)
     pm.audit = verify
+    pm.rules = rules
 
     val globals = escaped_globals(m)
     var bodies: Buf[Option[&Function]] = buf_filled(n, None)
@@ -341,6 +346,9 @@ private copier(m: &Module, src: &Function, dst: &Function, take: Buf[bool], bodi
     Copier(m, src, dst, reached_blocks(src, flow, dom), flow, dom, buf_filled(src.values.len(), NONE), buf_filled(src.blocks.len(), NONE),
         buf_filled(src.regions.len(), NONE), buf_filled(src.slots.len(), NONE), buf_filled(src.locs.len(), NONE), NONE, take, bodies, 0)
 
+// A body's `exit` when it is written where its call was, with no `block`.
+private val SPLICED: u32 = 0xfffffffe
+
 // Writes regions of `src` into `dst`, renaming every value, block, region, slot and location by its maps.
 private struct Copier
     m: &Module
@@ -354,13 +362,15 @@ private struct Copier
     regions: Buf[u32]
     slots: Buf[u32]
     locs: Buf[u32]
-    // The region a `ret` of `src` leaves when `src` is a body being inlined, `NONE` when `src` is the
-    // function being written again.
+    // The region a `ret` of `src` leaves when `src` is a body being inlined in a `block`, `SPLICED` when
+    // it is written where its call was, `NONE` when `src` is the function being written again.
     exit: u32
     // The callees whose calls are replaced, and their bodies.
     take: Buf[bool]
     bodies: Buf[Option[&Function]]
     sites: usize
+    // What the `ret` of a body written where its call was returns.
+    returned: Buf[ValueId] = buf()
 
     // The value of `dst` standing for `v` of `src`.
     value(*self, v: ValueId) -> ValueId
@@ -427,6 +437,11 @@ private struct Copier
         n.op match
             OpCall(g) ->
                 if self.exit == NONE && self.take[g.ix()] then return self.inline_call(i, at, g)
+            OpRet ->
+                // A body written where its call was gives its values to the call's results.
+                if self.exit == SPLICED
+                    self.returned = self.values(self.src.args(i))
+                    return true
             _ -> ()
 
         val op = n.op match
@@ -481,27 +496,39 @@ private struct Copier
         val ptr = self.m.ptr()
         var inner = copier(self.m, body, self.dst, self.take, self.bodies)
         var allocates = false
-        var returns = false
+        var rets: usize = 0
 
         for r in inner.reach
             for b in r
                 for x in body.block_at(b).insts
                     body.inst_at(x).op match
                         OpAlloca(_) -> allocates = true
-                        OpRet -> returns = true
+                        OpRet -> rets += 1
                         _ -> ()
 
+        // A body of one block whose one `ret` ends it is written where the call was, with no `block`
+        // around it, so the caller's sessions see straight through it (D874).
+        val ends = body.last(body.entry())
+        val straight = rets == 1 && inner.reach[body.body().ix()].len() == 1 && ends.is_some() && body.inst_at(ends.unwrap()).op is OpRet
         val saved = if allocates then Some(self.dst.inst_at(self.dst.inst(at, OpStackSave, [], [ptr], [], 0, "", loc)).result(0)) else None
         var ts: Buf[TypeId] = buf()
 
         for k in 0..<n.nresults
             ts.push(self.src.type_of(n.result(k)))
 
-        val j = self.dst.inst(at, OpBlock, [], ts.view(), [], 1, callee.name, loc)
-        val r = self.dst.inst_at(j).region(0)
-        val e = self.dst.block(r, [], "")
+        // Where the parameters' copies and the body's first block go, and the `block` holding it, if any.
+        var e = at
+        var held: Option[InstId] = None
 
-        inner.exit = u32(r)
+        if straight
+            inner.exit = SPLICED
+        else
+            val j = self.dst.inst(at, OpBlock, [], ts.view(), [], 1, callee.name, loc)
+            val r = self.dst.inst_at(j).region(0)
+
+            e = self.dst.block(r, [], "")
+            held = Some(j)
+            inner.exit = u32(r)
 
         // A `byval` parameter is the callee's own copy of the struct (D127).
         for k in 0..<s.params.len()
@@ -540,15 +567,18 @@ private struct Copier
         for q in 0..<body.scopes.len()
             self.dst.scopes[usize(base) + 1 + q] = InlineScope(body.scopes[q].callee, LocId(inner.locs[body.scopes[q].at.ix()]))
 
-        inner.region(body.body(), r, Some(e))
+        inner.region(body.body(), self.dst.block_at(e).region, Some(e))
 
         for k in 0..<n.nresults
-            self.vals[n.result(k).ix()] = u32(self.dst.inst_at(j).result(k))
-            self.dst.name_value(self.dst.inst_at(j).result(k), self.src.value_at(n.result(k)).name)
+            held match
+                Some(j) ->
+                    self.vals[n.result(k).ix()] = u32(self.dst.inst_at(j).result(k))
+                    self.dst.name_value(self.dst.inst_at(j).result(k), self.src.value_at(n.result(k)).name)
+                None -> self.vals[n.result(k).ix()] = u32(inner.returned[usize(k)])
 
         self.sites += 1
 
-        if !returns
+        if rets == 0
             self.dst.inst(at, OpUnreachable, [], [], [], 0, "", loc)
             return false
 

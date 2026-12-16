@@ -857,6 +857,23 @@ functions so changed are written again (D675), then removal runs once more. One 
 every front end, where clang must emit `static inline` functions lazily and LLVM's GlobalDCE runs
 only in the optimising pipeline.
 
+**Decided (Claude, 2026-12-16, D870–D880):** `-O1`'s inlining is `inline_calls` (`opt/inline.sysl`),
+run by `module_phase` above `-O0` after the constant globals and before the last removal. The
+components come from Tarjan's algorithm over direct calls, a `tail call` included, and are walked
+callees first. A function receives the bodies chosen for its calls; then, if a function outside its
+component calls it, its `-O1` pipeline runs over a **copy**, which is what its callers receive and
+what its cost is read from. The function itself is left to the back end's pipeline, which runs once
+over every function as before, so a caller that received a body is promoted and optimised again with
+the body in it, and code no call inlines compiles exactly as it did (D870). The cost of a body is its
+extraction cost on the target's `Costs`, an operation one and an address its loads and stores take
+for free none (D872); the cost of a call is `Costs.call` plus a move for each argument and result and,
+for a struct by value, a load and a store a word, or a pointer's move past `reg_struct` bytes (D873).
+A body of one block ending in its `ret` is spliced straight in; any other is a `block` whose `ret`s
+are `break`s (D874). Never inlined: a callee that is `inline.never`, variadic, or holds a `tail call`;
+a `tail call` site; an edge inside a component (D875). An exported or address-taken callee is inlined
+and kept; removal decides what goes (D876). Each body's locations name a new inlined scope (D877,
+`ir.md` § Source locations). `-O2`'s trials, the queue and the growth budget are not built.
+
 ### (f) Vectorisation
 
 Not before the scalar milestones. LLVM's loop vectoriser and SLP vectoriser are separate passes
