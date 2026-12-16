@@ -80,7 +80,7 @@ with what cmit does, not what clang does (D760):
 | `#warning`, `defined` made by a macro, `#include_next`, `__has_include`, `#import` | as GCC and clang (D763, D789) |
 | `_Pragma(macro(…))` | the operand expanded first (D788); `#pragma clang …` dropped |
 | `, ## __VA_ARGS__` | GNU's: the comma goes with empty arguments (D786) |
-| `__attribute__((…))` | read wherever GNU C puts it; `aligned`, `packed`, `noreturn`, `gnu_inline` honoured, the rest ignored or refused, each with its reason (D766–D768, D773, D785) |
+| `__attribute__((…))` | read wherever GNU C puts it; `aligned`, `packed`, `noreturn`, `gnu_inline`, `section`, `internal_linkage` honoured, the rest ignored or refused, each with its reason (D766–D768, D773, D785) |
 | `#pragma pack` | as clang (D768) |
 | `__asm("_name")` after a declarator | the symbol's name (D770); other assembly refused except the compiler barrier, a signal fence |
 | `_Nonnull` and the other nullability qualifiers, `__nullable` | change nothing (D771) |
@@ -91,18 +91,26 @@ with what cmit does, not what clang does (D760):
 | `transparent_union` | a parameter takes any member's type and every argument is passed as the first member, as clang passes it; the members checked as GCC checks them (D814, D815) |
 | in a header only: a repeated typedef under C99, an empty declaration, an enumerator past `int`, a zero-length array, an enum with a fixed underlying type, an empty struct or union | accepted as clang accepts them in a system header; refused in the unit's own file (D782, D783, D787, D810, D812). A fixed enum is C23's, a `bool` one converting as `bool` does, unlike clang (D811); an empty record has size 0 and is not passed on Darwin arm64 (D813) |
 | blocks (`^`) | not read: `__BLOCKS__` is never defined and a `^` declarator is refused (D817) |
+| `({ … })`, GNU's statement expression | in any file, inside a function: its value the last expression statement's, lvalue-converted; `break`, `continue`, `goto` and `return` leave it; nothing jumps into it; never a constant expression (D830–D832) |
+| `__label__` | refused: a label's scope is its function (D839) |
+| `__COUNTER__` | 0, then one more at each expansion in the unit (D833) |
+| `section("segment,section[,type]")` | an object of static storage duration placed there, the type `regular` or `cstring_literals`; on a function, a local, or in a section EMIT fills itself, refused (D834) |
+| `internal_linkage` | `static`, on the first declaration (D835) |
+| `__asm("label")` on a static local | read and ignored: the symbol is the object's own (D836) |
+| `stack_protector_ignore`, `uninitialized` | ignored: cmit makes neither the guard nor the filling they turn off (D837) |
 
 Not read, and why: blocks — `os/activity.h` names `os_block_t`, which `os/base.h` declares only
 under `__BLOCKS__`, and `AppleEXR.h` declares a block type unasked; clang `-fno-blocks` refuses both
 at the same places (D817). Headers of frameworks (`xcselect.h` reads `CoreFoundation/`). `notify.h`
 needs `bool` from `<dispatch/dispatch.h>`, which it includes only under `__BLOCKS__`; clang
-`-fno-blocks` stops there too. The `os_log()` macros of `os/log.h` do not compile in a unit, though the
-header does: they need GNU statement expressions and the `section` attribute, which cmit does not
-read; the builtins they call are cmit's (D816).
+`-fno-blocks` stops there too. The `os_log()` and `os_signpost_*()` macros of `os/log.h` and
+`os/signpost.h` compile and run: each is a statement expression holding a `static const char` format
+in `__TEXT,__oslogstring,cstring_literals` under a `__COUNTER__`-made label, and passes
+`&__dso_handle`, which EMIT's linker defines as the executable's header (D838).
 
-**Decided (Claude, 2026-12-16, D810–D817):** fixed enums and empty records are read in a header,
-transparent unions and the os_log builtins anywhere, blocks nowhere; each entry in `decisions.md`
-says where EMIT differs from clang and why.
+**Decided (Claude, 2026-12-16, D810–D817, D830–D839):** fixed enums and empty records are read in a
+header, transparent unions, the os_log builtins, statement expressions and named sections anywhere,
+blocks nowhere; each entry in `decisions.md` says where EMIT differs from clang and why.
 
 `time.h` is the SDK's. **`threads.h` (§7.26) is cmit's own, as libSystem has none**: each type is
 its pthread counterpart (`thrd_t` a `pthread_t`, `mtx_t` a `pthread_mutex_t`, `cnd_t`, `once_flag`,

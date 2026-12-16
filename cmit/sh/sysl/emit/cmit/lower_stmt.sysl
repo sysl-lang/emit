@@ -2,6 +2,7 @@ module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
+import sysl.slices.contains
 import sh.sysl.parsing.Span
 import sh.sysl.emit.ir as ir
 
@@ -12,23 +13,10 @@ import sh.sysl.emit.ir as ir
 // `goto` may enter or leave a loop, which no region allows; its expressions keep their `if` regions,
 // which no jump enters or leaves.
 
-// Whether `s` holds a `goto`.
-private has_goto(s: Stmt) -> bool = s.kind match
-    Goto(_) -> true
-    Compound(items) -> items.iter().any((it) -> it match
-        BStmt(x) -> has_goto(x)
-        BDecl(_) -> false)
-    If(_, y, n) -> has_goto(y) || (n match
-        Some(x) -> has_goto(x)
-        None -> false)
-    Switch(_, b) -> has_goto(b)
-    While(_, b) -> has_goto(b)
-    DoWhile(b, _) -> has_goto(b)
-    For(_, _, _, b) -> has_goto(b)
-    Labeled(_, b) -> has_goto(b)
-    Case(_, b) -> has_goto(b)
-    Default(b) -> has_goto(b)
-    _ -> false
+// In a function of plain blocks, a statement expression inside the `if` region of a `&&`, `||` or `?:`
+// can hold no label, and no jump to a block outside that region (D832): a region is left only at its
+// end.
+private val LEAVES_EXPR_REGION = "a label or a jump in a statement expression inside '&&', '||' or '?:' in a function with a 'goto'"
 
 // Whether `s` holds a `case` or `default` label of the `switch` around it (not of one inside it).
 private has_case(s: Stmt) -> bool = s.kind match
@@ -96,7 +84,8 @@ impl Lowerer
         self.locals = map()
         self.slots = map()
         self.labels = map()
-        self.flat = has_goto(f.body)
+        // A `goto` anywhere in the body, a statement expression's too, makes it plain blocks.
+        self.flat = contains(self.c.checker.goto_funcs.view(), name)
         self.open = true
         self.jumps = Jumps(None, None, None, None)
         self.switch_blocks = None
@@ -350,6 +339,8 @@ impl Lowerer
                 self.leave_scope(depth)
             Switch(v, body) -> self.switch_stmt(v, body, s)
             Goto(l) ->
+                if self.expr_regions > 0 then return self.nyi(s.span, LEAVES_EXPR_REGION)
+
                 self.at(s.span.start)
                 // Out of the scope of every array the label is not in the scope of, back over a
                 // declaration too, which then allocates afresh (§6.2.4p7).
@@ -359,22 +350,93 @@ impl Lowerer
             Continue -> self.jump(false, s)
             Break -> self.jump(true, s)
             Return(v) -> self.return_stmt(v, s)
-            Labeled(l, body) ->
-                if self.flat
-                    val blk = self.label_block(l)
-
-                    self.at(s.span.start)
-
-                    if self.open then self.b.br(blk, [])
-
-                    self.b.at(blk)
-                    self.open = true
-
-                self.stmt(body)
+            Labeled(l, body) -> if self.enter_label(l, s) then self.stmt(body)
             Case(_, body) -> self.case_label(s, body)
             Default(body) -> self.case_label(s, body)
             _ -> ()
     end stmt
+
+    // The label `l` of statement `s` reached: in a function of plain blocks, its block, which what
+    // came before falls into. False where it is refused (D832).
+    private enter_label(*self, l: string, s: Stmt) -> bool
+        if !self.flat then return true
+
+        if self.expr_regions > 0
+            self.nyi(s.span, LEAVES_EXPR_REGION)
+            return false
+
+        val blk = self.label_block(l)
+
+        self.at(s.span.start)
+
+        if self.open then self.b.br(blk, [])
+
+        self.b.at(blk)
+        self.open = true
+        true
+    end enter_label
+
+    // The statement expression `e`, whose block is `body` (D830): its items lowered as a compound
+    // statement's are, and the value of its last, an expression statement, converted to `e`'s type. A
+    // record's value is copied out before the block's arrays are given back, since the object it was
+    // read from may be one of them, or be changed before the value is used. Where the block ends in a
+    // jump, what follows it in the expression is lowered into a block nothing reaches.
+    stmt_expr(*self, body: Stmt, e: Expr) -> V
+        val ty = unqual(self.type_of(e))
+        val items = body.kind match
+            Compound(xs) -> xs
+            _ -> return self.placeholder(ty)
+        val depth = self.vlas.len()
+        val strict = self.strict
+
+        // A label inside is reached only from inside (D831), so this is the first a `goto` needs it.
+        if self.flat then self.scan_labels(body, depth)
+
+        var v = V(NO_VALUE, t_void())
+
+        for i in 0..<items.len()
+            items[i] match
+                BStmt(s) -> if i + 1 == items.len() then v = self.result_stmt(s) else self.stmt(s)
+                BDecl(d) -> self.local_declaration(d)
+
+        if self.open && !is_void(ty) && v.v != NO_VALUE
+            self.at(e.span.start)
+
+            if is_record(ty)
+                val copy = self.temp(ty)
+
+                self.b.copy(copy, v.v, self.b.int(self.m.ptr_bits, i64.wrap(self.size_of(ty))), self.align_of(ty), true)
+                v = V(copy, ty)
+            else
+                v = self.conv_v(v, ty, e.span)
+
+        self.strict = strict
+        self.at(body.span.end - 1)
+        self.leave_scope(depth)
+
+        if self.open then return if is_void(ty) then V(NO_VALUE, ty) else v
+
+        self.reopen()
+        self.placeholder(ty)
+    end stmt_expr
+
+    // The last statement `s` of a statement expression lowered, and its value: an expression
+    // statement's, labels looked through; none for any other statement.
+    private result_stmt(*self, s: Stmt) -> V
+        s.kind match
+            Labeled(l, body) -> return if self.enter_label(l, s) then self.result_stmt(body) else V(NO_VALUE, t_void())
+            ExprStmt(Some(x)) ->
+                if !self.open
+                    if !self.flat then return V(NO_VALUE, t_void())
+
+                    self.reopen()
+
+                return self.rv(x)
+            _ -> ()
+
+        self.stmt(s)
+        V(NO_VALUE, t_void())
+    end result_stmt
 
     // The block of label `l`, made the first time it is named.
     label_block(*self, l: string) -> ir.BlockId
@@ -394,6 +456,8 @@ impl Lowerer
 
         if self.flat
             val t = if is_break then self.jumps.brk_block else self.jumps.cont_block
+
+            if self.expr_regions != (if is_break then self.jumps.brk_regions else self.jumps.cont_regions) then return self.nyi(s.span, LEAVES_EXPR_REGION)
 
             t match
                 Some(blk) -> self.b.br(blk, [])
@@ -536,7 +600,7 @@ impl Lowerer
         val br = self.b.region_of(bo, 0)
         val saved = self.jumps
 
-        self.jumps = Jumps(Some(lr), Some(br), None, None, self.vlas.len(), self.vlas.len())
+        self.jumps = Jumps(Some(lr), Some(br), None, None, self.vlas.len(), self.vlas.len(), self.expr_regions, self.expr_regions)
         self.arm(self.b.entry_of(bo, 0), body, s)
         self.jumps = saved
         self.b.at(blk)
@@ -619,7 +683,7 @@ impl Lowerer
         val saved = self.jumps
         val saved_blocks = self.switch_blocks
 
-        self.jumps = Jumps(region, saved.cont, exit, saved.cont_block, self.vlas.len(), saved.cont_vlas)
+        self.jumps = Jumps(region, saved.cont, exit, saved.cont_block, self.vlas.len(), saved.cont_vlas, self.expr_regions, saved.cont_regions)
         self.switch_blocks = Some(sb)
         self.stmt(body)
         self.at(s.span.start)
@@ -740,7 +804,7 @@ impl Lowerer
         // The body.
         val saved = self.jumps
 
-        self.jumps = Jumps(None, None, Some(exit), Some(next), self.vlas.len(), self.vlas.len())
+        self.jumps = Jumps(None, None, Some(exit), Some(next), self.vlas.len(), self.vlas.len(), self.expr_regions, self.expr_regions)
         self.b.at(main)
         self.open = true
         self.stmt(body)

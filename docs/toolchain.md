@@ -86,15 +86,26 @@ Every one of tags 1–8 is present, even empty.
 | 0 | u8 kind: 0 text, 1 const, 2 const.rel, 3 cstring, 4 data, 5 zero, 6 tdata, 7 tzero (D618) |
 | 1 | u8 alignment, log₂ of bytes, at most 28 (D79's limit) |
 | 2 | u16 flags, 0 |
-| 4 | u32 name (strings offset): the kind's name |
+| 4 | u32 name (strings offset): the kind's name, or a named section's (D834) |
 | 8 | u64 data offset: into the data blob, 0 for a zero section |
 | 16 | u64 size in bytes |
 | 24 | u32 first relocation |
 | 28 | u32 relocation count |
 
 A section's relocations are a contiguous run of the relocation table, in ascending offset. A zero
-section has no bytes in the data blob and no relocations. A kind appears at most once per object
-(D180). A section may be empty.
+section has no bytes in the data blob and no relocations. A kind's own section appears at most once
+per object (D180). A section may be empty.
+
+**A named section** (D834) is one a producer placed globals in by name: its name field holds
+`segment,section` for kind `data` or `segment,section,cstring_literals` for kind `cstring` —
+that one spelling, each part 1 to 16 bytes, not a section EMIT fills itself (`__TEXT,__text`,
+`__TEXT,__const`, `__TEXT,__cstring`, `__TEXT,__stubs`, `__DATA,__const`, `__DATA,__data`,
+`__DATA,__bss`, the three thread-local sections, `__DATA_CONST,__const`, `__DATA_CONST,__got`) and in
+neither `__PAGEZERO` nor `__LINKEDIT`. Each name appears at most once. Mach-O writes it as that
+segment and section, `S_CSTRING_LITERALS` for strings, `S_REGULAR` otherwise. The linker makes one
+output section of each `segment,section` its inputs name, of one type, after its own: read-only in
+`__TEXT` and for strings, writable otherwise; a segment that is none of its own follows `__DATA`,
+read-write. The format's version is unchanged: an older reader refuses such a name.
 
 ### Symbols (32 bytes)
 
@@ -266,12 +277,14 @@ section-level collector would find almost nothing to drop; it waits for per-func
 | segment | sections | protection |
 |---|---|---|
 | `__PAGEZERO` | — (4 GiB, no file) | none |
-| `__TEXT` | header and load commands, `__text`, `__stubs`, `__const`, `__cstring` | r-x |
-| `__DATA_CONST` | `__got`, `__const` | rw-, `SG_READ_ONLY` after fixups |
-| `__DATA` | `__data`, `__bss` | rw- |
+| `__TEXT` | header and load commands, `__text`, `__stubs`, `__const`, `__cstring`, then named ones | r-x |
+| `__DATA_CONST` | `__got`, `__const`, then named ones | rw-, `SG_READ_ONLY` after fixups |
+| `__DATA` | `__data`, named ones, the thread-locals, `__bss` | rw- |
+| any other a named section asks for | its named sections, in the order first met | rw- |
 | `__LINKEDIT` | chained fixups, exports trie, symbols, strings, signature | r-- |
 
-A segment with no section is left out (an empty section is no section). The loader slides the
+A segment with no section is left out (an empty section is no section). `__dso_handle`, which no
+input defines, is the address of the header, as Apple's linker defines it (D838). The loader slides the
 executable by whole 16 KiB pages, so an input aligned above 16 KiB is aligned to 16 KiB and the link
 warns, as Apple's linker does (D575). The load commands are those segments, `LC_DYLD_CHAINED_FIXUPS`,
 `LC_DYLD_EXPORTS_TRIE` (exporting `__mh_execute_header`), `LC_SYMTAB`, `LC_DYSYMTAB` (with the

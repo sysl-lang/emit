@@ -7180,3 +7180,129 @@ directly match clang's bytes.
 copy/dispose helpers) for two headers. *Skip a `^` declarator silently* — a header's later use of
 the type would fail somewhere less clear.
 **Why:** blocks are not C; every other header asks `__BLOCKS__` before using them.
+
+## D830. A statement expression is read in any file, inside a function, and is never constant
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D830)*
+
+**Question:** where GNU's `({ … })` may stand, what its value is, and whether it may be a constant.
+**Decision:** `(` directly followed by `{` opens one, in any file. Outside a function it is refused as
+clang refuses it, `statement expression not allowed at file scope`. Its value is the last block
+item's when that is an expression statement, looking through labels (`({ l: 7; })` is 7), after
+lvalue conversion: an array decays, a function becomes a pointer, qualifiers go, and a bit-field's
+value has its declared type (`unsigned int` for an `unsigned :3`), not the promoted one. Anything else
+last — a declaration, a null statement, `({})` — makes it `void`. It is never an lvalue and never an
+integer constant expression: not in a `case` label, an array size at file scope, `_Static_assert` or
+a static initializer. Nesting, use in a macro argument, VLAs inside and `sizeof`, which does not
+evaluate it, are all as for any expression. No warning is given in the unit's own file.
+**Alternatives:** *clang's folding* — clang folds `({ 1; })` in a `case` and a static initializer;
+GCC refuses, and C has no rule that would make a block a constant, so cmit stays with GCC. *Header
+only* — `os_log()` is expanded in the unit's own file, so a statement expression must be read
+there. *A pedantic warning* — cmit is not a pedantic compiler (D769).
+**Why:** `<os/log.h>` and `<os/signpost.h>` are built on them, and so are many projects' macros.
+
+## D831. Nothing jumps into a statement expression; `break` and `continue` may not leave a loop's head
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D831)*
+
+**Decision:** a statement expression joins the scopes a jump may not enter (`Checker.vm_scope`):
+a `goto` to a label inside one from outside is `cannot jump from this goto statement to its label`,
+a `case` inside one of an outer `switch` is `cannot jump from switch statement to this case label`,
+clang's texts. `break`, `continue`, `goto` and `return` leave one, as from any block. In a loop's
+controlling expression (`while`, `do … while`, a `for`'s condition and step) a `break` or
+`continue` inside a statement expression is refused: `'break' in the condition or step of a loop:
+clang binds it to this loop and GCC to the enclosing one`. In a `switch`'s controlling expression and
+a `for`'s first clause both compilers bind it to the enclosing statement, and cmit does too.
+**Alternatives:** *clang's binding* — a program meaning GCC's would loop for ever under it; *GCC's*
+— the reverse. Refusing is the one answer that cannot run a program wrongly.
+**Why:** a jump into one would skip what makes its value; the loop head is where the two compilers
+disagree.
+
+## D832. In a function with a `goto`, no label or jump inside a statement expression under `&&`, `||` or `?:`
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D832)*
+
+**Decision:** a function holding a `goto` is lowered to plain blocks (D191's flat form). There a
+label or jump inside a statement expression that is an operand of `&&`, `||` or `?:` — a region of
+its own in the IR — is refused as not yet lowered: `a label or a jump in a statement expression inside
+'&&', '||' or '?:' in a function with a 'goto'`. Everywhere else they are lowered.
+**Alternatives:** *lower those operands to plain blocks too* — the whole expression lowering would
+need a second form for one corner no header uses.
+**Why:** the IR's `if` region cannot be left by a branch to a plain block; no SDK macro needs it.
+
+## D833. `__COUNTER__` counts its expansions in the unit
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D833)*
+
+**Decision:** `__COUNTER__` is 0, then one more each time it is expanded, through the whole unit
+and its headers, in `#if` too, as GCC and clang have it; `#ifdef __COUNTER__` is true.
+**Why:** `<os/log.h>` pastes it into the label of each format string it makes.
+
+## D834. A `section` attribute places an object of static storage duration
+*2026-12-16 · `cmit.md` § Headers, `ir.md` § Functions, globals and attributes, `toolchain.md` § Sections · Decided (Claude, 2026-12-16, D834)*
+
+**Decision:** `__attribute__((section("segment,section[,type]")))` on an object of static storage
+duration (file scope, or `static`/`extern` in a block) puts it there. The argument is one string
+literal (adjacent ones joined); blanks around each part are dropped, as clang reads it. Mach-O's
+rules hold: a segment and a section of 1 to 16 bytes, a known type. EMIT writes two types, `regular`
+and `cstring_literals`; any other known one is refused, as are section attributes (a fourth part).
+Refused too: a section on a function (cmit's code is all in `__TEXT,__text`), on a local, a typedef,
+a member or a parameter (clang's error), on a thread-local object, a strings section for what is not
+an array of characters, a non-const object in `__TEXT` (never written to), two declarations naming two
+sections, one section given two types in a unit (clang's "section type conflict"), the sections EMIT
+fills itself (`__TEXT,__text`, `__DATA,__data`, …), `__PAGEZERO` and `__LINKEDIT`, and any target
+but Darwin. The IR carries it as a global's `section "…"`, spelled `segment,section` or
+`segment,section,cstring_literals`; the verifier refuses it on an `extern`, `thread_local` or
+`common` global. The object model's `Section.name` holds it; a named section's bytes are written
+whatever they are (zeros too), of kind `cstring` for strings, where each object's bytes must be one
+string with its one NUL last, and `data` otherwise. The EMIT format writes the name in the section
+record's name field, version unchanged. EMIT's linker makes one output section per
+`segment,section`, after its own: strings and a `__TEXT` section read-only (so a pointer there is
+refused), others writable; a segment that is none of EMIT's own follows `__DATA`, writable.
+**Alternatives:** *refuse it* — `os_log()` cannot be written without it. *Any section type* — the
+writers know two. *Functions too* — a second text section needs a code layout EMIT does not have.
+**Why:** logd finds a message's format in `__oslogstring`; the attribute is how the SDK puts it there.
+
+## D835. `internal_linkage` is `static` on the first declaration
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D835)*
+
+**Decision:** on a file-scope object or function with no storage class, `internal_linkage` reads the
+declaration as `static`. On a `static` one, or a static local, it changes nothing. After a declaration
+with external linkage it is clang's error, `'internal_linkage' attribute does not appear on the first
+declaration`. On an `extern` declaration, or a declaration in a block (`extern` or a function), it is
+refused; on an automatic local it is clang's warning, ignored; on anything else clang's warning
+`'internal_linkage' attribute only applies to variables, functions, and classes`. With an argument,
+`'internal_linkage' attribute takes no arguments`. A later declaration without it is read as C reads
+one after a `static` one, so a plain object redeclaration is refused where clang lets the attribute
+carry over.
+**Why:** `<os/log.h>`'s format strings are declared with it; C's `static` already has every rule.
+
+## D836. An assembler label on a static local is read and changes nothing
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D836)*
+
+**Decision:** `__asm("LOS_LOG0")` on a block-scope `static` object is accepted, whatever its
+spelling, and the object keeps cmit's own name for it (`main._os_fmt_str`). On an automatic local it
+is still refused (D770).
+**Alternatives:** *name the symbol so* — a static local's symbol is local to the object and no other
+object refers to it; the name changes nothing a program can see.
+**Why:** `os_log()` gives each format string such a label.
+
+## D837. `stack_protector_ignore` and `uninitialized` are ignored
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D837)*
+
+**Decision:** both are read and change nothing, and `__has_attribute` answers 1 for them.
+**Why:** cmit makes no stack protector and does not fill automatic variables, which is all they turn
+off; `os_log()`'s buffer is declared with both.
+
+## D838. EMIT's linker defines `__dso_handle` as the executable's header
+*2026-12-16 · `toolchain.md` § The linker · Decided (Claude, 2026-12-16, D838)*
+
+**Decision:** a reference to `__dso_handle` that no input defines is the address of the
+executable's Mach-O header, as Apple's linker defines it; an input's own definition wins.
+**Why:** `os_log()` passes `&__dso_handle` so the log names the image a message came from.
+
+## D839. `__label__` is refused
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D839)*
+
+**Decision:** a local label declaration, `__label__ x;`, is refused: `local labels ('__label__') are
+not supported: a label's scope is its function`.
+**Alternatives:** *implement them* — a second label scope inside the function for a feature no SDK
+header uses.
+**Why:** labels in a statement expression work as any label in the function; only a macro used twice
+in one function needs `__label__`.

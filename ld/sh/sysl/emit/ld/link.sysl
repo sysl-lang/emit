@@ -6,7 +6,7 @@ import sysl.fmt
 import sysl.math.max
 import sysl.slices.align_up
 import sh.sysl.emit.obj.{EmitFile, Object, Section, Symbol, Reloc, SecKind, SkText, SkConst, SkConstRel, SkCString, SkData,
-                         SkZero, SkTData, SkTZero, SkTlv, sec_kind_name, sec_is_zero, sec_is_tls, Bind, BdLocal, BdGlobal, BdWeak, DfSection, DfUndefined, DfCommon, TargetDesc,
+                         SkZero, SkTData, SkTZero, SkTlv, sec_label, section_name, sec_is_zero, sec_is_tls, Bind, BdLocal, BdGlobal, BdWeak, DfSection, DfUndefined, DfCommon, TargetDesc,
                          RelocHow, RelocAt, Role, RlStub, RlIsland, Template, FmAbs, FmGotPage, FmGotPageOff, uses_got,
                          apply_how, how_range}
 
@@ -31,6 +31,8 @@ enum Target derives Eq, Hash
     TgImport(k: u32)
     // Address 0: a weak symbol nothing defines.
     TgZero
+    // The executable's own Mach-O header, which `__dso_handle` names in every image (D838).
+    TgHeader
     // Thread-local descriptor `k`, which the linker makes (D619): what a thread-local kind's slot holds.
     TgDesc(k: u32)
 
@@ -76,6 +78,13 @@ struct OutSec
     size: u64
     align: u64
     addr: u64
+    // A named section's `segment,section` (D834), `""` for the kind's own. A named one follows every
+    // section of `OUTS`, of kind `OCString` when its type is `cstring_literals`, else `OConst` in
+    // `__TEXT`, whose pages the loader does not write, and `OData` in any other segment.
+    name: string = ""
+
+    // What messages call it.
+    label(self) -> string = if self.name != "" then self.name else out_name(self.kind)
 
 // A pointer the loader fills in: at byte `off` of output section `out`, either the address `value`
 // (a rebase) or import `imp` plus `addend` (a bind).
@@ -155,6 +164,11 @@ struct Resolved
 
 private quote(s: string) -> string = "'" + s + "'"
 
+// The symbol every Mach-O image's linker defines as the image's own header (D838): what
+// `<os/log.h>`'s macros pass so the log names the image a message came from. An input's own
+// definition wins, as Apple's linker lets it.
+val DSO_HANDLE = "__dso_handle"
+
 // The inputs resolved against each other and against `exports`, a dylib's names (D566, D567, D571, D619):
 // every symbol of one name is thread-local, or none is.
 resolve(inputs: Buf[Input], d: Dylib) -> Result[Resolved, Buf[string]]
@@ -229,6 +243,8 @@ resolve(inputs: Buf[Input], d: Dylib) -> Result[Resolved, Buf[string]]
         else if x.strength == 1
             gtarget.push(TgCommon(u32(commons.len())))
             commons.push((x.name, x.size, x.align))
+        else if x.name == DSO_HANDLE && !x.tls
+            gtarget.push(TgHeader)
         else if d.exports.has(x.name)
             if d.tls.has(x.name)
                 errors.push(s"symbol ${quote(x.name)} of ${d.install_name} is thread-local, and the EMIT linker does not bind a thread-local import")
@@ -605,9 +621,15 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
 
             if s.kind == SkText then continue
 
-            val oi = out_index(out_of(s.kind))
+            var oi = out_index(out_of(s.kind))
+
+            if s.name != ""
+                named_out(outs, s) match
+                    Ok(n) -> oi = n
+                    Err(why) -> return Err(one(s"${inputs[i].name}: ${why}"))
+
             var x = outs[oi]
-            val al = kept_align(s.align, s"${inputs[i].name}: section ${sec_kind_name(s.kind)}", warnings)
+            val al = kept_align(s.align, s"${inputs[i].name}: section ${sec_label(s)}", warnings)
             val at = align_up(x.size, al)
 
             if !sec_is_zero(s.kind)
@@ -659,6 +681,7 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
         TgCommon(c) -> Some(outs[out_index(OZero)].addr + common_at[usize(c)])
         TgImport(_) -> None
         TgZero -> Some(u64(0))
+        TgHeader -> Some(EXE_BASE)
         TgDesc(k) -> Some(outs[out_index(OTlv)].addr + 3 * ptr * u64(k))
     val got_addr = (to: Target) -> got_of.get(to).map((k) -> outs[out_index(OGot)].addr + ptr * u64(k)).unwrap_or(0)
     val stub_addr = (k: u32) -> outs[out_index(OText)].addr + p.stub_off + stub_size * u64(k)
@@ -678,12 +701,12 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
                 val h = t.hows[usize(x.rel.kind)]
                 val to = r.targets[i][usize(x.sym)]
                 val name = o.symbols[usize(x.sym)].name
-                val where = s"${inputs[i].name}: ${sec_kind_name(s.kind)}+${hex_of(x.at)}: ${quote(name)}"
+                val where = s"${inputs[i].name}: ${sec_label(s)}+${hex_of(x.at)}: ${quote(name)}"
                 val at = pl.off + x.at
                 val pc = out.addr + at
 
                 if h.formula == FmAbs
-                    val bad = pointer_fixup(fixups, out.bytes, h, ptr, pl.out, out.kind, at, to, x.addend, addr_of(to))
+                    val bad = pointer_fixup(fixups, out.bytes, h, ptr, pl.out, out, at, to, x.addend, addr_of(to))
 
                     if bad != "" then errors.push(s"${where}: ${bad}")
 
@@ -827,6 +850,23 @@ link(inputs: Buf[Input], d: Dylib, opts: LinkOptions) -> Result[Image, Buf[strin
     Ok(Image(t, outs, p.stub_off, stub_size, stubs, got, r.imports, fixups, symbols, entry, warnings))
 end link
 
+// The output section the named input section `s` goes in (D834): the one of its segment and section,
+// made the first time one is met. Two inputs may not give one section two types.
+private named_out(outs: Buf[OutSec], s: Section) -> Result[usize, string]
+    val n = section_name(s.name)?
+    val title = n.seg + "," + n.sect
+    val kind = if s.kind == SkCString then OCString elif n.seg == "__TEXT" then OConst else OData
+
+    for k in OUTS.len..<outs.len()
+        if outs[k].name == title
+            if outs[k].kind != kind then return Err(s"section ${title} holds ${if kind == OCString then "strings" else "bytes"} here, and ${if kind == OCString then "bytes" else "strings"} in an input before")
+
+            return Ok(k)
+
+    outs.push(OutSec(kind, buf(), 0, 1, 0, name = title))
+    Ok(outs.len() - 1)
+end named_out
+
 private one(e: string) -> Buf[string]
     var b: Buf[string] = buf()
 
@@ -842,13 +882,15 @@ private copy_into(dst: Buf[u8], at: u64, src: Buf[u8])
     for k in 0..<src.len()
         dst[usize(at) + k] = src[k]
 
-// A pointer of kind `h` at byte `at` of output section `out` (of kind `kind`), to `to` + `addend`, made a
-// fixup for the loader: "" or why it cannot be one.
-private pointer_fixup(fixups: Buf[Fixup], bytes: Buf[u8], h: RelocHow, ptr: u64, out: u32, kind: Out, at: u64, to: Target, addend: i64, addr: Option[u64]) -> string
+// A pointer of kind `h` at byte `at` of output section `out` (`sec`), to `to` + `addend`, made a fixup for
+// the loader: "" or why it cannot be one.
+private pointer_fixup(fixups: Buf[Fixup], bytes: Buf[u8], h: RelocHow, ptr: u64, out: u32, sec: OutSec, at: u64, to: Target, addend: i64, addr: Option[u64]) -> string
+    val kind = sec.kind
+
     if u64(h.bytes) != ptr then return s"${h.name} is absolute over ${h.bytes} bytes, not a pointer's ${ptr}, and a position-independent executable has no place for it"
 
     // A thread-local image's pointer is fixed in the image, which each thread's copy is then made from.
-    if kind != OConstRel && kind != OData && kind != OTData then return s"a pointer in ${out_name(kind)}, which the loader cannot write"
+    if kind != OConstRel && kind != OData && kind != OTData then return s"a pointer in ${sec.label()}, which the loader cannot write"
 
     if at % 4 != 0 then return s"a pointer the loader fills in must be at a multiple of 4"
 
