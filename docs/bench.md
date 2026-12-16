@@ -193,3 +193,20 @@ vectorised loop at -O2. Three causes, in order of size:
    instruction. `i * 384 + base` is `mul` + `add` instead of `madd`. An increment of a local goes
    through `sub x0, sp, #8; ldr; add; str`. `% 100` by a constant is `sdiv` + `msub`, where -O1 uses a
    multiply-by-reciprocal. Inlining (`fib`, `swap` in `sort`) comes after these three.
+
+## `-O1` inlining — 2026-12-16
+
+The module phase's inliner (D870–D880), measured against its base commit `e55bdbc` on the same
+machine, one run after the other. Only the `emit -O1` column can move.
+
+| program | -O1 size before | after | -O1 run ms before | after |
+|---|---:|---:|---:|---:|
+| `vec3` | 1580 | 1008 | 90.1 | 43.9 |
+| `sort` | 876 | 844 | 156.1 | 150.5 |
+| every other | unchanged | unchanged | within 5% | within 5% |
+
+No program grew, which D873's rule guarantees by the model's own count. `vec3`'s small vector
+functions are inlined and their `byval` and `sret` slots dissolve; `cross`, whose body costs more than
+its call, stays a call and keeps `vec3` at 3.7× clang -O2's size: it is `-O2`'s trials' to take. `fib`
+is recursive and stays as it was. `interp`'s run time moved 190.9 → 170.5 ms with an object of the
+same size, which is noise on a shared machine.
