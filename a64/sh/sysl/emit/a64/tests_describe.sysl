@@ -1,0 +1,175 @@
+module sh.sysl.emit.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.backend.{forms, verify_target, placeholder_of, Placeholder, operand, immediate, Desc, OkReg, OkRegs, OkLabel,
+    reads_value, writes_value, form_name, NOREG}
+import sh.sysl.emit.ir.{Module, new_module, new_func, SigId, LkInternal, NOWHERE, ValueId, BlockId, Ix, scalar_global}
+
+// AArch64's description against the hand-written facts it replaces (`docs/backends.md § Migrating the
+// A64 member`, step 3): the mnemonic, the operand count, the typing rule and the printed text of every
+// form, with its operands at 0, at 8 and at -16 (wrapped to each field's type), and every alias.
+
+// `T`'s value for an operand field filled from `k`: an integer wrapped to its type, an index 0, a list
+// `0, 1`, a name `memcpy`, a data enum's first variant.
+private fill_value[T](k: i64) -> T
+    if const T: Ix
+        T(0)
+    elif const T::Kind == Kind.Int
+        T.wrap(k)
+    elif const T: Placeholder
+        var b = T.placeholder()
+
+        b.push(0)
+        b.push(1)
+        b
+    elif const T::Kind == Kind.String
+        "memcpy"
+    else
+        placeholder_of[T]()
+
+// `v` with every operand field, its parameters' included, filled from `k`.
+private filled[T](v: T, k: i64) -> T
+    if const T::Kind == Kind.DataEnum
+        var out: Option[T] = None
+
+        for const c in T::Variants
+            if v is c
+                var p: c::Partial
+
+                for const f in c::Fields
+                    if const f::Annotation[operand].is_some() || f::Annotation[immediate].is_some()
+                        p.(f) = Some(fill_value[f::Type](k))
+                    else
+                        p.(f) = Some(filled(v.(c).(f), k))
+
+                out = Some(T::Make(c, p))
+
+        out.unwrap()
+    else
+        v
+
+// Every form's instance at each fill, and each alias's case and its neighbours.
+private instances() -> Buf[MOp]
+    var out: Buf[MOp] = buf()
+
+    for f in forms[MOp]()
+        for k in [i64(0), 8, -16]
+            out.push(filled(f.op, k))
+
+    for s in [false, true]
+        for sz in [SzW, SzX]
+            for (lsb, w) in [(u8(0), u8(8)), (0, 16), (0, 32), (1, 8), (0, 7), (0, 9), (0, 15), (0, 17), (0, 31), (0, 33), (0, 0), (8, 8)]
+                out.push(MBfx(s, sz, lsb, w))
+
+    for wb in [WbNone, WbPre, WbPost]
+        for off in [i64(0), 16, -32]
+            out.push(MSaveRegs(19, NOREG, off, wb))
+            out.push(MLoadRegs(19, NOREG, off, wb))
+            out.push(MSaveRegs(19, 254, off, wb))
+            out.push(MLoadRegs(29, 30, off, wb))
+
+    out
+
+// The two rules agree: equal, or `uses` is `CrNone` in one and `CrOne` in the other for a form that reads
+// no value, where neither asks anything.
+private same_rule(a: ARule, b: ARule, reads: i32) -> bool =
+    a == b || (a.def == b.def && a.flags == b.flags && reads == 0 && (a.uses == CrNone || b.uses == CrNone))
+
+private rule_text(r: ARule) -> string
+    val req = (q: ClassReq) -> q match
+        CrNone -> "none"
+        CrOne(c) -> class_name(c)
+        CrOwn -> "own"
+    val fl = if r.flags == FuSets then "sets" else if r.flags == FuReads then "reads" else if r.flags == FuClobbers then "clobbers" else "none"
+
+    s"${req(r.def)}/${req(r.uses)}/${fl}"
+
+@test
+describe_a64_is_sound()
+    assert_eq(verify_target(a64_description()).join("\n"), "")
+
+@test
+describe_a64_derives_every_mnemonic()
+    var bad: Buf[string] = buf()
+
+    for op in instances()
+        if derived_word(op) != mword(op) then bad.push(s"${form_name(op)}: ${derived_word(op)} != ${mword(op)}")
+
+    assert_eq(bad.join("\n"), "")
+    assert_eq(instances().len(), 967 * 3 + 48 + 36)
+
+@test
+describe_a64_derives_every_operand_count()
+    var bad: Buf[string] = buf()
+
+    for op in instances()
+        if derived_operands(op) != op_operands(op) then bad.push(s"${form_name(op)}: ${derived_operands(op)} != ${op_operands(op)}")
+
+    assert_eq(bad.join("\n"), "")
+
+@test
+describe_a64_derives_every_typing_rule()
+    var bad: Buf[string] = buf()
+
+    for op in instances()
+        if !same_rule(derived_rule(op), op_rule(op), op_operands(op))
+            bad.push(s"${form_name(op)}: ${rule_text(derived_rule(op))} != ${rule_text(op_rule(op))}")
+
+    assert_eq(bad.join("\n"), "")
+
+// `op` in a function of its own, with values of the classes its form reads and writes (a list two, a
+// `gpr64` and a `gpr32`) and its targets, printed by `print.sysl` and from the description.
+private both(op: MOp) -> (string, string)
+    val m = new_module(64)
+
+    m.global(scalar_global("g", m.int(32), None, 4, false, LkInternal))
+
+    val f = new_func[A64]("p", SigId(0), LkInternal, [])
+
+    f.slot("buf", 16, 8)
+
+    val e = f.entry()
+    val t = f.block(f.body(), [], "t")
+    val d = describe(op)
+    var args: Buf[ValueId] = buf()
+    var rs: Buf[RegClass] = buf()
+    var succ: u32 = 0
+    var r: u8 = 0
+
+    for o in d.operands
+        var cs: Buf[RegClass] = buf()
+
+        o.kind match
+            OkReg(c) -> cs.push(c)
+            OkRegs ->
+                cs.push(RcGpr64)
+                cs.push(RcGpr32)
+            OkLabel(_) -> succ += 1
+            _ -> if reads_value(o) || writes_value(o) then cs.push(RcGpr64)
+
+        for c in cs
+            if writes_value(o) then rs.push(c)
+            else if reads_value(o)
+                args.push(f.inst_at(f.inst(e, MArg(r), [], [c], [], 0, "", NOWHERE)).result(0))
+                r += 1
+
+    var ts: Buf[(BlockId, []const ValueId)] = buf()
+
+    for _ in 0..<succ
+        ts.push((t, []))
+
+    f.inst(e, op, args.view(), rs.view(), ts.view(), 0, "", NOWHERE)
+    f.inst(t, MBrk(0), [], [], [], 0, "", NOWHERE)
+    (print_mfunc(m, f), print_mfunc_derived(m, f))
+
+@test
+describe_a64_derives_every_printed_form()
+    var bad: Buf[string] = buf()
+
+    for op in instances()
+        val (want, got) = both(op)
+
+        if got != want then bad.push(s"${form_name(op)}:\n${want}--- derived:\n${got}")
+
+    assert_eq(bad.join("\n"), "")
