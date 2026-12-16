@@ -7987,3 +7987,81 @@ is known, which must find the empty blocks again; here the session that dropped 
 (cost), left to it.
 **Why:** an `if` whose arms both yield the value it already has is the common shape after D910, and
 writing it would leave a branch on nothing in the native code.
+
+## D970. A promise enters the IR only with its undefined-behaviour item and its interpreter check
+*2026-12-16 · `foundation.md` § 3 (C2, C3, C23); `ir.md` § Memory, § Functions, globals and attributes · Decided (Claude, 2026-12-16, D970)*
+
+**Question:** `ir.md` specifies parameter promises (`noalias`, `nonnull`, `align`, `deref`,
+`readonly`, `nocapture`), alias classes (`!class`) and function attributes (`noreturn`, `allocates`)
+that the IR as built does not have. `!class` has no item in the undefined-behaviour list at all.
+Should the spec keep describing them as part of the IR?
+**Decision:** no. A promise, meaning anything whose breach is undefined behaviour and which an
+optimiser may assume, is part of the IR only when three things exist together: its exact statement
+as an item of the UB list, its check in the reference interpreter, and the parser, printer and
+verifier support. Until then `ir.md` lists it under a heading of reserved promises, with its intended
+spelling and the decision that will bring it in. This applies now to the six parameter promises, to
+`!class` and to `noreturn` and `allocates`. `cold` and `denormals` are not promises, so they are
+reserved only because they are unbuilt. The edit to `ir.md` and `interpreter.md` is a follow-up
+(`foundation.md`, item 5).
+**Alternatives:** *Keep the spec ahead of the code*, as a plan. Then a front end written from the
+spec is refused. Worse, `!class`, read under the closed UB list (D14), promises nothing, so alias
+rule 4 (D265) built from the page as written would be unsound. *Build the syntax now and the
+semantics later*: that is the half-made promise D465 refused, the shape of LLVM's `noalias` history.
+**Why:** EMIT's claim over LLVM is that every assumption an optimiser makes is stated and checked.
+A promise with no UB item and no check is exactly the kind of assumption LLVM has, and the spec
+should not hold one, even as a plan.
+
+## D971. Every rewrite that is not a rule of the table leaves a judgment that is re-checked and sampled
+*2026-12-16 · `foundation.md` § 3 (C5, C6); `optimizer.md` § Correctness · Decided (Claude, 2026-12-16, D971)*
+
+**Question:** rules are proved (D261), and memory judgments are recorded and sampled (D466). But the
+loop phase's unions (`RULE_REC`, `RULE_EXIT`), the unions with the one number the facts allow
+(`RULE_KNOWN`), the scoped-fact rewrites at uses (D694, D697) and the settled branches (D750) are
+checked only by re-derivation with their own code, or not at all. Class consistency skips
+`RULE_EXIT`. How are these held?
+**Decision:** each records a judgment when it is made: the values, the fact or truth it relied on,
+and the place where it holds. The audit in every checked compile re-checks each judgment against
+the facts as recorded. Class consistency evaluates each judgment on its samples: a use-site constant
+against its condition's value where the dominating truth holds, and an exit union on the arrivals
+the sample's trip count reaches. A rewrite with no judgment is a defect, as an unproved rule is.
+**Alternatives:** *Rely on the end-to-end differential runs.* They catch only what the corpus
+reaches, and they report a wrong program, not the rewrite that made it. *Prove the loop phase
+formally*, by induction queries to z3. That is right eventually, but it is a larger item, and it
+needs the judgments to exist first.
+**Why:** loop strength reduction and range-based check removal are where LLVM's miscompiles cluster
+(LSR, IndVars, CVP). EMIT's equivalents are its least-checked code. One standard, "every rewrite is
+either a proved rule or a checked judgment", has no exceptions to argue about.
+
+## D972. Fact transfer functions get a solver tier, so facts and rules are held to one standard
+*2026-12-16 · `foundation.md` § 3 (C4); `optimizer.md` § Facts · refines D695 · Decided (Claude, 2026-12-16, D972)*
+
+**Question:** a rule fires only at widths it is proved for (D343). The fact transfer functions
+(known bits, ranges, soundness) are held to the interpreter exhaustively at `i1`–`i4` (D695) and then
+used at every width up to 64. Is that asymmetry acceptable?
+**Decision:** no. Each transfer function gets a solver query: for all operands that satisfy their
+facts, the result of the operation satisfies the fact the function computes. The query is written
+from the same semantics as `smt.sysl`'s and checked at 8, 16, 32 and 64 bits, with a mutation pass
+that weakens each function and requires a refusal. Until those queries exist, D695 stands as it is:
+this decision changes no gating now, and names the standard the facts must reach.
+**Alternatives:** *Gate facts by proved width as rules are gated*, today. That turns off every fact
+above `i4`, which is most of what `-O1` does. *Keep the exhaustive tier alone*: width-generic code
+can be right at four bits and wrong at 64 (a shift amount, a sign bit, a carry out of bit 63).
+LLVM's `computeKnownBits` and `ConstantRange` have had exactly such bugs.
+**Why:** a fact read by a proved rule is an assumption of that proof. A proof that rests on an
+unproved assumption is only as good as the assumption.
+
+## D973. The stage pipeline is shared code; a target's legal table lives in its own member
+*2026-12-16 · `foundation.md` § 3 (C8, C14); `design.md` § Targets · applies D129 · Decided (Claude, 2026-12-16, D973)*
+
+**Question:** `a64/pipeline.sysl` holds the stage sequence (input, optimise, legalise, flatten,
+select, allocate, final), each stage's checkers and the optimiser call. `legal/table.sysl` holds
+`aarch64_table()`. D129 says the pass manager is written once, generic over `T: Target`, and that a
+shared member names no target. Where should they live?
+**Decision:** the stage sequence, the `Stage` enum and the wiring of each stage's checkers move to
+`backend/`, generic over `T: Target`. The target supplies its legal table, its selector, its
+verifiers and its `Costs` through the trait. `aarch64_table()` moves to `a64/`. The tamper hook
+(D196) and the messages are unchanged.
+**Alternatives:** *Leave the pipeline per target*: a second target copies about 180 lines, and the
+two copies drift. That drift is the order-of-checkers problem D195 exists to prevent.
+**Why:** this is D129 as written. The pipeline was built inside the first target before a second
+existed, and the move costs least now.
