@@ -1,0 +1,241 @@
+module sh.sysl.emit.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fmt
+import sysl.crypto.{sha256}
+import sh.sysl.emit.backend.{forms, form_index, verify_target, placeholder_of, Placeholder, operand, immediate, OkReg, OkRegs,
+    OkLabel, reads_value, writes_value, form_name, NOREG}
+import sh.sysl.emit.ir.{new_module, new_func, SigId, LkInternal, NOWHERE, ValueId, BlockId, Ix, scalar_global}
+
+// AArch64's description and what is derived from it (`docs/backends.md § Migrating the A64 member`,
+// D897–D902): the mnemonic, the operand count, the typing rule and the printed text of every form, with
+// its operands at 0, at 8 and at -16 (wrapped to each field's type), and every alias.
+
+// `T`'s value for an operand field filled from `k`: an integer wrapped to its type, an index 0, a list
+// `0, 1`, a name `memcpy`, a data enum's first variant.
+private fill_value[T](k: i64) -> T
+    if const T: Ix
+        T(0)
+    elif const T::Kind == Kind.Int
+        T.wrap(k)
+    elif const T: Placeholder
+        var b = T.placeholder()
+
+        b.push(0)
+        b.push(1)
+        b
+    elif const T::Kind == Kind.String
+        "memcpy"
+    else
+        placeholder_of[T]()
+
+// `v` with every operand field, its parameters' included, filled from `k`.
+private filled[T](v: T, k: i64) -> T
+    if const T::Kind == Kind.DataEnum
+        var out: Option[T] = None
+
+        for const c in T::Variants
+            if v is c
+                var p: c::Partial
+
+                for const f in c::Fields
+                    if const f::Annotation[operand].is_some() || f::Annotation[immediate].is_some()
+                        p.(f) = Some(fill_value[f::Type](k))
+                    else
+                        p.(f) = Some(filled(v.(c).(f), k))
+
+                out = Some(T::Make(c, p))
+
+        out.unwrap()
+    else
+        v
+
+// Every form's instance at each fill, and each alias's case and its neighbours.
+private instances() -> Buf[MOp]
+    var out: Buf[MOp] = buf()
+
+    for f in forms[MOp]()
+        for k in [i64(0), 8, -16]
+            out.push(filled(f.op, k))
+
+    for s in [false, true]
+        for sz in [SzW, SzX]
+            for (lsb, w) in [(u8(0), u8(8)), (0, 16), (0, 32), (1, 8), (0, 7), (0, 9), (0, 15), (0, 17), (0, 31), (0, 33), (0, 0), (8, 8)]
+                out.push(MBfx(s, sz, lsb, w))
+
+    for wb in [WbNone, WbPre, WbPost]
+        for off in [i64(0), 16, -32]
+            out.push(MSaveRegs(19, NOREG, off, wb))
+            out.push(MLoadRegs(19, NOREG, off, wb))
+            out.push(MSaveRegs(19, 254, off, wb))
+            out.push(MLoadRegs(29, 30, off, wb))
+
+    out
+
+private rule_text(r: ARule) -> string
+    val req = (q: ClassReq) -> q match
+        CrNone -> "none"
+        CrOne(c) -> class_name(c)
+        CrOwn -> "own"
+    val fl = if r.flags == FuSets then "sets" else if r.flags == FuReads then "reads" else if r.flags == FuClobbers then "clobbers" else "none"
+
+    s"${req(r.def)}/${req(r.uses)}/${fl}"
+
+// `op` in a function of its own, with values of the classes its form reads and writes (a list two, a
+// `gpr64` and a `gpr32`) and its targets, printed.
+private printed(op: MOp) -> string
+    val m = new_module(64)
+
+    m.global(scalar_global("g", m.int(32), None, 4, false, LkInternal))
+
+    val f = new_func[A64]("p", SigId(0), LkInternal, [])
+
+    f.slot("buf", 16, 8)
+
+    val e = f.entry()
+    val t = f.block(f.body(), [], "t")
+    val d = describe(op)
+    var args: Buf[ValueId] = buf()
+    var rs: Buf[RegClass] = buf()
+    var succ: u32 = 0
+    var r: u8 = 0
+
+    for o in d.operands
+        var cs: Buf[RegClass] = buf()
+
+        o.kind match
+            OkReg(c) -> cs.push(c)
+            OkRegs ->
+                cs.push(RcGpr64)
+                cs.push(RcGpr32)
+            OkLabel(_) -> succ += 1
+            _ -> if reads_value(o) || writes_value(o) then cs.push(RcGpr64)
+
+        for c in cs
+            if writes_value(o) then rs.push(c)
+            else if reads_value(o)
+                args.push(f.inst_at(f.inst(e, MArg(r), [], [c], [], 0, "", NOWHERE)).result(0))
+                r += 1
+
+    var ts: Buf[(BlockId, []const ValueId)] = buf()
+
+    for _ in 0..<succ
+        ts.push((t, []))
+
+    f.inst(e, op, args.view(), rs.view(), ts.view(), 0, "", NOWHERE)
+    f.inst(t, MBrk(0), [], [], [], 0, "", NOWHERE)
+    print_mfunc(m, f)
+
+// The line `printed(op)` writes for `op` itself.
+private line_of(op: MOp) -> string
+    val text = printed(op)
+
+    for l in text.split("\n")
+        if l.starts_with("    ") && !l.contains(" = arg ") && l != "    brk 0" && !l.starts_with("    slot ") then return l[4..<l.bytes.len]
+
+    ""
+
+// `bs` as hex digits.
+private hex_of(bs: []const u8) -> string
+    var out = ""
+
+    for b in bs
+        out = out + fmt.hex(u64(b), 2)
+
+    out
+
+@test
+describe_a64_is_sound()
+    assert_eq(verify_target(a64_description()).join("\n"), "")
+
+@test
+describe_a64_instances_cover_every_form()
+    assert_eq(forms[MOp]().len(), 967)
+    assert_eq(instances().len(), 967 * 3 + 48 + 36)
+
+// Every instance's mnemonic, operand count, typing rule and printed function, pinned by length and
+// SHA-256. They were taken while each was asserted equal to the hand-written `mword`, `op_operands`,
+// `op_rule` and printer match these replaced, for all 2985 instances, so the derivation changes none.
+@test
+describe_a64_every_fact_is_pinned()
+    var parts: Buf[string] = buf()
+
+    for op in instances()
+        parts.push(form_name(op) + " " + mword(op) + s" ${op_operands(op)} " + rule_text(op_rule(op)) + "\n" + printed(op))
+
+    val text = parts.join("")
+
+    assert_eq(text.bytes.len, 495921)
+
+    val digest = sha256(text.bytes)
+
+    assert_eq(hex_of(digest[..]), "fbc82c4244a1f4c443c91e6bd786a8179d3a81be51856b315052aa2b232d9d50")
+
+@test
+describe_a64_form_index_inverts_forms()
+    val fs = forms[MOp]()
+
+    for k in 0..<fs.len()
+        assert_eq(form_index(fs[k].op), k)
+        // The operands do not choose the form.
+        assert_eq(form_index(filled(fs[k].op, -16)), k)
+
+@test
+describe_a64_op_desc_is_describe()
+    for f in forms[MOp]()
+        val op = filled(f.op, 8)
+
+        assert_eq(op_desc(op).syntax, describe(op).syntax)
+        assert_eq(op_desc(op).operands.len(), describe(op).operands.len())
+
+// The aliases of `sbfx`/`ubfx` (D899): a field from bit 0 of 8 or 16 bits, or of 32 at 64 bits.
+@test
+describe_a64_bfx_aliases()
+    assert_eq(mword(MBfx(true, SzW, 0, 8)), "sxtb.w")
+    assert_eq(mword(MBfx(true, SzX, 0, 8)), "sxtb.x")
+    assert_eq(mword(MBfx(false, SzW, 0, 16)), "uxth.w")
+    assert_eq(mword(MBfx(true, SzX, 0, 16)), "sxth.x")
+    assert_eq(mword(MBfx(true, SzX, 0, 32)), "sxtw")
+    assert_eq(mword(MBfx(false, SzX, 0, 32)), "uxtw")
+    // Not an alias: a 32-bit field at 32 bits, a field from bit 1, a width beside 8 or 16.
+    assert_eq(mword(MBfx(true, SzW, 0, 32)), "sbfx.w")
+    assert_eq(mword(MBfx(true, SzX, 1, 8)), "sbfx.x")
+    assert_eq(mword(MBfx(false, SzW, 0, 7)), "ubfx.w")
+    assert_eq(mword(MBfx(false, SzW, 0, 9)), "ubfx.w")
+    assert_eq(mword(MBfx(false, SzX, 8, 8)), "ubfx.x")
+    // The alias leaves the fixed field out of its text; the form writes it.
+    assert_eq(line_of(MBfx(true, SzX, 0, 8)), "%1:gpr64 = sxtb.x %0")
+    assert_eq(line_of(MBfx(true, SzX, 1, 8)), "%1:gpr64 = sbfx.x %0, 1, 8")
+
+// The lone register of a save or restore is `str`/`ldr`; a pair is `stp`/`ldp` (D899).
+@test
+describe_a64_save_aliases()
+    assert_eq(mword(MSaveRegs(19, NOREG, 0, WbNone)), "str")
+    assert_eq(mword(MLoadRegs(19, NOREG, 16, WbPost)), "ldr")
+    assert_eq(mword(MSaveRegs(19, 20, 0, WbNone)), "stp")
+    assert_eq(mword(MLoadRegs(29, 30, -32, WbPre)), "ldp")
+    assert_eq(line_of(MSaveRegs(19, NOREG, 0, WbNone)), "str x19, [sp]")
+    assert_eq(line_of(MSaveRegs(19, 20, 16, WbNone)), "stp x19, x20, [sp, 16]")
+    assert_eq(line_of(MSaveRegs(29, 30, -32, WbPre)), "stp x29, x30, [sp, -32]!")
+    assert_eq(line_of(MLoadRegs(19, NOREG, 16, WbPost)), "ldr x19, [sp], 16")
+
+// A load from a frame object reads no value, so its rule asks nothing of its operands (D897).
+@test
+describe_a64_frame_load_reads_nothing()
+    val op = MLdr(AcX, SzX, AmFrame(FrSp, 8))
+
+    assert_eq(op_operands(op), 0)
+    assert_eq(rule_text(op_rule(op)), "gpr64/none/none")
+    assert_eq(rule_text(op_rule(MLdr(AcX, SzX, AmOff(8)))), "gpr64/gpr64/none")
+    assert_eq(op_operands(MLdr(AcW, SzW, AmIdx(2))), 2)
+
+// The flags: a clobber, a read beside a set, a set, none.
+@test
+describe_a64_flags_are_derived()
+    assert_eq(rule_text(op_rule(MCall(CeSym("f"), buf(), buf(), 0))), "own/own/clobbers")
+    assert_eq(rule_text(op_rule(MFCcmp(CoEq, 0, FzD))), "none/fpr64/reads")
+    assert_eq(rule_text(op_rule(MAlu(AlAdds, SzW, SkLsl, 0))), "gpr32/gpr32/sets")
+    assert_eq(rule_text(op_rule(MAlu(AlAdd, SzW, SkLsl, 0))), "gpr32/gpr32/none")
+    assert_eq(rule_text(op_rule(MBfx(true, SzX, 0, 8))), "gpr64/own/none")
+    assert_eq(rule_text(op_rule(MMull(true))), "gpr64/gpr32/none")

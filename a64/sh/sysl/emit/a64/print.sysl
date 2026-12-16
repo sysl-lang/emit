@@ -3,7 +3,9 @@ module sh.sysl.emit.a64
 import sysl.buf.{Buf, buf, buf_filled}
 import sysl.container.{Map, map}
 import sysl.text.{StrBuilder, str_builder}
-import sh.sysl.emit.backend.{NOREG}
+import sh.sysl.emit.backend.{NOREG, Desc, Seg, SPair, SHole, HoleText, DDef, OkLabel, OkRegs, OkPReg, OkPRegs, OkSym, OkSlot,
+    OkPred, OkImm, OkAttr, OperandValue, OvId, OvName, placed_in, value_index, label_index, operand_named, operand_value,
+    imm_text, render_syntax, parse_syntax, syntax_rest, chosen_syntax, use_count, fixed_reads, int_operand, regs_operand}
 import sh.sysl.emit.ir.{Module, ValueId, BlockId, InstId, SlotId, LocId, NOWHERE, SymGlobal, SymFunc, Sym, float_text, F32, F64}
 
 // MIR as text (`docs/mir.md § Text form`, D38). The module line names the target and the stage; each
@@ -60,28 +62,6 @@ private struct Printer
 
     def(self, x: ValueId) -> string = self.v(x) + ":" + class_name(self.f.type_of(x))
 
-    frame(self, fr: FrameRef, off: i64) -> string
-        val base = fr match
-            FrSlot(s) -> if s.ix() < self.slots.len() then "$" + self.slots[s.ix()] else "$?" + s"${u32(s)}"
-            FrIn -> "$in"
-            FrOut -> "$out"
-            FrSp -> "sp"
-            FrFp -> "x29"
-
-        base + offset(off)
-
-    sym(self, s: Sym, off: i64) -> string
-        val name = s match
-            SymGlobal(g) -> if g.ix() < self.m.globals.len() then self.m.globals[g.ix()].name else s"?${u32(g)}"
-            SymFunc(f) -> if f.ix() < self.m.funcs.len() then self.m.funcs[f.ix()].name else s"?${u32(f)}"
-
-        s"@${name}" + (if off == 0 then "" else offset(off))
-
-    callee(self, c: Callee) -> string = c match
-        CeFunc(f) -> if f.ix() < self.m.funcs.len() then "@" + self.m.funcs[f.ix()].name else s"@?${u32(f)}"
-        CeSym(name) -> "@" + name
-        CeReg -> ""
-
     target(self, i: InstId, k: u32) -> string
         val s = self.f.succ(i, k)
         var t = if s.block.ix() < self.blocks.len() then "^" + self.blocks[s.block.ix()] else s"^?${u32(s.block)}"
@@ -97,12 +77,6 @@ private struct Printer
 
         t
 
-    // `[%p, 8]`, `[%p, %i, lsl 2]`, `[$s + 8]`, from operand `at` on.
-    address(self, m: AMode, i: InstId, at: u32) -> string = m match
-        AmOff(off) -> "[" + self.v(self.f.arg(i, at)) + (if off == 0 then "" else s", ${off}") + "]"
-        AmIdx(sh) -> "[" + self.v(self.f.arg(i, at)) + ", " + self.v(self.f.arg(i, at + 1)) + (if sh == 0 then "" else s", lsl ${sh}") + "]"
-        AmFrame(fr, off) -> "[" + self.frame(fr, off) + "]"
-
     // `x0: %a, w1: %b`: values in registers, each register in its value's view.
     placed(self, vs: []const ValueId, regs: Buf[PReg]) -> string
         var parts: Buf[string] = buf()
@@ -114,83 +88,104 @@ private struct Printer
 
         parts.join(", ")
 
-    // `x19, x20, [sp, 16]`, `x29, x30, [sp, -32]!`, `x19, [sp], 16`.
-    pair(self, x: PReg, y: PReg, off: i64, wb: Wb) -> string
-        val regs = preg_name(x, RcGpr64) + (if y == NOREG then "" else ", " + preg_name(y, RcGpr64))
+    // The class of the value placed in physical register `k` of operand `name` of `d` (D894), or `c`
+    // where none is.
+    placed_class(self, i: InstId, d: Desc[RegClass], name: string, k: usize, c: RegClass) -> RegClass
+        val n = self.f.inst_at(i)
+        val v = placed_in(d, name)
 
-        wb match
-            WbNone -> regs + (if off == 0 then ", [sp]" else s", [sp, ${off}]")
-            WbPre -> regs + s", [sp, ${off}]!"
-            WbPost -> regs + s", [sp], ${off}"
+        if v == "" then return c
 
-    // The operands written after the mnemonic.
+        val at = usize(value_index(d, v)) + k
+        val o = operand_named(d, v).unwrap()
+
+        if o.dir == DDef then return if at < usize(n.nresults) then self.f.type_of(n.result(u32(at))) else c
+
+        val a = self.f.args(i)
+
+        if at < a.len then self.f.type_of(a[at]) else c
+
+    // What hole `p` of instance `i`, of form `d`, writes (D890).
+    hole(self, i: InstId, d: Desc[RegClass], p: Seg) -> HoleText
+        val n = self.f.inst_at(i)
+        val a = self.f.args(i)
+
+        p match
+            SPair(v, r) ->
+                val t = self.placed(a[usize(value_index(d, v))..<a.len], regs_operand(n.op, r))
+
+                HoleText(t, t != "")
+            SHole(name, form) ->
+                val o = operand_named(d, name).unwrap()
+
+                o.kind match
+                    OkLabel(_) -> HoleText(self.target(i, u32(label_index(d, name))), true)
+                    OkRegs ->
+                        var parts: Buf[string] = buf()
+
+                        for k in usize(value_index(d, name))..<a.len
+                            parts.push(self.v(a[k]))
+
+                        HoleText(parts.join(", "), !parts.is_empty())
+                    OkPReg(c) -> HoleText(preg_name(PReg.wrap(int_operand(n.op, name)), self.placed_class(i, d, name, 0, c)), true)
+                    OkPRegs(c) ->
+                        val rs = regs_operand(n.op, name)
+                        var parts: Buf[string] = buf()
+
+                        for k in 0..<rs.len()
+                            parts.push(preg_name(rs[k], self.placed_class(i, d, name, k, c)))
+
+                        HoleText(parts.join(", "), !parts.is_empty())
+                    OkSym -> HoleText(self.symbol(operand_value(n.op, name).unwrap()), true)
+                    OkSlot ->
+                        val s = operand_value(n.op, name).unwrap() match
+                            OvId(_, k) -> k
+                            _ -> 0
+
+                        HoleText(if usize(s) < self.slots.len() then "$" + self.slots[usize(s)] else "$?" + s"${s}", true)
+                    OkPred(pn) ->
+                        val x = int_operand(n.op, name)
+                        val t = if pn == "fp8d" then fp_imm8_text(u8.wrap(x), FzD) else if pn == "fp8s" then fp_imm8_text(u8.wrap(x), FzS) else imm_text(x, form)
+
+                        HoleText(t, x != 0)
+                    OkImm(_) ->
+                        val x = int_operand(n.op, name)
+
+                        HoleText(imm_text(x, form), x != 0)
+                    OkAttr -> HoleText("", false)
+                    _ -> HoleText(self.v(a[usize(value_index(d, name))]), true)
+            _ -> HoleText("", false)
+    end hole
+
+    // A symbol operand as the text names it: `@name`, or `@?n` for an index the module lacks.
+    symbol(self, v: OperandValue) -> string = v match
+        OvId(of, k) ->
+            val name =
+                if of == "Global" then (if usize(k) < self.m.globals.len() then self.m.globals[usize(k)].name else s"?${k}")
+                else if usize(k) < self.m.funcs.len() then self.m.funcs[usize(k)].name else s"?${k}"
+
+            "@" + name
+        OvName(s) -> "@" + s
+        _ -> "@?"
+
+    // The operands written after the mnemonic, from the form's syntax; an instance with fewer values than
+    // its form reads, or more where it has no list, is one the verifier refuses, and its values are
+    // listed as they are.
     operands(self, i: InstId) -> string
         val n = self.f.inst_at(i)
         val a = self.f.args(i)
-        val args = (from: usize) ->
+        val d = op_desc(n.op)
+        val want = use_count(d)
+
+        if (want >= 0 && a.len != usize(want)) || (want < 0 && a.len < usize(fixed_reads(d)))
             var parts: Buf[string] = buf()
 
-            for k in from..<a.len
-                parts.push(self.v(a[k]))
+            for x in a
+                parts.push(self.v(x))
 
-            parts.join(", ")
+            return parts.join(", ")
 
-        n.op match
-            MArg(r) -> preg_name(r, self.f.type_of(n.result(0)))
-            MRet(regs) -> self.placed(a, regs)
-            MCall(c, regs, results, _) ->
-                val first = if c == CeReg then 1 else 0
-                val head = if c == CeReg then self.v(a[0]) else self.callee(c)
-                var rs: Buf[string] = buf()
-
-                for k in 0..<results.len()
-                    val cls = if k < usize(n.nresults) then self.f.type_of(n.result(u32(k))) else RcGpr64
-
-                    rs.push(preg_name(results[k], cls))
-
-                head + "(" + self.placed(a[first..<a.len], regs) + ")" + (if rs.is_empty() then "" else " -> " + rs.join(", "))
-            MBrk(k) -> s"${k}"
-            MSubSp(n) -> s"${n}"
-            MAddSp(n) -> s"${n}"
-            MSaveRegs(x, y, off, wb) -> self.pair(x, y, off, wb)
-            MLoadRegs(x, y, off, wb) -> self.pair(x, y, off, wb)
-            MSetFp(off) -> s"${off}"
-            MProbe(n) -> s"${n}"
-            MSpFromFp(off) -> s"${off}"
-            MAlloca(out) -> args(0) + (if out == 0 then "" else s", out ${out}")
-            MMovz(_, imm, sh) -> move(u64(imm), sh)
-            MMovn(_, imm, sh) -> move(u64(imm), sh)
-            MMovk(_, imm, sh) -> "tied(0) " + self.v(a[0]) + ", " + move(u64(imm), sh)
-            MMovI(_, imm) -> hex(imm)
-            MAlu(_, _, sh, amount) -> args(0) + (if amount == 0 then "" else s", ${shift_name(sh)} ${amount}")
-            MAluI(k, _, imm) -> args(0) + ", " + (if alu_logical(k) then hex(imm) else s"${imm}")
-            MCmp(_, sh, amount) -> args(0) + (if amount == 0 then "" else s", ${shift_name(sh)} ${amount}")
-            MCmpI(_, imm) -> args(0) + s", ${imm}"
-            MCmnI(_, imm) -> args(0) + s", ${imm}"
-            MTstI(_, imm) -> args(0) + ", " + hex(imm)
-            MShiftI(_, _, amount) -> args(0) + s", ${amount}"
-            MBfx(_, sz, lsb, w) ->
-                val alias = lsb == 0 && (w == 8 || w == 16 || (w == 32 && sz == SzX))
-
-                if alias then args(0) else args(0) + s", ${lsb}, ${w}"
-            MCset(c, _) -> cond_name(c)
-            MCsel(c, _) -> args(0) + ", " + cond_name(c)
-            MCneg(c, _) -> args(0) + ", " + cond_name(c)
-            MFCsel(c, _) -> args(0) + ", " + cond_name(c)
-            MFCcmp(c, nzcv, _) -> args(0) + s", ${nzcv}, " + cond_name(c)
-            MFMovI(z, imm) -> fp_imm8_text(imm, z)
-            MFZero(z) -> if z == FzD then "xzr" else "wzr"
-            MLdr(_, _, m) -> self.address(m, i, 0)
-            MStr(_, m) -> self.v(a[0]) + ", " + self.address(m, i, 1)
-            MCas(_, _, _) -> "tied(0) " + args(0)
-            MFrameAddr(fr, off) -> self.frame(fr, off)
-            MAdr(s, off) -> self.sym(s, off)
-            MTlv(s, off) -> self.sym(s, off)
-            MB -> self.target(i, 0)
-            MBcond(_) -> self.target(i, 0) + ", " + self.target(i, 1)
-            MCb(_, _) -> args(0) + ", " + self.target(i, 0) + ", " + self.target(i, 1)
-            _ -> args(0)
-    end operands
+        render_syntax(parse_syntax(syntax_rest(chosen_syntax(d, n.op))).unwrap(), p -> self.hole(i, d, p))
 
     inst(*self, i: InstId)
         val n = self.f.inst_at(i)
@@ -217,8 +212,6 @@ private struct Printer
         s"  #${loc.line}:${loc.col}"
 end Printer
 
-private move(imm: u64, sh: u8) -> string = if sh == 0 then hex(imm) else s"${hex(imm)}, lsl ${sh}"
-
 // The constant an `fmov` immediate encodes, written as the IR writes a float (`1.5`, `-0.125`).
 fp_imm8_text(imm: u8, z: Fz) -> string
     var ws: Buf[u64] = buf()
@@ -226,9 +219,7 @@ fp_imm8_text(imm: u8, z: Fz) -> string
     ws.push(fp_imm8_bits(imm, z))
     float_text(if z == FzD then F64 else F32, ws)
 
-private offset(off: i64) -> string = if off == 0 then " + 0" else if off < 0 then s" - ${-off}" else s" + ${off}"
-
-// One function as text.
+// One function as text, each instruction written from its form's template (D902).
 print_mfunc(m: &Module, f: &MFunc) -> string = print_mfunc_regs(m, f, buf())
 
 // A value's name: the register it holds once allocated, else a fresh one.

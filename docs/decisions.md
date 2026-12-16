@@ -7694,6 +7694,208 @@ sorted by index, components in reverse topological order (callees first).
 SCC, topological sort or graph type), so there was nothing to use; a candidate for it.
 **Why:** iterative, so a deep call chain cannot exhaust the stack.
 
+## D890. Syntax is a template with typed holes, formats, placed pairs and optional parts
+*2026-12-16 · `backends.md` § Assembly syntax · refines D156*
+
+**Decision:** a form's syntax is one template string (`backend/syntax.sysl`): literal text; `{x}`, operand
+`x` written by its kind; `{x:f}`, an immediate in a shared format (`hex`, or `+`, a signed term `+ 8` /
+`- 8`); `{v@r}`, the values of `v` each with the physical register of `r` it is placed in (`x0: %a`);
+and `{?…}`, an optional part written only where a hole inside it is *present* — an immediate other than
+0, a list that is not empty, anything else always. The first word is the mnemonic. A target's own
+rendering of a kind (a predicate's immediate: A64's 8-bit float) is its printer's, keyed by the
+predicate's name, not a format.
+**Alternatives:** *A combinator set* (`seq(lit("ldr "), op("d"), opt(…))`): type-checked, but a 967-form
+table of nested calls does not read against a manual or a printed listing, and every combinator is a
+function the parser must invert anyway. *TableGen's AsmString* (`$op`, `{a|b}` variants): its
+alternatives select a *dialect*, not a value, so "omit `, lsl #0`" and "`[x0]` when the offset is 0" live
+in hand-written `printOperand` C++ per operand class, and the parser has its own matcher tables; the
+two are kept in step by hand.
+**Why:** presence makes the value-dependent omissions that every ISA's preferred syntax has (`lsl 0`, a
+zero offset, an empty result list) data, so the one template is enough for the printer and, from step 6,
+the parser (an optional part absent ⇔ its holes take their absent value), with no per-operand C++. The
+holes are checked against the operands both ways, so a template cannot name what the form lacks or drop
+what it has.
+**Revisit when:** a syntax needs a choice among more than "written or not" that no alias expresses.
+
+## D891. A form's syntax is its MIR text; results are written before ` = ` by the text form
+*2026-12-16 · `backends.md` § Assembly syntax · follows D38*
+
+**Decision:** the template A64 describes is the form's MIR text after the results: `add.x {n}, {m}`. The
+text form writes every result first (`%r:gpr64 = `), as D38 has it, so a template need not name a
+result; one that does names it once. The system assembler's spelling (`add x0, x1, x2`, `#imm`,
+`@PAGE`) is a dialect over the same holes, added with the parser in step 6.
+**Alternatives:** *Results as holes in every template* (`{d} = add.x …`): the mnemonic is then not the
+first word, and a call's result list needs a template-level escape for ` = ` on an empty list. *Describe
+the system assembler's syntax now*: nothing reads it until step 6, and the MIR text is what every test
+asserts today.
+**Why:** results left of `=` are one rule of the text form, not a fact of each instruction; keeping
+them out of 967 templates removes 967 chances to get them wrong.
+**Revisit when:** step 6 adds the assembly dialect; it names results as holes where the assembler does.
+
+## D892. An alias is a template with equality conditions on the form's numbers; the first that holds wins
+*2026-12-16 · `backends.md` § Assembly syntax · refines D156*
+
+**Decision:** `d.alias([holds("lsb", 0), holds("width", 8)], "sxtb.x {n}")`: an alias belongs to one form,
+is tried in order, and is written where every condition holds; it may leave out the operands its
+conditions fix. A condition tests a number the instance holds — an immediate, a predicate's immediate,
+a physical register or an attribute — for equality. Every alias the printer has today is preferred; a
+non-preferred alias (one the parser accepts and the printer never writes) arrives with the parser.
+**Alternatives:** *Arbitrary predicates* (LLVM's `MCOperandPredicate` C++): unreadable as data and not
+invertible. *Aliases as separate forms*: they are not forms — they decode to the same instruction.
+**Why:** the ARM ARM states its preferred disassembly as exactly such equalities (`SBFM` with `immr` 0 and
+`imms` 7 is `SXTB`); equality is enough for every A64 alias EMIT writes, and the parser inverts it by
+filling the fixed operands.
+**Revisit when:** an alias needs an inequality or a relation between two operands (`LSL` as `UBFM`).
+
+## D893. Operand kinds for every A64 operand: any-class and list values, predicates, physical registers, symbols, slots, attributes
+*2026-12-16 · `backends.md` § Operands and constraints · closes D855's deferral*
+
+**Decision:** beside a register of a class, an immediate range and a label, a description names: a
+register of **any class** (a copy's, an argument's), whose relation to the rest is the target's own; a
+**register list**, every remaining value read (the last value read) or every result (the only value
+written); an immediate a **named predicate** admits (`logical`, `arith`, `fp8d`, …); a **physical
+register** or a **list** of them, written in a class's view unless a value is placed in it; a **symbol**;
+a **frame object**; and an **attribute**, a number the passes read that the text does not show (a call's
+bytes of stack arguments). Each non-value kind but a label names an `@operand` field of the op, by path,
+and each `@operand` field is described, as D851 has it for `@immediate`s. None of the new kinds has an
+encoding yet; a pattern binding one is refused.
+**Alternatives:** *A single "other" kind*: the printer, the allocator and the future parser each need to
+know what the operand is. *Leave the stack bytes printed*: changes every MIR listing for a fact the
+frame pass alone reads.
+**Why:** these are exactly what A64's 80 variants carry, so each is described, checked and printed by
+shared code.
+**Revisit when:** the parser arrives: an attribute cannot round-trip through text, and the round-trip
+check names each one as such.
+
+## D894. A value placed in a physical register is a constraint, `Placed(value, reg)`
+*2026-12-16 · `backends.md` § Operands and constraints*
+
+**Decision:** `Placed("a", "regs")` says the values of `a` sit in the registers the op's `regs` field
+names (a return's, a call's arguments and results, an argument's register). A list goes with a list and
+one value with one register. The printer writes a placed register in its value's class view (`w1` for a
+`gpr32`), and `{a@regs}` writes the pairs.
+**Alternatives:** *`Fixed(name, reg)` per instance*: the register is an operand of the instance, not a
+fact of the form.
+**Why:** it is the allocator's `fixed_defs`/`fixed_uses` (`target.sysl`) as data; step 8 can derive those
+hooks from it.
+
+## D895. Effects on machine state beside the operands: sets, reads, clobbers, by name
+*2026-12-16 · `backends.md` § Operands and constraints*
+
+**Decision:** a form lists what it does to named state (`nzcv`): `sets`, `reads` (`fccmp` both), or
+`clobbers` — leaves it unspecified, as a call or `chkstk` does. Each is stated once and names a state.
+**Alternatives:** *Implicit-def register lists* (LLVM's `Defs = [NZCV]`): no "unspecified", which is what a
+call's clobber is, and flags are not an allocatable register on most targets.
+**Why:** the three are what A64's `FlagUse` says, and the semantics of step 4 read them.
+
+## D896. A form may leave its operands' classes to the target's own check
+*2026-12-16 · `backends.md` § What is derived*
+
+**Decision:** `d.own()` marks a form whose operand classes the target checks in its own code — an atomic
+or a store, whose value's class depends on the access beside an address, and `sbfx.x`, which may read a
+`gpr32` when the field lies in the low 32 bits. Its operand summary is "own" whatever its operands say.
+**Alternatives:** *Class sets per operand*: `sbfx`'s narrow view depends on `lsb + width`, a relation
+between immediates no set states. *Derive "own" from mixed classes*: `str.x` (value and address both
+`gpr64`) is own today because its variant's check is; deriving would change its diagnostics.
+**Why:** MLIR's `hasVerifier` is the same idea — a form says that its target code adds checks — and it
+keeps the derived rule equal to the one the level checks.
+
+## D897. The mnemonic, the operand count and the typing rule are derived from the description
+*2026-12-16 · `backends.md` § What is derived · migration step 3*
+
+**Decision:** an instance's mnemonic is the first word of its chosen template (an alias's where one
+holds); its operand count the values it reads, -1 with a list; its rule's result side none, one class,
+or own (more than one result, a list, any class); its operand side none, one class, or own (`own()`, a
+list, any class, or mixed classes); its flags clobbers, else reads, else sets, else none. `mword`,
+`op_operands` and `op_rule` are these. Before the hand-written ones were deleted, all three were asserted
+equal to them for every form at three operand fillings and for every alias case (2985 instances); the
+one difference, a load from a frame object (`AmFrame`), whose hand-written rule asked `CrOne(gpr64)` of
+operands it has none of, reads `CrNone` now, which no check can tell apart.
+**Why:** each fact was stated twice by hand; now once, and checked.
+
+## D898. A form with no pattern is not encoded yet
+*2026-12-16 · `backends.md` § Checks on the description itself · refines D858*
+
+**Decision:** a description's pattern may be empty: the form is a pseudo expanded before encoding, or one
+whose encoding arrives with step 6. The encoding checks and the overlap check skip it; a binding with no
+pattern is refused ("binds fields, but has no pattern").
+**Why:** A64's patterns live in `encode.sysl` until step 6 moves them; until then the description holds
+everything else, checked.
+
+## D899. `sxtb`/`uxth`/`sxtw` and the lone `str`/`ldr` of a register save are aliases, not forms
+*2026-12-16 · `backends.md` § Migrating the A64 member · resolves D856's two spellings*
+
+**Decision:** `MBfx` keeps one form per sign and width, with aliases for a field from bit 0 of 8, 16 or (at
+64 bits) 32 bits; `MSaveRegs`/`MLoadRegs` keep one form per write-back, with the lone register's
+`str`/`ldr` an alias where `b` is `NOREG`.
+**Alternatives:** *Split each into two variants*: every user of `MSaveRegs` (the frame pass, its tests)
+decides which to build, for a difference that is only spelling; and `sxtb` *is* `sbfm` in the
+architecture.
+**Why:** the alias mechanism exists for exactly this, and the ARM ARM draws them as aliases too.
+
+## D900. The description is built once per thread at run time, never as a folded module value
+*2026-12-16 · `backends.md` § The target description, § Open · decides the Open item*
+
+**Decision:** A64 keeps its 967 descriptions in a `@thread_local` table filled on first use and indexed by
+`form_index` (D901), not in a module `val`. Measured (sysl 0.20.0): a module `val` whose initializer
+builds heap data is evaluated by the compiler *and* computed again at startup — the binary is the same
+size whatever the table holds — and the compile-time evaluation costs about 1.6 ms per entry of a few
+strings (50 000 entries: a 79 s build against 1.2 s with the same table built in `main`). The A64 table
+built at run time costs under 5 ms per thread (a test that builds it and derives 2985 mnemonics runs in
+5 ms), while the same table as a module `val` took the cold build of `a64`'s description tests from 19 s
+to 37 s. `backends.md`'s "fold at sysl compile time" is struck: heap data cannot fold, and only the cost
+would remain.
+**Alternatives:** *A module `val`*: 18 s more of every cold build, for nothing. *Call `describe` on every
+`mword`*: an allocation per question, on the level check's hot path. *A plain module `var`*: shared
+between test threads.
+**Why:** the build stays as fast as before the description, and each fact is one array index after the
+first use.
+**Revisit when:** sysl lays a heap table down as data, or stops evaluating an initializer it will not use
+(reported to the Sysl session).
+
+## D901. A form's index and an instance's operands are read by reflection
+*2026-12-16 · `backends.md` § Instructions · follows D850*
+
+**Decision:** `form_index(op)` is `forms[F]()`'s position of `op`'s form, the inverse of `form_at`;
+`operand_value(op, "mode.off")` reads an operand field by path as an integer, a register list, an arena
+index with its arena's name (`Slot`, `Func`, `Global`), or a name. Both are reflection over the op type,
+so no target writes an accessor.
+**Why:** the description names operands by path (D851); the printer and the aliases read them the same
+way.
+
+## D902. The MIR printer writes each instruction from its form's template
+*2026-12-16 · `backends.md` § What is derived · migration step 3*
+
+**Decision:** `print.sysl`'s per-op match is gone: an instruction is its results, ` = `, and its chosen
+template rendered with its values, targets and operand fields. Before the match was deleted the two
+printers were asserted equal for the same 2985 instances. An instance with fewer values than its form
+reads, or more where it has no list, is one the verifier refuses, and is written with its values listed
+after the mnemonic, so a broken instruction still prints.
+**Why:** the template is the one statement of each form's text.
+
+## D903. The checks step 3 turns on
+*2026-12-16 · `backends.md` § Checks on the description itself · refines D858*
+
+**Decision:** with the syntax, constraints and operand kinds filled, `verify_target` now also refuses: a
+template not starting with a mnemonic, an optional part with no hole, a format on a non-immediate or one
+no printer has, a pair whose value is not placed in its register, a printed attribute; an alias with no
+condition, one testing what is not an operand or not a number, and an alias template's own defects; a
+non-value kind written; a predicate with no name; a list not last among values read, or not alone among
+values written; an `@operand` field with no operand or an operand with no field; a bad placing; an effect
+with no state or stated twice; a binding with no pattern, and a bound kind with no encoding. The rest of
+D858's list waits as it says.
+
+## D904. A64's register file in its description
+*2026-12-16 · `backends.md` § Register file · follows D857*
+
+**Decision:** A64's description holds two banks, the general registers and the floating-point ones,
+with `target.sysl`'s allocatable, reserved and callee-saved sets, and four classes: `gpr32` and `gpr64`
+over `x0`–`x30`, `fpr32` and `fpr64` over `v0`–`v31`. The floating-point registers keep EMIT's numbering
+from 64, so step 6 must map a class's register number to its field (`v3` is 67 here and 3 in the
+encoding); D857's "the number is what the field holds" becomes a per-class offset then.
+**Why:** `verify_target(a64_description())` checks every operand class and every fixed register against
+it now.
+
 ## D910. A region's result is the value every reached exit gives it
 *2026-12-16 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-16, D910)*
 
@@ -7744,7 +7946,8 @@ themselves written in line and of one block each (a settled `if`'s live arm, D75
 nothing, and what follows goes on in the same block. Like a settled `if`'s live arm, its region is
 part of the region around it for placement and pinned redundancy (D752), so a twin inside stands for
 one after it. A region that is in line may hold another; the set is found to a fixed point before the
-build.
+build. cmit wraps every loop body in a `block 'body` (for `continue`); most are one block and are now
+written in line, which lets the loop phase see the body's recurrences as the loop's own.
 **Alternatives:** *every `block` with one exit*, its blocks becoming blocks of the region around and
 its exit a branch to a new block after it (what D750 does for a live arm of several blocks) — the
 structured form is lost for nothing a later pass can use (D874's reason). *A `simplify-cfg` skeleton
@@ -7757,14 +7960,16 @@ puts its operations in the region of what follows.
 *2026-12-16 · `optimizer.md` § What the e-graph does not do · Decided (Claude, 2026-12-16, D913)*
 
 **Decision:** once the graph is built, each result D910 gives a value (whether or not anything used
-it) is dropped from the operation as written: the operation has one result fewer, and each exit passes
-nothing for it, and the uses those exits listed are withdrawn so nothing is placed for them. A loop
-whose every exit passed one outer value loses that result too. A result that is unused but differs
+it) is dropped from the unsettled operation as written: the operation has one result fewer, each exit
+passes nothing for it, and the uses those exits listed are withdrawn so nothing is placed for them. A
+loop whose every exit passed one outer value loses that result too. A result that is unused but differs
 between exits is kept.
 **Alternatives:** *keep the result and let it go unused* (LLVM leaves a dead phi to a later DCE) — the
 exits would still read their operands, keeping values alive and placed in the arms for nothing.
 **Open:** dropping results nothing reads whatever the exits pass — dead-result elimination for every
-structured operation — is a separate change, with its own test churn.
+structured operation — is a separate change, with its own test churn. The live arm of a settled `if`
+written as several blocks (D753) still gives the block after it a parameter for such a result, which
+nothing reads.
 **Why:** a result that is a value is not a join, and writing it as one costs a move per exit.
 
 ## D914. An `if` or `block` that does nothing is not written
@@ -7772,10 +7977,10 @@ structured operation — is a separate change, with its own test churn.
 
 **Decision:** a reached, unsettled `if` or `block` none of whose results is written (D913), each of
 whose regions is one reached block holding nothing written (pure operations, operations a session
-drops, and operations of this kind) but an exit that goes on inside or after it, is not written, and
-neither is anything inside it; the use of an `if`'s condition is withdrawn, so the condition is not
-computed for it. A `loop` is never dropped: whether it ends is something it does. A region of several
-blocks is kept.
+drops, and operations of this kind, a `block` written in line among them) but an exit that goes on
+inside or after it, is not written, and neither is anything inside it; the uses of its condition and
+of the conditions of the `if`s inside it are withdrawn, so none is computed for it. A `loop` is never
+dropped: whether it ends is something it does. A region of several blocks is kept.
 **Alternatives:** *SimplifyCFG's empty-diamond folding* (LLVM) — a separate pass after the value
 is known, which must find the empty blocks again; here the session that dropped the results knows.
 *Turn a two-armed `if` of pure values into `select`* — `simplify-cfg`'s row; a different question

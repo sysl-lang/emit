@@ -1,0 +1,333 @@
+module sh.sysl.emit.a64
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.backend.{Desc, OperandDesc, TargetDesc, BankDesc, ClassDesc, Constraint, Tied, Fixed, Placed, When, holds,
+    syntax_desc, def, use, def_any, use_any, defs, uses, imm, pred, preg, pregs, sym, slot, attr, label, bank_desc, class_desc,
+    describe_forms, forms, form_index, op_word, use_count, def_summary, use_summary, has_effect, ClassSummary, CsNone, CsOne,
+    CsOwn, EfSets, EfReads, EfClobbers, NOREG}
+
+// AArch64's description (`docs/backends.md § The target description`, D150, D890–D899): each form of
+// `MOp` with its operands, constraints, effects on the flags and MIR syntax, and the register file.
+// The mnemonic, the operand count and the typing rule are derived from it, and so is the text of an
+// instruction (`print.sysl`). No form is encoded here yet: `encode.sysl` holds the patterns until step 6.
+
+// The flags, as the description names them.
+val NZCV = "nzcv"
+
+private im(name: string, lo: i64, hi: i64, scale: i64 = 1) -> OperandDesc[RegClass] = imm(name, lo, hi, scale)
+private pr(name: string, p: string) -> OperandDesc[RegClass] = pred(name, p)
+private lb(name: string, bits: u32) -> OperandDesc[RegClass] = label(name, -(i64(1) << i64(bits + 1)), (i64(1) << i64(bits + 1)) - 4, 4)
+// An offset the frame pass resolves, any 64-bit value.
+private any_off(name: string) -> OperandDesc[RegClass] = imm(name, -9223372036854775807 - 1, 9223372036854775807)
+
+// A form writing one value of class `d` from values `ns` of class `u`, as `word n, m, …`.
+private plain(word: string, d: RegClass, u: RegClass, ns: []const string) -> Desc[RegClass]
+    var ops: Buf[OperandDesc[RegClass]] = buf()
+    var holes: Buf[string] = buf()
+
+    ops.push(def("d", d))
+
+    for n in ns
+        ops.push(use(n, u))
+        holes.push("{" + n + "}")
+
+    syntax_desc(ops.view(), word + " " + holes.join(", "))
+
+// An address `mode` as the text writes it, `[…]`, its operands pushed onto `ops`.
+private address(mode: AMode, ops: Buf[OperandDesc[RegClass]]) -> string = mode match
+    AmOff(_) ->
+        ops.push(use("base", RcGpr64))
+        ops.push(pr("mode.off", "mem_offset"))
+        "[{base}{?, {mode.off}}]"
+    AmIdx(_) ->
+        ops.push(use("base", RcGpr64))
+        ops.push(use("index", RcGpr64))
+        ops.push(im("mode.shift", 0, 3))
+        "[{base}, {index}{?, lsl {mode.shift}}]"
+    AmFrame(f, _) ->
+        ops.push(any_off("mode.off"))
+        "[" + frame_base(f, "mode.f.s", ops) + " {mode.off:+}]"
+
+// A frame object's base as the text writes it, and its slot operand, named `name`, if it has one.
+private frame_base(f: FrameRef, name: string, ops: Buf[OperandDesc[RegClass]]) -> string = f match
+    FrSlot(_) ->
+        ops.push(slot(name))
+        "{" + name + "}"
+    FrIn -> "$in"
+    FrOut -> "$out"
+    FrSp -> "sp"
+    FrFp -> "x29"
+
+// A pair of saved or restored registers at `sp` plus `off`, written back as `wb` says; the lone register
+// where `b` is `NOREG` is an alias (D899).
+private pair(word: string, lone: string, wb: Wb) -> Desc[RegClass]
+    val at = wb match
+        WbNone -> "[sp{?, {off}}]"
+        WbPre -> "[sp, {off}]!"
+        WbPost -> "[sp], {off}"
+
+    syntax_desc([preg("a", RcGpr64), preg("b", RcGpr64), pr("off", "pair_offset")], s"${word} {a}, {b}, ${at}")
+        .alias([holds("b", i64(NOREG))], s"${lone} {a}, ${at}")
+
+// A call to `callee`: the address first for `CeReg`, then the arguments, each in its register of
+// `args`; the results in those of `results`; `stack` bytes of stack arguments, which the text does not
+// show. It leaves the flags unspecified.
+private call(callee: Callee) -> Desc[RegClass]
+    var ops: Buf[OperandDesc[RegClass]] = buf()
+
+    ops.push(defs("r"))
+
+    val head = callee match
+        CeFunc(_) ->
+            ops.push(sym("callee.f"))
+            "bl {callee.f}"
+        CeSym(_) ->
+            ops.push(sym("callee.name"))
+            "bl {callee.name}"
+        CeReg ->
+            ops.push(use("t", RcGpr64))
+            "blr {t}"
+
+    ops.push(uses("a"))
+    ops.push(pregs("args", RcGpr64))
+    ops.push(pregs("results", RcGpr64))
+    ops.push(attr("stack"))
+    syntax_desc(ops.view(), head + "({a@args}){? -> {results}}", [Placed("a", "args"), Placed("r", "results")]).clobbers(NZCV)
+
+// A shift of the second operand, written only where `amount` is not 0.
+private shifted(k: ShiftK) -> string = "{?, " + shift_name(k) + " {amount}}"
+
+// What form `op` is (D893–D899).
+describe(op: MOp) -> Desc[RegClass] = op match
+    MCopy -> syntax_desc([def_any("d"), use_any("s")], "copy {s}")
+    MArg(_) -> syntax_desc([def_any("d"), preg("r", RcGpr64)], "arg {r}", [Placed("d", "r")])
+    MRet(_) -> syntax_desc([uses("a"), pregs("regs", RcGpr64)], "ret {a@regs}", [Placed("a", "regs")])
+    MCall(c, _, _, _) -> call(c)
+    MBrk(_) -> syntax_desc([im("k", 0, 65535)], "brk {k}")
+    MSubSp(_) -> syntax_desc([pr("bytes", "sp_move")], "sub.sp {bytes}")
+    MAddSp(_) -> syntax_desc([pr("bytes", "sp_move")], "add.sp {bytes}")
+    MSaveRegs(_, _, _, wb) -> pair("stp", "str", wb)
+    MLoadRegs(_, _, _, wb) -> pair("ldp", "ldr", wb)
+    MSetFp(_) -> syntax_desc([pr("off", "arith")], "add.fp {off}")
+    MProbe(_) -> syntax_desc([im("bytes", 0, 4294967295)], "probe {bytes}").clobbers(NZCV)
+    MSpFromFp(_) -> syntax_desc([pr("off", "sp_offset")], "sub.sp.fp {off}")
+    MAlloca(_) -> syntax_desc([def("d", RcGpr64), use("n", RcGpr64), pr("out", "sp_offset")], "alloca {n}{?, out {out}}").clobbers(NZCV)
+    MSpSave -> syntax_desc([def("d", RcGpr64)], "mov.from.sp")
+    MSpRestore -> syntax_desc([use("m", RcGpr64)], "mov.to.sp {m}")
+    MMovz(sz, _, _) -> move("movz", sz, false)
+    MMovn(sz, _, _) -> move("movn", sz, false)
+    MMovk(sz, _, _) -> move("movk", sz, true)
+    MMovI(sz, _) -> syntax_desc([def("d", class_of(sz)), pr("imm", "logical")], "mov" + sz_suffix(sz) + " {imm:hex}")
+    MAlu(k, sz, sh, _) ->
+        val d = syntax_desc([def("d", class_of(sz)), use("n", class_of(sz)), use("m", class_of(sz)), im("amount", 0, i64(sz_bits(sz)) - 1)],
+            alu_name(k) + sz_suffix(sz) + " {n}, {m}" + shifted(sh))
+
+        if alu_sets_flags(k) then d.sets(NZCV) else d
+    MAluI(k, sz, _) ->
+        // A logical immediate is written in hex, an arithmetic one in decimal.
+        val (p, f) = if alu_logical(k) then ("logical", ":hex") else ("arith", "")
+        val d = syntax_desc([def("d", class_of(sz)), use("n", class_of(sz)), pr("imm", p)], alu_name(k) + sz_suffix(sz) + " {n}, {imm" + f + "}")
+
+        if alu_sets_flags(k) then d.sets(NZCV) else d
+    MNeg(sz, f) ->
+        val d = plain((if f then "negs" else "neg") + sz_suffix(sz), class_of(sz), class_of(sz), ["n"])
+
+        if f then d.sets(NZCV) else d
+    MMvn(sz) -> plain("mvn" + sz_suffix(sz), class_of(sz), class_of(sz), ["n"])
+    MCmp(sz, sh, _) ->
+        syntax_desc([use("n", class_of(sz)), use("m", class_of(sz)), im("amount", 0, i64(sz_bits(sz)) - 1)], "cmp" + sz_suffix(sz) + " {n}, {m}" + shifted(sh))
+            .sets(NZCV)
+    MCmpI(sz, _) -> syntax_desc([use("n", class_of(sz)), pr("imm", "arith")], "cmp" + sz_suffix(sz) + " {n}, {imm}").sets(NZCV)
+    MCmnI(sz, _) -> syntax_desc([use("n", class_of(sz)), pr("imm", "arith")], "cmn" + sz_suffix(sz) + " {n}, {imm}").sets(NZCV)
+    MTstI(sz, _) -> syntax_desc([use("n", class_of(sz)), pr("imm", "logical")], "tst" + sz_suffix(sz) + " {n}, {imm:hex}").sets(NZCV)
+    MMul(sz) -> plain("mul" + sz_suffix(sz), class_of(sz), class_of(sz), ["n", "m"])
+    MMadd(sz) -> plain("madd" + sz_suffix(sz), class_of(sz), class_of(sz), ["n", "m", "a"])
+    MMsub(sz) -> plain("msub" + sz_suffix(sz), class_of(sz), class_of(sz), ["n", "m", "a"])
+    MMulh(s) -> plain(if s then "smulh" else "umulh", RcGpr64, RcGpr64, ["n", "m"])
+    MMull(s) -> plain(if s then "smull" else "umull", RcGpr64, RcGpr32, ["n", "m"])
+    MDiv(s, sz) -> plain((if s then "sdiv" else "udiv") + sz_suffix(sz), class_of(sz), class_of(sz), ["n", "m"])
+    MShiftV(k, sz) -> plain(shift_name(k) + sz_suffix(sz), class_of(sz), class_of(sz), ["n", "m"])
+    MShiftI(k, sz, _) ->
+        syntax_desc([def("d", class_of(sz)), use("n", class_of(sz)), im("amount", 0, i64(sz_bits(sz)) - 1)], shift_name(k) + sz_suffix(sz) + " {n}, {amount}")
+    MBfx(s, sz, _, _) -> bfx(s, sz)
+    MClz(sz) -> plain("clz" + sz_suffix(sz), class_of(sz), class_of(sz), ["n"])
+    MRbit(sz) -> plain("rbit" + sz_suffix(sz), class_of(sz), class_of(sz), ["n"])
+    MRev(sz) -> plain("rev" + sz_suffix(sz), class_of(sz), class_of(sz), ["n"])
+    MCset(c, sz) -> syntax_desc([def("d", class_of(sz))], "cset" + sz_suffix(sz) + " " + cond_name(c)).reads(NZCV)
+    MCsel(c, sz) ->
+        syntax_desc([def("d", class_of(sz)), use("n", class_of(sz)), use("m", class_of(sz))], "csel" + sz_suffix(sz) + " {n}, {m}, " + cond_name(c)).reads(NZCV)
+    MCneg(c, sz) -> syntax_desc([def("d", class_of(sz)), use("n", class_of(sz))], "cneg" + sz_suffix(sz) + " {n}, " + cond_name(c)).reads(NZCV)
+    MFAlu(k, z) -> plain(falu_name(k) + fz_suffix(z), fclass_of(z), fclass_of(z), ["n", "m"])
+    MFUn(k, z) -> plain(fun_k_name(k) + fz_suffix(z), fclass_of(z), fclass_of(z), ["n"])
+    MFMadd(z) -> plain("fmadd" + fz_suffix(z), fclass_of(z), fclass_of(z), ["n", "m", "a"])
+    MFCmp(z) -> syntax_desc([use("n", fclass_of(z)), use("m", fclass_of(z))], "fcmp" + fz_suffix(z) + " {n}, {m}").sets(NZCV)
+    MFCmpE(z) -> syntax_desc([use("n", fclass_of(z)), use("m", fclass_of(z))], "fcmpe" + fz_suffix(z) + " {n}, {m}").sets(NZCV)
+    // Where the condition fails the flags are `nzcv`, so it reads the flags and sets them.
+    MFCcmp(c, _, z) ->
+        syntax_desc([use("n", fclass_of(z)), use("m", fclass_of(z)), im("nzcv", 0, 15)], "fccmp" + fz_suffix(z) + " {n}, {m}, {nzcv}, " + cond_name(c))
+            .reads(NZCV).sets(NZCV)
+    MFCsel(c, z) ->
+        syntax_desc([def("d", fclass_of(z)), use("n", fclass_of(z)), use("m", fclass_of(z))], "fcsel" + fz_suffix(z) + " {n}, {m}, " + cond_name(c)).reads(NZCV)
+    MFCvt(to) -> plain(if to == FzD then "fcvt.d.s" else "fcvt.s.d", fclass_of(to), fclass_of(if to == FzD then FzS else FzD), ["n"])
+    MIToF(s, sz, z) -> plain((if s then "scvtf" else "ucvtf") + fz_suffix(z) + sz_suffix(sz), fclass_of(z), class_of(sz), ["n"])
+    MFToI(s, z, sz) -> plain((if s then "fcvtzs" else "fcvtzu") + sz_suffix(sz) + fz_suffix(z), class_of(sz), fclass_of(z), ["n"])
+    MFMovI(z, _) -> syntax_desc([def("d", fclass_of(z)), pr("imm", if z == FzD then "fp8d" else "fp8s")], "fmov" + fz_suffix(z) + " {imm}")
+    MFZero(z) -> syntax_desc([def("d", fclass_of(z))], "fmov" + fz_suffix(z) + " " + (if z == FzD then "xzr" else "wzr"))
+    MFFromG(z) -> plain(if z == FzD then "fmov.d.x" else "fmov.s.w", fclass_of(z), class_of(fz_sz(z)), ["n"])
+    MGFromF(z) -> plain(if z == FzD then "fmov.x.d" else "fmov.w.s", class_of(fz_sz(z)), fclass_of(z), ["n"])
+    MMrs(r) -> syntax_desc([def("d", RcGpr64)], "mrs." + sysreg_name(r))
+    MMsr(r) -> syntax_desc([use("s", RcGpr64)], "msr." + sysreg_name(r) + " {s}")
+    MLdr(a, sz, mode) ->
+        var ops: Buf[OperandDesc[RegClass]] = buf()
+
+        ops.push(def("d", access_class(a, sz)))
+
+        val at = address(mode, ops)
+
+        syntax_desc(ops.view(), ldr_word(a, sz) + " " + at)
+    MStr(a, mode) ->
+        var ops: Buf[OperandDesc[RegClass]] = buf()
+
+        ops.push(use("t", access_class(a, if a == AcX then SzX else SzW)))
+
+        val at = address(mode, ops)
+
+        syntax_desc(ops.view(), str_word(a) + " {t}, " + at).own()
+    MFrameAddr(f, _) ->
+        var ops: Buf[OperandDesc[RegClass]] = buf()
+
+        ops.push(def("d", RcGpr64))
+
+        val base = frame_base(f, "f.s", ops)
+
+        ops.push(any_off("off"))
+        syntax_desc(ops.view(), "add.x " + base + " {off:+}")
+    MAdr(_, _) -> syntax_desc([def("d", RcGpr64), sym("sym"), any_off("off")], "adr {sym}{? {off:+}}")
+    MTlv(_, _) -> syntax_desc([def("d", RcGpr64), sym("sym"), any_off("off")], "tlv {sym}{? {off:+}}").clobbers(NZCV)
+    MLdar(a, rcpc) -> plain((if rcpc then "ldapr" else "ldar") + width_word(a), atomic_class(a), RcGpr64, ["p"])
+    MStlr(a) -> syntax_desc([use("v", atomic_class(a)), use("p", RcGpr64)], "stlr" + width_word(a) + " {v}, {p}").own()
+    MLdOp(k, a, acq, rel) ->
+        syntax_desc([def("d", atomic_class(a)), use("v", atomic_class(a)), use("p", RcGpr64)], ldop_name(k) + order_suffix(acq, rel) + width_word(a) + " {v}, {p}").own()
+    MCas(a, acq, rel) ->
+        syntax_desc([def("d", atomic_class(a)), use("e", atomic_class(a)), use("n", atomic_class(a)), use("p", RcGpr64)],
+            "cas" + order_suffix(acq, rel) + width_word(a) + " tied(0) {e}, {n}, {p}", [Tied("d", "e")]).own()
+    MCasp(acq, rel) ->
+        syntax_desc([def("d0", RcGpr64), def("d1", RcGpr64), use("e0", RcGpr64), use("e1", RcGpr64), use("n0", RcGpr64), use("n1", RcGpr64), use("p", RcGpr64)],
+            "casp" + order_suffix(acq, rel) + " {e0}, {e1}, {n0}, {n1}, {p}",
+            [Tied("d0", "e0"), Tied("d1", "e1"), Fixed("d0", 0), Fixed("d1", 1), Fixed("e0", 0), Fixed("e1", 1), Fixed("n0", 2), Fixed("n1", 3)])
+    MLdp -> syntax_desc([def("d0", RcGpr64), def("d1", RcGpr64), use("p", RcGpr64)], "ldp.x {p}")
+    MStp -> syntax_desc([use("a", RcGpr64), use("b", RcGpr64), use("p", RcGpr64)], "stp.x {a}, {b}, {p}")
+    MDmb(ld) -> syntax_desc([], if ld then "dmb.ishld" else "dmb.ish")
+    MB -> syntax_desc([lb("t", 26)], "b {t}")
+    MBcond(c) -> syntax_desc([lb("t", 19), lb("f", 19)], "b." + cond_name(c) + " {t}, {f}").reads(NZCV)
+    MCb(nz, sz) -> syntax_desc([use("n", class_of(sz)), lb("t", 19), lb("f", 19)], (if nz then "cbnz" else "cbz") + sz_suffix(sz) + " {n}, {t}, {f}")
+end describe
+
+// `movz`, `movn` and, `tied` to the value it keeps, `movk`: a 16-bit immediate shifted by a multiple of
+// 16 within the width.
+private move(word: string, sz: Sz, tied: bool) -> Desc[RegClass]
+    val top = i64(sz_bits(sz)) - 16
+    val i = im("imm", 0, 65535)
+    val s = im("shift", 0, top, 16)
+    val w = word + sz_suffix(sz)
+
+    if tied then syntax_desc([def("d", class_of(sz)), use("s", class_of(sz)), i, s], w + " tied(0) {s}, {imm:hex}{?, lsl {shift}}", [Tied("d", "s")])
+    else syntax_desc([def("d", class_of(sz)), i, s], w + " {imm:hex}{?, lsl {shift}}")
+
+// `sbfx`/`ubfx`, and the aliases `sxtb`, `sxth`, `sxtw` (`uxt…`) for a field from bit 0 that is a
+// byte, a half or, at 64 bits, a word. A `.x` one reading only the low 32 bits may take a `gpr32`, which
+// `level.sysl` checks, so the classes are the target's own.
+private bfx(signed: bool, sz: Sz) -> Desc[RegClass]
+    val bits = i64(sz_bits(sz))
+    val ext = if signed then "sxt" else "uxt"
+    var d = syntax_desc([def("d", class_of(sz)), use("n", class_of(sz)), im("lsb", 0, bits - 1), im("width", 1, bits)],
+        (if signed then "sbfx" else "ubfx") + sz_suffix(sz) + " {n}, {lsb}, {width}").own()
+
+    d = d.alias([holds("lsb", 0), holds("width", 8)], ext + "b" + sz_suffix(sz) + " {n}")
+    d = d.alias([holds("lsb", 0), holds("width", 16)], ext + "h" + sz_suffix(sz) + " {n}")
+
+    if sz == SzX then d = d.alias([holds("lsb", 0), holds("width", 32)], ext + "w {n}")
+
+    d
+
+// A store's mnemonic names the bytes it moves.
+private str_word(a: Access) -> string = a match
+    AcB -> "strb"
+    AcSB -> "strb"
+    AcH -> "strh"
+    AcSH -> "strh"
+    AcW -> "str.w"
+    AcSW -> "str.w"
+    AcX -> "str.x"
+    AcFS -> "str.s"
+    AcFD -> "str.d"
+
+// The register file as the description states it (D857, D904): the general registers `x0`–`x30` and the
+// floating-point `v0`–`v31` (numbered 64–95), each bank with the platform's sets from `target.sysl`.
+a64_banks() -> Buf[BankDesc]
+    var out: Buf[BankDesc] = buf()
+
+    out.push(bank_desc("gpr", A64T.allocatable(BANK_G).view(), A64T.reserved(BANK_G).view(), A64T.callee_saved(BANK_G).view()))
+    out.push(bank_desc("fpr", A64T.allocatable(BANK_F).view(), A64T.reserved(BANK_F).view(), A64T.callee_saved(BANK_F).view()))
+    out
+
+a64_classes() -> Buf[ClassDesc[RegClass]]
+    var g: Buf[PReg] = buf()
+    var v: Buf[PReg] = buf()
+    var out: Buf[ClassDesc[RegClass]] = buf()
+
+    for r in 0..<31
+        g.push(PReg(r))
+
+    for r in 0..<32
+        v.push(V0 + PReg(r))
+
+    out.push(class_desc(RcGpr32, "gpr32", BANK_G, g.view()))
+    out.push(class_desc(RcGpr64, "gpr64", BANK_G, g.view()))
+    out.push(class_desc(RcFpr32, "fpr32", BANK_F, v.view()))
+    out.push(class_desc(RcFpr64, "fpr64", BANK_F, v.view()))
+    out
+
+// AArch64's whole description, which `verify_target` checks.
+a64_description() -> TargetDesc[MOp, RegClass] = TargetDesc("aarch64", a64_banks(), a64_classes(), describe_forms(op -> describe(op)))
+
+// Each form's description in `forms[MOp]()`'s order, made once per thread on first use (D900).
+@thread_local
+var FORM_DESCS: Option[Buf[Desc[RegClass]]] = None
+
+// The description of `op`'s form.
+op_desc(op: MOp) -> Desc[RegClass]
+    if FORM_DESCS.is_none()
+        var ds: Buf[Desc[RegClass]] = buf()
+
+        for f in forms[MOp]()
+            ds.push(describe(f.op))
+
+        FORM_DESCS = Some(ds)
+
+    FORM_DESCS.unwrap()[form_index(op)]
+
+// What an operation's mnemonic is, the way the text writes it: its form's, or its alias's.
+mword(op: MOp) -> string = op_word(op_desc(op), op)
+
+// How many operands `op` takes, or -1 where the count is its own.
+op_operands(op: MOp) -> i32 = use_count(op_desc(op))
+
+// What a class summary asks of the values it covers.
+private class_req(s: ClassSummary[RegClass]) -> ClassReq = s match
+    CsNone -> CrNone
+    CsOne(c) -> CrOne(c)
+    CsOwn -> CrOwn
+
+// The typing rule of `op`: its results' classes, its operands', and what it does to the flags — a call's
+// clobber first, then a read (`fccmp` reads and sets them, and a reader after it finds the flags the
+// comparison it read left, or its own), then a set.
+op_rule(op: MOp) -> ARule
+    val d = op_desc(op)
+    val flags =
+        if has_effect(d, EfClobbers(NZCV)) then FuClobbers
+        else if has_effect(d, EfReads(NZCV)) then FuReads
+        else if has_effect(d, EfSets(NZCV)) then FuSets
+        else FuNone
+
+    ARule(class_req(def_summary(d)), class_req(use_summary(d)), flags)
