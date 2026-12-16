@@ -25,7 +25,7 @@ arm64` (D37, D185). **Decided (Claude, 2026-12-11, D186–D190).**
 | `-c` | an object per C input: `<name>.o` in the current directory, or `-o` with one input |
 | `-S` | each C input's final machine code as **MIR text** (`mir 1 aarch64 final`), not assembler source (D188) |
 | `-E` | each C input's preprocessed tokens: a line break where a source line began, a space where there was white space, no line markers |
-| `--emit-ir` | each C input's EMIT IR |
+| `--emit-ir` | each C input's EMIT IR; at `-O1` and above after the optimiser, run at the target's costs as the compile runs it (D956) |
 | `-o <file>` | the output's name; `-S`, `-E` and `--emit-ir` print to standard output without it |
 | `-I <dir>` | search `<dir>` for `#include`, in order, before cmit's own headers |
 | `--sysroot <dir>` | the C library's headers and libraries are under `<dir>`; else `$SDKROOT`, else the SDK `xcrun` names (D778) |

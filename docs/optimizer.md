@@ -719,7 +719,8 @@ poison where the original was merely unused. Two flags say what does not wrap:
 - **Choosing the set of induction variables** is a per-loop search over the candidates (which
   parameters to keep, whether the exit test moves to a new one), costed by counting the nodes
   extraction would write in the loop, with the target's address forms free (`Costs`: base plus
-  an offset, base plus a value scaled by the size read). It is greedy: the cheapest strictly cheaper
+  an offset — a constant one within the target's displacement range, D951 — base plus a value
+  scaled by the size read). It is greedy: the cheapest strictly cheaper
   reading — one candidate, with or without an exit's test moved to it — until none is cheaper, to
   at most four parameters. For `load i32, (ptr.add %base, (shl %i, 2))` the graph then holds the
   scaled-index form, and on a target without it the pointer-bump form. LLVM's loop strength
@@ -728,6 +729,17 @@ poison where the original was merely unused. Two flags say what does not wrap:
   recurrence is kept going round only while something other than its own step reads it; one that
   nothing reads is not written, with what it started as and what stepped it. A moved test is
   `cmp.eq` of the new parameter with its value on the last arrival, computed once before the loop.
+  **Decided (Claude, 2026-12-16, D952):** the choice prices exactly those readers — a read past
+  the exit and the start of a loop inside count, as D406 counts them. **(D953)** A test may move to
+  a parameter the loop already has, not only to one the choice adds.
+- **Recurrences one constant apart are one induction variable (D950).** Values of one type and one
+  step whose starts differ by a constant (D954 compares the starts as sums) are a family; a trial
+  that takes one as a parameter reads every other member as it plus the constant, free where an
+  address folds the constant (D951: the target's displacement ranges in `Costs`) and one add
+  otherwise, and a parameter the loop had in the family stops going round. Sharing is whole (D955);
+  which member is taken is the search's choice, so the one whose offsets fold wins. LLVM's LSR finds
+  the same sharing by enumerating formulae per use and pruning them by heuristics; here it is a fact
+  the phase already holds, priced by the one count.
 - **Hoisting** is elaboration's placement rule and needs nothing else, once `rotate` has given
   each loop a preheader that runs only when the body does.
 
@@ -760,9 +772,9 @@ trip count is bounded — a C `int` counter — it then moves the exit test to `
 here the counter is 64 bits against an unknown limit, a pointer stepped by 8 could come round to
 the same address before 2^64 trips, and the test stays.
 
-**Built (D400–D406), in `opt/`'s `rotate.sysl` and `recur.sysl`:** `rotate`; ranges, scoped truths
-and recurrences as facts; trip counts; the choice, with the target's address forms; dropped
-parameters; the audit and the samples.
+**Built (D400–D406, D950–D955), in `opt/`'s `rotate.sysl` and `recur.sysl`:** `rotate`; ranges,
+scoped truths and recurrences as facts; trip counts; the choice, with the target's address forms;
+families of recurrences sharing one parameter; dropped parameters; the audit and the samples.
 
 **Not built, each sound to leave out:** the facts § Facts lists beyond these three (built since,
 D690–D700), and scoped unions (D401; not needed, D697); a recurrence whose step is computed in the loop, an unsigned count down, and
