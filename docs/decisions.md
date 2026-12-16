@@ -7306,3 +7306,11 @@ not supported: a label's scope is its function`.
 header uses.
 **Why:** labels in a statement expression work as any label in the function; only a macro used twice
 in one function needs `__label__`.
+
+## D840. `__builtin_constant_p` of a string literal is 1
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D840)*
+
+**Decision:** besides an integer or floating constant, a string literal (of any prefix) makes
+`__builtin_constant_p` 1, as GCC and clang answer; a pointer object holding one does not. D765's
+answer is widened by this, and `swift_newtype` joins the ignored notes for Swift.
+**Why:** every `os_log()` asserts `_Static_assert(__builtin_constant_p(format), …)`.
