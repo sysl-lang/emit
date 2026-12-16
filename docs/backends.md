@@ -187,7 +187,7 @@ floating-point arithmetic.
 | mnemonic and printer | syntax, operand kinds | derived (D897, D902): `a64/describe.sysl`, `print.sysl`'s holes |
 | operand count, classes, flag use | operands, effects | derived (D897): `a64/describe.sysl` |
 | MIR verifier | operands | `level.sysl` |
-| MIR interpreter step | semantics | `run.sysl`'s match over every op |
+| MIR interpreter step | semantics | derived (D935): `a64/semantics.sysl`, run by `backend/sem.sysl`'s `eval_sem`; the machine model (calls, the frame) stays `run.sysl`'s |
 | encoder, decoder, disassembler | encoding, syntax | the encoder: `encode.sysl`, through the shared bit patterns (D171); no decoder yet |
 | assembly parser | syntax, aliases | not yet written |
 | simulator of encoded bytes | decoder + semantics | none |
@@ -477,11 +477,12 @@ green and adds the description's tests beside them. No step is big-bang.
 4. **Add semantics** to each form and derive the interpreter step. Run every existing D128 test through
    both `run.sysl` and the derived step, and require identical results before retiring `run.sysl`'s
    op match. The machine model (memory, frame slots, calls) stays shared code.
-   **In progress (D930–D941):** `a64/semantics.sysl` describes all 967 forms, 14 of them the model's;
-   `verify_target` checks them (D937); every D128 run now runs both steps and requires them equal, and
-   all 575 a64 tests do. **Decided (Claude, 2026-12-16, D935):** the op match is retired only after a
-   per-form property test runs every form's legal instances through both steps on boundary values,
-   since the suite's programs reach only some forms.
+   **Done (D930–D941):** `a64/semantics.sysl` describes all 967 forms, twenty of them (fourteen
+   variants) the machine model's; `verify_target` checks them (D937). Every D128 test ran through both
+   steps with identical results, and **(Decided (Claude, 2026-12-16, D935))** so did every form's legal
+   instances on boundary values, every flag setting and every rounding mode, since the suite's programs
+   reach only some forms. The op match is retired: `run.sysl` runs every instruction but the model's
+   by its form's semantics.
 5. **Turn on the selection check** (D153) for the 52 rules (D120). Any rule it refutes is a bug, fixed
    in the same piece of work.
 6. **Add encodings**, checked against the system assembler (`clang -c` and `objdump -d`; this machine

@@ -7981,7 +7981,7 @@ for the arithmetic.
 match still uses for the fourteen model forms (D931).
 **Why:** one machine model, shared by both steps; the evaluator is the target-independent half.
 
-## D935. The interpreter's step is derived, and runs beside the match until a per-form test retires it
+## D935. The interpreter's step is derived; the match ran beside it until a per-form test retired it
 *2026-12-16 · `backends.md` § Migrating the A64 member, step 4 · follows D128*
 
 **Decision:** every non-model instruction can run by its bound semantics (`sem_step`). Every D128 run
@@ -7992,8 +7992,13 @@ through both on boundary values of every width and float kind, every flag settin
 mode: the suite's programs reach only some forms at some values, and once the match is gone nothing is
 left to compare with. Both steps are kept out of `body`, whose frame each call of the program nests on
 the host's stack: the deepest-recursion test runs 6144 levels, and one more spill slot in `body`
-overflowed it. The a64 suite took 80.6 s summed (38.6 s wall) with the match alone and 175.5 s (62 s)
-with both.
+overflowed it. The property test (ten slices of the forms, each instance on pairs of 33 boundary values,
+16 flag settings and five `FPCR` settings) agreed on every form once it had found one bug in the match
+(a floating-point `ldr` with a `W` size field kept 32 bits); the match, its compare harness and the
+helpers only it used (about 480 lines) were then deleted, and what stays of the test names the twenty
+forms the model runs. The a64 suite took 80.6 s summed (38.6 s wall) with the match alone, 175.5 s (62 s)
+with both, and 77.7 s (44 s) with the derived step alone: binding is cached per instruction, so the
+evaluator costs about what the match did.
 **Alternatives:** retiring the match on the suite's equivalence alone, as step 4 first said: a form no
 test program selects would have been retired unchecked.
 **Why:** the equivalence on the existing suite is the migration's gate (step 4); the property test
