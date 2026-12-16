@@ -1,0 +1,426 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf}
+import sysl.fmt
+import sh.sysl.emit.ir.{count_of}
+
+// `verify_target` (`docs/backends.md § Checks on the description itself`, D154, D853): the checks a
+// target description owes before anything reads it, run by the target's own tests, never by a user's
+// compile. It answers every defect, one line each, naming the target, form, class or bank: the forms of
+// the op type, the register file, each form's operands, constraints, syntax and encoding, and every
+// pair of forms whose encodings overlap.
+
+// Every defect of `t`, in the order: the op type, the forms described, the banks, the classes, each
+// form, then the overlaps; empty when `t` is sound.
+verify_target[F, C: Eq](t: TargetDesc[F, C]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for m in form_defects[F]()
+        out.push(s"target '${t.name}': ${m}")
+
+    val all = forms[F]()
+
+    if all.is_empty() then out.push(s"target '${t.name}' has no forms")
+
+    for f in all
+        var n = 0
+
+        for d in t.forms
+            if d.form.name == f.name then n += 1
+
+        if n == 0 then out.push(s"form '${f.name}' has no description")
+
+        if n > 1 then out.push(s"form '${f.name}' is described ${n} times")
+
+    for d in t.forms
+        var known = false
+
+        for f in all
+            if f.name == d.form.name then known = true
+
+        if !known then out.push(s"a description names form '${d.form.name}', which the op type does not have")
+
+    for b in t.banks
+        check_bank(t, b, out)
+
+    for k in forms[C]()
+        var n = 0
+
+        for c in t.classes
+            if c.class == k.op then n += 1
+
+        if n == 0 then out.push(s"class '${k.name}' has no description")
+
+        if n > 1 then out.push(s"class '${k.name}' is described ${n} times")
+
+    for c in t.classes
+        check_class(t, c, out)
+
+    var sound: Buf[bool] = buf()
+
+    for d in t.forms
+        val bad = form_errors(t, d)
+
+        for m in bad
+            out.push(s"form '${d.form.name}': ${m}")
+
+        sound.push(bad.is_empty())
+
+    check_overlaps(t, sound, out)
+    out
+end verify_target
+
+// Each register listed twice in `rs`, as `what`.
+private dups(rs: Buf[PReg], what: string, out: Buf[string])
+    for i in 0..<rs.len()
+        var before = 0
+
+        for j in 0..<i
+            if rs[j] == rs[i] then before += 1
+
+        if before == 1 then out.push(s"${what} lists register ${rs[i]} more than once")
+
+private check_bank[F, C: Eq](t: TargetDesc[F, C], b: BankDesc, out: Buf[string])
+    val p = s"bank '${b.name}'"
+
+    dups(b.allocatable, s"${p} (allocatable)", out)
+    dups(b.reserved, s"${p} (reserved)", out)
+    dups(b.callee_saved, s"${p} (callee-saved)", out)
+
+    for r in b.allocatable
+        if b.reserved.contains(r) then out.push(s"${p}: register ${r} is both allocatable and reserved")
+
+    for r in b.callee_saved
+        if !b.allocatable.contains(r) then out.push(s"${p}: callee-saved register ${r} is not allocatable")
+
+    var bank: u32 = 0
+
+    for i in 0..<t.banks.len()
+        if t.banks[i].name == b.name then bank = u32(i)
+
+    for r in b.allocatable
+        var held = false
+
+        for c in t.classes
+            if c.bank == bank && c.regs.contains(r) then held = true
+
+        if !held then out.push(s"${p}: allocatable register ${r} is in no class")
+
+private check_class[F, C: Eq](t: TargetDesc[F, C], c: ClassDesc[C], out: Buf[string])
+    val p = s"class '${c.name}'"
+
+    if c.bank >= u32(t.banks.len()) then return out.push(s"${p} names bank ${c.bank}, and there are ${t.banks.len()}")
+
+    if c.regs.is_empty() then return out.push(s"${p} has no registers")
+
+    dups(c.regs, p, out)
+
+    var any = false
+
+    for r in c.regs
+        if t.banks[c.bank].allocatable.contains(r) then any = true
+
+    if !any then out.push(s"${p} has no allocatable register")
+
+// The index of operand `name` in `d`, or -1.
+private find_operand[C](d: Desc[C], name: string) -> i32
+    for i in 0..<d.operands.len()
+        if d.operands[i].name == name then return i32(i)
+
+    -1
+
+// Whether `v` is a power of two.
+private is_pow2(v: i64) -> bool = v > 0 && (v & (v - 1)) == 0
+
+// What is wrong with range `r` of operand `o`, or "".
+private range_defect[C](o: OperandDesc[C], r: ImmRange) -> string
+    val w = s"${kind_word(o.kind)} '${o.name}'"
+
+    if !is_pow2(r.scale) then return s"${w} has scale ${r.scale}, which is not a power of two"
+
+    if r.lo > r.hi then return s"${w} has the empty range ${r.lo} to ${r.hi}"
+
+    if r.lo % r.scale != 0 then return s"${w}: its low end ${r.lo} is not a multiple of its scale ${r.scale}"
+
+    if r.hi % r.scale != 0 then return s"${w}: its high end ${r.hi} is not a multiple of its scale ${r.scale}"
+
+    ""
+
+// The range of an immediate or a label, or `None` for a register.
+private range_of[C](k: OperandKind[C]) -> Option[ImmRange] = k match
+    OkReg(_) -> None
+    OkImm(r) -> Some(r)
+    OkLabel(r) -> Some(r)
+
+// Every defect of form `fd`'s description, without the form's name.
+form_errors[F, C: Eq](t: TargetDesc[F, C], fd: FormDesc[F, C]) -> Buf[string]
+    var bad: Buf[string] = buf()
+    val d = fd.desc
+
+    check_operands(t, fd, bad)
+    check_constraints(t, d, bad)
+    check_syntax(d, bad)
+    check_encoding(t, d, bad)
+    bad
+
+private check_operands[F, C: Eq](t: TargetDesc[F, C], fd: FormDesc[F, C], bad: Buf[string])
+    val d = fd.desc
+    val ops = d.operands
+
+    for i in 0..<ops.len()
+        val o = ops[i]
+
+        if o.name == "" then bad.push("an operand has no name")
+        else
+            var before = 0
+
+            for j in 0..<i
+                if ops[j].name == o.name then before += 1
+
+            if before == 1 then bad.push(s"operand '${o.name}' is named more than once")
+
+        o.kind match
+            OkReg(c) -> if class_of(t, c).is_none() then bad.push(s"register '${o.name}' is of class '${form_name(c)}', which has no description")
+            _ ->
+                if o.dir != DUse then bad.push(s"${kind_word(o.kind)} '${o.name}' is a ${dir_word(o.dir)}; only a register is written")
+
+                val m = range_defect(o, range_of(o.kind).unwrap())
+
+                if m != "" then bad.push(m)
+
+    // An immediate is an integer `@operand` field of the op's variant, by name, and each such field is
+    // an immediate of the description (D851).
+    val fields = operand_fields(fd.form.op)
+
+    for o in ops
+        o.kind match
+            OkImm(_) ->
+                var found = false
+
+                for f in fields
+                    if f.int && f.path == o.name then found = true
+
+                if !found then bad.push(s"immediate '${o.name}' is no integer @operand of the op")
+            _ -> ()
+
+    for f in fields
+        if f.int
+            var found = false
+
+            for o in ops
+                o.kind match
+                    OkImm(_) -> if o.name == f.path then found = true
+                    _ -> ()
+
+            if !found then bad.push(s"@operand '${f.path}' has no immediate in the description")
+end check_operands
+
+// The register operand `name` of `d` with direction `dir`, or why `what` cannot use it.
+private reg_operand[C](d: Desc[C], name: string, dir: Dir, what: string) -> Result[OperandDesc[C], string]
+    val i = find_operand(d, name)
+
+    if i < 0 then return Err(s"${what} names '${name}', which is not an operand")
+
+    val o = d.operands[usize(i)]
+
+    o.kind match
+        OkReg(_) -> if o.dir != dir then return Err(s"${what}: '${name}' is not a register ${dir_word(dir)}")
+        _ -> return Err(s"${what}: '${name}' is not a register")
+
+    Ok(o)
+
+private check_constraints[F, C: Eq](t: TargetDesc[F, C], d: Desc[C], bad: Buf[string])
+    for c in d.constraints
+        c match
+            Tied(a, b) ->
+                val what = s"the tie of '${a}' to '${b}'"
+                val x = reg_operand(d, a, DDef, what)
+                val y = reg_operand(d, b, DUse, what)
+
+                if x.is_err() then bad.push(x.unwrap_err())
+                else if y.is_err() then bad.push(y.unwrap_err())
+                else
+                    val cx = class_name_of(t, x.unwrap().kind)
+                    val cy = class_name_of(t, y.unwrap().kind)
+
+                    if cx != cy then bad.push(s"${what}: class '${cx}' is not class '${cy}'")
+            Fixed(name, r) ->
+                val what = s"fixing '${name}' to register ${r}"
+                val i = find_operand(d, name)
+
+                if i < 0 then bad.push(s"${what}: '${name}' is not an operand")
+                else
+                    d.operands[usize(i)].kind match
+                        OkReg(k) ->
+                            val kd = class_of(t, k)
+
+                            if kd.is_some() && !kd.unwrap().regs.contains(r) then bad.push(s"${what}: it is not in class '${kd.unwrap().name}'")
+                        _ -> bad.push(s"${what}: '${name}' is not a register")
+
+// The name of a register operand's class as described, or the class's own name when it has no
+// description.
+private class_name_of[F, C: Eq](t: TargetDesc[F, C], k: OperandKind[C]) -> string = k match
+    OkReg(c) ->
+        val kd = class_of(t, c)
+
+        if kd.is_some() then kd.unwrap().name else form_name(c)
+    _ -> ""
+
+private check_syntax[C](d: Desc[C], bad: Buf[string])
+    val s = d.syntax
+    val b = s.bytes
+    var holes: Buf[string] = buf()
+    var i: usize = 0
+
+    while i < b.len
+        if b[i] == u8('}') then return bad.push(s"syntax '${s}' has a '}' with no '{'")
+
+        if b[i] == u8('{')
+            var j = i + 1
+
+            while j < b.len && b[j] != u8('}') && b[j] != u8('{')
+                j += 1
+
+            if j >= b.len || b[j] != u8('}') then return bad.push(s"syntax '${s}' has a '{' with no '}'")
+
+            holes.push(s[i + 1..<j])
+            i = j + 1
+        else
+            i += 1
+
+    for h in holes
+        if find_operand(d, h) < 0 then bad.push(s"syntax '${s}' names '{${h}}', which is not an operand")
+
+    for o in d.operands
+        var n = 0
+
+        for h in holes
+            if h == o.name then n += 1
+
+        if n == 0 then bad.push(s"operand '${o.name}' is not printed")
+
+        if n > 1 then bad.push(s"operand '${o.name}' is printed ${n} times")
+end check_syntax
+
+// The largest register of class `c` as described, or 0.
+private top_reg[F, C: Eq](t: TargetDesc[F, C], c: C) -> u64
+    var top: u64 = 0
+    val kd = class_of(t, c)
+
+    if kd.is_some()
+        for r in kd.unwrap().regs
+            if u64(r) > top then top = u64(r)
+
+    top
+
+private check_encoding[F, C: Eq](t: TargetDesc[F, C], d: Desc[C], bad: Buf[string])
+    val pat = d.pattern
+    val pe = pattern_error(pat)
+
+    if pe != "" then return bad.push(pe)
+
+    for i in 0..<d.binds.len()
+        val b = d.binds[i]
+        val n = pattern_width(pat, b.letter)
+        var before = 0
+
+        for j in 0..<i
+            if d.binds[j].letter == b.letter then before += 1
+
+        if before > 0
+            if before == 1 then bad.push(s"field '${b.letter}' is bound more than once")
+        else if n == 0
+            bad.push(s"field '${b.letter}' is not in the pattern")
+        else
+            b.src match
+                FsConst(v) -> if n < 64 && (v >> u64(n)) != 0 then bad.push(s"field '${b.letter}' of ${count_of(usize(n), "bit")} cannot hold ${v}")
+                FsOperand(name) ->
+                    val k = find_operand(d, name)
+
+                    if k < 0 then bad.push(s"field '${b.letter}' binds '${name}', which is not an operand")
+                    else
+                        val o = d.operands[usize(k)]
+
+                        o.kind match
+                            OkReg(c) ->
+                                val top = top_reg(t, c)
+
+                                if n < 64 && (top >> u64(n)) != 0 then bad.push(s"field '${b.letter}' of ${count_of(usize(n), "bit")} cannot hold register ${top} of class '${class_name_of(t, o.kind)}'")
+                            _ ->
+                                val r = range_of(o.kind).unwrap()
+
+                                if range_defect(o, r) == "" && range_bits(r) > n then bad.push(s"field '${b.letter}' of ${count_of(usize(n), "bit")} cannot hold ${kind_word(o.kind)} '${o.name}' from ${r.lo} to ${r.hi}")
+
+    val p = pat.bytes
+
+    for i in 0..<p.len
+        val c = p[i]
+
+        if c != u8('0') && c != u8('1')
+            var first = true
+
+            for j in 0..<i
+                if p[j] == c then first = false
+
+            var bound = false
+
+            for b in d.binds
+                if b.letter == pat[i..<i + 1] then bound = true
+
+            if first && !bound then bad.push(s"field '${pat[i..<i + 1]}' of the pattern is unbound")
+
+    for o in d.operands
+        var n = 0
+
+        for b in d.binds
+            b.src match
+                FsOperand(name) -> if name == o.name then n += 1
+                _ -> ()
+
+        if n == 0 then bad.push(s"operand '${o.name}' has no field")
+
+        if n > 1 then bad.push(s"operand '${o.name}' fills ${n} fields")
+end check_encoding
+
+// The bits of `pat` that are field `letter`.
+private letter_mask(pat: string, letter: string) -> u32
+    val p = pat.bytes
+    var m: u32 = 0
+
+    for i in 0..<p.len
+        if pat[i..<i + 1] == letter then m = m | (u32(1) << u32(31 - i))
+
+    m
+
+// The bits form `d` fixes, its pattern's and its constant fields', and their values.
+fixed_bits[C](d: Desc[C]) -> (u32, u32)
+    var m = pattern_mask(d.pattern)
+    var fields: Buf[Field] = buf()
+
+    for b in d.binds
+        b.src match
+            FsConst(v) ->
+                m = m | letter_mask(d.pattern, b.letter)
+                fields.push(fl(b.letter, v))
+            FsOperand(_) -> fields.push(fl(b.letter, 0))
+
+    val w = encode_pattern(d.pattern, fields.view())
+
+    (m, if w.is_ok() then w.unwrap() & m else 0)
+
+private check_overlaps[F, C: Eq](t: TargetDesc[F, C], sound: Buf[bool], out: Buf[string])
+    var bits: Buf[(u32, u32)] = buf()
+
+    for d in t.forms
+        bits.push(fixed_bits(d.desc))
+
+    for i in 0..<t.forms.len()
+        for j in i + 1..<t.forms.len()
+            if sound[i] && sound[j]
+                val (mi, vi) = bits[i]
+                val (mj, vj) = bits[j]
+
+                if ((vi ^ vj) & mi & mj) == 0
+                    val w = vi | vj
+
+                    out.push(s"forms '${t.forms[i].form.name}' and '${t.forms[j].form.name}' both match 0x${fmt.hex(w, 8)}")
