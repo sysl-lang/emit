@@ -235,6 +235,7 @@ impl Pp
                     "undef" -> self.undef(name, line)
                     "include" -> self.include(name, line, fi, false)
                     "include_next" -> self.include(name, line, fi, true)
+                    "import" -> self.include(name, line, fi, false, once_only = true)
                     "error" -> self.fail(name.span, s"#error${join_spelling(line, 1)}")
                     // C23's, and every compiler's before it: `#error`'s words as a warning (D763).
                     "warning" -> self.report.add(warning(name.span, s"#warning${join_spelling(line, 1)}"))
@@ -620,10 +621,11 @@ impl Pp
 
     // `#include` or, when `next`, `#include_next` (clang's and GCC's): the search for a `<…>` or
     // `"…"` name goes on from the directory after the one the including file was found in. In a file
-    // no search found, `#include_next` is `#include`.
-    include(*self, name: Token, line: Buf[Token], fi: usize, next: bool)
+    // no search found, `#include_next` is `#include`. When `once_only`, `#import`: `#include`, and the
+    // file is never read again.
+    include(*self, name: Token, line: Buf[Token], fi: usize, next: bool, once_only: bool = false)
         var rest: Buf[Token] = buf()
-        val word = if next then "#include_next" else "#include"
+        val word = if next then "#include_next" else if once_only then "#import" else "#include"
 
         for k in 1..<line.len()
             rest.push(line[k])
@@ -645,7 +647,21 @@ impl Pp
         val at = name.span.to(rest[rest.len() - 1].span)
 
         self.search(path, quoted, fi, next) match
-            Some((found, text, dir)) -> self.enter(found, text, at, dir)
+            Some((found, text, dir)) ->
+                // `#import` reads a file only where it has not been read before, `#include`d or
+                // `#import`ed, and never again after, as if it said `#pragma once` (D789).
+                if once_only then
+                    val file = normalize(found)
+
+                    for k in 0..<self.sources.files.len()
+                        if normalize(self.sources.name(k)) == file then
+                            self.once.push(file)
+                            return
+
+                    self.enter(found, text, at, dir)
+                    self.once.push(file)
+                else
+                    self.enter(found, text, at, dir)
             None -> self.fail(at, s"cannot find the include file '${path}'")
     end include
 
@@ -797,6 +813,60 @@ impl Pp
                 out.push(Token(Kind.Str, write_c_string(name.bytes), t.span, t.bol, t.space, t.hide))
                 continue
 
+            // A compiler query with a name in parentheses is answered wherever it stands, as clang's
+            // built-in macros are, not only in a condition: the SDK's `XPC_ATTRIBUTE` pastes the
+            // answer of `__has_attribute` into a macro's name (D764). One written any other way is left
+            // for a condition to refuse.
+            if is_query(t.text) && stack.len() >= 3 && top(stack, 0).is_punct("(") && top(stack, 1).kind == Kind.Ident &&
+                    top(stack, 2).is_punct(")") then
+                stack.pop()
+
+                val yes = query_answer(t.text, stack.pop().unwrap().text)
+
+                stack.pop()
+                out.push(Token(Kind.Number, if yes then "1" else "0", t.span, t.bol, t.space, t.hide))
+                continue
+
+            // `_Pragma` whose operand is not yet a string literal: the operand expanded first, as GCC
+            // and clang expand it (the SDK's `__API_D_BEGIN` stringifies its pragma with a macro), which
+            // must then be one string literal (D788).
+            if t.text == "_Pragma" && !stack.is_empty() && top(stack, 0).is_punct("(") && !pragma_operator_follows(stack) then
+                val open = stack.pop().unwrap()
+                var inner: Buf[Token] = buf()
+                var depth = 0
+                var closed: Option[Token] = None
+
+                loop
+                    val a = stack.pop() match
+                        None -> break
+                        Some(a) -> a
+
+                    if a.is_punct("(") then depth += 1
+
+                    if a.is_punct(")") then
+                        if depth == 0 then
+                            closed = Some(a)
+                            break
+
+                        depth -= 1
+
+                    inner.push(a)
+
+                val close = closed match
+                    Some(c) -> c
+                    None ->
+                        self.fail(t.span, "_Pragma takes a parenthesized string literal")
+                        continue
+                val got = self.expand(inner)
+
+                if got.len() != 1 || got[0].kind != Kind.Str then
+                    self.fail(t.span, "_Pragma takes a parenthesized string literal")
+                    continue
+
+                stack.push(close)
+                stack.push(got[0])
+                stack.push(open)
+
             if t.text == "_Pragma" && pragma_operator_follows(stack) then
                 stack.pop()
 
@@ -917,6 +987,25 @@ impl Pp
                 i += 2
                 continue
 
+            // GNU's `, ## __VA_ARGS__` (D786): the comma goes where the variable arguments are empty,
+            // and otherwise stays before them with nothing pasted.
+            if m.variadic && t.is_punct(",") && i + 2 < body.len() && is_paste(body[i + 1]) && body[i + 2].kind == Kind.Ident &&
+                    body[i + 2].text == va_args then
+                val rest = raw[m.params.len() - 1]
+
+                if !rest.is_empty() then
+                    items.push(Token(t.kind, t.text, origin.span, false, t.space, ""))
+                    ops.push(false)
+
+                    for k in 0..<rest.len()
+                        val a = rest[k]
+
+                        items.push(Token(a.kind, a.text, a.span, false, if k == 0 then body[i + 2].space else a.space, a.hide))
+                        ops.push(false)
+
+                i += 3
+                continue
+
             if is_paste(t) then
                 items.push(t)
                 ops.push(true)
@@ -953,7 +1042,12 @@ impl Pp
                 val left = glued.pop().unwrap()
                 val right = items[k + 1]
 
-                glued.push(self.paste(left, right, items[k]))
+                self.paste(left, right, items[k]) match
+                    Some(one) -> glued.push(one)
+                    None ->
+                        glued.push(left)
+                        glued.push(right)
+
                 k += 2
             else
                 glued.push(items[k])
@@ -973,20 +1067,20 @@ impl Pp
         out
     end subst
 
-    // `left ## right`: one token re-read from the two spellings, or both unchanged if they do not make
-    // one, which is reported at the `##`.
-    paste(*self, left: Token, right: Token, op: Token) -> Token
-        if left.kind == Kind.End then return right
-        if right.kind == Kind.End then return left
+    // `left ## right`: one token re-read from the two spellings; or `None` where they do not make one,
+    // which is reported at the `##`, and both stay unchanged.
+    paste(*self, left: Token, right: Token, op: Token) -> Option[Token]
+        if left.kind == Kind.End then return Some(right)
+        if right.kind == Kind.End then return Some(left)
 
         val text = left.text + right.text
         val toks = lex_text(text, self.target.std)
 
         if toks.len() != 2 || toks[0].kind == Kind.Unterminated then
             self.fail(op.span, s"pasting '${left.text}' and '${right.text}' does not give a valid preprocessing token")
-            return left
+            return None
 
-        Token(toks[0].kind, text, left.span, left.bol, left.space, left.hide)
+        Some(Token(toks[0].kind, text, left.span, left.bol, left.space, left.hide))
     end paste
 
     // -- #if ------------------------------------------------------------------------------------
