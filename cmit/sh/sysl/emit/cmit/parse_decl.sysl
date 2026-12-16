@@ -1,6 +1,7 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_lossy
 import sh.sysl.parsing.{Span, error, warning}
 
 // Declarations (C99 §6.7) and function definitions (§6.9.1).
@@ -16,21 +17,69 @@ private is_storage(t: CTok) -> bool =
     t.kind == CKind.Keyword && (t.text == "typedef" || t.text == "extern" || t.text == "static" || t.text == "auto" || t.text == "register")
 
 private is_qualifier(t: CTok) -> bool =
-    t.kind == CKind.Keyword && (t.text == "const" || t.text == "volatile" || t.text == "restrict" || t.text == "_Atomic")
+    t.kind == CKind.Keyword && (t.text == "const" || t.text == "volatile" || t.text == "restrict" || t.text == "_Atomic") || is_nullability(t)
 
 private is_type_keyword(t: CTok) -> bool
     if t.kind != CKind.Keyword then return false
 
     t.text match
         "void" | "char" | "short" | "int" | "long" | "float" | "double" | "signed" | "unsigned" | "_Bool" |
-                "_Complex" | "_Imaginary" | "struct" | "union" | "enum" -> true
+                "_Complex" | "_Imaginary" | "struct" | "union" | "enum" | "__typeof__" -> true
         _ -> false
 end is_type_keyword
 
 // Whether `t` is a specifier that is neither a type's nor a qualifier: a storage class, `_Thread_local`,
-// a function specifier (`inline`, `_Noreturn`) or an alignment specifier.
+// a function specifier (`inline`, `_Noreturn`), an alignment specifier or an attribute list.
 private is_other_specifier(t: CTok) -> bool =
-    is_storage(t) || t.is("inline") || t.is("_Noreturn") || t.is("_Alignas") || t.is("_Thread_local")
+    is_storage(t) || t.is("inline") || t.is("_Noreturn") || t.is("_Alignas") || t.is("_Thread_local") || t.kind == CKind.Attr
+
+// The attributes of the attribute lists at the cursor, taken (D766).
+take_attrs(p: *Parser) -> Buf[Attr]
+    var out: Buf[Attr] = buf()
+
+    while p.peek().kind == CKind.Attr
+        for a in p.peek().attrs
+            out.push(with_value(p, a))
+
+        p.bump()
+
+    out
+end take_attrs
+
+// `a` with its argument read as a constant expression where the attribute needs one, `aligned(n)`'s
+// (D768): its tokens made C tokens and parsed against the names in scope here.
+private with_value(p: *Parser, a: Attr) -> Attr
+    // `section`'s argument is a string literal, adjacent ones joined (D834); anything else is left
+    // for the checker to refuse.
+    if attr_name(a.name) == "section" && a.args.len() == 1 && !a.args[0].is_empty()
+        val toks = convert(a.args[0], &p.report)
+
+        if toks.len() == 2 && toks[0].kind == CKind.Str && toks[0].enc == StrEnc.Narrow
+            return Attr(a.name, a.span, a.args, text = Some(from_utf8_lossy(toks[0].bytes.view())))
+
+        return a
+
+    if attr_name(a.name) != "aligned" || a.args.len() != 1 || a.args[0].is_empty() then return a
+
+    val toks = convert(a.args[0], &p.report)
+    var sub = Parser(toks, 0, p.report, p.scope, false)
+    val e = constant_expression(&sub)
+
+    if !sub.at_end() then sub.fail(sub.here(), s"expected ')' after the argument of '${a.name}', found ${sub.peek().shown()}")
+
+    p.report = sub.report
+    Attr(a.name, a.span, a.args, Some(e))
+end with_value
+
+// How many attribute lists begin at the cursor.
+attrs_ahead(p: *Parser) -> usize
+    var n = 0
+
+    while p.peek_at(n).kind == CKind.Attr
+        n += 1
+
+    n
+end attrs_ahead
 
 // Whether `t` can begin the specifiers of a type name: a type keyword, a qualifier, or a typedef name.
 starts_type_name(p: *Parser, t: CTok) -> bool = is_type_keyword(t) || is_qualifier(t) || p.is_typedef(t)
@@ -41,11 +90,13 @@ private starts_specs(p: *Parser, t: CTok) -> bool = starts_type_name(p, t) || is
 // Whether the token at the cursor begins a declaration, a `_Static_assert` among them. A typedef name
 // followed by `:` is a label.
 starts_declaration(p: *Parser) -> bool
-    val t = p.peek()
+    // Attribute lists begin a declaration, or a statement, as what follows them does.
+    val k = attrs_ahead(p)
+    val t = p.peek_at(k)
 
     if is_other_specifier(t) || is_type_keyword(t) || is_qualifier(t) || t.is("_Static_assert") then return true
 
-    p.is_typedef(t) && !p.peek_at(1).is(":")
+    p.is_typedef(t) && !p.peek_at(k + 1).is(":")
 end starts_declaration
 
 // `_Static_assert ( constant-expression , string-literal ) ;` at the cursor (C11 §6.7.10). Without
@@ -153,11 +204,22 @@ parse_specs(p: *Parser, storage: bool, what: string) -> Specs
     var aligns: Buf[AlignSpec] = buf()
     var words: Buf[string] = buf()
     var base: Option[BaseType] = None
+    var attrs: Buf[Attr] = buf()
+    var record_attrs: Buf[Attr] = buf()
+    var pack: u64 = 0
 
     loop
         val t = p.peek()
 
-        if t.is("_Noreturn") then
+        if t.kind == CKind.Attr then
+            attrs.extend(take_attrs(p).view())
+        elif is_nullability(t) then
+            p.bump()
+        elif t.is("__typeof__") then
+            if base.is_some() || !words.is_empty() then p.fail(t.span, "'__typeof__' after another type specifier")
+
+            base = Some(parse_typeof(p))
+        elif t.is("_Noreturn") then
             if !storage then p.fail(t.span, s"'_Noreturn' cannot appear in ${what}")
 
             if !noreturn then noreturn_span = t.span
@@ -225,7 +287,17 @@ parse_specs(p: *Parser, storage: bool, what: string) -> Specs
             if base.is_some() || !words.is_empty() then
                 p.fail(t.span, s"'${t.text}' after another type specifier")
 
-            base = Some(if t.is("enum") then parse_enum(p) else parse_record(p))
+            if t.is("enum") then
+                val (b, ea) = parse_enum(p)
+
+                base = Some(b)
+                record_attrs = ea
+            else
+                val (b, ra) = parse_record(p)
+
+                base = Some(b)
+                record_attrs = ra
+                pack = t.pack
         elif is_type_keyword(t) then
             if base.is_some() then p.fail(t.span, s"'${t.text}' after another type specifier")
 
@@ -252,8 +324,20 @@ parse_specs(p: *Parser, storage: bool, what: string) -> Specs
                         NoType
 
     Specs(span, st, inline, is_const, is_volatile, is_restrict, b, storage_span, inline_span, const_span, volatile_span,
-        noreturn, noreturn_span, aligns, is_atomic, atomic_span, thread_local, thread_span)
+        noreturn, noreturn_span, aligns, is_atomic, atomic_span, thread_local, thread_span, attrs, record_attrs, pack)
 end parse_specs
+
+// `__typeof__ ( type-name )` or `__typeof__ ( expression )` at the cursor (D769). The parentheses are
+// required, as GCC requires them.
+private parse_typeof(p: *Parser) -> BaseType
+    p.bump()
+    p.expect("(", "after '__typeof__'")
+
+    val b = if starts_type_name(p, p.peek()) then TypeofType(parse_type_name(p)) else TypeofExpr(expression(p))
+
+    p.expect(")", "to close '__typeof__'")
+    b
+end parse_typeof
 
 
 // The canonical spelling of a list of type keywords (C99 §6.7.2), or `None` when they make no type.
@@ -321,13 +405,15 @@ canonical_type(words: Buf[string]) -> Option[string]
     Some(if unsigned_ == 1 then s"unsigned ${kind}" else kind)
 end canonical_type
 
-// `struct` or `union`, its tag, and its members if it is a definition.
-private parse_record(p: *Parser) -> BaseType
+// `struct` or `union`, its tag, and its members if it is a definition; and the record's attributes,
+// those between the keyword and the tag and those after the `}` (D766).
+private parse_record(p: *Parser) -> (BaseType, Buf[Attr])
     val kw = p.peek()
     val is_union = kw.is("union")
 
     p.bump()
 
+    var attrs = take_attrs(p)
     var tag = ""
 
     if p.peek().kind == CKind.Ident then
@@ -337,10 +423,9 @@ private parse_record(p: *Parser) -> BaseType
     if !p.accept("{") then
         if tag == "" then p.fail(p.here(), s"expected a tag name or '{' after '${kw.text}', found ${p.peek().shown()}")
 
-        return Record(is_union, tag, None)
+        return (Record(is_union, tag, None), attrs)
 
     var members: Buf[MemberDecl] = buf()
-    var named = 0
 
     while !p.is("}") && !p.at_end()
         val m = p.at
@@ -355,8 +440,6 @@ private parse_record(p: *Parser) -> BaseType
             p.fail(p.here(), s"expected a member declaration, found ${p.peek().shown()}")
             skip_member(p)
             continue
-
-        named += 1
 
         val specs = parse_specs(p, false, "a member declaration")
         var items: Buf[MemberDeclarator] = buf()
@@ -373,7 +456,15 @@ private parse_record(p: *Parser) -> BaseType
 
                 var width: Option[Expr] = None
 
-                if p.accept(":") then width = Some(constant_expression(p))
+                if p.accept(":") then
+                    width = Some(constant_expression(p))
+
+                    // A bit-field's attributes follow its width.
+                    val tail = take_attrs(p)
+
+                    d = d match
+                        Some(x) -> Some(with_attrs(x, tail))
+                        None -> if tail.is_empty() then None else Some(with_attrs(decl(p.previous(), DName("")), tail))
 
                 items.push(MemberDeclarator(d, width))
 
@@ -383,12 +474,22 @@ private parse_record(p: *Parser) -> BaseType
 
         members.push(MemberDecl(p.since(m), specs, items))
 
-    // A `_Static_assert` is no member (C11 §6.7.2.1p1 lists it beside them).
-    if named == 0 then p.fail(kw.span, s"a ${kw.text} needs at least one member")
-
+    // A record with no member at all is GNU's empty one, which the checker takes in a header alone
+    // (D812).
     p.expect("}", s"to close the ${kw.text}")
-    Record(is_union, tag, Some(members))
+
+    // Those right after the `}` are the record's, as GCC has them.
+    attrs.extend(take_attrs(p).view())
+    (Record(is_union, tag, Some(members)), attrs)
 end parse_record
+
+// `d` with `more` after its own attributes.
+private with_attrs(d: Decl, more: Buf[Attr]) -> Decl
+    var all = d.attrs.copy()
+
+    all.extend(more.view())
+    Decl(d.span, d.kind, d.label, d.label_span, all)
+end with_attrs
 
 // After a bad member: on past the next `;`, or up to the `}` that closes the body.
 private skip_member(p: *Parser)
@@ -400,22 +501,40 @@ private skip_member(p: *Parser)
     p.bad = false
 end skip_member
 
-// `enum`, its tag, and its enumerators if it is a definition.
-private parse_enum(p: *Parser) -> BaseType
+// `enum`, its tag, and its enumerators if it is a definition; and its attributes, those between the
+// keyword and the tag and those after the `}` (D766).
+private parse_enum(p: *Parser) -> (BaseType, Buf[Attr])
     val kw = p.peek()
 
     p.bump()
 
+    var attrs = take_attrs(p)
     var tag = ""
 
     if p.peek().kind == CKind.Ident then
         tag = p.peek().text
         p.bump()
 
-    if !p.accept("{") then
-        if tag == "" then p.fail(p.here(), s"expected a tag name or '{' after 'enum', found ${p.peek().shown()}")
+    // C23's fixed underlying type (§6.7.2.2), `enum E : unsigned char`: a `:` followed by what begins
+    // a type. A `:` followed by anything else is a bit-field's width, `enum E : 3;` in a struct.
+    var under: Option[&TypeName] = None
 
-        return EnumType(tag, None)
+    if p.is(":") && starts_type_name(p, p.peek_at(1)) then
+        p.bump()
+
+        val m = p.at
+        val specs = parse_specs(p, false, "an enum's underlying type")
+
+        under = Some(TypeName(p.since(m), specs, decl(p.since(m), DName(""))))
+
+    if !p.accept("{") then
+        if tag == "" then
+            if under.is_some() then
+                p.fail(p.here(), s"expected '{' after an enum's underlying type, found ${p.peek().shown()}: an enum with no tag must be a definition")
+            else
+                p.fail(p.here(), s"expected a tag name or '{' after 'enum', found ${p.peek().shown()}")
+
+        return (EnumType(tag, None, under), attrs)
 
     var items: Buf[Enumerator] = buf()
 
@@ -429,6 +548,10 @@ private parse_enum(p: *Parser) -> BaseType
         p.bump()
         p.declare(t.text, NameKind.Ordinary, t.span)
 
+        // An enumerator's own attributes, between its name and its value (the SDK's availability and
+        // Swift names), do nothing cmit honours: each is checked where nothing can apply (D766).
+        p.loose_attrs.extend(take_attrs(p).view())
+
         var value: Option[Expr] = None
 
         if p.accept("=") then value = Some(constant_expression(p))
@@ -440,7 +563,8 @@ private parse_enum(p: *Parser) -> BaseType
     if items.is_empty() then p.fail(kw.span, "an enum needs at least one enumerator")
 
     p.expect("}", "to close the enum")
-    EnumType(tag, Some(items))
+    attrs.extend(take_attrs(p).view())
+    (EnumType(tag, Some(items), under), attrs)
 end parse_enum
 
 private parse_quals(p: *Parser) -> Quals
@@ -457,6 +581,13 @@ private parse_quals(p: *Parser) -> Quals
         elif p.is("_Atomic") && !p.peek_at(1).is("(") then
             p.bump()
             q = Quals(q.is_const, q.is_volatile, q.is_restrict, true)
+        elif is_nullability(p.peek()) then
+            p.bump()
+        elif p.peek().kind == CKind.Attr then
+            // A pointer's attributes appertain to its type, and none cmit honours does: each is
+            // checked as the declaration's are, with nothing to apply (`Unit.loose_attrs`).
+            p.loose_attrs.extend(p.peek().attrs.view())
+            p.bump()
         else
             return q
 end parse_quals
@@ -481,6 +612,10 @@ parse_declarator(p: *Parser, naming: Naming) -> Decl
         p.bump()
         base = parse_declarator(p, naming)
         p.expect(")", "to close the declarator")
+    elif t.is("^") then
+        // Apple's blocks, which cmit does not read (D817): a header that declares one without asking
+        // `__BLOCKS__` is one clang `-fno-blocks` refuses too.
+        p.fail(t.span, "'^' declares a block, Apple's extension that cmit does not read (clang reads it with -fblocks)")
     elif naming == Naming.Named then
         p.fail(t.span, s"expected a name to declare, found ${t.shown()}")
 
@@ -512,8 +647,71 @@ parse_declarator(p: *Parser, naming: Naming) -> Decl
         else
             break
 
-    base
+    declarator_suffix(p, base)
 end parse_declarator
+
+// `d` with what may follow a declarator (D766, D770): an assembler label, `__asm("_name")`, and
+// attribute lists, in either order, as GCC and clang read them. A second label is refused.
+private declarator_suffix(p: *Parser, d: Decl) -> Decl
+    var label = d.label
+    var label_span = d.label_span
+    var attrs = d.attrs.copy()
+
+    loop
+        if p.peek().kind == CKind.Attr then
+            attrs.extend(take_attrs(p).view())
+        elif p.is("__asm") then
+            val kw = p.peek()
+
+            p.bump()
+            p.expect("(", "after '__asm'")
+
+            val t = p.peek()
+
+            if t.kind != CKind.Str || t.enc != StrEnc.Narrow then
+                p.fail(t.span, s"expected a string literal for the assembler label, found ${t.shown()}")
+                return d
+
+            p.bump()
+            p.expect(")", "to close the assembler label")
+
+            if label.is_some() then p.fail(kw.span, "a declarator has at most one assembler label")
+
+            label = Some(from_utf8_lossy(t.bytes.view()))
+            label_span = kw.span.to(p.previous())
+        else
+            break
+
+    if label.is_none() && attrs.is_empty() then return d
+
+    Decl(d.span, d.kind, label, label_span, attrs)
+end declarator_suffix
+
+// The assembler label written on the declarator `d` or any declarator inside it, with where it was.
+decl_label(d: Decl) -> Option[(string, Span)]
+    d.label match
+        Some(l) -> return Some((l, d.label_span))
+        None -> ()
+
+    d.kind match
+        DName(_) -> None
+        DPointer(_, inner) -> decl_label(inner)
+        DArray(inner, _, _, _, _) -> decl_label(inner)
+        DFunc(inner, _, _, _) -> decl_label(inner)
+end decl_label
+
+// Every attribute written on the declarator `d` and the declarators inside it, the outermost's first.
+decl_attrs(d: Decl) -> Buf[Attr]
+    var out = d.attrs.copy()
+
+    d.kind match
+        DName(_) -> ()
+        DPointer(_, inner) -> out.extend(decl_attrs(inner).view())
+        DArray(inner, _, _, _, _) -> out.extend(decl_attrs(inner).view())
+        DFunc(inner, _, _, _) -> out.extend(decl_attrs(inner).view())
+
+    out
+end decl_attrs
 
 // Whether the `(` at the cursor opens a parenthesised declarator rather than a parameter list.
 private nested_declarator(p: *Parser, naming: Naming) -> bool
@@ -521,7 +719,7 @@ private nested_declarator(p: *Parser, naming: Naming) -> bool
 
     if naming == Naming.Named then return true
 
-    if next.is("*") || next.is("(") || next.is("[") then return true
+    if next.is("*") || next.is("^") || next.is("(") || next.is("[") then return true
 
     naming == Naming.Either && next.kind == CKind.Ident && !p.is_typedef(next)
 end nested_declarator
@@ -771,7 +969,6 @@ end parse_initializer
 // `{ … }` at the cursor.
 parse_init_list(p: *Parser) -> Init
     val m = p.at
-    val open = p.peek()
 
     p.bump()
 
@@ -806,8 +1003,8 @@ parse_init_list(p: *Parser) -> Init
 
         if !p.accept(",") then break
 
-    if items.is_empty() then p.fail(open.span, "an initializer list needs at least one item")
-
+    // An empty list is checked against the type it initializes: only an empty struct or union takes
+    // one (D812).
     p.expect("}", "to close the initializer list")
     Init(p.since(m), IList(items))
 end parse_init_list
@@ -821,14 +1018,22 @@ external(p: *Parser, items: *Buf[External])
         p.bump()
         return
 
+    // An empty declaration is not C (§6.9p1), and the unit's own file may not write one; a header may,
+    // as clang lets a system header (the SDK's `__CCT_DECLARE_CONSTRAINED_PTR_TYPES(…);` expands to
+    // one), and it declares nothing (D783).
     if p.accept(";") then
-        p.fail(p.previous(), "a ';' at file scope declares nothing")
+        if !p.in_header(p.previous()) then p.fail(p.previous(), "a ';' at file scope declares nothing")
+
         return
 
     if p.is("_Static_assert") then
         val a = parse_static_assert(p)
 
         items.push(ExtDecl(Declaration(a.span, no_specs(a.span), buf(), Some(a))))
+        return
+
+    if p.is("__asm") then
+        p.fail(p.here(), "file-scope assembly is not supported")
         return
 
     val specs = parse_specs(p, true, "a declaration")

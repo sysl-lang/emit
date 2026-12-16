@@ -11,8 +11,9 @@ import sh.sysl.emit.backend.{Backend, CodegenOptions, ObjFormat, OfSystem, OfEmi
 import sh.sysl.emit.ld.{find_sdk, link_files}
 import sh.sysl.emit.opt.{OptLevel, O0, O1, O2, optimise, module_phase}
 import sh.sysl.emit.a64.{A64Darwin}
+import sysl.env
 import sh.sysl.emit.cmit.{FileReader, MemoryFiles, Target, Kind, Token, LowerOptions, Lowered, darwin_arm64, darwin_headers,
-                          include_dir, preprocess, check_file, lower}
+                          include_dir, preprocess, check_file, lower, Libc, libsystem, find_sysroot, hosted_dirs, HostedReader}
 
 // `cmit`, the command-line C compiler (D186–D190): C source in, a native executable, an object, or one
 // of the texts the stages between make, out. `bin/cmit.sysl` is this module's `cmit_main` and nothing
@@ -61,6 +62,8 @@ struct Options
     format_given: bool = false
     // Whether EMIT's linker links, not the system's (`--ld=emit`).
     emit_ld: bool = false
+    // The sysroot `--sysroot` names, where the C library's headers and libraries are (D778).
+    sysroot: Option[string] = None
 end Options
 
 // A target the driver can compile for, with what cmit reads for it (D129 (3), D186).
@@ -68,12 +71,14 @@ struct Registered
     backend: &Backend
     c: Target
     headers: MemoryFiles
+    // The C library a hosted program compiles and links against, its files under the sysroot (D778).
+    libc: Libc
 
 // The targets this driver links: an explicit list, the first the default.
 registered() -> Buf[Registered]
     var r: Buf[Registered] = buf()
 
-    r.push(Registered(A64Darwin(), darwin_arm64(), darwin_headers()))
+    r.push(Registered(A64Darwin(), darwin_arm64(), darwin_headers(), libsystem()))
     r
 end registered
 
@@ -103,6 +108,8 @@ val help_text = raw"""
 
     preprocessing:
       -I <dir>            search <dir> for #include files, before cmit's own headers
+      --sysroot <dir>     the C library's headers and libraries are under <dir> (else $SDKROOT, else
+                          the macOS SDK xcrun names)
       -D <name>[=<value>] define a macro (to 1 when no value is given)
       -U <name>           undefine a macro
 
@@ -158,6 +165,7 @@ private operand_of(flag: string) -> string = flag match
     "-L" -> "a directory"
     "--obj" -> "an object format"
     "--ld" -> "a linker"
+    "--sysroot" -> "a directory"
     "-l" -> "a library name"
     _ -> "a target name"
 
@@ -190,7 +198,7 @@ parse_args(args: []const string) -> Result[Options, string]
         short_option('D', "macro", ""), short_option('U', "macro", ""), short_option('L', "dir", ""),
         short_option('l', "name", ""), short_option('O', "level", ""), long_option("target", "name", ""),
         long_flag("no-verify", ""), long_flag("help", ""), long_flag("version", ""), short_flag('h', ""),
-        long_option("obj", "format", ""), long_option("ld", "linker", "")])
+        long_option("obj", "format", ""), long_option("ld", "linker", ""), long_option("sysroot", "dir", "")])
     var argv: Buf[string] = buf()
 
     argv.push("cmit")
@@ -243,6 +251,10 @@ parse_args(args: []const string) -> Result[Options, string]
                                     "2" -> o.opt = O2
                                     _ -> return Err(bad_level("-O" + value))
                             "--target" -> o.target = Some(value)
+                            "--sysroot" ->
+                                if o.sysroot.is_some() then return Err("'--sysroot' is given twice")
+
+                                o.sysroot = Some(value)
                             "--obj" ->
                                 value match
                                     "macho" -> o.format = OfSystem
@@ -370,20 +382,6 @@ private readable(path: string) -> bool = exists(path) && !is_dir(path)
 
 private unreadable(path: string) -> string = if is_dir(path) then s"'${path}' is a directory, not a file" else s"cannot read '${path}': no such file"
 
-// Files from the disk, and cmit's own headers under `include_dir`.
-struct CliReader
-    headers: MemoryFiles
-
-impl FileReader for CliReader
-    read(self, path: string) -> Option[string]
-        if path.starts_with(include_dir + "/") then return self.headers.read(path)
-
-        if is_dir(path) then return None
-
-        read_bytes(path) match
-            Ok(b) -> Some(from_utf8_lossy(b))
-            Err(_) -> None
-    end read
 
 // Each diagnostic of `r` as `file:line:col: severity: message`, one a line, at the place `#line` presumes.
 diagnostic_lines(r: Report, set: SourceSet) -> string
@@ -434,13 +432,13 @@ private emit_text(o: Options, text: string) -> bool
 
 // The run itself, once the command line is known to be whole.
 private run(o: Options, t: Registered) -> int
-    var r = CliReader(t.headers)
-    var dirs: Buf[string] = buf()
-
-    for d in o.dirs
-        dirs.push(d)
-
-    dirs.push(include_dir)
+    var r = HostedReader(t.headers)
+    // The C library's files are the sysroot's: its headers searched after cmit's own, and the link
+    // made against it (D778).
+    val root = find_sysroot(t.libc, o.sysroot, env.get("SDKROOT")) match
+        Ok(s) -> s.dir
+        Err(e) -> return fail(e)
+    val dirs = hosted_dirs(o.dirs, t.libc, root)
 
     var dir = ""
 
@@ -531,9 +529,12 @@ private run(o: Options, t: Registered) -> int
 
     if o.stop == Link && !failed then
         if o.emit_ld
-            code = emit_link(link_items, shown, o.out.unwrap_or("a.out"))
+            code = emit_link(link_items, shown, o.out.unwrap_or("a.out"), root)
         else
-            run_linker(link_items.view(), o.out.unwrap_or("a.out")) match
+            // The library's own link arguments come after everything the command line gave.
+            link_items.extend(t.libc.link_args.view())
+
+            run_linker(link_items.view(), o.out.unwrap_or("a.out"), root) match
                 Ok(l) -> eprints(l.said)
                 Err(f) ->
                     eprints(f.said)
@@ -547,7 +548,7 @@ end run
 // `items` linked into `exe` by EMIT's linker (D572), each object called by its name in `shown`: the
 // status, after any errors on standard error. libSystem is linked whatever is named, so `-lc`, `-lm` and
 // `-lSystem` name nothing more and `-L` nowhere to look; anything else for the link is refused.
-private emit_link(items: Buf[string], shown: Buf[string], exe: string) -> int
+private emit_link(items: Buf[string], shown: Buf[string], exe: string, root: string) -> int
     var paths: Buf[string] = buf()
     var names: Buf[string] = buf()
 
@@ -566,7 +567,7 @@ private emit_link(items: Buf[string], shown: Buf[string], exe: string) -> int
             paths.push(a)
             names.push(shown[k])
 
-    val sdk = find_sdk(None) match
+    val sdk = find_sdk(Some(root)) match
         Ok(s) -> s
         Err(e) -> return fail(e)
 

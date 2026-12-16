@@ -2719,7 +2719,8 @@ target, which D129 forbids.
 compared against a list cannot be half-understood: it is a target, or the refusal says which ones are.
 
 ## D187. cmit carries its own hosted headers, compiled into the binary
-*2026-12-11 · `cmit.md` § Headers*
+*2026-12-11 · `cmit.md` § Headers · **Superseded by D760 (2026-12-16)**: the hosted headers are the
+SDK's; `<cmit>` keeps what a compiler supplies (D776)*
 
 **Decision:** `#include <stdio.h>` reads cmit's own headers, held in `cmit/headers.sysl` and served
 from a directory named `<cmit>` that no file system has, searched after every `-I`. They are written
@@ -6025,7 +6026,8 @@ rule (§7.1.4) is met within a unit. LLVM's world answers this with a libc's own
 no answer at all, which is the point to improve on.
 
 ## D641. The pthread functions are declared inside the bodies that call them
-*2026-12-13 · `cmit.md` § Headers · Decided (Claude, 2026-12-13, D641)*
+*2026-12-13 · `cmit.md` § Headers · Decided (Claude, 2026-12-13, D641) · **Superseded by D780
+(2026-12-16)**: `<threads.h>` includes the SDK's `<pthread.h>`*
 
 **Question:** the header's functions call `pthread_create`, `nanosleep`, `sched_yield` and the rest,
 names ISO C does not reserve, so a strictly conforming program may use them. Where are they declared?
@@ -6717,6 +6719,366 @@ count what an unreached node writes; and the loop phase reads no exit through a 
 **Why:** each of those read the flow graph as if every edge in it were taken; with cut edges that
 was no longer true, and the first would have made a condition known to be what it is not.
 
+## D760. cmit reads the platform's own headers, and answers the dialect's questions with what it does
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D760); supersedes D187*
+
+**Question:** D187 gave cmit hosted headers of its own and named reading the SDK as the long-term
+route. A real program needs `assert.h`, `errno.h`, `unistd.h`, `pthread.h` and the rest, with the
+assembler labels that name the symbol libSystem exports for each function. How does cmit read the
+SDK, whose headers are written in clang's dialect?
+**Decision:** a hosted Darwin unit reads the SDK's own headers, as clang does: cmit's `<cmit>`
+directory keeps only what a compiler supplies (D776) and every other `#include <…>` is the SDK's
+`usr/include` (D778). cmit reads the GNU and clang dialect the headers are written in (D761–D775,
+D782–D789), and **every question a header asks of the compiler is answered with what cmit does, not
+what clang does**: `__has_feature(attribute_availability)` is 0 because cmit checks no availability,
+`__has_builtin(__builtin___sprintf_chk)` is 0 because cmit has no such builtin, so the headers take
+the branches written for a compiler without them rather than hand cmit a promise it would drop.
+**Alternatives:** *keep cmit's own hosted headers and grow them* (D187) — every header of the
+platform written again, its labels and layouts copied by hand and checked by a link test, and a
+program using anything not copied does not compile. *Define the dialect away* (`#define
+__attribute__(x)`) — drops the labels, so a call names a symbol the library does not export for it.
+*Claim to be clang* — the headers would then use clang's builtins and attributes unasked.
+**Why:** the platform's headers are the truth about the platform's library; reading them is the only
+way every declaration, layout and symbol is the library's own. Answering the queries truthfully is
+what makes the SDK's own fallbacks do the work.
+
+## D761. The Darwin macros: the platform, the architecture, and GNU C 4.2.1 — not clang
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D761)*
+
+**Question:** which macros does a Darwin unit start with, and does cmit define `__clang__`?
+**Decision:** `__APPLE__`, `__MACH__`, `__aarch64__`, `__arm64__`, `__arm64`, `__AARCH64EL__`,
+`__LITTLE_ENDIAN__`, `__BYTE_ORDER__` with the three `__ORDER_*__`, `__LP64__`, `_LP64`,
+`__USER_LABEL_PREFIX__` (`_`), `__GNUC__` 4, `__GNUC_MINOR__` 2, `__GNUC_PATCHLEVEL__` 1,
+`__GNUC_STDC_INLINE__`, `__APPLE_CC__` (D784) and the deployment target (D762). `__clang__`,
+`__llvm__`, `__BLOCKS__`, `__STRICT_ANSI__` and `__SIZEOF_INT128__` are not defined. Bitty8 has
+none of these.
+**Alternatives:** *define `__clang__`* — the SDK's headers would then reach for clang-only builtins
+(`__builtin_os_log_format`, the `_chk` family, bounds-safety attributes) without asking. *A newer
+`__GNUC__`* — the SDK tests only for 4.2.1's features, and a newer version promises GNU C features
+cmit lacks. *`__STRICT_ANSI__`* — would hide every POSIX and Darwin name a header offers, which
+clang with no `-std` shows.
+**Why:** 4.2.1 is the version every compiler reading GNU C reports and the least `sys/cdefs.h`
+accepts; not claiming clang keeps the headers on the paths cmit can honour. `__BLOCKS__` stays
+undefined so block syntax is skipped.
+
+## D762. The deployment target is macOS 11.0, the objects' `minos`
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D762)*
+
+**Decision:** `__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__` and
+`__ENVIRONMENT_OS_VERSION_MIN_REQUIRED__` are 110000.
+**Alternatives:** *the SDK's own version* (what clang uses by default) — the availability macros
+would then admit declarations a program built for an older system cannot link against, while the
+objects say 11.0.
+**Why:** the availability headers and the object's `LC_BUILD_VERSION` must name the same system;
+11.0 is the first on arm64. A `-mmacosx-version-min` option can move both together later.
+
+## D763. `#warning`, and `defined` made by a macro's expansion
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D763)*
+
+**Decision:** `#warning words` is a warning carrying its words, as C23 and every compiler before it
+have it. In a condition, a `defined` that a macro's body produces keeps its operand from expansion
+and is answered, as GCC and clang answer it, though C17 §6.10.1p4 leaves it undefined.
+**Why:** `sys/cdefs.h` uses both; the answer every compiler gives is the one the headers rely on.
+
+## D764. The compiler's queries are answered truthfully, wherever they stand
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D764)*
+
+**Decision:** `__has_feature` and `__has_extension` (the same answers) are 1 for C11's own features
+(`c_atomic`, `c_alignas`, `c_alignof`, `c_static_assert`, `c_generic_selections`, `c_thread_local`)
+and for `nullability` and `assume_nonnull`; 0 for availability, modules, pointer authentication,
+bounds safety and every C++ and Objective-C feature. `__has_attribute` is 1 for an attribute cmit
+honours or ignores (D766, D767), 0 for one it refuses or does not know. `__has_builtin` is 1 for a
+builtin the checker and lowering have. `__has_c_attribute` is 0: cmit reads no `[[…]]`. Each is
+defined for `#ifdef` and cannot be defined. **A query with a name in parentheses is answered
+wherever it stands, not only in `#if`**, as clang's built-in macros are: the SDK's `XPC_ATTRIBUTE`
+pastes the answer of `__has_attribute` into a macro's name. Written any other way, a query is an
+identifier outside a condition and refused inside one.
+**Alternatives:** *answer only in `#if`* (the first reading) — `<xpc/base.h>` and every header using
+`XPC_ATTRIBUTE` then fail. *Answer 1 for what clang has* — the headers would use what cmit drops.
+**Why:** a header can only choose well if the answer is true.
+
+## D765. The plain builtins the SDK's inline functions call
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D765)*
+
+**Decision:** `__builtin_expect` (its first argument; both evaluated), `__builtin_constant_p` (the
+checker's answer; its argument never evaluated), `__builtin_bswap16`/`32`/`64` (the IR's `bswap`),
+`__builtin_fabs`/`f`/`l` (the IR's `fabs`), and `__builtin_trap` and `__builtin_unreachable` (both a
+trap), each with clang's prototype. `__builtin_nan("")` makes only the canonical quiet NaN.
+**Alternatives:** *`__builtin_unreachable` as the IR's `unreachable`* — undefined behaviour the
+optimiser may exploit; a trap is what cmit's checked mode would want, and nothing in the SDK reaches
+it on a defined path.
+**Why:** these are what `<libkern/_OSByteOrder.h>`, `<sys/_endian.h>`, `<math.h>` and
+`<dispatch/once.h>` call; each is a function of its arguments that the IR already has.
+
+## D766. GNU attributes: read wherever GNU C puts them, each checked once where it is written
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D766)*
+
+**Decision:** `__attribute__((…))` is one token of its own carrying its attributes (each with its
+arguments); it is read among the specifiers, after a declarator, after a struct or enum keyword and
+after its `}`, on members, parameters, enumerators, labels and statements, and in a type name. Each
+attribute is checked once, where written: honoured (D768, D773, `noreturn`), ignored with a recorded
+reason (D767), refused naming what it asks for, or unknown (clang's warning `unknown attribute 'x'
+ignored`). An honoured one where it cannot apply is warned of in clang's words and does nothing.
+Attributes on an enumerator, a statement or a label apply to nothing cmit makes, and are checked as
+such. `__x__` and `x` are one attribute.
+**Alternatives:** *skip `__attribute__` in the preprocessor* — the refusals and honoured ones would
+be lost silently.
+**Why:** a refused attribute must be refused wherever it is written, and an honoured one must not
+be dropped where a header puts it.
+
+## D767. The attributes read and ignored, and why each changes nothing
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D767)*
+
+**Decision:** ignored: **diagnostics cmit does not make** — `availability`, `deprecated`,
+`unavailable` (a call of an unavailable function fails at the link), `nonnull`, `returns_nonnull`,
+`format`, `format_arg`, `warn_unused_result`, `sentinel`, `nonstring`, `unused`, `fallthrough`,
+`noescape`, `enum_extensibility`, `flag_enum`; **hints to an optimiser that leave the meaning as it
+was** — `cold`, `hot`, `pure`, `const`, `malloc`, `alloc_size`, `alloc_align`, `returns_twice` (C17
+§7.13.2.1p3 already makes a non-volatile object changed between `setjmp` and `longjmp`
+indeterminate), `nothrow`, `noinline`, `always_inline`, `nodebug`, `artificial`, `leaf`,
+`disable_tail_calls`, `not_tail_called`, `optnone`, `minsize`, `no_sanitize`,
+`no_sanitize_address`, `no_stack_protector`, `visibility`, `weak_import`; **notes for Swift** —
+`swift_name`, `swift_private`, `swift_attr`, `swift_async`, `swift_async_name`, `swift_error`.
+Refused: `constructor`, `destructor`, `cleanup`, `section`, `alias`, `weak`, `weakref`, `used`,
+`retain`, `vector_size`, `ext_vector_type`, `neon_vector_type`, `mode`, `transparent_union`,
+`overloadable`, `may_alias`, `blocks`, `pass_object_size`, `diagnose_if`, `enable_if`.
+**Alternatives:** *honour `pure`/`const`/`malloc` as facts for the optimiser* — EMIT's optimiser
+derives what it needs from bodies it sees, and a wrong attribute in a header would become a
+miscompile; *refuse what is ignored* — nothing in a program's meaning would gain.
+**Why:** each ignored attribute is one whose absence no correct program can observe; each refused one
+asks for a meaning cmit would otherwise silently change.
+
+## D768. `aligned`, `packed` and `#pragma pack` lay records out as clang does
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D768)*
+
+**Decision:** `aligned(n)` raises a record's, a member's or an object's alignment (no argument: 16
+on Darwin, 1 on Bitty8); `packed` on a record or a member makes the member's alignment 1;
+`#pragma pack(n)`, `push`, `pop`, `pack()` and `show` cap each later member's alignment at `n`,
+the cap taken where the `struct` keyword stands; a bad pragma is clang's warning and changes nothing.
+A member a packed record or a cap puts below its type's alignment is loaded and stored at the
+alignment its record and offset promise. An `aligned` typedef is D785.
+**Why:** the SDK lays records out with them (`#pragma pack(4)` in `<sys/event.h>`,
+`<sys/dirent.h>` and the Mach messages, `packed` in `<sys/attr.h>`); a layout differing from clang's
+would be an ABI break with libSystem.
+
+## D769. GNU's alternate spellings, `__typeof__` and `__extension__`
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D769)*
+
+**Decision:** `__inline`, `__restrict`, `__signed`, `__const`, `__volatile` and `__alignof` (with or
+without trailing underscores) are the keywords; `__thread` is `_Thread_local`. `__typeof__(type)` and
+`__typeof__(expression)` name the type (an lvalue's qualifiers kept, the expression never
+evaluated). `__extension__` is dropped: it only quiets a pedantic compiler, which cmit is not.
+
+## D770. Assembler labels name the symbol; no other assembly but the compiler barrier
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D770)*
+
+**Decision:** `__asm("_name")` after a declarator of a function or of an object with linkage makes
+`name` (the target's `_` prefix taken off, since the object writer adds it) the symbol every
+reference uses — the IR text carries it, `$` and all (`realpath$DARWIN_EXTSN`). Two labels for one
+entity, a label without the prefix or with nothing after it, and a label on a typedef, a parameter
+or an object with no linkage are refused. Inline and file-scope assembly are refused, except GCC's
+compiler barrier `__asm__ __volatile__("" ::: "memory")`, which `<dispatch/once.h>` writes: it is a
+signal fence (`fence.signal seq_cst`), which is exactly what it asks — no instruction, and no
+memory access moved across it.
+**Alternatives:** *ignore labels* — a call would name a symbol the library does not export for the
+declaration (`realpath` would bind to the legacy one). *Read assembly* — cmit makes its own code.
+**Why:** the label is how the SDK chooses which of the library's symbols a declaration means.
+
+## D771. The nullability qualifiers change nothing
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D771)*
+
+**Decision:** `_Nonnull`, `_Nullable`, `_Null_unspecified`, `_Nullable_result`, and clang's older
+`__nonnull`, `__nullable` and `__null_unspecified` (which `<compression.h>` writes), are qualifiers
+that change no type. `#pragma clang assume_nonnull begin`/`end` is dropped as every pragma cmit
+does not keep.
+**Why:** they are promises for a checker cmit does not run; no program's meaning depends on them.
+
+## D772. `__builtin_va_list` is a typedef every unit starts with
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D772)*
+
+**Decision:** `__builtin_va_list` is `char *`, Darwin's `va_list` (and Bitty8's); a unit may define
+it again as the same type.
+
+## D773. `gnu_inline` follows GCC's rules
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D773)*
+
+**Decision:** an `inline` function with `gnu_inline` follows GNU89's rules: with `extern` it is an
+inline definition only (no external definition is made); without, an external definition.
+Without the attribute, C99's rules hold.
+
+## D774. `__int128_t` and `__uint128_t` are storage, not numbers
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D774)*
+
+**Decision:** both are typedefs every Darwin unit starts with, for a 16-byte record aligned to 16
+(two `unsigned long long` halves, low first): an object of them can be declared, copied and passed,
+and arithmetic is refused. `__SIZEOF_INT128__` is not defined.
+**Alternatives:** *leave them undeclared* — `<mach/arm/_structs.h>` names the machine's 128-bit
+registers with them, so `<signal.h>` and `<sys/ucontext.h>` would not compile.
+**Revisit when:** cmit has 128-bit integers (EMIT's IR has `i128`; the C side does not yet).
+
+## D775. `_Float16` is declared and incomplete
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D775)*
+
+**Decision:** `_Float16` is a typedef for a record with no definition: `<math.h>`'s prototypes of
+it are read, and any object or call of it is refused as of an incomplete type.
+**Revisit when:** cmit has the half-precision type.
+
+## D776. What stays in `<cmit>`, and how it sits over the SDK
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D776)*
+
+**Question:** which headers does cmit keep, and which does it take from the SDK?
+**Decision:** `<cmit>` is searched after every `-I` and before the SDK. It keeps **the freestanding
+headers a compiler supplies**, as clang keeps its resource directory: `stddef.h`, `stdarg.h`,
+`float.h`, `stdbool.h`, `stdalign.h`, `stdnoreturn.h`, `iso646.h`, `stdatomic.h`, and `limits.h`
+and `stdint.h`, which in a hosted unit `#include_next` the SDK's first, as clang's do (`limits.h`
+then puts C's own limits over it; the SDK's `stdint.h` brings `<sys/cdefs.h>`, which
+`<removefile.h>` relies on). It keeps **the headers written over cmit's own builtins**: `math.h` over
+the SDK's (D777); `complex.h`, `tgmath.h` and `fenv.h` whole — the SDK's would call libSystem where
+cmit's lower to the IR's environment operations (D553) and complex lowering, which the optimiser
+reasons about and the interpreter runs. And it keeps **what the platform lacks**: `threads.h`
+(D780) and `uchar.h` (D779). `stdio.h`, `stdlib.h`, `string.h`, `time.h`, `errno.h` and every other
+header are the SDK's.
+**Alternatives:** *the SDK's `fenv.h` and `complex.h`, as clang uses them* — `fegetround` would be a
+call the optimiser cannot see through, and the fenv tests (D553–D559) would lose the interpreter.
+*cmit's own `stdint.h` in hosted units too* — two definitions of each type to keep in step, and the
+headers relying on `stdint.h`'s includes break.
+**Why:** the platform owns what the library implements; cmit owns what the compiler implements.
+This aims above clang where cmit's own lowering is better than a library call (`fenv.h`), and
+matches it where the platform's header is the truth.
+
+## D777. `<math.h>` is the SDK's, with the classification macros as cmit's builtins over it
+*2026-12-16 · `cmit.md` § Floating point · Decided (Claude, 2026-12-16, D777)*
+
+**Decision:** cmit's `math.h` `#include_next`s the SDK's for every declaration, type and constant,
+then redefines `fpclassify`, `isfinite`, `isinf`, `isnan`, `isnormal`, `signbit` and the six quiet
+comparisons as cmit's builtins (an integer argument as a `double`, D384), and `math_errhandling` as
+`MATH_ERREXCEPT`, which `__math_errhandling()` answers on arm64. With no platform header after it,
+it defines `FP_*` and `MATH_*` with the SDK's values and declares no function.
+**Why:** the SDK's macros call `__fpclassifyd` and its own inline functions; the builtins fold and
+run in the interpreter, and examine their argument once in its own type.
+
+## D778. The sysroot: `--sysroot`, then `SDKROOT`, then `xcrun`; a target names its C library
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D778)*
+
+**Decision:** a target names its C library (`Libc`: its header directories under the sysroot and
+its link arguments); Darwin's is libSystem, headers in `usr/include`, nothing extra to link. The
+sysroot is `--sysroot <dir>`, else `$SDKROOT`, else what `xcrun --sdk macosx --show-sdk-path`
+answers — clang's driver's order on macOS, and the same SDK the system's clang reads. One that is
+empty, not a directory, or without the library's header directory is refused naming where it came
+from (`the sysroot '/x' from SDKROOT is not a directory`); none at all is `no macOS SDK was found:
+give --sysroot, set SDKROOT, or install the Command Line Tools (xcode-select --install)`. The system
+linker is given `-isysroot` with it, and EMIT's linker reads its `.tbd` stubs from it.
+**Alternatives:** *the Command Line Tools path, fixed* — wrong on a machine with only Xcode, and
+differs from the SDK clang uses. *Never run `xcrun`* — then every user sets `SDKROOT`. *Run it on
+every compile even when told* — a process spawn for nothing.
+**Why:** compiling and linking against the same SDK clang would is what makes a unit built by both
+agree; a named library leaves room for another C library (yalibc) as another `Libc` and sysroot.
+
+## D779. `<uchar.h>` is cmit's own
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D779)*
+
+**Decision:** the SDK has no `<uchar.h>` and libSystem exports none of its functions, so cmit's
+defines `char16_t`/`char32_t` as the target's and the four functions `static inline` over
+`<wchar.h>`'s `mbrtowc`/`wcrtomb` (Darwin's `wchar_t` holds a code point); a surrogate half waits in
+the last two bytes of the `mbstate_t`, which Darwin's conversion states leave unused.
+
+## D780. `<threads.h>` includes the SDK's `<pthread.h>`
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D780); supersedes D641*
+
+**Decision:** `threads.h` includes `<pthread.h>`, `<time.h>`, `<errno.h>`, `<stdlib.h>` and
+`<sched.h>` and uses their declarations; its own types are the pthread types themselves.
+**Alternatives:** *D641's declarations inside each body* — a unit that also includes the SDK's
+`<pthread.h>` would see two declarations of each function, which with the SDK's attributes and
+labels conflict.
+**Why:** once the platform's header is read, sharing it is the only consistent declaration.
+
+## D781. `__func__` is a symbol of each body
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D781)*
+
+**Decision:** the checker declares `__func__` in each function body with no linkage; lowering gives
+it the function's name as a string literal's array (§6.4.2.2). The SDK's `assert` reads it.
+
+## D782. A C99 unit's headers may repeat a typedef as the same type
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D782)*
+
+**Decision:** under `-std=c99` a typedef repeated as the same type is accepted in a header — cmit's
+own and the SDK's both name `size_t` and `int64_t` — as clang lets a system header; the unit's own
+file may not, and no header may repeat one as another type. From C11 a repetition is C (§6.7p3).
+
+## D783. A header may hold an empty declaration
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D783)*
+
+**Decision:** a `;` alone at file scope declares nothing and is accepted in a header — the SDK's
+`__CCT_DECLARE_CONSTRAINED_PTR_TYPES(…);` expands to one in `<sys/socket.h>` — as clang accepts it
+in a system header; in the unit's own file it stays an error (§6.9p1 has no such declaration).
+**Why:** a header is the platform's, written for its compiler; the unit's own file is held to C.
+
+## D784. `__APPLE_CC__` is defined, so `<TargetConditionals.h>` answers for macOS itself
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D784)*
+
+**Decision:** `__APPLE_CC__` is 6000, as clang has it. With `__GNUC__`, it is what
+`<TargetConditionals.h>` takes for a Mac OS X compiler, and the header then defines `TARGET_OS_MAC`,
+`TARGET_OS_OSX`, `TARGET_CPU_ARM64`, `TARGET_RT_64_BIT` and the rest from its own table.
+**Alternatives:** *predefine every `TARGET_*` macro and answer
+`__has_extension(define_target_os_macros)`*, as clang's `-fdefine-target-os-macros` does — a copy of
+the SDK's table in cmit, to keep in step with every SDK.
+**Why:** the SDK's own table stays the one truth; without either, every header that includes
+`<TargetConditionals.h>` (Mach, `os/`, XPC) stops in its `#error unknown compiler`.
+
+## D785. An `aligned` typedef is read where it asks for the type's own alignment
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D785)*
+
+**Decision:** `typedef u_int64_t au_asflgs_t __attribute__((aligned(8)))` (`<bsm/audit.h>`) and
+`OSAtomic_int64_aligned64_t` ask for the alignment the type already has, and change nothing; one
+asking for any other — more, or less, which GCC lets a typedef — is refused: `the 'aligned'
+attribute on a typedef is supported only where it asks for the type's own alignment (8): a type's
+alignment is its own`.
+**Alternatives:** *a typedef carrying an alignment of its own* — every place that reads a type's
+alignment would have to look through typedef names; no header the SDK's C programs use needs it.
+**Revisit when:** a header asks for a different alignment.
+
+## D786. GNU's `, ## __VA_ARGS__` drops the comma where the arguments are empty
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D786)*
+
+**Decision:** in a variadic macro's body, `,` `##` `__VA_ARGS__` is the comma and the variable
+arguments, nothing pasted, where they are not empty; and nothing at all where they are. Anywhere
+else `##` is C's paste. A paste that makes no token is reported and leaves both tokens, as clang
+leaves them (it had dropped the right one).
+**Why:** `<os/base.h>`'s `OS_ENUM` and `OS_OPTIONS` are written with it, and through them most of
+`os/` and `mach/`.
+
+## D787. A header may use the GNU extensions clang lets a system header: a wide enumerator, a zero-length array
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D787)*
+
+**Decision:** in a header, an enumerator whose value only `unsigned int` holds (`IPC_OTYPE_UNKNOWN
+= ~0u`) is an `unsigned int`, and so is the enum's compatible type; an enum needing both a negative
+value and such a one is refused (`an enum's values need both a negative 'int' and an 'unsigned int'
+beyond 'int': no type holds them all`), and a value beyond `unsigned int` stays an error. An array
+of length 0 (`struct netfs_status`'s last member) takes no room and is aligned as its element. The
+unit's own file is held to C17 for both.
+**Alternatives:** *accept them everywhere, as clang does without `-pedantic`* — a program's own
+mistake (an enumerator out of range) would go unreported. *A 64-bit enum for any wider value* —
+nothing in the SDK needs it.
+**Why:** each is what the SDK's Mach and mount headers write; nothing of the unit's own changes.
+
+## D788. `_Pragma`'s operand is expanded first
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D788)*
+
+**Decision:** where `_Pragma (` is not followed by a string literal and `)`, the tokens up to the
+matching `)` are macro-expanded and must make one string literal, which is then the operator's
+operand; otherwise `_Pragma takes a parenthesized string literal`. The SDK's `API_DEPRECATED_BEGIN`
+stringifies its `clang attribute push` with a macro.
+**Why:** GCC and clang both expand it; C17 §6.10.9 reads the operand as written, which no header
+using the pattern would compile under.
+
+## D789. `#import` is `#include` once
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D789)*
+
+**Decision:** `#import <h>` reads the file only where it has not been read before (by `#include`
+or `#import`) and marks it as `#pragma once` marks it, so it is never read again. `<dns_util.h>`
+uses it.
+**Why:** clang's meaning in C, and the one Apple's headers are written to.
+
 ## D790. A piece one copy writes from memory nothing writes before its reads is forwarded
 *2026-12-16 · `optimizer.md` § (a) · Decided (Claude, 2026-12-16, D790)*
 
@@ -6801,3 +7163,239 @@ the piece, since a copy split into parts reads each part when it writes it.
 function, and its answers for the shapes here (a slot, a parameter, constant offsets) are these.
 **Why:** these three rules are exact and cheap, cover the C shapes (a local, a temporary, an
 argument), and never claim apart wrongly; `copy.overlap` is always correct where they say nothing.
+
+## D810. An enum with a fixed underlying type is read in a header, as C23 has it
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D810)*
+
+**Decision:** in a header, `enum e : T { … }` (C23 §6.7.2.2) has `T`'s size, alignment and
+conversions; `T` is the unqualified, non-atomic integer type named (an enum is refused, `an enum's
+underlying type may not be an enum`, and so is any other type). Each enumerator has the enum's type,
+which is compatible with `T` and promotes as `T` does, and must fit `T` (`the value of enumerator
+'X' (N) does not fit the enum's underlying type 'T'`). `enum e : T;` alone declares it; elsewhere it
+is `enum e`. A later declaration must name the same `T`, a definition of an enum first declared with a
+`T` must name it too, and an enum defined without one may not gain one. In the unit's own file the
+`:` is refused (`an enum with a fixed underlying type is C23, which cmit reads only in a header`).
+**Alternatives:** *accept it everywhere* — cmit is a C17 compiler, and D787 holds the unit to C17.
+*Clang's laxer rules* (`enum C : unsigned { C0 = -1 }` wraps, `enum H : int x;` is taken) — each is a
+silent change of value or a declaration C23 forbids; refusing costs no SDK header anything.
+**Why:** `malloc/malloc.h` and `net/if_var_status.h` write `enum : uint64_t`, and C23 says exactly
+what it means.
+
+## D811. A conversion to an enum whose underlying type is `bool` is a conversion to `bool`
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D811)*
+
+**Decision:** a value converted to `enum b : bool` becomes 0 or 1 by comparison with 0, as a
+conversion to `bool` does (`(enum b)2` and `(enum b)0.5` are 1). Clang 21 keeps the low bit instead
+(both are 0).
+**Alternatives:** *clang's low bit* — makes `(enum b)2` false, which no reading of C23 §6.3.1.2 gives.
+**Why:** C23 says the enum's conversions are its underlying type's; this is where EMIT differs from
+clang on purpose.
+
+## D812. A header's struct or union may be empty, of size 0, as GNU's is
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D812)*
+
+**Decision:** in a header, `struct s {};` (and a union) has size 0 and alignment 1; its objects take no
+room, so two may share an address. `{}` initializes one; an initializer that would brace-elide into one
+is refused (`an initializer for 'struct e', which has no members, needs braces of its own: '{}'`),
+as clang refuses it. `_Atomic` of one is refused (clang makes it size 1, which the plain type is not).
+The subtraction of two pointers to one is refused (`'-' between pointers to 'struct e', whose size is
+0: there is no count of elements between them`), as GCC's division by zero would be meaningless. In the
+unit's own file a record with no member is still refused (`a struct needs at least one member`); the
+parser no longer refuses it, so the checker can say where.
+**Alternatives:** *size 1, as C++* — differs from GCC and clang in C and breaks `sys/user.h`'s layout.
+*Accept pointer subtraction yielding 0* — a silent answer with no meaning.
+**Why:** `sys/user.h` declares one; GCC's rule is the platform's.
+
+## D813. An empty struct is not passed or returned on Darwin arm64
+*2026-12-16 · `aarch64.md` § The calling convention · Decided (Claude, 2026-12-16, D813)*
+
+**Decision:** an argument or result of size 0 takes no register and no stack slot, through `...` too,
+and `va_arg` of one reads nothing, as clang's Darwin ABI ignores it.
+**Why:** the platform's own compiler's answer, checked by cross-compiled callers and callees
+(`driver/tests_gnu_abi.sysl`).
+
+## D814. A transparent union parameter takes any member's type and is passed as its first member
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D814)*
+
+**Decision:** `__attribute__((transparent_union))` on a union's definition (in any file: it is not a
+grammar extension, and `__has_attribute` now answers 1) makes a parameter of the type take an
+argument of the union's own type or one assignable to a member: the first such member, where a null
+pointer constant or a `void *` goes to the first pointer member. Every argument and parameter of the
+type is passed as its first member is, as clang passes it. Anywhere but a parameter it is a plain
+union. On anything but a union's definition the attribute is ignored with a warning.
+**Alternatives:** *pass it as a union* — GCC's and clang's ABIs pass the first member; a union of a
+pointer passed in memory would break every `dispatch_*` call. *Clang's choice of member by
+compatibility first* — no case in the SDK tells them apart, and assignment's rules are C's own.
+**Why:** `dispatch/object.h`, `xpc/xpc.h`, `dns_sd.h` and `os/trace.h` declare their object types so.
+
+## D815. A transparent union's members are checked as GCC checks them
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D815)*
+
+**Decision:** a transparent union needs a member; each member must be an integer or a pointer (not
+atomic, not a bit-field) of the first member's size. Each is refused with its own message.
+**Why:** every member is passed as the first is; a member of another size or class could not be.
+
+## D816. Clang's os_log builtins are built, byte for byte
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D816)*
+
+**Decision:** `__builtin_os_log_format_buffer_size(fmt, …)` is an integer constant expression of
+type `size_t` whose arguments are not evaluated; `__builtin_os_log_format(buf, fmt, …)` writes the
+buffer to `buf` (any object pointer) and is `buf` as a `void *`. Both are in `__has_builtin`, in
+any file. The layout is clang's: a summary byte (1 private, 2 non-scalar), the item count, and each
+item's descriptor (kind << 4 | privacy), size and data; a mask, a `*` width, a `*` precision and a
+string's count are items before the argument's; arguments are default-promoted. Where clang warns
+and writes something, cmit refuses: a format not a plain string literal, a count of arguments the
+format does not take, an argument of the wrong class for its conversion, a mask type outside 1-8
+characters, `%n`, `%@`, `%1$d`, `%P` without a precision, an annotated `%%`, more than 255 items.
+**Alternatives:** *`__has_builtin` false* — `os/log.h` has no fallback but `#error`, so the header
+would stay unread. *Accept what clang warns of* — a buffer logd reads differently from what the
+program meant.
+**Why:** `os/log.h`, `os/signpost.h` and `os/trace.h` need them, and the buffer is read by libSystem,
+so only clang's layout is right. The `os_log()` macros themselves also need GNU statement expressions
+and the `section` attribute, which cmit does not read: the headers compile, and the builtins called
+directly match clang's bytes.
+
+## D817. Blocks are not read; the headers that need them stay unread
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D817)*
+
+**Decision:** cmit does not define `__BLOCKS__` and does not read `^` declarators; one is refused as
+`'^' declares a block, Apple's extension that cmit does not read (clang reads it with -fblocks)`.
+`os/activity.h` and `AppleEXR.h` stay unread: clang `-fno-blocks` refuses both at the same places.
+**Alternatives:** *implement blocks* — a closure ABI and a runtime (`_NSConcreteStackBlock`,
+copy/dispose helpers) for two headers. *Skip a `^` declarator silently* — a header's later use of
+the type would fail somewhere less clear.
+**Why:** blocks are not C; every other header asks `__BLOCKS__` before using them.
+
+## D830. A statement expression is read in any file, inside a function, and is never constant
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D830)*
+
+**Question:** where GNU's `({ … })` may stand, what its value is, and whether it may be a constant.
+**Decision:** `(` directly followed by `{` opens one, in any file. Outside a function it is refused as
+clang refuses it, `statement expression not allowed at file scope`. Its value is the last block
+item's when that is an expression statement, looking through labels (`({ l: 7; })` is 7), after
+lvalue conversion: an array decays, a function becomes a pointer, qualifiers go, and a bit-field's
+value has its declared type (`unsigned int` for an `unsigned :3`), not the promoted one. Anything else
+last — a declaration, a null statement, `({})` — makes it `void`. It is never an lvalue and never an
+integer constant expression: not in a `case` label, an array size at file scope, `_Static_assert` or
+a static initializer. Nesting, use in a macro argument, VLAs inside and `sizeof`, which does not
+evaluate it, are all as for any expression. No warning is given in the unit's own file.
+**Alternatives:** *clang's folding* — clang folds `({ 1; })` in a `case` and a static initializer;
+GCC refuses, and C has no rule that would make a block a constant, so cmit stays with GCC. *Header
+only* — `os_log()` is expanded in the unit's own file, so a statement expression must be read
+there. *A pedantic warning* — cmit is not a pedantic compiler (D769).
+**Why:** `<os/log.h>` and `<os/signpost.h>` are built on them, and so are many projects' macros.
+
+## D831. Nothing jumps into a statement expression; `break` and `continue` may not leave a loop's head
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D831)*
+
+**Decision:** a statement expression joins the scopes a jump may not enter (`Checker.vm_scope`):
+a `goto` to a label inside one from outside is `cannot jump from this goto statement to its label`,
+a `case` inside one of an outer `switch` is `cannot jump from switch statement to this case label`,
+clang's texts. `break`, `continue`, `goto` and `return` leave one, as from any block. In a loop's
+controlling expression (`while`, `do … while`, a `for`'s condition and step) a `break` or
+`continue` inside a statement expression is refused: `'break' in the condition or step of a loop:
+clang binds it to this loop and GCC to the enclosing one`. In a `switch`'s controlling expression and
+a `for`'s first clause both compilers bind it to the enclosing statement, and cmit does too.
+**Alternatives:** *clang's binding* — a program meaning GCC's would loop for ever under it; *GCC's*
+— the reverse. Refusing is the one answer that cannot run a program wrongly.
+**Why:** a jump into one would skip what makes its value; the loop head is where the two compilers
+disagree.
+
+## D832. In a function with a `goto`, no label or jump inside a statement expression under `&&`, `||` or `?:`
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D832)*
+
+**Decision:** a function holding a `goto` is lowered to plain blocks (D191's flat form). There a
+label or jump inside a statement expression that is an operand of `&&`, `||` or `?:` — a region of
+its own in the IR — is refused as not yet lowered: `a label or a jump in a statement expression inside
+'&&', '||' or '?:' in a function with a 'goto'`. Everywhere else they are lowered.
+**Alternatives:** *lower those operands to plain blocks too* — the whole expression lowering would
+need a second form for one corner no header uses.
+**Why:** the IR's `if` region cannot be left by a branch to a plain block; no SDK macro needs it.
+
+## D833. `__COUNTER__` counts its expansions in the unit
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D833)*
+
+**Decision:** `__COUNTER__` is 0, then one more each time it is expanded, through the whole unit
+and its headers, in `#if` too, as GCC and clang have it; `#ifdef __COUNTER__` is true.
+**Why:** `<os/log.h>` pastes it into the label of each format string it makes.
+
+## D834. A `section` attribute places an object of static storage duration
+*2026-12-16 · `cmit.md` § Headers, `ir.md` § Functions, globals and attributes, `toolchain.md` § Sections · Decided (Claude, 2026-12-16, D834)*
+
+**Decision:** `__attribute__((section("segment,section[,type]")))` on an object of static storage
+duration (file scope, or `static`/`extern` in a block) puts it there. The argument is one string
+literal (adjacent ones joined); blanks around each part are dropped, as clang reads it. Mach-O's
+rules hold: a segment and a section of 1 to 16 bytes, a known type. EMIT writes two types, `regular`
+and `cstring_literals`; any other known one is refused, as are section attributes (a fourth part).
+Refused too: a section on a function (cmit's code is all in `__TEXT,__text`), on a local, a typedef,
+a member or a parameter (clang's error), on a thread-local object, a strings section for what is not
+an array of characters, a non-const object in `__TEXT` (never written to), two declarations naming two
+sections, one section given two types in a unit (clang's "section type conflict"), the sections EMIT
+fills itself (`__TEXT,__text`, `__DATA,__data`, …), `__PAGEZERO` and `__LINKEDIT`, and any target
+but Darwin. The IR carries it as a global's `section "…"`, spelled `segment,section` or
+`segment,section,cstring_literals`; the verifier refuses it on an `extern`, `thread_local` or
+`common` global. The object model's `Section.name` holds it; a named section's bytes are written
+whatever they are (zeros too), of kind `cstring` for strings, where each object's bytes must be one
+string with its one NUL last, and `data` otherwise. The EMIT format writes the name in the section
+record's name field, version unchanged. EMIT's linker makes one output section per
+`segment,section`, after its own: strings and a `__TEXT` section read-only (so a pointer there is
+refused), others writable; a segment that is none of EMIT's own follows `__DATA`, writable.
+**Alternatives:** *refuse it* — `os_log()` cannot be written without it. *Any section type* — the
+writers know two. *Functions too* — a second text section needs a code layout EMIT does not have.
+**Why:** logd finds a message's format in `__oslogstring`; the attribute is how the SDK puts it there.
+
+## D835. `internal_linkage` is `static` on the first declaration
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D835)*
+
+**Decision:** on a file-scope object or function with no storage class, `internal_linkage` reads the
+declaration as `static`. On a `static` one, or a static local, it changes nothing. After a declaration
+with external linkage it is clang's error, `'internal_linkage' attribute does not appear on the first
+declaration`. On an `extern` declaration, or a declaration in a block (`extern` or a function), it is
+refused; on an automatic local it is clang's warning, ignored; on anything else clang's warning
+`'internal_linkage' attribute only applies to variables, functions, and classes`. With an argument,
+`'internal_linkage' attribute takes no arguments`. A later declaration without it is read as C reads
+one after a `static` one, so a plain object redeclaration is refused where clang lets the attribute
+carry over.
+**Why:** `<os/log.h>`'s format strings are declared with it; C's `static` already has every rule.
+
+## D836. An assembler label on a static local is read and changes nothing
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D836)*
+
+**Decision:** `__asm("LOS_LOG0")` on a block-scope `static` object is accepted, whatever its
+spelling, and the object keeps cmit's own name for it (`main._os_fmt_str`). On an automatic local it
+is still refused (D770).
+**Alternatives:** *name the symbol so* — a static local's symbol is local to the object and no other
+object refers to it; the name changes nothing a program can see.
+**Why:** `os_log()` gives each format string such a label.
+
+## D837. `stack_protector_ignore` and `uninitialized` are ignored
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D837)*
+
+**Decision:** both are read and change nothing, and `__has_attribute` answers 1 for them.
+**Why:** cmit makes no stack protector and does not fill automatic variables, which is all they turn
+off; `os_log()`'s buffer is declared with both.
+
+## D838. EMIT's linker defines `__dso_handle` as the executable's header
+*2026-12-16 · `toolchain.md` § The linker · Decided (Claude, 2026-12-16, D838)*
+
+**Decision:** a reference to `__dso_handle` that no input defines is the address of the
+executable's Mach-O header, as Apple's linker defines it; an input's own definition wins.
+**Why:** `os_log()` passes `&__dso_handle` so the log names the image a message came from.
+
+## D839. `__label__` is refused
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D839)*
+
+**Decision:** a local label declaration, `__label__ x;`, is refused: `local labels ('__label__') are
+not supported: a label's scope is its function`.
+**Alternatives:** *implement them* — a second label scope inside the function for a feature no SDK
+header uses.
+**Why:** labels in a statement expression work as any label in the function; only a macro used twice
+in one function needs `__label__`.
+
+## D840. `__builtin_constant_p` of a string literal is 1
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D840)*
+
+**Decision:** besides an integer or floating constant, a string literal (of any prefix) makes
+`__builtin_constant_p` 1, as GCC and clang answer; a pointer object holding one does not. D765's
+answer is widened by this, and `swift_newtype` joins the ignored notes for Swift.
+**Why:** every `os_log()` asserts `_Static_assert(__builtin_constant_p(format), …)`.

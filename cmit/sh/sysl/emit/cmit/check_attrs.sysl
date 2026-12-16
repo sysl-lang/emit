@@ -1,0 +1,387 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.math.max
+import sysl.text.Text
+import sh.sysl.parsing.Span
+
+// GNU attributes and assembler labels as the checker reads them (D766–D770).
+//
+// **Each attribute is checked once, where it is written**: a refused one is an error naming what it
+// asks for, an unknown one clang's warning, an ignored one nothing (`dialect.sysl`'s `attr_use`). The
+// honoured ones answer what they ask (`AttrAsks`): `aligned` an alignment, `packed` no padding,
+// `noreturn` what `_Noreturn` says, `gnu_inline` GNU's inline rules. One written where it can do
+// nothing is warned of in clang's words and does nothing.
+
+// What a list of attributes asks of what it is written on.
+struct AttrAsks
+    // The strictest alignment an `aligned` asked for, 0 for none; and where the last one was written.
+    aligned: u64 = 0
+    aligned_at: Option[Span] = None
+    packed: bool = false
+    packed_at: Option[Span] = None
+    noreturn: bool = false
+    noreturn_at: Option[Span] = None
+    gnu_inline: bool = false
+    gnu_inline_at: Option[Span] = None
+    // `transparent_union` (D814): where it was written, when it was. What it is written on decides
+    // whether it applies; anywhere else `ignored` warns of it.
+    transparent_at: Option[Span] = None
+    // `section("…")` (D834): the section, as `Sym.section` spells it, and where the last one was
+    // written; the last one written is the one asked for.
+    section: string = ""
+    section_at: Option[Span] = None
+    // `internal_linkage` (D835): where it was written, when it was.
+    internal_at: Option[Span] = None
+
+    // Both lists' asks together.
+    with(self, o: AttrAsks) -> AttrAsks = AttrAsks(max(self.aligned, o.aligned), latest(self.aligned_at, o.aligned_at),
+        self.packed || o.packed, latest(self.packed_at, o.packed_at), self.noreturn || o.noreturn, latest(self.noreturn_at, o.noreturn_at),
+        self.gnu_inline || o.gnu_inline, latest(self.gnu_inline_at, o.gnu_inline_at), latest(self.transparent_at, o.transparent_at),
+        if o.section_at.is_some() then o.section else self.section, latest(self.section_at, o.section_at), latest(self.internal_at, o.internal_at))
+
+    // The same with `transparent_union` taken: what it was written on has applied it.
+    without_transparent(self) -> AttrAsks = AttrAsks(self.aligned, self.aligned_at, self.packed, self.packed_at, self.noreturn, self.noreturn_at,
+        self.gnu_inline, self.gnu_inline_at, None, self.section, self.section_at, self.internal_at)
+end AttrAsks
+
+// What a struct's or union's definition is laid out by beyond the target's rules (D768): the cap
+// `#pragma pack` put on each member's own alignment where it was defined (0 for none), whether it is
+// `packed` (every member's alignment 1), and the alignment its `aligned` attribute asks for (0 for
+// none).
+struct RecordRules
+    pack: u64 = 0
+    packed: bool = false
+    aligned: u64 = 0
+
+// A member's alignment (D768): its type's, `natural`, made 1 where it or its record is `packed` and
+// capped where `#pragma pack` capped it, then raised to what its alignment specifiers asked (`asked`,
+// 0 for nothing) and what its `aligned` attribute did.
+member_alignment(natural: u64, asked: u64, rules: RecordRules, own: AttrAsks) -> u64
+    var a = natural
+
+    if rules.packed || own.packed then
+        a = 1
+    elif rules.pack > 0 && a > rules.pack then
+        a = rules.pack
+
+    max(a, max(asked, own.aligned))
+end member_alignment
+
+// The section types of Mach-O's specifier, as clang knows them; cmit places objects in two of them.
+private val MACHO_TYPES = ["regular", "zerofill", "cstring_literals", "4byte_literals", "8byte_literals", "16byte_literals",
+    "literal_pointers", "non_lazy_symbol_pointers", "lazy_symbol_pointers", "symbol_stubs", "mod_init_funcs", "mod_term_funcs",
+    "coalesced", "interposing", "dtrace_dof", "lazy_dylib_symbol_pointers", "thread_local_regular", "thread_local_zerofill",
+    "thread_local_variables", "thread_local_variable_pointers", "thread_local_init_function_pointers"]
+
+// The sections cmit's own code, data and strings go in, and the linker's, which no `section` may name.
+private val OWN_SECTIONS = ["__TEXT,__text", "__TEXT,__const", "__TEXT,__cstring", "__TEXT,__stubs", "__DATA,__const", "__DATA,__data",
+    "__DATA,__bss", "__DATA,__thread_data", "__DATA,__thread_bss", "__DATA,__thread_vars", "__DATA_CONST,__const", "__DATA_CONST,__got"]
+
+// `b` where it is a place, else `a`.
+private latest(a: Option[Span], b: Option[Span]) -> Option[Span] = if b.is_some() then b else a
+
+impl Checker
+    // Each attribute of `attrs` checked, and what the honoured ones ask.
+    attributes(*self, attrs: Buf[Attr]) -> AttrAsks
+        var h = AttrAsks()
+
+        for a in attrs
+            val name = attr_name(a.name)
+
+            attr_use(a.name) match
+                Refused(why) -> self.err(a.span, s"the '${name}' attribute is not supported: ${why}")
+                Unknown -> self.warn(a.span, s"unknown attribute '${name}' ignored")
+                Ignored -> ()
+                Honoured ->
+                    if name == "aligned" then
+                        if a.args.len() > 1 then
+                            self.err(a.span, "'aligned' attribute takes no more than 1 argument")
+                        else
+                            val n = self.attr_alignment(a)
+
+                            if n > 0 then
+                                h.aligned = max(h.aligned, n)
+                                h.aligned_at = Some(a.span)
+                    elif name == "section" then
+                        if a.args.len() != 1 || a.args[0].is_empty() then
+                            self.err(a.span, "'section' attribute takes one argument")
+                        else
+                            a.text match
+                                None -> self.err(a.span, "expected string literal as argument of 'section' attribute")
+                                Some(t) ->
+                                    self.section_spelling(t) match
+                                        Ok(s) ->
+                                            h.section = s
+                                            h.section_at = Some(a.span)
+                                        Err(why) -> self.err(a.span, why)
+                    elif !a.args.is_empty() then
+                        self.err(a.span, s"'${name}' attribute takes no arguments")
+                    elif name == "packed" then
+                        h.packed = true
+                        h.packed_at = Some(a.span)
+                    elif name == "noreturn" then
+                        h.noreturn = true
+                        h.noreturn_at = Some(a.span)
+                    elif name == "transparent_union" then
+                        h.transparent_at = Some(a.span)
+                    elif name == "internal_linkage" then
+                        h.internal_at = Some(a.span)
+                    else
+                        h.gnu_inline = true
+                        h.gnu_inline_at = Some(a.span)
+
+        h
+    end attributes
+
+    // Each attribute of `attrs` checked where none that cmit honours can apply: one of those is warned
+    // of as ignored.
+    loose_attributes(*self, attrs: Buf[Attr])
+        val h = self.attributes(attrs)
+
+        self.ignored(h, false, false, false, false)
+
+    // Clang's warning for each honoured attribute `h` holds that does not apply where it was written:
+    // `aligned` unless `aligned_ok`, and so on.
+    // A `section` where it cannot apply is an error, as clang has it, and `internal_linkage` clang's
+    // warning; a declaration that takes them says so with `section_ok` and `internal_ok`.
+    ignored(*self, h: AttrAsks, aligned_ok: bool, packed_ok: bool, noreturn_ok: bool, gnu_inline_ok: bool, section_ok: bool = false,
+            internal_ok: bool = false)
+        if !section_ok then
+            h.section_at match
+                Some(at) -> self.err(at, "'section' attribute only applies to functions, global variables, Objective-C methods, and Objective-C properties")
+                None -> ()
+
+        if !internal_ok then
+            h.internal_at match
+                Some(at) -> self.warn(at, "'internal_linkage' attribute only applies to variables, functions, and classes")
+                None -> ()
+
+        if !aligned_ok then
+            h.aligned_at match
+                Some(at) -> self.warn(at, "'aligned' attribute ignored here")
+                None -> ()
+
+        if !packed_ok then
+            h.packed_at match
+                Some(at) -> self.warn(at, "'packed' attribute ignored here")
+                None -> ()
+
+        if !noreturn_ok then
+            h.noreturn_at match
+                Some(at) -> self.warn(at, "'noreturn' attribute only applies to functions")
+                None -> ()
+
+        if !gnu_inline_ok then
+            h.gnu_inline_at match
+                Some(at) -> self.warn(at, "'gnu_inline' attribute requires function to be marked 'inline', attribute ignored")
+                None -> ()
+
+        // A union's definition, or a typedef naming the union it defines, takes `transparent_union` and
+        // clears it before here (D814).
+        h.transparent_at match
+            Some(at) -> self.warn(at, "'transparent_union' attribute ignored: it applies only to the definition of a union")
+            None -> ()
+    end ignored
+
+    // The section `text`, a `section` attribute's argument, names (D834): `segment,section[,type]` with
+    // the blanks around each part dropped, as clang reads Mach-O's specifier, spelled
+    // `segment,section` for a regular one and `segment,section,cstring_literals` for one of strings —
+    // or why it is refused, in clang's words where clang refuses it too.
+    section_spelling(self, text: string) -> Result[string, string]
+        if self.tables.target.platform != Platform.DarwinArm64 then
+            return Err("the 'section' attribute is not supported on this target: it names a Mach-O section")
+
+        val bad = "argument to 'section' attribute is not valid for this target: mach-o section specifier "
+        var parts: Buf[string] = buf()
+
+        for p in text.split(",")
+            parts.push(p.trim())
+
+        if parts.len() < 2 || parts[0] == "" || parts[1] == "" then return Err(bad + "requires a segment and section separated by a comma")
+
+        if parts[0].len > 16 then return Err(bad + "requires a segment whose length is between 1 and 16 characters")
+
+        if parts[1].len > 16 then return Err(bad + "requires a section whose length is between 1 and 16 characters")
+
+        val stype = if parts.len() > 2 then parts[2] else "regular"
+
+        if !MACHO_TYPES[..].contains(stype) then return Err(bad + "uses an unknown section type")
+
+        if stype != "regular" && stype != "cstring_literals" then
+            return Err(s"the section type '${stype}' is not supported: cmit places objects in sections of type 'regular' and 'cstring_literals'")
+
+        if parts.len() > 3 then
+            var rest = parts[3]
+
+            for k in 4..<parts.len()
+                rest = rest + "," + parts[k]
+
+            return Err(s"the section attributes '${rest}' are not supported")
+
+        if parts[0] == "__PAGEZERO" || parts[0] == "__LINKEDIT" then return Err(s"the segment '${parts[0]}' holds no sections")
+
+        val title = parts[0] + "," + parts[1]
+
+        if OWN_SECTIONS[..].contains(title) then return Err(s"the section '${title}' is one cmit fills itself")
+
+        Ok(if stype == "regular" then title else title + "," + stype)
+    end section_spelling
+
+    // The union `t` made transparent (D814), where `transparent_union` was written at `at` on its
+    // definition, once its members are checked: at least one, none a bit-field, each an integer or a
+    // pointer — what travels in one register, as GCC requires "the same machine representation" — of
+    // the first one's size. A union failing that is refused, not left a plain union a
+    // call would then pass otherwise than clang passes it.
+    make_transparent(*self, t: CType, at: Span)
+        val id = t.kind match
+            TRecord(r) -> r
+            _ -> return
+        val rec = self.tables.records[id]
+
+        if rec.members.is_empty() then
+            self.err(at, "a transparent union needs at least one member")
+            return
+
+        val size = self.tables.size_of(rec.members[0].ty).unwrap_or(0)
+
+        for m in rec.members
+            val name = if m.name == "" then "<anonymous>" else m.name
+
+            if m.width.is_some() then
+                self.err(m.span, s"member '${name}' of a transparent union is a bit-field, which no argument is passed as")
+                return
+
+            if !(is_integer(m.ty) || is_ptr(m.ty)) || is_atomic(m.ty) then
+                self.err(m.span, s"member '${name}' of a transparent union has the type '${self.show(m.ty)}': each member must be an integer or a pointer")
+                return
+
+            // Integers and pointers of one size have one alignment on every target cmit has, so the
+            // size alone is what GCC and clang compare.
+            val ms = self.tables.size_of(m.ty).unwrap_or(0)
+
+            if ms != size then
+                self.err(m.span, s"member '${name}' of a transparent union has size ${ms}, not the first member's ${size}: each is passed as the first is")
+                return
+
+        rec.transparent = true
+    end make_transparent
+
+    // The alignment `aligned` attribute `a` asks for: its argument, an integer constant expression that
+    // is a power of two no stricter than the target honours, checked as `_Alignas`'s is; or with no
+    // argument the strictest alignment the target ever needs, 16 on Darwin arm64 as clang has it and
+    // 1 on Bitty8. 0 after a diagnostic.
+    private attr_alignment(*self, a: Attr) -> u64
+        val e = a.value match
+            Some(e) -> e
+            None -> return if self.tables.target.platform == Platform.DarwinArm64 then 16 else 1
+
+        val (n, ty) = self.typed_constant(e, "an alignment") match
+            Some(c) -> c
+            None -> return 0
+        val huge = n < 0 && !self.tables.target.signed(self.tables.int_kind(ty))
+
+        if huge || n > i64(1) << 32 then
+            self.err(e.span, self.too_strict(u64.wrap(n)))
+            return 0
+
+        if n <= 0 || (n & (n - 1)) != 0 then
+            self.err(e.span, "requested alignment is not a power of 2")
+            return 0
+
+        if u64(n) > self.tables.target.align_limit then
+            self.err(e.span, self.too_strict(u64(n)))
+            return 0
+
+        u64(n)
+    end attr_alignment
+
+    // The assembler label of declarator `d`, if it has one, given to symbol `idx` (D770): only a
+    // function or an object with linkage has a symbol to name, and a static local's is its own. Two
+    // declarations of one entity may not give it two labels.
+    set_label(*self, idx: usize, d: Decl)
+        val (label, at) = decl_label(d) match
+            Some(x) -> x
+            None -> return
+
+        if idx >= self.syms.len() then return
+
+        val s = self.syms[idx]
+
+        // A static local's symbol is local to the object, which no other names, so its label — any
+        // spelling, as `<os/log.h>`'s `LOS_LOG0` is — is read and changes nothing (D836).
+        if s.linkage == Linkage.NoLinkage && s.kind == SymKind.Object && s.is_static then return
+
+        if s.linkage == Linkage.NoLinkage then
+            self.err(at, s"an assembler label names a symbol, and '${s.name}' has none: it has no linkage")
+            return
+
+        val name = self.label_symbol(label, at) match
+            Some(n) -> n
+            None -> return
+
+        if s.label != "" && s.label != name then
+            self.err(at, s"the assembler label '${label}' differs from the one an earlier declaration of '${s.name}' gave")
+            return
+
+        s.label = name
+    end set_label
+
+    // The refusal of an assembler label on declarator `d`, which declares `what`, where it names no
+    // symbol.
+    no_label(*self, d: Decl, what: string)
+        decl_label(d) match
+            Some((_, at)) -> self.err(at, s"an assembler label names a symbol, and ${what} has none")
+            None -> ()
+
+    // The typedef names every unit starts with besides those of C (D772, D774, D775):
+    // `__builtin_va_list`, `char *` as `va_list` is on every target cmit has; `__int128_t` and
+    // `__uint128_t`, which the SDK names as the 16-byte registers of the machine's state, as records of
+    // that size and alignment, two `unsigned long long` halves, low first — storage, not numbers, until
+    // cmit has 128-bit integers; and `_Float16`, which `<math.h>` declares functions of, as a type with
+    // no definition, so a prototype naming it is read and any object or call of it is refused as of an
+    // incomplete type.
+    builtin_typedefs(*self)
+        self.builtin_typedef(BUILTIN_VA_LIST, ptr_to(t_char()))
+        self.builtin_typedef(INT128_T, self.int128_record("__int128_t"))
+        self.builtin_typedef(UINT128_T, self.int128_record("__uint128_t"))
+
+        val id = self.tables.records.len()
+
+        self.tables.records.push(Record(false, FLOAT16_T, false, false, buf(), 0, Span(0, 0)))
+        self.builtin_typedef(FLOAT16_T, ctype(TRecord(id)))
+    end builtin_typedefs
+
+    private builtin_typedef(*self, name: string, ty: CType)
+        val _ = self.declare_ordinary(Sym(name, SymKind.Typedef, ty, 0, Span(0, 0), Linkage.NoLinkage, true, false, false))
+
+    // A complete record of 16 bytes aligned to 16, tagged `tag` and declared in no scope: two
+    // `unsigned long long` members, `lo` at 0 and `hi` at 8.
+    private int128_record(*self, tag: string) -> CType
+        val id = self.tables.records.len()
+        val half = t_int_of(ULLong)
+        var ms: Buf[Member] = buf()
+
+        ms.push(Member("lo", half, 0, None, 0, Span(0, 0)))
+        ms.push(Member("hi", half, 8, None, 64, Span(0, 0)))
+        self.tables.records.push(Record(false, tag, true, false, ms, 16, Span(0, 0), 16))
+        ctype(TRecord(id))
+    end int128_record
+
+    // The symbol the assembler label `label` names, written at `at`: the label with the target's prefix
+    // taken off, since the object writer puts it back (D770); `None` after the refusal of one that lacks
+    // the prefix, which no symbol cmit writes could be.
+    label_symbol(*self, label: string, at: Span) -> Option[string]
+        val prefix = self.tables.target.user_label_prefix()
+
+        if !label.starts_with(prefix) then
+            self.err(at, s"the assembler label '${label}' does not begin with '${prefix}', the prefix of every symbol on this target")
+            return None
+
+        if label.len == prefix.len then
+            self.err(at, s"the assembler label '${label}' names no symbol after the prefix '${prefix}'")
+            return None
+
+        Some(label[prefix.len..<label.len])
+    end label_symbol
+end Checker

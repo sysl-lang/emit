@@ -863,6 +863,12 @@ global @zero : %pair = {}, align 8
   assembly), whatever its linkage. A `decl` or an `extern` global is defined elsewhere and is never
   `used`; the parser refuses it. A function writes it after its linkage, a global after
   `thread_local`. **Decided (Claude, 2026-12-13, D671).**
+- **`section "name"`** on a defined global places it in the section its producer names, not the one
+  its kind would choose (C's `__attribute__((section))`): `global @f : %s = {…}, align 1, constant,
+  section "__TEXT,__oslogstring,cstring_literals"`. The IR holds any non-empty name; the object
+  writer says which it can write (`toolchain.md` § Sections). An `extern`, a `thread_local` and a
+  `common` global are placed elsewhere and never have one; the verifier refuses it. It is written
+  after `used`, before the linkage. **Decided (Claude, 2026-12-16, D834).**
 - **Function attributes**: `effects(…)` (its effect set; omitted means every effect), `noreturn`,
   `allocates` (a returned pointer is a fresh allocation), `inline.always`, `inline.never`, `cold`,
   `denormals(preserve | flush)`. Two more arrive with their features: `personality @p` with

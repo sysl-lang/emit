@@ -1,6 +1,7 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_lossy
 import sh.sysl.parsing.Span
 
 // Expressions (C99 §6.5) and integer constant expressions (§6.6), at the target's widths (16-bit `int`
@@ -97,8 +98,10 @@ float_value_builtin(name: string) -> Option[(FloatKind, real)]
         "__builtin_huge_vall" -> Some((LDouble, inf))
         "__builtin_inf" -> Some((Double, inf))
         "__builtin_inff" -> Some((Float, inf))
+        "__builtin_infl" -> Some((LDouble, inf))
         "__builtin_nan" -> Some((Double, nan))
         "__builtin_nanf" -> Some((Float, nan))
+        "__builtin_nanl" -> Some((LDouble, nan))
         _ -> None
 
 // Whether `name` is one of clang's floating-point classification builtins, or one of its quiet
@@ -353,6 +356,7 @@ impl Checker
             val t = self.initializer(ty, init, is_static)
 
             EInfo(t, lvalue = true, stat = is_static)
+        StmtExpr(_) -> self.stmt_expr(e)
         Bad -> bad()
 
     // A generic selection (C11 §6.5.1.1). The controlling expression is checked but never evaluated,
@@ -461,7 +465,12 @@ impl Checker
     end selected
 
     // The type a type name names.
-    type_name(*self, tn: TypeName) -> CType = self.declarator(tn.decl, self.specs_type(tn.specs, false), false).ty
+    // Its attributes, which declare nothing, change nothing (D766).
+    type_name(*self, tn: TypeName) -> CType
+        self.loose_attributes(tn.specs.attrs)
+        self.loose_attributes(decl_attrs(tn.decl))
+        self.declarator(tn.decl, self.specs_type(tn.specs, false), false).ty
+    end type_name
 
     // The same for the type name of `e`, a cast, a `sizeof` or a compound literal: a variably modified
     // one is recorded with the sizes it reads (`type_names`), which are evaluated where `e` is.
@@ -503,7 +512,7 @@ impl Checker
             // its address is the running thread's copy's.
             Object -> EInfo(s.ty, lvalue = true, stat = s.is_static && !s.is_thread, sym = Some(i))
             Function -> EInfo(s.ty, stat = true, sym = Some(i))
-            EnumConst -> int_value(t_int(), s.value)
+            EnumConst -> int_value(s.ty, s.value)
             Typedef ->
                 self.err(at, s"'${name}' is a type, not a value")
                 bad()
@@ -720,6 +729,12 @@ impl Checker
                     self.err(at, s"'-' between pointers to the incomplete type '${self.show(pa)}'")
                     return bad()
 
+                // A difference counts elements, so it divides by their size: GNU's empty struct and a
+                // header's zero-length array have none (D813), and GCC refuses the same.
+                if self.tables.size_of(pa) == Some(u64(0)) then
+                    self.err(at, s"'-' between pointers to '${self.show(pa)}', whose size is 0: there is no count of elements between them")
+                    return bad()
+
                 return einfo(t_int_of(self.tables.target.ptrdiff_type))
 
         if op == "<" || op == ">" || op == "<=" || op == ">=" || op == "==" || op == "!=" then
@@ -861,37 +876,67 @@ impl Checker
     // Whether the value `v` may be assigned to an object of type `to` (§6.5.16.1p1); reports why
     // not, naming the context as `what`.
     assignable(*self, to: CType, v: EInfo, what: string, at: Span) -> bool
+        val problem = self.assign_problem(to, v, what)
+
+        if problem == "" then return true
+
+        self.err(at, problem)
+        false
+    end assignable
+
+    // Why the value `v` may not be assigned to an object of type `to` (§6.5.16.1p1), naming the
+    // context as `what`; `""` when it may.
+    assign_problem(self, to: CType, v: EInfo, what: string) -> string
         val t = unqual(to)
 
-        if is_error(t) || is_error(v.ty) then return true
+        if is_error(t) || is_error(v.ty) then return ""
 
-        if is_arithmetic(t) && is_arithmetic(v.ty) then return true
+        if is_arithmetic(t) && is_arithmetic(v.ty) then return ""
 
-        if t.kind is TInt(Bool) && is_ptr(v.ty) then return true
+        if t.kind is TInt(Bool) && is_ptr(v.ty) then return ""
 
-        if is_record(t) && self.tables.compatible_unqual(t, v.ty) then return true
+        if is_record(t) && self.tables.compatible_unqual(t, v.ty) then return ""
 
         if is_ptr(t) then
-            if v.is_null then return true
+            if v.is_null then return ""
 
             if is_ptr(v.ty) then
                 val lp = pointee(t)
                 val rp = pointee(v.ty)
                 val fits = self.tables.compatible_unqual(lp, rp) || (is_void(lp) && !is_func(rp)) || (is_void(rp) && !is_func(lp))
 
-                if !fits then
-                    self.err(at, s"incompatible pointer types in ${what}: '${self.show(to)}' from '${self.show(v.ty)}'")
-                    return false
+                if !fits then return s"incompatible pointer types in ${what}: '${self.show(to)}' from '${self.show(v.ty)}'"
 
-                if !quals_within(rp.q, lp.q) then
-                    self.err(at, s"${what} of '${self.show(to)}' from '${self.show(v.ty)}' discards qualifiers")
-                    return false
+                if !quals_within(rp.q, lp.q) then return s"${what} of '${self.show(to)}' from '${self.show(v.ty)}' discards qualifiers"
 
-                return true
+                return ""
 
-        self.err(at, s"incompatible types in ${what}: '${self.show(to)}' from '${self.show(v.ty)}'")
-        false
-    end assignable
+        s"incompatible types in ${what}: '${self.show(to)}' from '${self.show(v.ty)}'"
+    end assign_problem
+
+    // Argument `v`, written as `arg`, for a parameter of type `to` in a call with a prototype: as by
+    // assignment (§6.5.2.2p7), or, for a transparent union (D814) the argument's type is not, to the
+    // first member it may be assigned to — a pointer member takes a null pointer constant or a `void *`
+    // first — which `transparent` records for the lowering, as clang chooses it.
+    private argument(*self, to: CType, v: EInfo, arg: Expr, what: string)
+        if self.tables.transparent_first(to).is_none() || is_error(v.ty) || self.tables.compatible_unqual(unqual(to), v.ty) then
+            val _ = self.assignable(to, v, what, arg.span)
+            return
+
+        val members = to.kind match
+            TRecord(id) -> self.tables.records[id].members
+            _ -> return
+        val null_or_void = v.is_null || (is_ptr(v.ty) && is_void(pointee(v.ty)))
+
+        for k in 0..<members.len()
+            val m = members[k].ty
+
+            if (is_ptr(m) && null_or_void) || self.assign_problem(m, v, what) == "" then
+                self.transparent.put(arg.kind, k)
+                return
+
+        self.err(arg.span, s"incompatible type in ${what}: '${self.show(v.ty)}' is neither the transparent union '${self.show(to)}' nor assignable to any of its members")
+    end argument
 
     // `test ? yes : no`, the operands' values checked and converted.
     private conditional(*self, test: Expr, c: EInfo, y: EInfo, n: EInfo, at: Span) -> EInfo
@@ -1328,17 +1373,79 @@ impl Checker
             self.err(at, s"too ${if args.len() < wanted then "few" else "many"} arguments to function call, expected ${wanted}, have ${args.len()}")
             return bad()
 
+        // The string is the NaN's payload as a C integer, which the quiet NaN's significand takes below
+        // its quiet bit: the SDK's `NAN` is `__builtin_nanf("0x7fc00000")`, whose payload there is 0
+        // (D765). Only the canonical quiet NaN, whose payload is 0, is made.
         if nan
-            val empty = args[0].kind match
-                StrLit(bytes, _) -> bytes.is_empty()
+            val canonical = args[0].kind match
+                StrLit(bytes, _) ->
+                    if bytes.is_empty() then true
+                    else parse_int(from_utf8_lossy(bytes.view())) match
+                        Ok(n) ->
+                            val bits: u64 = if self.tables.target.single(k) then 22 else 51
+
+                            n.value & ((u64(1) << bits) - 1) == 0
+                        Err(_) -> false
                 _ -> false
 
-            if !empty
-                self.err(args[0].span, s"'${name}' takes the empty string here: cmit makes only the canonical quiet NaN")
+            if !canonical
+                self.err(args[0].span, s"'${name}' takes the empty string or a payload of 0 here: cmit makes only the canonical quiet NaN")
                 return bad()
 
         float_value(t_float_of(k), v)
     end value_builtin
+
+    // A call of the plain builtin `name`, which takes `arity` arguments (D765): each converted to its
+    // parameter's type (`plain_types`), and the value folded where the argument is a constant.
+    // `__builtin_constant_p` is 1 when its argument is an integer or floating constant or a string
+    // literal and 0 otherwise, an integer constant expression either way.
+    private plain_call(*self, name: string, arity: usize, args: Buf[Expr], at: Span) -> EInfo
+        if args.len() != arity then
+            for i in 0..<args.len() do self.expr(args[i])
+
+            self.err(at, s"'${name}' takes ${counted_args(arity)}, not ${args.len()}")
+            return bad()
+
+        if name == "__builtin_trap" || name == "__builtin_unreachable" then return einfo(t_void())
+
+        if name == "__builtin_constant_p" then
+            val v = self.expr(args[0])
+            // A string literal is a constant too, as GCC and clang answer (D840): `<os/log.h>` asserts
+            // its format is one.
+            val lit = args[0].kind is StrLit(_, _)
+
+            return int_value(t_int(), if v.value.is_some() || v.fval.is_some() || lit then 1 else 0)
+
+        val (param, ret) = plain_types(name)
+        var vs: Buf[EInfo] = buf()
+
+        for i in 0..<args.len()
+            val v = self.rvalue(args[i])
+
+            if is_error(v.ty) then return bad()
+
+            if !is_arithmetic(v.ty) then
+                self.err(args[i].span, s"argument ${i + 1} of '${name}' must be a number, not '${self.show(v.ty)}'")
+                return bad()
+
+            vs.push(v)
+
+        if is_floating(ret) then
+            return vs[0].fval match
+                Some(x) -> float_value(ret, if x < 0.0 then -x elif x == 0.0 then 0.0 else x)
+                None -> einfo(ret)
+
+        val k = self.tables.int_kind(ret)
+        val bytes = self.tables.target.size(k)
+
+        vs[0].value match
+            Some(x) ->
+                val wrapped = u64.wrap(self.tables.target.wrap(k, x))
+                val folded = if name == "__builtin_expect" then wrapped else byte_swapped(wrapped, bytes)
+
+                int_value(ret, self.tables.target.wrap(k, i64.wrap(folded)))
+            None -> einfo(ret)
+    end plain_call
 
     private call(*self, callee: Expr, args: Buf[Expr], at: Span) -> EInfo
         callee.kind match
@@ -1365,6 +1472,12 @@ impl Checker
                 atomic_form(n) match
                     Some(form) -> return self.atomic_builtin(n, form, args, at)
                     None -> ()
+
+                plain_builtin(n) match
+                    Some(arity) -> return self.plain_call(n, arity, args, at)
+                    None -> ()
+
+                if is_os_log_builtin(n) then return self.os_log_call(n, args, at)
             _ -> ()
 
         val f = self.rvalue(callee)
@@ -1390,7 +1503,7 @@ impl Checker
                         return einfo(unqual(ret))
 
                     for i in 0..<params.len()
-                        self.assignable(params[i], vs[i], s"argument ${i + 1} of ${who}", args[i].span)
+                        self.argument(params[i], vs[i], args[i], s"argument ${i + 1} of ${who}")
                 else
                     // A function an old-style definition gives: each argument converted to its
                     // parameter's promotion as by assignment, any past them promoted (clang's reading
@@ -1511,6 +1624,13 @@ impl Checker
                 // surround. clang's words.
                 if is_atomic(ty) then
                     self.err(init.span, s"illegal initializer type '${self.show(ty)}'")
+                    return ty
+
+                // `{}`, which C17 has not: GNU's empty struct or union takes it, its only initializer
+                // (D812); anything else needs an item.
+                if items.is_empty() then
+                    if !self.tables.is_empty_record(ty) then self.err(init.span, "an initializer list needs at least one item")
+
                     return ty
 
                 if self.char_array_name(ty).is_some() && items.len() == 1 && items[0].designators.is_empty() then
@@ -1714,6 +1834,13 @@ impl Checker
                         if is_static && !is_error(v.ty) then
                             self.err(e.span, "the initializer of an object with static storage must be a constant")
 
+                        *i += 1
+                        return
+
+                    // An empty struct or union holds nothing an item could go to: the item is not
+                    // passed on to the next member, as clang refuses it too (D812).
+                    if self.tables.is_empty_record(ty) then
+                        self.err(e.span, s"an initializer for '${self.show(ty)}', which has no members, needs braces of its own: '{}'")
                         *i += 1
                         return
 

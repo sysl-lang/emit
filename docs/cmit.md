@@ -28,6 +28,7 @@ arm64` (D37, D185). **Decided (Claude, 2026-12-11, D186–D190).**
 | `--emit-ir` | each C input's EMIT IR |
 | `-o <file>` | the output's name; `-S`, `-E` and `--emit-ir` print to standard output without it |
 | `-I <dir>` | search `<dir>` for `#include`, in order, before cmit's own headers |
+| `--sysroot <dir>` | the C library's headers and libraries are under `<dir>`; else `$SDKROOT`, else the SDK `xcrun` names (D778) |
 | `-D <name>[=<value>]`, `-U <name>` | define (to 1 when no value is given) or undefine, in order |
 | `-L <dir>`, `-l <name>` | passed to the linker in place |
 | `--target <name>` | `aarch64-darwin`, the one target (`--version` lists them) |
@@ -45,24 +46,77 @@ code>:` followed by its lines, and exits 1 like a compile error (D194).
 
 ### Headers
 
-`#include <stdio.h>` reads **cmit's own headers**, compiled into the binary and found under the
-directory `<cmit>` after every `-I` (D187): `stddef.h`, `stdbool.h`, `stdint.h`, `limits.h`, `stdio.h`
-(with the `v…printf` family), `stdlib.h` (with `atof` and the `strto` functions of the floating types),
-`string.h`, `stdarg.h` (Darwin's `va_list`, a `char *`, and the four macros over cmit's
-`__builtin_va_*`, D220), `float.h` and `math.h` (§ Floating point), `complex.h` and `tgmath.h`
-(§ Complex numbers), `stdatomic.h` (§ Atomics), `fenv.h` (§ Floating point), `time.h` and
-`threads.h`, written for libSystem on arm64; the tests link every function they declare.
-The SDK's own headers are not read: they need clang's extensions (`__attribute__`, `__asm` labels,
-nullability, `__has_include`) and its predefined architecture macros. Not there yet: `ctype.h`,
-`errno.h`, `assert.h`, `signal.h`, `setjmp.h`, `locale.h`, `wchar.h`, `iso646.h`.
+**A hosted program reads the platform's own headers, as clang does** (D760, superseding D187):
+`#include <stdio.h>` on Darwin is the macOS SDK's `usr/include/stdio.h`, with its assembler labels,
+so each call names the symbol libSystem exports for its declaration (`realpath` is
+`realpath$DARWIN_EXTSN`). The search is every `-I`, then **`<cmit>`**, cmit's own headers compiled
+into the binary, then the sysroot's `usr/include`. **The sysroot** is `--sysroot <dir>`, else
+`$SDKROOT`, else what `xcrun --sdk macosx --show-sdk-path` answers, as clang's driver finds it; one
+that is not a directory or has no `usr/include` is refused naming where it came from, and none at all
+is `no macOS SDK was found: give --sysroot, set SDKROOT, or install the Command Line Tools
+(xcode-select --install)`. Both linkers link against it (D778). **Decided (Claude, 2026-12-16,
+D760–D789).**
 
-`time.h` is C17 §7.27 with the SDK's layouts (`struct tm` carries Darwin's `tm_gmtoff` and `tm_zone`),
-`CLOCKS_PER_SEC` 1000000 and `TIME_UTC` 1. **`threads.h` (§7.26) is cmit's own, as libSystem has
-none**: each type is its pthread counterpart's layout (`thrd_t` a `pthread_t`, `mtx_t` a
-`pthread_mutex_t`, `cnd_t`, `once_flag`, `tss_t` likewise), so a clang unit using `<pthread.h>` shares
-cmit's mutexes, condition variables, threads, once flags and keys, and every function is `static
-inline` over libSystem's pthreads, declared inside the body that calls it so no POSIX name reaches the
-file scope (D640, D641). Errors map to §7.26's answers per function (D642); `mtx_timedlock`, which
+**`<cmit>` keeps what a compiler supplies** (D776): the freestanding `stddef.h`, `stdarg.h`
+(Darwin's `va_list`, a `char *`, over cmit's `__builtin_va_*`, D220), `float.h`, `stdbool.h`,
+`stdalign.h`, `stdnoreturn.h`, `iso646.h` and `stdatomic.h` (§ Atomics); `limits.h` and `stdint.h`,
+which in a hosted unit read the SDK's first through `#include_next`, as clang's do; `math.h`, the
+SDK's with the classification macros as cmit's builtins over it (D777); `complex.h`, `tgmath.h`
+(§ Complex numbers) and `fenv.h` (§ Floating point), whole, since they lower to the IR's own
+operations where the SDK's call libSystem; and what Darwin lacks, `threads.h` (D780) and `uchar.h`
+(D779). Every other header — `stdio.h`, `stdlib.h`, `string.h`, `time.h`, `errno.h`, `assert.h`,
+`ctype.h`, `setjmp.h`, `signal.h`, `locale.h`, `wchar.h`, `unistd.h`, `pthread.h`, `sys/*.h`,
+`mach/*.h`, … — is the SDK's. The driver's tests preprocess, compile, link and run every C17 header
+and the common POSIX ones, link every function the SDK's `stdio.h`, `stdlib.h` and `string.h`
+declare, and hold a program using the platform's libc to what clang's build of it prints.
+
+**The dialect the SDK is written in**, as cmit reads it — every question a header asks is answered
+with what cmit does, not what clang does (D760):
+
+| construct | what cmit does |
+|---|---|
+| predefined macros | `__APPLE__`, `__MACH__`, `__aarch64__`, `__arm64__`, `__LP64__`, `__GNUC__` 4.2.1, `__APPLE_CC__` 6000, the deployment target 11.0; never `__clang__`, `__BLOCKS__` or `__STRICT_ANSI__` (D761, D762, D784) |
+| `__has_feature`, `__has_extension`, `__has_attribute`, `__has_builtin`, `__has_c_attribute` | answered truthfully, in `#if` and anywhere else (D764) |
+| `#warning`, `defined` made by a macro, `#include_next`, `__has_include`, `#import` | as GCC and clang (D763, D789) |
+| `_Pragma(macro(…))` | the operand expanded first (D788); `#pragma clang …` dropped |
+| `, ## __VA_ARGS__` | GNU's: the comma goes with empty arguments (D786) |
+| `__attribute__((…))` | read wherever GNU C puts it; `aligned`, `packed`, `noreturn`, `gnu_inline`, `section`, `internal_linkage` honoured, the rest ignored or refused, each with its reason (D766–D768, D773, D785) |
+| `#pragma pack` | as clang (D768) |
+| `__asm("_name")` after a declarator | the symbol's name (D770); other assembly refused except the compiler barrier, a signal fence |
+| `_Nonnull` and the other nullability qualifiers, `__nullable` | change nothing (D771) |
+| `__inline`, `__restrict`, `__signed`, `__const`, `__volatile`, `__alignof`, `__thread`, `__typeof__`, `__extension__` | the keywords they spell (D769) |
+| `__builtin_va_list`, `__int128_t`, `__uint128_t`, `_Float16` | `char *`; 16-byte storage with no arithmetic; an incomplete type (D772, D774, D775) |
+| `__builtin_expect`, `__builtin_constant_p`, `__builtin_bswap*`, `__builtin_fabs*`, `__builtin_trap`, `__builtin_unreachable` | the IR's operations (D765) |
+| `__builtin_os_log_format`, `__builtin_os_log_format_buffer_size` | clang's buffer, byte for byte; the size an integer constant expression; a format clang would warn of refused (D816) |
+| `transparent_union` | a parameter takes any member's type and every argument is passed as the first member, as clang passes it; the members checked as GCC checks them (D814, D815) |
+| in a header only: a repeated typedef under C99, an empty declaration, an enumerator past `int`, a zero-length array, an enum with a fixed underlying type, an empty struct or union | accepted as clang accepts them in a system header; refused in the unit's own file (D782, D783, D787, D810, D812). A fixed enum is C23's, a `bool` one converting as `bool` does, unlike clang (D811); an empty record has size 0 and is not passed on Darwin arm64 (D813) |
+| blocks (`^`) | not read: `__BLOCKS__` is never defined and a `^` declarator is refused (D817) |
+| `({ … })`, GNU's statement expression | in any file, inside a function: its value the last expression statement's, lvalue-converted; `break`, `continue`, `goto` and `return` leave it; nothing jumps into it; never a constant expression (D830–D832) |
+| `__label__` | refused: a label's scope is its function (D839) |
+| `__COUNTER__` | 0, then one more at each expansion in the unit (D833) |
+| `section("segment,section[,type]")` | an object of static storage duration placed there, the type `regular` or `cstring_literals`; on a function, a local, or in a section EMIT fills itself, refused (D834) |
+| `internal_linkage` | `static`, on the first declaration (D835) |
+| `__asm("label")` on a static local | read and ignored: the symbol is the object's own (D836) |
+| `stack_protector_ignore`, `uninitialized` | ignored: cmit makes neither the guard nor the filling they turn off (D837) |
+
+Not read, and why: blocks — `os/activity.h` names `os_block_t`, which `os/base.h` declares only
+under `__BLOCKS__`, and `AppleEXR.h` declares a block type unasked; clang `-fno-blocks` refuses both
+at the same places (D817). Headers of frameworks (`xcselect.h` reads `CoreFoundation/`). `notify.h`
+needs `bool` from `<dispatch/dispatch.h>`, which it includes only under `__BLOCKS__`; clang
+`-fno-blocks` stops there too. The `os_log()` and `os_signpost_*()` macros of `os/log.h` and
+`os/signpost.h` compile and run: each is a statement expression holding a `static const char` format
+in `__TEXT,__oslogstring,cstring_literals` under a `__COUNTER__`-made label, and passes
+`&__dso_handle`, which EMIT's linker defines as the executable's header (D838).
+
+**Decided (Claude, 2026-12-16, D810–D817, D830–D839):** fixed enums and empty records are read in a
+header, transparent unions, the os_log builtins, statement expressions and named sections anywhere,
+blocks nowhere; each entry in `decisions.md` says where EMIT differs from clang and why.
+
+`time.h` is the SDK's. **`threads.h` (§7.26) is cmit's own, as libSystem has none**: each type is
+its pthread counterpart (`thrd_t` a `pthread_t`, `mtx_t` a `pthread_mutex_t`, `cnd_t`, `once_flag`,
+`tss_t` likewise), so a unit using `<pthread.h>` shares cmit's mutexes, condition variables,
+threads, once flags and keys, and every function is `static inline` over libSystem's pthreads,
+declared by the SDK's `<pthread.h>`, which the header includes (D640, D780). Errors map to §7.26's answers per function (D642); `mtx_timedlock`, which
 Darwin's pthreads lack, tries and naps until the deadline (D643); results travel through a trampoline
 as the thread's `void *` (D644); `thrd_exit` in the first thread lets the others finish (D645). The
 reference interpreter refuses the first pthread call by name (D646), so threaded programs are tested

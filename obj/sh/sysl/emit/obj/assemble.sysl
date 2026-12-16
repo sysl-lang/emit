@@ -3,7 +3,7 @@ module sh.sysl.emit.obj
 import sysl.buf.{Buf, buf, buf_filled}
 import sysl.math.max
 import sysl.slices.align_up
-import sh.sysl.emit.ir.{Module, Sym, SymGlobal, SymFunc, Const, CInt, CFloat, CNull, CPoison, CAddr, PvBytes, PvConst,
+import sh.sysl.emit.ir.{Module, Global, Sym, SymGlobal, SymFunc, Const, CInt, CFloat, CNull, CPoison, CAddr, PvBytes, PvConst,
                         Linkage, LkInternal, LkExport, LkWeak, LkCommon}
 
 // A module's object (D179, D184): the code a target encoded, its functions' places and its references,
@@ -84,7 +84,8 @@ private is_cstring(b: Buf[u8]) -> bool
 // pointers, and its section: strings for an internal constant C string at alignment 1, read-only for any
 // other constant, read-only-but-relocated for a constant holding a pointer, zero for a writable one with
 // only zeros, and writable data for the rest. A writable global with no value and no pieces is zero
-// without its bytes being made.
+// without its bytes being made. A global its module places in a named section (D834) has its bytes
+// written whatever they are, of the kind the section's type says (`named_kind`).
 global_data(m: &Module, k: usize) -> GlobalData
     val g = m.globals[k]
     val size = max(g.layout match
@@ -94,7 +95,7 @@ global_data(m: &Module, k: usize) -> GlobalData
         Some(ps) -> ps.len() == 0
         None -> true
 
-    if !g.constant && g.init.is_none() && no_pieces then return GlobalData(buf(), buf(), if g.thread_local then SkTZero else SkZero, size)
+    if g.section == "" && !g.constant && g.init.is_none() && no_pieces then return GlobalData(buf(), buf(), if g.thread_local then SkTZero else SkZero, size)
 
     var d = GlobalData(buf_filled(usize(size), 0), buf(), SkData, size)
 
@@ -112,7 +113,9 @@ global_data(m: &Module, k: usize) -> GlobalData
                     PvConst(c) -> put_const(m, d, p.offset, m.const_at(c))
         None -> ()
 
-    d.kind = if g.thread_local then tls_kind(d) else data_kind(g.constant, g.linkage == LkInternal && g.align <= 1, d)
+    d.kind = if g.section != "" then named_kind(g.section)
+        elif g.thread_local then tls_kind(d)
+        else data_kind(g.constant, g.linkage == LkInternal && g.align <= 1, d)
 
     if sec_is_zero(d.kind) then d.bytes.clear()
 
@@ -150,11 +153,37 @@ assemble(m: &Module, code: Code, pointer: RelocType) -> Result[Object, string]
         var used = kind == SkText
 
         for k in 0..<m.globals.len()
-            if !m.globals[k].is_extern() && m.globals[k].linkage != LkCommon && datas[k].kind == kind then used = true
+            if placed(m.globals[k]) && m.globals[k].section == "" && datas[k].kind == kind then used = true
 
         sec.push(if used then u32(o.sections.len()) else 99)
 
         if used then o.sections.push(new_section(kind, if kind == SkText then code.align else 1))
+
+    // Each named section (D834) after the kinds' own, in the order of the first global it holds. A
+    // strings section holds only strings, which the linker may split at each NUL and merge.
+    for k in 0..<m.globals.len()
+        val g = m.globals[k]
+
+        if !placed(g) || g.section == "" then continue
+
+        val n = section_name(g.section) match
+            Err(why) -> return Err(s"@${g.name}: ${why}")
+            Ok(n) -> n
+        val name = canonical_section(g.section)
+
+        if datas[k].kind == SkCString && !is_cstring(datas[k].bytes)
+            return Err(s"@${g.name}: section ${g.section} holds strings, each ending at its one NUL, and its bytes are not one")
+
+        // One segment and section is one section, of one type, whichever global names it first.
+        for x in o.sections
+            if x.name != "" && x.name != name && canonical_title(x.name) == n.seg + "," + n.sect
+                return Err(s"@${g.name}: section ${n.seg},${n.sect} is of type ${n.stype} here and of type ${section_type(x.name)} for a global before")
+
+        if !o.sections.any((x) -> x.name == name)
+            var x = new_section(datas[k].kind, 1)
+
+            x.name = name
+            o.sections.push(x)
 
     val text = usize(sec[0])
     var tx = o.sections[text]
@@ -193,7 +222,7 @@ assemble(m: &Module, code: Code, pointer: RelocType) -> Result[Object, string]
             define(o, Symbol(g.name, DfCommon(d.size, al), BdGlobal))?
             continue
 
-        val s = usize(sec[kind_index(d.kind)])
+        val s = home_of(o, sec, g.section, d.kind)
         var x = o.sections[s]
         val at = align_up(x.size, al)
 
@@ -216,7 +245,7 @@ assemble(m: &Module, code: Code, pointer: RelocType) -> Result[Object, string]
 
         if g.is_extern() || g.linkage == LkCommon then continue
 
-        val s = usize(sec[kind_index(datas[k].kind)])
+        val s = home_of(o, sec, g.section, datas[k].kind)
 
         for p in datas[k].ptrs
             o.sections[s].relocs.push(Reloc(place[k] + p.at, symbol_for(m, o, RtSym(p.to)), pointer, p.addend))
@@ -225,6 +254,14 @@ assemble(m: &Module, code: Code, pointer: RelocType) -> Result[Object, string]
 end assemble
 
 private kind_index(k: SecKind) -> usize = KINDS[..].position((x) -> x == k).unwrap_or(0)
+
+// Whether global `g` is placed in a section of this object: defined here, and not a common block.
+private placed(g: Global) -> bool = !g.is_extern() && g.linkage != LkCommon
+
+// The index of the section a global of kind `kind` named into section `name` goes in: the named one, or
+// its kind's (`sec`).
+private home_of(o: Object, sec: Buf[u32], name: string, kind: SecKind) -> usize =
+    if name != "" then o.sections.position((x) -> x.name == canonical_section(name)).unwrap() else usize(sec[kind_index(kind)])
 
 private pad_to_size(b: Buf[u8], n: u64)
     while u64(b.len()) < n
