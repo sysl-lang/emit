@@ -7542,6 +7542,158 @@ aliases and subset-priority pairs (D154's exceptions) arrive with the decoder in
 the data that names them.
 **Why:** an exception with nothing to declare it is an unchecked hole.
 
+## D870. `-O1` inlines in the module phase, from optimised copies, callees first
+*2026-12-16 · `optimizer.md` § (e) · Decided (Claude, 2026-12-16, D870)*
+
+**Decision:** `module_phase` runs `inline_calls` above `-O0`, after the constant globals and before
+the last removal. The call graph's strongly connected components (Tarjan's, over direct calls, a
+`tail call` included) are walked callees first. A function first receives the bodies chosen for its
+own calls; then, when a function outside its component calls it and it may be inlined at all, the
+`-O1` function pipeline runs over a copy of it, and that copy is what its callers receive and what its
+cost is read from. The function itself is left as it was for the back end's pipeline, which runs once
+over every function, so a caller that received a body is promoted and optimised again with it (D266's
+last point), and a program no call of which is inlined compiles exactly as before. The copies' passes
+run under the module phase's own manager, verified and audited as any session is; a refused audit
+stops the phase and the driver reports it.
+**Alternatives:** *optimise every function in the module phase and hand the back end optimised
+functions* — the back end runs its pipeline anyway, so each function would be optimised twice, and
+`optimise`'s contract (D670) would change for every front end. *LLVM's CGSCC interleaving* — a pass
+manager running function passes inside the call-graph walk, with the invalidation rules D267 exists to
+avoid. *Inline the unoptimised body and let the caller's pipeline clean it* — the size judged would be
+an estimate again, which is what D266 rejects.
+**Why:** the inlined body is the optimised one and its size is measured, not estimated; only the
+functions some outside caller calls pay for a copy, and nothing else moves.
+
+## D871. `inline.always` and `inline.never` in the IR
+*2026-12-16 · `ir.md` § Functions, globals and attributes · Decided (Claude, 2026-12-16, D871)*
+
+**Decision:** both are function attributes written after `used`. A `decl` is refused either (`a
+\`decl\` has no body to inline, so it is not \`inline.always\``), and one function is refused both.
+`inline.always` passes the cost test and nothing else: a recursive edge, a variadic callee, a callee
+with a `tail call` and a `tail call` site are still never inlined (D875), and `-O0` inlines nothing.
+**Alternatives:** *an error when `inline.always` cannot be honoured* (GCC's) — a header's
+`always_inline` helper that recurses would break a build for a hint; clang too drops it silently.
+**Why:** the front end's request is a request about cost, not about meaning.
+
+## D872. A body's cost is its extraction cost on the target
+*2026-12-16 · `optimizer.md` § (e) · Decided (Claude, 2026-12-16, D872)*
+
+**Decision:** the cost of the optimised copy is the sum over its reachable operations of what
+extraction charges for them (`Costs`): one each (a `break`, a `continue` and an `if` are a branch);
+nothing for `ret` (the call's cost counts it), `yield`, `block`, `loop`, `assume`; and, where the target folds an address into its loads and stores
+(`Costs.indexed`), nothing for an `addr` or `ptr.add` all of whose uses are a load's or a store's
+address.
+**Alternatives:** *LLVM's `InlineCost`* — an estimate of the body after simplification by a second,
+smaller simplifier, with bonuses and a threshold of 225 tuned against benchmarks; it drifts from what
+the optimiser does. *Bytes of machine code* — exact, but needs the back end per candidate.
+**Why:** one cost model for selection and inlining, read off a body the optimiser has already
+simplified; the same number that decides how an operation is selected decides whether it is worth a
+call.
+
+## D873. A call's cost: the call, a move per value, a word's load and store per struct word
+*2026-12-16 · `optimizer.md` § (e) · Decided (Claude, 2026-12-16, D873)*
+
+**Decision:** `Costs` gains `call` (2: the branch and the return), `move` (1) and `reg_struct`
+(16 bytes). A call costs `call`, a `move` for each scalar argument and result, and for a struct by
+value (`byval` or `sret`) of at most `reg_struct` bytes a load and a store for each 8-byte word —
+what passing it in registers takes — or one `move` of its address when larger, plus for a larger
+`byval` the copy as words. A callee is inlined when its body costs no more than its call. The target
+supplies the numbers with its `Costs`; the driver passes AArch64's `address_costs`.
+**Alternatives:** *a fixed threshold* (LLVM's 225, GCC's `max-inline-insns-auto`) — a number with
+no unit that no other part of the compiler shares; it inlines bodies twenty times the size of the call
+on a benchmark's say-so. *Call cost from the ABI lowering itself* — exact, but the IR's inliner would
+need the back end's frame code.
+**Why:** at `-O1` inlining must never grow code, and with this rule it cannot by the model's own
+count: the body replaces a sequence at least as large. Growth for speed is `-O2`'s trials.
+
+## D874. How a body is spliced
+*2026-12-16 · `optimizer.md` § (e) · Decided (Claude, 2026-12-16, D874)*
+
+**Decision:** the call's arguments are the body's parameters. A `byval` parameter is a fresh slot of
+the caller's, holding a `copy` of the argument's struct; an `sret` parameter is the call's
+destination. The callee's slots are appended to the caller's. A body of one reachable block ending in
+its one `ret` is written in the caller's block where the call was, the `ret`'s values standing for the
+call's results. Any other body is the region of a `block` labelled with the callee's name, each `ret`
+a `break` out of it; its results are the call's. Blocks the callee's entry does not reach are not
+copied. A body with an `alloca` is bracketed by `stack.save` and `stack.restore`, so inlining into a
+loop does not grow the stack each time round. A body that never returns (no reachable `ret`) leaves
+the rest of the caller's block `unreachable`.
+**Alternatives:** *always a `block`* — correct, but the e-graph does not see through a region's
+results, so `add 10, 1` then `add %r, 2` across one stayed unfolded; a single-block body is the common
+case. *Plain blocks and branches* (LLVM's) — loses the structured form every later pass relies on.
+**Why:** the structured IR has a form for "a body that returns from several places" already; the
+straight splice gives the optimiser the whole expression where nothing needs a region.
+
+## D875. What is never inlined
+*2026-12-16 · `optimizer.md` § (e) · Decided (Claude, 2026-12-16, D875)*
+
+**Decision:** an edge inside a component (direct or mutual recursion; its first entry may still be
+inlined into a caller outside it); a callee that is `inline.never`, a `decl`, or variadic; a callee
+holding a `tail call`; a `tail call` site.
+**Alternatives:** *inline a variadic callee* — `va_start` reads the callee's own frame, which the
+caller's has no layout for. *Turn the callee's tail call into a call* — the guarantee a `tail call`
+makes (constant stack) would be broken by the caller it is inlined into. *Inline one level of
+recursion* — `-O2`'s trials may.
+**Why:** each is a case where the body cannot keep its meaning in the caller's frame, or where
+inlining could not end.
+
+## D876. An exported or address-taken function is inlined and kept
+*2026-12-16 · `optimizer.md` § (e) · Decided (Claude, 2026-12-16, D876)*
+
+**Decision:** the inliner takes no account of whether a callee can be reached otherwise; the
+module phase's removal, run after it, deletes an internal function no reference reaches any more
+(a `static inline` helper every call of which was inlined) and keeps the rest.
+**Why:** one mechanism decides what stays (D672); the inliner deciding it too could only disagree.
+
+## D877. Inlined scopes in the IR
+*2026-12-16 · `ir.md` § Source locations · Decided (Claude, 2026-12-16, D877)*
+
+**Decision:** a function declares its inlined scopes in its body, after the slots: `inlined 2 = @c
+#"b.h":7:12 in 1`. A location's scope is a field of the interned location, printed `#7:17 in 1`.
+Scopes are numbered from 1 in order and a scope's call is in an earlier one or none; the parser and
+verifier refuse the rest. Inlining a body pushes a scope for the call, then the callee's own scopes
+renumbered after it, and remaps each location of the body into its scope. Every pass that rebuilds a
+function carries the scopes with its locations (`Func.inherit`). The interpreter reports a trap in the
+innermost inlined function, so its message is the same before and after (D191).
+**Alternatives:** *the header* (the spec's first word) — unreadable at twenty scopes, and the scopes
+are body content. *A separate table per location* (LLVM's `DILocation` `inlinedAt` chain of metadata
+nodes) — the same chain, as a node per location; here it is one number per location and one line per
+call site.
+**Why:** DWARF's inlined subroutines and a profiler's attribution need the chain; the text shows it
+and a test can check it.
+
+## D878. cmit: `always_inline` and `noinline`
+*2026-12-16 · `cmit.md` § Headers · Decided (Claude, 2026-12-16, D878)*
+
+**Decision:** both are honoured: on any declaration of a function they hold for its definition,
+which lowers with `inline.always` or `inline.never`. Given both, as clang accepts without a word,
+`noinline` wins. Elsewhere each is clang's warning, `'always_inline' attribute only applies to
+functions and statements` (and `'noinline' …`). C's `inline` and `static inline` ask the inliner
+nothing: they are rules about definitions (§6.7.4), and the cost decides as for any function.
+**Alternatives:** *`inline` as a hint* (LLVM's `inlinehint`, a higher threshold) — at `-O1` the
+cost rule already inlines what is no bigger than its call, which is what a `static inline` helper
+usually is; a hint would let `-O1` grow code.
+**Why:** headers use both to say what they mean; ignoring them (D767's old answer) threw that away.
+
+## D879. What inlining leaves as it was
+*2026-12-16 · `optimizer.md` § (e) · Decided (Claude, 2026-12-16, D879)*
+
+**Decision:** no further restriction for: a call inside a loop (inlined there, each call its own
+scope); a thread-local's address (an operation of the body, taken in whatever thread runs it); the
+floating-point environment (each operation carries its own `FpEnv`, D540s, so a strict body stays
+strict in a default caller and the other way round); `noreturn` (D874's `unreachable`). The
+interpreter and the native code agree before and after (D191), checked by every `ran` test at `-O1`.
+**Why:** each is a property of operations, which are copied whole.
+
+## D880. Strongly connected components are EMIT's own
+*2026-12-16 · `optimizer.md` § (e) · Decided (Claude, 2026-12-16, D880)*
+
+**Decision:** an iterative Tarjan over the call edges, in `opt/inline.sysl`, members of a component
+sorted by index, components in reverse topological order (callees first).
+**Alternatives:** *the standard library* — it has no graph algorithms (`sysl/library/sysl/` has no
+SCC, topological sort or graph type), so there was nothing to use; a candidate for it.
+**Why:** iterative, so a deep call chain cannot exhaust the stack.
+
 ## D890. Syntax is a template with typed holes, formats, placed pairs and optional parts
 *2026-12-16 · `backends.md` § Assembly syntax · refines D156*
 
@@ -7691,8 +7843,8 @@ size whatever the table holds — and the compile-time evaluation costs about 1.
 strings (50 000 entries: a 79 s build against 1.2 s with the same table built in `main`). The A64 table
 built at run time costs under 5 ms per thread (a test that builds it and derives 2985 mnemonics runs in
 5 ms), while the same table as a module `val` took the cold build of `a64`'s description tests from 19 s
-to 37 s. `backends.md`'s "fold at sysl compile time" is struck: heap data
-cannot fold, and only the cost would remain.
+to 37 s. `backends.md`'s "fold at sysl compile time" is struck: heap data cannot fold, and only the cost
+would remain.
 **Alternatives:** *A module `val`*: 18 s more of every cold build, for nothing. *Call `describe` on every
 `mword`*: an allocation per question, on the level check's hot path. *A plain module `var`*: shared
 between test threads.
