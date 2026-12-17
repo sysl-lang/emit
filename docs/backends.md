@@ -570,6 +570,14 @@ Per-function features, which are attributes on a function as in clang's `target(
 non-`abi` features, and a mismatch is refused when the function is verified, not at link time. The
 target id parses a feature name once, in the driver, into the enum.
 
+An ABI choice that is one of several alternatives is a **group** (`backend/features.sysl`, **Decided
+(Claude, 2026-12-17, D1410)**): each `FeatureDesc` names its group and whether it is its default, and
+`select_features` keeps exactly one of each, refusing an unknown name and two of one group by name.
+The target's description functions take the selection as a parameter: Bitty8's `int` group (`int16`,
+`int32` for `-mint32`) and `double` group (`double64`, `double32` for `-mdouble=32`) give a `B8Abi`
+that `bitty8_table(abi)` reads, softening `f32` alone under `double32`; the conventions need no
+parameter, since they place values by size.
+
 ## Scheduling and cost
 
 Scheduling data is **optional and absent until measured** (D160, consistent with D35). Without it:

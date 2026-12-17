@@ -11473,3 +11473,25 @@ and loads the result's limbs from the slot after the call. The callee's answer o
 is not read. An IR `sret` destination is an ordinary pointer argument.
 **Why:** the value is the caller's to hold; a slot is the one place that is both addressable and
 already in the frame's accounting.
+
+## D1410. Features are groups of alternatives, selected once, read by the description functions as parameters
+*2026-12-17 · `backends.md` § Features and subtargets · `backend/…/features.sysl`, `b8/…/abi.sysl`, `b8/…/table.sysl`*
+
+**Question:** how are Bitty8's `-mint32` and `-mdouble=32` (D1003) expressed, without a copy of the
+description per combination?
+**Decision:** a target lists `FeatureDesc`s (name, group, `abi`, default); `select_features` picks one of
+each group, the asked one or the default, and refuses an unknown name (`bitty8 has no feature 'fpu'`),
+two of one group (`bitty8: 'int32' and 'int16' are both 'int', and one is in force at a time`) and a
+group with neither. Bitty8's groups are `int` (`int16`, `int32`) and `double` (`double64`, `double32`),
+all `abi`. `bitty8_abi(features)` gives a `B8Abi` that `bitty8_table(abi)` reads: under `double32` the
+table softens `f32` alone and names no `df` routine (b8cc links none); `int32` changes no row and no
+rule, since the conventions place values by their size. `B8Abi.guards()` names the symbols b8cc's
+objects reference (`__b8_abi_int32`, `__b8_abi_double32`) so that a mixed link fails. The four
+combinations are checked end to end: C compiled by cmit under each, classified and legalised
+(`driver/tests_b8_features.sysl`).
+**Alternatives:** D159's per-target `enum Feature` bitset with implications; a description copy per
+ABI (b8cc's multilib); C-level `-m` flags only in cmit.
+**Why:** an ABI choice is "exactly one of", which a bitset with implications cannot state and must
+check separately; groups make the refusal fall out. D159's bitset remains right for additive ISA
+extensions and composes with groups (an extension is a group of one with no default and a "none"
+alternative). Parameters, not copies, keep one description to verify.
