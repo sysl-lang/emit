@@ -8,12 +8,14 @@ import sysl.text.{from_utf8_lossy, str_builder}
 import sh.sysl.parsing.{Report, SourceSet}
 import sh.sysl.emit.ir.{Module, print_module, verify_text}
 import sh.sysl.emit.backend.{Backend, CodegenOptions, ObjFormat, OfSystem, OfEmit}
-import sh.sysl.emit.ld.{find_sdk, link_files}
-import sh.sysl.emit.opt.{OptLevel, O0, O1, O2, optimise_for, module_phase, rule_table, Validation, validation_on, validation_off}
+import sh.sysl.emit.ld.{find_sdk, link_files, link_flat_files, SpDefault}
+import sh.sysl.emit.opt.{OptLevel, O0, O1, O2, optimise_for, module_phase, rule_table, Validation, validation_on, validation_off, Costs}
 import sh.sysl.emit.a64.{A64Darwin, address_costs}
+import sh.sysl.emit.b8.{B8Backend, b8_costs}
 import sysl.env
 import sh.sysl.emit.cmit.{FileReader, MemoryFiles, Target, Kind, Token, LowerOptions, Lowered, darwin_arm64, darwin_headers,
-                          include_dir, preprocess, check_file, lower, Libc, libsystem, find_sysroot, hosted_dirs, HostedReader}
+                          include_dir, preprocess, check_file, lower, Libc, libsystem, find_sysroot, hosted_dirs, HostedReader, bitty8, bitty8_libc,
+                          BITTY8_START}
 
 // `cmit`, the command-line C compiler (D186–D190): C source in, a native executable, an object, or one
 // of the texts the stages between make, out. `bin/cmit.sysl` is this module's `cmit_main` and nothing
@@ -77,12 +79,19 @@ struct Registered
     headers: MemoryFiles
     // The C library a hosted program compiles and links against, its files under the sysroot (D778).
     libc: Libc
+    // The costs the module phase and the optimiser weigh code by (D870, D956).
+    costs: Costs
+    // Whether a link is a flat image EMIT's linker makes, the sysroot's start file first and its libraries
+    // last (D1578), rather than an executable of the platform's.
+    flat: bool = false
 
-// The targets this driver links: an explicit list, the first the default.
+// The targets this driver links: an explicit list, the first the default. Bitty8's C is its ABI's
+// (`bitty8()`), its headers and libraries a Bitty8 sysroot's (D1578).
 registered() -> Buf[Registered]
     var r: Buf[Registered] = buf()
 
-    r.push(Registered(A64Darwin(), darwin_arm64(), darwin_headers(), libsystem()))
+    r.push(Registered(A64Darwin(), darwin_arm64(), darwin_headers(), libsystem(), address_costs()))
+    r.push(Registered(B8Backend(), bitty8(), darwin_headers(), bitty8_libc(), b8_costs(), true))
     r
 end registered
 
@@ -312,20 +321,20 @@ validation_for(o: Options) -> Validation = if o.validate then validation_on() el
 // Module `m` optimised in place at `o`'s level, as `--emit-ir` shows it: at the target's costs, as the
 // back end optimises what it compiles (D956), the verifier reading what each pass made unless
 // `--no-verify` was given, and each rewrite validated when `--validate` was. The refusal, or "".
-optimised_ir(m: &Module, o: Options) -> string
+optimised_ir(m: &Module, o: Options, costs: Costs = address_costs()) -> string
     val after = (name: string) ->
         val v = if o.verify then verify_text(m) else ""
 
         if v == "" then "" else s"internal error (a bug in EMIT, not in the program): the IR verifier refuses the IR after ${name}:\n${v}"
 
-    optimise_for(m, o.opt, o.verify, address_costs(), after, validation_for(o))
+    optimise_for(m, o.opt, o.verify, costs, after, validation_for(o))
 
 // Module `m`, one C file's whole translation unit, through the module phase at `o`'s level (D670):
 // what nothing reaches removed at every level; above `-O0`, unwritten internal globals made constants
 // and calls inlined at the target's costs (D870). The verifier reads what it made unless `--no-verify`
 // was given, and each step is validated when `--validate` was. The refusal, or "".
-unit_phase(m: &Module, o: Options) -> string
-    val r = module_phase(m, o.opt, address_costs(), o.verify, rule_table(), validation_for(o))
+unit_phase(m: &Module, o: Options, costs: Costs = address_costs()) -> string
+    val r = module_phase(m, o.opt, costs, o.verify, rule_table(), validation_for(o))
 
     if r.refused != "" then return r.refused
 
@@ -496,7 +505,7 @@ private run(o: Options, t: Registered) -> int
                     failed = true
                     continue
 
-                val pe = unit_phase(l.m, o)
+                val pe = unit_phase(l.m, o, t.costs)
 
                 if pe != "" then
                     eprints(s"${p}: error: ${pe}\n")
@@ -505,7 +514,7 @@ private run(o: Options, t: Registered) -> int
 
                 o.stop match
                     Ir ->
-                        val e = optimised_ir(l.m, o)
+                        val e = optimised_ir(l.m, o, t.costs)
 
                         if e != "" then
                             eprints(s"${p}: error: ${e}\n")
@@ -545,7 +554,9 @@ private run(o: Options, t: Registered) -> int
     var code = if failed then 1 else 0
 
     if o.stop == Link && !failed then
-        if o.emit_ld
+        if t.flat
+            code = flat_link(link_items, o.out.unwrap_or("a.out"), root, t.libc)
+        else if o.emit_ld
             code = emit_link(link_items, shown, o.out.unwrap_or("a.out"), root)
         else
             // The library's own link arguments come after everything the command line gave.
@@ -561,6 +572,30 @@ private run(o: Options, t: Registered) -> int
 
     code
 end run
+
+// `items` linked by EMIT's linker into the flat image `exe` of a small machine (D1578): the sysroot's start
+// file first, then the items, then the C library's libraries, by the machine's default map. The status,
+// after any errors on standard error. `-l` and `-L` name nothing more: the sysroot's libraries are linked
+// whatever is named.
+private flat_link(items: Buf[string], exe: string, root: string, libc: Libc) -> int
+    var paths: Buf[string] = buf()
+
+    paths.push(root + BITTY8_START)
+
+    for a in items
+        if !a.starts_with("-l") && !a.starts_with("-L") then paths.push(a)
+
+    for l in libc.link_args
+        paths.push(root + l)
+
+    link_flat_files(paths.view(), exe, None, SpDefault, "") match
+        Ok(_) -> 0
+        Err(es) ->
+            for e in es
+                eprints(s"cmit: error: ${e}\n")
+
+            1
+end flat_link
 
 // `items` linked into `exe` by EMIT's linker (D572), each object called by its name in `shown`: the
 // status, after any errors on standard error. libSystem is linked whatever is named, so `-lc`, `-lm` and

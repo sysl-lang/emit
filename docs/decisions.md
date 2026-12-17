@@ -12700,3 +12700,140 @@ test* — hides every other program with it. *Skip by a feature* — features de
 target's unfinished work.
 **Why:** LLVM's XFAIL with the two checks it lacks: a stale entry and an entry that names nothing
 are both caught.
+
+## D1570. The frame pass gives its own register operands their values
+*2026-12-17 · `backend/sh/sysl/emit/backend/frame.sysl`, `check.sysl`*
+
+**Question:** a final form may name the stack pointer as a register operand (the 48K's `[r15+o]`), and a
+save or restore of the frame may be a value form (Bitty8's `PUSH p` reads `p`, `POP p` writes it). The
+frame pass ran after allocation and refused both: it had no value to read for those registers.
+**Decision:** the frame pass reads a register's value on entry through the description's arg role — an
+instance placed in that register, made at the top of the entry block — and keeps one value per register
+as it writes: the prologue's moves of the stack pointer make new values, and every frame access after
+them reads the newest. Each epilogue starts from the prologue's values. The stack pointer may hold a
+value at a point where the allocator's checker sees two live (the entry's and the moved one); that one
+register is exempt from the one-value-per-register check, since only the frame pass writes it. A
+description with no arg role, or a save role naming no register, is refused, naming the form.
+**Alternatives:** *Leave the stack pointer an implicit operand* — the 48K's forms name it, and its
+semantics read it. *Reserve a value for it in the allocator* — the allocator does not know the frame.
+**Why:** SSA all the way to the final form, so the final checker and the semantics see what the machine does.
+
+## D1571. A register file made of others is allocated a block at a time, by units
+*2026-12-17 · `backend/sh/sysl/emit/backend/alloc_local.sysl`, `alloc.sysl`*
+
+**Question:** Bitty8's D is A and B, an 8-bit value lives in A or B, a pointer in X or Y, and an
+operand may want A alone. The decoupled allocator (D31) counts registers per part, which on such a file
+can say "fits" where no assignment exists.
+**Decision:** a target with any bank that has parts is allocated by the local allocator. A value another
+block reads lives across the boundary in its frame slot, stored once after its definition; a block
+parameter is a slot, written by its predecessors' edges (an edge leaving a branch with two targets gets a
+block of its own). Within a block each group of operations is solved exactly: its operands, results and
+every value held across it get registers by a branch-and-bound search over their allowed registers (the
+operand's class, a fixed register, the value's class), in which no two values live at one point share a
+unit, a value live across a call is in no register the call destroys, and a tied result shares its
+operand's register. The search prices moves, reloads, stores, a result placed where its next reader does
+not want it, and a held value moved by a copy; registers a callee must save are tried last. A regular
+file (A64) keeps the decoupled allocator unchanged.
+**Alternatives:** *Extend the coloring with a unit-aware pressure count* — still no guarantee an
+assignment exists on an irregular file. *An exact global solver (PBQP, ILP)* — the right next step, and
+the search here is its block-local core.
+**Why:** correct by construction on any file the description states; the cost is values crossing blocks
+in memory, which the exact solver of R12 removes.
+
+## D1572. State binds operations into one group where an allocator's move would break it
+*2026-12-17 · `backend/sh/sysl/emit/backend/alloc_local.sysl`*
+
+**Question:** a reload on Bitty8 sets N, Z and V. Where may the allocator put its moves?
+**Decision:** an operation reading a state unit that a reload, spill or copy role writes is grouped with
+the operation that wrote it, and nothing is placed between them. The read counts only where it is
+essential, read off the reader's semantics: `SBC` reads Z only to make its own Z (a sticky borrow chain),
+so it binds only where its Z is read later. A read of such a unit that no earlier operation of the block
+wrote is refused by name.
+**Alternatives:** *Save and restore the flags around every move* — Bitty8 has no cheap way. *Forbid
+flag-setting reloads* — the machine has no other.
+**Why:** the semantics already says what each form reads; the allocator asks it rather than a list.
+
+## D1573. A file with parts owes no copy between classes; completeness asks spills, reloads and a jump
+*2026-12-17 · `backend/sh/sysl/emit/backend/verify_roles.sysl` (spec change to D1224)*
+
+**Question:** D1224 required a copy role between every two classes of one bank and width. Bitty8 copies
+only A↔B and D↔pointer; there is no X↔Y, and no copy of a class to itself.
+**Decision:** on a target with a bank that has parts, the local allocator moves a value its copies cannot
+move through the value's own slot, so `verify_target` asks no class-pair copy there. A regular file still
+owes every pair. A copy is found by register (the copy role whose forms' classes hold both registers).
+**Alternatives:** *Add copy roles Bitty8 does not have* — through D, clobbering it. *Keep the rule and
+leave Bitty8 unallocated* — the rule was the decoupled allocator's, not the machine's.
+**Why:** the rule followed from the allocator; with another allocator it follows from that one.
+
+## D1574. The local allocator deletes same-class copies before it allocates
+*2026-12-17 · `backend/sh/sysl/emit/backend/alloc_local.sysl`*
+
+**Question:** the selector writes a copy as one fixed-register form (`LD A, B`), which would pin both
+values to A and B and force swaps around a join.
+**Decision:** every copy between two values of one class is deleted first, its source read where its
+result was; the allocator makes each move it needs, by register. (The decoupled allocator deletes the same
+copies after it allocates, where both sides ended in one register.)
+**Why:** the `HI A` / `LO B` of a join then lands where the join wants it; an 8-bit add returns in six
+instructions instead of eleven.
+
+## D1575. An argument, a join and a part write no bytes
+*2026-12-17 · `backend/sh/sysl/emit/backend/asm.sysl`*
+
+**Question:** the selector's arg role (`ARG Y`), join (`PAIR D, A, B`) and parts (`HI A, D`) are pseudo
+forms. The assembler refused every form with no encoding.
+**Decision:** the assembler writes nothing for an arg-role instance, a join whose operands are its
+result's register's parts highest first, and a part whose result is a part of its operand's register. A
+join or part whose registers are not so is refused, naming the registers: no instruction moves its value.
+**Alternatives:** *Delete them after allocation* — their results would have no definition. *Give them
+empty encodings* — the decoder and the table tests read encodings as instructions.
+**Why:** the same as A64's `MArg`, stated once for every described target.
+
+## D1576. A twin may name its symbol by number and carry placement operands
+*2026-12-17 · `backend/sh/sysl/emit/backend/asm_desc.sysl`, `asm_check.sysl`, `b8/…/describe.sysl` (spec change to D1493)*
+
+**Question:** the selector's call (`BCallV`) and symbol address (`BLdWSym`) name their symbol by the
+module's number for it; the text assembler's twins (`BCallS`, `BLdWImmS`) by name. The brief asked to
+unify `BLdWSym` with `BLdWImmS`.
+**Decision:** both are symbol twins of the same final form (`CALL nn`, `LD p, #nn`), written by the same
+relocation; the twin's symbol operand may be a number or a name. A twin need not have an addend (it adds
+0), and its other operands are the final form's but for placement — a register list, the values it
+places, an attribute — which no bits write. A twin whose semantics only models what it does (the call,
+whose results its callee makes) is proved by its final form's semantics alone. One form was not deleted:
+MIR names symbols by number and assembly text by name, and each twin is the one its source can write.
+**Alternatives:** *Give the selector string names* — MIR would carry text its checkers cannot verify.
+*Rewrite each call in a finish pass* — two definitions of the same instruction.
+**Why:** one relocation path, one final form, two spellings of the operand.
+
+## D1577. Bitty8's frame hook finishes the pseudo forms only the laid-out frame can
+*2026-12-17 · `b8/sh/sysl/emit/b8/finish.sysl`*
+
+**Question:** `RET D: %x` and `LD r, [ARGS+o]` need the frame's size.
+**Decision:** after the shared frame pass, Bitty8's `frame` hook makes a return of values `RET`, and a read
+of an incoming argument `[SP+n]`, `n` the frame's size plus the return address plus `o`; past 255 bytes
+it is refused by name.
+**Why:** the shared pass lays the frame out once; the target says what its own pseudo forms become.
+
+## D1578. `cmit --target bitty8`: an object per C file, a flat image linked against a sysroot
+*2026-12-17 · `driver/…/cli.sysl`, `b8/…/object.sysl`, `cmit/…/sysroot.sysl`, `backend/…/backend.sysl`*
+
+**Question:** how does a user build a Bitty8 program with cmit?
+**Decision:** `cmit --target bitty8 --sysroot <dir> file.c… -o prog.bin`. The target's name is its
+architecture alone, since it runs on the bare machine (`Os.Bare`). C is Bitty8's ABI (`bitty8()`); the
+headers are cmit's own, then the sysroot's `include`. `-c` writes a `.b8o`, `-S` the final MIR with
+registers. A link is EMIT's flat linker: the sysroot's `crt0.b8o`, the objects, then `libc.b8a`,
+`libb8host.b8a`, `libb8rt.b8a`, by Bitty8's default map, the image spanning memory from 0 with its map and
+symbol files beside it. The sysroot is found only by `--sysroot` (no SDK lookup); one without `include` is
+refused. The module phase weighs code by the target's own costs.
+**Why:** the same command line as the host target, the sysroot b8cc builds, and EMIT's own linker.
+
+## D1579. The runtime and C library are Bitty8's own, built out of tree
+*2026-12-17*
+
+**Question:** what runtime and C library does a Bitty8 program link?
+**Decision:** the sysroot `b8cc --make-sysroot` builds from the `bitty8` checkout (its `rt` is assembly,
+which cmit does not compile; its libc is yalibc configured for 16-bit `int`, unsigned `char`, 64-bit
+`double`, which `bitty8()` matches). EMIT's linker reads its `.b8o` and `.b8a` files as they are. A
+runner finds the sysroot at `$B8_SYSROOT`, else builds it once into the user's cache.
+**Alternatives:** *Compile yalibc with cmit* — preferred later; the runtime's assembly would need EMIT's
+text assembler first.
+**Why:** the program is held to the same libraries b8cc's programs use, so a difference is the compiler's.
