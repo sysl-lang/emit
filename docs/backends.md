@@ -211,6 +211,7 @@ floating-point arithmetic.
 | assembly parser | syntax, aliases | not yet written |
 | simulator of encoded bytes | decoder + semantics | none |
 | size of an instruction | encoding | none |
+| level-0 selection rules | semantics, operand kinds, `preds`, `int_classes`, `cost` | derived (D1296–D1299): `backend/derive.sysl` turns every form that writes one integer register from a pure expression into a rule the back session's extraction prices and selection emits; the hand rules (`a64/rules.sysl`) stay as the fallback of every operation no picked rule covers. An immediate is an `ImmRange` or a named predicate the description lists in `preds` with its test and samples (D1297); a form's `cost` (default 1) is what extraction weighs it by (D1298) |
 
 Today a single op such as `madd` is stated five times, in `ops.sysl` (the variant, its name, its typing
 rule, its operand count) and in `run.sysl` (its step). After migration it is stated once.
@@ -257,7 +258,8 @@ makes an instruction and the IR it implements comparable term by term.
 ## Checking selection and peepholes
 
 Selection rules stay as D120 has them: sysl functions keyed by data. They need no rule DSL to be
-checked, because they are checked by **running them** (D153):
+checked, because they are checked by **running them** (D153). A derived rule (D1296) is checked the
+same way, its template its pattern's IR and its code the one form it names (`check_derived`, D1299):
 
 1. For each rule key (family, type class) and each side-condition class the rule distinguishes
    (immediate fits or not, a fold applies or not), build the **template**: the smallest IR fragment
