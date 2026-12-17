@@ -1188,6 +1188,34 @@ What EMIT will not match soon, stated plainly:
 - **Optimal extraction** is NP-hard; EMIT's is greedy and measured against the optimum, not equal
   to it.
 
+**Built (2026-12-17, D1320–D1333), multi-output level 0 and level 1.** Level 0 reads every form as a
+*piece* (D1320): each register it writes is a rule, flag writes are left aside (the check runs them), a
+two-address register is an input, and a form whose value reads a flag is left for level 1. The writes of
+one instance share a group and are a tuple in the back session: once one is needed the others cost
+nothing (D1322). A rule is a list of steps over sources answering a write, a pair or a branch's way
+(D1321), so level 0 is the one-step case. Level 1 is a bounded search (`backend/…/compose.sysl`,
+D1328–D1330) over a finite **catalogue** read from the legal table: at each register width the
+arithmetic and bit operations, the rows' operations where they have an instruction, the constant shifts
+by each step a row lists, the ten comparisons as values and as branches, `select`, and the extensions
+and truncations between widths. For each entry level 0 misses, it tries one step, then two joined by a
+register or a state, then three chained through a state; immediates are 0, 1, −1 or the entry's own;
+a register that reads as zero may be read; a multiply or divide is a step only of an entry that is one
+(D1329); a register pair may be two byte forms writing its halves. Candidates are screened on 24 inputs
+under four state patterns and then judged by D153's check; the cheapest of the fewest steps wins. No
+simplifier is needed (**spec change**, D262's "simplify with the mid-end's rules"): a candidate is
+judged by evaluation, and `N ≠ V` after a subtract is `slt` because it evaluates so. The tables are
+text checked into each target (`b8/level1.sysl`, `k48/level1.sysl`, `a64/level1.sysl`), written by
+`tools/derive-search` and held to a fresh search by each member's `tests_level1.sysl`; z3 proves every
+line at every immediate sample (D1332, `driver/tests_derive_smt.sysl`). The search takes about 60 s
+on Bitty8, 30 s on the 48K and 30 s on A64. Bitty8 gets 32 rules — the byte comparisons as values
+through the carry (`sub; and #0; adc a, a` is `ult`), the comparisons as branches, and over its `D`
+pair `sub`, `not`, the shifts by 8, `ext.u`, `trunc` and every 16-bit comparison as a branch through
+`SBC`'s sticky Z (D999's multi-word equality, found, not written); the 48K 20 (`not` as `xori −1`, `neg`
+as `sub r0, x`, `eq` as `sltiu 1`, the swapped `slt`s, the branches); A64 26 (`cmp` + `cset`, `sdiv` +
+`msub`, `rbit` + `clz`). **Spec change:** D999's `DBNZ` and `LW`/`BEQ` claims need entries of several
+operations or memory, which a catalogue of one key each does not hold; they wait for R7's selection.
+And unit inputs (D999's `ADC` example) are not level 0: a value that reads a flag needs its setter.
+
 ## Opt levels and the compile-time contract
 
 **Decided (Claude, 2026-12-11, D270):**

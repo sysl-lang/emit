@@ -266,7 +266,13 @@ strengthens the foundation, not by run-time speed.
     cmit test program is as small or smaller at `-O1` and `-O2` (`bits` 143 → 128 instructions,
     `swap` 188 → 181, `smallarr` 119 → 104; none grows), and the bench prints what clang `-O0`
     prints. Left for R5: multi-output inversion (flag setters, `csel`), level 1, `umulh`; for item 12:
-    the displacement range, call costs and address forms chosen by extraction.
+    the displacement range, call costs and address forms chosen by extraction. **R5 (2026-12-17,
+    D1320–D1333)** added multi-output level 0 and level 1's 26 A64 rules. Measured by
+    `tools/derived-share` (each program compiled at `-O1` in one process, the selector's counts read
+    back) over the 15 bench programs and the 8 cmit test programs: derived rules make 990 of the 3,843
+    instructions selection makes, 25.8 % (from 958, 24.9 %), and every program's count is what it was —
+    the level-1 sequences are the ones the hand rules wrote (`cmp` + `cset`, `sdiv` + `msub`), most
+    comparisons are folded into their branch or `csel` by the hand rules, and those stay theirs.
 12. **Costs from the description (D259, D160).** Replace `Costs`' booleans with the cost and size of
     the cheapest covering form. This follows item 11.
 13. **Design `noalias` (O2), then build it with its interpreter check.** Decide the model, then add
