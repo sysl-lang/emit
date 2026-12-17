@@ -1,0 +1,386 @@
+module sh.sysl.emit.ld
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.hex_string
+import sh.sysl.emit.obj.{Object, Section, Symbol, Reloc, RelocType, SecKind, SkText, SkConst, SkData, SkZero, DfSection, DfUndefined,
+                         DfCommon, DfAbs, BdLocal, BdGlobal, BdWeak, EmitFile, TargetDesc, emit_reloc_type, new_object, bitty8_target,
+                         k48_link_target, k48_format, ArMember, ArEntry, Archive}
+
+// The flat-image linker's rules one by one (D1135, D1136): what the machine's linker defines, the span,
+// the entry, alignment, and every refusal by its message. That whole links match the machines' own linkers
+// byte for byte is `tests_oracle`'s.
+
+private kind(t: TargetDesc, name: string) -> RelocType = emit_reloc_type(t, u16(t.hows.position((h) -> h.name == name).unwrap()))
+
+// A section of `kind` holding `n` bytes counting up from 1 (none for a zero kind), aligned to `align`.
+private sec(k: SecKind, n: u64, align: u64) -> Section
+    var x = Section(k, buf(), n, align, buf())
+
+    if k != SkZero
+        for i in 0..<n
+            x.bytes.push(u8(i + 1))
+
+    x
+end sec
+
+private named(x: Section, name: string) -> Section
+    var y = x
+
+    y.name = name
+    y
+
+private relocated(x: Section, r: Reloc) -> Section
+    var y = x
+
+    y.relocs.push(r)
+    y
+
+private file(t: TargetDesc, secs: []const Section, syms: []const Symbol) -> EmitFile
+    var o = new_object()
+
+    for x in secs
+        o.sections.push(x)
+
+    for y in syms
+        o.symbols.push(y)
+
+    EmitFile(o, t)
+end file
+
+private k48_file(secs: []const Section, syms: []const Symbol) -> EmitFile = file(k48_link_target(), secs, syms)
+
+private b8_file(secs: []const Section, syms: []const Symbol) -> EmitFile = file(bitty8_target(), secs, syms)
+
+private def(name: string, sec: u32, off: u64) -> Symbol = Symbol(name, DfSection(sec, off, 0), BdGlobal)
+
+private und(name: string) -> Symbol = Symbol(name, DfUndefined, BdGlobal)
+
+private objects(xs: []const (string, EmitFile)) -> Buf[FlatInput]
+    var b: Buf[FlatInput] = buf()
+
+    for (n, f) in xs
+        b.push(FiObject(n, f))
+
+    b
+end objects
+
+private link_k48(ins: Buf[FlatInput], map_text: string, opts: FlatOptions) -> Result[FlatImage, Buf[string]] =
+    link_flat(ins, k48_link_target(), k48_rules(), parse_memmap(map_text, 0x100000000, 0x1000000).unwrap(), opts)
+
+private link_b8(ins: Buf[FlatInput], map_text: string, opts: FlatOptions) -> Result[FlatImage, Buf[string]] =
+    link_flat(ins, bitty8_target(), bitty8_rules(), parse_memmap(map_text, 0x10000, 0x10000).unwrap(), opts)
+
+// A link's errors, one a line, or "linked".
+private errors_of(r: Result[FlatImage, Buf[string]]) -> string = r match
+    Ok(_) -> "linked"
+    Err(es) -> es.join("\n")
+
+// A link's image as the oracle writes it: base, size, the bytes outside runs of zeros, the symbol file.
+private said(r: Result[FlatImage, Buf[string]]) -> string = r match
+    Ok(l) -> s"base ${l.base} size ${l.image.len()}\n${oracle_spans(l.image.view())}\n${flat_sym_text(l)}"
+    Err(es) -> es.join("\n")
+
+private val HOSTED = "region ram 0x1000 0x1000\nplace .text ram\nplace .rodata ram\nplace .data ram\nplace .bss ram\n"
+
+@test
+flat_rules_for_names_each_machine()
+    assert_eq(flat_rules_for("bitty8-none").unwrap() == bitty8_rules(), true)
+    assert_eq(flat_rules_for("k48-none").unwrap() == k48_rules(), true)
+    assert_eq(flat_rules_for("aarch64-apple-macos").is_none(), true)
+    assert_eq(flat_rules_for("").is_none(), true)
+
+@test
+flat_rules_facts()
+    val b = bitty8_rules()
+    val k = k48_rules()
+
+    assert_eq((b.bounds, b.rescan, b.whole, b.skip_prefix, b.skip_section_symbols, b.phys_top, b.heap.len()), (false, false, 0x10000, "", false, 0x10000, 0))
+    assert_eq((k.bounds, k.rescan, k.whole, k.skip_prefix, k.skip_section_symbols, k.phys_top, k.heap.join(",")),
+        (true, true, 0, ".L", true, 0x1000000, "_end,__heap_start"))
+    assert_eq(b.syms.len(), 6)
+    assert_eq(k.syms.len(), 1)
+    assert_eq(k48_hosted_map(0x1000).starts_with("region ram    0x00001000 0x00FFF000\n"), true)
+    assert_eq(k.default_map, k48_hosted_map(0x1000))
+    assert_eq(parse_memmap(K48_BARE_MAP, 0x100000000, 0x1000000).is_ok(), true)
+    assert_eq(parse_memmap(b.default_map, 0x10000, 0x10000).is_ok(), true)
+
+@test
+flat_bound_symbol_names()
+    assert_eq(bound_symbol(".text", "start"), "__text_start")
+    assert_eq(bound_symbol(".data", "end"), "__data_end")
+    assert_eq(bound_symbol("data", "end"), "__data_end")
+    assert_eq(bound_symbol(".", "start"), "___start")
+
+@test
+flat_a_k48_link_lays_out_and_lists()
+    // `.L1` and the section symbol are left out of the symbol file; `.bss` is not stored; `_end` follows it.
+    val a = k48_file([sec(SkText, 4, 4), sec(SkData, 2, 2), sec(SkZero, 8, 8)],
+        [Symbol(".text", DfSection(0, 0, 0), BdLocal), def("_start", 0, 0), Symbol(".L1", DfSection(0, 2, 0), BdLocal),
+            def("v", 1, 1), def("z", 2, 0)])
+
+    assert_eq(said(link_k48(objects([("a", a)]), HOSTED, FlatOptions())),
+        "base 4096 size 6\n0:010203040102\n00001000 __text_start\n00001000 _start\n00001004 __data_load\n00001004 __data_start\n" +
+            "00001004 __rodata_end\n00001004 __rodata_start\n00001004 __text_end\n00001005 v\n00001006 __data_end\n00001008 __bss_start\n" +
+            "00001008 z\n00001010 __bss_end\n00001010 __heap_start\n00001010 _end\n")
+
+@test
+flat_a_placement_is_aligned_to_its_widest_section()
+    val a = k48_file([sec(SkText, 1, 1), sec(SkConst, 1, 1), named(sec(SkConst, 1, 16), ".rodata.w")], [])
+
+    val l = link_k48(objects([("a", a)]), HOSTED, FlatOptions()).unwrap()
+
+    assert_eq((l.groups[1].run, l.groups[1].members[0].run, l.groups[1].members[1].run, l.groups[1].size), (0x1010, 0x1010, 0x1020, 0x11))
+    assert_eq((l.base, l.image.len(), l.image[0], l.image[16], l.image[32]), (0x1000, 33, 1, 1, 1))
+    assert_eq(flat_sym_text(l), "00001000 __text_start\n00001001 __text_end\n00001010 __rodata_start\n00001021 __bss_end\n" +
+        "00001021 __bss_start\n00001021 __data_end\n00001021 __data_load\n00001021 __data_start\n00001021 __heap_start\n" +
+        "00001021 __rodata_end\n00001021 _end\n")
+
+@test
+flat_heap_start_without_bss_is_the_end_of_the_last_placement()
+    val a = k48_file([sec(SkText, 4, 1), sec(SkData, 4, 1)], [])
+    val l = link_k48(objects([("a", a)]), "region ram 0x1000 0x1000\nplace .text ram\nplace .data ram\n", FlatOptions()).unwrap()
+
+    assert_eq(flat_sym_text(l), "00001000 __text_start\n00001004 __data_load\n00001004 __data_start\n00001004 __text_end\n" +
+        "00001008 __data_end\n00001008 __heap_start\n00001008 _end\n")
+
+@test
+flat_an_empty_link()
+    val l = link_k48(buf(), HOSTED, FlatOptions()).unwrap()
+
+    assert_eq((l.base, l.image.len()), (0, 0))
+    assert_eq(link_b8(buf(), bitty8_rules().default_map, FlatOptions(SpStored)).unwrap().image.len(), 0)
+    assert_eq(link_b8(buf(), bitty8_rules().default_map, FlatOptions()).unwrap().image.len(), 0x10000)
+
+@test
+flat_a_named_section_falls_back_to_its_kind()
+    val a = k48_file([named(sec(SkText, 2, 1), ".text.f"), named(sec(SkText, 2, 1), ".boot")], [])
+    val l = link_k48(objects([("a", a)]), "region ram 0x1000 0x1000\nplace .boot at 0x2000\nplace .text ram\n", FlatOptions()).unwrap()
+
+    assert_eq(oracle_spans(l.image.view()), "0:0102,4096:0102")
+    assert_eq((l.groups[0].name, l.groups[0].run, l.groups[1].name, l.groups[1].run), (".boot", 0x2000, ".text", 0x1000))
+
+@test
+flat_the_span()
+    val a = b8_file([sec(SkText, 2, 1)], [])
+    val m = "region rom 0x100 0x100\nplace .text rom\n"
+
+    assert_eq(said(link_b8(objects([("a", a)]), m, FlatOptions(SpStored))), "base 256 size 2\n0:0102\n")
+    assert_eq(said(link_b8(objects([("a", a)]), m, FlatOptions(SpFrom(0x80)))), "base 128 size 130\n128:0102\n")
+    assert_eq(said(link_b8(objects([("a", a)]), m, FlatOptions(SpFrom(0x100)))), "base 256 size 2\n0:0102\n")
+    assert_eq(said(link_b8(objects([("a", a)]), m, FlatOptions())), "base 0 size 65536\n256:0102\n")
+    assert_eq(errors_of(link_b8(objects([("a", a)]), m, FlatOptions(SpFrom(0x101)))), "the image cannot begin at 0x0101: bytes are stored from 0x0100")
+    assert_eq(said(link_b8(buf(), m, FlatOptions(SpFrom(0x40)))), "base 64 size 0\n\n")
+
+@test
+flat_bitty8_defines_its_symbols()
+    // `__data_size` is defined but not listed; `.bss` stored nowhere; a section symbol is listed.
+    val abs16 = kind(bitty8_target(), "abs16")
+    val t = relocated(relocated(sec(SkText, 4, 1), Reloc(0, 1, abs16, 0)), Reloc(2, 2, abs16, 0))
+    val b = b8_file([t, sec(SkData, 3, 1), sec(SkZero, 5, 1)], [Symbol(".text", DfSection(0, 0, 0), BdLocal), und("__data_size"),
+        und("__heap_start")])
+
+    assert_eq(said(link_b8(objects([("b", b)]), "region ram 0x0 0x100\nplace .text ram\nplace .data ram\nplace .bss ram\n", FlatOptions(SpStored))),
+        "base 0 size 7\n0:03000c00010203\n0000 .text\n0004 __data_load\n0004 __data_start\n0007 __bss_start\n000C __bss_end\n000C __heap_start\n")
+
+@test
+flat_weak_definitions_and_imports()
+    // A strong definition beats a weak one either side of it; of two weak ones the first stands; a weak
+    // import nothing defines is 0.
+    val t = k48_link_target()
+    var x = sec(SkData, 0, 4)
+
+    x.bytes.resize(12, 0)
+    x.size = 12
+    x.relocs.push(Reloc(0, 0, kind(t, "abs32"), 0))
+    x.relocs.push(Reloc(4, 1, kind(t, "abs32"), 0))
+    x.relocs.push(Reloc(8, 2, kind(t, "abs32"), 0))
+
+    val user = k48_file([x], [und("s"), und("w"), Symbol("none", DfUndefined, BdWeak)])
+    val soft = k48_file([sec(SkText, 4, 1)], [Symbol("s", DfSection(0, 0, 0), BdWeak), Symbol("w", DfSection(0, 1, 0), BdWeak)])
+    val strong = k48_file([sec(SkText, 4, 1)], [def("s", 0, 2), Symbol("w", DfSection(0, 3, 0), BdWeak)])
+    val m = "region ram 0x1000 0x1000\nplace .text ram\nplace .data ram\n"
+
+    assert_eq(oracle_spans(link_k48(objects([("u", user), ("weak", soft), ("strong", strong)]), m, FlatOptions()).unwrap().image.view()),
+        "0:0102030401020304061000000110")
+    assert_eq(oracle_spans(link_k48(objects([("u", user), ("strong", strong), ("weak", soft)]), m, FlatOptions()).unwrap().image.view()),
+        "0:0102030401020304021000000310")
+
+@test
+flat_absolute_symbols()
+    val t = k48_link_target()
+    var x = sec(SkData, 0, 4)
+
+    x.bytes.resize(8, 0)
+    x.size = 8
+    x.relocs.push(Reloc(0, 0, kind(t, "abs32"), 1))
+    x.relocs.push(Reloc(4, 1, kind(t, "abs32"), 0))
+
+    val a = k48_file([x], [Symbol("lo", DfAbs(0x12345678), BdLocal), und("g")])
+    val b = k48_file([], [Symbol("g", DfAbs(0xcafe), BdGlobal)])
+
+    assert_eq(oracle_spans(link_k48(objects([("a", a), ("b", b)]), HOSTED, FlatOptions()).unwrap().image.view()), "0:79563412feca")
+
+@test
+flat_resolution_refusals()
+    val m = HOSTED
+    val c = k48_file([], [Symbol("c", DfCommon(4, 4), BdGlobal)])
+    val clash = k48_file([sec(SkText, 1, 1)], [def("_end", 0, 0), def("__text_start", 0, 0)])
+    val x1 = k48_file([sec(SkText, 1, 1)], [def("x", 0, 0)])
+    val b8 = b8_file([], [])
+
+    assert_eq(errors_of(link_k48(objects([("a", c)]), m, FlatOptions())), "a: 'c' is common, which a flat image does not place")
+    assert_eq(errors_of(link_k48(objects([("a", clash)]), m, FlatOptions())),
+        "a: '_end' is defined here and by the linker or the map\na: '__text_start' is defined here and by the linker or the map")
+    assert_eq(errors_of(link_k48(objects([("a", x1), ("b", x1), ("c", x1)]), m, FlatOptions())),
+        "'x' is defined as global twice: in a and in b\n'x' is defined as global twice: in a and in c")
+    assert_eq(errors_of(link_k48(objects([("a", b8)]), m, FlatOptions())), "a: an object for bitty8-none, and the link is for k48-none")
+    assert_eq(errors_of(link_k48(objects([("a", x1)]), m + "symbol _end = 4\nsymbol here = 8\n", FlatOptions())),
+        "the map defines '_end', which the linker defines")
+    assert_eq(errors_of(link_k48(objects([("a", k48_file([sec(SkText, 1, 1)], [def("here", 0, 0)]))]), m + "symbol here = 8\n", FlatOptions())),
+        "a: 'here' is defined here and by the linker or the map")
+
+@test
+flat_undefined_refusals()
+    val t = k48_link_target()
+    var x = sec(SkText, 8, 4)
+
+    x.relocs.push(Reloc(4, 0, kind(t, "abs32"), 0))
+    x.relocs.push(Reloc(0, 0, kind(t, "b21"), 0))
+
+    val used = k48_file([x], [und("nowhere"), und("unused")])
+
+    assert_eq(errors_of(link_k48(objects([("a", used)]), HOSTED, FlatOptions())),
+        "a: .text+0x00000004: undefined symbol 'nowhere' (abs32)\na: .text+0x00000000: undefined symbol 'nowhere' (b21)\na: undefined symbol 'unused'")
+
+@test
+flat_a_relocation_out_of_reach_names_its_place()
+    val t = bitty8_target()
+    var x = sec(SkText, 2, 1)
+
+    x.relocs.push(Reloc(1, 0, kind(t, "rel8"), -1))
+
+    val a = b8_file([x], [Symbol("far", DfAbs(0x200), BdLocal)])
+
+    assert_eq(errors_of(link_b8(objects([("a", a)]), "region ram 0x0 0x100\nplace .text ram\n", FlatOptions())),
+        "a: .text+0x0001: 'far': rel8: the value 510 is outside -128..127")
+
+@test
+flat_the_entry()
+    val a = k48_file([sec(SkText, 2, 1), named(sec(SkText, 2, 1), ".text.main"), sec(SkData, 1, 1)],
+        [def("_start", 1, 0), def("d", 2, 0), Symbol("n", DfAbs(5), BdGlobal)])
+    val l = link_k48(objects([("a", a)]), HOSTED, FlatOptions(SpDefault, "_start")).unwrap()
+
+    assert_eq(oracle_spans(l.image.view()), "0:0102010201")
+    assert_eq(l.entry.unwrap() == SymLine(0x1000, "_start"), true)
+    assert_eq(link_k48(objects([("a", a)]), HOSTED, FlatOptions()).unwrap().entry.is_none(), true)
+    assert_eq(errors_of(link_k48(objects([("a", a)]), HOSTED, FlatOptions(SpDefault, "zz"))), "entry symbol 'zz' is not defined as global by any input")
+    assert_eq(errors_of(link_k48(objects([("a", a)]), HOSTED, FlatOptions(SpDefault, "n"))), "entry symbol 'n' is a number in a, not a place")
+    assert_eq(errors_of(link_k48(objects([("a", a)]), HOSTED, FlatOptions(SpDefault, "d"))),
+        "entry symbol 'd' is stored at 0x00001004, but the program starts at the image's first byte, 0x00001000")
+
+@test
+flat_placement_refusals()
+    val a = k48_file([sec(SkText, 8, 1), sec(SkData, 4, 1)], [])
+    val b = b8_file([sec(SkText, 2, 1)], [])
+
+    assert_eq(errors_of(link_k48(objects([("a", a)]), "region ram 0x1000 0x1000\nplace .text ram\n", FlatOptions())),
+        "a: section '.data' has no placement in the map, and neither has '.data'")
+    assert_eq(errors_of(link_k48(objects([("a", k48_file([named(sec(SkText, 1, 1), ".x")], []))]), "region ram 0x1000 0x1000\n", FlatOptions())),
+        "a: section '.x' has no placement in the map, and neither has '.text'")
+    assert_eq(errors_of(link_b8(objects([("b", b)]), "place .text at 0xFFFF\n", FlatOptions())), "section '.text' runs to 0x10001, past the address space")
+    assert_eq(errors_of(link_k48(objects([("a", a)]), "region ram 0x1000 0xA\nplace .text ram\nplace .data ram\n", FlatOptions())),
+        "region 'ram' overflows by 2 bytes placing '.data'")
+    assert_eq(errors_of(link_k48(objects([("a", a)]), "region ram 0x1000 0x100\nregion rom 0x2000 0xA\nplace .text rom\nplace .data ram load rom\n",
+        FlatOptions())), "region 'rom' overflows by 2 bytes storing '.data'")
+    assert_eq(errors_of(link_k48(objects([("a", a)]), "region ram 0xFFFF00 0x100\nplace .text ram\nplace .data at 0xFFFFFE\n", FlatOptions())),
+        "section '.data' is stored up to 0x01000002, past physical memory")
+    assert_eq(errors_of(link_k48(objects([("a", a)]), "place .text at 0x1000\nplace .data at 0x1007\n", FlatOptions())),
+        "sections '.text' and '.data' overlap: 0x00001000+0x00000008 and 0x00001007+0x00000004")
+    assert_eq(errors_of(link_k48(objects([("a", a)]), "region r1 0x1000 0x100 phys 0x5000\nregion r2 0x2000 0x100 phys 0x5004\nplace .text r1\nplace .data r2\n",
+        FlatOptions())), "sections '.text' and '.data' are stored over each other at physical 0x00005000 and 0x00005004")
+    assert_eq(errors_of(link_k48(objects([("a", a)]), "place .text at 0x1004\nplace .data at 0x1002\n", FlatOptions())),
+        "sections '.text' and '.data' overlap: 0x00001004+0x00000008 and 0x00001002+0x00000004")
+    assert_eq(errors_of(link_k48(objects([("a", a)]), "place .text at 0x1000\nplace .data at 0x1008\n", FlatOptions())), "linked")
+
+@test
+flat_bss_overlapping_stored_bytes_is_no_clash()
+    // Run addresses apart, and the `.bss` placement stores nothing over `.data`'s stored bytes.
+    val a = k48_file([sec(SkData, 4, 1), sec(SkZero, 4, 1)], [])
+
+    assert_eq(errors_of(link_k48(objects([("a", a)]), "region r1 0x1000 0x100 phys 0x5000\nregion r2 0x2000 0x100 phys 0x5000\nplace .data r1\nplace .bss r2\n",
+        FlatOptions())), "linked")
+
+@test
+flat_archives()
+    // `m1` is pulled for `f`, then `m2` for `g` that `m1` imports, though `m2` is in the archive before it:
+    // a sweep repeats over its archive until no member is pulled. A member that fails to read is named with
+    // its archive.
+    val fmt = k48_format()
+    val m1 = sh.sysl.emit.obj.write_small(fmt, k48_file([sec(SkText, 2, 1)], [def("f", 0, 0), und("g")]).obj).unwrap()
+    val m2 = sh.sysl.emit.obj.write_small(fmt, k48_file([sec(SkText, 2, 1)], [def("g", 0, 0)]).obj).unwrap()
+    var ms: Buf[ArMember] = buf()
+
+    ms.push(ArMember("m2", m2))
+    ms.push(ArMember("m1", m1))
+
+    val lib = sh.sysl.emit.obj.small_archive_of(fmt, ms).unwrap()
+    var ins = objects([("main", k48_file([], [und("f")]))])
+
+    ins.push(FiArchive("lib", fmt, lib))
+
+    val l = link_k48(ins, HOSTED, FlatOptions()).unwrap()
+
+    assert_eq(l.pulls.len(), 2)
+    assert_eq(l.pulls[0] == Pull("lib(m1)", "f", "main"), true)
+    assert_eq(l.pulls[1] == Pull("lib(m2)", "g", "lib(m1)"), true)
+    assert_eq(l.units.len(), 3)
+
+    var bad: Buf[ArMember] = buf()
+    var junk: Buf[u8] = buf()
+
+    junk.extend("K48O".bytes)
+
+    var idx: Buf[ArEntry] = buf()
+
+    idx.push(ArEntry("f", 0))
+    bad.push(ArMember("j", junk))
+
+    var ins2 = objects([("main", k48_file([], [und("f")]))])
+
+    ins2.push(FiArchive("lib", fmt, Archive(bad, idx)))
+    assert_eq(errors_of(link_k48(ins2, HOSTED, FlatOptions())).starts_with("lib(j): "), true)
+
+@test
+flat_bitty8_searches_each_archive_once()
+    val fmt = sh.sysl.emit.obj.bitty8_format()
+    val m1 = sh.sysl.emit.obj.write_small(fmt, b8_file([sec(SkText, 2, 1)], [def("f", 0, 0), und("g")]).obj).unwrap()
+    val m2 = sh.sysl.emit.obj.write_small(fmt, b8_file([sec(SkText, 2, 1)], [def("g", 0, 0)]).obj).unwrap()
+    var ms: Buf[ArMember] = buf()
+
+    ms.push(ArMember("m2", m2))
+    ms.push(ArMember("m1", m1))
+
+    val lib = sh.sysl.emit.obj.small_archive_of(fmt, ms).unwrap()
+    var ins = objects([("main", b8_file([], [und("f")]))])
+
+    ins.push(FiArchive("lib", fmt, lib))
+    // The sweep of `lib` pulls `m1`, then `m2` for `g`; objects load first wherever they sit among the
+    // archives.
+    assert_eq(errors_of(link_b8(ins, bitty8_rules().default_map, FlatOptions())), "linked")
+
+    var late: Buf[FlatInput] = buf()
+
+    late.push(FiArchive("lib", fmt, lib))
+    late.extend(objects([("main", b8_file([], [und("f")]))]).view())
+    assert_eq(errors_of(link_b8(late, bitty8_rules().default_map, FlatOptions())), "linked")
+
+@test
+flat_map_text_bitty8_width()
+    val a = b8_file([sec(SkText, 2, 1), sec(SkData, 1, 1)], [def("_start", 0, 0)])
+    val l = link_b8(objects([("a", a)]), "region ram 0x100 0x100\nregion rom 0x0 0x100\nplace .text rom\nplace .data ram load rom\nplace .x at 0x300\n",
+        FlatOptions(SpStored, "_start")).unwrap()
+
+    assert_eq(flat_map_text(l), "image 0x0000 size 0x0003\nentry 0x0000 _start\nregion ram 0x0100 size 0x0100 used 0x0001\n" +
+        "region rom 0x0000 size 0x0100 used 0x0003\nsection .text 0x0000 size 0x0002 in rom stored 0x0000\n  0x0000 size 0x0002 a(.text)\n" +
+        "section .data 0x0100 size 0x0001 in ram load rom 0x0002 stored 0x0002\n  0x0100 size 0x0001 a(.data)\nsection .x 0x0300 size 0x0000 at\n")

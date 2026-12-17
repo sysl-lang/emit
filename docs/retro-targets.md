@@ -418,11 +418,18 @@ fit D565's six formulas with no new one, which confirms that design:
 | 48K | `b21` | pcrel, branch | 4 | 1 | 21 | signed | 0–20 → 11 |
 
 (`lo11` and `pclo11` rely on both projects' rule that a relocated field holds zeros in the file, so the
-immediate's bits above 10 stay zero.)
+immediate's bits above 10 stay zero. `k48ld` clears bits 15–31 before writing; EMIT writes only bits
+15–25. The two give the same word for every file that keeps that rule.)
+
+**Decided (Claude, 2026-12-17, D1132, D1133):** REL8's offset from the next byte is a bias on the addend,
+which a `SmallReloc` carries (D1133). Every value wraps at the address width before its range is
+checked, as both machines' program counters do (D1132). Built in `obj/small.sysl` and held byte for byte
+to `b8ld` and `k48ld` (`toolchain.md` § Flat images).
 
 - `emit-ld` gains **flat-image output**: a base address, an entry symbol, a memory map, and a `.map`
-  and `.sym` beside the image, as `b8ld` and `k48ld` write them. It gains **archives** (D561 waited
-  for the first library; `libb8rt` and yalibc are it).
+  and `.sym` beside the image. The `.sym` is as `b8ld` and `k48ld` write it; the `.map` is `k48ld`'s,
+  at the address width, for both machines (D1137). It gains **archives** (D561 waited for the first
+  library; `libb8rt` and yalibc are it).
 - `obj/` gains **readers** for `.b8o`/`.b8a` and `.k48o`/`.k48a` into the shared object model, so the
   projects' runtimes and libraries link as they are built today, and **writers** for the same formats.
   The writers are an oracle: the same program linked by `emit-ld` and by `b8ld`/`k48ld` must give a
@@ -515,13 +522,13 @@ members and are tested on A64 and the toy target before either new target uses t
 | # | item | needs | closes |
 |---|---|---|---|
 | R1 | **Done (2026-12-16, D1050–D1063).** **48K description, rung 1–2**: a member `k48/` with the forms' operands, syntax (the project's dialect), guarded encodings (D1000, built here, *shared*), semantics, register file and states with units (D991, *shared*); checked byte for byte against `k48as` and recorded | desc-sem (step 4), step 6's decoder shape | D991, D1000 |
-| R2 | **Bitty8 description, rung 1–2**: a member `b8/` likewise, with register units and sub-registers (D993, *shared*); checked against `b8as`; the pointer-width audit (D1006); the `backends.md` corrections (D1007) | R1's shared parts | D993, D1006, D1007 |
+| R2 | **Done (2026-12-16, D1070–D1081).** **Bitty8 description, rung 1–2**: a member `b8/` likewise, with register units and sub-registers (D993, *shared*); checked against `b8as`; the pointer-width audit (D1006); the `backends.md` corrections (D1007) | R1's shared parts | D993, D1006, D1007 |
 | R3 | **Legal table per family** (D997, *shared*): availability rows, routines with named CCs; A64's table moved to `a64/` (foundation item 7); the 48K's and Bitty8's tables; `i8`/`i16` legal values | foundation item 7 | D997 |
 | R4 | **Flags as SSA values** (D992, *shared*): implicit state operands derived from effects, state classes of one register, rematerialisation and the state roles, the verifier's liveness rule in place of adjacency; A64 stays green | foundation item 1 | D992 |
 | R5 | **Rung 3 for both**: level-0 inversion over multi-output forms and the level-1 catalogue search (D999, *shared*), on the extraction of foundation item 11; legal coverage for both tables | R3, R4, foundation items 6 and 11 | D999 |
 | R6 | **Conventions and the runtime** (D998, D1003, *shared* CC primitives): `in_place(k)`, named callee conventions, Bitty8's ABI and its `-mint32`/`-mdouble=32` features, the 48K's ABI; EMIT's portable builtins (soft float first), checked against the IR interpreter | step 7 | D998, D1003 |
 | R7 | **The frame generalised** (D996, *shared*): optional link register and frame pointer, frame roles, reach tiers, the pre-allocation frame bound; the 48K's frame from `MOVEM`/`LINK`; A64's `stp` pairing moved to the roles | foundation item 16 | D996 |
-| R8 | **Objects and the linker** (D1004): the relocation tables above, flat-image output and archives in `emit-ld`, readers and writers for `.b8o`/`.b8a`/`.k48o`/`.k48a`, the byte-identical-image test | — (parallel to R5–R7) | D1004 |
+| R8 | **Done (2026-12-17, D1130–D1139).** **Objects and the linker** (D1004): the relocation tables above, flat-image output and archives in `emit-ld`, readers and writers for `.b8o`/`.b8a`/`.k48o`/`.k48a`, the byte-identical-image test | — (parallel to R5–R7) | D1004 |
 | R9 | **The 48K runs, rungs 4–7**: allocation (unchanged allocator), the switch lowering with the `CASE` role (D1002, *shared*), code models (D1001), `k48run/` with `k48emu`, the conformance suite on three paths | R5–R8; a yalibc port for the 48K (cross-repository, reported to its owner) | D1001, D1002, D1005 |
 | R10 | **Location-polymorphic operands** (D994, *shared*): form families, the derived fold table, spill cost per use; measured on A64 (no change expected) and on Bitty8's selection | R5 | D994 |
 | R11 | **Bitty8 runs, rungs 4–7**: units in the allocator's pressure count, the frame on Bitty8, `b8run/` with `b8emu`, the conformance suite; then the measure of foundation item 20 against b8cc's `bench/` | R6–R10 | D1005 |
@@ -552,6 +559,27 @@ form to have a row (D1062). `k48as` and the description agree on every row, and 
 
 Two relations between operands, a bit field inside the word and a MOVEM load not listing its base,
 are left to the member until a rule can emit them (D1060).
+
+**R2 is done (Claude, 2026-12-16, D1070–D1081).** The member `b8/` describes Bitty8 in 162 forms, one
+encoding each, covering all 256 opcodes:
+- one bank of A, B, D, X and Y, D made of A (`hi`) and B (`lo`); eight classes (D1074);
+- the flags as state `f` with units `c z v n i h`, and SP as state `sp` (D1073);
+- templates in `b8as`'s text, with the printer formats `hex2`, `hex4` and `sign` (D1077);
+- semantics for every form but `HLT` and `TRAP`, which are the model's (D1079).
+
+It passes `verify_target`, semantics included (rung 1). Rung 2 is a 916-row table that
+`tools/b8-oracle` writes with `b8as`'s library, each row checked to disassemble back to its text, held
+by the same tests as the 48K's. Beyond rung 2, the oracle runs every case one step in `b8emu` from
+three start states, and the description's semantics leave the same registers, flags, PC and memory in
+all 2742 runs (D1078). The shared parts R2 built are:
+- register parts, units, aliasing and per-unit dependence (D1070);
+- a register field held less a bias (D1071);
+- operands implied by a class of one register (D1072).
+
+The pointer-width audit (D1080) fixed a limb-constant bug in `legal/` and left the frame's 8-byte save
+slots to R7. `ld/`'s executable path is Mach-O's and stays 64-bit; the small machines link through
+R8's flat image instead (D1132, D1136). `backends.md` § Small and odd targets is
+corrected (D1007, D1081).
 
 R1 and R2 can run in parallel. R8 can run beside R3–R7. Nothing in R1–R8 waits for an allocator
 change, so both machines are checked for correctness of encoding and selection before either runs a

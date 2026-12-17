@@ -273,8 +273,21 @@ and unions valid only in a scope, which are not needed.)*
   poison. Both proof tiers take a fact as "poison, or so", so the rule is tried on a poison input too.
   Fifty-two rules read facts (D699); with the 88 before, the table has 140.
 - **A value its facts pin to one number is that number** (D695), and a comparison its operands'
-  facts decide is its constant: facts are width-generic code held to the interpreter by exhaustion
-  at `i1`–`i4`, so they hold at every width up to 64, unlike a rule, which fires only where proved.
+  facts decide is its constant.
+- **Facts are proved, and used only where proved, as rules are** (D972, D1100–D1105). The transfer
+  functions are written once in `transfer.sysl`, generic over a `Word` with SMT-LIB's meaning: the
+  compiler runs them over numbers, and z3 proves the same code over terms (`smt.sysl`). Each part —
+  bits, range, soundness — of each operation, and the two lemmas facts are combined by (narrowing,
+  unions), is proved "for all operands whose facts hold, the result's does" at each width of
+  `FACT_WIDTHS` (1–8, 13, 16, 32, 64; soundness also at 65 and 128). `fact_solver` records the widest
+  width each part is proved at; a node at a width not on the list, or above its record, gets no fact
+  of that part. Every part is proved at every width but a product's (bits to 8 or 13, range to 8,
+  soundness to 13 or 16), `div.u.poison`'s range (13), `rem.u.poison`'s bits and range (16) and
+  `popcnt`'s range (32), where z3 gives no answer within a minute above; none was refuted. The proofs
+  run in the gate (`driver/tests_fact_solver.sysl`), with eighteen planted wrong transfer functions
+  that must be refused. Constants' facts, slot, `alloca` and global addresses, and a leaf's soundness
+  are axioms. *(Until D1100, facts were held to the interpreter at `i1`–`i4` and used at every width
+  to 64 — D695.)*
 - **Scoped facts are read where something stands, never made into unions** (D694, D697): a `trap`-mode
   operation that its operands' facts or a dominating condition prove cannot trap becomes the pure
   `poison`-mode node; a `freeze` of a value never poison is the value; a use of the skeleton reads an
