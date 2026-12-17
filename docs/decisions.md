@@ -2379,6 +2379,9 @@ red-zone decision. *A hook per rewrite* (LLVM's `eliminateFrameIndex`, `emitProl
 `hasFP`, `hasReservedCallFrame`…) — a closed list is D158's rule.
 **Why:** the layout is the part with no target judgement; what the layout becomes in instructions is.
 **Revisit when:** the second target is framed.
+**Revisited (2026-12-17, D1353, D1357, D1358):** the roles exist, so the hook has its working default
+(`resolve_frame`) and the prologue and epilogue are written by the shared pass from them for every
+target; A64 overrides the hook only for the address rewrite its undescribed forms need.
 
 ## D165. The layout: record on top, saved registers below it, then slots by alignment and size, then the outgoing area
 *2026-12-11 · `aarch64.md` § The frame*
@@ -2394,6 +2397,9 @@ not shared: slot colouring is not done (trigger: measured frame sizes). Shrink-w
 caller's frame, against `aarch64.md`'s picture; *`sub sp` first, plain stores* — one more instruction.
 **Why:** this is clang's Darwin sequence, and every offset in the save area is under the pair range
 (512) for up to ten saved registers.
+**Refined (2026-12-17, D1355, D1357):** the slots are ordered by gain per byte before alignment and
+size, which leaves A64's order unchanged (one tier, no gain); the sequence is now the shared pass's
+pair-style one, with A64's `stp`/`ldp` as its roles.
 
 ## D166. After the frame pass every address is `sp`-relative; `x16` reaches what an instruction cannot
 *2026-12-11 · `mir.md` § The frame*
@@ -2413,6 +2419,9 @@ encoding* — hides the far case from the verifier.
 **Why:** `sp` offsets are positive and aligned, so nearly all encode; the rest cost two instructions,
 visible in the text and the checker.
 **Revisit when:** `alloca` or realignment is built.
+**Generalised (2026-12-17, D1352, D1359, D1363):** a target with frame twins has them rewritten to its
+stack-relative forms by the shared pass, through an address in a virtual register (made before
+allocation by the bound) where they are far; `x16` remains A64's alone.
 
 ## D167. A leaf with no calls, no saved registers and slots within 128 bytes has no frame
 *2026-12-11 · `aarch64.md` § The frame*
@@ -8550,6 +8559,9 @@ on A64. An interrupt handler is a convention, not code. A64 keeps its scratch `x
 generic frame would cover only A64.
 **Why:** every fact used here is already in the description, so the generic frame covers all three
 machines.
+**Built (2026-12-17, R7, D1350–D1363):** the roles' shapes are D1350–D1352, the tiers D1354, the order
+D1355, the bound D1359, and the three machines' frames D1357, D1358 and D1360. One change from the text
+above: the bound counts 2b − 1 bytes per value (its slot at worst alignment), not one.
 
 ## D997. The legal table has an availability row per operation family
 *2026-12-16 · `retro-targets.md` § 2.6 · refines D100; D101 becomes A64's row · built by D1200–D1216*
@@ -10955,3 +10967,186 @@ The check does not run in the compiler.
 result fixed by the description; *trusting derivation* — D262 forbids it.
 **Why:** the description is fixed when EMIT is built, so a check in the gate is a check of every
 compile; a test also shows the check refuting a wrong pattern.
+
+## D1350. A save or restore role says how it moves the stack pointer: at an offset, pre- or post-indexed, push or pop
+*2026-12-17 · `backends.md` § The frame · `backend/…/roles.sysl` (`SetMove`, `SetRole`)*
+
+**Question:** D996 made saves and restores roles, but a role was only a form and a register list. A64
+stores its lowest pair pre-indexed and the rest at offsets; Bitty8 pushes; the 48K's `MOVEM` writes its
+base back. The frame code cannot be written without knowing which.
+**Decision:** `SetRole` carries a `SetMove`: `SmAt` (at `offset`, the stack pointer unmoved), `SmPre`
+and `SmPost` (the offset operand moves the stack pointer before or after), `SmPush` and `SmPop` (the
+form moves it by the bytes it moves). It also names the operands that are the stack pointer (`sp`) and,
+for a returning restore, the list position the link register's restore becomes `pc` (`ret`). A target
+whose save set pushes is *push-style*: the saves are pushed, highest group first, before the locals
+are made; one whose save set is at offsets is *pair-style*: the save area is made, then stored into.
+**Alternatives:** *a hook per target for the save sequence* (LLVM's `spillCalleeSavedRegisters`) —
+the shape is data, and three machines need three shapes of one sequence; *infer the move from
+semantics* — an instruction's write-back is in its semantics, but the frame code needs the shape
+before an instance exists.
+**Why:** five words cover every save instruction of the three machines, and the verifier checks each
+against the form's operands.
+
+## D1351. Frame roles: a form, the immediate it moves by, and which register operands are the stack or frame pointer
+*2026-12-17 · `backends.md` § The frame · `backend/…/roles.sysl` (`FrameRole`, `sp_moves`, `link`, `unlink`, `set_fp`, `sp_from_fp`, `probe`, `addr_add`)*
+
+**Decision:** every other instruction of a prologue or epilogue is a `FrameRole`: a form, the name of the
+immediate it takes (`imm`), whether it subtracts it (`subtracting`, A64's `sub sp`), whether it wraps at
+the address width (`wrapping`, Bitty8's `ADD SP, #nn` with a 16-bit immediate), and the operands that are
+the stack pointer, the frame pointer or the address being built. `sp_moves` lists the stack-pointer
+moves; `link`/`unlink` make and undo a frame in one instruction (the 48K's `LINK`/`UNLK`); `set_fp` and
+`sp_from_fp` set the frame pointer and restore the stack pointer from it; `probe` touches a large frame;
+`addr_add` adds an immediate to an address register. A missing role is a refusal naming it, never a
+silent omission (D158).
+**Why:** these are all `x = y + imm` on fixed registers; the role says which register and which field,
+and the frame pass computes the immediate.
+
+## D1352. A frame object is reached through a twin form, rewritten to the target's stack-relative form within reach
+*2026-12-17 · `backends.md` § The frame · `backend/…/roles.sysl` (`AccessRole`), `b8/…/ops.sysl`, `k48/…/ops.sysl`*
+
+**Question:** before the frame is laid out, a slot access has no offset. A64 has `AmFrame` in its
+hand-written `MOp`. Bitty8 and the 48K have only `[SP+o]` and `[r15 + off]`, whose offsets are fixed
+numbers.
+**Decision:** a target names, for each stack-relative load, store and address form, a **twin**: the
+same form with a frame-object operand (`@operand s: SlotId`) and an offset. `access_role(twin, final,
+offset)` says the twin becomes `final` with the slot's distance from the stack pointer in `offset`;
+`.through(via, base)` names the form used through an address register when the distance is beyond
+`final`'s reach. The twins have no encoding (the verifier allows that for a form with a frame object
+only). A twin's semantics is stated through `s.frame(BaSlot("s"), off)`, so D937's all-or-none holds.
+Its effects must be within the final form's, and the final form may also read state (Bitty8's `SP`) or set
+a state the twin leaves unspecified (the 48K's `ADDI` sets flags). The twins come at the end of each
+`BOp` and `KOp`, so no other form's index moves.
+**Alternatives:** *an address mode on every memory form* (A64's `AmFrame`) — needs a hand-written op
+type and doubles every memory form's description; *a frame-index pseudo-operand rewritten by a hook*
+(LLVM's `eliminateFrameIndex`) — hides the semantics, which the twins state.
+**Why:** a twin is checked by the same semantic check as every form, and the pass that rewrites it
+needs only the role.
+
+## D1353. `frames` says the shared pass writes the target's frame, and the verifier then asks for every role it needs
+*2026-12-17 · `backends.md` § The frame · `backend/…/desc.sysl` (`frames`), `backend/…/verify_roles.sysl`*
+
+**Decision:** `TargetDesc.frames` is set by a target the shared frame pass frames (all three). Then
+`verify_target` asks for a return form, at least one stack-pointer move, a save and a restore set when
+a bank keeps registers across a call or the frame keeps a record or a link register, the frame-pointer
+set when the frame keeps a record, the stack pointer when a role names it, and a spill and a reload for
+every class with an allocatable register, each a frame access where the target has any (so a target
+spills before it allocates, and the bound sees every spill). The default `Target.frame` is now `resolve_frame` (D164's
+exception closes: the roles exist).
+**Why:** the description is complete or refused at build time, not at the first function that needs a
+missing role.
+
+## D1354. Reach tiers come from the final form's encodings
+*2026-12-17 · `retro-targets.md` § 4; `backends.md` § The frame · `backend/…/frame_code.sysl` (`access_tiers`, `reach_of`, `shortest_reach`, `tier_gain`)*
+
+**Decision:** an access role's tiers are the final form's encodings, shortest first, each narrowed by the
+`GdIn` guards on the offset field; an encoding whose guard names another register is kept only when the
+register is the stack pointer (the 48K's two-byte `LW` reaches 252 from r15 and 124 from any other base).
+A final form with no encoding has one tier, its operand's range. The reach is the farthest tier, the
+shortest reach the least over every access role, and the gain of a slot accessed by the role is the bytes
+the shortest tier saves over the longest.
+**Why:** D996's tiers "derived from the immediate ranges" are exactly the encodings, which the encoder
+and the table tests already hold to the assembler.
+
+## D1355. Slots are ordered by accessed first, then frequency-weighted gain per byte, then alignment and size
+*2026-12-17 · `backends.md` § The frame · `backend/…/frame.sysl` (`SlotFact`, `slot_order`)*
+
+**Decision:** refining D165: each slot's gain is the sum over its accesses of the access role's gain
+times the weight of its block's loop depth (`depth_weight`, the allocator's frequency estimate; a block
+outside the CFG weighs 1). Slots with direct accesses come first, by
+gain per byte, largest first; then D165's alignment and size order. A64's single tier gives every slot a
+gain of 0, so its layout is D165's exactly.
+**Alternatives:** *size only* (LLVM's stack layout, with a "large array" heuristic) — puts a hot `int`
+behind a cold buffer; *a knapsack* — the ratio is optimal for the one tier boundary each machine has.
+**Why:** on Bitty8 and the 48K the near tier is a fraction of the frame, so which slot sits in it is
+code size.
+
+## D1356. The stack pointer moves in one step, else two; a wrapping move takes its two's complement
+*2026-12-17 · `backends.md` § The frame · `backend/…/frame_code.sysl` (`sp_steps_of`, `move_sp`)*
+
+**Decision:** a move by `d` is one instance of the first `sp_moves` role that takes `d` (or `-d` when
+subtracting); else two, the first the largest value with its low bits clear that the immediate takes
+(A64's shifted 12-bit immediate), or, for a plain range, its farthest value; else refused (`@f: the
+stack pointer cannot move N bytes in two steps of any of the description's stack pointer moves`). A
+wrapping role reads `d` modulo 2^addr_bits, so Bitty8's 300-byte frame is `ADD SP, #0xFED4`.
+**Why:** A64's two `sub sp` (D166) and every retro frame are one or two steps; a frame needing three is
+past every reach the three machines have.
+
+## D1357. The prologue and epilogue are written from the roles, in one order for every target
+*2026-12-17 · `backends.md` § The frame · `backend/…/frame_code.sysl` (`frame_code`), `backend/…/frame.sysl` (`insert_frame_code`)*
+
+**Decision:** the prologue is: the saves (pair-style: the lowest group pre-indexed or after one move,
+then the rest at offsets; push-style: the saved groups, then the record, pushed highest first), the frame
+pointer set when the frame keeps a record, the probe above `probe_above`, then the locals by `link` (a
+function that moves the stack pointer, on a target with no record) or by `sp_moves`. The epilogue mirrors
+it, and goes before each return form. A caller on a target with a link register but no record saves the
+link register with its saves (the 48K's `MOVEM -[r15], {r9-r11, r14}`); when the last restore holds it
+and the description has `restore_set_and_return`, the restore loads `pc` in its place and the return is
+dropped. A `link` whose immediate cannot take the locals links with none and moves the stack pointer
+after. Every immediate the frame code writes is checked against its operand (`@f: the frame's form 'F'
+cannot take N in its operand 'n'`).
+**Why:** one sequence with role-shaped holes is what A64's, Bitty8's and the 48K's frames share; the
+differences are which roles exist.
+
+## D1358. A64's frame hook keeps only the address rewrite and the frame limit
+*2026-12-17 · `aarch64.md` § The frame · `a64/…/frame.sysl` (`lower_frame`), `a64/…/describe.sysl` (`a64_roles`)*
+
+**Decision:** A64's prologue and epilogue (`stp`/`ldp` pairs, `add x29`, the probe, `sub sp`/`add sp`)
+are the shared pass's, from roles. `lower_frame` keeps: giving `AmFrame` and `MFrameAddr` their `sp`
+distances, through `x16` where an offset does not encode (D166), `MAlloca`'s outgoing area, and the
+refusal of a frame of 2^24 bytes or more before the code is written. These stay because A64's forms are
+hand-written `MOp`s with no encodings in the description, so its tiers and its `x16` route cannot be read
+from it; they move when A64's forms are described (item 12). A64's output is byte-identical over the
+comparison corpus.
+**Why:** the half that is data moved; the half that needs an encoder the description lacks stayed,
+with the reason in the file.
+
+## D1359. The bound: before allocation, a frame that might outgrow the shortest reach makes far accesses address computations
+*2026-12-17 · `retro-targets.md` § 4 · `backend/…/frame.sysl` (`bound_frame`), `backend/…/alloc.sysl`*
+
+**Decision:** for a target with no frame scratch register (D996), before allocation the pass bounds the
+frame: the outgoing area, then the slots in D1355's order, then 2b − 1 bytes per value with an
+allocatable bank (its spill slot at worst alignment). A slot whose last byte may lie beyond the
+shortest reach has each twin access rewritten to `frame_addr` into a new virtual register followed by
+`via` through it, which the allocator then sees. The pass checks every far access first, so a refusal
+leaves the function unchanged: `@f: slot $s may end N bytes from the stack pointer, beyond the R bytes
+'W' reaches, and the description has no way to reach it through an address`.
+**Alternatives:** *a reserved scratch* (A64's `x16`) — a quarter of Bitty8's file; *compile twice*
+(b8cc).
+**Why:** the bound is safe and cheap; a function whose frame is near enough never pays.
+
+## D1360. Bitty8's and the 48K's frames
+*2026-12-17 · `retro-targets.md` § 4 · `b8/…/describe.sysl` (`b8_roles`), `k48/…/describe.sysl` (`k48_roles`)*
+
+**Decision:** Bitty8: `PUSH`/`POP` of one register as push-style save and restore sets, `ADD SP, #nn`
+wrapping as the one stack-pointer move, `RET` as the return, no link register or frame pointer (a
+function that moves the stack pointer is refused), twins for `ST`/`LD` of a byte and a word and for
+`LEA`, reaching 255 through `[SP+o]` and further through `[X±o]` over an address `LEA` and the
+pointer addition `BAddPImm` build. The 48K: `MOVEM`
+through r15 as save and restore sets of up to 15 and 16 registers, the last restore loading `pc`;
+`JALR r0, [r14]` as the return; `ADDI r15, r15, imm` as the move; `LINK r13`/`UNLK r13`; twins for every
+load and store width and for `ADDI d, r15, imm`.
+**Why:** each is its machine's own idiom, and every one is a role of D1350–D1352.
+
+## D1361. Every register class spills; a class within the operand's class spills by its form
+*2026-12-17 · `backends.md` § The frame · `backend/…/verify_roles.sysl`*
+
+**Decision:** Bitty8 spills `r8`, `a` and `b` by the byte twin and every 16-bit class by the word twin;
+the 48K spills `gpr`, `nz` and `frame` by `SW`. A spill role whose form's register operand is a class
+containing the role's class (same bank, every register in it) is accepted. `allocates` stays false on
+both until their selection and allocation exist (R9, R11).
+**Why:** a narrower class is a subset of the operand's, so the form holds every register of it.
+
+## D1362. A spill slot is aligned to its size, up to the stack's alignment
+*2026-12-17 · `backend/…/alloc.sysl`*
+
+**Decision:** a spill slot of b bytes has alignment min(b, stack_align), not b.
+**Why:** Bitty8's stack is byte-aligned, and a 16-bit slot would otherwise ask for realignment.
+
+## D1363. A far address is built from the reach of the address addition, in one or two steps
+*2026-12-17 · `backend/…/frame.sysl` (`resolve_frame`)*
+
+**Decision:** an address beyond `frame_addr`'s reach is `frame_addr` of the farthest distance it takes
+plus `addr_add` of the rest, the candidates being each low-bits-cleared value and the reach itself;
+past two steps it is refused (`@f: slot $s is N bytes from the stack pointer, beyond what 'W' and the
+address addition reach in two steps`).
+**Why:** D166's two-step reach, read from the roles.

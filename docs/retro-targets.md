@@ -369,6 +369,18 @@ register file (LLVM-MOS) is D994 already, without the special case.
 - Interrupt handlers are a convention (`interrupt`: every register callee-saved, return by `RETI`),
   not code.
 
+**Built (R7, 2026-12-17, D1350–D1363).** The shared pass is `backend/frame.sysl` (facts, order,
+layout, the bound, the rewrite of frame twins) and `backend/frame_code.sysl` (tiers, stack-pointer
+moves, the prologue and epilogue as role instances). A slot access on Bitty8 and the 48K is a *twin*
+form naming a frame object (D1352), rewritten to `[SP+o]` or `[r15 + off]` within reach, or through an
+address the bound made before allocation (D1359). Bitty8's frame is `PUSH`es, `ADD SP, #nn` and their
+mirror; the 48K's is one `MOVEM` with `r14`, `ADDI r15`, and a `MOVEM {…, pc}` that returns, or `LINK`
+when the function moves `r15` (D1360). The tiers are read from the encodings (D1354): the 48K's word
+access has two bytes to 124 from any base, two to 252 from `r15`, and four to 65535; Bitty8 has one
+tier, 255. A64's hook keeps only the address rewrite its undescribed forms need (D1358), and its output
+is unchanged byte for byte. One difference from the bullet above: Bitty8's saves push whichever
+registers the convention keeps (`Y`, and `X` where a convention keeps it), one `PUSH` each.
+
 ## 5. Selection by extraction on these machines
 
 The foundation audit's items 1, 11 and 12 (`foundation.md` § Ranked follow-up items) build proved
@@ -533,8 +545,8 @@ Each of these is a requirement on an existing item, not a new item:
   jump-table role (D1002), and the state save and restore roles. **Done (2026-12-17, D1220–D1227):**
   each is data in `TargetDesc` checked by `verify_target`, and Bitty8 and the 48K fill their register
   names, copies, jump, calls, frame sets, jump table and frame facts (`b8/describe.sysl`,
-  `k48/describe.sysl`). Their spill and reload roles wait for R7's frame, as their stack forms take an
-  offset, not a frame object; until then they do not allocate (D1224);
+  `k48/describe.sysl`). Their spill and reload roles came with R7's frame twins (D1352, D1361); they
+  still do not allocate (D1224) until their selection and allocation exist;
 - **foundation item 7 (the shared pipeline):** a target supplies its legal table from its own member,
   in the per-family shape of D997;
 - **foundation items 11 and 12 (extraction, costs):** the cost of a form is its size as a function of
@@ -551,7 +563,7 @@ members and are tested on A64 and the toy target before either new target uses t
 | R4 | **Done (2026-12-17, D1180–D1185).** **Flags as SSA values** (D992, *shared*): implicit state operands derived from effects, state classes of one register, rematerialisation and the state roles, the verifier's liveness rule in place of adjacency; A64 stays green, its objects byte for byte as before; Bitty8's and the 48K's operands derived and tested; the toy of `backend/tests_state.sysl` runs a carry across a load, a recomputed carry and a saved `z` | foundation item 1 | D992 |
 | R5 | **Rung 3 for both**: level-0 inversion over multi-output forms and the level-1 catalogue search (D999, *shared*), on the extraction of foundation item 11; legal coverage for both tables. Each description names its `int_classes` and its immediate `preds` for level 0 to reach it (D1296, D1297) | R3, R4, foundation items 6 and 11 | D999 |
 | R6 | **Conventions and the runtime** (D998, D1003, *shared* CC primitives): `in_place(k)`, named callee conventions, Bitty8's ABI and its `-mint32`/`-mdouble=32` features, the 48K's ABI; EMIT's portable builtins (soft float first), checked against the IR interpreter | step 7 | D998, D1003 |
-| R7 | **The frame generalised** (D996, *shared*): optional link register and frame pointer, frame roles, reach tiers, the pre-allocation frame bound; the 48K's frame from `MOVEM`/`LINK`; A64's `stp` pairing moved to the roles | foundation item 16 | D996 |
+| R7 | **Done (2026-12-17, D1350–D1363).** **The frame generalised** (D996, *shared*): optional link register and frame pointer, frame roles, reach tiers, the pre-allocation frame bound; the 48K's frame from `MOVEM`/`LINK`; A64's `stp` pairing moved to the roles | foundation item 16 | D996 |
 | R8 | **Done (2026-12-17, D1130–D1139).** **Objects and the linker** (D1004): the relocation tables above, flat-image output and archives in `emit-ld`, readers and writers for `.b8o`/`.b8a`/`.k48o`/`.k48a`, the byte-identical-image test | — (parallel to R5–R7) | D1004 |
 | R9 | **The 48K runs, rungs 4–7**: allocation (unchanged allocator), the switch lowering with the `CASE` role (D1002, *shared*), code models (D1001), `k48run/` with `k48emu`, the conformance suite on three paths | R5–R8; a yalibc port for the 48K (cross-repository, reported to its owner) | D1001, D1002, D1005 |
 | R10 | **Location-polymorphic operands** (D994, *shared*): form families, the derived fold table, spill cost per use; measured on A64 (no change expected) and on Bitty8's selection | R5 | D994 |

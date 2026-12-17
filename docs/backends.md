@@ -470,8 +470,9 @@ flag state across an operation that clobbers it, through one register value. A64
 
 **Decided (Claude, 2026-12-17, D1220, D1223–D1227):** the roles are `TargetDesc.roles`, a `Roles[F, C]`
 (`backend/roles.sysl`), and the frame's facts are `TargetDesc.frame`, a `FrameDesc`. The `Target` trait
-is derived from the description. A target writes `description()` and the `frame` hook; the other 32
-methods are defaults reading the description, and no target overrides one.
+is derived from the description. A target writes `description()`; the `frame` hook has a default since
+R7 (D1353), which A64 overrides (D1358), and the other methods are defaults reading the description,
+which no target overrides.
 
 | role | data | checked (`backend/verify_roles.sysl`) |
 |---|---|---|
@@ -483,19 +484,34 @@ methods are defaults reading the description, and no target overrides one.
 | save set, restore set, restore set that returns (D996) | `set_role(form, operands, max)` | names operands, each physical registers, register values, a list or a mask; `max` at least 1, and equal to the count of single registers where there is no list or mask |
 | jump table (D1002) | `JumpTableRole(form, index, bound, entry_bytes, base, inline)`, `base` one of `TbAbsolute`, `TbTable`, `TbJump` | entries of 1, 2, 4 or 8 bytes; no result; the index is a register it reads; the bound, if named, an immediate |
 | state save and restore (D1183) | `TargetDesc.state_roles` | as before, and a save names its class (D1226) |
+| set moves (D1350) | `.at(offset, move)`, `.moving(move)`, `.on_sp(operands)`, `.returning(k)`: `SmAt`, `SmPre`, `SmPost`, `SmPush`, `SmPop` | an offset operand for `SmAt`/`SmPre`/`SmPost`; every register operand a list member or a named stack pointer |
+| return, stack-pointer moves, link, unlink, frame pointer set, stack pointer from it, probe, address addition (D1351) | `roles.returns`; `frame_role(form, imm)` with `.subtracting()`, `.wrapping()`, `.on_sp`, `.on_fp`, `.on_addr` | the immediate is one; every register operand named as the stack pointer, the frame pointer or the address |
+| frame access, frame address (D1352) | `access_role(twin, final, offset)` with `.on_sp(base)`, `.through(via, base)` | the twin has one frame object and no encoding; the final form an offset immediate; the twin's semantic effects within the final form's, which may also read state or set a state the twin leaves unspecified |
 
 `FrameDesc` holds the stack's alignment, the red zone, whether every frame carries a record, and the
-frame pointer, link register and scratch register, each optional: a member answers `NOREG` for one
-that is absent (D996, D1227). `TargetDesc.allocates` says the shared allocator runs on the target, which
-then owes a copy between every two classes of one bank and width, a spill and a reload of every class
+frame pointer, link register, scratch register and stack pointer, each optional: a member answers
+`NOREG` for one that is absent (D996, D1227), and the size above which a frame is probed.
+
+**The frame (Decided (Claude, 2026-12-17, D1350–D1363)).** A target that sets `TargetDesc.frames` is
+framed by the shared pass, and `verify_target` asks for every role the pass may need (D1353). Before
+allocation, a target with no scratch register has its frame bounded and far twin accesses made address
+computations on virtual registers (D1359). After allocation the pass gathers each slot's facts (size,
+alignment, accessed, gain by loop depth), lays the frame out (record, saves, slots by gain per byte, then
+alignment and size, then the outgoing area; D1355), rewrites twins to their final forms by the reach
+tiers read from the encodings (D1354, D1363), and inserts the prologue and an epilogue before each return
+(D1357), the stack pointer moving in one or two steps (D1356). The code is `backend/frame.sysl` and
+`backend/frame_code.sysl`; the tests are `backend/tests_frame_pass.sysl` (a toy target exercising every
+role and refusal), `b8/tests_frame.sysl` and `k48/tests_frame.sysl`.
+
+`TargetDesc.allocates` says the shared allocator runs on the target, which then owes a copy between every two classes of one bank and width, a spill and a reload of every class
 with an allocatable register, and a jump (D1224). Forms are described in the op type's order, and a
 member finds a form's description at its place (D1225).
 
 | target | fills |
 |---|---|
 | A64 | copy (`MCopy`, every class), a spill and reload of each class (`str`, `ldr` at a frame object), `b`, the calls with their stack bytes and `casp` (D488), the thread-local access as calling out, `alloca` and its restore as moving the stack pointer, `stp`/`ldp` pairs as the sets; frame 16 bytes, red zone 128, record, `x29`, `x30`, scratch `x16` |
-| Bitty8 | copies `LD A, B`, `LD B, A`, `MOV X, D`, `MOV D, X`; `JR`; `CALL nn`, `CALL X`; `PUSH` and `POP` of one register as the sets; `JMP X` over absolute words as the jump table; a byte-aligned stack and no frame registers; does not allocate yet |
-| 48K | copy `ORI d, s, 0`; `BRA`; `JAL`, `JALR`; `MOVEM` with write-back as the sets (store of up to 15, load of up to 16, a load with pc returning); `CASE`, bounded, inline, relative to the jump; a 4-byte stack, frame pointer `r13`, link register `r14`; does not allocate yet |
+| Bitty8 | copies `LD A, B`, `LD B, A`, `MOV X, D`, `MOV D, X`; `JR`; `CALL nn`, `CALL X`; `PUSH` and `POP` of one register as the sets; `JMP X` over absolute words as the jump table; a byte-aligned stack and no frame registers; `RET`, `ADD SP, #nn` wrapping, the twins of `ST`, `LD` (byte and word) and `LEA` with their `[SP+o]` and `[X±o]` forms, a spill and reload of every class (D1360, D1361); does not allocate yet |
+| 48K | copy `ORI d, s, 0`; `BRA`; `JAL`, `JALR`; `MOVEM` with write-back as the sets (store of up to 15, load of up to 16, a load with pc returning); `CASE`, bounded, inline, relative to the jump; a 4-byte stack, frame pointer `r13`, link register `r14`, stack pointer `r15`; `JALR r0, [r14]`, `ADDI r15`, `LINK`/`UNLK`, the twins of every load and store width and of `ADDI d, r15`, `SW`/`LW` as every class's spill and reload (D1360, D1361); does not allocate yet |
 
 What can't be data is a **hook**. This is the whole list. Adding one is a design change with its own
 decision.
@@ -504,7 +520,7 @@ decision.
 |---|---|---|
 | `materialize(value, class)` | the sequence that puts a constant in a register (A64 `movz`/`movk`/`orr`) | load from a constant pool using `load_imm` |
 | `expand_pseudo(instr)` | turns a pseudo into real forms after allocation | none: a target with no pseudos needs none, and a pseudo with no expansion is refused by the checks |
-| `frame(frame) -> (prologue, epilogue)` | anything beyond the generic frame (D33): A64's `stp` pairing, red zones, stack probes | the generic frame built from `spill`, `reload` and `sp_adjust` |
+| `frame(f, reg, frame)` | what the frame needs beyond the roles; A64's is the rewrite of its `AmFrame` addresses through `x16`, which its undescribed forms need (D1358) | `resolve_frame`: twins rewritten from the roles (D1352); the prologue and epilogue are the shared pass's either way (D1357) |
 | `classify_override(arg)` | a convention the CC rules can't express | none |
 | `legalize_custom(key)` | a rewrite the pattern table can't express (D100) | none |
 | `peephole_custom(window)` | a peephole that is not a data rule | none |
