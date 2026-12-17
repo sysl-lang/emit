@@ -171,6 +171,15 @@ Each form has a `sem`: a list of **effects** over its operands and machine state
 expand after allocation have semantics too, so the interpreter runs them before they are expanded.
 The vocabulary is next.
 
+**Decided (Claude, 2026-12-16, D930, D931, D933, D934):** a `Sem` (`backend/sem.sysl`) is a
+straight-line list of steps in SSA order, each with its width, built by `s.add(a, b)` and the like and
+printed one a line (`%4:32 = add %0, %1`). A form whose meaning is the convention's or the frame's (A64's
+`call`, `ret`, `arg`, the frame pass's forms, `alloca`, `tlv`) is the single step `model(reason)`, and the
+shared machine model runs it. `bind_sem` binds a form's semantics to one instruction, its operand names
+becoming the instruction's values, numbers and successors; `eval_sem` runs it on the target's
+`SemHost`, which supplies values, state, memory and its faults, frame and symbol addresses and the
+floating-point arithmetic.
+
 ### What is derived
 
 | artifact | derived from | written by hand today in A64 |
@@ -178,7 +187,7 @@ The vocabulary is next.
 | mnemonic and printer | syntax, operand kinds | derived (D897, D902): `a64/describe.sysl`, `print.sysl`'s holes |
 | operand count, classes, flag use | operands, effects | derived (D897): `a64/describe.sysl` |
 | MIR verifier | operands | `level.sysl` |
-| MIR interpreter step | semantics | `run.sysl`'s match over every op |
+| MIR interpreter step | semantics | derived (D935): `a64/semantics.sysl`, run by `backend/sem.sysl`'s `eval_sem`; the machine model (calls, the frame) stays `run.sysl`'s |
 | encoder, decoder, disassembler | encoding, syntax | the encoder: `encode.sysl`, through the shared bit patterns (D171); no decoder yet |
 | assembly parser | syntax, aliases | not yet written |
 | simulator of encoded bytes | decoder + semantics | none |
@@ -197,18 +206,31 @@ them comes a small set of machine primitives (D152):
 | primitive | meaning |
 |---|---|
 | `r(op)`, `set(op, e)` | read or write a register operand at its class's width. The class states what a write does to the rest of the register (A64 `w`: zero to 64 bits; x86 8-bit: keep the rest; a register pair: both halves). |
-| `flag(name)`, `set_flag(name, e)` | named 1-bit state such as NZCV, a carry or a zero flag. A target's flags are declared once with the register file. |
+| `state(name, w)`, `set_state(name, e)` | named machine state of a declared width: A64's `nzcv` (4 bits), `fpcr` and `fpsr` (64). A carry or a zero flag is a 1-bit state. A target's states are declared once in its description (D932). |
 | `load(w, addr)`, `store(w, addr, e)` | memory, in the layout's endianness |
 | `pc`, `branch(target)`, `branch_if(c, target)` | control flow |
 | `trap(kind)` | `brk`, `udf`, or an x86 `#DE` on division |
 | `call(target)`, `ret` | handed to the shared machine model, which applies the CC (D124, D128) |
 | `unspec(w)` | a result the architecture leaves unspecified: any value, chosen nondeterministically |
-| `let x = e` | naming a value, so a large expression is not repeated |
+| `require(c, kind)` | a condition the machine faults without, such as `sp`'s alignment; the host says what failing it means (D941) |
+| `float(op, …)`, `raised(step)` | a floating-point operation by the IR's name, rounding in a mode given as an operand where it rounds; the flags it raised (D938) |
+| `frame(base, off)`, `sym(name, off)` | a frame object's or a symbol's address, which the machine model places |
+| `model(reason)` | the instruction is the machine model's (D931) |
+
+A step's value is named by being a step, so there is no `let`: every step is a value, and any later
+step may read it (D930).
 
 Machine semantics is **total**: a machine instruction has no poison and no undefined behaviour. Where
 the architecture leaves something unspecified (x86 `bsf` of zero, flags after `mul`), it says `unspec`,
 and every check treats that as "any value", so a rule is right only if it is right for all of them.
-This is the Sail/ASL view of an ISA, cut down to what a code generator needs. A vocabulary as large as
+**Decided (Claude, 2026-12-16, D936):** in the evaluator a division by zero answers 0, a signed `MIN /
+−1` the wrapped quotient, a shift amount is taken modulo the width, and `unspec` is 0, one choice of the
+"any value" the checks consider; a description that means a value at those edges selects it, as A64's
+`sdiv` does. **Decided (Claude, 2026-12-16, D938):** rounding and the status flags are explicit: a
+rounding step reads its mode (A64: `FPCR` bits 22–23), and the flags it raised are ORed into `fpsr` by
+the description, so the environment of D540–D559 is data the checks see.
+
+This is the Sail/ASL view of an ISA, cut down to what a code generator needs (D939). A vocabulary as large as
 ASL's would make the checks slow and the descriptions long. A vocabulary built from the IR's operations
 makes an instruction and the IR it implements comparable term by term.
 
@@ -255,7 +277,7 @@ message naming the form, the key or the register:
 | **register file**: units cover every register; sub-registers compose; every class is non-empty and has an encoding for each member; allocatable ∩ reserved = ∅; callee-saved ⊆ registers; every operand class has an allocatable register; every `fixed` register is in its operand's class | the allocator's assumptions |
 | **roles**: every required role is filled; copy is defined between every pair of classes a CC or a rule can make meet | allocation and the frame never ask for something absent |
 | **calling convention**: every IR type that can cross a boundary classifies under every CC, for arguments and results, named and variadic; every register a CC assigns is in a class that can hold that type; callee-saved and clobbered partition the allocatable set | the boundary is total |
-| **semantics**: every form has semantics, or a declared `opaque` with a reason (the system registers, barriers); every expression is width-correct | the interpreter and the checks reach every form |
+| **semantics**: every form has semantics, or is the machine model's with a reason; every step is width-correct and names what its form and target have; each value written once, each label branched to; state agrees with the effects (D937) | the interpreter and the checks reach every form |
 | **dead forms**: every form is reached by a rule, a role, a hook or an alias, or is marked `asm_only` | no description rots unused |
 
 **Decided (Claude, 2026-12-16, D853, D858, D859):** `verify_target(t)` (`backend/verify.sysl`)
@@ -455,6 +477,12 @@ green and adds the description's tests beside them. No step is big-bang.
 4. **Add semantics** to each form and derive the interpreter step. Run every existing D128 test through
    both `run.sysl` and the derived step, and require identical results before retiring `run.sysl`'s
    op match. The machine model (memory, frame slots, calls) stays shared code.
+   **Done (D930–D941):** `a64/semantics.sysl` describes all 967 forms, twenty of them (fourteen
+   variants) the machine model's; `verify_target` checks them (D937). Every D128 test ran through both
+   steps with identical results, and **(Decided (Claude, 2026-12-16, D935))** so did every form's legal
+   instances on boundary values, every flag setting and every rounding mode, since the suite's programs
+   reach only some forms. The op match is retired: `run.sysl` runs every instruction but the model's
+   by its form's semantics.
 5. **Turn on the selection check** (D153) for the 52 rules (D120). Any rule it refutes is a bug, fixed
    in the same piece of work.
 6. **Add encodings**, checked against the system assembler (`clang -c` and `objdump -d`; this machine
