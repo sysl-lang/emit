@@ -147,7 +147,11 @@ memory as poison, and `copy` kept whole until selection.
 
 ## Undefined behaviour
 
-The IR's undefined behaviour is this list and nothing else. The interpreter detects every item.
+The IR's undefined behaviour is this list and nothing else. The interpreter detects every item
+except item 4: a race needs threads, and the interpreter runs one (D482, D646), so it checks items 1,
+2, 3, 5, 6 and 8 and the parts of item 7 that exist (`assume`, `copy` overlap, the runtime
+divisions). Race detection is `foundation.md` ranked item 9. Item 7's `noalias`, `nonnull` and
+`readonly` are reserved (§ Reserved promises and attributes), so nothing yet checks them.
 
 1. An access — a load, a store, a `copy`, a `fill`, or a host function's read or write — through a
    pointer whose provenance does not cover every byte accessed, or whose allocation is dead; a write
@@ -160,14 +164,17 @@ The IR's undefined behaviour is this list and nothing else. The interpreter dete
    least one non-atomic, not ordered by happens-before (the C11 model).
 5. Reaching `unreachable`.
 6. A call whose signature does not match the callee's definition.
-7. Breaking a promise the IR states: a `noalias` parameter that aliases, a `nonnull` that is null, a
-   `readonly` callee that writes, an `assume` whose condition is false, a `copy` (or `memcpy`) whose
+7. Breaking a promise the IR states: an `assume` whose condition is false, a `copy` (or `memcpy`) whose
    source and destination overlap, a runtime division (`__divti3` and its kin) given a zero divisor
    or the signed MIN / −1 (D95).
 8. A poison operand of an operation in a `trap` mode: `add`, `sub`, `mul`, `neg` and `abs` in
    `trap.s`, `trap.u` or `trap.su`, `div.*.trap` and `rem.*.trap` (either operand), and `ftoi.*.trap`.
    Compiled code checks whatever bits the register holds, so it may trap or not, and the IR can
    promise neither a trap nor a poison result (§ Integer arithmetic).
+
+The parameter promises (`noalias`, `nonnull`, `deref`, `readonly`, `nocapture`) are not items of this
+list yet: each joins it, with its interpreter check, when it enters the IR (§ Reserved promises and
+attributes, D970). Alias classes are not an item and promise nothing.
 
 Everything else is defined: either it produces a value (possibly poison) or it **traps**. A trap
 ends the program abnormally and is observable; an optimisation may neither remove one nor introduce
@@ -529,8 +536,11 @@ legalisation it already does) and needs nothing at a load (`ldrh` then `ubfx`), 
 reads the storage wider sees the same zeros the interpreter does.
 
 An alignment is always written; `align 1` is the honest value when nothing better is known. Loads and
-stores may carry an **alias class** (`!class 3`): accesses with different classes do not alias. The
-front end states the classes (C's type-based rules become classes); EMIT never invents them.
+stores will be able to carry an **alias class** (`!class 3`), but **it is reserved**: the IR as built
+has no alias classes, the parser refuses `!` (`this character has no meaning here`), and no item of
+the undefined-behaviour list covers a breach, so under the closed list (D14) a class promises
+nothing. Alias rule 4 of D265 (different classes do not alias) therefore cannot be built from this
+page; it waits for the item below (§ Reserved promises and attributes, D970, D465).
 
 **Marks** give `alloca` a lifetime shorter than the function's. C's variable-length arrays need
 this: a VLA declared in a loop body dies at the end of each iteration (C17 §6.2.4p7), and an
@@ -833,7 +843,7 @@ state; state is a derived analysis.
 ## Functions, globals and attributes
 
 ```
-func @name(%a: i32, %p: ptr noalias nonnull) -> i32  cc c  effects(reads, traps)  file "f.c" { … }
+func @name(%a: i32, %p: ptr) -> i32  cc c  effects(reads, traps)  file "f.c" { … }
 decl @puts(ptr) -> i32  cc c
 global @count : i64 = i64 0, align 8
 global @msg : %a6.i8 = { 0: "hello\00" }, align 1, constant
@@ -869,15 +879,40 @@ global @zero : %pair = {}, align 8
   writer says which it can write (`toolchain.md` § Sections). An `extern`, a `thread_local` and a
   `common` global are placed elsewhere and never have one; the verifier refuses it. It is written
   after `used`, before the linkage. **Decided (Claude, 2026-12-16, D834).**
-- **Function attributes**: `effects(…)` (its effect set; omitted means every effect), `noreturn`,
-  `allocates` (a returned pointer is a fresh allocation), `inline.always`, `inline.never`, `cold`,
-  `denormals(preserve | flush)`. `inline.always` and `inline.never` are written after `used`; a
+- **Function attributes** (built): `effects(…)` (its effect set; omitted means every effect),
+  `inline.always` and `inline.never`, and `file`. `inline.always` and `inline.never` are written after `used`; a
   `decl` takes neither (it has no body to inline), and one function does not take both
   (**Decided (Claude, 2026-12-16, D871)**). Two more arrive with their features: `personality @p` with
   unwinding (Control flow, D20) and `protect(strong | all)` with stack protectors
   (`aarch64.md § The frame`, D43).
-- **Parameter attributes**: `noalias`, `nonnull`, `align A`, `deref N` (at least N bytes are
-  dereferenceable), `readonly`, `nocapture` — each a promise whose breach is undefined behaviour.
+- **Parameter and result attributes** (built): `sext`, `zext` (and `sext from iN`, `zext from iN`),
+  `byval %L` and `sret %L`.
+
+### Reserved promises and attributes
+
+**Decided (Claude, 2026-12-16, D970):** a promise (anything whose breach is undefined behaviour and
+which an optimiser may assume) is part of the IR only when its exact statement as an item of the
+undefined-behaviour list, its check in the reference interpreter, and the parser, printer and
+verifier support exist together. The following are **reserved**: specified, with the spelling they
+will have, but not part of the IR, and a parser refuses them. Each enters with its own decision.
+
+| reserved | intended meaning | what the parser says today |
+|---|---|---|
+| parameter `noalias` | the pointer's accesses alias nothing else the callee reaches (UB item 7) | `` `,` expected, found `noalias` `` (after a parameter's type) |
+| parameter `nonnull` | the pointer is not null (UB item 7) | `` `,` expected, found `nonnull` `` |
+| parameter `align A` | the pointer is a multiple of `A` | `` `,` expected, found `align` `` |
+| parameter `deref N` | at least `N` bytes are dereferenceable | `` `,` expected, found `deref` `` |
+| parameter `readonly` | the callee does not write through it (UB item 7) | `` `,` expected, found `readonly` `` |
+| parameter `nocapture` | the callee does not keep the pointer | `` `,` expected, found `nocapture` `` |
+| memory `!class N` | accesses of different classes do not alias; C's type rules would become classes. It needs its UB item before alias rule 4 of D265 can use it | `this character has no meaning here` (at the `!`) |
+| function `noreturn` | the function does not return (reaching its return is UB) | on a `func`, `` `{` expected, found `noreturn` ``; on a `decl`, `` `layout`, `global`, `decl` or `func` expected, found `noreturn` `` |
+| function `allocates` | a returned pointer is a fresh allocation | the same, at `allocates` |
+| function `cold` | the function is rarely run; D269's frequency estimate names it. Not a promise, reserved because unbuilt. (`cc cold` is a different thing and is built: a calling convention) | the same, at `cold` |
+| function `denormals(preserve \| flush)` | the function's floating-point denormal mode. Not a promise | the same, at `denormals` |
+
+A front end written from this table gets the refusals above, never a silent drop. The parameter
+promises with their interpreter checks were `interpreter.md`'s item 7 as first written (C2); they
+come back with D465's IR change.
 
 ## Source locations
 

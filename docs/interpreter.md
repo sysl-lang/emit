@@ -155,17 +155,19 @@ piece of a type not interpreted yet (a vector) ends the run as an error naming t
 
 The run ends with one of: the function's results, a **trap** (with its location and kind), or an
 **undefined-behaviour report** naming the list item, the operation, its location, and for a memory
-fault the allocation and the offset. Each item of `ir.md § Undefined behaviour` has its check:
+fault the allocation and the offset. Each item of `ir.md § Undefined behaviour` has its check below,
+and every one is built except item 4 (races need threads, which the interpreter does not have yet) and
+the reserved promises of item 7:
 
 | item | checked by |
 |---|---|
 | 1 out-of-provenance or dead access | the provenance, liveness and bounds of every access (a host function's too), a store's target against `constant`, every `free` and `realloc` against the live heap allocations' starts, every `stack.restore` against its activation's live marks |
 | 2 misaligned access | the address against the stated alignment |
 | 3 poison at a decision | every branch condition, selector, address, callee, length, `alloca` size, mark, host function argument, and byte a host function decides on |
-| 4 data race | vector clocks per thread, a last-access record per byte |
+| 4 data race | **not built today**: the interpreter runs one thread (D482, D646). Vector clocks per thread and a last-access record per byte are the design (§ Threads; `foundation.md` ranked item 9) |
 | 5 `unreachable` | reaching it |
 | 6 a call that does not match its callee | the call's signature against the callee's |
-| 7 a broken promise | `noalias` (the accesses through each), `nonnull`, `readonly`, `assume`; the ranges of a `copy` and a `memcpy` against each other |
+| 7 a broken promise | `assume`; the ranges of a `copy` and a `memcpy` against each other; a runtime division's zero divisor and MIN / −1. `noalias`, `nonnull` and `readonly` are reserved (`ir.md` § Reserved promises and attributes, D970), so nothing checks them |
 | 8 poison in a trap mode | every operand of a `trap`-mode operation, a division's dividend and divisor included, before any overflow or zero check; the report names the first poison operand (`add.trap.s: operand 1 is poison`) |
 
 A trap's kind is `overflow` (a `trap`-mode operation), `division by zero`, `division overflow` (MIN /
