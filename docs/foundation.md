@@ -260,8 +260,9 @@ strengthens the foundation, not by run-time speed.
    validation's switch after every optimiser rewrite and after legalisation, flattening, selection,
    allocation and the frame pass. Seeds 0–19,999 at `-O0` and `-O1`, native: 18,761 agree, 408
    proved, 701 and 130 undecided (sampled, budget), 0 refuted, 0 places lost — the same counts as
-   before. The A64 objects of the bench and `cmit/tests/c` at `-O0`–`-O2` are byte-identical;
-   `cmit` over them takes 3.56 s against 3.52 s plain and 13.40 s against 13.13 s with `--validate`.
+   before; the campaign takes 954 s. The A64 objects of the bench and `cmit/tests/c` at `-O0`–`-O2`
+   are byte-identical; `cmit` over them takes 3.57 s against 3.60 s plain and 14.15 s against
+   13.25 s with `--validate` (the survival check's share of a validated compile, about 7%).
 9. **Interpreter threads and race detection (UB item 4).** Seeded scheduling at `sync` operations,
    vector clocks, and per-byte last-access records. It closes C19.
 10. **Done (Claude, 2026-12-17, D1430–D1439).** **Choice enumeration in the interpreter.** Enumerate every `freeze` of `i1`–`i8`, every
