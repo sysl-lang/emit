@@ -647,7 +647,9 @@ after `promote` at `-O1`, ending the checked stage `StRewritten`:**
   (D345): common subexpressions are written once above their users, values sink into the one path
   that uses them, and loop-invariant values leave loops. This page said hoisting waits for `rotate`;
   it does not need to, because a pure node cannot trap, and the cost without a guarded preheader is
-  one operation per entry to the loop;
+  one operation per entry to the loop. The picked values are visited in the order they are written
+  from, users before operands (D1090), since what the loop phase picks for a value may be younger
+  than the value's users;
 - rules as one term language (D342), 88 of them (140 with the rules that read facts, D699), each proved by the exhaustive tier in every
   `sysl test` and by the solver tier at the widths it records (D343, D347);
 - the union audit in every checked compile and class consistency in the tests (D349); a test that
