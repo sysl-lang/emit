@@ -207,7 +207,9 @@ These are undecided and not cheap to decide. Each needs a design of its own.
   a store of another class. An effective-type rule changes with every store and has the same
   problem. This is why LLVM's TBAA semantics have never been written down.
 - **O2. `noalias` semantics.** Is it Tree Borrows, or C `restrict`'s "based on" with per-byte write
-  tags (D465's sketch)? What does the interpreter record, and what does it cost?
+  tags (D465's sketch)? What does the interpreter record, and what does it cost? The model must
+  express Fortran's rule as well as C's (D974): a dummy argument that is modified may not be
+  reached through any other name during the call, which is what nex's `inout` exclusivity gives.
 - **O3. Slot lifetimes.** Slots shorter than their function would allow stack colouring. They meet
   the same `goto` problem as D240.
 - **O4. Optimistic analysis across back edges.** Is it a skeleton SCCP, as D257 says, or an
