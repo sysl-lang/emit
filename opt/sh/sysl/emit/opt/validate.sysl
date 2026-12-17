@@ -1,0 +1,437 @@
+module sh.sysl.emit.opt
+
+import sysl.buf.{Buf, buf}
+import sysl.fmt
+import sysl.rand.{Rng, rng}
+import sh.sysl.emit.ir.*
+import sh.sysl.emit.interp.{IVal, int_val, poison_val, float_val, poison_float, ptr_val, poison_ptr, same, val_text, Outcome, EReturned,
+    EExited, ETrapped, EUndefined, EInconclusive, EError, Options, RunArg, RaValue, RaObject, RaAlias, RaGlobal, FuncRun, MemImage, run_func_with}
+
+// Translation validation of the passes that rewrite a function outside the e-graph (`docs/optimizer.md
+// § Correctness`, item 9; D1380–D1387). In a checked test build each function is run through the
+// interpreter before and after each such pass on the same sampled arguments, and a pass whose output
+// does not refine what it was given is refused, naming the pass, the function, the sample, the
+// arguments and the two outcomes.
+//
+// **What is sampled (D1381).** `VALIDATION_SAMPLES` argument lists a function, each from a generator
+// seeded by the sample's number, so a refusal is reproduced exactly. Sample `k` gives parameter `j` its
+// turn `(j + k) % 8`: an integer 0, 1, all ones, the least and the greatest signed value, poison, then
+// two random values; a float +0, 1, −0, +∞, the quiet NaN, poison, then two random bit patterns. A
+// pointer takes its turn from the sample alone, so one sample can make every pointer parameter alias:
+// a fresh object of `OBJECT_BYTES` random bytes (turns 0, 4, 6, 7), every pointer after the first
+// pointing into the first one's object (1), `null` (2), the first global a store may write, or a
+// fresh object where there is none (3), and poison (5). A function with a parameter of another type
+// is not run.
+//
+// **What is compared (D1382; `docs/interpreter.md § What a comparison checks`).** Each run is limited
+// to `VALIDATION_STEPS` steps. The outcome is the bytes written, how the run ended, and the bytes of
+// every global that is not `extern` and every argument object when it returned. A pass may refine, never
+// widen:
+// - a reference run that is inconclusive, could not be made, or made a choice proves nothing, and
+//   neither does a rewritten run that is inconclusive;
+// - a reference run that reaches undefined behaviour allows anything after what it wrote;
+// - otherwise the rewritten run must write the same bytes and end the same way: the same trap kind,
+//   the same exit status, or results that refine the reference's, and on a return the same memory,
+//   a poison result or byte allowing anything;
+// - a pointer into an allocation made before the call is compared by its allocation and address; one
+//   into an allocation the run made by its offset there, since which slots exist decides where the
+//   next one lands;
+// - the reference is run a second time with every allocation it makes moved (`VALIDATION_PAD`); if
+//   that changes its outcome, the outcome depends on where an allocation landed, which is a choice
+//   the program is not owed, and the sample proves nothing.
+//
+// **Which passes (D1383).** Every rewrite the pass manager writes over a function — `promote` (with
+// `split`'s decisions), `rotate`, and the sessions `egraph` and `back` — and the module phase's
+// `inline` (the caller, with the callee's body in the module), `constant-globals` (each function whose
+// loads it folds, and every function once a global is made constant). `prune` renumbers and removes; it
+// is checked by text, every kept function printing as it did.
+
+// How the destructive passes are checked (D1380): whether the check runs, and a test's hands on it.
+struct Validation
+    on: bool
+    // A test's hand on each pass, as `Checks.tamper` is on the pipeline: called with the pass's name and
+    // the function it wrote, before the check reads it, so a test can plant the wrong rewrite the check
+    // exists to refuse; what it answers is checked and kept.
+    tamper: Option[&Fn(string, &Function) -> &Function] = None
+    // The same hand on `split`'s decisions, before `promote` acts on them.
+    split: Option[&Fn(Split) -> Split] = None
+
+// Every pass checked.
+validation_on() -> Validation = Validation(true)
+
+// None checked: what a compile does unless a test or `--validate` asks.
+validation_off() -> Validation = Validation(false)
+
+// The argument lists a function is run on.
+val VALIDATION_SAMPLES: u32 = 8
+
+// The steps each run may take before it is inconclusive.
+val VALIDATION_STEPS: u64 = 20000
+
+// The size and alignment of the object a pointer argument is given.
+val OBJECT_BYTES: usize = 64
+val OBJECT_ALIGN: u32 = 16
+
+// How far a reference run is moved to see whether its outcome depends on an address.
+val VALIDATION_PAD: u64 = 4104
+
+// What the samples' generators are seeded with.
+val VALIDATION_SEED: u64 = 0x5eed
+
+// How many functions this thread has compared before and after a pass, which is how a test sees that a
+// compile checked nothing.
+@thread_local var validated: u64 = 0
+
+validated_count() -> u64 = validated
+
+// -- sampling ---------------------------------------------------------------------------------------
+
+// An `n`-bit integer whose words are all `fill` but the top one, whose bit `n - 1` is `top`.
+private edge_int(n: u32, fill: u64, top: bool) -> IVal
+    var w: Buf[u64] = buf()
+
+    for _ in 0..<(usize(n) + 63) / 64
+        w.push(fill)
+
+    mask_top(w, n)
+
+    val last = w.len() - 1
+    val bit = u64(1) << u64((n - 1) % 64)
+
+    w[last] = if top then w[last] | bit else w[last] & ~bit
+    int_val(n, w)
+
+// The value of an `n`-bit integer parameter on turn `turn`, random bits from `r` on turns 6 and 7.
+private int_sample(n: u32, turn: usize, r: *Rng) -> IVal = turn match
+    0 -> int_val(n, int_words(n, 0))
+    1 -> int_val(n, int_words(n, 1))
+    2 -> int_val(n, int_words(n, -1))
+    3 -> edge_int(n, 0, true)
+    4 -> edge_int(n, ~u64(0), false)
+    5 -> poison_val(n)
+    _ ->
+        var w: Buf[u64] = buf()
+
+        for _ in 0..<(usize(n) + 63) / 64
+            w.push(r.next_u64())
+
+        mask_top(w, n)
+        int_val(n, w)
+
+// The bits of an `n`-bit float on turn `turn` below 5.
+private float_bits(n: u32, turn: usize) -> u64 = turn match
+    0 -> 0
+    1 -> if n == 32 then 0x3f800000 else 0x3ff0000000000000
+    2 -> if n == 32 then 0x80000000 else 0x8000000000000000
+    3 -> if n == 32 then 0x7f800000 else 0x7ff0000000000000
+    _ -> if n == 32 then 0x7fc00000 else 0x7ff8000000000000
+
+// The value of an `n`-bit float parameter on turn `turn`.
+private float_sample(n: u32, turn: usize, r: *Rng) -> IVal
+    if turn == 5 then return poison_float(n)
+
+    var w: Buf[u64] = buf()
+
+    w.push(if turn < 5 then float_bits(n, turn) else if n == 32 then r.next_u64() & 0xffffffff else r.next_u64())
+    float_val(n, w)
+
+// The index of the first global of `m` a store may write, or `NONE`.
+private writable_global(m: &Module) -> u32
+    for k in 0..<m.globals.len()
+        val g = m.globals[k]
+
+        if !g.constant && !g.is_extern() then return u32(k)
+
+    NONE
+
+// A fresh object of random bytes from `r`.
+private fresh_object(r: *Rng) -> RunArg
+    var bytes: Buf[u8] = buf()
+
+    for _ in 0..<OBJECT_BYTES
+        bytes.push(u8(r.next_u32() & 0xff))
+
+    RaObject(bytes, OBJECT_ALIGN)
+
+// The arguments sample `k` gives `f` of `m` (D1381), or `None` when a parameter's type is one no
+// sample gives.
+sample_args(m: &Module, f: &Function, k: u32) -> Option[Buf[RunArg]]
+    var r = rng(VALIDATION_SEED, u64(k))
+    val params = m.sig_at(f.sig).params
+    var out: Buf[RunArg] = buf()
+    var first = NONE
+    val pb = m.ptr_bits
+
+    for j in 0..<params.len()
+        val turn = (j + usize(k)) % 8
+
+        m.type_at(params[j]) match
+            TInt(n) -> out.push(RaValue(int_sample(n, turn, &r)))
+            TFloat(F32) -> out.push(RaValue(float_sample(32, turn, &r)))
+            TFloat(F64) -> out.push(RaValue(float_sample(64, turn, &r)))
+            TPtr(_) ->
+                val g = writable_global(m)
+
+                out.push(k % 8 match
+                    1 -> if first == NONE then fresh_object(&r) else RaAlias(first, 0)
+                    2 -> RaValue(ptr_val(pb, 0, 0))
+                    3 -> if g != NONE then RaGlobal(g, 0) else fresh_object(&r)
+                    5 -> RaValue(poison_ptr(pb))
+                    _ -> fresh_object(&r))
+
+                if out[j] is RaObject(_, _) then first = u32(j)
+            _ -> return None
+    end for
+
+    Some(out)
+end sample_args
+
+// The arguments as a refusal names them: `i32 -1, ptr to a fresh object, ptr @g`.
+args_text(m: &Module, args: Buf[RunArg]) -> string
+    var parts: Buf[string] = buf()
+
+    for a in args
+        parts.push(a match
+            RaValue(v) -> val_text(v, [])
+            RaObject(bs, _) -> s"ptr to a fresh object of ${bs.len()} bytes"
+            RaAlias(i, off) -> if off == 0 then s"ptr to the object of argument ${i}" else s"ptr ${off} bytes into the object of argument ${i}"
+            RaGlobal(g, off) -> if off == 0 then s"ptr @${m.globals[usize(g)].name}" else s"ptr @${m.globals[usize(g)].name} + ${off}")
+
+    parts.join(", ")
+
+// -- comparing -------------------------------------------------------------------------------------
+
+// Whether `a` begins with `b`.
+private begins(a: Buf[u8], b: Buf[u8]) -> bool
+    if a.len() < b.len() then return false
+
+    for k in 0..<b.len()
+        if a[k] != b[k] then return false
+
+    true
+
+// Whether a provenance names an allocation the run made itself, of the `before` made before its call.
+private made_in_run(prov: u32, before: u32) -> bool = prov > before
+
+// Whether result `a` of the rewritten run refines result `b` of the reference (D1382).
+private value_refines(b: IVal, a: IVal, br: FuncRun, ar: FuncRun) -> bool
+    if b.poison then return true
+
+    if a.poison || a.ptr != b.ptr || a.fp != b.fp || a.bits != b.bits then return false
+
+    if !b.ptr || !made_in_run(b.prov, br.before) then return same(a.w, b.w) && a.prov == b.prov
+
+    if !made_in_run(a.prov, ar.before) then return false
+
+    b.w[0] -% br.outcome.places[usize(b.prov - 1)].base == a.w[0] -% ar.outcome.places[usize(a.prov - 1)].base
+
+// A byte of an image as a refusal names it.
+private byte_text(im: MemImage, j: usize, before: u32) -> string =
+    if im.poisoned[j] then "poison"
+    else if made_in_run(u32(im.frag[j] >> 8), before) then s"byte ${im.frag[j] & 0xff} of an address the run made"
+    else "0x" + fmt.hex(im.data[j], 2)
+
+// Whether byte `j` of image `a`, not poison, refines byte `j` of `b`, not poison either: an address the
+// run made byte for byte of the same place in its pointer, anything else the same value and fragment.
+private byte_refines(b: MemImage, a: MemImage, j: usize, bn: u32, an: u32) -> bool
+    val bf = b.frag[j]
+    val af = a.frag[j]
+
+    if made_in_run(u32(bf >> 8), bn) then made_in_run(u32(af >> 8), an) && bf & 0xff == af & 0xff else a.data[j] == b.data[j] && af == bf
+
+// Where the rewritten memory `a` fails to refine the reference `b`, or "".
+private memory_differs(br: FuncRun, ar: FuncRun) -> string
+    for x in 0..<br.images.len()
+        val b = br.images[x]
+        val a = ar.images[x]
+
+        for j in 0..<b.data.len()
+            if b.poisoned[j] then continue
+
+            if !a.poisoned[j] && byte_refines(b, a, j, br.before, ar.before) then continue
+
+            return s"${b.name} + ${j} holds ${byte_text(a, j, ar.before)} after and ${byte_text(b, j, br.before)} before"
+
+    ""
+end memory_differs
+
+// Why run `ar` of a rewritten function fails to refine run `br` of the one it was given, `Some("")`
+// when the outcomes themselves differ, or `None` when it refines or the pair proves nothing (D1382).
+compare_runs(br: FuncRun, ar: FuncRun) -> Option[string]
+    val b = br.outcome
+    val a = ar.outcome
+
+    b.end match
+        EInconclusive(_) -> return None
+        EError(_) -> return None
+        _ -> ()
+
+    if b.choices > 0 then return None
+
+    if a.end is EInconclusive(_) then return None
+
+    if b.end is EUndefined(_, _, _) then return if begins(a.output, b.output) then None else Some("")
+
+    val differs = if !same_bytes(a.output, b.output) then Some("") else b.end match
+        EReturned(bs) -> a.end match
+            EReturned(as_) ->
+                var ok = bs.len() == as_.len()
+
+                for k in 0..<bs.len()
+                    if ok && !value_refines(bs[k], as_[k], br, ar) then ok = false
+
+                if !ok then Some("")
+                else
+                    val m = memory_differs(br, ar)
+
+                    if m == "" then None else Some("; " + m)
+            _ -> Some("")
+        EExited(c) -> if a.end is EExited(d) && d == c then None else Some("")
+        ETrapped(kind, _) -> if a.end is ETrapped(k2, _) && k2 == kind then None else Some("")
+        _ -> Some("")
+
+    differs
+end compare_runs
+
+// Whether two byte buffers are equal.
+private same_bytes(a: Buf[u8], b: Buf[u8]) -> bool = a.len() == b.len() && begins(a, b)
+
+// A run as a refusal names it: `ret i32 1`, or `wrote "ab", then trap (overflow) at …`.
+run_text(r: FuncRun) -> string = if r.outcome.output.is_empty() then r.outcome.text() else s"wrote \"${r.outcome.output_text()}\", then ${r.outcome.text()}"
+
+// -- probing ---------------------------------------------------------------------------------------
+
+// What a function did before a pass rewrote it: its name, and each sample that proved something, with
+// its number, its arguments and its run.
+struct Probe
+    name: string
+    samples: Buf[u32]
+    args: Buf[Buf[RunArg]]
+    runs: Buf[FuncRun]
+
+// How a validation run is limited: `VALIDATION_STEPS` steps, a thousand frames and 4 MiB, `freeze`
+// picking zero.
+run_options(name: string, pad: u64 = 0) -> Options = Options(name, false, 0, VALIDATION_STEPS, 1000, 4194304, pad)
+
+// Function `f` of `m`, as `m` now holds it, run on each sample (D1381). A sample whose run proves
+// nothing is left out, so the rewritten function is not run on it: one inconclusive, one that could not
+// be made, one that made a choice, and one whose outcome moves when its allocations do (D1382).
+probe(m: &Module, f: &Function) -> Probe
+    var p = Probe(f.name, buf(), buf(), buf())
+
+    if !f.is_defined() then return p
+
+    for k in 0..<VALIDATION_SAMPLES
+        val args = sample_args(m, f, k) match
+            Some(a) -> a
+            None -> return p
+        val r = run_func_with(m, f.name, args, run_options(f.name))
+        val proves = r.outcome.choices == 0 && !(r.outcome.end is EInconclusive(_)) && !(r.outcome.end is EError(_))
+
+        if proves && compare_runs(r, run_func_with(m, f.name, args, run_options(f.name, VALIDATION_PAD))).is_none()
+            p.samples.push(k)
+            p.args.push(args)
+            p.runs.push(r)
+
+    p
+
+// The function `p` probed, as `m` now holds it, run on the same samples and held to what it did then:
+// the refusal of pass `pass`, or "".
+checked(m: &Module, p: Probe, pass: string) -> string
+    validated += 1
+
+    for x in 0..<p.samples.len()
+        val r = run_func_with(m, p.name, p.args[x], run_options(p.name))
+        val why = compare_runs(p.runs[x], r) match
+            Some(w) -> w
+            None -> continue
+
+        return s"internal error (a bug in EMIT, not in the program): the pass '${pass}' changed what @${p.name} does: on sample ${p.samples[x]}, (${args_text(m, p.args[x])}), it gave ${run_text(p.runs[x])} before and ${run_text(r)} after${why}"
+
+    ""
+
+// Function `k` of `m` written over by `g`, what pass `pass` made of it, as `v` checks it: the function
+// probed as it was, `g` passed through the test's hand, then the two compared when the check is on and
+// the module still verifies (a module that does not is the IR verifier's to refuse). The refusal, or "".
+validated_write(m: &Module, k: usize, g: &Function, pass: string, v: Validation) -> string
+    if !v.on
+        m.funcs[k] = g
+        return ""
+
+    val p = probe(m, m.funcs[k])
+    val h = v.tamper match
+        Some(t) -> t(pass, g)
+        None -> g
+
+    m.funcs[k] = h
+
+    if verify_text(m) != "" then return ""
+
+    checked(m, p, pass)
+
+// Each defined function of `m` probed as `m` now holds it.
+probe_all(m: &Module) -> Buf[Probe]
+    var out: Buf[Probe] = buf()
+
+    for f in m.funcs
+        out.push(probe(m, f))
+
+    out
+
+// Each probe of `ps` checked against `m` as it now holds the function, for pass `pass`; the first refusal,
+// or "".
+checked_all(m: &Module, ps: Buf[Probe], pass: string) -> string
+    if verify_text(m) != "" then return ""
+
+    for p in ps
+        if p.samples.is_empty() then continue
+
+        val e = checked(m, p, pass)
+
+        if e != "" then return e
+
+    ""
+
+// The text of each function of `m` that `keep` keeps, by name, before `prune` renumbers them.
+texts_kept(m: &Module, keep: Buf[bool]) -> Buf[(string, string)]
+    var out: Buf[(string, string)] = buf()
+
+    for k in 0..<m.funcs.len()
+        if keep[k] then out.push((m.funcs[k].name, print_function(m, FuncId(u32(k)))))
+
+    out
+
+// `prune`'s work held to the texts it was given (D1383): each kept function, through the test's hand,
+// must print as it did. The refusal, or "".
+prune_checked(m: &Module, before: Buf[(string, string)], v: Validation) -> string
+    for k in 0..<m.funcs.len()
+        v.tamper match
+            Some(t) -> m.funcs[k] = t("prune", m.funcs[k])
+            None -> ()
+
+    validated += 1
+
+    for k in 0..<m.funcs.len()
+        val now = print_function(m, FuncId(u32(k)))
+        val name = m.funcs[k].name
+        var was = ""
+
+        for (n, t) in before
+            if n == name then was = t
+
+        if now != was
+            val a = now.split("\n")
+            val b = was.split("\n")
+            var line = 0
+
+            while line < a.len && line < b.len && a[line] == b[line]
+                line += 1
+
+            val got = if line < a.len then a[line] else "nothing"
+            val had = if line < b.len then b[line] else "nothing"
+
+            return s"internal error (a bug in EMIT, not in the program): the pass 'prune' changed @${name}: line ${line + 1} reads '${got}' after and '${had}' before"
+    end for
+
+    ""
+end prune_checked

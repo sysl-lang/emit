@@ -11324,6 +11324,119 @@ past two steps it is refused (`@f: slot $s is N bytes from the stack pointer, be
 address addition reach in two steps`).
 **Why:** D166's two-step reach, read from the roles.
 
+## D1380. The destructive passes are checked by translation validation, on the audit's switch
+*2026-12-17 · `optimizer.md` § Correctness item 9 · `opt/…/validate.sysl`, `opt/…/manager.sysl` (`rewrite`), `driver/…/cli.sysl` (`--validate`)*
+
+**Question:** the e-graph's rewrites are proved or recorded and re-checked; the passes outside it
+(`promote` with `split`, `rotate`, `inline`, the module phase's folding and removal) rewrite IR with
+nothing checking that the result means what the input did. How are they checked, and when?
+**Decision:** every rewrite the pass manager or the module phase writes over a function goes through
+`validated_write`: with a `Validation` that is on, the function is run through the interpreter
+before and after on sampled arguments (D1381) and a result that does not refine the reference
+(D1382) is refused as an internal error naming the pass, the function, the sample, the arguments
+and both outcomes. It runs only where `verify` is on, so `--no-verify` turns it off with every other
+check. The library's checked entries — `optimise`, `optimise_with`/`optimise_for`/`optimise_legal`
+by default, `module_phase` by default, `Checks.validate` and `CodegenOptions.validate` (both `true`
+by default) — validate, which is what every test, the bench's in-process compiles and the fuzzer's
+oracle build; the command line passes `validate = false` unless `--validate` is given, so a normal
+compile runs nothing. The egraph and back sessions are validated too, end to end, beside their audit.
+**Alternatives:** an environment variable (invisible in the gate's command, so a gate could run
+without it); a compile-time switch (sysl has no test-build symbol); validation in every checked
+compile (`verify`'s default) — measured on the 15 bench programs, `cmit -O1` takes 9.6 s with it
+and 2.0 s without (`-O2`: 9.5 s and 1.8 s), about five times as long. LLVM has no equivalent in its pipeline: Alive2 validates offline.
+**Why:** the validator belongs where its failures are seen — the test suite and the fuzzer — and a
+user can still ask for it on one compile. Riding `verify` keeps one meaning for "unchecked".
+
+## D1381. What a function is run on: boundary values, seeded random values, objects, aliases, a global
+*2026-12-17 · `opt/…/validate.sysl` (`sample_args`)*
+
+**Decision:** eight samples a function. Sample `k` gives parameter `j` turn `(j + k) % 8`: an
+integer 0, 1, all ones, the least and greatest signed value, poison, then two random values; a float
++0, 1, −0, +∞, the quiet NaN, poison, then two random bit patterns. A pointer's turn is `k % 8`
+alone: a fresh object of 64 random defined bytes (turns 0, 4, 6, 7), every later pointer aliasing
+the first one's object (1), `null` (2), the first global a store may write (3; an object when there
+is none), poison (5). Random values come from `sysl.rand`'s generator seeded by `(0x5eed, k)`, so a
+refusal names a sample that reproduces it. A parameter of any other type (a vector, `f16`) leaves
+the function unchecked.
+**Alternatives:** random values only (misses the boundaries where most miscompiles live, as
+class consistency's samples already show); every combination of boundaries (exponential in the
+parameters); pointer-holding objects (a pointer read from an argument has no provenance and its use
+is undefined, which proves nothing).
+**Why:** the same boundaries class consistency samples, rotated so a sample mixes them, plus the
+memory shapes a pass over slots and calls can get wrong: distinct objects, aliasing ones, a global.
+
+## D1382. What is compared: the trace, the ending, results and memory, as refinement
+*2026-12-17 · `interpreter.md` § What a comparison checks · `opt/…/validate.sysl` (`compare_runs`, `probe`)*
+
+**Decision:** each run takes at most 20,000 steps. A reference run that is inconclusive, could not
+be made, or made a choice (a `freeze` of poison) proves nothing and is not repeated after. A
+rewritten run that is inconclusive proves nothing. A reference that reaches undefined behaviour
+allows anything after the bytes it wrote. Otherwise the bytes written must be equal and the ending
+the same: an exit's status, a trap's kind (not its place), or results each refining the
+reference's (poison allows anything), and on a return every byte of every global and argument object
+refines (a poison byte allows anything; a defined byte is held to its value and provenance). A
+pointer into an allocation made before the call is held to its allocation and address; one into an
+allocation the run made, to its offset there, since which slots exist decides where the next one
+lands. Each reference is run a second time with every allocation it makes moved 4,104 bytes
+(`Options.pad`); a sample whose outcome moves with it read an address as a number, which no program
+is owed, and proves nothing. A rewritten run that cannot be made where the reference ran is refused.
+**Alternatives:** exposure as the test for address dependence — `ptr.addr` does not expose, so a
+slot's address read as a number slipped past it in the first version; comparing every run-time
+address exactly (a promotion that removes one slot moves every other, a false refusal on every such
+function); enumerating choices (item 10 of the follow-ups; until then a choice is not compared, as
+the fuzzer does, D1019).
+**Why:** `interpreter.md`'s refinement, applied to a function rather than a program: memory the
+caller can see is part of the outcome, and an address is a choice the interpreter makes.
+
+## D1383. Which passes, and `prune` checked by its text
+*2026-12-17 · `opt/…/manager.sysl`, `opt/…/inline.sysl`, `opt/…/module.sysl` (`constant_globals_checked`, `pruned`)*
+
+**Decision:** validated are `promote` (whose rewrite carries `split`'s decisions), `rotate`, `egraph`
+and `back` through `Manager.rewrite`; `inline` per caller, its callees' own bodies still in the
+module; `constant-globals` per folded function, and every function once more when a global is made
+constant (a store to it is then undefined). `prune` removes and renumbers, so global addresses move
+and running proves less than reading: each kept function must print exactly as it did before.
+`legalise` and `flatten` are back-end stages with their own checkers and are not in this item.
+**Alternatives:** running pruned functions (false refusals where an address is read); validating at
+the stage hook in the pipeline (sees a whole module, cannot name the pass of a module-phase step).
+**Why:** each pass that writes a function goes through one place, so none can be added unvalidated.
+
+## D1384. The interpreter runs a function on objects, aliases and globals and reports its memory
+*2026-12-17 · `interp/…/machine.sysl` (`run_func_with`, `RunArg`, `FuncRun`, `MemImage`), `interp/…/memory.sysl` (`pad`)*
+
+**Decision:** `run_func_with` takes `RunArg`s — a value, a fresh object of given bytes and
+alignment, an offset into an earlier argument's object, an offset into a global — makes the objects
+after the globals (so a global's address is what `run_func` gives it), and answers the outcome, the
+count of allocations made before the call, and the final bytes, poison flags and provenance
+fragments of every global that is not `extern` and every object. `Options.pad` leaves extra bytes
+before each allocation the run makes after its call. `run_func` is `run_func_with` of values.
+**Alternatives:** a caller-built `Memory` (exposes the interpreter's internals to `opt/`).
+**Why:** the validator needs memory inputs and memory outputs, and nothing else of the machine.
+
+## D1385. A test's hands on validation: the pass's output, and `split`'s decisions
+*2026-12-17 · `opt/…/validate.sysl` (`Validation.tamper`, `Validation.split`)*
+
+**Decision:** `Validation.tamper` is called with the pass's name and the function it wrote, after the
+reference is probed and before the check; what it answers is checked and kept. `Validation.split`
+is handed `split`'s decisions before `promote` acts on them. Each pass has a planted wrong variant
+refused by its exact message (`opt/tests_validate_passes.sysl`).
+**Why:** the pipeline's `Checks.tamper` pattern (D196): a check is shown wired by planting the fault
+it exists for, and no wrong variant stays in the code.
+
+## D1386. How many functions were checked is counted, per thread
+*2026-12-17 · `opt/…/validate.sysl` (`validated_count`)*
+
+**Decision:** a thread-local count of functions compared; the tests read it to show that a normal
+compile checks nothing and `--validate` checks something.
+**Why:** "off" must be proved, and a refusal that never fires cannot show it.
+
+## D1387. `promote(m)` and `rotate(m)` validate, and stop on a refusal
+*2026-12-17 · `opt/…/promote.sysl`, `opt/…/rotate.sysl`*
+
+**Decision:** the module-wide helpers the tests use run with validation on and panic with the
+refusal, so every existing promotion and rotation test is validated too.
+**Why:** those suites are the largest body of hand-written inputs to the two passes.
+
 ## D1400. Softening is a legalisation step of its own, before the type step, from IR to IR
 *2026-12-17 · `mir.md` § Legalisation · `legal/…/soft.sysl`, `legalise.sysl` (`soften`)*
 

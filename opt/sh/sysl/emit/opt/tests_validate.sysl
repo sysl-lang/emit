@@ -1,0 +1,425 @@
+module sh.sysl.emit.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+import sh.sysl.emit.interp.{RunArg, RaValue, RaObject, RaAlias, RaGlobal, FuncRun, MemImage, Outcome, IVal, EReturned, run_func_with}
+
+// Translation validation (`validate.sysl`, D1380–D1387): the samples, the comparison, and the check of
+// one function against what a pass made of it.
+
+private val E = "internal error (a bug in EMIT, not in the program): "
+
+// The arguments of each sample `ks` gives the last function of `text`, a line a sample; `-` for none.
+private samples_of(text: string, ks: []const u32) -> string
+    val m = parsed(text)
+    var out: Buf[string] = buf()
+
+    for k in ks
+        out.push(sample_args(m, subject(m), k) match
+            Some(a) -> args_text(m, a)
+            None -> "-")
+
+    out.join("\n")
+
+// The last function of `before` held to the last function of `after`, as pass `test` made it.
+private judged(before: string, after: string) -> string
+    val a = parsed(before)
+    val p = probe(a, subject(a))
+
+    checked(parsed(after), p, "test")
+
+// A function `@f` of signature `sig` whose body is `body`, alone in a module after `head`.
+private func_text(sig: string, body: string, head: string = "") -> string = s"emit 1\n\n${head}func @f${sig} {\n${body}\n}\n"
+
+// -- sampling --------------------------------------------------------------------------------------
+
+@test
+validate_an_integer_takes_each_boundary_in_turn()
+    assert_eq(samples_of(func_text("(%a: i32) -> i32", "    ret %a"), [0, 1, 2, 3, 4, 5]),
+        "i32 0\ni32 1\ni32 -1\ni32 -2147483648\ni32 2147483647\npoison i32")
+
+// Each parameter starts one turn later, so a sample mixes the boundaries.
+@test
+validate_each_parameter_is_a_turn_further_on()
+    assert_eq(samples_of(func_text("(%a: i8, %b: i8, %c: i8) -> i8", "    ret %a"), [0, 3]), "i8 0, i8 1, i8 -1\ni8 -128, i8 127, poison i8")
+
+@test
+validate_an_i1_and_a_wide_integer_have_their_own_edges()
+    assert_eq(samples_of(func_text("(%a: i1) -> i1", "    ret %a"), [0, 1, 2, 3, 4, 5]), "i1 0\ni1 1\ni1 1\ni1 1\ni1 0\npoison i1")
+    assert_eq(samples_of(func_text("(%a: i100) -> i100", "    ret %a"), [2, 3, 4]),
+        "i100 0xfffffffffffffffffffffffff\ni100 0x8000000000000000000000000\ni100 0x7ffffffffffffffffffffffff")
+
+// Turns 6 and 7 are random, from a generator seeded by the sample, so the same sample is the same
+// arguments every time and two samples differ.
+@test
+validate_random_turns_are_seeded_by_the_sample()
+    val text = func_text("(%a: i64) -> i64", "    ret %a")
+    val six = samples_of(text, [6])
+
+    assert_eq(six, samples_of(text, [6]))
+    assert(six != samples_of(text, [7]))
+    assert(six != "i64 0")
+    assert_eq(samples_of(text, [6, 7]), "i64 -4648409581186551302\ni64 -8840625203275795999")
+
+@test
+validate_floats_take_zero_one_minus_zero_infinity_nan_and_poison()
+    assert_eq(samples_of(func_text("(%a: f64) -> f64", "    ret %a"), [0, 1, 2, 3, 4, 5]), "f64 0\nf64 1\nf64 -0\nf64 0x7ff0000000000000\nf64 0x7ff8000000000000\npoison f64")
+    assert_eq(samples_of(func_text("(%a: f32) -> f32", "    ret %a"), [0, 1, 2, 3, 4, 5]), "f32 0\nf32 1\nf32 -0\nf32 0x7f800000\nf32 0x7fc00000\npoison f32")
+
+@test
+validate_a_pointer_takes_its_turn_from_the_sample()
+    val text = func_text("(%p: ptr, %q: ptr) -> i32", "    ret i32 0", "global @g : i32 = i32 7, align 4\nglobal @k : i32 = i32 1, align 4, constant\n\n")
+
+    assert_eq(samples_of(text, [0, 1, 2, 3, 4, 5, 6, 7]), "ptr to a fresh object of 64 bytes, ptr to a fresh object of 64 bytes\n" +
+        "ptr to a fresh object of 64 bytes, ptr to the object of argument 0\nptr null, ptr null\nptr @g, ptr @g\n" +
+        "ptr to a fresh object of 64 bytes, ptr to a fresh object of 64 bytes\npoison ptr, poison ptr\n" +
+        "ptr to a fresh object of 64 bytes, ptr to a fresh object of 64 bytes\nptr to a fresh object of 64 bytes, ptr to a fresh object of 64 bytes")
+
+// With no global a store may write, the global's turn is a fresh object; a constant one does not count.
+@test
+validate_a_pointer_with_no_writable_global_gets_an_object()
+    val text = func_text("(%p: ptr) -> i32", "    ret i32 0", "global @k : i32 = i32 1, align 4, constant\n\n")
+
+    assert_eq(samples_of(text, [3]), "ptr to a fresh object of 64 bytes")
+
+// The first pointer is an integer's turn away; the alias names the first that made an object.
+@test
+validate_an_alias_names_the_first_object()
+    assert_eq(samples_of(func_text("(%a: i32, %p: ptr, %q: ptr, %r: ptr) -> i32", "    ret %a"), [1]),
+        "i32 1, ptr to a fresh object of 64 bytes, ptr to the object of argument 1, ptr to the object of argument 1")
+
+@test
+validate_no_parameters_is_one_empty_list_a_sample()
+    assert_eq(samples_of(func_text("() -> i32", "    ret i32 0"), [0, 7]), "\n")
+
+@test
+validate_a_parameter_of_another_type_is_not_sampled()
+    assert_eq(samples_of(func_text("(%a: i32, %v: <4 x i32>) -> i32", "    ret %a"), [0]), "-")
+    assert_eq(samples_of(func_text("(%a: f16) -> i32", "    ret i32 0"), [0]), "-")
+
+@test
+validate_the_text_of_an_offset_into_an_object_or_a_global()
+    val m = parsed(func_text("(%p: ptr) -> i32", "    ret i32 0", "global @g : i32 = i32 7, align 4\n\n"))
+    var args: Buf[RunArg] = buf()
+
+    args.push(RaObject(buf(), 1))
+    args.push(RaAlias(0, 4))
+    args.push(RaGlobal(0, 0))
+    args.push(RaGlobal(0, 2))
+    assert_eq(args_text(m, args), "ptr to a fresh object of 0 bytes, ptr 4 bytes into the object of argument 0, ptr @g, ptr @g + 2")
+
+// -- comparing -------------------------------------------------------------------------------------
+
+@test
+validate_the_same_function_is_taken()
+    val text = func_text("(%a: i32, %b: i32) -> i32", "    %s = add.wrap %a, %b\n    ret %s")
+
+    assert_eq(judged(text, text), "")
+
+@test
+validate_a_different_result_is_refused_with_both_outcomes()
+    assert_eq(judged(func_text("(%a: i32) -> i32", "    ret %a"), func_text("(%a: i32) -> i32", "    %s = add.wrap %a, i32 1\n    ret %s")),
+        E + "the pass 'test' changed what @f does: on sample 0, (i32 0), it gave ret i32 0 before and ret i32 1 after")
+
+// The first sample that tells them apart is the one named.
+@test
+validate_the_first_sample_that_differs_is_named()
+    assert_eq(judged(func_text("(%a: i32) -> i32", "    ret %a"), func_text("(%a: i32) -> i32", "    %c = cmp.eq %a, i32 -1\n    %r = select %c, i32 0, %a\n    ret %r")),
+        E + "the pass 'test' changed what @f does: on sample 2, (i32 -1), it gave ret i32 -1 before and ret i32 0 after")
+
+@test
+validate_poison_before_allows_anything_after()
+    assert_eq(judged(func_text("(%a: i32) -> i32", "    ret poison i32"), func_text("(%a: i32) -> i32", "    ret i32 9")), "")
+
+@test
+validate_poison_after_where_there_was_none_is_refused()
+    assert_eq(judged(func_text("(%a: i32) -> i32", "    ret i32 9"), func_text("(%a: i32) -> i32", "    ret poison i32")),
+        E + "the pass 'test' changed what @f does: on sample 0, (i32 0), it gave ret i32 9 before and ret poison i32 after")
+
+// A poison argument makes a poison result before, and anything is allowed for it after.
+@test
+validate_a_poison_argument_refines_to_anything()
+    assert_eq(judged(func_text("(%a: i32) -> i32", "    %s = add.wrap %a, i32 0\n    ret %s"), func_text("(%a: i32) -> i32", "    %s = freeze %a\n    ret %s")), "")
+
+@test
+validate_a_second_result_is_compared_too()
+    assert_eq(judged(func_text("(%a: i8) -> (i8, i8)", "    ret %a, %a"), func_text("(%a: i8) -> (i8, i8)", "    ret %a, i8 0")),
+        E + "the pass 'test' changed what @f does: on sample 1, (i8 1), it gave ret i8 1, i8 1 before and ret i8 1, i8 0 after")
+
+@test
+validate_a_trap_keeps_its_kind_wherever_it_is()
+    val before = func_text("(%a: i32) -> i32", "    %q = div.s.trap i32 7, %a\n    ret %q")
+    val after = func_text("(%a: i32) -> i32", "    %z = cmp.eq %a, i32 0\n    br.if %z, ^t, ^e\n^t:\n    %q = div.s.trap i32 1, %a\n    ret %q\n^e:\n    %r = div.s.trap i32 7, %a\n    ret %r")
+
+    assert_eq(judged(before, after), "")
+
+@test
+validate_a_trap_that_became_a_return_is_refused()
+    assert_eq(judged(func_text("(%a: i32) -> i32", "    trap"), func_text("(%a: i32) -> i32", "    ret i32 0")),
+        E + "the pass 'test' changed what @f does: on sample 0, (i32 0), it gave trap (trap) at nowhere in @f: trap before and ret i32 0 after")
+
+@test
+validate_a_return_that_became_a_trap_is_refused()
+    assert_eq(judged(func_text("(%a: i32) -> i32", "    ret i32 0"), func_text("(%a: i32) -> i32", "    trap")),
+        E + "the pass 'test' changed what @f does: on sample 0, (i32 0), it gave ret i32 0 before and trap (trap) at nowhere in @f: trap after")
+
+@test
+validate_an_exit_keeps_its_status()
+    val head = "decl @exit(i32)\n\n"
+    val before = func_text("(%a: i32) -> i32", "    call @exit(i32 3)\n    unreachable", head)
+
+    assert_eq(judged(before, before), "")
+    assert_eq(judged(before, func_text("(%a: i32) -> i32", "    call @exit(i32 4)\n    unreachable", head)),
+        E + "the pass 'test' changed what @f does: on sample 0, (i32 0), it gave exit 3 before and exit 4 after")
+
+@test
+validate_the_bytes_written_are_compared()
+    val head = "decl @putchar(i32) -> i32\n\n"
+    val before = func_text("(%a: i32) -> i32", "    %r = call @putchar(i32 65)\n    ret i32 0", head)
+
+    assert_eq(judged(before, before), "")
+    assert_eq(judged(before, func_text("(%a: i32) -> i32", "    %r = call @putchar(i32 66)\n    ret i32 0", head)),
+        E + "the pass 'test' changed what @f does: on sample 0, (i32 0), it gave wrote \"A\", then ret i32 0 before and wrote \"B\", then ret i32 0 after")
+    assert_eq(judged(before, func_text("(%a: i32) -> i32", "    ret i32 0", head)),
+        E + "the pass 'test' changed what @f does: on sample 0, (i32 0), it gave wrote \"A\", then ret i32 0 before and ret i32 0 after")
+
+// Undefined behaviour before allows anything after what it wrote first, and nothing that writes other.
+@test
+validate_undefined_behaviour_before_allows_anything_after_its_trace()
+    val head = "decl @putchar(i32) -> i32\n\n"
+    val before = func_text("(%a: i32) -> i32", "    %r = call @putchar(i32 65)\n    unreachable", head)
+
+    assert_eq(judged(before, func_text("(%a: i32) -> i32", "    %r = call @putchar(i32 65)\n    %s = call @putchar(i32 66)\n    ret i32 7", head)), "")
+    assert_eq(judged(before, func_text("(%a: i32) -> i32", "    %r = call @putchar(i32 66)\n    ret i32 7", head)),
+        E + "the pass 'test' changed what @f does: on sample 0, (i32 0), it gave wrote \"A\", then UB 5 (unreachable) at nowhere in @f: unreachable: reached before and wrote \"B\", then ret i32 7 after")
+
+@test
+validate_a_reference_that_never_ends_proves_nothing()
+    val before = func_text("(%a: i32) -> i32", "    br ^l\n^l:\n    br ^l")
+
+    assert_eq(judged(before, func_text("(%a: i32) -> i32", "    ret i32 0")), "")
+
+@test
+validate_a_rewritten_run_that_never_ends_proves_nothing()
+    assert_eq(judged(func_text("(%a: i32) -> i32", "    ret i32 0"), func_text("(%a: i32) -> i32", "    br ^l\n^l:\n    br ^l")), "")
+
+// A `freeze` of poison is a choice, so the reference's outcome is one of a set, and nothing is owed.
+@test
+validate_a_reference_that_made_a_choice_proves_nothing()
+    assert_eq(judged(func_text("(%a: i32) -> i32", "    %f = freeze poison i32\n    ret %f"), func_text("(%a: i32) -> i32", "    ret i32 5")), "")
+
+// The rewritten run's choice is a sample of its own set, which must be inside the reference's one.
+@test
+validate_a_choice_made_only_after_is_held_to_the_reference()
+    assert_eq(judged(func_text("(%a: i32) -> i32", "    ret i32 5"), func_text("(%a: i32) -> i32", "    %f = freeze poison i32\n    ret %f")),
+        E + "the pass 'test' changed what @f does: on sample 0, (i32 0), it gave ret i32 5 before and ret i32 0 after")
+
+@test
+validate_an_argument_object_is_compared_when_the_function_returns()
+    val before = func_text("(%p: ptr) -> i32", "    store i32 7, %p, align 4\n    ret i32 0")
+
+    assert_eq(judged(before, before), "")
+    assert_eq(judged(before, func_text("(%p: ptr) -> i32", "    store i32 8, %p, align 4\n    ret i32 0")),
+        E + "the pass 'test' changed what @f does: on sample 0, (ptr to a fresh object of 64 bytes), it gave ret i32 0 before and ret i32 0 after; the object of argument 0 + 0 holds 0x08 after and 0x07 before")
+    assert_eq(judged(before, func_text("(%p: ptr) -> i32", "    ret i32 0")),
+        E + "the pass 'test' changed what @f does: on sample 0, (ptr to a fresh object of 64 bytes), it gave ret i32 0 before and ret i32 0 after; the object of argument 0 + 0 holds 0x65 after and 0x07 before")
+
+@test
+validate_a_global_is_compared_when_the_function_returns()
+    val head = "global @g : i32 = i32 1, align 4\n\n"
+    val before = func_text("(%a: i32) -> i32", "    store %a, @g, align 4\n    ret i32 0", head)
+
+    assert_eq(judged(before, before), "")
+    assert_eq(judged(before, func_text("(%a: i32) -> i32", "    ret i32 0", head)),
+        E + "the pass 'test' changed what @f does: on sample 0, (i32 0), it gave ret i32 0 before and ret i32 0 after; @g + 0 holds 0x01 after and 0x00 before")
+
+// A poison byte before allows any byte after; a poison byte after a defined one is refused.
+@test
+validate_a_poison_byte_refines_to_anything()
+    val head = "global @g : i32 = i32 1, align 4\n\n"
+
+    assert_eq(judged(func_text("(%a: i32) -> i32", "    store poison i32, @g, align 4\n    ret i32 0", head), func_text("(%a: i32) -> i32", "    store i32 3, @g, align 4\n    ret i32 0", head)), "")
+    assert_eq(judged(func_text("(%a: i32) -> i32", "    store i32 3, @g, align 4\n    ret i32 0", head), func_text("(%a: i32) -> i32", "    store poison i32, @g, align 4\n    ret i32 0", head)),
+        E + "the pass 'test' changed what @f does: on sample 0, (i32 0), it gave ret i32 0 before and ret i32 0 after; @g + 0 holds poison after and 0x03 before")
+
+@test
+validate_a_pointer_result_is_compared_by_its_allocation_and_address()
+    val before = func_text("(%p: ptr, %q: ptr) -> ptr", "    ret %p")
+
+    assert_eq(judged(before, before), "")
+    assert_eq(judged(before, func_text("(%p: ptr, %q: ptr) -> ptr", "    %r = ptr.add %p, i64 1\n    ret %r")),
+        E + "the pass 'test' changed what @f does: on sample 0, (ptr to a fresh object of 64 bytes, ptr to a fresh object of 64 bytes), it gave ret ptr 0x10030 (the object of argument 0) before and ret ptr 0x10031 (the object of argument 0 + 1) after")
+    assert_eq(judged(before, func_text("(%p: ptr, %q: ptr) -> ptr", "    ret %q")),
+        E + "the pass 'test' changed what @f does: on sample 0, (ptr to a fresh object of 64 bytes, ptr to a fresh object of 64 bytes), it gave ret ptr 0x10030 (the object of argument 0) before and ret ptr 0x10090 (the object of argument 1) after")
+
+// Which slots a function has decides where each lands, so a pointer into one is compared by its offset.
+@test
+validate_a_pointer_into_a_slot_is_compared_by_its_offset()
+    val before = func_text("(%a: i32) -> ptr", "    slot $x : 4 align 4\n    slot $y : 8 align 4\n\n    %p = addr $y\n    %q = ptr.add %p, i64 4\n    ret %q")
+    val after = func_text("(%a: i32) -> ptr", "    slot $y : 8 align 4\n\n    %p = addr $y\n    %q = ptr.add %p, i64 4\n    ret %q")
+
+    assert_eq(judged(before, after), "")
+    assert_eq(judged(before, func_text("(%a: i32) -> ptr", "    slot $y : 8 align 4\n\n    %p = addr $y\n    ret %p")),
+        E + "the pass 'test' changed what @f does: on sample 0, (i32 0), it gave ret ptr 0x10040 ($y in @f + 4) before and ret ptr 0x10024 ($y in @f) after")
+
+// An address read as a number moves when the allocations do, so such a sample proves nothing.
+@test
+validate_a_slot_address_read_as_a_number_proves_nothing()
+    val before = func_text("(%a: i32) -> i64", "    slot $x : 4 align 4\n    slot $y : 4 align 4\n\n    %p = addr $y\n    %n = ptr.addr %p\n    ret %n")
+    val after = func_text("(%a: i32) -> i64", "    slot $y : 4 align 4\n\n    %p = addr $y\n    %n = ptr.addr %p\n    ret %n")
+
+    assert_eq(judged(before, after), "")
+
+// A function whose parameter no sample gives is not run at all.
+@test
+validate_a_function_that_cannot_be_sampled_is_not_checked()
+    assert_eq(judged(func_text("(%v: <4 x i32>) -> i32", "    ret i32 0"), func_text("(%v: <4 x i32>) -> i32", "    ret i32 1")), "")
+
+// A function the interpreter cannot run (a call of a declaration it does not host) proves nothing.
+@test
+validate_a_reference_that_cannot_run_proves_nothing()
+    val head = "decl @mystery(i32) -> i32\n\n"
+
+    assert_eq(judged(func_text("(%a: i32) -> i32", "    %r = call @mystery(%a)\n    ret %r", head), func_text("(%a: i32) -> i32", "    ret i32 0", head)), "")
+
+// Each check counts, so a test can see whether a compile checked anything.
+@test
+validate_each_check_is_counted()
+    val n = validated_count()
+    val text = func_text("(%a: i32) -> i32", "    ret %a")
+
+    judged(text, text)
+    assert_eq(validated_count(), n + 1)
+
+// -- the comparison alone --------------------------------------------------------------------------
+//
+// `probe` leaves out a reference sample that proves nothing, and reruns each one with its allocations
+// moved, which a comparison stricter than D1382 turns into a sample left out; so each rule of
+// `compare_runs` is also held here, on runs given to it directly.
+
+// The run of the last function of `text` on sample `k`, as validation makes it.
+private run_of(text: string, k: u32 = 0) -> FuncRun
+    val m = parsed(text)
+    val f = subject(m)
+
+    run_func_with(m, f.name, sample_args(m, f, k).unwrap(), run_options(f.name))
+
+// The first result of `r`'s return.
+private first_result(r: FuncRun) -> IVal = r.outcome.end match
+    EReturned(vs) -> vs[0]
+    _ -> panic("not a return")
+
+// `r` returning `v` instead.
+private returning(r: FuncRun, v: IVal) -> FuncRun
+    var vs: Buf[IVal] = buf()
+
+    vs.push(v)
+    FuncRun(Outcome(r.outcome.output, EReturned(vs), r.outcome.places), r.before, r.images)
+
+@test
+validate_compare_a_reference_that_never_ends_or_cannot_run_allows_anything()
+    val after = run_of(func_text("(%a: i32) -> i32", "    ret i32 0"))
+
+    assert(compare_runs(run_of(func_text("(%a: i32) -> i32", "    br ^l\n^l:\n    br ^l")), after).is_none())
+    assert(compare_runs(run_of(func_text("(%a: i32) -> i32", "    %r = call @mystery(%a)\n    ret %r", "decl @mystery(i32) -> i32\n\n")), after).is_none())
+
+@test
+validate_compare_a_reference_that_made_a_choice_allows_anything()
+    val b = run_of(func_text("(%a: i32) -> i32", "    %f = freeze poison i32\n    ret %f"))
+
+    assert_eq(b.outcome.choices, 1)
+    assert(compare_runs(b, run_of(func_text("(%a: i32) -> i32", "    ret i32 5"))).is_none())
+
+// The sample whose argument is poison makes a choice at the `freeze`, so it is left out.
+@test
+validate_a_sample_that_made_a_choice_is_left_out()
+    val m = parsed(func_text("(%a: i32) -> i32", "    %f = freeze %a\n    ret %f"))
+    val p = probe(m, subject(m))
+    var ks: Buf[string] = buf()
+
+    for k in p.samples
+        ks.push(s"${k}")
+
+    assert_eq(ks.join(" "), "0 1 2 3 4 6 7")
+
+@test
+validate_compare_a_trap_of_another_kind_is_refused()
+    val b = run_of(func_text("(%a: i32) -> i32", "    %q = div.s.trap i32 7, %a\n    ret %q"))
+
+    assert(compare_runs(b, b).is_none())
+    assert_eq(compare_runs(b, run_of(func_text("(%a: i32) -> i32", "    trap"))), Some(""))
+
+@test
+validate_compare_another_number_of_results_is_refused()
+    val one = run_of(func_text("(%a: i8) -> i8", "    ret %a"))
+    val two = run_of(func_text("(%a: i8) -> (i8, i8)", "    ret %a, %a"))
+
+    assert_eq(compare_runs(one, two), Some(""))
+    assert_eq(compare_runs(two, one), Some(""))
+
+@test
+validate_compare_a_poison_result_refines_to_itself_and_a_value_not_to_poison()
+    val p = run_of(func_text("(%a: i32) -> i32", "    ret poison i32"))
+    val z = run_of(func_text("(%a: i32) -> i32", "    ret i32 0"))
+
+    assert(compare_runs(p, p).is_none())
+    assert(compare_runs(p, z).is_none())
+    assert_eq(compare_runs(z, p), Some(""))
+
+// A pointer into an argument's object is held to that object, not only to its address.
+@test
+validate_compare_a_pointer_keeps_its_allocation()
+    val b = run_of(func_text("(%p: ptr) -> ptr", "    ret %p"))
+    var v = first_result(b)
+
+    assert(compare_runs(b, returning(b, v)).is_none())
+    v.prov = 0
+    assert_eq(compare_runs(b, returning(b, v)), Some(""))
+
+// A pointer into a slot is not answered by a pointer into an allocation made before the call, even at
+// the same offset from that allocation's base.
+@test
+validate_compare_a_pointer_into_a_slot_is_not_answered_by_one_made_before()
+    val b = run_of(func_text("(%a: i32) -> ptr", "    slot $y : 8 align 4\n\n    %p = addr $y\n    %q = ptr.add %p, i64 4\n    ret %q"))
+    val v = first_result(b)
+    val off = v.w[0] -% b.outcome.places[usize(v.prov - 1)].base
+    var w: Buf[u64] = buf()
+
+    assert(b.before >= 1)
+    assert(v.prov > b.before)
+    w.push(b.outcome.places[0].base +% off)
+    assert_eq(compare_runs(b, returning(b, IVal(v.bits, false, w, true, 1, false))), Some(""))
+
+// A poison byte before refines to a poison byte after.
+@test
+validate_compare_a_poison_byte_refines_to_itself()
+    val b = run_of(func_text("(%a: i32) -> i32", "    store poison i32, @g, align 4\n    ret i32 0", "global @g : i32 = i32 1, align 4\n\n"))
+
+    assert(compare_runs(b, b).is_none())
+
+// A byte made poison after is refused even where its bits and fragment are what they were.
+@test
+validate_compare_a_byte_made_poison_is_refused_whatever_its_bits()
+    val b = run_of(func_text("(%a: i32) -> i32", "    store i32 3, @g, align 4\n    ret i32 0", "global @g : i32 = i32 1, align 4\n\n"))
+    val im = b.images[0]
+    var poisoned: Buf[bool] = buf()
+    var images: Buf[MemImage] = buf()
+
+    for x in im.poisoned
+        poisoned.push(x)
+
+    poisoned[0] = true
+    images.push(MemImage(im.name, im.data, poisoned, im.frag))
+    assert_eq(compare_runs(b, FuncRun(b.outcome, b.before, images)), Some("; @g + 0 holds poison after and 0x03 before"))
+
+// A byte of an address the run made is answered only by the same byte of such an address.
+@test
+validate_a_stored_slot_address_is_answered_only_by_one()
+    val head = "global @g : i64 = i64 0, align 8\n\n"
+    val before = func_text("(%a: i32) -> i32", "    slot $x : 8 align 8\n\n    %p = addr $x\n    store %p, @g, align 8\n    ret i32 0", head)
+    val other = func_text("(%a: i32) -> i32", "    slot $w : 16 align 8\n    slot $x : 8 align 8\n\n    %p = addr $x\n    store %p, @g, align 8\n    ret i32 0", head)
+
+    assert_eq(judged(before, other), "")
+    assert_eq(judged(before, func_text("(%a: i32) -> i32", "    store i64 0, @g, align 8\n    ret i32 0", head)),
+        E + "the pass 'test' changed what @f does: on sample 0, (i32 0), it gave ret i32 0 before and ret i32 0 after; @g + 0 holds 0x00 after and byte 0 of an address the run made before")

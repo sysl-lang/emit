@@ -25,6 +25,10 @@ struct Options
     max_depth: u32
     // The bytes the live allocations may hold at once before the run is inconclusive.
     max_bytes: u64
+    // Bytes left free before each allocation the run makes once its function is called, besides the
+    // gap (`run_func_with`): two runs that differ in it differ only in where those allocations land, so
+    // an outcome that changes with it depends on an address, which no program is owed.
+    pad: u64 = 0
 
 // `@main`, `freeze` picking zero, a billion steps, ten thousand frames and 16 MiB of memory.
 default_options() -> Options = Options("main", false, 0, 1000000000, 10000, 16777216)
@@ -1274,6 +1278,45 @@ private floated(r: Res) -> Res = r match
 
 // Runs function `name` of the verified module `m` with `args` as its parameters.
 run_func(m: &Module, name: string, args: Buf[IVal], opts: Options) -> Outcome
+    var given: Buf[RunArg] = buf()
+
+    for v in args
+        given.push(RaValue(v))
+
+    run_func_with(m, name, given, opts).outcome
+
+// An argument of `run_func_with`: a value; the address of an object the run makes before the call,
+// holding `bytes`, every one defined, at alignment `align`; the address `offset` bytes into the object
+// an earlier argument, `index`, made; or the address `offset` bytes into global `index` of the module.
+enum RunArg
+    RaValue(v: IVal)
+    RaObject(bytes: Buf[u8], align: u32)
+    RaAlias(index: u32, offset: u64)
+    RaGlobal(index: u32, offset: u64)
+
+// What an allocation made before the call holds when the run ends: its name as a pointer's text names
+// it, and each byte's value, poison flag and provenance fragment, as `Alloc` holds them.
+struct MemImage
+    name: string
+    data: Buf[u8]
+    poisoned: Buf[bool]
+    frag: Buf[u64]
+
+// A run as `run_func_with` gives it: the outcome; how many allocations were made before the call (every
+// global, every function's address and every argument object), so a provenance at or below it names
+// one of those; the bytes of each that has any (a global that is not `extern`, and each argument
+// object, in that order) when the run ends.
+struct FuncRun
+    outcome: Outcome
+    before: u32
+    images: Buf[MemImage]
+
+// A run that ended as `e` before the call, with `places` allocated.
+private stopped_run(e: End, places: Buf[Place]) -> FuncRun = FuncRun(Outcome(buf(), e, places), 0, buf())
+
+// Runs function `name` of the verified module `m` with `args` as its parameters, each object an
+// argument names made after the globals, so a global's address is what `run_func` gives it.
+run_func_with(m: &Module, name: string, args: Buf[RunArg], opts: Options) -> FuncRun
     var found: Option[&Function] = None
 
     for k in 0..<m.funcs.len()
@@ -1281,17 +1324,17 @@ run_func(m: &Module, name: string, args: Buf[IVal], opts: Options) -> Outcome
 
     val f = found match
         Some(f) -> f
-        None -> return Outcome(buf(), EError(s"there is no function @${name}"), buf())
+        None -> return stopped_run(EError(s"there is no function @${name}"), buf())
 
-    if !f.is_defined() then return Outcome(buf(), EError(s"@${name} has no body"), buf())
+    if !f.is_defined() then return stopped_run(EError(s"@${name} has no body"), buf())
 
     val pb = m.ptr_bits
 
-    if pb == 0 || pb > 64 || pb % 8 != 0 then return Outcome(buf(), EError(s"pointers of ${pb} bits are not interpreted"), buf())
+    if pb == 0 || pb > 64 || pb % 8 != 0 then return stopped_run(EError(s"pointers of ${pb} bits are not interpreted"), buf())
 
     val params = m.sig_at(f.sig).params
 
-    if params.len() != args.len() then return Outcome(buf(), EError(s"@${name} takes ${params.len()} parameters, and ${args.len()} were given"), buf())
+    if params.len() != args.len() then return stopped_run(EError(s"@${name} takes ${params.len()} parameters, and ${args.len()} were given"), buf())
 
     for k in 0..<params.len()
         val (bits, ptr, fp) = m.type_at(params[k]) match
@@ -1299,25 +1342,83 @@ run_func(m: &Module, name: string, args: Buf[IVal], opts: Options) -> Outcome
             TPtr(_) -> (pb, true, false)
             TFloat(F32) -> (u32(32), false, true)
             TFloat(F64) -> (u32(64), false, true)
-            _ -> return Outcome(buf(), EError(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, which is not interpreted yet"), buf())
+            _ -> return stopped_run(EError(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, which is not interpreted yet"), buf())
+        val (given, is_ptr, is_fp, text) = args[k] match
+            RaValue(v) -> (v.bits, v.ptr, v.fp, arg_type(v))
+            _ -> (pb, true, false, "ptr")
 
-        if bits != args[k].bits || ptr != args[k].ptr || fp != args[k].fp
-            return Outcome(buf(), EError(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, and the argument is ${arg_type(args[k])}"), buf())
+        if bits != given || ptr != is_ptr || fp != is_fp
+            return stopped_run(EError(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, and the argument is ${text}"), buf())
 
     var mc = Machine(m, opts, buf(), buf(), rng(opts.seed, 0), 0, buf(), new_memory(pb, opts.max_bytes), buf(), buf(), 0)
 
     mc.lay_out() match
-        Some(e) -> return Outcome(buf(), e, mc.mem.places())
+        Some(e) -> return stopped_run(e, mc.mem.places())
         None -> ()
 
-    mc.new_frame(f, args) match
+    var vals: Buf[IVal] = buf()
+    // By argument, the allocation of the object it made, or `NO_OBJECT`.
+    var made: Buf[u32] = buf()
+
+    for k in 0..<args.len()
+        made.push(NO_OBJECT)
+
+        args[k] match
+            RaValue(v) -> vals.push(v)
+            RaObject(bytes, align) ->
+                val o = mc.mem.alloc(s"the object of argument ${k}", AkGlobal, u64(bytes.len()), u64(align), 0) match
+                    Ok(o) -> o
+                    Err(limit) -> return stopped_run(EInconclusive(limit), mc.mem.places())
+                var a = mc.mem.at(o)
+
+                for j in 0..<bytes.len()
+                    a.data[j] = bytes[j]
+                    a.poisoned[j] = false
+
+                mc.mem.allocs[usize(o)] = a
+                made[k] = o
+                vals.push(ptr_val(pb, a.base, o + 1))
+            RaAlias(index, offset) ->
+                if usize(index) >= k || made[usize(index)] == NO_OBJECT then return stopped_run(EError(s"argument ${k} names argument ${index}, which made no object before it"), mc.mem.places())
+
+                val o = made[usize(index)]
+
+                vals.push(ptr_val(pb, (mc.mem.at(o).base +% offset) & mc.mem.top(), o + 1))
+            RaGlobal(index, offset) ->
+                if usize(index) >= m.globals.len() then return stopped_run(EError(s"argument ${k} names global ${index}, and the module has ${m.globals.len()}"), mc.mem.places())
+
+                val g = mc.globals[usize(index)]
+
+                vals.push(ptr_val(pb, (mc.mem.at(g).base +% offset) & mc.mem.top(), g + 1))
+    end for
+
+    val before = u32(mc.mem.allocs.len())
+
+    mc.mem.pad = opts.pad
+
+    mc.new_frame(f, vals) match
         Ok(fr) -> mc.frames.push(fr)
-        Err(e) -> return Outcome(buf(), e, mc.mem.places())
+        Err(e) -> return stopped_run(e, mc.mem.places())
 
     val e = mc.run()
+    var images: Buf[MemImage] = buf()
 
-    Outcome(mc.out, e, mc.mem.places(), mc.choices)
-end run_func
+    for x in 0..<m.globals.len()
+        val a = mc.mem.at(mc.globals[x])
+
+        if !a.external then images.push(MemImage(a.name, a.data, a.poisoned, a.frag))
+
+    for o in made
+        if o != NO_OBJECT
+            val a = mc.mem.at(o)
+
+            images.push(MemImage(a.name, a.data, a.poisoned, a.frag))
+
+    FuncRun(Outcome(mc.out, e, mc.mem.places(), mc.choices), before, images)
+end run_func_with
+
+// What `run_func_with` holds for an argument that made no object.
+private val NO_OBJECT: u32 = 0xffffffff
 
 // `emit run`: parses `text`, verifies it, and runs its entry function with no arguments.
 run_text(text: string, opts: Options) -> Outcome = parse_module(text, 64) match
