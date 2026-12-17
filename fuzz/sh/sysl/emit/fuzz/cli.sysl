@@ -1,0 +1,335 @@
+module sh.sysl.emit.fuzz
+
+import sysl.buf.{Buf, buf}
+import sysl.args.{BadValue, Parsed, Opt, Ready, HelpRequested, VersionRequested, options, parse, help, long_option, long_flag}
+import sysl.env.{current_exe}
+import sysl.fs.{read_text, write_text, temp_dir, remove_dir_all}
+import sysl.process.{capture, Exited, Signalled, TimedOut, Status}
+import sysl.text.{parse_int}
+import sh.sysl.emit.opt.{O0, O1}
+
+// The command `emit-fuzz` (D1023). Its commands:
+//
+// - `campaign --seed S --count N [--native]`: judges seeds S to S+N−1 and prints a tally and every
+//   finding. The seeds are judged in a child process (`judge-seeds`), so a crash of EMIT — a panic in a
+//   pass — is a finding about one seed and not the end of the campaign: the child is started again after
+//   the seed that killed it. A child takes a thousand seeds, and each prints a progress line.
+// - `judge-seeds --seed S --count N [--native]`: one line per seed, `seed <tab> key <tab> first run that
+//   disagreed`, each written out at once.
+// - `judge FILE [--native]`: the key of the program in `FILE`, then its first disagreeing run.
+// - `reduce --seed S [--native] [--budget B] [--out FILE]`: the program of seed S shrunk while its key
+//   holds, each candidate judged in a child, written to `FILE` (standard output by default).
+// - `print --seed S`: the program of seed S.
+// - `mir FILE [--level L]`: the program in `FILE` compiled at level `L` (0 by default) and printed as
+//   the MIR allocation takes, or why it was refused.
+//
+// `--unlimited` generates what the AArch64 back end refuses today too (`Config.limits`, D1013).
+
+// What a command line asks for.
+struct FuzzArgs
+    command: string
+    seed: u64
+    count: u64
+    native: bool
+    budget: u32
+    out: string
+    file: string
+    level: u64
+    unlimited: bool
+    usage: string
+    help: bool
+
+parse_fuzz_args(args: []string) -> Result[FuzzArgs, string]
+    val seed = long_option("seed", "n", "the first seed (default 0)")
+    val count = long_option("count", "n", "how many seeds (default 1)")
+    val native = long_flag("native", "also run each program natively, linked by EMIT's linker")
+    val budget = long_option("budget", "n", "the reducer's most predicate calls (default 3000)")
+    val out = long_option("out", "file", "where `reduce` writes the reduced program (default standard output)")
+    val level = long_option("level", "n", "the optimisation level `mir` compiles at, 0 or 1 (default 0)")
+    val unlimited = long_flag("unlimited", "generate what the AArch64 back end refuses today too")
+    val spec = options("emit-fuzz", [seed, count, native, budget, out, level, unlimited], operands = "campaign | judge-seeds | judge FILE | reduce | print | mir FILE",
+        about = "EMIT's IR fuzzer: generates programs from seeds, runs each at every level and natively, holds\nevery run to the IR interpreter's, and shrinks a program that disagrees.")
+    var argv: Buf[string] = buf()
+
+    argv.push("emit-fuzz")
+    argv.extend(args)
+
+    val p = parse(spec, argv.into_view()) match
+        Ok(Ready(p)) -> p
+        Ok(HelpRequested) -> return Ok(FuzzArgs("", 0, 0, false, 0, "", "", 0, false, help(spec), true))
+        Ok(VersionRequested) -> return Err("internal error: the scanner answered version for an option not declared")
+        Err(e) -> return Err(e.message())
+
+    if p.positionals.len == 0 then return Err("no command; 'emit-fuzz --help' lists them")
+
+    val cmd = p.positionals[0]
+    val file = if p.positionals.len > 1 then p.positionals[1] else ""
+
+    if (cmd == "judge" || cmd == "mir") && file == "" then return Err(s"'${cmd}' needs a file")
+
+    val lv = number(p, level, "--level", 0)?
+
+    if lv > 1 then return Err(BadValue("--level", s"${lv}", "0 or 1").message())
+
+    Ok(FuzzArgs(cmd, number(p, seed, "--seed", 0)?, number(p, count, "--count", 1)?, p.given(native), u32(number(p, budget, "--budget", 3000)?),
+        p.value_or(out, ""), file, lv, p.given(unlimited), help(spec), false))
+end parse_fuzz_args
+
+private number(p: Parsed, o: Opt, name: string, fallback: u64) -> Result[u64, string] = p.value(o) match
+    None -> Ok(fallback)
+    Some(v) -> parse_int(v) match
+        Ok(n) -> if n >= 0 then Ok(u64(n)) else Err(BadValue(name, v, "a whole number").message())
+        Err(_) -> Err(BadValue(name, v, "a whole number").message())
+
+// What `emit-fuzz` does with `args`, its name not among them: its exit status.
+fuzz_main(args: []string) -> int
+    val a = parse_fuzz_args(args) match
+        Ok(a) -> a
+        Err(e) ->
+            eprintln("emit-fuzz: " + e)
+            return 2
+
+    if a.help
+        print(a.usage)
+        return 0
+
+    a.command match
+        "print" ->
+            print(print_prog(generate(a.seed, config_of(a)), true))
+            0
+        "judge" -> judge_file(a)
+        "judge-seeds" -> judge_seeds(a)
+        "campaign" -> campaign(a)
+        "reduce" -> reduce_seed(a)
+        "mir" -> mir_file(a)
+        _ ->
+            eprintln(s"emit-fuzz: no command '${a.command}'; 'emit-fuzz --help' lists them")
+            2
+
+// The generator's configuration a command line asks for.
+private config_of(a: FuzzArgs) -> Config = Config(3, 24, 3, "", !a.unlimited)
+
+private mir_file(a: FuzzArgs) -> int
+    val text = read_text(a.file) match
+        Ok(t) -> t
+        Err(e) ->
+            eprintln(s"emit-fuzz: ${a.file}: ${e}")
+            return 2
+
+    print(selected_mir(text, if a.level == 0 then O0 else O1))
+    0
+
+private oracle_for(native: bool) -> Oracle
+    if !native then return full_oracle(None)
+
+    native_setup() match
+        Ok(n) -> full_oracle(Some(n))
+        Err(e) -> panic("emit-fuzz: no native runs: " + e)
+
+private judge_file(a: FuzzArgs) -> int
+    val text = read_text(a.file) match
+        Ok(t) -> t
+        Err(e) ->
+            eprintln(s"emit-fuzz: ${a.file}: ${e}")
+            return 2
+    val o = oracle_for(a.native)
+    val j = judge(text, o)
+
+    println(judgment_key(j))
+    println(j.first)
+    o.native match
+        Some(n) -> native_teardown(n)
+        None -> ()
+    0
+
+private judge_seeds(a: FuzzArgs) -> int
+    val o = oracle_for(a.native)
+
+    for s in a.seed..<(a.seed + a.count)
+        val j = judge(print_prog(generate(s, config_of(a)), true), o)
+
+        println(s"${s}\t${judgment_key(j)}\t${j.first}")
+        flush()
+
+    o.native match
+        Some(n) -> native_teardown(n)
+        None -> ()
+    0
+
+// The line of a child's standard error that says why it died, numbers kept.
+private death(err: string) -> string
+    for line in err.split("\n")
+        if line.contains("panic") then return line.trim()
+
+    err.trim()
+
+private self_exe() -> string = current_exe().unwrap()
+
+// The tally of a campaign, by key: how many seeds gave each, the first few of them, and the whole line
+// of the first.
+struct Tally
+    keys: Buf[string]
+    counts: Buf[u64]
+    seeds: Buf[Buf[u64]]
+    first: Buf[string]
+
+    add(self, key: string, seed: u64, line: string)
+        for k in 0..<self.keys.len()
+            if self.keys[k] == key
+                self.counts[k] += 1
+
+                if self.seeds[k].len() < 8 then self.seeds[k].push(seed)
+
+                return
+
+        var ss: Buf[u64] = buf()
+
+        ss.push(seed)
+        self.keys.push(key)
+        self.counts.push(1)
+        self.seeds.push(ss)
+        self.first.push(line)
+
+    // The report: a line per key, most common first in the order met, and under each key that is a
+    // finding its first seeds and its first line.
+    text(self, a: FuzzArgs) -> string
+        var out: Buf[string] = buf()
+        var total: u64 = 0
+
+        for c in self.counts
+            total += c
+
+        out.push(s"campaign: seeds ${a.seed} to ${a.seed + a.count - 1}, ${total} programs, native ${a.native}")
+
+        for k in 0..<self.keys.len()
+            out.push(s"  ${self.keys[k]}: ${self.counts[k]}")
+
+            if !is_quiet(self.keys[k])
+                var ss: Buf[string] = buf()
+
+                for s in self.seeds[k]
+                    ss.push(s"${s}")
+
+                out.push(s"    seeds ${ss.join(" ")}")
+                out.push(s"    ${self.first[k]}")
+
+        out.join("\n") + "\n"
+    end text
+
+// Whether `key` is one a campaign counts and does not report: a program that agreed, made a choice,
+// or ran out of steps.
+private is_quiet(key: string) -> bool = key == "agree" || key == "choice" || key == "inconclusive"
+
+private status_line(s: Status) -> string = s match
+    Exited(c) -> s"exit ${c}"
+    Signalled(n) -> s"signal ${n}"
+    TimedOut -> "timed out"
+
+// The seeds one child judges.
+private val CHUNK: u64 = 1000
+
+private campaign(a: FuzzArgs) -> int
+    val t = Tally(buf(), buf(), buf(), buf())
+    val end = a.seed + a.count
+    var next = a.seed
+
+    while next < end
+        var args: Buf[string] = buf()
+
+        args.push("judge-seeds")
+        args.push("--seed")
+        args.push(s"${next}")
+        args.push("--count")
+        // A thousand seeds a child, so the campaign reports as it goes.
+        val chunk = if end - next > CHUNK then CHUNK else end - next
+
+        args.push(s"${chunk}")
+
+        if a.native then args.push("--native")
+
+        if a.unlimited then args.push("--unlimited")
+
+        val out = capture(self_exe(), args.view(), stderr = true, timeout = 3600000) match
+            Ok(o) -> o
+            Err(e) ->
+                eprintln(s"emit-fuzz: cannot start a child: ${e}")
+                return 2
+        var last = next
+
+        for line in out.text.split("\n")
+            val parts = line.split("\t")
+
+            if parts.len < 3 then continue
+
+            val s = u64(parse_int(parts[0]).unwrap())
+
+            t.add(parts[1], s, parts[2])
+            last = s + 1
+
+        if out.status == Exited(0)
+            next = next + chunk
+        else
+            val err = out.err match
+                Some(e) -> e
+                None -> ""
+            val why = if out.status == TimedOut then "timed out" else death(err)
+
+            t.add("crash: " + without_numbers(why), last, s"${status_line(out.status)}: ${why}")
+            next = last + 1
+
+        println(s"judged ${next - a.seed} of ${a.count}")
+        flush()
+
+    print(t.text(a))
+    0
+end campaign
+
+// The key of program `text` as a child judges it: its first line, or `crash: …` (numbers made `#`)
+// when the child dies.
+child_key(text: string, native: bool, dir: string) -> string
+    val path = dir + "/candidate.emit"
+
+    write_text(path, text).unwrap()
+
+    var args: Buf[string] = buf()
+
+    args.push("judge")
+    args.push(path)
+
+    if native then args.push("--native")
+
+    capture(self_exe(), args.view(), stderr = true, timeout = 600000) match
+        Ok(out) ->
+            if out.status == Exited(0) then return out.text.split("\n")[0]
+
+            val err = out.err match
+                Some(e) -> e
+                None -> ""
+
+            "crash: " + without_numbers(death(err))
+        Err(e) -> s"error: ${e}"
+
+private reduce_seed(a: FuzzArgs) -> int
+    val p = generate(a.seed, config_of(a))
+    val dir = temp_dir("emit-fuzz-reduce-").unwrap()
+    val key = child_key(print_prog(p, true), a.native, dir)
+
+    if key == "agree" || key == "choice" || key == "inconclusive"
+        eprintln(s"emit-fuzz: seed ${a.seed} gives '${key}', nothing to reduce")
+        remove_dir_all(dir).unwrap()
+        return 1
+
+    val keep: &Fn(Prog) -> bool = (c: Prog) -> child_key(print_prog(c, true), a.native, dir) == key
+    val r = reduce(p, keep, a.budget)
+    val text = print_prog(r.prog, true)
+
+    remove_dir_all(dir).unwrap()
+    eprintln(s"emit-fuzz: seed ${a.seed}: ${key}; ${r.tried} candidates tried, ${r.kept} kept")
+
+    if a.out == ""
+        print(text)
+    else
+        write_text(a.out, text).unwrap()
+
+    0
+end reduce_seed

@@ -8688,6 +8688,411 @@ and 12) price an encoding's size by its operands and run the catalogue search of
 **Why:** each of these is cheap while the step is being built and costly to retrofit after A64 is
 the only user of the shape.
 
+## D1010. The IR fuzzer is a workspace member, `fuzz`, with a command, `emit-fuzz`
+*2026-12-16 · `interpreter.md` § The fuzzer · closes `foundation.md` C7*
+
+**Question:** where does D272 item 6's fuzzer live?
+**Decision:** in its own member, `fuzz/` (module `sh.sysl.emit.fuzz`), which depends on `ir`,
+`interp`, `opt`, `a64`, `obj` and `ld`, and builds the program `emit-fuzz`.
+**Alternatives:** *Inside `opt/`'s tests.* The oracle runs every stage down to a linked executable,
+and `opt` must not depend on the back end. *Inside `driver/`.* That ties the fuzzer to cmit's C
+front end, which it does not use.
+**Why:** a campaign is a program run through marshal, not a test. The suite keeps only the fixed
+seeds (D1024), so the fuzzer must be runnable without the suite.
+
+## D1011. Generated programs are a model of forms, printed to text and parsed by the IR's own parser
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Question:** should the generator build IR through the builder, or keep a model of its own?
+**Decision:** it keeps a model of its own (`prog.sysl`). A function holds regions, a region holds
+blocks, and a block holds operations. A plain operation is a *form*: its text with holes for operands
+(`{0}`, `{*}`), types (`{T0}`), targets (`{B0}`) and a signature (`{S1}`). The printer writes IR
+text, and the IR's parser and verifier judge it.
+**Alternatives:** *The IR's builder and arenas.* Reducing would then need an editing API: removing an
+operation, retyping a value, turning a branch into a jump. The IR does not have that API, and the
+passes have no other use for it.
+**Why:** each reduction step becomes one edit of the model, whatever the operation is. A new
+operation costs a form string. The parser and verifier check the printer on every program.
+
+## D1012. Programs are free of undefined behaviour by construction, and an invalid one is a generator bug
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Question:** should the generator filter programs or construct them?
+**Decision:** it constructs them.
+- Every value carries a *may be poison* mark. Anything that decides something, and every operand of
+  a `trap` mode, is frozen first. That covers a branch, a `switch`, an `if`, an address, a length, an
+  `assume`, a call's argument and a returned value.
+- An integer made from an address (`ptr.addr`, `ptr.expose`) never enters scope, so no run observes
+  where an object lies.
+- A pointer always points into a live object (a global, a slot, an `alloca`, a pointer parameter) at
+  an offset that keeps the access inside it.
+- A clean object takes only clean stores, and nothing copies from a dirty object into a clean one.
+- A loop counts from 0 to a bound below 8.
+- An `assume` holds by construction.
+- A `trap` or `unreachable` sits only in an arm whose condition never holds.
+
+The oracle judges a program **invalid** when it does not parse or verify, or when its reference run
+is undefined or returns poison. The tests require no invalid program over 300 seeds of both
+configurations and 30 of each family.
+**Alternatives:** *Generate freely and drop what the reference finds undefined* (Csmith's checks moved
+to run time). Most programs would be discarded, and what survived would lean toward the trivially
+defined.
+**Why:** every run then tests the compiler. A rule broken shows up as a test failure, not as a
+falsely accused pass.
+
+## D1013. `Config.limits` keeps out what the AArch64 back end refuses today
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** by default the generator writes no `popcnt`, no integer wider than 64 bits in a
+signature, no `tail call`, no `alloca` aligned above 16 and no `rna` rounding. `--unlimited` writes
+them all. A program the back end refuses is counted as **refused**, with the refusal's text.
+**Why:** a trial without limits had half its programs refused. A refusal is a limit, not a wrong
+answer, and those programs never reach the stages after the refusing one. The limits are named
+in one place, so each goes when the back end grows the feature.
+
+## D1014. A checked or poison-giving operation's operands are narrowed most of the time
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** in 85% of cases, an `add`, `sub`, `mul`, `neg`, `abs` or `trunc` in a `trap` or
+`poison` mode has its operands masked so that it cannot overflow. A division's divisor is ORed with 1
+in 90% of cases, and its dividend masked in 70%. Ten per cent of globals and slots start as poison.
+**Why:** unmasked, about one program in five froze poison somewhere. A frozen choice makes the
+program uncomparable (D1018), so those runs taught nothing. With the masks the rate is about 5%. The
+15% left unmasked still makes traps and poison often enough to test the paths that handle them.
+
+## D1015. A float is observed through its bits, every NaN made one
+*2026-12-16 · `interpreter.md` § The fuzzer · `ir.md` § Floating point, D1*
+
+**Decision:** the float family makes `f32` and `f64` values in several ways: arithmetic, `fma`, the
+signs, `fsqrt`, the minimum and maximum operations, `frem`, `itof`, `fext`, `ftrunc` and `bitcast`.
+Some operations take a static rounding mode (`rtz`, `rup`, `rdn`; `rna` only when unlimited). A
+float reaches the checksum in one of three ways:
+- through `fcmp`;
+- through `ftoi.*.sat`;
+- as its bits, with `select (fcmp.uno x, x), <the quiet NaN>, (bitcast x)`.
+
+`observe` and `dyn` are not generated.
+**Why:** a NaN's sign and payload are unspecified (D1), so only "is a NaN" is observable. The status
+flags and the dynamic mode belong to the environment, which the checksum does not read.
+
+## D1016. Atomics are single-threaded and never `.weak`
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** the atomic family makes every atomic access, read-modify-write, compare-and-exchange
+and fence, each with a valid ordering, at power-of-two widths of 1 to 8 bytes aligned to their size.
+A `cmpxchg` is never `.weak`, and it goes only to a clean object.
+**Why:** a weak exchange may fail spuriously on a machine but never does in the interpreter, so its
+outcome is a choice the run does not count. Comparing poison is a frozen choice too (D483).
+
+## D1017. A program's observable outcome is `@fuzz`'s checksum, or a trap
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** every program has an entry `func @fuzz() -> i64`. It ends by mixing up to eight
+integers still in scope and every global's bytes into an FNV-style checksum, and returns it. Wide
+values go in 64 bits at a time, and dirty globals are frozen first. The outcome is `ret 0x…` or
+`trap (kind)`. For a native run, a wrapping `@main` prints the result as sixteen hexadecimal digits
+through `putchar`. A native trap is `SIGTRAP` and says no kind, so it is held to "some trap".
+**Alternatives:** *A trace of every value through a host function.* That is more precise, but the
+MIR interpreter cannot call the host, and each call would pin values that a pass is free to move.
+**Why:** the checksum reads values and memory, so a wrong value anywhere in scope or in a global is
+seen, and every run, from the interpreter down to native code, can give it.
+
+## D1018. The runs compared, and why a program whose reference chose is not compared
+*2026-12-16 · `interpreter.md` § The fuzzer · D272 items 3 and 6*
+
+**Decision:** the reference is the interpreter's run of the input with `freeze` choosing zero. At
+`-O0` and `-O1` the oracle runs the interpreter on every IR stage the pipeline shows (input,
+promoted, rotated, rewritten, legalised, flattened). Each stage runs with zero and under two
+`--freeze=random` seeds. Then the MIR interpreter runs the selected, allocated and final MIR, and the
+program runs natively. When the reference froze poison (`Outcome.choices` > 0, D1019), its outcome
+is one sample of a set, and the program is counted as **choice** and not compared.
+**Why:** equality is only owed by a deterministic run (`interpreter.md` § What a comparison checks).
+The random seeds still matter: when a pass introduces a dependence on a `freeze` the source did not
+have, the transformed program's runs vary while the reference's do not. Set inclusion needs the
+enumeration the interpreter does not have yet; it would recover the 5%.
+
+## D1019. An interpreter run counts the choices it made
+*2026-12-16 · `interpreter.md` § What a comparison checks · spec change*
+
+**Decision:** `Outcome.choices` counts the `freeze` operations that ran on poison. A run with none is
+deterministic.
+**Why:** without the count, a comparison cannot tell a deterministic run from one sample of a set.
+
+## D1020. Six verdicts
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:**
+- **agree**: every run gave the reference outcome.
+- **disagree**: a run gave another outcome. The verdict names the first such run and what it saw.
+- **refused**: a stage refused the program, a checker or a feature not built.
+- **choice**: D1018.
+- **inconclusive**: the reference ran out of steps. A later run that runs out of steps is skipped.
+- **invalid**: D1012.
+**Why:** a refusal is not a miscompile, and a generator bug is not a compiler bug. Counting them apart
+keeps a campaign's numbers honest.
+
+## D1021. The reducer shrinks the model while the oracle's key holds
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** `reduce(p, keep, budget)` makes the following edits, each kept only when `keep` holds:
+- drops a helper, each call of it becoming constants;
+- drops an operation, each use becoming a constant;
+- turns a `br.if` or `switch` into a `br` to one target, pruning what is no longer reached;
+- turns an operand into a constant;
+- narrows a width everywhere, recasting conversions the new widths no longer allow;
+- drops globals and slots;
+- joins a block that one `br` alone reaches to the block that `br` ends.
+
+The edits repeat until a whole pass keeps nothing or the budget is spent. The predicate holds the
+**key** fixed: the verdict, the run that disagreed, and for a refusal its text with every number
+written `#`, since value and block numbers move as the program shrinks. `emit-fuzz reduce` judges each
+candidate in a child process. A panic then becomes the key `crash: <its message>` and can be reduced
+like any other.
+**Why:** a candidate that is undefined, or no longer verifies, is judged **invalid** and so changes
+the key. A reduction therefore stays valid and free of undefined behaviour without a check of its
+own. The child process is what lets a crash be reduced at all: a sysl panic ends the process.
+
+## D1022. A pointer with uses is never replaced by a constant
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** the reducer drops an operation giving a pointer only when nothing uses the pointer.
+**Why:** the IR has no pointer constant but `null`, and an access through `null` is undefined, so the
+candidate would only be judged invalid. Skipping it saves the run.
+
+## D1023. A campaign runs its seeds in a child that is restarted after a crash
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** `emit-fuzz campaign --seed S --count N [--native] [--unlimited]` starts `emit-fuzz
+judge-seeds` for the seeds left. The child prints one line per seed and flushes it. When the child
+dies, the seed after its last line is recorded as a crash with the panic's line, and a new child
+starts after that seed. The report counts each key and gives, for each finding, its first eight
+seeds and its first full line. A campaign is a marshal job of kind `fuzz`, with the seeds in its
+description.
+**Why:** one panic must not end a campaign of a hundred thousand programs.
+
+## D1024. The suite keeps fixed seeds and every reduced case
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** `fuzz/tests_regress.sysl` holds the following, all of which must agree or make a
+choice:
+- seeds 0–499 through every level and the MIR;
+- seeds 0–39 natively as well;
+- each seed that found a bug, by itself;
+- each reduced program, as its own named test.
+
+Campaigns past those seeds run outside the suite.
+**Why:** the suite stays a few seconds long, and every bug the fuzzer found stays found.
+
+## D1025. A tied result takes its operand's register only from its own part of the file
+*2026-12-16 · `mir.md` § SSA in MIR, and register allocation · bug fix (found by the fuzzer)*
+
+**Decision:** when a result is tied to an operand that dies there, the result reuses the operand's
+register only when that register is in the part of the file the result is allocated from (D130).
+Otherwise the result gets a register of its own part, and the operand is copied into it first, as
+for an operand that does not die.
+**Why:** a constant built by `movz` and tied `movk`s that lived across a call inherited a register the
+call destroys from the first `movk`, which did not live across. Where the call fixed that register
+for an argument, allocation refused ("x1 is fixed by an operation, and a value that outlives it is
+held there"). Otherwise the call overwrote the constant: a silent miscompile at `-O0` (seed 257).
+**The spiller counts the copy too.** A tied operand that outlives its operation (`cmpxchg`'s expected
+value, read again by the comparison after it) is copied into the result's register while every operand
+still holds its own, so that point wants one register of the result's part more than the operands. The
+spiller (D31) now evicts for it before the operands that die there leave W; the target names its tied
+operands to the spiller through `tied_use`. Without it a function whose pressure filled the file at a
+`casalb` refused at `-O0` ("no register of its part of the file is free", seed 30299 of the 100,000-seed
+campaign).
+
+## D1026. A `loop`'s or `continue`'s carried operand reads the constant its use was settled to
+*2026-12-16 · `optimizer.md` § The graph, D697 · bug fix (found by the fuzzer)*
+
+**Decision:** an operand settled to a constant where its operation stands (D697) is written as that
+constant wherever the operation is written. That now includes the operands a `loop` and a `continue`
+carry into the loop's entry parameters.
+**Why:** placement counted the constant's use, but the `loop` wrote the comparison, so the
+comparison was never placed. That was a panic at `-O1` ("graph value 2 is not available where it is
+used", seed 242).
+
+## D1027. The MIR interpreter runs compiler-rt's 128-bit divisions
+*2026-12-16 · `aarch64.md` § Calls out · D95*
+
+**Decision:** `__divti3`, `__udivti3`, `__modti3` and `__umodti3` are host routines of the MIR
+interpreter, computed as compiler-rt computes them. A zero divisor, and the signed MIN / −1, stop the
+run, because compiler-rt leaves both undefined and the legaliser never calls it with either (D95).
+**Why:** before this, every program with an `i128` division stopped at "calls @__divti3, which has no
+body", and the selected, allocated and final MIR of those programs went unchecked.
+
+## D1028. The oracle has a hand for tests, as the pipeline has `tamper`
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** `Oracle.plant`, when set, sees each run's name and outcome before the comparison and
+may change the outcome. The tests use it to show that a disagreement planted in each of the 32 runs
+is found, and that the judgment names that run.
+**Why:** a run that is never compared looks exactly like a run that always agrees. Planting proves the
+comparison reads every run, without inventing a miscompile for each stage.
+
+## D1029. A loop may carry counters of its counter's family
+*2026-12-16 · `interpreter.md` § The fuzzer · D950*
+
+**Decision:** a generated `loop` carries up to two more counters besides its own. Each has the
+counter's type, starts at 0 or a constant below 64, and steps at the loop's `continue` by 1, 2, 4
+or 8. An escape's `continue` passes any value instead.
+**Why:** induction variables one constant apart, or scaled, are what D950's sharing merges at `-O1`.
+Without them the oracle would never test that pass. An escape breaking the recurrence tests the
+case where sharing must not happen.
+
+## D1030. The selection check runs the template in the interpreter and the code in the form semantics; `opt/`'s prover is not reused
+*2026-12-16 · `backends.md` § Checking selection and peepholes · Decided (Claude, 2026-12-16, D1030); refines D153*
+
+**Question:** D153 says a rule's code must refine its template, and the brief asks that the mid-end
+prover's notion of refinement be reused. Can `opt/rules.sysl`'s `prove` itself check a selection rule,
+and if not, what gives each side its meaning?
+**Decision:** the template's meaning is the reference interpreter's (`interp/run_func`, the IR's
+specification); the code's is its forms' semantics, run by `eval_sem` on a machine of the check's own
+(`backend/verify_rules.sysl`). Refinement is D261's, the prover's notion, stated over the two runs:
+undefined behaviour in the IR allows anything; a trap must be the same trap (the target maps its trap
+numbers to the IR's kinds); a poison result allows any value; anything else must be the same value. The
+check is generic: a target hands it data (`RuleCode`: blocks of forms over numbered values), not its MIR.
+**Alternatives:** *reuse `prove`*: its two sides are IR terms over pure integer operations, evaluated by
+one evaluator; a rule's code is a sequence of machine forms with state, branches, memory, floats and
+traps, which no term of `prove` can hold. Teaching it forms would mean a second evaluator for the
+description inside `opt/`. *Compare against the MIR interpreter (D128)*: that interpreter now runs by the
+same semantics (D935), so it would be the same check with the machine model's conventions in the way.
+**Why:** both meanings are the ones already trusted — the IR's interpreter is the spec, and the form
+semantics are what step 4 proved equal to the hand-written interpreter. Nothing new is trusted but the
+comparison, which is twenty lines and tested on a toy target refutation by refutation.
+
+## D1031. The rules ride in the description, and `verify_target` checks them once the description is sound
+*2026-12-16 · `backends.md` § Checks on the description · Decided (Claude, 2026-12-16, D1031)*
+
+**Question:** where does a target hand its rules to the check, and when is it run?
+**Decision:** `TargetDesc` has `rules: Option[RuleSet[F]]`: every key of the rule table, the cases
+(each template selected, with the keys of the rules that ran and the code they made, or their
+refusal), the rules left to the machine model with reasons, the state each starts with, the trap
+numbers' kinds, the widths kept extended, and the float arithmetic. `verify_target` runs
+`check_rules` after every other check, and only when those found nothing: a refutation over a form with
+broken semantics would be noise. A64's `a64_checked()` is its description with the set.
+**Alternatives:** *a separate entry point*: a target could forget it; D853's point is one check.
+*Running it on every compile*: the full A64 check takes about 80 seconds.
+**Why:** the rules are part of what a target is, and the check is one more check on the description.
+
+## D1032. Two tiers in every test: exhaustive when every integer input is at most 8 bits, else boundary values
+*2026-12-16 · `backends.md` § Checking selection and peepholes · Decided (Claude, 2026-12-16, D1032)*
+
+**Decision:** a template whose integer parameters are all at most 8 bits wide is run on every
+combination of every value of each, plus poison. Any other runs the cross product of, per parameter:
+step 4's 33 boundary values (D935) cut to the width, the width's own edges (0–3, max, max−1, min−1, min,
+min+1), four seeded random values, and poison; a float parameter its format's 23 edges (zeros, ones,
+infinities, quiet and signalling NaNs, subnormals, extremes) and poison. Each assignment is run three
+times, with the bits above narrow inputs, every state the template does not fix, and every `unspec`
+all zero, all one, and alternating.
+**Alternatives:** *exhaustive at 16 bits*: 2³² pairs per binary template. *Random only*: misses the
+edges where rules break.
+**Why:** D153's two cheap tiers, and every rule key is a width class, so an `i1` or `i8` key is proved
+outright and a wide one is held to every edge its immediates and conditions distinguish.
+
+## D1033. A state is any value where a template starts, unless the target fixes it
+*2026-12-16 · `backends.md` § Checking selection and peepholes · Decided (Claude, 2026-12-16, D1033)*
+
+**Decision:** each state of the description is either *any* (run at each of the three patterns) or
+*fixed*. A64 fixes `FPCR` and `FPSR` at 0 — the IR's default environment (to nearest, no traps, no flush
+to zero, no flag raised) — and leaves `NZCV` any. Code that reads a flag it did not set is refuted.
+**Alternatives:** *every state any*: `fenv.flags` reads `FPSR`, and the IR's default environment says no
+flag is raised at entry; the check refuted a sound rule this way before the fix.
+**Why:** the entry state is a precondition the IR states; the flags are not part of it, so a rule may
+not rely on them.
+
+## D1034. Rules whose meaning is the convention's are listed with a reason; refused templates are counted apart
+*2026-12-16 · `backends.md` § Checking selection and peepholes · Decided (Claude, 2026-12-16, D1034)*
+
+**Decision:** a rule whose code is the machine model's (A64: `call`, `va`, `alloca`, `stack.save/restore`)
+is named in the rule set with a reason and not run; a name that is no key of the table, or a reason
+left empty, is refused. A template selection refuses (`popcnt` outside SIMD, `frem`, a tail call) makes
+no code, so there is nothing to refine; it is counted apart, and its exact refusal is a test. Every key
+of the table must be reached by a template or listed.
+**Why:** the machine model is the one place D931 lets the description stop; saying so per rule, with a
+reason, keeps the exception visible and the list from growing silently.
+
+## D1035. A poison input's register holds 0; a choice the IR leaves open is tried at that value too
+*2026-12-16 · `backends.md` § Checking selection and peepholes · Decided (Claude, 2026-12-16, D1035)*
+
+**Decision:** a poison parameter is given to the code as 0, the interpreter's `freeze` choice (D936).
+Where the IR lets a poison operand go either way and the interpreter takes one way (`cmpxchg` comparing
+poison, D483), the case also passes if the code refines the template run with each poison input
+replaced by the value its register holds. That allows nothing the poison run does not: a defined value
+refines poison.
+**Alternatives:** *enumerate every choice in the interpreter*: `interpreter.md`'s choice enumeration,
+not built; when it is, this fallback becomes the general rule. *Never give poison*: misses every rule
+that mishandles a frozen value.
+**Why:** the check refuted all four `cmpxchg` templates before this: the IR said "unequal" for poison
+and the machine compared the register's 0.
+
+## D1036. Outputs are compared in their width's low bits, in the whole register where the target keeps the width extended
+*2026-12-16 · `backends.md` § Checking selection and peepholes · Decided (Claude, 2026-12-16, D1036)*
+
+**Decision:** an integer output is compared in its low bits (D96), except at a width the rule set lists
+as *clean* (A64: `i1`, D122), compared in every bit of its register; such an input is given clean. A
+float is compared bit for bit, or as any NaN where both are NaN and the machine's is quiet (D366). A
+pointer result is not compared (the template has no address the code must reproduce). An output may be
+a value or one unit of a state, named as the description declares it (`nzcv.c`, D1057).
+**Why:** the comparison must hold the code to exactly what the rest of the backend relies on: D96 for
+narrow integers, D122 for A64's booleans, which branches read whole.
+
+## D1037. The check is written over multi-output forms and state units, so flags as SSA values change nothing
+*2026-12-16 · `retro-targets.md` § 9 · Decided (Claude, 2026-12-16, D1037); discharges D1009 for step 5*
+
+**Decision:** an instruction of `RuleCode` writes any number of values and any states; a block's exit
+lists outputs that are values or state units. When flags become SSA values of one-register state
+classes (D992), a flag output becomes a value and nothing in the check changes. The toy target of
+`backend/tests_verify_rules.sysl` has a form writing two values and one setting a two-unit state.
+**Why:** D1009 asked for it; the shape cost nothing extra while being written.
+
+## D1038. The solver tier for selection is open: it needs an SMT encoding of the vocabulary and of the IR's memory and traps
+*2026-12-16 · `backends.md` § Checking selection and peepholes · Open item recorded (Claude, 2026-12-16, D1038)*
+
+**Question:** can `opt/smt.sysl` (D347) prove selection rules at 64 bits?
+**Decision:** not yet; recorded as what it would take. `opt/smt.sysl` encodes rule *terms* — pure
+integer operations, a value and a poison bit each. A selection case needs (1) every step of the
+semantic vocabulary as SMT-LIB bit-vector terms (mechanical: each `SoArith`, `SoCmp`, extract, concat,
+select is one operator; `SoFloat` through the floating-point theory), (2) branches by path conditions
+over the code's acyclic blocks, (3) memory as an array, and (4) the IR side as terms: the IR ops of
+templates, including traps and loads, which `smt.sysl` does not encode. (4) is most of the work and is
+shared with any future IR-level translation validation.
+**Why:** the two cheap tiers already hold every rule; the 64-bit gap is the space between the boundary
+values, as it was for the rule table before D347.
+
+## D1039. The selector multiplies and divides as written; strength reduction and known-divisor checks are the optimiser's
+*2026-12-16 · `foundation.md` C11 · Decided (Claude, 2026-12-16, D1039)*
+
+**Question:** A64's selector turned `mul` by 1 into its operand and by a power of two into a shift, and
+dropped the zero and overflow checks of a `trap` division by a constant it could see. Both are mid-end
+rewrites: `mul.wrap x, C ⇒ shl.mod x, ctz C` and `mul x, 1 ⇒ x` are proved rules of `opt/`, and D694
+makes a `trap` that cannot trap its `poison` twin.
+**Decision:** removed from the selector. `mul` is always `mul`; a `trap` division always checks for zero,
+and a signed one for MIN / −1. At `-O1` the code is the same as before (tests:
+`arith_mul_by_a_power_of_two_is_a_shift_at_o1`, `div_by_a_constant_skips_what_cannot_fail_at_o1`). At
+`-O0` a multiplication by a constant is a `movz` and a `mul` where it was one shift, and a division by
+a constant keeps checks that cannot fire (a `cbz` on a constant; for a signed one, the `cmn`/`negs`
+pair).
+**Alternatives:** *keep them*: a target author writing optimisations is the TTI/DAG-combiner shape
+1.12 counts against EMIT, and they were unproved. *Move them into a shared selection helper*: still a
+second optimiser.
+**Why:** `-O0` promises no optimisation; the cost is a few instructions there, and the rules the
+selection check must hold get smaller.
+
+## D1040. A64's templates: one per key and side condition the rule distinguishes, in legal IR
+*2026-12-16 · `backends.md` § Checking selection and peepholes · Decided (Claude, 2026-12-16, D1040)*
+
+**Decision:** `a64/rule_check.sysl` lists the templates by name. Each is legal, flat IR (selection is
+checked alone, legalisation is not run): every arithmetic mode at 32 and 64 bits, each with constants
+on both sides at the edges of every immediate form (12-bit, shifted 12-bit, logical, negative, width
+edges); every compare and every compare folded into `select` and `br.if`; every float operation and
+predicate at both widths, the environment set and read back; every load and store width at offsets,
+scaled and unscaled indices; `copy` and `fill` up to 64 bytes; every atomic and fence ordering; and
+the control forms. Memory is a frame object (a pointer parameter would need an address the check
+cannot give). A template naming a key it did not reach would fail "reached by no template".
+**Why:** D153's step 1 — a template per side-condition class — made concrete; the names make a
+refutation's message point straight at the side condition.
+
 ## D1050. A pattern is 1 to 8 whole bytes; encodings of different lengths overlap on the bits read first
 *2026-12-16 · `backends.md` § Encoding · refines D171*
 
@@ -9092,3 +9497,24 @@ executable path, which is Mach-O's (R8's flat image); `obj/` limits a pointer to
 **Decision:** the four corrections of D1007, and a fifth: Bitty8's pointers X and Y are 16-bit
 registers, not pairs; D alone is a pair.
 **Why:** the page described a machine with no 16-bit registers.
+
+## D1090. Placement visits the picked values in the order they are written from
+*2026-12-17 · `optimizer.md` § what is built (placement, D345) · fixes a panic D950 exposed*
+
+**Question:** placement worked out each node's earliest point in index order (twice), and its latest
+point in reverse index order, which assumes an operand is always older than its user. The loop phase
+breaks that: a value it reads as a parameter plus a constant (D950) is a node made after every value
+the function had. When an older node read it — the comparison a `loop` carries as a parameter, in
+seed 2952 — the younger node was visited before its user had pushed its place down to it, so it was
+never placed. Writing the comparison panicked: "graph value 47 is not available where it is used".
+**Decision:** placement walks the picked graph once (depth first, operands of each picked node by its
+picks) for an order where every value comes after what it is written from. The earliest points follow
+that order and the latest points follow it reversed. The "twice" pass is gone.
+**Alternatives:** *Renumber the loop phase's nodes* so every operand is older: a union cannot reorder
+what is already in the graph, and every table indexed by value would move. *Repeat the passes until
+nothing changes*: a fixed point found by repetition, quadratic in the depth of young-into-old chains,
+for an order that one walk gives. *Refuse a pick younger than its users in the loop phase*: it would
+give up the sharing exactly where a carried value reads the family.
+**Why:** placement's correctness rests on visiting users before operands. That is a property of the
+picked graph, not of when a node was made, and every later phase that makes nodes (the loop phase,
+pinned twins, future rewrites by judgment) can rely on it without care for numbering.

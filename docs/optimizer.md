@@ -2,8 +2,12 @@
 
 This page is the design of EMIT's optimiser: what it is built from, how its rewrite rules are
 written and proved, how a target's instructions become selection rules without anyone writing them,
-what gets built in which order, and how it is kept correct. Nothing on this page is built yet.
-Every choice is logged in [`decisions.md`](decisions.md) and cited as `D<n>`; the IR it works on is
+what gets built in which order, and how it is kept correct. **Status:** most of it is built, and each
+section says which part by a **Built** or **Not built** marker (promotion, the e-graph core, facts,
+loops, selection by extraction, `-O1` inlining and the module phase, memory partitions and alias
+rules 1 to 3, proved rules); what is not built is vectorisation (f), profile hooks (h), `-O2`'s
+inlining trials, alias rules 4 and 5, and the back session on legal IR (`foundation.md` C9). Where a
+section has no marker, read it as design. Every choice is logged in [`decisions.md`](decisions.md) and cited as `D<n>`; the IR it works on is
 [`ir.md`](ir.md), the machine level is [`mir.md`](mir.md), and the target description it reads is
 [`backends.md`](backends.md).
 
@@ -647,7 +651,9 @@ after `promote` at `-O1`, ending the checked stage `StRewritten`:**
   (D345): common subexpressions are written once above their users, values sink into the one path
   that uses them, and loop-invariant values leave loops. This page said hoisting waits for `rotate`;
   it does not need to, because a pure node cannot trap, and the cost without a guarded preheader is
-  one operation per entry to the loop;
+  one operation per entry to the loop. The picked values are visited in the order they are written
+  from, users before operands (D1090), since what the loop phase picks for a value may be younger
+  than the value's users;
 - rules as one term language (D342), 88 of them (140 with the rules that read facts, D699), each proved by the exhaustive tier in every
   `sysl test` and by the solver tier at the widths it records (D343, D347);
 - the union audit in every checked compile and class consistency in the tests (D349); a test that
@@ -1036,7 +1042,10 @@ skeleton pass, each pinning rule and each budget has its own tests. On top of th
 6. **A fuzzer**: a generator of valid IR (every operation, mode and width, nested regions, memory
    through slots and globals, no undefined behaviour by construction) with the interpreter as the
    oracle and a reducer. It runs each program at every level and compares. The same generator at
-   small widths feeds level 3 synthesis.
+   small widths feeds level 3 synthesis. **Built (Claude, 2026-12-16, D1010–D1028)**: the member
+   `fuzz/` and the command `emit-fuzz` (`interpreter.md § The fuzzer`). Each program runs at `-O0`
+   and `-O1` through the interpreter at every stage, under `--freeze=random` too, then the MIR
+   interpreter and natively. Its first campaigns found and fixed D1025 and D1026.
 7. **Facts are tested as claims**: for each fact transfer function, exhaustively at small widths,
    every concrete value the operation can produce from operands satisfying their facts satisfies
    the result's fact.
