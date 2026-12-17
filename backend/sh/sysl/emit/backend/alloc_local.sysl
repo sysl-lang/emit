@@ -37,14 +37,20 @@ has_units[T: Target]() -> bool
 
     false
 
-// The registers of class `c` the allocator may hand out.
+// The registers of class `c` the allocator may hand out, those a callee must save last: the search tries
+// them in this order, so of two choices that cost the same it takes one the prologue need not save.
 private class_regs[T: Target](c: T::L::Ty) -> Buf[PReg]
     val t = T.description()
     val k = class_desc_of(t, c)
     var out: Buf[PReg] = buf()
 
-    for r in k.regs
-        if usize(k.bank) < t.banks.len() && t.banks[usize(k.bank)].allocatable.contains(r) then out.push(r)
+    if usize(k.bank) >= t.banks.len() then return out
+
+    val b = t.banks[usize(k.bank)]
+
+    for saved in [false, true]
+        for r in k.regs
+            if b.allocatable.contains(r) && b.callee_saved.contains(r) == saved then out.push(r)
 
     out
 
@@ -89,7 +95,12 @@ struct LShape
 private allowed_at[T: Target](f: &Func[T::L], v: usize, cls: Option[T::L::Ty], fixed: PReg) -> Buf[PReg]
     val own = class_regs[T](f.values[v].ty)
 
-    if fixed != NOREG then return meet(own, [fixed])
+    if fixed != NOREG
+        var one: Buf[PReg] = buf()
+
+        if own.contains(fixed) then one.push(fixed)
+
+        return one
 
     cls match
         Some(c) -> meet(own, class_regs[T](c))
@@ -167,10 +178,10 @@ private sem_refs(op: SemOp) -> Buf[u32]
         SoExtract(a, lo) ->
             out.push(a)
             out.push(lo)
-        SoConcat(a, b) | SoStore(a, b, _) | SoFrame(_, a) ->
+        SoConcat(a, b) | SoStore(a, b, _) ->
             out.push(a)
             out.push(b)
-        SoSym(_, a) | SoSet(_, a) | SoSetState(_, a) | SoRequire(a, _) | SoBranchIf(a, _) | SoPut(_, a) | SoSetStateAt(_, a) -> out.push(a)
+        SoSet(_, a) | SoSetState(_, a) | SoRequire(a, _) | SoBranchIf(a, _) | SoPut(_, a) | SoSetStateAt(_, a) -> out.push(a)
         SoSetUnitAt(_, _, a) | SoGoIf(a, _) -> out.push(a)
         SoFloat(_, a, b, c, rm) ->
             out.push(a)
@@ -303,11 +314,11 @@ groups_of[T: Target](f: &Func[T::L], insts: Buf[InstId], risky: Buf[u32]) -> Res
     var k: usize = 0
 
     while k < n
-        var first = k
         var last = k
         var more = true
 
-        // The group from `first` reaches to the last operation whose own start lies within it.
+        // The group from `k` reaches to the last operation whose own start lies within it; none starts
+        // before `k`, or the group before would have reached it.
         while more
             more = false
 
@@ -316,11 +327,7 @@ groups_of[T: Target](f: &Func[T::L], insts: Buf[InstId], risky: Buf[u32]) -> Res
                     last = m
                     more = true
 
-        // An operation whose start lies before `first` was merged into an earlier group already.
-        for m in first..last + 1
-            if lo[m] < first then first = lo[m]
-
-        out.push((first, last))
+        out.push((k, last))
         k = last + 1
 
     Ok(out)
@@ -332,7 +339,9 @@ end groups_of
 // a value held in a register across it that the group does not name (2). It is live from point `lo` to
 // `hi` within the group — point `2k` is operation `k` reading, `2k + 1` its results written — and `after`
 // says whether it is live after the group. `cur` is the register it is in now, `stored` whether its slot
-// holds it, and `tie` the place among the search's values of one it must share a register with, or -1.
+// holds it, `tie` the place among the search's values of one it must share a register with, or -1, and
+// `hint` the registers a result's next reader wants it in (none where no later operation of the block
+// reads it, or any register will do).
 struct GVar
     v: usize
     kind: u32
@@ -344,6 +353,7 @@ struct GVar
     stored: bool
     bank: u32
     tie: i64
+    hint: Buf[PReg]
 
 // What the search chose for a value: its register (`NOREG` for a value it pushed out), and whether it
 // stays there after the group.
@@ -399,8 +409,13 @@ private fits[T: Target](s: *UnitSearch, k: usize, p: GPick, upto: usize) -> bool
     true
 end fits
 
-// What choice `p` for value `x` costs: a move or a reload of an operand, a store and a later reload of
-// one the group pushes out of its register, and nothing for a result.
+// What a move of value `x` from its register to `r` costs: one copy, else a store and a reload.
+private move_cost[T: Target](x: GVar, r: PReg) -> i64 =
+    if x.cur == NOREG then 2 elif copy_by_regs[T](x.bank, r, x.cur).is_some() then 1 else if x.stored then 2 else 3
+
+// What choice `p` for value `x` costs: a move or a reload of an operand; a store and a later reload of one
+// the group pushes out of its register, or a copy of one it moves; and, for a result in a register its
+// next reader does not want, the move that reader will need.
 private cost_of[T: Target](x: GVar, p: GPick) -> i64
     val store: i64 = if x.stored then 0 else 1
 
@@ -408,14 +423,13 @@ private cost_of[T: Target](x: GVar, p: GPick) -> i64
         0 ->
             var c: i64 = 0
 
-            if p.reg != x.cur
-                c += if x.cur == NOREG then 2 elif copy_by_regs[T](x.bank, p.reg, x.cur).is_some() then 1 else 2 + store
+            if p.reg != x.cur then c += move_cost[T](x, p.reg)
 
             if x.after && !p.stays then c += 1 + store
 
             c
-        2 -> if p.reg == NOREG then 1 + store else 0
-        _ -> 0
+        2 -> if p.reg == NOREG then 1 + store elif p.reg != x.cur then move_cost[T](x, p.reg) else 0
+        _ -> if !x.hint.is_empty() && !x.hint.contains(p.reg) then 1 else 0
 
 // The choices value `x` has, the likeliest first.
 private choices(x: GVar) -> Buf[GPick]
@@ -423,12 +437,19 @@ private choices(x: GVar) -> Buf[GPick]
 
     if x.kind == 2
         out.push(GPick(x.cur, true))
+
+        for r in x.allowed
+            if r != x.cur then out.push(GPick(r, true))
+
         out.push(GPick(NOREG, false))
         return out
 
     var regs: Buf[PReg] = buf()
 
     if x.cur != NOREG && x.allowed.contains(x.cur) then regs.push(x.cur)
+
+    for r in x.hint
+        if x.allowed.contains(r) && !regs.contains(r) then regs.push(r)
 
     for r in x.allowed
         if !regs.contains(r) then regs.push(r)
@@ -582,6 +603,15 @@ private bring[T: Target](f: &Func[T::L], c: *Local, b: BlockId, v: usize, h: Val
     c.reg[made.ix()] = r
     made
 
+// The registers the first operation of `insts` from place `from` on that reads value `v` allows it in, or
+// none where none reads it.
+private next_hint[T: Target](f: &Func[T::L], insts: Buf[InstId], from: usize, v: usize) -> Buf[PReg]
+    for j in from..<insts.len()
+        for u in local_shape[T](f, insts[j]).uses
+            if u.v == v then return u.allowed
+
+    buf()
+
 // The last place each value is read in `insts` (by an operand or as a branch argument), or -1.
 private last_uses[L: Level](f: &Func[L], insts: Buf[InstId]) -> Buf[i64]
     var out: Buf[i64] = buf_filled(f.values.len(), -1)
@@ -602,6 +632,8 @@ allocate_local[T: Target](f: &Func[T::L]) -> Result[Assignment, string]
     split_edges[T](f)
 
     val cfg = cfg_of(f)
+
+    uncopy[T](f, cfg)
     val live = liveness(f, cfg)
     var c = Local(buf(), buf(), buf(), buf(), buf(), buf(), buf(), 0, 0)
 
@@ -652,6 +684,44 @@ allocate_local[T: Target](f: &Func[T::L]) -> Result[Assignment, string]
 
     Ok(Assignment(c.reg, c.spills, c.swaps, saved))
 end allocate_local
+
+// Deletes each copy between two values of one class, its source read where its result was (D1574): the
+// selector's copy names the form of one pair of registers (`LD A, B`), which would pin both values, and the
+// walk makes each move it needs from the registers it chose.
+private uncopy[T: Target](f: &Func[T::L], cfg: Cfg)
+    var alias: Buf[i64] = buf_filled(f.values.len(), -1)
+    var gone: Buf[bool] = buf_filled(f.insts.len(), false)
+    var any = false
+
+    for b in cfg.rpo
+        for i in f.block_at(BlockId(u32(b))).insts
+            val n = f.inst_at(i)
+
+            if !T.is_copy(n.op) || n.nresults != 1 || n.args_len != 1 then continue
+
+            val r = n.result(0)
+            val a = f.arg(i, 0)
+
+            if f.type_of(r) == f.type_of(a)
+                alias[r.ix()] = i64(a.ix())
+                gone[i.ix()] = true
+                any = true
+
+    if !any then return
+
+    for idx in 0..<f.operands.len()
+        var v = f.operands[idx].ix()
+
+        while alias[v] >= 0
+            v = usize(alias[v])
+
+        f.operands[idx] = ValueId(u32(v))
+
+    for b in cfg.rpo
+        val bid = BlockId(u32(b))
+
+        for i in takeBlock(f, bid)
+            if !gone[i.ix()] then keep(f, bid, i)
 
 // Every edge that passes values and leaves a branch with more than one target made a block of its own,
 // which jumps with them: so each edge's moves have a place of their own.
@@ -759,7 +829,7 @@ private walk_group[T: Target](f: &Func[T::L], c: *Local, b: BlockId, old: Buf[In
                 val h = held_at(c, u.v)
                 // An operand made inside the group is its own result, already listed.
                 vars.push(GVar(u.v, 0, 0, 2 * u32(k), live_after(last, live_out, u.v, end), u.allowed, if h >= 0 then c.in_reg[usize(h)] else NOREG,
-                    c.stored[u.v], T.bank_of(f.values[u.v].ty), -1))
+                    c.stored[u.v], T.bank_of(f.values[u.v].ty), -1, buf()))
                 at = i64(vars.len() - 1)
             else
                 var x = vars[usize(at)]
@@ -769,7 +839,8 @@ private walk_group[T: Target](f: &Func[T::L], c: *Local, b: BlockId, old: Buf[In
                 vars[usize(at)] = x
 
         for d in sh.defs
-            vars.push(GVar(d.v, 1, 2 * u32(k) + 1, 2 * u32(k) + 1, live_after(last, live_out, d.v, end), d.allowed, NOREG, false, T.bank_of(f.values[d.v].ty), -1))
+            vars.push(GVar(d.v, 1, 2 * u32(k) + 1, 2 * u32(k) + 1, live_after(last, live_out, d.v, end), d.allowed, NOREG, false, T.bank_of(f.values[d.v].ty), -1,
+                next_hint[T](f, old, end + 1, d.v)))
 
         for (ua, da) in sh.ties
             var uv: i64 = -1
@@ -813,7 +884,7 @@ private walk_group[T: Target](f: &Func[T::L], c: *Local, b: BlockId, old: Buf[In
 
         if first == 0 && !live_after(last, live_out, v, 0) && (last[v] < 0) then continue
 
-        vars.push(GVar(v, 2, 0, 2 * u32(n) - 1, true, buf(), c.in_reg[k], c.stored[v], T.bank_of(f.values[v].ty), -1))
+        vars.push(GVar(v, 2, 0, 2 * u32(n) - 1, true, class_regs[T](f.values[v].ty), c.in_reg[k], c.stored[v], T.bank_of(f.values[v].ty), -1, buf()))
 
     // The search, the most constrained values first and those the group does not name last.
     var order: Buf[usize] = buf()
@@ -858,7 +929,7 @@ private walk_group[T: Target](f: &Func[T::L], c: *Local, b: BlockId, old: Buf[In
 
         holder_of.push(if h >= 0 then c.holder[usize(h)] else ValueId(u32(vars[x].v)))
 
-        if vars[x].kind == 0 && pick[x].reg != vars[x].cur then pending.push(x)
+        if vars[x].kind != 1 && pick[x].reg != NOREG && pick[x].reg != vars[x].cur then pending.push(x)
 
     var cur: Buf[PReg] = buf()
 
@@ -931,6 +1002,8 @@ private walk_group[T: Target](f: &Func[T::L], c: *Local, b: BlockId, old: Buf[In
             if pick[x].stays then hold(c, y.v, holder_of[x], pick[x].reg) else unhold(c, y.v)
         elif y.kind == 1
             if y.after then hold(c, y.v, ValueId(u32(y.v)), pick[x].reg)
+        elif pick[x].reg != NOREG
+            hold(c, y.v, holder_of[x], pick[x].reg)
 
     // Each result another block reads, stored once.
     for x in 0..<vars.len()
