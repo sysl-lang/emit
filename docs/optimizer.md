@@ -764,11 +764,20 @@ poison where the original was merely unused. Two flags say what does not wrap:
 
 **What holds a loop union (D405).** A rule's union is proved by the two tiers; a recurrence union
 joins a node to a new leaf and cannot be. Its soundness is the induction over arrivals above, and
-it is checked twice: the audit, in every checked compile, derives the node's recurrence again and
-holds the parameter's start and step to it; and the tests' class-consistency samples step every
-loop parameter through the interpreter and compare an added parameter with the node it stands for
-on that arrival. An exit union is audited the same way and is otherwise held by its three-line
-argument and the cmit corpus, which runs at `-O1` in the interpreter.
+it is checked twice, both times through the judgment the phase records when it makes the union
+(§ Correctness item 8). The audit, in every checked compile, holds the judgment to the records and
+to what elaboration writes, without the phase's own code (D1151): the parameter starts as and steps
+by the recurrence named, and the step the samples apply and the value carried round are that
+recurrence's. A share is the shared parameter plus the constant recorded. An exit union's test is
+`eq`/`ne` of its parameter against start plus trip count times step, in a width no arrival up to the
+exit's most wraps. The tests' class-consistency samples step every loop parameter through the
+interpreter and compare an added parameter with the node it stands for on that arrival, and an exit's
+two tests on the arrivals the sample's trip count reaches (D1156).
+
+**Decided (Claude, 2026-12-17, D1152):** an exit test moves only to a value that is never poison where
+the test stands: a sound value, one stepped by a wrapping add from a sound start, or one a load or
+store has gone through before the test. Otherwise the new test would branch on poison where the
+written one did not, the bug LLVM's LFTR had and fixed with a `freeze`.
 
 On `ir.md`'s own example, the loop phase finds `%i = {0, +, 1}` and so `%q = {%p, +, 8}`. With no
 address form for nothing it adds a parameter carrying it, and the scaled index is not written:
@@ -1062,6 +1071,16 @@ skeleton pass, each pinning rule and each budget has its own tests. On top of th
 7. **Facts are tested as claims**: for each fact transfer function, exhaustively at small widths,
    every concrete value the operation can produce from operands satisfying their facts satisfies
    the result's fact.
+8. **Every rewrite that is not a rule of the table leaves a judgment** (D971). **Decided (Claude,
+   2026-12-17, D1150–D1156):** the loop phase's recurrence, share and exit unions, the unions with
+   the one number the facts allow, a `trap` made `poison` and a `freeze` dropped where facts allow
+   it, an operand read as a constant where a truth, fact or access says so, and a settled branch
+   each record a `Claim` (`opt/judge.sysl`): kind, premise (with the index of the truth, fact or
+   access entry that answered), values, union and place. The audit checks each against its premise
+   where it stands, and refuses a rewrite of those kinds that has none (D1155); the judgments are
+   audited before the rules, so a wrong one is named and not the rules above it. Class consistency
+   samples each where the truths and accesses in force hold (D1156). A checked compile keeps the
+   sessions of earlier rounds and audits them too, each finding prefixed `round N:` (D1154).
 
 Rule order must not matter. A test shuffles the rule table and requires the same extracted cost
 whenever no budget was hit, on the whole corpus.
