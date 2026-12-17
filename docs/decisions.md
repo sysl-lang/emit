@@ -8521,6 +8521,8 @@ through a 6502-specific trick. *Keep everything in registers and copy* (b8cc pus
 copies per operation on Bitty8.
 **Why:** the location choice belongs to the allocator, priced by the forms that can read each
 location, and the forms already say which can.
+**Built (2026-12-17, D1450–D1459):** families in `backend/family.sysl`; selection emits the family's
+register form, not the family (corrected by D1456), and Bitty8's families are its 8-bit ones.
 
 ## D995. Allocation is one cost problem with two solvers; an exact one for small files
 *2026-12-16 · `retro-targets.md` § 4 · refines D31*
@@ -11644,3 +11646,169 @@ and not the IR semantics that the softening promises.
 **Why:** the oracle is the semantics the softening is defined by, so agreement over edges and random
 values is the property that matters. A generic core makes the two formats one piece of code to get
 right.
+
+## D1450. A family is stated as a form, the register operand it varies, and its members
+*2026-12-17 · `retro-targets.md` § 2.3 · refines D994 · `backend/family.sysl`*
+
+**Question:** how does a description state a location-polymorphic operand (D994)?
+**Decision:** as `family(form, operand, members)` in `TargetDesc.families`. The form is the one that
+reads the operand from a register, and it stands for the family. The operand must be a register of a
+class that the form only reads. A written or read-and-written operand is refused, and so is an
+operand that is fixed, tied or placed, because its register is the point of it. Each member is
+another form that computes the same with the value somewhere else. Everything else is derived and
+checked: each member's location (D1451), its shape (D1452), its meaning (D1453) and the fold table
+(D1454). A family stated twice, a family with no members, a member that is the form itself or is
+listed twice, and a form with no semantics or whose semantics never reads the operand are each refused
+with their own message.
+**Alternatives:** *an operand kind "register or slot or immediate"* on one form: one form would then
+have several encodings and several costs, and every pass would have to ask which one is meant. *A
+location attribute on each member*: it says again what the semantics already say, and it can be wrong.
+*Families found by searching all pairs of forms*: that costs quadratic time on every description, and it
+finds coincidences (`OR r, #0` is not a member of a copy).
+**Why:** the description author knows which forms belong together, and the semantics knows where each
+one reads from. Stating only the grouping and deriving the rest gives one place to be wrong, and a
+check catches that.
+
+## D1451. A member's location is the one term that stands for every read of the operand
+*2026-12-17 · `retro-targets.md` § 2.3 · `backend/family.sysl`*
+
+**Question:** how is a member's location found without a hand-written attribute?
+**Decision:** structurally. The form's semantics, with every read of the operand replaced by a marker,
+must equal the member's semantics with one of its terms replaced by the same marker, effect for effect.
+Each step is written out with its operands' texts and its width. The term is the location. A read of an
+immediate is an immediate. A load from `frame(slot s, read o)`, with `o` an immediate, is a frame object
+`s` at offset `o`. Any other load is memory. A term that reads another register, a term that is no
+location (`imm & 0xff`), a frame object at a register offset, a frame area other than a slot (`sp + o`,
+which no allocation puts a value in), and a term that reads one of the form's other operands are each
+refused, with the term in the message.
+**Alternatives:** *an SMT proof of equivalence for each member*: this is stronger, but it cannot say
+which term is the location, which the fold needs. The run check (D1453) covers meaning. *Matching by
+operand names*: names are free in a description; `n` in one form is `imm` in another.
+**Why:** term identity is exact, costs one pass over the steps, and finds the location and the address
+registers the member owns (the ones its term alone reads) in the same pass.
+
+## D1452. A member has its form's shape except where the location is
+*2026-12-17 · `backend/family.sysl`*
+
+**Question:** what may differ between a family's form and a member apart from the location?
+**Decision:** nothing that the allocator reads. The member must have the same register operands as the
+form, minus the varied one, with the same names, order, directions and kinds. Each class must contain
+the form's class, because the allocator places the value before the member is chosen. A register that
+only the location term reads (an address, such as `[X+o]`'s `x`) belongs to the member. The constraints
+must be the same, apart from those naming the varied operand. The effects must be the same, except
+that a memory member may add reads (`[SP+o]` reads `sp`).
+**Alternatives:** *any shape, with the allocator re-checking at the fold*: then every pass that rewrites
+a form into a member would carry the check.
+**Why:** a fold replaces one instruction with another in place, after its other operands have their
+registers. Only a member of the same shape can stand there unchanged.
+
+## D1453. Each member is run against its form, and verify_target carries the refusals
+*2026-12-17 · `backend/family.sysl`, `backend/verify.sysl`*
+
+**Question:** term identity checks the structure. What checks the meaning, especially the way a value
+reaches a frame object?
+**Decision:** `family_check` runs each member and its form on the same inputs and compares the end, the
+results, the states, the frame bytes and the stores elsewhere. The inputs are each of the form's other
+operands at its boundary values; the states at all zeros, all ones and alternate bits; and the value at
+the immediate's samples (`imm_samples`, D1297) or at its class's boundary values. A frame member first
+has the value put in slot 0 by the description's spill role, on both sides. A spill that changes the
+value (or a missing spill role) is a disagreement, reported with the inputs and both outcomes. A memory
+member's load answers the value. `verify_target` appends the refusals once the rest of the
+description is sound, because a member's run needs sound semantics.
+**Alternatives:** *trusting term identity alone*: that misses the spill's half of the fold.
+**Why:** the fold is a spill followed by a member's read, so that pair is what must equal the form's
+read of a register. Bitty8's 124 members take 15864 runs, the 48K's 10 take 1176, and A64's 8 take 840.
+
+## D1454. The fold table is derived from the families: a member reading a frame object through a twin
+*2026-12-17 · `backend/family.sysl`, `backend/alloc.sysl`*
+
+**Question:** which (form, operand) pairs may the allocator turn into a read from a spill slot, and
+into what?
+**Decision:** `fold_table(t)` has a row for each family member whose location is a frame object, provided
+the member is a frame-access twin (it has a `frame_access` role, D1352). That makes the frame pass able
+to give it its final form. A row is the form, the place of the varied value among the values it reads,
+the member, and the member's slot and offset operands. `fold_into(row, op, slot)` makes the member
+instance: the fields the two share are copied from `op`, the slot is set, and the offset is 0. After
+`planSpills`, `applySpills` rewrites a folded operation into that instance, with one operand fewer, and
+makes no reload. Only uses fold. A def fold (x86's read-modify-write `add [m], r`) waits for a
+description that has one. No hand-written table exists anywhere.
+**Alternatives:** *LLVM's `X86InstrFoldTables`, tens of thousands of hand-written rows*. *Folding after
+allocation in a peephole pass*: the allocator would already have priced the spill as a reload (D994's
+point).
+**Why:** the table follows from facts the description already states, and the frame pass already
+resolves twins, so a fold needs no new machinery past the rewrite.
+
+## D1455. A spill is priced by the reads that still need a register
+*2026-12-17 · `backend/spill.sysl`, `backend/live.sysl`*
+
+**Question:** how does the spiller (Braun–Hack MIN, D31) use the fold table?
+**Decision:** a read through an operand that the fold table lists needs no register when it is the
+operation's only read of that value (`needsReg`). At such an operation, the first value not in W
+that is read there is folded: it is marked spilled, no temporary register is taken, and no reload is
+made. Eviction ranks a value by its next read that needs a register (`nextRegUse`, with
+`regDistances` computed across blocks as `distances` is), and breaks ties by its next read of any kind.
+So a value whose remaining uses all fold is the cheapest to spill. A value read twice by one operation
+is reloaded. The register distances are computed only when some operation of the function may fold.
+A target with no fold rows, like A64 and the 48K, is spilled exactly as before: A64's objects for the
+bench programs and cmit's C tests are byte for byte the same at `-O0`, `-O1` and `-O2`.
+**Alternatives:** *a separate cost per use in the assignment phase*: the spill decisions are made in
+MIN's walk, so the price must be there. *Folding every foldable read, even of a value in W*: that
+replaces a register read with a memory read for nothing.
+**Why:** this is D994's point. The allocator chooses the location knowing which uses can read it.
+
+## D1456. D994 corrected: selection emits the family's form, and Bitty8's families are 8-bit
+*2026-12-17 · `retro-targets.md` § 2.3 · corrects D994*
+
+**Question:** D994 said selection "emits the family on virtual registers" and gave `ADD D, [SP+o]`,
+`ADD D, [X+o]`, `ADD D, #nn` as a Bitty8 family. Are both right?
+**Decision:** neither, as written. Selection emits the family's form, the register one, which stands
+for the family. Extraction already sees each immediate and memory member as its own level-0 rule
+(D1296), priced by its cost, so a constant or a memory source is already selected as one. Only the
+slot member waits for the allocator, because only the allocator knows where a value lives. Bitty8 has
+no 16-bit form whose source is a register (D's operations take `#nn`, `[SP+o]` and `[X+o]` only), so it
+has no 16-bit family. Its families are the 8-bit operations `op r, s` and `SUB r, s`.
+**Alternatives:** *a family pseudo-instruction in MIR*: every pass before allocation would need to know
+it.
+**Why:** the register form is already a real instruction with the family's semantics, so naming it is
+enough.
+
+## D1457. Bitty8: eighteen families, a frame twin for each 8-bit source
+*2026-12-17 · `b8/describe.sysl`, `b8/ops.sysl`, `b8/semantics.sysl`*
+
+**Question:** which of Bitty8's forms are families, and how is a source in a frame object named?
+**Decision:** for each of the eight 8-bit operations (`LD`, `ADD`, `ADC`, `SBC`, `AND`, `OR`, `XOR`,
+`CMP`) and each accumulator, `op r, s` is a family on `s`. Its members are `op r, #n` (an immediate),
+the frame twin (a frame object), and `[SP+o]`, `[X+o]`, `[Y+o]`, absolute and `[[X]]` (memory). `SUB r, s`
+has the same members except the immediate, which Bitty8 lacks. The frame twins are the new `BAluF(op,
+s, o)` and `BSubF(s, o)`, with frame-access roles to `[SP+o]` within reach and to `[X+o]` past it. A
+load's twin is the reload role's own `BLdF`. `BAluF(OLd)` would be the same instruction, so it has no
+role and nothing makes it. Fold table: 18 rows of the description's 180 register reads. Of the 57
+derived selection rules, 35 use a family form; of their 104 steps, 51 read a source that a spill folds
+into with no reload.
+**Alternatives:** *one twin per memory form*: only the frame object is a spill's location.
+**Why:** on Bitty8 the frame is the register file (§ 2.2), and these are the forms that read it.
+
+## D1458. The 48K: ten families of immediates, and no fold
+*2026-12-17 · `k48/describe.sysl`*
+
+**Question:** does the 48K have location-polymorphic operands?
+**Decision:** yes, of immediates only: `ADD`, `SLT`, `SLTU`, `AND`, `OR` and `XOR` take their second
+source `t` as an immediate in `ADDI`…`XORI`, and `SLL`, `SRL`, `SRA` and `ROL` take theirs as a shift
+amount in `SLLI`…`ROLI`. `ROR` has no immediate form. The 48K is a load-store machine, so no member
+reads memory and its fold table is empty.
+**Alternatives:** *no families on the 48K*: then the check would not hold the immediate forms to the
+register ones.
+**Why:** the family check (D1453) is a description check worth having even where nothing folds.
+
+## D1459. AArch64: eight families of shift amounts, and no fold
+*2026-12-17 · `a64/describe.sysl`*
+
+**Question:** which of A64's forms are families?
+**Decision:** a shift by a register (`lslv`, `lsrv`, `asrv`, `rorv`, at each width) with its amount as
+an immediate (`lsl`…`ror`). An operation with a shifted second register (`add x0, x1, x2, lsl #3`) is
+not a family with its immediate form, because the register's term is shifted and the immediate is not.
+Term identity (D1451) refuses it, as it should. No data-processing form reads memory, so the fold
+table is empty and allocation is unchanged.
+**Alternatives:** *a family on the shifted register, with amount 0*: a family varies a whole operand
+and not one value of another operand.
+**Why:** this states what A64 has, and it checks it.

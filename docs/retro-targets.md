@@ -154,6 +154,16 @@ register (a base, a `fixed(D)` operand). After allocation the concrete form is t
 by where the value ended up. The **fold table is derived** from the description: forms with equal
 semantics up to an operand's location.
 
+**Decided (Claude, 2026-12-17, D1450–D1456):** a family is stated as `family(form, operand, members)`. The
+form is the one that reads the operand from a register. Each member's location is derived: it is the one
+term of the member's semantics that stands for every read of the operand. Its shape and meaning are
+checked against the form, and the fold table holds the members that read a frame object through a
+frame-access twin. Two corrections to the paragraph above. Selection emits the family's *form*, which
+stands for the family; immediate and memory members are already level-0 rules of their own, so only
+the slot member is the allocator's choice (D1456). The Bitty8 family named above does not exist,
+because no 16-bit form of Bitty8 takes a register source. Its families are the 8-bit `op r, s`, with
+`op r, #n`, a frame twin, `[SP+o]`, `[X+o]`, `[Y+o]`, absolute and `[[X]]` (D1457).
+
 This beats every precedent:
 
 - LLVM folds spills into memory operands afterwards, through tables written by hand per target
@@ -568,7 +578,7 @@ members and are tested on A64 and the toy target before either new target uses t
 | R7 | **Done (2026-12-17, D1350–D1363).** **The frame generalised** (D996, *shared*): optional link register and frame pointer, frame roles, reach tiers, the pre-allocation frame bound; the 48K's frame from `MOVEM`/`LINK`; A64's `stp` pairing moved to the roles | foundation item 16 | D996 |
 | R8 | **Done (2026-12-17, D1130–D1139).** **Objects and the linker** (D1004): the relocation tables above, flat-image output and archives in `emit-ld`, readers and writers for `.b8o`/`.b8a`/`.k48o`/`.k48a`, the byte-identical-image test | — (parallel to R5–R7) | D1004 |
 | R9 | **The 48K runs, rungs 4–7**: allocation (unchanged allocator), the switch lowering with the `CASE` role (D1002, *shared*), code models (D1001), `k48run/` with `k48emu`, the conformance suite on three paths | R5–R8; a yalibc port for the 48K (cross-repository, reported to its owner) | D1001, D1002, D1005 |
-| R10 | **Location-polymorphic operands** (D994, *shared*): form families, the derived fold table, spill cost per use; measured on A64 (no change expected) and on Bitty8's selection | R5 | D994 |
+| R10 | **Done (2026-12-17, D1450–D1459).** **Location-polymorphic operands** (D994, *shared*): form families, the derived fold table, spill cost per use; measured on A64 (no change expected) and on Bitty8's selection. Built: `family(form, operand, members)` in the description (D1450); each member's location derived by term identity — an immediate, a frame object, memory (D1451); its shape (D1452) and its meaning run against its form, through the spill role for a frame object, in `verify_target` (D1453); the fold table derived from members that are frame-access twins (D1454); the spiller pricing a spill by the reads that still need a register, folding a reload into its use (D1455). Bitty8: 18 families, 124 members, 18 fold rows; 51 of the 104 steps of its 57 derived rules are family forms. The 48K: 10 families of immediates; A64: 8 of shift amounts; neither folds, and A64's objects are byte for byte as before. The toy of `backend/tests_family.sysl` folds a spill into `adds` with no reload | R5 | D994 |
 | R11 | **Bitty8 runs, rungs 4–7**: units in the allocator's pressure count, the frame on Bitty8, `b8run/` with `b8emu`, the conformance suite; then the measure of foundation item 20 against b8cc's `bench/` | R6–R10 | D1005 |
 | R12 | **The exact allocator as a yardstick** (D995): the tree-decomposition solver beside the decoupled one, compared on Bitty8 and on small A64 functions, its numbers in `bench.md`; adopted where it wins | R11 | D995 |
 | R13 | **Instructions with no IR meaning** (D1008): target intrinsics in the IR, when the first one is wanted | — | D1008 |
