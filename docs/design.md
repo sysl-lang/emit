@@ -213,6 +213,12 @@ sizes from the target's data layout. One conformance suite runs against every ta
 How a backend is written, meaning the target description with semantics, the checks run on it, the
 CC as data, the closed hooks and the bring-up ladder, is in [`backends.md`](backends.md) (D150–D163).
 
+**Decided (Claude, 2026-12-16, D990):** Bitty8 and the 48K are the next targets, ahead of RISC-V. Both
+descriptions are built first, and the 48K runs before Bitty8. What the description and the pipeline
+must gain for them (flag units as values, register units, slots as allocation locations, guarded
+encodings, a per-family legal table, the frame without a link register) and the build plan are in
+[`retro-targets.md`](retro-targets.md) (D990–D1009).
+
 ## The repository
 
 A workspace (`sysl.hocon`): the back end's members, the front end it is developed against, and
