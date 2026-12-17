@@ -3168,6 +3168,8 @@ target-shaped code.
 **Why:** the phase boundary that remains is narrow (the back session re-derives alternatives from the
 form it is given), and the rules that run on both sides are the same data, unlike LLVM's DAG combiner.
 **Revisit when:** measured code is lost at the mid session's extraction.
+**Note (2026-12-17):** the back session is built (D1250–D1254). D1250 revises the levels: the session
+before legalisation runs at `-O1` too, and the back session extracts IR for selection to cover.
 
 ## D254. Memory enters the graph as versions: a derived memory SSA over partitions
 *2026-12-11 · `optimizer.md` § Memory and effects · Decided (Claude, 2026-12-11, D254)*
@@ -10392,3 +10394,89 @@ so no 16-bit module could run: even an empty `@main` was inconclusive.
 one: `0x1000` at 16 bits.
 **Why:** `null` and small integers still reach nothing, and Bitty8's legalised code can be checked
 against the interpreter at its own pointer width.
+
+## D1250. The back session runs after legalisation at `-O1` and `-O2`; the session before it stays at `-O1`
+*2026-12-17 · `optimizer.md` § Two placements of one engine · `backend/…/pipeline.sysl`, `opt/…/manager.sysl` (`optimise_legal`) · revises D253*
+
+**Question:** D253 places a back session on legal IR at `-O1` and `-O2` and the session before
+legalisation at `-O2` only. What was built first is the other way round: the one session runs before
+legalisation at `-O1`, and nothing simplifies what legalisation makes (limbs, carries, routine
+shuffles). Where does the back session go, at which levels, and does the earlier one move to `-O2`?
+**Decision:** the back session is the optimiser's pass `back`, run per function right after the
+legalised IR is checked and before flattening, at `-O1` and `-O2`, with the same rule table, budgets
+and cost data as the session before it. Its output is a stage of its own, "the rewritten legal IR"
+(`StLegalRewritten`), checked by the IR verifier and the legality checker exactly as the legalised IR
+is. The session before legalisation stays at `-O1` (this revises D253's "`-O2` only"). `-O0` runs
+neither, as D253 says. The back session extracts IR, which selection then covers; putting the
+target's selection rules into the same graph (D253, D258) is not done by this step.
+**Alternatives:** *the earlier session moved to `-O2`* — it is where promotion's output, loops and
+full-width arithmetic are simplified, and `-O1`'s code would lose all of that; the back session alone
+sees limbs, not the values they were. *The back session only at `-O2`* — wide arithmetic at `-O1`
+would keep every zero limb and constant carry. *The back session at `-O0` too* — `-O0`'s contract is
+no optimisation and a compile time within 5% of today's.
+**Why:** each session sees what the other cannot: before, whole values and loops; after, the limbs,
+constant shifts and carries legalisation writes out. The rules are the same data, so the second
+placement costs a pass, not a second implementation.
+
+## D1251. Legality is kept at extraction, and a width only memory moves keeps the shape it was given
+*2026-12-17 · `optimizer.md` § Two placements of one engine · `opt/…/legality.sysl`, `opt/…/graph.sysl` · `legal/…/check.sysl` (`type_held`, `op_legal`)*
+
+**Question:** the rules know nothing of a target, so a rewrite on legal IR can make what the target
+cannot do: a shift where only a multiplication is covered, an `i8` constant on a machine whose
+registers are 32 bits, a narrow load stored straight back. Filter the rules, or filter what is
+picked?
+**Decision:** the rules run as anywhere; extraction asks two questions of the target's table, handed
+to the session as a `Legality` (the optimiser names no target and imports no legaliser): whether a
+type is held (`type_held`) and whether an operation over given operand types, a shift by a given
+constant amount, is one the target does (`op_legal`, the same answers `legal_errors` gives). A node
+the table refuses, or one over an operand whose pick is refused, costs more than any legal choice, so
+it is never picked while a legal alternative exists. A width the target only moves (an `i8` or `i16`
+on A64) is never folded to a constant, never known to be a constant, never forwarded from a store,
+never shared between two readers, and takes no rewrite at all: its value stays the load read by an
+`ext`, or the `trunc.wrap` read by a store or a `fill`, that legalisation made, one per reader. The
+checker after the stage backs all of this up.
+**Alternatives:** *a guard on each rule* — every rule would need to know of tables, and a rule's
+right-hand side may be legal in one target and not another; the table would be read in hundreds of
+places instead of one. *Rewrites refused at union time* — a refused node is still a fine operand for
+another rewrite, and dropping it loses the chain. *A narrow value judged at its readers* — extraction
+picks per class, not per use, so a class holding both a load and a truncation could only be legal at
+one of its readers; keeping narrow classes single-shaped is what makes extraction's choice local.
+**Why:** a target's legality is one table, read in one place, and the rules stay target-free data, as
+D253 wants. The narrow-width rules came from the A64 builds: in `list.c` and `bytes.c` a copy through
+an `i16` field folded `trunc.wrap(ext(load))` into the load and stored the narrow load itself, which
+the checker refused; in `swap.c` two struct initialisations shared one `trunc.wrap i8, i32 0`, and the
+selector, which folds a truncated constant into a `fill` only where the fill is its one reader,
+materialised the byte and multiplied it out at run time.
+
+## D1252. The loop phase does not run on legal IR
+*2026-12-17 · `optimizer.md` § Two placements of one engine · `opt/…/recur.sysl` (`no_loop_phase`)*
+
+**Decision:** the back session skips the loop phase (recurrences, exits, strength reduction); its
+per-loop choices are left empty.
+**Alternatives:** running it on limbs.
+**Why:** the phase's choices were made before legalisation on the full-width values; on limbs its
+recurrences are the pieces of ones already chosen, and what it would add (a new induction variable)
+is a skeleton change the legaliser has already shaped.
+**Revisit when:** a target legalises a loop counter, so a recurrence exists only in limbs.
+
+## D1253. The back session is audited and checked for consistency as the session before it is
+*2026-12-17 · `optimizer.md` § Two placements of one engine, § Judgments · `backend/…/back.sysl` (`back_session_checked`)*
+
+**Decision:** every judgment the back session records is taken against its premise by the audit
+(D1150–D1157), and its unions are sampled for class consistency, in the tests through
+`back_session_checked`, and the IR fuzzer's oracle compares the rewritten legal IR as a stage of its
+own at `-O1`.
+**Why:** a session on new IR is new rewrites; the checks that make the first session trustworthy
+are what make the second one so.
+
+## D1254. A two-result operation stays in the skeleton, so a constant carry is not folded
+*2026-12-17 · `optimizer.md` § Two placements of one engine · a recorded limit*
+
+**Question:** a wide addition legalises to `add.flag.u` per limb, and where a limb is known zero its
+sum and carry are constants (`add.flag.u i16 0, i16 0` carries 0). Should the back session fold it?
+**Decision:** not here. An operation with two results is not a graph node (the graph has one result
+per node), so the carry chain through zero limbs stays; constants fold around it, and the compare
+chains and products over the limbs simplify.
+**Alternatives:** *a pair node with projections* — the shape MLIR and Cranelift use for multi-result
+ops; it touches extraction, elaboration and every rule's matcher, and is its own piece of work.
+**Revisit when:** a measured program pays for a constant carry chain.

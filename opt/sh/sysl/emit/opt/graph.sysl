@@ -251,6 +251,8 @@ struct Session
     // The sessions of the rounds before this one, kept where the session is checked: the branches they
     // settled stay settled here, so their judgments are audited and sampled with this one's (D1154).
     before: Buf[&Session]
+    // On legal IR, what the target's table takes (D1251); none before legalisation.
+    legal: Option[Legality] = None
 
     push(*self, v: GVal) -> u32
         self.vals.push(v)
@@ -259,6 +261,12 @@ struct Session
         u32(self.vals.len() - 1)
 
     type_of(self, v: u32) -> TypeId = self.vals[usize(v)].ty
+
+    // Whether a value of type `t` may be made anywhere: always before legalisation, and on legal IR
+    // where the target holds it (D1251).
+    held(self, t: TypeId) -> bool = self.legal match
+        Some(l) -> held_by(l, t)
+        None -> true
 
     // The width of integer type `t`, or 0 for any other type.
     bits(self, t: TypeId) -> u32 = self.m.type_at(t) match
@@ -274,6 +282,8 @@ struct Session
 
     // The loop phase and what follows the last extraction (`recur.sysl`).
     loops(*self) -> bool = loop_phase(self)
+
+    no_loops(*self) = no_loop_phase(self)
 
     settled(*self)
         settle(self)
@@ -514,8 +524,11 @@ struct Session
             CPoison(_) -> Some(poison_val(n))
             _ -> None
 
-    // `op` over constants `args`, as the interpreter gives it, or `NONE`.
+    // `op` over constants `args`, as the interpreter gives it, or `NONE`. On legal IR a constant of a
+    // type the target does not hold is never made: a `trunc.wrap` to a byte a store writes stays one.
     private fold(*self, op: Op, args: Buf[u32], ty: TypeId) -> u32
+        if !self.held(ty) then return NONE
+
         var cs: Buf[ConstId] = buf()
 
         for a in args
@@ -551,7 +564,9 @@ struct Session
             Some(v) -> v
             None -> NONE
 
-        if hit != NONE then return hit
+        // A value of a width the target only moves has the one reader the legaliser gave it, so on legal
+        // IR it is never shared: two equal truncations feeding two stores stay two (D1251).
+        if hit != NONE && self.held(ty) then return hit
 
         val folded = self.fold(op, args, ty)
 
@@ -567,6 +582,11 @@ struct Session
         if self.depth >= self.budget.depth
             self.capped = self.capped | CAP_DEPTH
             return id
+
+        // A value of a width the target only moves keeps the one shape the legaliser gave it (D1251): a
+        // load read only by an `ext`, a `trunc.wrap` read only by a store. An alternative of the other
+        // shape would be legal as a node and illegal at its reader, which extraction cannot see.
+        if !self.held(ty) then return id
 
         var cur = id
         var alts: u32 = 1
@@ -594,7 +614,7 @@ struct Session
         // pointer is not: an address says nothing of what the pointer may reach.
         val known = self.x.ranges[usize(cur)]
 
-        if known.known && known.ulo == known.uhi && self.bits(ty) != 0 && self.const_in(cur) == NONE && alts < self.budget.alternatives
+        if known.known && known.ulo == known.uhi && self.bits(ty) != 0 && self.held(ty) && self.const_in(cur) == NONE && alts < self.budget.alternatives
             val c = self.const_int(ty, i64.wrap(known.ulo))
             val u = self.union(cur, c, RULE_KNOWN)
 
@@ -1130,9 +1150,11 @@ struct Session
             else if p == wpart && waddr != NONE then now.push(mem.fresh(p, V_WRITE, ver[usize(p)], waddr, wbytes))
             else now.push(mem.fresh(p, V_CLOBBER, ver[usize(p)], NONE, 0))
 
+        // On legal IR a store of a width only an access moves stands for no load: the value it writes
+        // is a `trunc.wrap`, which only a store may use (D1251).
         x.op match
             OpStore(_, volatile) ->
-                if !volatile
+                if !volatile && self.held(self.f.type_of(self.f.arg(i, 0)))
                     val v = self.f.arg(i, 0)
 
                     self.sites.push((self.gval(v), n))
@@ -1185,6 +1207,14 @@ struct Session
                     if x.n > 2 then cost += self.cost[usize(x.c)]
 
                     if cost > COST_MAX then cost = COST_MAX
+
+                    // On legal IR a node the target does not take, or one over an operand that has
+                    // nothing it takes, is never picked over one it does (D1251).
+                    self.legal match
+                        Some(l) -> if self.over_illegal(x) || !node_legal(self, l, u32(v)) then cost = ILLEGAL
+                        None -> ()
+                else if x.kind == K_CONST && !self.held(x.ty)
+                    cost = ILLEGAL
                 else if x.kind == K_UNION
                     val refined = self.cost[usize(x.b)] <= self.cost[usize(x.a)]
 
@@ -1218,6 +1248,10 @@ struct Session
 
                     if x.n > 2 then work.push(self.res[usize(x.c)])
     end extract
+
+    // Whether an operand of node `x` has nothing the target takes, as extraction has costed it so far.
+    private over_illegal(self, x: GVal) -> bool
+        x.n > 0 && self.cost[usize(x.a)] == ILLEGAL || x.n > 1 && self.cost[usize(x.b)] == ILLEGAL || x.n > 2 && self.cost[usize(x.c)] == ILLEGAL
 
     // -- placement -----------------------------------------------------------------------------------
 
@@ -1960,6 +1994,10 @@ end stepped
 // No cost is more than this, so the cost of a deep tree stays a number.
 private val COST_MAX: u64 = 1 << 40
 
+// The cost of what the target does not take, on legal IR: more than any cost a tree of what it does
+// take may have, so a union picks the other side (D1251).
+private val ILLEGAL: u64 = COST_MAX + 1
+
 // A session over `f` with its graph built, its alternatives picked and its nodes placed.
 session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget) -> &Session =
     session_for(m, f, flow, dom, forest, rules, budget, unit_costs())
@@ -1971,8 +2009,14 @@ session_for(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopFore
 
 // The same, with which of the module's globals escaped (`escaped_globals`) already known; with `keep`,
 // the sessions of the rounds before are kept in `before`.
-session_in(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs, globals: Buf[bool], keep: bool) -> &Session
-    var s = one_session(m, f, flow, dom, forest, rules, budget, costs, globals, buf_filled(f.insts.len(), NONE))
+session_in(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs, globals: Buf[bool], keep: bool) -> &Session =
+    session_on(m, f, flow, dom, forest, rules, budget, costs, globals, keep, None)
+
+// The same, on IR legal for the target `legal` answers for, where `legal` is given: the back session
+// (D253, D1250). Extraction picks only what the target takes, and the loop phase does not run (D1252).
+session_on(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs, globals: Buf[bool], keep: bool,
+        legal: Option[Legality]) -> &Session
+    var s = one_session(m, f, flow, dom, forest, rules, budget, costs, globals, buf_filled(f.insts.len(), NONE), legal)
     var rounds: u32 = 1
     var before: Buf[&Session] = buf()
 
@@ -1984,14 +2028,17 @@ session_in(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopFores
 
         if keep then before.push(s)
 
-        s = one_session(m, f, g, d, loop_forest(g, d), rules, budget, costs, globals, s.found)
+        s = one_session(m, f, g, d, loop_forest(g, d), rules, budget, costs, globals, s.found, legal)
         rounds += 1
 
     s.before = before
     s
+end session_on
 
-// One session over `f` whose flow graph is `flow`, with the branches `choice` settles settled.
-private one_session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs, globals: Buf[bool], choice: Buf[u32]) -> &Session
+// One session over `f` whose flow graph is `flow`, with the branches `choice` settles settled, on legal
+// IR where `legal` is given.
+private one_session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs, globals: Buf[bool], choice: Buf[u32],
+        legal: Option[Legality]) -> &Session
     var reach: Buf[Buf[BlockId]] = buf()
     var flat: Buf[bool] = buf_filled(f.regions.len(), false)
 
@@ -2009,12 +2056,16 @@ private one_session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: 
         buf_filled(f.values.len(), NONE), buf_filled(f.values.len(), NONE), buf(), buf(), buf_filled(f.values.len(), false),
         buf_filled(f.insts.len(), false), buf())
 
+    s.legal = legal
     s.build_graph()
     s.extract()
 
     // The loop phase reads what extraction picked, and extraction then reads what the phase chose.
-    // It also reads a graph the phase may have added values to.
-    if s.loops() || s.res.len() != s.vals.len() then s.extract()
+    // It also reads a graph the phase may have added values to. On legal IR it does not run: its
+    // choices were made on the full-width values before legalisation (D1252).
+    if legal.is_some() then s.no_loops()
+
+    if (legal.is_none() && s.loops()) || s.res.len() != s.vals.len() then s.extract()
 
     s.settled()
     s.place_nodes()

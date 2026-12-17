@@ -5,8 +5,9 @@ written and proved, how a target's instructions become selection rules without a
 what gets built in which order, and how it is kept correct. **Status:** most of it is built, and each
 section says which part by a **Built** or **Not built** marker (promotion, the e-graph core, facts,
 loops, selection by extraction, `-O1` inlining and the module phase, memory partitions and alias
-rules 1 to 3, proved rules); what is not built is vectorisation (f), profile hooks (h), `-O2`'s
-inlining trials, alias rules 4 and 5, and the back session on legal IR (`foundation.md` C9). Where a
+rules 1 to 3, proved rules, the back session on legal IR); what is not built is vectorisation (f),
+profile hooks (h), `-O2`'s inlining trials, alias rules 4 and 5, and selection rules inside the back
+session's graph. Where a
 section has no marker, read it as design. Every choice is logged in [`decisions.md`](decisions.md) and cited as `D<n>`; the IR it works on is
 [`ir.md`](ir.md), the machine level is [`mir.md`](mir.md), and the target description it reads is
 [`backends.md`](backends.md).
@@ -168,6 +169,31 @@ legalisation run again after it because they are the same data, not a second imp
 mid session's extraction does commit to one form before the back session reconsiders, and that is
 a phase boundary. It is the one this design keeps, and it is narrow: the back session re-derives
 alternatives from whatever form it is given.
+
+**Built (Decided (Claude, 2026-12-17, D1250–D1254)):** both sessions run, and the levels differ
+from the list above.
+
+- The session before legalisation runs at `-O1` and `-O2` (D1250 revises D253's "`-O2` only"): it is
+  the optimiser's pass `egraph`, after `promote` and `rotate`.
+- The back session is the pass `back`, run per function after the legalised IR is checked and before
+  flattening, at `-O1` and `-O2`, with the same rule table, budgets and cost data. Its output is the
+  stage "the rewritten legal IR", which the IR verifier and the legality checker take exactly as they
+  take the legalised IR. `-O0` runs neither session. It extracts **IR**, which selection then covers;
+  the target's selection rules are not yet in its graph.
+- **Legality is kept at extraction** (D1251). The target's table reaches the session as a `Legality`,
+  two questions the optimiser asks without naming a target: is a type held, and is an operation over
+  these operand types (a shift by this constant amount) one the target does. A refused node, or one
+  over a refused pick, costs more than any legal choice. A width the target only moves keeps the one
+  shape legalisation gave it: no constant of it, no forwarding of its store, no sharing of it between
+  readers, no rewrite of it at all.
+- The loop phase does not run on legal IR (D1252). The audit and the class-consistency samples cover
+  the back session (D1253), and the IR fuzzer's oracle runs the rewritten legal IR as a stage of its
+  own.
+- What it does to wide integers: a limb known zero drops out of products, compare chains and
+  shifts; a shift by a constant amount settles to its one case; constant limbs fold. What it does not:
+  an `add.flag.u` has two results and stays in the skeleton, so a carry through a zero limb is not
+  folded (D1254); and Bitty8's legaliser writes a wide shift by a constant as a routine call with the
+  constant as its count, which a session cannot see into.
 
 ### Memory and effects
 

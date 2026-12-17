@@ -1,12 +1,12 @@
 module sh.sysl.emit.backend
 
 import sysl.buf.{Buf, buf}
-import sh.sysl.emit.ir.{Module, Func, Level, verify_text}
-import sh.sysl.emit.legal.{LegalTable, legalise, flatten, legal_errors}
-import sh.sysl.emit.opt.{OptLevel, O0, optimise_for, Costs}
+import sh.sysl.emit.ir.{Module, Func, Level, Op, TypeId, verify_text}
+import sh.sysl.emit.legal.{LegalTable, legalise, flatten, legal_errors, type_held, op_legal}
+import sh.sysl.emit.opt.{OptLevel, O0, optimise_for, optimise_legal, Costs, Legality}
 
 // The object path's stages, written once over a target (`docs/mir.md § Overview`, D129, D194–D196, D973):
-// the IR as it was handed over, optimised, legalised, flattened, selected, allocated and framed, each
+// the IR as it was handed over, optimised, legalised, optimised again, flattened, selected, allocated and framed, each
 // stage followed by the checkers of what it made. A checker that refuses is a bug in EMIT — the front end
 // that made the IR or a pass after it — never in the program being compiled, and the error says so.
 
@@ -69,6 +69,8 @@ enum Stage
     // After the optimiser's `egraph` session (D272); reached at `-O1` and above only.
     StRewritten
     StLegalised
+    // After the back session on the legal IR (D253, D1250); reached at `-O1` and above only.
+    StLegalRewritten
     StFlattened
     StSelected
     StAllocated
@@ -82,6 +84,7 @@ stage_code(s: Stage) -> string = s match
     StRotated -> "the rotated IR"
     StRewritten -> "the rewritten IR"
     StLegalised -> "the legalised IR"
+    StLegalRewritten -> "the rewritten legal IR"
     StFlattened -> "the flattened IR"
     StSelected -> "the selected MIR"
     StAllocated -> "the allocated MIR"
@@ -96,7 +99,8 @@ struct Checks[T: Stages]
     // functions selected and no registers.
     tamper: Option[&Fn(Stage, MModule[T::L], Buf[Buf[PReg]])]
     // The optimiser's level (D270): at `O0` the path is exactly the stages below, at `O1` and above
-    // the optimiser's passes run first, each one's output checked.
+    // the optimiser's passes run first and its back session after legalisation (D1250), each one's
+    // output checked.
     opt: OptLevel = O0
 
 // The stage the optimiser's pass `name` ends.
@@ -104,6 +108,7 @@ stage_after(name: string) -> Stage = name match
     "promote" -> StPromoted
     "rotate" -> StRotated
     "egraph" -> StRewritten
+    "back" -> StLegalRewritten
     _ -> panic(s"no stage follows a pass called '${name}'")
 
 // Every checker on, nothing tampered: what the object path runs.
@@ -141,10 +146,8 @@ stage_errors[T: Stages](s: Stage, mm: MModule[T::L], regs: Buf[Buf[PReg]]) -> st
         StPromoted -> refusal(s, "IR verifier", verify_text(m))
         StRotated -> refusal(s, "IR verifier", verify_text(m))
         StRewritten -> refusal(s, "IR verifier", verify_text(m))
-        StLegalised ->
-            val v = refusal(s, "IR verifier", verify_text(m))
-
-            if v != "" then v else refusal(s, "legality checker", legal_errors(m, T.legal_table()))
+        StLegalised -> legal_stage_errors[T](s, m)
+        StLegalRewritten -> legal_stage_errors[T](s, m)
         StFlattened -> refusal(s, "IR verifier", verify_text(m))
         StSelected -> mir()
         StAllocated ->
@@ -161,6 +164,17 @@ stage_errors[T: Stages](s: Stage, mm: MModule[T::L], regs: Buf[Buf[PReg]]) -> st
             if r != "" then r else refusal(s, "frame checker", per_func(n, (k: usize) -> T.final_check(mm.funcs[k], regs[k])))
 end stage_errors
 
+// The first refusal of the checkers of legal IR at stage `s` over `m`: the IR verifier, then the
+// legality checker against `T`'s table.
+private legal_stage_errors[T: Stages](s: Stage, m: &Module) -> string
+    val v = refusal(s, "IR verifier", verify_text(m))
+
+    if v != "" then v else refusal(s, "legality checker", legal_errors(m, T.legal_table()))
+
+// What table `t` takes, as the back session asks it of the nodes of `m`'s functions (D1251).
+legality_of(m: &Module, t: LegalTable) -> Legality =
+    Legality((ty: TypeId) -> type_held(m, t, ty), (op: Op, args: Buf[TypeId], amount: Option[u64]) -> op_legal(m, t, op, args, amount))
+
 // Stage `s` done: `c`'s tamper, then, when `c` verifies, the stage's checkers. The first refusal, or "".
 private passed[T: Stages](s: Stage, mm: MModule[T::L], regs: Buf[Buf[PReg]], c: Checks[T]) -> string
     c.tamper match
@@ -171,7 +185,8 @@ private passed[T: Stages](s: Stage, mm: MModule[T::L], regs: Buf[Buf[PReg]], c: 
 
 // Module `m` compiled for `T`, in place, to selected MIR: checked as it was handed over, checked for what
 // the convention cannot place yet, legalised, flattened, then selected, each stage's output checked under
-// `c`. At `c.opt` above `O0` the optimiser runs after the first check.
+// `c`. At `c.opt` above `O0` the optimiser runs after the first check, and its back session on the legal
+// IR before flattening (D253, D1250).
 pipeline_compile[T: Stages](m: &Module, c: Checks[T]) -> Result[MModule[T::L], string]
     val none: Buf[Buf[PReg]] = buf()
     val ir = MModule[T::L](m, buf())
@@ -192,6 +207,10 @@ pipeline_compile[T: Stages](m: &Module, c: Checks[T]) -> Result[MModule[T::L], s
     if e != "" then return Err(e)
 
     e = passed[T](StLegalised, ir, none, c)
+
+    if e != "" then return Err(e)
+
+    e = optimise_legal(m, c.opt, c.verify, T.address_costs(), legality_of(m, T.legal_table()), (name: string) -> passed[T](stage_after(name), ir, none, c))
 
     if e != "" then return Err(e)
 
