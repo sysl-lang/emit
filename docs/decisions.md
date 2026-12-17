@@ -9713,8 +9713,8 @@ is 0. On AArch64 the width is 64 bits, and nothing changes.
 **Alternatives:** *check the unwrapped value*: a branch across the top of memory would be refused,
 though the machine's program counter wraps and the branch works.
 **Why:** both machines' PCs wrap: `bitty8/emu` adds with `+%=`, and the 48K's `k48ld` relocates with
-`+%`/`-%`. The value a relocation stands for is the machine's arithmetic. `b8ld` refuses a REL8 across
-the top of memory. EMIT writes it, and the oracle test records the difference.
+`+%`/`-%`. The value a relocation stands for is the machine's arithmetic. `b8ld` now writes a REL8
+across the top of memory too (bitty8 8345dde), and the oracle case `wrap` matches byte for byte.
 
 ## D1133. A small format's relocation carries a bias
 *2026-12-17 · `retro-targets.md` § 9, R8 · keeps D565's six formulas*
@@ -9785,13 +9785,12 @@ algorithm.
    (`SpFrom`), or the rules' default (all 64 KB for Bitty8). The entry's section goes first in its
    placement, and the entry must be the image's first byte.
 
-**Alternatives:** *`b8ld`'s placement*: it stores a non-zero section that follows a zero one in the
-same placement at an address the zero section's size below where it runs (see below). *Always rescan*:
+**Alternatives:** *`b8ld`'s former placement*: it stored a non-zero section that follows a zero one in
+the same placement at an address the zero section's size below where it runs. *Always rescan*:
 Bitty8's archives would then pull members `b8ld` does not.
-**Why:** the byte-identical tests hold EMIT to both linkers on every case where they agree with their
-own specs. Where `b8ld` stores `.data` where `.bss` runs (a `.bss` input before a `.data` input in one
-placement), EMIT stores each byte where its section runs, as the Bitty8 spec's placement rule says.
-The oracle case `bss-first` records both answers.
+**Why:** the byte-identical tests hold EMIT to both linkers on every case. EMIT stores each byte where
+its section runs, as the Bitty8 spec's placement rule says; `b8ld` was fixed to the same in bitty8
+8345dde, and the oracle case `bss-first` matches byte for byte.
 
 ## D1137. The map file is `k48ld`'s, at the target's address width
 *2026-12-17 · `retro-targets.md` § 9, R8*
