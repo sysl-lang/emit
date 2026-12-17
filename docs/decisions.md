@@ -1479,7 +1479,8 @@ test can cover key by key; the table keeps every target fact in one place, so a 
 second table.
 
 ## D101. Bytes and halves only at memory, `i1` as a condition, and a volatile access stays one
-*2026-12-10 · `mir.md` § Legalisation; `legal/…/convert.sysl`, `check.sysl`*
+*2026-12-10 · `mir.md` § Legalisation; `legal/…/convert.sysl`, `check.sysl` · A64's row since D997,
+D1210: a table whose registers include 8 or 16 bits holds `i8` or `i16` values as they are*
 
 **Decision:** After legalisation every value is a register width (`i32`, `i64`), a pointer, or an
 `i1` a condition does (comparisons give it; `br.if`, `if`, `select`, logic, `freeze`, block arguments,
@@ -8543,7 +8544,7 @@ generic frame would cover only A64.
 machines.
 
 ## D997. The legal table has an availability row per operation family
-*2026-12-16 · `retro-targets.md` § 2.6 · refines D100; D101 becomes A64's row*
+*2026-12-16 · `retro-targets.md` § 2.6 · refines D100; D101 becomes A64's row · built by D1200–D1216*
 
 **Question:** `LegalTable` lists register widths, assumes every operation exists at each, names
 routines only for division, and follows D101's "`i8` only at memory". Bitty8 has no multiply, shifts
@@ -10171,3 +10172,221 @@ change.
 **Alternatives:** *Keep `FlagUse` beside the state operands*: two statements of one fact.
 **Why:** A64 is the first user of the general rule, and its unchanged bytes are the evidence that the
 general rule costs it nothing.
+
+## D1200. A row is instructions, routines, an expansion and steps; a width takes the narrowest way
+*2026-12-17 · `mir.md` § Legalisation; `retro-targets.md` § 2.6 · `legal/…/table.sysl` · builds D997*
+
+**Question:** what exactly is a row, and which of its ways does a width take?
+**Decision:** a `Row` holds a family, the widths an instruction covers, its routines by ascending width
+(each a name per operation of the family, in the family's order, and a convention's name), whether an
+expansion covers what neither does, and, for a shift by a constant, its steps. `choose(f, n)` takes
+the narrowest instruction or routine at least `n` bits wide (a float family only its own format), an
+instruction where an instruction and a routine are equally wide; failing both, the expansion when the
+row has one; else nothing. A family with no row is done by nothing, so a target states every family
+it can do.
+**Alternatives:** *A cost per way, chosen by the cheapest* (LLVM's `TargetLowering` mixes
+`setOperationAction` with cost hooks): the costs are not known before selection, and a narrower way
+is never dearer on any machine in view. *An instruction only at exactly the width*: a byte's `mul`
+on a 32-bit machine is the word's `mul`, which the row says once.
+**Why:** one ordered rule with no target code reproduces every choice A64, Bitty8 and the 48K need,
+and `ways_text` prints what it chose for each width so a table's tests read as its documentation.
+
+## D1201. Legalisation is two steps; the second runs only where a register-width operation is uncovered
+*2026-12-17 · `mir.md` § Legalisation · `legal/…/legalise.sysl`, `rows.sysl`*
+
+**Question:** an operation at a register's width with no instruction (Bitty8's `mul.wrap i16`) is
+legal by type, so the type-driven pass copies it. Where is it rewritten?
+**Decision:** a second step over the first's output, with holds that keep every type as it is
+(`asis`), keyed by the same pattern engine (`row_patterns`): mul, div/rem, shifts and counts. It runs
+only on a function `needs_rows` finds an uncovered operation in, so a target whose rows cover every
+register width (A64) never runs it and its output is unchanged. The first step reads the rows where
+an expansion would otherwise call or loop: a division's routine, a product's or a shift's routine
+above the limb.
+**Alternatives:** *Re-run the whole pass on its own output*: the first step's memory shapes (`i8` only
+at a load feeding `ext`) are not values it accepts again. *Fold the register-width cases into the
+first step's patterns*: every pattern would carry a second key for "legal but uncovered", doubling
+the table.
+**Why:** each step has one job, and the second is visibly a no-op for a machine with every
+instruction.
+
+## D1202. A routine names its convention; the IR call is a plain call of the routine's signature
+*2026-12-17 · `mir.md` § Legalisation · `legal/…/table.sysl` (`convention_of`)*
+
+**Question:** Bitty8's helpers take operands in D and X, or on the stack with the result written over
+the left one. How does legalisation say so in IR?
+**Decision:** it does not. The call is an ordinary `call` of the routine's IR signature (operands as
+limbs, results as limbs); the table records the convention by the routine's name, and
+`convention_of(name)` answers it for the call lowering, which builds the convention from the
+description (R6, D998).
+**Alternatives:** *A calling-convention operand on `call`* (LLVM's `cc` on call sites): an IR
+property only one stage reads, and one more way for a caller and a declaration to disagree.
+**Why:** the IR stays target-free; the convention is a fact of the routine, stated where the routine
+is named. LLVM reaches the same split through `setLibcallCallingConv`.
+
+## D1203. A table is checked before it is read, and a bad one refuses the module
+*2026-12-17 · `mir.md` § Legalisation · `legal/…/table_check.sysl`*
+
+**Decision:** `table_errors(t)` names every breach, one a line: two rows for a family; an integer
+instruction off the registers or a float one at a format not held; routines out of order, an integer
+one neither a register's width nor whole limbs, a float one at no float format, the wrong count of
+names, a convention the target does not define (`c` always is one); a float row that expands, or that
+names a routine for a comparison or a conversion; steps on another family, a step at a width no
+instruction covers, a step of 0, a width with steps but none of 1; a register width of an integer
+family that nothing covers, an expansion counting only for `clz`, `ctz` and `popcnt`, the families
+expanded in a register. `legalise` answers `the table: <breaches>` before anything else.
+**Alternatives:** *Check while legalising*: the breach would surface only for a module that happened
+to need the bad row.
+**Why:** a table is data, and data a pass trusts is checked once, whole, with messages that name the
+row.
+
+## D1204. A raise stays at its width; selection owes its test-and-trap form
+*2026-12-17 · `mir.md` § Legalisation · `legal/…/rows.sysl` (`is_raise`), `check.sysl`*
+
+**Question:** the first step re-raises a narrow overflow trap by the same operation on chosen
+constants (`mul.trap.s i8 -128, %k`), so the trap's kind, name and place survive. On a machine with
+no `i8` multiply the second step would rewrite it again.
+**Decision:** an operation in a `trap` mode whose results are unused is a raise. It stays as it is,
+and `legal_errors` lets it pass. Selection covers it as a test and a trap, not a multiply.
+**Alternatives:** *Rewrite the raise into `br.if` and `trap`*: loses the operation's name in the
+trap, which the interpreter and the tests compare.
+**Why:** a raise computes nothing; its only content is which trap, and the operation already says it.
+
+## D1205. An overflowing product is the full product at twice the width, or refused
+*2026-12-17 · `mir.md` § Legalisation · `legal/…/rows.sysl` (`full_product`)*
+
+**Decision:** at a register width the row does not cover, a `trap` or `flag` product is the full
+product at 2n bits, by the instruction or routine `choose(mul, 2n)` gives, judged against its own
+extension from n bits; with neither there it is refused (`a product of 16 bits that overflows is judged
+at 32 bits, and narrow has no instruction or routine for mul on i32`). A `poison` product is computed
+as `wrap`, a refinement.
+**Alternatives:** *Expand the overflow check by limbs at n bits*: correct, but a second schoolbook
+multiply for every checked product on a machine that has a routine one width up.
+**Why:** the full product is the definition of overflow, and every machine in view has a way at twice
+its register.
+
+## D1206. A shift by a constant takes its steps largest first, and every width with steps has 1
+*2026-12-17 · `mir.md` § Legalisation · `legal/…/rows.sysl` (`shift_const`)*
+
+**Decision:** a step is an amount one instruction shifts by at a width (Bitty8: 1 at 8 bits; 8 and 1
+at 16, the byte move counted as a step). A constant shift at a width with steps is the greedy
+decomposition, largest step first (11 at 16 bits is 8, 1, 1, 1); a width with no steps shifts by any
+amount. The table check requires a step of 1 wherever there are steps, so every amount decomposes.
+An amount at or past the width is the operation's own (poison, or taken modulo the width).
+**Alternatives:** *A cost search over step sequences*: with a 1 and a byte move greedy is optimal for
+every amount, and a machine with odder steps can list them.
+**Why:** the steps are the instructions, so the decomposition is what selection then covers one form
+at a time.
+
+## D1207. Counts expand without multiplication, through whichever count is an instruction
+*2026-12-17 · `mir.md` § Legalisation · `legal/…/rows.sysl` (`count_expand`)*
+
+**Decision:** `popcnt` is the sum of bit fields by shifts, masks and adds, with no multiply (Bitty8
+has none). `clz` is `popcnt(~smear(x))`. `ctz` is `popcnt(~x & (x − 1))`, or `n − clz(~x & (x − 1))`
+where `clz` has an instruction and `popcnt` does not (the 48K). Each inner count is itself chosen by
+its row, so a count reaches an instruction where one exists.
+**Alternatives:** *The de Bruijn multiply for `ctz`*: needs a multiply and a table in memory.
+*A loop*: data-dependent time and a branch for a small count.
+**Why:** straight-line code that every machine can run, and that shrinks to one instruction where the
+machine has the right count.
+
+## D1208. Bitty8's table, and a fourth helper convention
+*2026-12-17 · `retro-targets.md` § 2.6 · `b8/table.sysl` · corrects D998*
+
+**Decision:** registers 8 and 16 (limb 16), accesses 8 and 16, `i1` a condition, atomic width 2.
+`mul`, `div`/`rem` and shifts by a variable are `libb8rt`'s helpers at 16 (`b8rt16`), 32 (`c`) and
+64 bits (`b8rt64`), expanded above. A shift by a constant is an instruction at 8 and 16 with steps 1,
+and 8 and 1. `clz`, `ctz`, `popcnt` are expanded. `fadd`, `fsub`, `fmul`, `fdiv` name `__addsf3`… by
+`b8rtf` and `__adddf3`… by `b8rt64`. **Spec correction to D998:** D998 named three conventions.
+`libb8rt`'s `float` helpers push *a* first, the reverse of the C order, so they are a fourth,
+`b8rtf`.
+**Why:** the rows are the runtime as it ships (`docs/runtime.md` of bitty8), so the table is checked
+against what links.
+
+## D1209. The 48K's table
+*2026-12-17 · `retro-targets.md` § 3 · `k48/table.sysl`*
+
+**Decision:** one register width, 32 (limb 32), accesses 8, 16 and 32, atomic width 4. `MUL`,
+`SLL`/`SRL`/`SRA` by a register and by an immediate, `CLZ` and `DIV`/`DIVU`/`REM`/`REMU` are
+instructions at 32 bits; division at 64 bits is compiler-rt's `__divdi3` and kin by `c` (D998); the
+rest is expanded, `ctz` through `CLZ` and `popcnt` by fields. The float rows name compiler-rt's
+soft-float routines by `c`.
+**Why:** the 48K's ISA (`isa79` `docs/isa.md`) as data; nothing in it needs code.
+
+## D1210. A64's table is D101 as a row; a register's width is a legal value
+*2026-12-17 · `mir.md` § Legalisation · `a64/table.sysl` · revises D101*
+
+**Decision:** AArch64's rows are every integer family an instruction at 32 and 64 bits and expanded
+above, division compiler-rt's `__divti3` and kin at 128 bits, every float operation an instruction at
+`f32` and `f64` but `frem`, which is `fmodf` and `fmod`. D101's "`i8` only at memory" becomes a fact
+of this table: the registers are 32 and 64, so `i8` is held only where a load or a store moves it. A
+table whose registers include 8 (Bitty8) holds `i8` values as they are. The 171 outputs of the
+benchmark programs and cmit's C tests at `-O0`, `-O1` and `-O2` (`-c`, `-S`, `--emit-ir`) are byte
+for byte as before.
+**Why:** one rule for three machines, and A64's unchanged bytes are the evidence that the rows cost it
+nothing.
+
+## D1211. The differential check lives in `legal`, for any table and its routines
+*2026-12-17 · `interpreter.md` § What a comparison checks · `legal/…/diffcheck.sysl`*
+
+**Decision:** the harness every legalisation test uses (`diff_on`, `sweep_on`, `lines_on`,
+`legalised_on`, `edges`) takes a `Bench`: the table, the routines' bodies as IR text, and the pointer
+width. The legalised module's declarations of those routines are replaced by the bodies before it
+runs, so a target's own runtime is checked by the interpreter. `routine_ir` writes such a body for an
+operation over limbs, with a shift's count at or past the width giving 0 or the sign as `libb8rt` and
+compiler-rt do. `interp` becomes a dependency of `legal`, and `b8` and `k48` test their tables
+through it.
+**Alternatives:** *A copy of the harness in each target member*: three to keep in step.
+*Interpreter host functions for every routine*: the interpreter would know each target's runtime.
+**Why:** a target's table is only as good as the check its expansions and calls get, and that check
+is the one A64's already had.
+
+## D1212. Expansion works at any limb width
+*2026-12-17 · `mir.md` § Legalisation · `legal/…/expand.sysl`*
+
+**Question:** two expansions assumed 64-bit limbs: a shift over limbs found the limb index as the
+amount shifted right by 6, and an amount taken modulo a width that is not a power of two folded in
+2⁶⁴ mod n. Both are wrong for 16- and 32-bit limbs.
+**Decision:** the index is the amount shifted by log₂ of the limb, and the fold uses 2ˡ mod n. Where
+n is at least 2^(l/2), so the fold's product could overflow a limb, the amount is reduced by the
+division loop over the limbs instead. Bitty8's and the 48K's sweeps at 24, 48, 100 and 128 bits and
+`legal`'s byte-limb table check it.
+**Why:** a bug, fixed with the tests that would have caught it.
+
+## D1213. Float rows name routines only where the contract is the operation's own
+*2026-12-17 · `mir.md` § Legalisation · `legal/…/float.sysl` (`p_float_call`)*
+
+**Decision:** a float operation whose row has no instruction at its format is a call of the row's
+routine of that format, on the operands frozen (`frem` is `fmod`, D305). A comparison's and a
+conversion's contract differ from the IR operation (`__cmpsf2` answers −1/0/1/2; a conversion's
+rounding and range are its own), so their rows may name none. A float row never expands. Bitty8 and
+the 48K hold no float in a register, so a float value is still refused before any row is read;
+holding a float in integer registers (softening) is R6's.
+**Why:** a routine named for an operation must compute that operation; where it computes something
+else, the glue is a separate decision.
+
+## D1214. A shift's amount below its width is held in one limb
+*2026-12-17 · `mir.md` § Legalisation · `legal/…/expand.sysl` (`amount_fits`)*
+
+**Decision:** a shift or rotate over limbs, and a shift routine's count, take the amount below the
+width as one limb. A width whose amounts do not fit one limb is refused (`an amount of i300 below its
+width does not fit the i8 limb it is held in`); with 16-bit limbs that is past 65,536 bits.
+**Why:** every limb-shift step indexes by the amount, and a routine takes one count register.
+
+## D1215. An instruction in a row is whatever selection covers in one form
+*2026-12-17 · `mir.md` § Legalisation · `a64/table.sysl`*
+
+**Decision:** a row's instruction widths say selection covers the operation at that width in one
+form, which may be several machine instructions: A64's `ctz` is `rbit` and `clz`, its `popcnt` `cnt`
+through a vector register. Legalisation does not rewrite what a form covers.
+**Why:** the row says what legalisation must leave for selection; how selection covers it is the
+description's business.
+
+## D1216. The interpreter's first address suits a small address space
+*2026-12-17 · `interpreter.md` § Memory · `interp/…/memory.sysl` · revises D90*
+
+**Question:** D90 allocates nothing below `0x10000`, which is past the end of a 16-bit address space,
+so no 16-bit module could run: even an empty `@main` was inconclusive.
+**Decision:** the floor is `0x10000` for spaces of 2²⁰ bytes and more, and a sixteenth of a smaller
+one: `0x1000` at 16 bits.
+**Why:** `null` and small integers still reach nothing, and Bitty8's legalised code can be checked
+against the interpreter at its own pointer width.

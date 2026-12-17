@@ -120,9 +120,14 @@ the table exist.
 on AArch64). A value of a listed format is legal as it is, so every float operation is copied
 untouched, with its environment, but these:
 
-- **`frem`** is a call of the C library's `fmod` (`fmodf` for `f32`), declared as the runtime
-  divisions are and refused by name where the module declares it with another signature. Its operands
-  are frozen first: a poison operand gives poison in the original, and a call must not be handed one.
+- **An operation its row has no instruction for** at its format is a call of the row's routine of
+  that format: `frem` is the C library's `fmod` (`fmodf` for `f32`), declared as the runtime divisions
+  are and refused by name where the module declares it with another signature. Its operands are frozen
+  first: a poison operand gives poison in the original, and a call must not be handed one. A row with
+  no routine of the format refuses the operation by name (`<target> has no instruction, routine or
+  expansion for fadd on f32`); a float row never expands, and a comparison's or a conversion's row
+  names no routine, since the table states no contract for one (**Decided (Claude, 2026-12-17,
+  D1213)**).
 - **`ftoi` to an integer narrower than a register** (a condition among them) is the conversion to
   the register's width in the same mode, then the narrow type's limits: `sat` clamps to them with
   `min`/`max`; `trap` re-raises the trap by the same operation on a NaN exactly when the register's
@@ -145,31 +150,62 @@ their kin) and are refused by name until they are called. **Decided (Claude, 202
 D361).** Its rules:
 
 - **The table is data** (`LegalTable`): register widths (the widest is the limb), the widths one
-  access moves, whether `i1` is a condition, the widest division an instruction does and a runtime
-  call covers, and the routines' names. AArch64's: `i32` and `i64`; accesses of 8, 16, 32 and 64
-  bits; `i1` a condition; `sdiv`/`udiv` to 64 bits, compiler-rt to 128. Rewrites are a pattern table
-  keyed by an operation's family and the class of the type it is judged by, one pattern a key; the
-  engine is shared with selection and peepholes. **Decided (Claude, 2026-12-10, D100).**
+  access moves, whether `i1` is a condition, the conventions the target names, and a **row per
+  operation family** (D997): `mul`, `div`/`rem`, a shift by a variable, a shift by a constant, `clz`,
+  `ctz`, `popcnt`, and each float operation. A row is the widths an instruction covers (an instruction
+  being whatever selection covers in one form, which may be several machine instructions, D1215); the
+  routines above them by ascending width, each a name per operation of the family and the name of the
+  convention it is called by, the IR call being a plain call of that signature (D1202); whether an
+  expansion covers the rest; and, for a shift by a constant, its steps (the amounts one instruction
+  shifts by at a width, D1206). A width takes the narrowest instruction or routine at least as wide (a
+  float format only its own), an instruction where the two tie, then the expansion, then nothing
+  (D1200). `table_errors` checks a table before the pass reads it — two rows for a family, an
+  instruction off the registers, routines out of order or at a width neither a register nor whole
+  limbs, a wrong count of names, a convention the target does not define, steps off the shift by a
+  constant or without 1, a float row that expands, a register width nothing covers — and the pass
+  refuses a table with any (`the table: …`, D1203). AArch64's rows: every integer family an
+  instruction at 32 and 64 bits and expanded above; division compiler-rt's at 128 bits; every float
+  operation an instruction at `f32` and `f64` but `frem`. Rewrites are a pattern table keyed by an
+  operation's family and the class of the type it is judged by, one pattern a key; the engine is
+  shared with selection and peepholes. **Decided (Claude, 2026-12-10, D100; 2026-12-17, D1200–D1203,
+  D1210).**
+- **Two steps** (D1201). The first legalises the types as above, reading the rows wherever an
+  expansion would call a routine (a product or a shift of two or more limbs, a division). The second
+  runs only on a function holding an operation of a family at a register's width that its row has no
+  instruction for, and leaves the types as they are: the operation is done on a wider register's
+  instruction (operands extended by the operation's sign, the result narrowed; a shift's amount taken
+  below the narrow width first), by the row's routine on the operands frozen, by the steps of a
+  shift by a constant (largest first), or by the expansion — `popcnt` the sum of bit fields with no
+  multiplication, `clz` the `popcnt` of the zeros a smear leaves, `ctz` the `popcnt` of the trailing
+  zeros made ones, or the width less the `clz` of them where `clz` is an instruction (D1207). A
+  product that overflows (`trap`, `flag`) is the full product at twice the width, by an instruction or
+  a routine there, judged against its own extension; with nothing there it is refused (D1205). A raise
+  — a `trap` operation whose results are unused — stays at its width, and selection owes its
+  test-and-trap form (D1204). A shift's amount below its width must fit the one limb it is held in
+  (D1214). `legal_errors` checks that every such operation left is an instruction's, or a raise.
 - **Promotion** leaves the bits above the width unspecified; an operation that reads them extends
   first, and a narrow overflow is checked with the operands at the top of the register. **Decided
-  (Claude, 2026-12-10, D96).** Expansion uses 64-bit limbs, least significant first, the top limb's
+  (Claude, 2026-12-10, D96).** Expansion uses limbs of the widest register (64 bits on AArch64, 16 on
+  Bitty8), least significant first, the top limb's
   spare bits unspecified the same way. **Decided (Claude, 2026-12-10, D97).**
 - **Calls and returns** pass a promoted value zero-extended and an expanded one with its top limb
   zero-extended; a receiver assumes neither until the IR's `zext`/`sext` marks say so. **Decided
   (Claude, 2026-12-10, D98).** Signatures keep their attributes: `byval`/`sret` stay, a limb has
   none, a promoted `i8 sext` becomes `i32 sext from i8`, and a `sext` value crosses sign-extended.
   **Decided (Claude, 2026-12-10, D125).**
-- **Division** of 65 to 128 bits calls compiler-rt with each `i128` as two `i64` limbs, after the
+- **Division** at a width its row gives a routine (65 to 128 bits on AArch64) calls it with each
+  operand as limbs, after the
   zero divisor and MIN / −1 are checked and the operands frozen, so the routine never sees what it
   leaves undefined (D95). Wider division is not a call into `emitrt` but a shift-and-subtract `loop`
   over the limbs, which needs no runtime and suits a target with no divide at all; when `emitrt`
   ships an N-limb routine, the table moves wide division to it. **Decided (Claude, 2026-12-10,
   D95, D99).** This replaces "`div`/`rem` a call into EMIT's runtime" in the table above for widths
   above 128 bits.
-- **After legalisation** every value is `i32`, `i64`, a pointer or a condition `i1`, with `i8` and
-  `i16` only as a load feeding `ext` or a `trunc.wrap` feeding a store or a fill; `legal_errors`
-  checks it. A `volatile` access the table cannot move in one is refused, since a volatile access is
-  one access; a wide length saturates. **Decided (Claude, 2026-12-10, D101).**
+- **After legalisation** every value is a register's width (`i32`, `i64` on AArch64; `i8` and `i16`
+  on Bitty8), a pointer or a condition `i1`, with any other width one access moves only as a load
+  feeding `ext` or a `trunc.wrap` feeding a store or a fill; `legal_errors` checks it. A `volatile`
+  access the table cannot move in one is refused, since a volatile access is one access; a wide
+  length saturates. **Decided (Claude, 2026-12-10, D101; the register widths 2026-12-17, D1210).**
 
 ## Selection
 
