@@ -11419,3 +11419,57 @@ the extreme subnormals, the smallest normal, ±1, 1.5, 2.5, the largest finite e
 signalling and negative NaNs, and poison.
 **Why:** it checks the softening, not the routines (those are checked by the builtins' own checker,
 D1420), and it does so on each real table (Bitty8's four limbs, the 48K's pairs).
+
+## D1406. A call through a named convention is lowered once, over the description, from its value signature
+*2026-12-17 · `backends.md` § Calls through a named convention · `backend/…/call_lower.sysl`*
+
+**Question:** how does a call on Bitty8 or the 48K become machine code, given conventions that differ per
+callee (`b8rt16`, `b8rt64`, `b8rtf`, `c`)?
+**Decision:** `lower_call(t, m, f, site)` reads the callee's convention by name (`find_convention`) and the
+boundary of its **value signature** (`classify_sig`: `(f32, f32) -> f32` for `__addsf3`, not the limbs
+legalisation made of it), then places each argument's limbs as the boundary says. Written once in
+`backend`, for every target whose own selection does not lower calls; A64's `calls.sysl` is unchanged.
+The value signature comes from the call site: for a routine, from the table's family and the format;
+for a C function, its signature before legalisation (R9 carries it through).
+**Alternatives:** classify the legalised (limb) signature, as LLVM's `CallingConv` tables see split
+`i32` pieces with `isSplit` flags; a per-target `LowerCall` as LLVM writes per target.
+**Why:** a convention places *values* (a `long long` goes through a hidden address on Bitty8, two
+registers on the 48K): limbs have lost that fact, which is why LLVM needs split flags and per-target
+patch-ups. One lowering over data means a new convention is a table entry, not code.
+
+## D1407. Registers a call passes and answers are fixed operands of the call, not copies
+*2026-12-17 · `backend/…/call_lower.sysl` (`CallCode.uses`, `defs`, `clobbers`)*
+
+**Decision:** an argument in a register is a fixed use of the call instruction (`in D=%a X=%b`), a result
+a fixed def (`out %r=D`), and the registers the convention destroys its clobbers; no copy to or from a
+physical register is written. The allocator satisfies the constraints (D129), inserting a move only
+where a value must be elsewhere too.
+**Alternatives:** LLVM's `CopyToReg`/`CopyFromReg` glued around the call, later coalesced.
+**Why:** the copies are pure noise the coalescer must remove, and their gluing is a source of
+scheduling bugs; on Bitty8, where D is the only accumulator, a constraint is also the truthful
+statement of what the hardware needs.
+
+## D1408. Stack arguments are stored into an outgoing area at the stack pointer by the frame-access role
+*2026-12-17 · `backend/…/call_lower.sysl` (`store_at`)*
+
+**Decision:** the frame reserves the largest call's outgoing bytes at the stack pointer (`Frame.out`),
+and each stack argument's limbs are stored there by the final form of the frame-access role that
+stores that many bytes (by its semantics' width), at the boundary's offset: `ST [SP+4], %a` on Bitty8,
+`SW %e, [r15]` on the 48K. A result over an argument (`in_place`, `b8rt64`) is loaded back from the
+argument's slot after the call. An offset the form does not reach is refused by name (`argument 128 is
+256 bytes from the stack pointer, beyond what 'BStWStk' reaches`); a `byval` copy is refused.
+**Alternatives:** pushes (`PUSH` on Bitty8, as b8cc writes), adjusting SP around each call.
+**Why:** an area fixed for the whole function keeps every frame offset constant, which the frame
+layout (D1355) and the allocator's spill slots assume; it is also what `c`'s "caller removes the
+arguments" means with no per-call adjustment. Pushes are a later size optimisation, not a convention.
+
+## D1409. A result through a hidden address lives in a slot of the caller's frame
+*2026-12-17 · `backend/…/call_lower.sysl`*
+
+**Decision:** for `RmHidden`, the lowering asks for a frame slot `$ret` of the result's bytes (aligned
+to a limb, up to the stack's alignment, D1362), passes its address (made by the frame-address role:
+`LEA %ret.addr, [SP+4]`, `ADDI %ret.addr, r15, 0`) where the boundary says (on the stack, or in r1),
+and loads the result's limbs from the slot after the call. The callee's answer of the address (`back`)
+is not read. An IR `sret` destination is an ordinary pointer argument.
+**Why:** the value is the caller's to hold; a slot is the one place that is both addressable and
+already in the frame's accounting.
