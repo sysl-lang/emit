@@ -15,11 +15,11 @@ and each working for every target the format describes (D561):
 
 | member | module | commands | what |
 |---|---|---|---|
-| `obj/` | `sh.sysl.emit.obj` | — | the object model, the Mach-O writer, and the EMIT format: writer, reader, verifier, and the relocation engine |
-| `ld/` | `sh.sysl.emit.ld` | `emit-ld` | the linker: EMIT objects to a macOS/arm64 executable |
+| `obj/` | `sh.sysl.emit.obj` | — | the object model, the Mach-O writer, the EMIT format (writer, reader, verifier), the small machines' formats and archives, and the relocation engine |
+| `ld/` | `sh.sysl.emit.ld` | `emit-ld` | the linker: EMIT objects to a macOS/arm64 executable, or a small machine's objects and archives to a flat image |
 | `objdump/` | `sh.sysl.emit.objdump` | `emit-objdump`, `emit-nm`, `emit-size` | the dumper |
 
-There is no archiver yet: libSystem is the only library a program links, and it is a dylib (D561).
+There is no archiver command yet. A macOS program links libSystem alone, and that is a dylib (D561). The small machines' archives are read and written by `obj/` and searched by `emit-ld` (§ Flat images).
 `cmit` reaches both through two options (D572): `--obj=emit` writes EMIT objects, `--ld=emit` links
 through `emit-ld`'s library (and implies `--obj=emit`).
 
@@ -113,18 +113,21 @@ read-write. The format's version is unchanged: an older reader refuses such a na
 |---|---|
 | 0 | u32 name |
 | 4 | u8 binding: 0 local, 1 global, 2 weak |
-| 5 | u8 definition: 0 in a section, 1 undefined, 2 common |
+| 5 | u8 definition: 0 in a section, 1 undefined, 2 common, 3 absolute (D1131) |
 | 6 | u8 visibility: 0 default, 1 hidden |
 | 7 | u8 flags: bit 0 thread-local |
 | 8 | u32 section (a defined symbol's; 0 otherwise) |
 | 12 | u32 reserved, 0 |
-| 16 | u64 value: the offset in the section, or a common symbol's size |
+| 16 | u64 value: the offset in the section, a common symbol's size, or an absolute symbol's value |
 | 24 | u64 size, or a common symbol's alignment |
 
 Names are C names; a format adds its own prefix (Mach-O's `_`) when it writes one. A defined symbol
 lies inside its section (a symbol at the very end, with size 0, is allowed); a local is never
 undefined or common; a common symbol has a size and a power-of-two alignment up to 2²⁸; no two
-non-local symbols share a name.
+non-local symbols share a name. An absolute symbol has no size and is never thread-local.
+
+**Decided (Claude, 2026-12-17, D1131):** an absolute symbol is a definition of its own, `DfAbs(value)`.
+The small machines' formats and memory maps have it. The Mach-O writer and the Mach-O linker refuse it.
 
 ### Relocations (24 bytes)
 
@@ -270,6 +273,78 @@ section-level collector would find almost nothing to drop; it waits for per-func
 
 **Decided (Claude, 2026-12-12, D570):** islands as above, and no dead stripping yet.
 
+## Small machines' formats
+
+`obj/small.sysl` reads and writes Bitty8's `.b8o`/`.b8a` and the 48K's `.k48o`/`.k48a`, as their
+projects define them (`bitty8/docs/object-format.md`, `isa79/docs/object-format.md`), into the same
+object model as everything else. `small_kind_of` tells the four apart by their magic.
+- `read_small` and `write_small` handle an object.
+- `small_archive_of`, `read_small_archive` and `write_small_archive` handle an archive and its index
+  (D1139).
+
+The targets are `bitty8_target()` and `k48_link_target()`. Each relocation fits D565's formulas:
+
+| machine | relocation | kind | formula, field |
+|---|---|---|---|
+| Bitty8 | ABS16 | `abs16` | S + A, 16 bits |
+| Bitty8 | LO8 / HI8 | `lo8` / `hi8` | S + A, bits 0–7 / 8–15 |
+| Bitty8 | REL8 | `rel8` | S + A − P with the addend lowered by 1 (D1133), signed 8 bits |
+| 48K | ABS32 | `abs32` | S + A, 32 bits |
+| 48K | HI21 / LO11 | `hi21` / `lo11` | S + A, bits 11–31 at bit 11 / bits 0–10 at bit 15 |
+| 48K | PCHI21 / PCLO11 | `pchi21` / `pclo11` | S + A − P, the same fields |
+| 48K | PCREL17 | `pcrel17` | S + A − P, signed 17 bits at bit 15 |
+| 48K | B21 | `b21` | S + A − P, even, signed 21 bits of halfwords at bit 11 |
+
+A value wraps at the address width before its range is checked (D1132), as both machines' program
+counters do.
+
+**Decided (Claude, 2026-12-17, D1130):** one reader and one writer, driven by a `SmallFormat` value.
+Bitty8's `debug` sections are left out on reading. The writer writes relocations in section order.
+
+**Decided (Claude, 2026-12-17, D1133):** REL8's "from the next byte" is a bias on the addend, not a
+seventh formula.
+
+## Flat images
+
+`emit-ld [-T <map>] [--base <addr> | --stored] [-e <symbol>] [-o <image>] <object|archive>...` links a
+small machine's objects and archives (D1138). It writes the image, which is the bytes a loader puts at
+an address, plus a map file and a symbol file beside it (`a.bin`, `a.map`, `a.sym` by default). The
+library call is `link_flat(inputs, target, rules, map, options)` (D1136).
+
+A **memory map** (D1134) is the text both projects' linkers read:
+
+```
+region NAME START SIZE [phys PADDR]
+place  SECTION REGION [load REGION]
+place  SECTION at ADDRESS
+symbol NAME = VALUE
+```
+
+Each machine has a default map: Bitty8's 64 KB, or the 48K's hosted map from 0x1000. **What the
+machines' linkers do differently** is a `FlatRules` value (D1135):
+
+| | Bitty8 (`b8ld`) | 48K (`k48ld`) |
+|---|---|---|
+| placement symbols | `__bss_start`, `__bss_end`, `__heap_start`, `__data_start`, `__data_size`, `__data_load` | `__S_start`/`__S_end` per placement, `__data_load`, `_end` and `__heap_start` |
+| archives | each swept once, in order | swept again until none adds a member |
+| image by default | all 64 KB from 0 | the stored bytes |
+| symbol file leaves out | nothing | section symbols and `.L` names |
+| physical memory | 64 KB | 16 MB |
+
+The map file is `k48ld`'s for both machines, at the address width (D1137).
+
+**Byte-identical.** `tools/b8-ld-oracle` and `tools/k48-ld-oracle` are not workspace members. They
+build objects and archives with each project's own library, link them with each project's own linker,
+and check in what came out: `ld/…/tests_b8_oracle_data.sysl` and `tests_k48_oracle_data.sysl`. The
+cases cover every relocation at both edges of its reach and one past each, archive pulls, the entry,
+load regions, the bare map and wrapping. `tests_oracle.sysl` holds EMIT to the image byte for byte, to
+the symbol file, and for the 48K to the map file. Each input also writes back as its project wrote it.
+Two cases record where EMIT differs from `b8ld`, and why:
+- **`bss-first`.** A `.bss` input before a `.data` input in one placement: `b8ld` stores `.data` where
+  `.bss` runs; EMIT stores it where `.data` runs (D1136).
+- **`wrap`.** A REL8 across the top of memory: `b8ld` refuses it; EMIT writes it, since the PC wraps
+  (D1132).
+
 ### Mach-O executable
 
 `MH_EXECUTE`, `MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE`, segments on 16 KiB pages:
@@ -330,8 +405,8 @@ a GOT entry or a pointer may hold and a pc-relative reference refuses.
 
 `emit-objdump [-h] [-t] [-r] [-x] [-s] <object>...` prints the header and target (`-x` is everything),
 the sections (`-h`), the symbols (`-t`), the relocations by kind name (`-r`), and the section bytes in
-hex (`-s`). `emit-nm` lists symbols as `nm` does (`T`, `D`, `B`, `R`, `C`, `U`, `W`, lower case for a
-local); `emit-size` prints text, data and zero sizes and their total, as `size` does. All three read
+hex (`-s`). `emit-nm` lists symbols as `nm` does (`T`, `D`, `B`, `R`, `C`, `U`, `W`, `A` for an
+absolute symbol, lower case for a local); `emit-size` prints text, data and zero sizes and their total, as `size` does. All three read
 any target, since the kinds' names come from the file.
 
 ## cmit
@@ -344,7 +419,8 @@ are refused.
 
 ## Not built yet
 
-Reading Mach-O or ELF objects (an interop link stays on the system path), ELF output, DWARF, archives,
+Reading Mach-O or ELF objects (an interop link stays on the system path), ELF output, DWARF, archives
+for macOS links, an archiver command, Bitty8's debug records and `.dbg` file,
 string merging of `cstring` sections (D574), exporting more than `__mh_execute_header`, GOT-load
 relaxation, and yalibc.
 

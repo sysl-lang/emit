@@ -9360,3 +9360,169 @@ any template. The case printer adds it, as the assembler's request for the first
 the dialect machinery arrives with the parser.
 **Why:** rung 2 is about the assembler's text. When the 48K gets a MIR level (R9), its MIR text can be
 this, or a dialect of it.
+
+## D1130. The small machines' formats are one reader and one writer, driven by a format value
+*2026-12-17 · `retro-targets.md` § 9, R8 · `toolchain.md` § Small machines' formats*
+
+**Decision:** `.b8o`/`.b8a` and `.k48o`/`.k48a` are one layout at two field widths: a header, sections,
+symbols, relocations and a string table. `obj/small.sysl` reads and writes both through a
+`SmallFormat` value. The value holds the magic, the field width, the section-index width, whether a
+section has an alignment byte and its limit, whether a weak import exists, the kind that is never
+placed (Bitty8's `debug`), the relocation codes with their kinds and biases (D1133), and the target the
+objects are for. What the reader takes in follows the projects' own readers:
+- a section of the unplaced kind is left out, and the section indices after it close up;
+- an undefined local symbol is refused by both formats;
+- each section's relocations are kept with their section.
+
+The writer writes relocations grouped by section, in section order. A file that lists them in another
+order reads, and writes back in section order.
+**Alternatives:** *a reader and writer per format*: two copies of one layout, which would drift apart.
+*Keep the file's relocation order*: the model holds a relocation with its section, as every other
+format EMIT reads does. Keeping a file-wide order would add a field no linker reads.
+**Why:** a third small machine is one more value, not one more module. The order rule is what both
+projects' assemblers write; the byte-identical tests hold the writer to it.
+
+## D1131. An absolute symbol is a definition of its own: `DfAbs(value)`
+*2026-12-17 · `retro-targets.md` § 9, R8*
+
+**Decision:** `Def` gains `DfAbs(value)`, a symbol that is a number and lies in no section. Both small
+machines' formats have it (section `0xFE`/`0xFFFE`), and so does a memory map's `symbol NAME = VALUE`.
+EMIT's own format stores it as definition kind 3, with a value and no size. A thread-local symbol is
+never absolute. The Mach-O writer and the Mach-O linker refuse it by name: macOS executables have no
+use for it, and writing `N_ABS` symbols nobody tested would be a promise. The dumper shows `a`/`A`/`W`.
+**Alternatives:** *an absolute symbol as a section symbol in a pseudo-section*: every walk over
+sections would need to skip it. *Keep absolutes in the small formats' readers only*: the flat linker
+would then need a second model.
+**Why:** an absolute is a kind of definition, like common. Making it a case of `Def` makes every
+`match` over definitions face it, so none can forget it.
+
+## D1132. A relocation's value wraps at the target's address width
+*2026-12-17 · `retro-targets.md` § 9, R8 · refines D565*
+
+**Decision:** `apply_how` takes the target's pointer width. Before a formula's range check, the value
+`S + A − P` (or `S + A`) is wrapped to that many bits: read signed, except for an unsigned check. A
+section's end address wraps the same way, so `__S_end` of a placement ending at the top of the space
+is 0. On AArch64 the width is 64 bits, and nothing changes.
+**Alternatives:** *check the unwrapped value*: a branch across the top of memory would be refused,
+though the machine's program counter wraps and the branch works.
+**Why:** both machines' PCs wrap: `bitty8/emu` adds with `+%=`, and the 48K's `k48ld` relocates with
+`+%`/`-%`. The value a relocation stands for is the machine's arithmetic. `b8ld` refuses a REL8 across
+the top of memory. EMIT writes it, and the oracle test records the difference.
+
+## D1133. A small format's relocation carries a bias
+*2026-12-17 · `retro-targets.md` § 9, R8 · keeps D565's six formulas*
+
+**Decision:** `SmallReloc(code, kind, bias)` maps a file's relocation code to a target kind, and the
+bias is added to the addend on reading and taken off on writing. Bitty8's REL8 is `S + A − (P + 1)`:
+it becomes the plain PC-relative formula `S + A − P` with the addend lowered by 1. All of § 6's
+relocations then fit D565's formulas unchanged: ABS16, LO8 and HI8 are absolute fields; ABS32, HI21
+and LO11 are absolute fields; PCHI21 and PCLO11 are page-relative pairs; PCREL17 and B21 are signed
+PC-relative fields, and B21 is scaled by 2.
+**Alternatives:** *a seventh formula, "PC-relative from the next byte"*: it would serve one
+relocation of one machine. *Change the 8-bit field's `at` to the next byte*: that patches the wrong
+byte.
+**Why:** a constant offset from P is what an addend is for. The format keeps its meaning, and the
+model keeps its six formulas.
+
+## D1134. A memory map is the projects' shared text, parsed into a model
+*2026-12-17 · `retro-targets.md` § 9, R8 · `toolchain.md` § Flat images*
+
+**Decision:** `ld/memmap.sysl` reads the map language both projects' linkers read: `region NAME START
+SIZE [phys PADDR]`, `place SECTION REGION [load REGION]`, `place SECTION at ADDRESS`, `symbol NAME =
+VALUE`, with `;` comments. It is read into a `MemMap` value that is checked as it is read:
+- a region is not empty, ends inside the address space, overlaps no other, and its `phys` range
+  stays under physical memory;
+- a section is placed once, in a region declared above;
+- a symbol is defined once and fits an address.
+
+The address space and the physical top are parameters, not constants.
+**Alternatives:** *a map language of EMIT's own*: maps written for `b8ld` and `k48ld` would not carry
+over. *An API instead of text*: a map is something users write.
+**Why:** a user of either machine already writes this. One parser for both, given the machine's two
+sizes, is the same choice as D1130. EMIT refuses an empty region for Bitty8 as well; `b8ld` accepts
+one.
+
+## D1135. What differs between the small machines' linkers is a `FlatRules` value
+*2026-12-17 · `retro-targets.md` § 9, R8*
+
+**Decision:** `FlatRules` states what a machine's linker does that another's does not:
+- whether each placement gets `__S_start`/`__S_end`;
+- the symbols defined from a placement (start, end, size or load address of a section), and which
+  the symbol file lists;
+- the names given the heap's start;
+- whether the archive sweep repeats until nothing is added;
+- what the image spans by default;
+- what the symbol file leaves out;
+- the top of physical memory;
+- the default map.
+
+`bitty8_rules()` and `k48_rules()` are the two values. `flat_rules_for(target name)` finds them.
+**Alternatives:** *a linker per machine*: two copies of resolution, placement and relocation.
+*Options on the command line*: a user would have to know each machine's convention to get its image.
+**Why:** the oracle tests show that these settings are the whole difference. Everything else is one
+algorithm.
+
+## D1136. The flat link: objects first, archives swept, placements as `k48ld` lays them, the image a span
+*2026-12-17 · `retro-targets.md` § 9, R8*
+
+**Decision:** `link_flat` takes objects and archives, a target, rules, a map and options.
+1. Every object loads first, in order, wherever it sits among the archives.
+2. An archive gives up members for symbols still wanted. Within one archive the sweep repeats until
+   nothing is added. Across archives, the sweep repeats only with `rescan` (the 48K).
+3. Undefined imports, duplicate globals, a global the linker or the map also defines, a common symbol
+   and a wrong target are refused, each with every place it occurs.
+4. Each section goes to its own placement, or else to its kind's. A placement starts at its region's
+   cursor, aligned to its largest input alignment; each input is aligned to its own alignment. Zero
+   sections take run addresses and store nothing.
+5. The image spans the stored bytes (`SpStored`), the stored bytes from a given physical base
+   (`SpFrom`), or the rules' default (all 64 KB for Bitty8). The entry's section goes first in its
+   placement, and the entry must be the image's first byte.
+
+**Alternatives:** *`b8ld`'s placement*: it stores a non-zero section that follows a zero one in the
+same placement at an address the zero section's size below where it runs (see below). *Always rescan*:
+Bitty8's archives would then pull members `b8ld` does not.
+**Why:** the byte-identical tests hold EMIT to both linkers on every case where they agree with their
+own specs. Where `b8ld` stores `.data` where `.bss` runs (a `.bss` input before a `.data` input in one
+placement), EMIT stores each byte where its section runs, as the Bitty8 spec's placement rule says.
+The oracle case `bss-first` records both answers.
+
+## D1137. The map file is `k48ld`'s, at the target's address width
+*2026-12-17 · `retro-targets.md` § 9, R8*
+
+**Decision:** `flat_map_text` writes `k48ld`'s map layout for both machines:
+- the image's base and size, and the entry;
+- each region's use;
+- each output section with its region, load region and stored address, then its inputs;
+- each member pulled, with the symbol it was pulled for and who wanted it.
+
+Every number is `0x` hex as wide as an address: 8 digits on the 48K, 4 on Bitty8. For the 48K the text
+is `k48ld`'s byte for byte, which the oracle tests check.
+**Alternatives:** *`b8ld`'s map for Bitty8*: it says less (no load regions, no pulls), and a second
+writer would be a second format to keep.
+**Why:** one map format answers the same questions for both machines. The Bitty8 difference is a
+listing format, not an output a program or loader reads.
+
+## D1138. `emit-ld` links a flat image when its first input is a small machine's
+*2026-12-17 · `retro-targets.md` § 9, R8 · `toolchain.md` § The linker*
+
+**Decision:** the first operand's magic chooses the mode. A `.b8o`/`.b8a`/`.k48o`/`.k48a` file means a
+flat link: `-T map`, `--base ADDR` or `--stored`, `-e SYMBOL` (none by default), and `-o` (`a.bin` by
+default). It writes the image, plus `.map` and `.sym` files named as `k48ld` names them (`.bin`
+replaced, or appended). The two modes' options are refused across modes, and so are inputs of another
+machine or format.
+**Alternatives:** *a separate `emit-ld-flat` command*: a second tool for one decision the input
+already makes. *A `--target` option*: the objects already say their target.
+**Why:** the objects carry the answer, as with D1130's magic.
+
+## D1139. A small archive's index lists every defined global, absolute ones included
+*2026-12-17 · `retro-targets.md` § 9, R8*
+
+**Decision:** `small_archive_of(format, members)` builds an archive's index from its members. Each
+member is read, and each strong global it defines, section-relative or absolute, is listed, in member
+order and then symbol order. A weak import is never listed. Two members with one name are refused.
+`read_small_archive` checks that the index names real members and that the string table holds every
+name.
+**Alternatives:** *index only section-relative globals*: an absolute global could then never pull its
+member, though both projects' archivers list it.
+**Why:** this is the index both projects' archivers write, so EMIT's archives are their bytes (the
+oracle tests' round trips).
