@@ -10,6 +10,11 @@ import sh.sysl.emit.ir.{Func, Level, BlockId, InstId, ValueId}
 // reload made just before it, so no value ever has two definitions and no SSA repair is needed. A
 // block's W on entry holds only values every already-walked predecessor ended with; a back edge that
 // breaks that bans the value from the header's W and the function is walked again.
+//
+// A read through an operand the fold table lists (D994, D1454) needs no register: a value not in W is read
+// there from its slot, by the member that reads it, with no reload (D1455). So a spill is priced by the
+// reads that still need a register: the value evicted is the one whose next such read is farthest, the next
+// read of any kind breaking a tie. A function with no such operand is walked exactly as before.
 
 struct Spill
     cls: Classes
@@ -32,24 +37,40 @@ struct Spill
     cnt: Buf[u32]
     // The operand each operation ties to its result, by operation, or -1.
     tied: Buf[i32]
+    // By operation, the places of the values it may read from a spill slot (the fold table's, D1454);
+    // empty where none may, as everywhere on a target with no such form.
+    fold: Buf[Buf[u32]]
+    // By operation, the place of the value it reads from its slot, or -1; each block's distances at its
+    // start to the next read that needs a value in a register; and whether any operation may fold.
+    folded: Buf[i32]
+    reg_dist: Buf[Buf[u32]]
+    folds_any: bool
 
 // A fresh set of `n` values, every flag clear; each call makes its own buffer.
 private falses(n: usize) -> Buf[bool] = buf_filled(n, false)
 
-newSpill[L: Level](f: &Func[L], cls: Classes, cfg: Cfg, live: Live, tied: Buf[i32]) -> Spill
+newSpill[L: Level](f: &Func[L], cls: Classes, cfg: Cfg, live: Live, tied: Buf[i32], fold: Buf[Buf[u32]]) -> Spill
     val nb = f.blocks.len()
     val nv = f.values.len()
     var banned: Buf[Buf[bool]] = buf()
     var w_in: Buf[Buf[bool]] = buf()
     var w_out: Buf[Buf[bool]] = buf()
     val cnt: Buf[u32] = buf_filled(cls.parts.len(), 0)
+    var any = false
 
     for _ in 0..<nb
         banned.push(falses(nv))
         w_in.push(falses(nv))
         w_out.push(falses(nv))
 
-    Spill(cls, cfg, live, distances(f, cfg, live), buf(), falses(nv), banned, w_in, w_out, falses(nb), falses(nv), buf(), cnt, tied)
+    for xs in fold
+        if !xs.is_empty() then any = true
+
+    val dist = distances(f, cfg, live)
+    val reg_dist = if any then regDistances(f, cfg, live, fold) else dist
+
+    Spill(cls, cfg, live, dist, buf(), falses(nv), banned, w_in, w_out, falses(nb), falses(nv), buf(), cnt, tied, fold,
+        buf_filled(f.insts.len(), i32(-1)), reg_dist, any)
 
 // W's membership, kept in step.
 private add(c: *Spill, v: usize)
@@ -73,6 +94,7 @@ private drop(c: *Spill, v: usize)
 private evict[L: Level](f: &Func[L], c: *Spill, b: usize, j: i64, key: usize, keep: Buf[usize]) -> bool
     var best: i64 = -1
     var far: u32 = 0
+    var far_reg: u32 = 0
 
     for v in c.members
         if c.cls.key(v) != key then continue
@@ -85,10 +107,13 @@ private evict[L: Level](f: &Func[L], c: *Spill, b: usize, j: i64, key: usize, ke
         if kept then continue
 
         val d = nextUse(f, c.cfg, c.live, c.dist, b, j, v)
+        // Where reads may fold, the cost of spilling `v` is its next read that needs a register (D1455).
+        val r = if c.folds_any then nextRegUse(f, c.cfg, c.live, c.reg_dist, b, j, v, c.fold) else d
 
-        if best < 0 || d > far
+        if best < 0 || r > far_reg || (r == far_reg && d > far)
             best = i64(v)
             far = d
+            far_reg = r
 
     if best < 0 then return false
 
@@ -167,8 +192,19 @@ private walk[L: Level](f: &Func[L], c: *Spill, b: usize) -> string
         // part of its bank, which the instruction's end frees.
         var temps: Buf[usize] = buf()
 
+        c.folded[i.ix()] = -1
+
         for u in uses
             if c.inw[u] then continue
+
+            // One read through an operand that can take it from its slot is folded there, needing no
+            // register: the first such value not in W.
+            if c.folded[i.ix()] < 0 && c.folds_any && !needsReg(f, i, u, c.fold)
+                for k in 0..<n.args_len
+                    if f.arg(i, k) == ValueId(u32(u)) then c.folded[i.ix()] = i32(k)
+
+                c.spilled[u] = true
+                continue
 
             val key = usize(c.cls.bank[u]) * 2
 

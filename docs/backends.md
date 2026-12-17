@@ -121,6 +121,26 @@ the form: `sets`, `reads`, or `clobbers` (leaves it unspecified). A form may say
 its target's own check (`own()`, as MLIR's `hasVerifier`), where a class depends on a relation no set
 states.
 
+**Decided (Claude, 2026-12-17, D1450–D1455):** an operand may take several locations. The description
+states this as a **family**: `family(form, operand, members)`, where the form reads the operand from a
+register and each member reads the same value from somewhere else. The description says nothing more,
+and the rest is derived (`backend/family.sysl`):
+
+- **Each member's location** is the one term of its semantics that, put in place of every read of the
+  operand in the form's semantics, makes the two the same effect for effect. A read of an immediate is
+  an immediate. A load from a frame object at an immediate offset is a frame object. Any other load is
+  memory, and the registers only that term reads are the member's own address.
+- **Its shape** is the form's: the same other register operands in the same order, with classes no
+  smaller, the same constraints and the same effects. A memory member may add reads.
+- **Its meaning** is run against the form's on boundary values, immediate samples and state patterns. A
+  frame member gets its value from the spill role, so a spill that changes the value is caught.
+  `verify_target` reports every refusal.
+- **The fold table** is a row for each member that reads a frame object through a frame-access twin. The
+  spiller treats such a read as needing no register. It evicts the value whose next read that needs a
+  register is farthest, and it rewrites a read that finds its value spilled into the member, with no
+  reload. There is no hand-written fold table, which is LLVM's `X86InstrFoldTables` turned into a
+  derivation.
+
 The constraints are data: `tied(def, use)` (two-address machines, and accumulators), `fixed(reg)` (a
 `div` into one register, Bitty8's accumulator), `early_clobber`, and implicit defs and uses (the flags,
 or a call's clobber set taken from the CC). The allocator reads only these. It never asks a hook about
