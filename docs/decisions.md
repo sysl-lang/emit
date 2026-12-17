@@ -12837,3 +12837,19 @@ runner finds the sysroot at `$B8_SYSROOT`, else builds it once into the user's c
 **Alternatives:** *Compile yalibc with cmit* — preferred later; the runtime's assembly would need EMIT's
 text assembler first.
 **Why:** the program is held to the same libraries b8cc's programs use, so a difference is the compiler's.
+
+## D1580. `b8run/` waits for sysl to build two packages named `obj`
+*2026-12-17*
+
+**Question:** the runner member must reach `b8emu` (`~/dev/bitty8/emu`), and bitty8's workspace has its
+own member named `obj`, as EMIT's does. sysl refuses one build holding both: `'obj' names two
+directories, …/emit-retro-r11/obj and …/bitty8/obj — a package's modules are named by it, so one
+build holds one package called 'obj'`. Neither a declared `obj { workspace = true }` nor a mount of
+bitty8's under another name resolves it.
+**Decision:** the runner stays out of the workspace until sysl resolves the collision. It is not
+written around (vendoring the emulator, renaming EMIT's member, or driving `b8emu` as a process), because
+the collision is sysl's to fix (Rule 9). Bitty8's rungs 4 and 5 stand here; 6 and 7 wait on it.
+**Alternatives:** *Run the image through the `b8emu` binary* — conformance would parse an emulator's
+text, not call its library, and bitty8's own CLI would become EMIT's interface. *Rename EMIT's `obj`* —
+a workspace-wide rename to avoid another package's choice of name.
+**Why:** a language gap stops the work and is reported.

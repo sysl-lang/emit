@@ -415,6 +415,15 @@ with `--ld=emit`, are refused, since neither linker reads the other's objects. W
 `-lm` and `-lSystem` name libSystem and are accepted, `-L` is accepted, and archives and other libraries
 are refused.
 
+**Decided (Claude, 2026-12-17, D1578):** `cmit --target bitty8 --sysroot <dir> a.c b.c -o prog.bin`
+builds a Bitty8 program. `-c` writes one `.b8o` per file, and `-S` writes the final MIR with registers.
+A link always uses `emit-ld`'s flat linker. It takes `<dir>/crt0.b8o`, then the objects, then
+`libc.b8a`, `libb8host.b8a` and `libb8rt.b8a` from the sysroot, laid out by Bitty8's default memory map.
+The result is a 64 KiB image starting at address 0, with its map and symbol files beside it. `-l` and
+`-L` are ignored. The sysroot is the one `b8cc --make-sysroot` builds (D1579). Without `--sysroot` the
+build is refused: `the bitty8 C library is found only by --sysroot: give the directory of its sysroot`.
+A sysroot with no `include` directory is refused too.
+
 ## Not built yet
 
 Reading Mach-O or ELF objects (an interop link stays on the system path), ELF output, DWARF, archives
