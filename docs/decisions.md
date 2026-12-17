@@ -9488,7 +9488,8 @@ the generic atomic calls); both now have a test at 16 bits. The audit found a bu
 into limbs took one 64-bit word per limb, so any limb narrower than 64 bits read past the words; it
 now takes the limb's bits (`limb_bits`). `backend/` checks addresses at `addr_bits`. Left to their
 items: the frame layout's 16-byte record and 8 bytes per saved register (`frame.sysl`, R7); `ld/`'s
-executable path, which is Mach-O's (R8's flat image); `obj/` limits a pointer to 8 bytes, which holds.
+executable path, which is Mach-O's and 64-bit by its format (the small machines link through R8's
+flat image, D1132, D1136); `obj/` limits a pointer to 8 bytes, which holds.
 **Why:** D1006 asked for each place to be deliberate.
 
 ## D1081. `backends.md` § Small and odd targets corrected

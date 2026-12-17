@@ -577,7 +577,8 @@ all 2742 runs (D1078). The shared parts R2 built are:
 - operands implied by a class of one register (D1072).
 
 The pointer-width audit (D1080) fixed a limb-constant bug in `legal/` and left the frame's 8-byte save
-slots to R7 and `ld/`'s Mach-O-only executable path to R8. `backends.md` § Small and odd targets is
+slots to R7. `ld/`'s executable path is Mach-O's and stays 64-bit; the small machines link through
+R8's flat image instead (D1132, D1136). `backends.md` § Small and odd targets is
 corrected (D1007, D1081).
 
 R1 and R2 can run in parallel. R8 can run beside R3–R7. Nothing in R1–R8 waits for an allocator
