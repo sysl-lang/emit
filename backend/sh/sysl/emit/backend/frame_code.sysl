@@ -1,0 +1,606 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf}
+import sysl.slices.{align_up}
+
+// The frame's code from the description alone (`docs/backends.md § The frame`, D996, D1350–D1359): the
+// layout's reach tiers, the instructions the prologue and the epilogue are, and the stack pointer's moves,
+// each written from a role. Nothing here names a target or needs a function at a level: a target's frame
+// is its description and the layout, so the code of a target with no level yet (Bitty8, the 48K) is
+// written and checked as A64's is.
+
+// An instruction the frame pass writes: its op, and the register of each of its register operands in
+// its description's order.
+struct FrameInst[F]
+    op: F
+    regs: Buf[PReg]
+
+// The frame's code: the prologue, the epilogue before each return, and whether the epilogue's last
+// instruction returns itself (`MOVEM {…, pc}`), so the return it stands before goes.
+struct FrameCode[F]
+    prologue: Buf[FrameInst[F]]
+    epilogue: Buf[FrameInst[F]]
+    returns: bool
+
+// Whether operand `name` of `d` takes `v`: within its range for an immediate; by its predicate, which the
+// description states, for one; `None` where the operand is neither or its predicate is not stated.
+takes_imm[F, C](t: TargetDesc[F, C], d: Desc[C], name: string, v: i128) -> Option[bool]
+    operand_named(d, name) match
+        Some(o) -> o.kind match
+            OkImm(r) -> Some(v >= i128(r.lo) && v <= i128(r.hi) && (v - i128(r.lo)) % i128(r.scale) == 0)
+            OkPred(p) ->
+                for q in t.preds
+                    if q.name == p then return Some(q.takes(v, 64))
+
+                None
+            _ -> None
+        None -> None
+
+// Whether operand `name` of `d` surely takes `v`.
+takes_sure[F, C](t: TargetDesc[F, C], d: Desc[C], name: string, v: i128) -> bool = takes_imm(t, d, name, v) match
+    Some(b) -> b
+    None -> false
+
+// The register `r` takes in a frame: the bytes of the widest class holding it.
+reg_bytes[F, C](t: TargetDesc[F, C], r: PReg) -> u32
+    var bits: u32 = 0
+
+    for c in t.classes
+        if c.regs.contains(r) && c.bits > bits then bits = c.bits
+
+    (bits + 7) / 8
+
+// The bank a register is allocated or reserved in, or the number of banks where none holds it.
+private bank_holding[F, C](t: TargetDesc[F, C], r: PReg) -> usize
+    for b in 0..<t.banks.len()
+        val k = t.banks[b]
+
+        if k.allocatable.contains(r) || k.reserved.contains(r) || k.callee_saved.contains(r) then return b
+
+    t.banks.len()
+
+// -- reach tiers (D1355) -------------------------------------------------------------------------------
+
+// The distances a frame access's final form reaches from the stack pointer in one encoding: every multiple
+// of `scale` from `lo` to `hi`, in `bytes` bytes (0 where the form is not encoded).
+struct Tier
+    lo: i64
+    hi: i64
+    scale: i64
+    bytes: u32
+
+    // Whether the tier holds distance `d`.
+    holds(self, d: i64) -> bool = d >= self.lo && d <= self.hi && (d - self.lo) % self.scale == 0
+
+// The widest distance an immediate operand `o` of `d` holds, as a tier of `bytes` bytes.
+private range_tier[C](d: Desc[C], o: string, bytes: u32) -> Tier
+    operand_named(d, o) match
+        Some(k) -> k.kind match
+            OkImm(r) -> Tier(r.lo, r.hi, r.scale, bytes)
+            _ -> Tier(-9223372036854775807 - 1, 9223372036854775807, 1, bytes)
+        None -> Tier(0, -1, 1, bytes)
+
+// Whether guard `g` of an encoding holds whatever the registers other than the stack pointer are, with the
+// operands `sp` the stack pointer `spr`; a guard on the offset `o` is the tier's and holds here.
+private guard_sure(g: Guard, o: string, sp: Buf[string], spr: PReg) -> bool = g match
+    GdIs(n, v) -> n == o || (sp.contains(n) && i64(spr) == v)
+    GdNot(n, v) -> n == o || (sp.contains(n) && i64(spr) != v)
+    GdSame(a, b) -> sp.contains(a) && sp.contains(b)
+    GdIn(n, r) -> n == o || (sp.contains(n) && i64(spr) >= r.lo && i64(spr) <= r.hi)
+
+// The tiers of access role `r`: one for each encoding of its final form that holds whatever registers the
+// allocator gives, its range the offset's own narrowed by the encoding's guards on it, shortest first; one
+// tier of the offset's range where the form is not encoded.
+access_tiers[F, C](t: TargetDesc[F, C], r: AccessRole[F]) -> Buf[Tier]
+    var out: Buf[Tier] = buf()
+    val d = desc_of(t, r.final)
+    val spr = preg_or_none(t.frame.stack_pointer)
+
+    if d.encodings.is_empty()
+        out.push(range_tier(d, r.offset, 0))
+        return out
+
+    var order: Buf[usize] = buf()
+
+    for k in 0..<d.encodings.len()
+        order.push(k)
+
+    // Shortest first, and among equals in the order given (the encoder's own order).
+    for a in 1..<order.len()
+        var k = a
+
+        while k > 0 && d.encodings[order[k - 1]].pattern.bytes.len > d.encodings[order[k]].pattern.bytes.len
+            val x = order[k]
+
+            order[k] = order[k - 1]
+            order[k - 1] = x
+            k -= 1
+
+    for k in order
+        val e = d.encodings[k]
+        var sure = true
+        var tier = range_tier(d, r.offset, u32(e.pattern.bytes.len / 8))
+
+        for g in e.guards
+            if !guard_sure(g, r.offset, r.sp, spr) then sure = false
+
+            if g is GdIn(n, rg) && n == r.offset
+                tier.lo = if rg.lo > tier.lo then rg.lo else tier.lo
+                tier.hi = if rg.hi < tier.hi then rg.hi else tier.hi
+                tier.scale = if rg.scale > tier.scale then rg.scale else tier.scale
+
+        if sure then out.push(tier)
+
+    out
+
+// The farthest distance any tier of `r` holds.
+reach_of[F, C](t: TargetDesc[F, C], r: AccessRole[F]) -> i64
+    var best: i64 = -1
+
+    for x in access_tiers(t, r)
+        if x.hi > best then best = x.hi
+
+    best
+
+// The shortest reach among the description's frame accesses, or -1 where it has none.
+shortest_reach[F, C](t: TargetDesc[F, C]) -> i64
+    var best: i64 = -1
+
+    for r in t.roles.frame_access
+        val x = reach_of(t, r)
+
+        if best < 0 || x < best then best = x
+
+    best
+
+// The bytes a frame access through `r` saves at its nearest tier over its farthest: what placing its
+// slot near is worth, per access.
+tier_gain[F, C](t: TargetDesc[F, C], r: AccessRole[F]) -> u32
+    val ts = access_tiers(t, r)
+
+    if ts.len() < 2 then return 0
+
+    var near = ts[0].bytes
+    var far = ts[0].bytes
+
+    for x in ts
+        if x.bytes < near then near = x.bytes
+
+        if x.bytes > far then far = x.bytes
+
+    far - near
+
+// Whether the final form of `r` reaches distance `d` in some tier.
+reaches[F, C](t: TargetDesc[F, C], r: AccessRole[F], d: i64) -> bool
+    for x in access_tiers(t, r)
+        if x.holds(d) then return true
+
+    false
+
+// The access role whose twin is `op`'s form, if any.
+access_of[F, C](t: TargetDesc[F, C], op: F) -> Option[AccessRole[F]]
+    for r in t.roles.frame_access
+        if same_form(r.form, op) then return Some(r)
+
+    None
+
+// Whether `op` is a form that returns.
+is_return_of[F, C](t: TargetDesc[F, C], op: F) -> bool = form_among(t.roles.returns, op)
+
+// -- instances --------------------------------------------------------------------------------------------
+
+// The register operands of `d`, in order: what an instance's `regs` lists.
+value_names[C](d: Desc[C]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for o in d.operands
+        if is_value_kind(o.kind) then out.push(o.name)
+
+    out
+
+// `op` with operand `name` holding `v`, or why it cannot.
+private put[F](op: F, name: string, v: OperandValue, who: string) -> Result[F, string] = with_operand(op, name, v) match
+    Some(x) -> Ok(x)
+    None -> Err(s"${who} cannot hold its operand '${name}'")
+
+// The instance of frame role `r` moving or reading by `amount`, its address operands in `addr`.
+frame_inst[F, C](t: TargetDesc[F, C], r: FrameRole[F], amount: i64, addr: PReg = NOREG) -> Result[FrameInst[F], string]
+    val who = s"form '${form_name(r.form)}'"
+    var op = r.form
+
+    if r.imm != "" then op = put(op, r.imm, OvInt(i128(amount)), who)?
+
+    var regs: Buf[PReg] = buf()
+
+    for n in value_names(desc_of(t, r.form))
+        if r.sp.contains(n) then regs.push(preg_or_none(t.frame.stack_pointer))
+        elif r.fp.contains(n) then regs.push(preg_or_none(t.frame.frame_pointer))
+        else regs.push(addr)
+
+    Ok(FrameInst(op, regs))
+
+// The instance of set role `r` moving `regs` (at most its largest list, all of one bank), at `offset`.
+set_inst[F, C](t: TargetDesc[F, C], r: SetRole[F], regs: Buf[PReg], offset: i64) -> Result[FrameInst[F], string]
+    val who = s"form '${form_name(r.form)}'"
+    val d = desc_of(t, r.form)
+    var op = r.form
+    var next: usize = 0
+    var singles: Buf[(string, PReg)] = buf()
+
+    for n in r.regs
+        operand_named(d, n) match
+            Some(o) -> o.kind match
+                OkPRegs(_) ->
+                    var rest: Buf[PReg] = buf()
+
+                    while next < regs.len()
+                        rest.push(regs[next])
+                        next += 1
+
+                    op = put(op, n, OvRegs(rest), who)?
+                OkImm(_) ->
+                    var mask: i128 = 0
+
+                    while next < regs.len()
+                        mask = mask | (i128(1) << i128(regs[next]))
+                        next += 1
+
+                    op = put(op, n, OvInt(mask), who)?
+                OkPReg(_) ->
+                    val x = if next < regs.len() then regs[next] else NOREG
+
+                    next += 1
+                    op = put(op, n, OvInt(i128(x)), who)?
+                OkReg(_) ->
+                    singles.push((n, if next < regs.len() then regs[next] else NOREG))
+                    next += 1
+                _ -> ()
+            None -> ()
+
+    if r.offset != "" then op = put(op, r.offset, OvInt(i128(offset)), who)?
+
+    var vals: Buf[PReg] = buf()
+
+    for n in value_names(d)
+        if r.sp.contains(n)
+            vals.push(preg_or_none(t.frame.stack_pointer))
+        else
+            var x = NOREG
+
+            for (m, reg) in singles
+                if m == n then x = reg
+
+            vals.push(x)
+
+    Ok(FrameInst(op, vals))
+
+// The value of each operand of `d` for instance `x`, in the description's order: a register operand's
+// register, an immediate's or a physical register's number; what a target's printer and encoder read.
+inst_vals[F, C](t: TargetDesc[F, C], x: FrameInst[F]) -> Buf[i64]
+    val d = desc_of(t, x.op)
+    var out: Buf[i64] = buf()
+    var k: usize = 0
+
+    for o in d.operands
+        if is_value_kind(o.kind)
+            out.push(if k < x.regs.len() then i64(x.regs[k]) else -1)
+            k += 1
+        else
+            out.push(operand_value(x.op, o.name) match
+                Some(OvInt(v)) -> i64(v)
+                _ -> 0)
+
+    out
+
+// -- moving the stack pointer (D1356) ----------------------------------------------------------------------
+
+// The immediates role `r` moves the stack pointer by `delta` in: one where it takes the amount, else two,
+// the first the amount with its low bits cleared as far as it must be to be taken, and the rest; `None`
+// where two do not do.
+sp_steps_of[F, C](t: TargetDesc[F, C], r: FrameRole[F], delta: i64) -> Option[Buf[i64]]
+    val d = desc_of(t, r.form)
+    var v = if r.negate then -delta else delta
+
+    if r.wraps
+        val m = i64(1) << i64(t.addr_bits)
+
+        v = ((v % m) + m) % m
+
+    val ok = (x: i64) -> takes_sure(t, d, r.imm, i128(x))
+    var out: Buf[i64] = buf()
+
+    if ok(v)
+        out.push(v)
+        return Some(out)
+
+    val neg = v < 0
+    val m = if neg then -v else v
+
+    for k in 1..<63
+        val c = m & ~((i64(1) << i64(k)) - 1)
+
+        if c == 0 then break
+
+        val first = if neg then -c else c
+        val rest = if neg then -(m - c) else m - c
+
+        if ok(first) && ok(rest)
+            out.push(first)
+            out.push(rest)
+            return Some(out)
+
+    None
+
+// The stack pointer moved by `delta` bytes (down where negative): by the first of the description's moves
+// that does it in at most two steps. Nothing for 0.
+move_sp[F, C](t: TargetDesc[F, C], name: string, delta: i64, out: Buf[FrameInst[F]]) -> Result[(), string]
+    if delta == 0 then return Ok(())
+
+    for r in t.roles.sp_moves
+        sp_steps_of(t, r, delta) match
+            Some(steps) ->
+                for s in steps
+                    out.push(frame_inst(t, r, s)?)
+
+                return Ok(())
+            None -> ()
+
+    Err(s"@${name}: the stack pointer cannot move ${delta} bytes in two steps of any of the description's stack pointer moves")
+
+// -- the prologue and the epilogue (D1357) -----------------------------------------------------------------
+
+// The saved registers grouped as the save set moves them: chunks of its largest list in ascending order,
+// each split where the bank changes, as one instance moves registers of one bank.
+private chunks_of[F, C](t: TargetDesc[F, C], saved: Buf[PReg], max: u32) -> Buf[Buf[Buf[PReg]]]
+    var out: Buf[Buf[Buf[PReg]]] = buf()
+    var k: usize = 0
+    val n = if max == 0 then 1 else usize(max)
+
+    while k < saved.len()
+        var chunk: Buf[Buf[PReg]] = buf()
+        var group: Buf[PReg] = buf()
+        var j = k
+
+        while j < saved.len() && j < k + n
+            if !group.is_empty() && bank_holding(t, group[0]) != bank_holding(t, saved[j])
+                chunk.push(group)
+                group = buf()
+
+            group.push(saved[j])
+            j += 1
+
+        chunk.push(group)
+        out.push(chunk)
+        k = j
+
+    out
+
+// The bytes registers `rs` take.
+private bytes_of[F, C](t: TargetDesc[F, C], rs: Buf[PReg]) -> u32
+    var n: u32 = 0
+
+    for r in rs
+        n += reg_bytes(t, r)
+
+    n
+
+// The bytes the frame record takes: the frame pointer and the link register.
+record_bytes[F, C](t: TargetDesc[F, C]) -> u32 =
+    if t.frame.frame_record then reg_bytes(t, preg_or_none(t.frame.frame_pointer)) + reg_bytes(t, preg_or_none(t.frame.link_register)) else 0
+
+// Whether a function of frame `fr` makes its frame with the link role (`LINK`): one that moves the stack
+// pointer at run time, on a target with no frame record.
+linked[F, C](t: TargetDesc[F, C], fr: Frame) -> bool = fr.dynamic && !t.frame.frame_record && t.roles.link.is_some()
+
+// The bytes of the save area a function of frame `fr` fills: the record, the saved registers, and the
+// frame pointer the link role pushes.
+filled_bytes[F, C](t: TargetDesc[F, C], fr: Frame) -> u32
+    var n = record_bytes(t) + bytes_of(t, fr.saved)
+
+    if linked(t, fr) then n += reg_bytes(t, preg_or_none(t.frame.frame_pointer))
+
+    n
+
+private record_regs[F, C](t: TargetDesc[F, C]) -> Buf[PReg]
+    var out: Buf[PReg] = buf()
+
+    out.push(preg_or_none(t.frame.frame_pointer))
+    out.push(preg_or_none(t.frame.link_register))
+    out
+
+private role_or[F](r: Option[SetRole[F]], name: string, what: string) -> Result[SetRole[F], string] = r match
+    Some(x) -> Ok(x)
+    None -> Err(s"@${name}: its frame saves registers, and the description has no ${what}")
+
+private fr_role[F](r: Option[FrameRole[F]], name: string, why: string, what: string) -> Result[FrameRole[F], string] = r match
+    Some(x) -> Ok(x)
+    None -> Err(s"@${name}: ${why}, and the description has no ${what}")
+
+// The prologue and the epilogue of a function `name` with frame `fr`, from the description's roles.
+//
+// A save set that stores at an offset (A64): the chunk holding the lowest register first, by the save that
+// allocates the save area where there is one (else the stack pointer moves first), then the other chunks
+// at their places, then the record at the top; the frame pointer set to the record; the probe; the
+// locals. The epilogue: the locals back (or the stack pointer from the frame pointer), the record, the
+// other chunks in order, and the first chunk last, the lowest register by the restore that frees the area.
+//
+// A save set that pushes (the 48K, Bitty8): the record first, the chunks from the highest down, so the
+// lowest register is at the lowest address; the frame pointer; the probe; the locals and the save area's
+// padding, or the link role in a function that moves the stack pointer. The epilogue undoes it in reverse,
+// the last pop returning where the description has a restore that does and it holds the link register.
+frame_code[F, C](t: TargetDesc[F, C], fr: Frame, name: string) -> Result[FrameCode[F], string]
+    var pro: Buf[FrameInst[F]] = buf()
+    var epi: Buf[FrameInst[F]] = buf()
+    var returns = false
+
+    if !fr.has_frame then return Ok(FrameCode(pro, epi, false))
+
+    val record = t.frame.frame_record
+    val area = i64(fr.save_area)
+    val rec = i64(record_bytes(t))
+    val link = linked(t, fr)
+    val saves_any = record || fr.saved.len() > 0
+
+    if link && fr.saved.contains(preg_or_none(t.frame.frame_pointer))
+        return Err(s"@${name}: it needs register ${preg_or_none(t.frame.frame_pointer)} as its frame pointer, and a value of it holds that register")
+
+    var ss: Option[SetRole[F]] = None
+    var rs: Option[SetRole[F]] = None
+
+    if saves_any
+        ss = Some(role_or(t.roles.save_set, name, "save set")?)
+        rs = Some(role_or(t.roles.restore_set, name, "restore set")?)
+
+    val pushes = ss.is_some() && ss.unwrap().moves == SmPush
+    val chunks = if ss is Some(s) then chunks_of(t, fr.saved, s.max) else buf()
+    val pad = area - i64(filled_bytes(t, fr))
+    val locals = i64(fr.locals) + (if pushes then pad else 0)
+
+    if pushes
+        val s = ss.unwrap()
+
+        if record then pro.push(set_inst(t, s, record_regs(t), 0)?)
+
+        for k in 0..<chunks.len()
+            val c = chunks[chunks.len() - 1 - k]
+
+            for j in 0..<c.len()
+                pro.push(set_inst(t, s, c[c.len() - 1 - j], 0)?)
+    elif saves_any
+        val s = ss.unwrap()
+        var pos: i64 = 0
+
+        for k in 0..<chunks.len()
+            for g in chunks[k]
+                if k == 0 && pos == 0
+                    t.roles.save_set_first match
+                        Some(f) -> pro.push(set_inst(t, f, g, -area)?)
+                        None ->
+                            move_sp(t, name, -area, pro)?
+                            pro.push(set_inst(t, s, g, 0)?)
+                else
+                    pro.push(set_inst(t, s, g, pos)?)
+
+                pos += i64(bytes_of(t, g))
+
+        if record
+            if chunks.is_empty()
+                t.roles.save_set_first match
+                    Some(f) -> pro.push(set_inst(t, f, record_regs(t), -area)?)
+                    None ->
+                        move_sp(t, name, -area, pro)?
+                        pro.push(set_inst(t, s, record_regs(t), area - rec)?)
+            else
+                pro.push(set_inst(t, s, record_regs(t), area - rec)?)
+
+    // The record's distance from the stack pointer once the registers are saved: where the frame pointer
+    // points.
+    val fp_at = if pushes then i64(bytes_of(t, fr.saved)) else area - rec
+
+    if record
+        val f = fr_role(t.roles.set_fp, name, "every frame carries a record", "frame pointer set")?
+
+        pro.push(frame_inst(t, f, fp_at)?)
+
+    if t.frame.probe_above > 0 && fr.size() > t.frame.probe_above
+        t.roles.probe match
+            Some(p) -> pro.push(frame_inst(t, p, locals)?)
+            None -> ()
+
+    if link
+        pro.push(frame_inst(t, t.roles.link.unwrap(), -locals)?)
+    else
+        move_sp(t, name, -locals, pro)?
+
+    // The epilogue.
+    if fr.dynamic
+        if link
+            val u = fr_role(t.roles.unlink, name, "it moves the stack pointer at run time", "unlink role")?
+
+            epi.push(frame_inst(t, u, 0)?)
+        else
+            val f = fr_role(t.roles.sp_from_fp, name, "it moves the stack pointer at run time", "stack pointer set from the frame pointer")?
+
+            epi.push(frame_inst(t, f, fp_at)?)
+    else
+        move_sp(t, name, locals, epi)?
+
+    if pushes
+        val r = rs.unwrap()
+        val lr = preg_or_none(t.frame.link_register)
+        var last: Buf[PReg] = buf()
+        var any = false
+
+        for c in chunks
+            for g in c
+                if any then epi.push(set_inst(t, r, last, 0)?)
+
+                last = g
+                any = true
+
+        if record
+            if any then epi.push(set_inst(t, r, last, 0)?)
+
+            last = record_regs(t)
+            any = true
+
+        if any
+            val back = t.roles.restore_set_and_return
+
+            if back is Some(b) && lr != NOREG && last.contains(lr)
+                var swapped: Buf[PReg] = buf()
+
+                if b.ret < lr then swapped.push(b.ret)
+
+                for x in last
+                    if x != lr then swapped.push(x)
+
+                if b.ret > lr then swapped.push(b.ret)
+
+                epi.push(set_inst(t, b, swapped, 0)?)
+                returns = true
+            else
+                epi.push(set_inst(t, r, last, 0)?)
+    elif saves_any
+        val r = rs.unwrap()
+        var at: Buf[i64] = buf()
+        var pos: i64 = 0
+
+        for c in chunks
+            for g in c
+                at.push(pos)
+                pos += i64(bytes_of(t, g))
+
+        if record
+            if chunks.is_empty()
+                t.roles.restore_set_last match
+                    Some(f) -> epi.push(set_inst(t, f, record_regs(t), area)?)
+                    None ->
+                        epi.push(set_inst(t, r, record_regs(t), area - rec)?)
+                        move_sp(t, name, area, epi)?
+            else
+                epi.push(set_inst(t, r, record_regs(t), area - rec)?)
+
+        // The chunks after the first, in order; then the first, its parts in reverse.
+        val first_n: usize = if chunks.len() > 0 then chunks[0].len() else 0
+        var place = first_n
+
+        for k in 1..<chunks.len()
+            for g in chunks[k]
+                epi.push(set_inst(t, r, g, at[place])?)
+                place += 1
+
+        for j in 0..<first_n
+            val g = chunks[0][first_n - 1 - j]
+
+            if j + 1 == first_n
+                t.roles.restore_set_last match
+                    Some(f) -> epi.push(set_inst(t, f, g, area)?)
+                    None ->
+                        epi.push(set_inst(t, r, g, 0)?)
+                        move_sp(t, name, area, epi)?
+            else
+                epi.push(set_inst(t, r, g, at[first_n - 1 - j])?)
+
+    Ok(FrameCode(pro, epi, returns))
+end frame_code

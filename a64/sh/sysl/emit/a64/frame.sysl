@@ -1,118 +1,21 @@
 module sh.sysl.emit.a64
 
 import sysl.buf.{Buf, buf}
-import sh.sysl.emit.ir.{BlockId, InstId, ValueId, LocId, NOWHERE}
-import sh.sysl.emit.backend.{Frame, NOREG, makeValue, makeEffect, takeBlock, keep}
+import sh.sysl.emit.ir.{BlockId, InstId, ValueId, LocId}
+import sh.sysl.emit.backend.{Frame, NOREG, makeValue, takeBlock, keep}
 
-// AArch64's frame pass (`docs/aarch64.md § The frame`, D164): the prologue and epilogue the `frame` hook
-// writes, and the rewrite that gives every frame address a distance from `sp`. The layout is the shared
-// pass's (`backend/frame.sysl`); this is what the layout becomes in instructions.
-//
-//     stp  x19, x20, [sp, #-48]!     the lowest pair of callee-saved registers, and the stack pointer moves
-//     stp  x21, x22, [sp, #16]       the other pairs, each at its place in the save area
-//     stp  x29, x30, [sp, #32]       the frame record, at the top of the area
-//     add  x29, sp, #32              the frame pointer, at the record
-//     sub  sp, sp, #locals           the slots and the outgoing arguments
-//
-// and the epilogue undoes it. With no callee-saved register the first line is the frame record's,
-// `stp x29, x30, [sp, #-16]!`. The callee-saved `d8`–`d15` follow the general registers in the area,
-// paired the same way (`stp d8, d9, [sp, #16]`); a pair is of one register file, so an odd general
-// register and the first `d` register beside it are a `str` each.
+// AArch64's frame hook (`docs/aarch64.md § The frame`, D164, D1358): the rewrite that gives every frame
+// address a distance from `sp`. The layout, the prologue and the epilogues are the shared pass's
+// (`backend/frame.sysl`, `backend/frame_code.sysl`), written from the roles `a64_roles` fills: the `stp`
+// pairs, the frame pointer set, the probe and the moves of `sp`. What stays here is what the description
+// does not say: A64's forms are not encoded in it, so whether a load or store encodes an offset is
+// `is_mem_offset`, and an offset that does not is reached through `x16`, the frame's scratch register.
 
 // A frame is probed (`___chkstk_darwin`) when it takes more than a page.
 val PROBE_ABOVE: u32 = 4096
 
 // What two `sub sp` immediates reach: a 12-bit one, and a 12-bit one shifted by 12.
 val FRAME_LIMIT: u32 = 16777216
-
-// `sub sp, sp, #bytes`, or `add`, as the shifted and the plain halves an immediate holds.
-private sp_steps(sub: bool, bytes: u32, out: Buf[MOp])
-    val lo = bytes & 0xfff
-    val hi = bytes - lo
-
-    if hi != 0 then out.push(if sub then MSubSp(hi) else MAddSp(hi))
-
-    if lo != 0 then out.push(if sub then MSubSp(lo) else MAddSp(lo))
-
-// The second register of the pair `saved[k]` starts, or `NOREG` when `saved[k]` is the last one or its
-// neighbour is in the other register file: `stp` and `ldp` move two registers of one file, so where the
-// general registers end on an odd count the last of them and the first `d` register are each alone.
-private partner(fr: Frame, k: usize) -> PReg
-    if k + 1 >= fr.saved.len() then return NOREG
-
-    if is_vreg(fr.saved[k]) == is_vreg(fr.saved[k + 1]) then fr.saved[k + 1] else NOREG
-
-// Whether `saved[k]` and `saved[k + 1]` share a 16-byte place of the save area and no instruction.
-private split_pair(fr: Frame, k: usize) -> bool = k + 1 < fr.saved.len() && partner(fr, k) == NOREG
-
-// The save or the restore of register `a` (and `b`) at `off`.
-private save_op(store: bool, a: PReg, b: PReg, off: i64, wb: Wb) -> MOp = if store then MSaveRegs(a, b, off, wb) else MLoadRegs(a, b, off, wb)
-
-// The save area's other pairs, from the second pair on, as `st` stores them or `ld` loads them.
-private pairs_from(fr: Frame, store: bool, out: Buf[MOp])
-    val n = fr.saved.len()
-    var k = 2
-
-    while k < n
-        out.push(save_op(store, fr.saved[k], partner(fr, k), i64(8 * k), WbNone))
-
-        if split_pair(fr, k) then out.push(save_op(store, fr.saved[k + 1], NOREG, i64(8 * k + 8), WbNone))
-
-        k += 2
-
-// The operations at the top of the entry; none for a function with no frame.
-prologue_ops(fr: Frame) -> Buf[MOp]
-    var out: Buf[MOp] = buf()
-
-    if !fr.has_frame then return out
-
-    val s = i64(fr.save_area)
-    val fp = A64T.frame_pointer()
-    val lr = A64T.link_register()
-    val n = fr.saved.len()
-
-    if n > 0
-        out.push(MSaveRegs(fr.saved[0], partner(fr, 0), -s, WbPre))
-
-        if split_pair(fr, 0) then out.push(MSaveRegs(fr.saved[1], NOREG, 8, WbNone))
-
-        pairs_from(fr, true, out)
-        out.push(MSaveRegs(fp, lr, s - 16, WbNone))
-    else
-        out.push(MSaveRegs(fp, lr, -s, WbPre))
-
-    out.push(MSetFp(u32(s - 16)))
-
-    if fr.size() > PROBE_ABOVE then out.push(MProbe(fr.locals))
-
-    sp_steps(true, fr.locals, out)
-    out
-
-// The operations before each return.
-epilogue_ops(fr: Frame) -> Buf[MOp]
-    var out: Buf[MOp] = buf()
-
-    if !fr.has_frame then return out
-
-    val s = i64(fr.save_area)
-    val fp = A64T.frame_pointer()
-    val lr = A64T.link_register()
-    val n = fr.saved.len()
-
-    // Where `alloca`s left `sp` is known only at run time; `x29` is a fixed distance above the save area.
-    if fr.dynamic then out.push(MSpFromFp(u32(s - 16))) else sp_steps(false, fr.locals, out)
-
-    if n > 0
-        out.push(MLoadRegs(fp, lr, s - 16, WbNone))
-        pairs_from(fr, false, out)
-
-        if split_pair(fr, 0) then out.push(MLoadRegs(fr.saved[1], NOREG, 8, WbNone))
-
-        out.push(MLoadRegs(fr.saved[0], partner(fr, 0), s, WbPost))
-    else
-        out.push(MLoadRegs(fp, lr, s, WbPost))
-
-    out
 
 private setOp(f: &MFunc, i: InstId, op: MOp)
     var n = f.insts[i.ix()]
@@ -242,8 +145,9 @@ private lower_addr(f: &MFunc, reg: Buf[u8], b: BlockId, i: InstId, fr: Frame, o:
     setOp(f, i, MAluI(if neg then AlSub else AlAdd, SzX, lo))
     ""
 
-// The `frame` hook: writes the prologue at the top of the entry, an epilogue before each `ret`, and gives
-// every `$slot`, `$in` and `$out` address its distance from `sp`.
+// The `frame` hook: gives every `$slot`, `$in` and `$out` address its distance from `sp`, and each
+// `alloca` the outgoing area it keeps clear. A frame two `sub sp` instructions cannot make is refused here,
+// before the shared pass writes the prologue.
 lower_frame(f: &MFunc, reg: Buf[u8], fr: Frame) -> string
     if fr.size() >= FRAME_LIMIT
         return s"@${f.name}: the frame is ${fr.size()} bytes, more than the ${FRAME_LIMIT - 1} two `sub sp` instructions reach"
@@ -252,18 +156,11 @@ lower_frame(f: &MFunc, reg: Buf[u8], fr: Frame) -> string
         val bid = BlockId(u32(bi))
         val old = takeBlock(f, bid)
 
-        if bid == f.entry()
-            for op in prologue_ops(fr)
-                makeEffect(f, bid, op, buf(), NOWHERE)
-
         for i in old
             val n = f.inst_at(i)
             var e = ""
 
             n.op match
-                MRet(_) ->
-                    for op in epilogue_ops(fr)
-                        makeEffect(f, bid, op, buf(), n.loc)
                 MLdr(_, _, AmFrame(o, off)) -> e = lower_mem(f, reg, bid, i, fr, o, off)
                 MStr(_, AmFrame(o, off)) -> e = lower_mem(f, reg, bid, i, fr, o, off)
                 MFrameAddr(o, off) -> e = lower_addr(f, reg, bid, i, fr, o, off)
