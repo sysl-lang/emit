@@ -145,6 +145,21 @@ decision tree built from every form's mask and value, the same algorithm as LLVM
 `FixedLenDecoderEmitter`, but folded from the same data rather than generated into C++. The
 disassembler is the decoder followed by the printer.
 
+**Decided (Claude, 2026-12-16, D1050–D1053):** an encoding (`backend/desc.sysl`) is a pattern of 1 to 8
+whole bytes, its binds, and its guards. A form holds a list of encodings, and `d.encoded(pattern, binds,
+guards)` adds one. A field holds a **part** of an operand: `bind_part(letter, name, lo, scale, invert,
+bias)` puts the bits from `lo` up of `(v − bias) / scale` into the field, complemented when `invert` is
+set, and a plain `bind` is the part from bit 0. These four numbers replace the transform list above:
+`split` is two parts, `scaled(k)` is a scale, `neg` is a complement, and a field holding `width − 1` is a
+bias. A guard is `same(a, b)`, `equals(x, v)`, `differs(x, v)` or `within(x, lo, hi, scale)`.
+`encode_form` (`backend/codec.sysl`) writes the shortest encoding whose guards all hold, taking the
+first in the description among encodings of one length, and `encode_with(k)` writes encoding k (an
+assembler's `.W`). `decode_form(t, bits, width)` is the reference decoder: a linear scan for the first
+encoding of that length whose fixed bits match, which then reads every operand back. The decision tree
+above is derived later and checked against it. Short and long encodings of one form replace
+`relaxes_to` where the choice depends only on the operands (D1000). `relaxes_to` stays for branch
+reach.
+
 ### Assembly syntax
 
 The syntax is a **template**: literal text plus `{operand}` holes, each printed by its operand kind's
@@ -164,6 +179,10 @@ for every form; the assembler's spelling is a dialect over the same holes, with 
 An alias is `d.alias([holds("lsb", 0), holds("width", 8)], "sxtb.x {n}")`: equality conditions on the
 form's numbers, tried in order, the first that holds written; it may leave out what its conditions fix.
 Every alias today is preferred; a non-preferred one arrives with the parser.
+
+**Decided (Claude, 2026-12-16, D1058):** the shared formats are `hex`, `HEX` (`0x` and uppercase digits)
+and `+`. A target may name formats its own printer adds in `TargetDesc.formats`, such as the 48K's
+`regs`, a MOVEM mask written as `{r1, r9-r13, pc}`. The checks accept either kind and refuse any other.
 
 ### Semantics
 
@@ -188,7 +207,7 @@ floating-point arithmetic.
 | operand count, classes, flag use | operands, effects | derived (D897): `a64/describe.sysl` |
 | MIR verifier | operands | `level.sysl` |
 | MIR interpreter step | semantics | derived (D935): `a64/semantics.sysl`, run by `backend/sem.sysl`'s `eval_sem`; the machine model (calls, the frame) stays `run.sysl`'s |
-| encoder, decoder, disassembler | encoding, syntax | the encoder: `encode.sysl`, through the shared bit patterns (D171); no decoder yet |
+| encoder, decoder, disassembler | encoding, syntax | A64's encoder: `encode.sysl`, through the shared bit patterns (D171). The 48K's encoder and decoder are derived (D1050–D1053): `encode_form` and `decode_form` over its description, held to `k48as` by a table (D1062) |
 | assembly parser | syntax, aliases | not yet written |
 | simulator of encoded bytes | decoder + semantics | none |
 | size of an instruction | encoding | none |
@@ -206,9 +225,10 @@ them comes a small set of machine primitives (D152):
 | primitive | meaning |
 |---|---|
 | `r(op)`, `set(op, e)` | read or write a register operand at its class's width. The class states what a write does to the rest of the register (A64 `w`: zero to 64 bits; x86 8-bit: keep the rest; a register pair: both halves). |
-| `state(name, w)`, `set_state(name, e)` | named machine state of a declared width: A64's `nzcv` (4 bits), `fpcr` and `fpsr` (64). A carry or a zero flag is a 1-bit state. A target's states are declared once in its description (D932). |
+| `state(name, w)`, `set_state(name, e)` | named machine state of a declared width: A64's `nzcv` (4 bits), `fpcr` and `fpsr` (64). A target's states are declared once in its description (D932). A state may have one-bit units, listed from bit 0 (`state_desc("nzcv", 4, ["c", "v", "z", "n"])`), and `nzcv.z` names one of them; effects and semantics must agree unit by unit (D991, D1057). |
 | `load(w, addr)`, `store(w, addr, e)` | memory, in the layout's endianness |
-| `pc`, `branch(target)`, `branch_if(c, target)` | control flow |
+| `pc(w)`, `next(w)` | the instruction's own address and the address after it, `TargetDesc.addr_bits` wide; on a host with no addresses (MIR before layout), reading either faults with "the instruction has no address" (D1056) |
+| `branch(target)`, `branch_if(c, target)`, `jump(addr)` | control flow: to a successor, or to a computed address (D1056) |
 | `trap(kind)` | `brk`, `udf`, or an x86 `#DE` on division |
 | `call(target)`, `ret` | handed to the shared machine model, which applies the CC (D124, D128) |
 | `unspec(w)` | a result the architecture leaves unspecified: any value, chosen nondeterministically |
@@ -301,6 +321,28 @@ placing; an effect with no state or stated twice. A form may have no pattern yet
 `encode.sysl` until step 6): it is left out of the encoding and overlap checks, and a binding with no
 pattern, or a pattern binding a kind with no encoding, is refused.
 
+**Decided (Claude, 2026-12-16, D1050–D1058):** with several encodings to a form, each encoding's defects
+start with "encoding k: ". The check also refuses:
+- a pattern that is not 1 to 8 whole bytes;
+- an operand's parts that do not hold its bits from 0 up, each once, or that differ in scale,
+  complement or bias;
+- a scale that is not a power of two;
+- a field too small for the operand's range, or for the narrower range a guard gives;
+- a form whose every encoding is guarded;
+- each defective guard (one naming no operand, comparing an operand with itself or a register with an
+  immediate, ranging a register, ranging one operand twice, ranging outside the operand's own range, or
+  fixing a value the operand cannot hold);
+- an effect naming a state or unit the target does not declare;
+- a state declared twice, unnamed, holding a `.`, of 0 or more than 128 bits, or with units that are
+  not one per bit, named once each;
+- an address width outside 1 to 64;
+- a zero register that is not reserved.
+
+Encodings of different forms overlap when they have the same length and a word matches both ("both
+match"), or when the shorter one matches the low bits of the longer ("both begin"). A register field
+whose class excludes the other's fixed value does not overlap it. A form's own encodings may share
+words.
+
 ## Register file
 
 The register file is described in **register units**, the leaves that can alias: A64's `x3`/`w3`
@@ -317,6 +359,11 @@ file. They come from the CC and the platform, because they are facts about the p
 bank carries the platform's allocatable, reserved and callee-saved sets beside the ISA's facts, and a
 class is a bank and a list of register numbers, each the value its encoding field holds. Units and
 sub-registers come with the first class pair whose aliasing the numbers do not show.
+
+**Decided (Claude, 2026-12-16, D1055, D1054):** a bank may name a **zero register** (`with_zero(r)`),
+which reads as 0 and ignores writes, as the 48K's r0 and A64's `xzr` do. It must be reserved. The
+target states its address width in `TargetDesc.addr_bits` (1 to 64, default 64), and every address its
+semantics forms is checked against it.
 
 ## Calling conventions
 
