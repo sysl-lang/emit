@@ -11807,3 +11807,128 @@ more than the comparison showed.
 too), a NaN decided, a poison comparison — not the `freeze` operations alone.
 **Why:** "a run with none is deterministic" is the property callers use the count for, and a decided NaN
 or a poison comparison breaks it just as a freeze does.
+
+## D1470. A fused location is an arena entry naming a sorted, deduplicated, flat, unbounded set of places
+*2026-12-17 · `ir.md` § Source locations · `ir/…/func.sysl` (`Loc.first`, `Loc.members`, `Func.fused`, `fuse`, `fuse_all`, `places`, `place_before`) · Decided (Claude, 2026-12-17, D1470)*
+
+**Question:** how a fused location (D22, the user's decision) is stored.
+**Decision:** a `Loc` entry of the function's arena with a range (`first`, `members`) into a per-function
+pool `Func.fused` of `LocId`s. Members are places — single, not `nowhere`, not fused — at least two,
+each place once, sorted by (file, line, column, scope). Fusing flattens and is unbounded; a fusion
+whose set equals one operand's returns that operand, so repeated merging into one class does not grow
+the arena.
+**Alternatives:** MLIR's `FusedLoc` (an interned attribute with optional metadata, nestable); a bounded
+set that drops members past N; a separate `LocId` space for sets; a fused location as a tree of pairs.
+**Why:** an arena entry keeps every `LocId` reader unchanged (one 32-bit field per operation), a flat
+sorted set makes equality and the survival check a merge of sorted lists, and nesting carries no
+information a debugger uses. A bound would make the survival check unsound — the dropped member would be
+lost by design. Over the bench at `-O2` the pool stays small (the e-graph's classes rarely merge more
+than a few operations), so no bound is needed to keep it so.
+
+## D1471. MIR carries the IR function's locations, fused pool and inlined scopes whole
+*2026-12-17 · `mir.md` § Selection · `a64/…/select.sysl` (`select_counted`), `a64/…/print.sysl` (`at`) · Decided (Claude, 2026-12-17, D1471)*
+
+**Decision:** selection copies the locations, the fused pool and the scopes, so a MIR location is the
+IR's `LocId` and prints in the same form (`#{2:5, 7:3 in 1}`); the scope was dropped before.
+**Alternatives:** flatten each fused location to its first place at selection (MIR stays simple, the
+debugger sees one line).
+**Why:** the object writer, which will read MIR, needs the whole set for line tables and profiles; and
+the survival check after selection, allocation and the frame pass needs the scopes to compare places.
+
+## D1472. Printing sorts a fused location's members by the file's name
+*2026-12-17 · `ir.md` § Source locations · `ir/…/print.sysl` (`loc_text`, `place_text`) · Decided (Claude, 2026-12-17, D1472)*
+
+**Decision:** in memory members sort by file index; the printer sorts by file name, then line, column
+and scope, the function's own file printing unnamed. The parser takes members in any order and refuses
+`#{}` and a set inside a set.
+**Alternatives:** print in pool order (index order).
+**Why:** a module read back may number its files differently; text sorted by name round-trips exactly.
+
+## D1473. The verifier checks every fused location of a function
+*2026-12-17 · `ir.md` § Source locations · `ir/…/check.sysl` (`fused_locations`) · Decided (Claude, 2026-12-17, D1473)*
+
+**Decision:** each fused entry, used or not: two members or more, in the pool, none `nowhere`, none
+missing or fused, each sorting after the one before. Scope checks read every member; an error at a
+fused location names its first place.
+**Why:** a malformed set would let the survival check pass a lost place, or print text that does not
+parse back; the checks are cheap and the messages name the exact member.
+
+## D1474. A pass tells deletion from loss by declaring it, in a per-pass ledger
+*2026-12-17 · `ir.md` § Source locations · `ir/…/func.sysl` (`Func.dropped`, `drop_loc`), `ir/…/survival.sysl` (`drop_block_locs`, `drop_inst_locs`) · Decided (Claude, 2026-12-17, D1474)*
+
+**Question:** D22's check "every location before a pass appears after it, alone or fused, unless the
+operation was deleted as dead" — how is "deleted" known?
+**Decision:** the pass says so where it deletes: `drop_loc(l)` adds `l`'s places to the function's
+`dropped` list, which starts empty for each pass's output (it is not inherited by a function written
+again). A place gone and not declared is lost.
+**Alternatives:** infer deadness by re-running liveness on the before-function (an operation whose
+results were unused, or a block unreachable) — it cannot see a constant fold or an operand rewrite,
+which delete live code; a tombstone operation left in the body — every pass would have to skip it;
+accepting any loss in a pass marked "may delete" — it hides exactly the bugs the check is for.
+**Why:** only the pass knows why the code went; declaring it at that point costs one call, and a
+declaration that is wrong is visible in review, where an inference that is wrong is not.
+
+## D1475. The survival check runs after every rewrite on validation's switch
+*2026-12-17 · `ir.md` § Source locations · `ir/…/survival.sysl`, `opt/…/validate.sysl` (`validated_write`), `backend/…/pipeline.sysl` (`pipeline_compile`, `pipeline_final`) · Decided (Claude, 2026-12-17, D1475)*
+
+**Decision:** the places an operation in a listed block, or an inlined scope's call, holds before the
+pass are compared with those after; a place neither held nor declared deleted refuses the pass:
+``@f: pass `p` lost the source location #12:7: no operation holds it after the pass, and the pass
+deleted none there`` (all of them, in order, when several). It runs where D1380's validation runs —
+every pass-manager and module-phase rewrite — and in the backend after legalisation, flattening,
+selection, allocation and the frame pass, when the checkers verify and validate.
+**Alternatives:** a separate switch; an always-on check.
+**Why:** one switch means the suites, the bench's compiles and the fuzzer run it with no new plumbing,
+and a plain compile pays nothing (the A64 bytes and compile time of a plain `cmit` are unchanged).
+
+## D1476. An e-graph class's location fuses every operation that became one of its nodes
+*2026-12-17 · `ir.md` § Source locations · `opt/…/graph.sysl` (`merge_loc`, `written_locs`, `skeleton_loc`, `drop_unwritten`), `opt/…/select.sysl` (`mach_emit`) · Decided (Claude, 2026-12-17, D1476)*
+
+**Decision:** a hash-cons hit, a redundant pinned operation or load, an unfrozen value fuse the new
+operation's location into the node's; at elaboration each class's location (its nodes' and its unions'
+fused) goes to the operation written for its extracted node. A class whose value nothing writes is
+declared deleted; a skeleton operation reading a leaf carries the leaf's places.
+**Alternatives:** the first location wins (before); the extracted node's own location only.
+**Why:** the extracted node is often not the one the source wrote (a `mul` chosen as `shl`); the
+class is what the source wrote, so its places are the honest ones.
+
+## D1477. Inlined-at is the inlined scope's call place, not a chain in every location
+*2026-12-17 · `ir.md` § Source locations · `opt/…/inline.sysl` · Decided (Claude, 2026-12-17, D1477)*
+
+**Decision:** keep D877's scopes: an inlined body's places name a scope, whose `#` is the call's place;
+the survival check counts a scope's call as held. A callee's fused location is fused again in the new
+scope.
+**Alternatives:** MLIR's `CallSiteLoc(callee, caller)` per location.
+**Why:** one entry per inlined call instead of one per location, and nested inlining is a chain of
+scopes already.
+
+## D1478. Legalisation and the structured passes keep each place or declare it deleted
+*2026-12-17 · `ir.md` § Source locations · `legal/…/legalise.sysl` (`region`), `opt/…/promote.sysl`, `opt/…/rotate.sysl` (`exit_loc`), `opt/…/module.sysl` · Decided (Claude, 2026-12-17, D1478)*
+
+**Decision:** every operation of an expansion carries the expanded operation's location (it already
+did); an unreached block and an operation rewritten to no operation are declared deleted. Promotion
+declares the replaced accesses and the code after a block's end; rotation's guard `yield` and latch
+`break`, which leave in place of the top test's `break`, fuse its place with their own; the module
+phase's fold declares folded operations and unreached blocks.
+**Why:** each of these was a loss the check found on the suites or the bench; each is a deletion or a
+move the pass knows it makes.
+
+## D1479. Selection fuses what an instruction covers; trap blocks are shared by source position
+*2026-12-17 · `mir.md` § Selection, `ir.md` § Source locations · `a64/…/select.sysl` (`fold`, `cover`, `trap_block`, `trap_place`, `select_or_drop`), `a64/…/calls.sysl` · Decided (Claude, 2026-12-17, D1479)*
+
+**Decision:** an instruction holds its IR operation's location fused with each folded or covered
+operation's. A trap block is keyed by the file, line and column of the first place of the check's own
+IR location (no scope), as the single location was before, and its `brk` holds every sharing check's
+location fused. An operation selected as no instruction and a block never reached are declared
+deleted.
+**Alternatives:** key trap blocks by the whole (fused) location — more trap blocks, different bytes.
+**Why:** the A64 code is byte-for-byte what it was, and the `brk` still names every check that reaches
+it.
+
+## D1480. A promoted access that writes nothing is declared deleted
+*2026-12-17 · `ir.md` § Source locations · `opt/…/promote.sysl` (`inst`, `write`) · Decided (Claude, 2026-12-17, D1480)*
+
+**Decision:** promotion rewrites a load or store of a promoted slot to a value; when an operation's
+rewrite adds no operation, its location is declared deleted.
+**Why:** the value it became has no operation to hold a place; the alternative, fusing into the next
+user, puts a load's line on an unrelated operation.
