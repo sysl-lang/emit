@@ -10258,7 +10258,9 @@ trap, which the interpreter and the tests compare.
 product at 2n bits, by the instruction or routine `choose(mul, 2n)` gives, judged against its own
 extension from n bits; with neither there it is refused (`a product of 16 bits that overflows is judged
 at 32 bits, and narrow has no instruction or routine for mul on i32`). A `poison` product is computed
-as `wrap`, a refinement.
+as `wrap`, a refinement. What the second step writes is not legalised again, so every shift it needs
+(the extension a product is judged against, a sign limb for a routine's operand) is the row's shift by
+a constant, by its steps on Bitty8.
 **Alternatives:** *Expand the overflow check by limbs at n bits*: correct, but a second schoolbook
 multiply for every checked product on a machine that has a routine one width up.
 **Why:** the full product is the definition of overflow, and every machine in view has a way at twice
