@@ -9833,3 +9833,70 @@ name.
 member, though both projects' archivers list it.
 **Why:** this is the index both projects' archivers write, so EMIT's archives are their bytes (the
 oracle tests' round trips).
+
+## D1170. A target hands the stage pipeline its stages through `Stages: Target`
+*2026-12-17 · `foundation.md` § 3 (C8), § 5 item 7; applies D129, D973 · Decided (Claude, 2026-12-17, D1170)*
+
+**Question:** D973 moves the stage sequence (input, optimise, legalise, flatten, select, allocate,
+frame) and each stage's checkers into `backend/`, generic over `T: Target`. The sequence needs five
+things only the target knows: its legal table, the selector from flat IR to its level, the verifier of
+that level, the cost of an address the optimiser is told of, and the rules final code owes beyond the
+shared checkers (the frame's offsets and saves, for A64). A64 also refuses an integer wider than 64
+bits at a `cc c` boundary before legalisation. How does the target hand these over?
+**Decision:** a second trait, `Stages: Target`, in `backend/pipeline.sysl`: `legal_table`,
+`address_costs`, `select_all`, `verify_func`, `final_check`, and `boundary_check` with a default that
+accepts everything. The pipeline is `pipeline_compile[T: Stages]` and `pipeline_final[T: Stages]`,
+and `Checks[T: Stages]` carries the hook, whose module type is `MModule[T::L]`. A64's `compile_with`,
+`final_with`, `checked`, `unchecked`, `stage_errors` and `Checks` remain as one-line instances over
+`A64T`, so no caller outside `a64/` changes except in where it imports `Stage` and its variants from.
+**Alternatives:** *Add the members to `Target`*: every impl, test targets included, would gain six
+members it never uses, and `Target` is the trait the description work (C16) is shrinking, not
+growing. *A struct of closures handed to the pipeline*: it dispatches through a table, which D129
+rules out for a pass that can be specialised, and a target would build one per call. *A runtime
+`Backend` object*: that is the seam for the driver (D186); the passes inside it are monomorphised.
+**Why:** a supertrait keeps `Target` as the register file and ABI facts the allocator and the frame
+pass read, and puts the stage hooks beside the pipeline that calls them. A pass over `T: Stages` is
+specialised per target, as the allocator is. A second target implements six members and calls the
+same code; the test of it is `backend/tests_pipeline.sysl`, which drives the pipeline over a target
+with its own level, legal table and selector, none of them AArch64's.
+
+## D1171. The module containers are generic over the level; A64 keeps its names as aliases
+*2026-12-17 · `foundation.md` § 3 (C8); applies D129 · Decided (Claude, 2026-12-17, D1171)*
+
+**Question:** the pipeline passes a module's functions from stage to stage: `MirModule` (selected),
+`AllocModule` (with registers), `FinalModule` (with frames). They were A64 structs holding `&MFunc`.
+**Decision:** they are `MModule[L: Level]`, `AllocatedModule[L: Level]` and `FramedModule[L: Level]`
+in `backend/`, and A64 declares `type MirModule = MModule[A64]`, `type AllocModule =
+AllocatedModule[A64]`, `type FinalModule = FramedModule[A64]`. The allocation of a module's
+functions (`allocate_funcs`) and the framing of them (`frame_funcs`, with the callee-saved registers a
+function holds, from `keeps_across_calls`, over every bank of the target) are generic too; A64's
+`allocate_module`, `finalize_module` and `callee_keeps` are one-line instances.
+**Alternatives:** *Keep the structs in `a64/` and convert at the boundary*: a copy of every function
+list per stage. *Rename every use in `a64/`*: churn across the member's printer, interpreter and tests that changes
+nothing.
+**Why:** an alias is another name for the same type, and a constructor called through it builds the
+same struct (probed), so A64's tests, printer and interpreter read as before. `keeps_across_calls`
+asks the target's banks instead of naming `BANK_G` and `BANK_F`; the two agree for A64.
+
+## D1172. `aarch64_table()` is A64's; `legal/` keeps the type, and a test holds the layering
+*2026-12-17 · `foundation.md` § 3 (C14), § 5 item 7; applies D129, D973 · Decided (Claude, 2026-12-17, D1172)*
+
+**Question:** `legal/table.sysl` held AArch64's table, and about thirty `legal/` tests used it.
+`legal` cannot depend on `a64`, which depends on it. What do those tests run on, and what stops a
+shared member naming a target again?
+**Decision:** `aarch64_table()` is in `a64/table.sysl`, with the tests of its values
+(`a64/tests_table.sysl`). `legal/`'s tests run on `wide64_table()` in `legal/tests_support.sysl`: the
+same data, named `wide64`, shaped like a 64-bit machine's table and belonging to none. The layering
+is a test, `driver/tests_layering.sysl`: no manifest of `ir`, `interp`, `opt`, `legal`, `backend` or
+`obj` declares `a64`, `k48` or `b8` as a dependency, and no source file of them names a module
+`sh.sysl.emit.<target>`. The scan is textual and skips comment lines, and its own checks run on
+strings both ways (a hit, and the near misses `a64x` and a comment). Comments in shared members that
+say "on AArch64" as an example are reworded in `legal/`; the ones in `opt/`, `ir/` and `interp/` are
+other jobs' files and are left. `backend.sysl`'s `Aarch64` is a variant of the architecture a
+`Backend` reports (D129 (4)): data a driver reads, not an import, and the test does not forbid it.
+**Alternatives:** *Move the `legal/` tests into `a64/`*: they test the legalisation pass, which is
+`legal`'s, and A64's table is only one instance of it. *Make the table a test-only dependency from
+`legal` on `a64`*: a cycle. *Scan comments too*: the examples they give are true documentation, and a
+rule that rewrites them all is a rule about prose.
+**Why:** a shared member's tests must stand on the shared member alone, as the toy target's do. A
+fixture that is not a target's table cannot pass because of a target's quirk.
