@@ -1152,6 +1152,19 @@ skeleton pass, each pinning rule and each budget has its own tests. On top of th
    audited before the rules, so a wrong one is named and not the rules above it. Class consistency
    samples each where the truths and accesses in force hold (D1156). A checked compile keeps the
    sessions of earlier rounds and audits them too, each finding prefixed `round N:` (D1154).
+9. **The passes outside the e-graph are checked by translation validation** (D1380–D1387).
+   **Decided (Claude, 2026-12-17, D1380):** every function a pass rewrites — `promote` with `split`'s
+   decisions, `rotate`, `inline` on the caller with its callees in the module, `constant-globals`,
+   and the `egraph` and `back` sessions end to end — is run through the interpreter before and after
+   on eight sampled arguments (boundary integers and floats, poison, seeded random values, fresh
+   objects, an aliasing pointer, `null`, a writable global; D1381). The trace, the ending, the
+   results and every byte of every global and argument object must refine the reference (D1382);
+   a sample that froze poison, ran out of steps, or depends on where an allocation lands proves
+   nothing. A disagreeing pass is refused as an internal error naming the pass, the function, the
+   sample, the arguments and both outcomes. `prune` is checked by each kept function's text (D1383).
+   It runs in the library's checked entries — so in every test, the bench's compiles and the
+   fuzzer's oracle — and only when `verify` is; `cmit` runs it on `--validate` alone, and a normal
+   compile checks nothing (a test counts it).
 
 Rule order must not matter. A test shuffles the rule table and requires the same extracted cost
 whenever no budget was hit, on the whole corpus.
