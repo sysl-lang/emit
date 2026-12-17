@@ -249,16 +249,24 @@ impl Legaliser
 
     // -- shifts -----------------------------------------------------------------------------------
 
-    // `n`-bit amount limbs `a` taken modulo `n`, as one limb: a mask when `n` is a power of two;
-    // otherwise each limb's remainder folded in from the top, `r = (r·(2^l mod n) + aⱼ mod n) mod n`,
-    // which stays below n² and never overflows a limb.
+    // `n`-bit amount limbs `a` taken modulo `n`, as one limb (`n` is at most 2^l, so it fits): a mask
+    // when `n` is a power of two; below 2^(l/2) each limb's remainder folded in from the top,
+    // `r = (r·(2^l mod n) + aⱼ mod n) mod n`, which stays below n² and never overflows a limb; else the
+    // remainder of the division loop over the limbs.
     limbs_mod(*self, a: Buf[ValueId], n: u32) -> ValueId
         val (l, k, t) = self.shape(n)
 
         if n & (n - 1) == 0 then return self.and(a[0], self.int(l, i64(n - 1)))
 
+        if l < 64 && u64(n) >= u64(1) << u64(l / 2)
+            var d: Buf[ValueId] = buf()
+
+            d.push(self.word(l, u64(n)))
+
+            return self.divide_loop(self.canon(a, n, HExpand(k), false), self.extend_to(d, k, false), false, true)[0]
+
         val rem = (x: ValueId) -> self.b.div(DvRemU, DmPoison, x, self.int(l, i64(n)))
-        val c = u64((u128(1) << 64) % u128(n))
+        val c = u64((u128(1) << u128(l)) % u128(n))
         var r = rem(self.zx(a[usize(k - 1)], t, l))
 
         for jj in 0..<usize(k - 1)
@@ -275,7 +283,7 @@ impl Legaliser
     shift_limbs(*self, kind: ShiftKind, x: Buf[ValueId], s: ValueId) -> Buf[ValueId]
         val l = self.t.limb()
         val k = x.len()
-        val q = self.shr_by(s, l, 6)
+        val q = self.shr_by(s, l, log2(l))
         val bits = self.and(s, self.int(l, i64(l - 1)))
         val back = self.b.sub(OvWrap, self.int(l, i64(l - 1)), bits)
         val fill = if kind == ShShrS then self.sar_by(x[k - 1], l, l - 1) else self.int(l, 0)
@@ -397,7 +405,9 @@ x_freeze(c: *Legaliser, i: InstId) -> string
     bind_limbs(c, i, out)
     ""
 
-// `add` and `sub` in every mode.
+// `add`, `sub` and `mul` in every mode. A `mul` whose product's low limbs are all it gives (`wrap`, and
+// `poison`, whose overflow may give any value) calls the multiplication row's routine where one is at
+// least as wide; the other modes, and widths above every routine, are the expansion.
 x_arith(c: *Legaliser, i: InstId) -> string
     val op = c.src.inst_at(i).op
     val n = c.bits(c.arg_ty(i, 0))
@@ -405,11 +415,36 @@ x_arith(c: *Legaliser, i: InstId) -> string
     val b = c.arg(i, 1)
 
     op match
-        OpArith(ArMul, mode) -> bind_limbs(c, i, x_mul(c, mode, op, a, b, n))
+        OpArith(ArMul, mode) ->
+            val way = c.t.choose(FmMul, n)
+            val low = mode == OvWrap || mode is OvPoison(_)
+
+            way match
+                WRoutine(w, at) ->
+                    if low
+                        val (_, k, _) = c.shape(n)
+                        var args: Buf[ValueId] = buf()
+
+                        args.extend(c.frozen(c.extend_to(c.canon(a, n, HExpand(k), false), w / c.t.limb(), false)).view())
+                        args.extend(c.frozen(c.extend_to(c.canon(b, n, HExpand(k), false), w / c.t.limb(), false)).view())
+
+                        val got = c.call_routine(c.t.routine_at(FmMul, at).names[0], c.pieces_of(w, 2, false), args, c.pieces(w)) match
+                            Ok(vs) -> vs
+                            Err(e) -> return c.refuse(i, e)
+
+                        bind_limbs(c, i, c.first_limbs(got, k))
+                        return ""
+                WNone -> return c.refuse(i, c.unavailable(FmMul, n))
+                _ -> ()
+
+            if !c.expands(FmMul) then return c.refuse(i, c.unavailable(FmMul, n))
+
+            bind_limbs(c, i, x_mul(c, mode, op, a, b, n))
         OpArith(k, mode) -> bind_limbs(c, i, c.add_sub(k, mode, op, a, b, n))
         _ -> ()
 
     ""
+end x_arith
 
 // `mul`: the low limbs of the product in `wrap`; in the other modes the product of the operands
 // extended to twice the limbs, by each sign the mode judges, whose bits above the width must be the
@@ -475,23 +510,30 @@ x_abs(c: *Legaliser, i: InstId) -> string
     bind_limbs(c, i, c.by_mode(mode, op, r, ng[usize(k)]))
     ""
 
-// `div` and `rem`: up to the table's limit a call into the runtime (`__udivti3` and its kin) on the
-// operands extended to two limbs (D95), above it a shift-and-subtract loop over the limbs (D99). The
-// zero divisor and the narrow MIN / −1 are found first, on the operands as they are: the `trap` mode
-// raises them with the original operation at the limb's width, the `poison` mode selects poison. The
-// call or the loop gets frozen operands and a divisor of one in their place, so it never sees poison,
-// zero, or an overflow, which the runtime does not define.
+// `div` and `rem`: where the table's division row has a routine at least as wide, a call into it
+// (`__udivti3` and its kin) on the operands extended to its width (D95); above every routine, a
+// shift-and-subtract loop over the limbs (D99). The zero divisor and the narrow MIN / −1 are found
+// first, on the operands as they are: the `trap` mode raises them with the original operation at the
+// limb's width, the `poison` mode selects poison. The call or the loop gets frozen operands and a
+// divisor of one in their place, so it never sees poison, zero, or an overflow, which the runtime
+// does not define.
 x_div(c: *Legaliser, i: InstId) -> string
     val (k, mode) = c.src.inst_at(i).op match
         OpDiv(k, m) -> (k, m)
         _ -> (DvDivU, DmTrap)
     val t = c.arg_ty(i, 0)
     val n = c.bits(t)
-    val by_call = n <= c.t.div_call
     val l = c.t.limb()
     val (_, kk, _) = c.shape(n)
     val signed = k == DvDivS || k == DvRemS
-    val two = if by_call then c.t.div_call / l else kk
+    val call: Option[(u32, Routine)] = c.t.choose(FmDiv, n) match
+        WRoutine(w, at) -> Some((w, c.t.routine_at(FmDiv, at)))
+        WExpand -> None
+        _ -> return c.refuse(i, c.unavailable(FmDiv, n))
+    val by_call = call.is_some()
+    val two = call match
+        Some((w, _)) -> w / l
+        None -> kk
     val h = HExpand(kk)
     val a = c.extend_to(c.canon(c.arg(i, 0), n, h, signed), two, signed)
     val b = c.extend_to(c.canon(c.arg(i, 1), n, h, signed), two, signed)
@@ -527,22 +569,15 @@ x_div(c: *Legaliser, i: InstId) -> string
     var got: Buf[ValueId] = buf()
 
     if by_call
-        val f = c.runtime(k) match
-            Ok(f) -> f
-            Err(e) -> return c.refuse(i, e)
+        val (w, rt) = call.unwrap()
         var args: Buf[ValueId] = buf()
-        var rts: Buf[TypeId] = buf()
 
         args.extend(fa.view())
         args.extend(sb.view())
 
-        for _ in 0..<two
-            rts.push(c.ty(l))
-
-        val call = c.emit(OpCall(f), args.view(), rts.view())
-
-        for j in 0..<two
-            got.push(c.b.f.inst_at(call).result(j))
+        got = c.call_routine(rt.names[div_member(k)], c.pieces_of(w, 2, false), args, c.pieces(w)) match
+            Ok(vs) -> vs
+            Err(e) -> return c.refuse(i, e)
     else
         got = c.divide_loop(fa, sb, signed, k == DvRemS || k == DvRemU)
 
@@ -739,37 +774,37 @@ impl Legaliser
             out.push(self.int(self.t.limb(), -1))
 
         out
+end Legaliser
 
-    // The function the runtime's division `k` is, declared when the module has none, refused when the
-    // module declares it with another signature.
-    runtime(*self, k: DivKind) -> Result[FuncId, string]
-        val name = self.t.div_name(k)
-        val l = self.ty(self.t.limb())
-        var ps: Buf[TypeId] = buf()
-        var rs: Buf[TypeId] = buf()
-        val two = self.t.div_call / self.t.limb()
+impl Legaliser
+    // Whether an `n`-bit shift's or rotate's amount, taken below `n`, fits the one limb it is held in.
+    amount_fits(self, n: u32) -> bool = self.t.limb() >= 32 || u64(n) <= u64(1) << u64(self.t.limb())
 
-        for _ in 0..<2 * two
-            ps.push(l)
+    // The refusal of an `n`-bit shift or rotate whose amount does not fit a limb.
+    amount_too_wide(self, n: u32) -> string = s"an amount of i${n} below its width does not fit the i${self.t.limb()} limb it is held in"
 
-        for _ in 0..<two
-            rs.push(l)
+    // `n`-bit limbs `x` (canonical for `kind`) shifted by the limb `s`, below the width, as the row of
+    // `fam` has it done: a call to its routine on the value extended to the routine's width, or the
+    // expansion over the limbs.
+    shift_by(*self, fam: Fam, kind: ShiftKind, x: Buf[ValueId], s: ValueId, n: u32) -> Result[Buf[ValueId], string]
+        self.t.choose(fam, n) match
+            WRoutine(w, at) ->
+                val l = self.t.limb()
+                var args: Buf[ValueId] = buf()
 
-        val s = self.m.sig(ps.view(), rs.view(), false, CvC)
+                args.extend(self.frozen(self.extend_to(x, w / l, kind == ShShrS)).view())
+                args.push(self.b.freeze(s))
 
-        for x in 0..<self.m.funcs.len()
-            if self.m.funcs[x].name == name
-                val has = if x < self.sigs.len() then self.sigs[x] else self.m.funcs[x].sig
+                val got = self.call_routine(self.t.routine_at(fam, at).names[shift_member(kind)], self.pieces_of(w, 1, true), args, self.pieces(w))?
 
-                if has != s then return Err(s"@${name} is declared ${sig_text(self.m, has)}, and the runtime's is ${sig_text(self.m, s)}")
-
-                return Ok(FuncId(u32(x)))
-
-        Ok(self.m.func(name, s, LkExport))
+                Ok(self.first_limbs(got, u32(x.len())))
+            WExpand -> Ok(self.shift_limbs(kind, x, s))
+            _ -> Err(self.unavailable(fam, n))
 end Legaliser
 
 // `shl`, `shr.s`, `shr.u`: the amount taken modulo the width (or checked against it, poison above),
-// the value made canonical for a right shift, then whole limbs and bits moved.
+// the value made canonical, then shifted as the row says: by a constant (the amount is one) or by a
+// variable.
 x_shift(c: *Legaliser, i: InstId) -> string
     val (kind, mode) = c.src.inst_at(i).op match
         OpShift(k, m) -> (k, m)
@@ -779,13 +814,19 @@ x_shift(c: *Legaliser, i: InstId) -> string
     val (l, k, _) = c.shape(n)
     val h = HExpand(k)
     val amt = c.arg(i, 1)
+    val fam = if c.src.value_at(c.src.arg(i, 1)).def is DConst(_) then FmShiftConst else FmShift
+
+    if !c.amount_fits(n) then return c.refuse(i, c.amount_too_wide(n))
     val x = kind match
         ShShl -> c.arg(i, 0)
         ShShrS -> c.canon(c.arg(i, 0), n, h, true)
         ShShrU -> c.canon(c.arg(i, 0), n, h, false)
 
     if mode == AmMod
-        bind_limbs(c, i, c.shift_limbs(kind, x, c.limbs_mod(amt, n)))
+        c.shift_by(fam, kind, x, c.limbs_mod(amt, n), n) match
+            Ok(r) -> bind_limbs(c, i, r)
+            Err(e) -> return c.refuse(i, e)
+
         return ""
 
     val ua = c.canon(amt, n, h, false)
@@ -794,7 +835,9 @@ x_shift(c: *Legaliser, i: InstId) -> string
     for j in 1..<ua.len()
         big = c.or(big, c.b.cmp(CcNe, ua[j], c.int(l, 0)))
 
-    val r = c.shift_limbs(kind, x, c.b.select(big, c.int(l, 0), ua[0]))
+    val r = c.shift_by(fam, kind, x, c.b.select(big, c.int(l, 0), ua[0]), n) match
+        Ok(r) -> r
+        Err(e) -> return c.refuse(i, e)
     var out: Buf[ValueId] = buf()
 
     for v in r
@@ -809,6 +852,9 @@ end x_shift
 x_rotate(c: *Legaliser, i: InstId) -> string
     val left = c.src.inst_at(i).op == OpCount(CtRotl)
     val n = c.bits(c.arg_ty(i, 0))
+
+    if !c.amount_fits(n) then return c.refuse(i, c.amount_too_wide(n))
+
     val (l, k, _) = c.shape(n)
     val x = c.canon(c.arg(i, 0), n, HExpand(k), false)
     val a = c.limbs_mod(c.arg(i, 1), n)

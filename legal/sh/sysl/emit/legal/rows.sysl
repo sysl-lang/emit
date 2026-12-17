@@ -1,0 +1,622 @@
+module sh.sysl.emit.legal
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sh.sysl.emit.ir.*
+
+// The operations at a register's width, by the table's rows (D997, D1201). After the types are legal,
+// every multiply, division, shift and count is at a register width. Where an instruction of that
+// width covers the family the operation stays; otherwise this step writes it as the row says: the
+// instruction of a wider register on the operands extended, a call to the row's routine, or the
+// family's expansion in the register. A function every operation of which an instruction covers is
+// left exactly as it is, so a target whose rows cover its registers is untouched by the step.
+//
+// An operation in a `trap` mode whose results are unused is a raise (`raise_ovf`, `raise_div0`): its
+// only effect is the trap. It stays at its width whatever the row says, and selection writes it as a
+// test and a trap where no instruction traps so (D1204).
+
+// The member of family `FmDiv` division `k` is: `div.s`, `div.u`, `rem.s`, `rem.u`.
+div_member(k: DivKind) -> usize = k match
+    DvDivS -> 0
+    DvDivU -> 1
+    DvRemS -> 2
+    DvRemU -> 3
+
+// The member of a shift family shift `k` is: `shl`, `shr.s`, `shr.u`.
+shift_member(k: ShiftKind) -> usize = k match
+    ShShl -> 0
+    ShShrS -> 1
+    ShShrU -> 2
+
+// The integer family operation `i` of `f` belongs to, if it has one, and the width it is judged at.
+int_family(m: &Module, f: &Function, i: InstId) -> Option[(Fam, u32)]
+    val n = f.inst_at(i)
+
+    if n.args_len == 0 then return None
+
+    val w = m.type_at(f.type_of(f.arg(i, 0))) match
+        TInt(b) -> b
+        _ -> return None
+
+    n.op match
+        OpArith(ArMul, _) -> Some((FmMul, w))
+        OpDiv(_, _) -> Some((FmDiv, w))
+        OpShift(_, _) -> Some((if f.value_at(f.arg(i, 1)).def is DConst(_) then FmShiftConst else FmShift, w))
+        OpCount(CtClz) -> Some((FmClz, w))
+        OpCount(CtCtz) -> Some((FmCtz, w))
+        OpCount(CtPopcnt) -> Some((FmPopcnt, w))
+        _ -> None
+
+// The float family operation `op` belongs to, if it has one, and the format width it is judged at:
+// the operand's, but for `itof`, whose is the result's.
+float_family(m: &Module, f: &Function, i: InstId) -> Option[(Fam, u32)]
+    val op = f.inst_at(i).op
+    val by = (t: TypeId) -> m.type_at(t) match
+        TFloat(ff) -> float_bits(ff)
+        _ -> 0
+    val a0 = () -> by(f.type_of(f.arg(i, 0)))
+    val fam = op match
+        OpFBin(k, _) -> Some(k match
+            FbAdd -> FmFAdd
+            FbSub -> FmFSub
+            FbMul -> FmFMul
+            FbDiv -> FmFDiv
+            FbRem -> FmFRem
+            FbMin -> FmFMin
+            FbMax -> FmFMax
+            FbMinNum -> FmFMinNum
+            FbMaxNum -> FmFMaxNum)
+        OpFUn(k, _) -> Some(k match
+            FuNeg -> FmFNeg
+            FuAbs -> FmFAbs
+            FuSqrt -> FmFSqrt)
+        OpFma(_) -> Some(FmFma)
+        OpFCmp(_, _, _) -> Some(FmFCmp)
+        OpFExt(_, _) -> Some(FmFExt)
+        OpFTrunc(_, _) -> Some(FmFTrunc)
+        OpFToI(_, _, _, _) -> Some(FmFToI)
+        OpIToF(_, to, _) -> return Some((FmIToF, by(to)))
+        _ -> None
+
+    fam match
+        Some(x) -> Some((x, a0()))
+        None -> None
+end float_family
+
+// The constant amount of shift `i` of `f`, its operand 1.
+private shift_amount(m: &Module, f: &Function, i: InstId) -> u64 = f.value_at(f.arg(i, 1)).def match
+    DConst(c) -> m.const_at(c) match
+        CInt(_, w) -> w[0]
+        _ -> 0
+    _ -> 0
+
+// Whether operation `i` of `f` is a raise: in a `trap` mode, with no result used (`used` by `ValueId`).
+private is_raise(f: &Function, i: InstId, used: Buf[bool]) -> bool
+    val n = f.inst_at(i)
+    val trapping = n.op match
+        OpArith(_, OvTrap(_)) -> true
+        OpDiv(_, DmTrap) -> true
+        _ -> false
+
+    if !trapping then return false
+
+    for k in 0..<n.nresults
+        if used[n.result(k).ix()] then return false
+
+    true
+
+// Whether each value of `f` is an operand or a branch argument anywhere, by `ValueId`.
+uses_of(f: &Function) -> Buf[bool]
+    var used: Buf[bool] = buf_filled(f.values.len(), false)
+
+    for ii in 0..<f.insts.len()
+        val i = InstId(u32(ii))
+        val n = f.inst_at(i)
+
+        for k in 0..<n.args_len
+            used[f.arg(i, k).ix()] = true
+
+        for k in 0..<n.succ_len
+            for v in f.succ_args(f.succ(i, k))
+                used[v.ix()] = true
+
+    used
+
+// Whether table `t` covers operation `i` of `f` as it is: an instruction of its own width for its
+// family (and, for a shift by a constant, an amount the instruction shifts by), or no family, or a
+// raise. A legalised operation that is not covered is the step's to write, and after it a breach.
+covered(m: &Module, t: LegalTable, f: &Function, i: InstId, used: Buf[bool]) -> bool
+    int_family(m, f, i) match
+        Some((fam, w)) ->
+            if is_raise(f, i, used) then return true
+
+            if !t.covers(fam, w) then return false
+
+            if fam != FmShiftConst then return true
+
+            val steps = t.steps_at(w)
+            val k = shift_amount(m, f, i)
+
+            steps.is_empty() || k >= u64(w) || steps.contains(u32(k))
+        None -> float_family(m, f, i) match
+            Some((fam, w)) -> t.covers(fam, w)
+            None -> true
+
+// Whether some operation of `f` is one `t` does not cover as it is.
+needs_rows(m: &Module, t: LegalTable, f: &Function) -> bool
+    if !f.is_defined() then return false
+
+    val used = uses_of(f)
+
+    for ii in 0..<f.insts.len()
+        if !covered(m, t, f, InstId(u32(ii)), used) then return true
+
+    false
+
+impl Legaliser
+    // -- routines ---------------------------------------------------------------------------------
+
+    // The types a `w`-bit operand of a routine is passed and answered as: one register when `w` is a
+    // register width, else its limbs.
+    pieces(*self, w: u32) -> Buf[TypeId]
+        var out: Buf[TypeId] = buf()
+
+        if self.t.is_reg(w)
+            out.push(self.ty(w))
+            return out
+
+        for _ in 0..<w / self.t.limb()
+            out.push(self.ty(self.t.limb()))
+
+        out
+
+    // The parameters of a routine of `ops` operands of `w` bits, and a shift's count after them, one
+    // limb wide, when `count` (D1214).
+    pieces_of(*self, w: u32, ops: u32, count: bool) -> Buf[TypeId]
+        var out: Buf[TypeId] = buf()
+
+        for _ in 0..<ops
+            out.extend(self.pieces(w).view())
+
+        if count then out.push(self.ty(self.t.limb()))
+
+        out
+
+    // The function routine `name` is, at signature `params` → `results` by the C convention, declared
+    // when the module has none, refused when the module declares it otherwise. Its convention is the
+    // table's to say (`convention_of`, D1202); the signature in the IR is C's. `whose` names the
+    // routine's source in the refusal: "the runtime's", "the C library's".
+    routine_fn(*self, name: string, params: []const TypeId, results: []const TypeId, whose: string) -> Result[FuncId, string]
+        val s = self.m.sig(params, results, false, CvC)
+
+        for x in 0..<self.m.funcs.len()
+            if self.m.funcs[x].name == name
+                val has = if x < self.sigs.len() then self.sigs[x] else self.m.funcs[x].sig
+
+                if has != s then return Err(s"@${name} is declared ${sig_text(self.m, has)}, and ${whose} is ${sig_text(self.m, s)}")
+
+                return Ok(FuncId(u32(x)))
+
+        Ok(self.m.func(name, s, LkExport))
+
+    // Calls the runtime's routine `name` with `args`, of types `params`; answers its results.
+    call_routine(*self, name: string, params: Buf[TypeId], args: Buf[ValueId], results: Buf[TypeId]) -> Result[Buf[ValueId], string]
+        val f = self.routine_fn(name, params.view(), results.view(), "the runtime's")?
+        val call = self.emit(OpCall(f), args.view(), results.view())
+        var out: Buf[ValueId] = buf()
+
+        for j in 0..<results.len()
+            out.push(self.b.f.inst_at(call).result(u32(j)))
+
+        Ok(out)
+
+    // The first `k` of `vs`.
+    first_limbs(*self, vs: Buf[ValueId], k: u32) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+
+        for j in 0..<usize(k)
+            out.push(vs[j])
+
+        out
+
+    // Each of `vs`, frozen.
+    frozen(*self, vs: Buf[ValueId]) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+
+        for v in vs
+            out.push(self.b.freeze(v))
+
+        out
+
+    // Whether the row of family `f` expands what no instruction or routine covers.
+    expands(self, f: Fam) -> bool = self.t.row(f) match
+        Some(r) -> r.expand
+        None -> false
+
+    // The refusal of family `f` at `bits`: the table has no row for it, or the row nothing for the
+    // width.
+    unavailable(self, f: Fam, bits: u32) -> string
+        val p = if fam_float(f) then "f" else "i"
+
+        if self.t.row(f).is_none() then return s"${self.t.name} has no row for ${fam_name(f)}"
+
+        s"${self.t.name} has no instruction, routine or expansion for ${fam_name(f)} on ${p}${bits}"
+
+    // -- at a wider width -------------------------------------------------------------------------
+
+    // Operation `op` of family `f` (routine member `member`) over the `n`-bit operands `xs`, extended
+    // as `signed` says, done as the row has it at `n` when no instruction of `n` covers it: by the
+    // instruction of a wider register, or by the row's routine, called on frozen operands. A shift's
+    // amount `count` goes after them, zero-extended. Answers the `n`-bit result.
+    wider(*self, f: Fam, member: usize, op: Op, xs: Buf[ValueId], signed: bool, n: u32, count: Option[ValueId]) -> Result[ValueId, string]
+        self.t.choose(f, n) match
+            WInsn(w) ->
+                var args: Buf[ValueId] = buf()
+
+                for x in xs
+                    args.push(self.widen(signed, x, w))
+
+                count match
+                    Some(a) -> args.push(self.widen(false, a, w))
+                    None -> ()
+
+                Ok(self.narrow(self.emit1(op, args.view(), self.ty(w)), n))
+            WRoutine(w, at) ->
+                val l = self.t.limb()
+                var args: Buf[ValueId] = buf()
+
+                for x in xs
+                    val v = self.b.freeze(x)
+
+                    if self.t.is_reg(w)
+                        args.push(self.widen(signed, v, w))
+                    else
+                        var one: Buf[ValueId] = buf()
+
+                        one.push(self.widen(signed, v, l))
+                        args.extend(self.extend_to(one, w / l, signed).view())
+
+                count match
+                    Some(a) -> args.push(self.widen(false, self.b.freeze(a), l))
+                    None -> ()
+
+                val got = self.call_routine(self.t.routine_at(f, at).names[member], self.pieces_of(w, u32(xs.len()), count.is_some()), args,
+                    self.pieces(w))?
+
+                Ok(self.narrow(got[0], n))
+            _ -> Err(self.unavailable(f, n))
+    end wider
+
+    // -- shifts by a constant ---------------------------------------------------------------------
+
+    // `n`-bit `x` shifted by `kind` by the constant `k` (below `n`), as the constant-shift row has it
+    // at `n`: one instruction where it shifts by `k`, else the steps it does shift by, largest first
+    // (D1206); a wider instruction on the value extended; a routine.
+    shift_const(*self, kind: ShiftKind, x: ValueId, k: u32, n: u32) -> Result[ValueId, string]
+        if k == 0 then return Ok(x)
+
+        self.t.choose(FmShiftConst, n) match
+            WInsn(w) ->
+                if w != n
+                    val y = self.widen(kind == ShShrS, x, w)
+
+                    return Ok(self.narrow(self.shift_const(kind, y, k, w)?, n))
+
+                val steps = self.t.steps_at(n)
+
+                if steps.is_empty() || steps.contains(k) then return Ok(self.b.shift(kind, AmMod, x, self.int(n, i64(k))))
+
+                var v = x
+                var left = k
+
+                while left > 0
+                    for s in steps
+                        if s <= left
+                            v = self.b.shift(kind, AmMod, v, self.int(n, i64(s)))
+                            left -= s
+                            break
+
+                Ok(v)
+            _ -> self.wider(FmShiftConst, shift_member(kind), OpShift(kind, AmMod), one_value(x), kind == ShShrS, n, Some(self.int(n, i64(k))))
+    end shift_const
+
+    // -- counts -----------------------------------------------------------------------------------
+
+    // `clz`, `ctz` or `popcnt` of `n`-bit `x`, as its row has it at `n`: the instruction; the instruction
+    // or routine of a wider width on the value zero-extended (`clz` less the bits added above it, `ctz`
+    // of zero the width); or the expansion (D1207).
+    count_at(*self, kind: Count, x: ValueId, n: u32) -> Result[ValueId, string]
+        val f = kind match
+            CtClz -> FmClz
+            CtCtz -> FmCtz
+            _ -> FmPopcnt
+        val w = self.t.choose(f, n) match
+            WInsn(w) -> w
+            WRoutine(w, _) -> w
+            WExpand -> return self.count_expand(kind, x, n)
+            WNone -> return Err(self.unavailable(f, n))
+
+        if w == n && self.t.covers(f, n) then return Ok(self.b.count(kind, x))
+
+        val got = self.wider(f, 0, OpCount(kind), one_value(x), false, n, None)?
+
+        if w == n then return Ok(got)
+
+        Ok(kind match
+            CtClz -> self.b.sub(OvWrap, got, self.int(n, i64(w - n)))
+            CtCtz -> self.b.select(self.is_zero(x, n), self.int(n, i64(n)), got)
+            _ -> got)
+    end count_at
+
+    // The expansion of `clz`, `ctz` or `popcnt` of `n`-bit `x` in its register (D1207). `popcnt` sums
+    // the bits in pairs, nibbles and bytes with shifts, masks and adds, then the bytes by shifts and
+    // adds, and multiplies nothing. `clz` is the `popcnt` of the complement of `x` with every bit below
+    // its top one set (`x | x >> 1`, `>> 2`, …). `ctz` counts the trailing zeros as the bits of
+    // `¬x & (x − 1)`: by `popcnt` where an instruction does it, else as `n − clz` where `clz` is not
+    // itself expanded, else by the `popcnt` expansion.
+    count_expand(*self, kind: Count, x: ValueId, n: u32) -> Result[ValueId, string]
+        kind match
+            CtPopcnt ->
+                val m1 = self.word(n, 0x5555555555555555)
+                val m2 = self.word(n, 0x3333333333333333)
+                val m4 = self.word(n, 0x0f0f0f0f0f0f0f0f)
+                var v = self.b.sub(OvWrap, x, self.and(self.shift_const(ShShrU, x, 1, n)?, m1))
+
+                v = self.b.add(OvWrap, self.and(v, m2), self.and(self.shift_const(ShShrU, v, 2, n)?, m2))
+                v = self.and(self.b.add(OvWrap, v, self.shift_const(ShShrU, v, 4, n)?), m4)
+
+                var s: u32 = 8
+
+                while s < n
+                    v = self.b.add(OvWrap, v, self.shift_const(ShShrU, v, s, n)?)
+                    s *= 2
+
+                Ok(if n > 8 then self.and(v, self.word(n, 0xff)) else v)
+            CtClz ->
+                var v = x
+                var s: u32 = 1
+
+                while s < n
+                    v = self.or(v, self.shift_const(ShShrU, v, s, n)?)
+                    s *= 2
+
+                self.count_at(CtPopcnt, self.b.bit_not(v), n)
+            _ ->
+                val y = self.and(self.b.bit_not(x), self.b.sub(OvWrap, x, self.int(n, 1)))
+
+                if self.t.choose(FmPopcnt, n) == WInsn(n) then return Ok(self.b.count(CtPopcnt, y))
+
+                self.t.choose(FmClz, n) match
+                    WExpand -> self.count_at(CtPopcnt, y, n)
+                    _ -> Ok(self.b.sub(OvWrap, self.int(n, i64(n)), self.count_at(CtClz, y, n)?))
+    end count_expand
+
+    // -- multiplication with an overflow ----------------------------------------------------------
+
+    // The product of `n`-bit `a` and `b`, extended as `signed` says, at the multiplication row's width
+    // of at least `2n` (where the full product fits), as pieces of that width; refused when the row has
+    // no instruction or routine that wide.
+    full_product(*self, a: ValueId, b: ValueId, n: u32, signed: bool) -> Result[Buf[ValueId], string]
+        self.t.choose(FmMul, 2 * n) match
+            WInsn(w) ->
+                var out: Buf[ValueId] = buf()
+
+                out.push(self.b.mul(OvWrap, self.widen(signed, a, w), self.widen(signed, b, w)))
+                Ok(out)
+            WRoutine(w, at) ->
+                val l = self.t.limb()
+                var args: Buf[ValueId] = buf()
+
+                for x in [a, b]
+                    val v = self.b.freeze(x)
+
+                    if self.t.is_reg(w)
+                        args.push(self.widen(signed, v, w))
+                    else
+                        var one: Buf[ValueId] = buf()
+
+                        one.push(self.widen(signed, v, l))
+                        args.extend(self.extend_to(one, w / l, signed).view())
+
+                self.call_routine(self.t.routine_at(FmMul, at).names[0], self.pieces_of(w, 2, false), args, self.pieces(w))
+            _ -> Err(s"a product of ${n} bits that overflows is judged at ${2 * n} bits, and ${self.t.name} has no instruction or routine for mul on i${2 * n}")
+    end full_product
+
+    // Whether the full product `p` (pieces of one width) does not fit back in `n` bits extended as
+    // `signed` says: some bit above the low `n` differs from their extension.
+    product_misfits(*self, p: Buf[ValueId], n: u32, signed: bool) -> ValueId
+        val pw = self.bits(self.b.f.type_of(p[0]))
+        val e = self.ext_low(p[0], n, pw, signed)
+        var ok = self.b.cmp(CcEq, p[0], e)
+        val fill = if signed then self.sar_by(e, pw, pw - 1) else self.int(pw, 0)
+
+        for j in 1..<p.len()
+            ok = self.and(ok, self.b.cmp(CcEq, p[j], fill))
+
+        self.b.bit_not(ok)
+end Legaliser
+
+// One value, as a buffer.
+private one_value(v: ValueId) -> Buf[ValueId]
+    var out: Buf[ValueId] = buf()
+
+    out.push(v)
+    out
+
+// -- the patterns ---------------------------------------------------------------------------------
+
+// Whether original operation `i` stays as it is: covered, or a raise.
+private stays(c: *Legaliser, i: InstId) -> bool = covered(c.m, c.t, c.src, i, c.used)
+
+// `mul` at a register width no instruction covers. In `wrap` and `poison` (whose overflow may give any
+// value) the low product, by the wider instruction or the routine; in `trap` and `flag` the full
+// product at twice the width, whose bits above it must be the extension of the result (D1205).
+r_mul(c: *Legaliser, i: InstId) -> string
+    if stays(c, i) then return copy_plain(c, i)
+
+    val op = c.src.inst_at(i).op
+    val mode = op match
+        OpArith(_, m) -> m
+        _ -> OvWrap
+    val n = c.bits(c.arg_ty(i, 0))
+    val a = c.one(c.src.arg(i, 0))
+    val b = c.one(c.src.arg(i, 1))
+
+    if mode == OvWrap || mode is OvPoison(_)
+        val v = c.wider(FmMul, 0, OpArith(ArMul, OvWrap), two_values(a, b), false, n, None) match
+            Ok(v) -> v
+            Err(e) -> return c.refuse(i, e)
+
+        c.bind_result(i, 0, one_value(v))
+        return ""
+
+    val s = ovf_sign(mode).unwrap()
+    val (p, f) = s match
+        SgS ->
+            val p = c.full_product(a, b, n, true) match
+                Ok(p) -> p
+                Err(e) -> return c.refuse(i, e)
+
+            (p, c.product_misfits(p, n, true))
+        SgU ->
+            val p = c.full_product(a, b, n, false) match
+                Ok(p) -> p
+                Err(e) -> return c.refuse(i, e)
+
+            (p, c.product_misfits(p, n, false))
+        SgSU ->
+            val ps = c.full_product(a, b, n, true) match
+                Ok(p) -> p
+                Err(e) -> return c.refuse(i, e)
+            val pu = c.full_product(a, b, n, false) match
+                Ok(p) -> p
+                Err(e) -> return c.refuse(i, e)
+
+            (ps, c.or(c.product_misfits(ps, n, true), c.product_misfits(pu, n, false)))
+    val v = c.narrow(p[0], n)
+
+    mode match
+        OvTrap(_) ->
+            c.raise_ovf(op, f, n)
+            c.bind_result(i, 0, one_value(v))
+        _ ->
+            c.bind_result(i, 0, one_value(v))
+            c.bind_result(i, 1, one_value(f))
+
+    ""
+end r_mul
+
+private two_values(a: ValueId, b: ValueId) -> Buf[ValueId]
+    var out: Buf[ValueId] = buf()
+
+    out.push(a)
+    out.push(b)
+    out
+
+// `div` and `rem` at a register width no instruction covers: the zero divisor and the signed MIN / −1
+// found on the operands as they are (raised in `trap`, poison in `poison`), then the wider
+// instruction or the routine on frozen operands with a divisor of one in place of a bad one, so a
+// routine never sees zero or an overflow, which it answers its own way.
+r_div(c: *Legaliser, i: InstId) -> string
+    if stays(c, i) then return copy_plain(c, i)
+
+    val (k, mode) = c.src.inst_at(i).op match
+        OpDiv(k, m) -> (k, m)
+        _ -> (DvDivU, DmTrap)
+    val n = c.bits(c.arg_ty(i, 0))
+    val signed = k == DvDivS || k == DvRemS
+    val a = c.one(c.src.arg(i, 0))
+    val b = c.one(c.src.arg(i, 1))
+    val ovf = (x: ValueId, y: ValueId) -> c.and(c.b.cmp(CcEq, x, c.word(n, min_signed(n))), c.b.cmp(CcEq, y, c.int(n, -1)))
+    val z = c.is_zero(b, n)
+    val o: Option[ValueId] = if signed then Some(ovf(a, b)) else None
+
+    if mode == DmTrap
+        c.raise_div0(k, z, n)
+
+        o match
+            Some(x) -> c.raise_div_ovf(k, x, n)
+            None -> ()
+
+    val fa = c.b.freeze(a)
+    val fb = c.b.freeze(b)
+    var bad = c.is_zero(fb, n)
+
+    if signed then bad = c.or(bad, ovf(fa, fb))
+
+    val sb = c.b.select(bad, c.int(n, 1), fb)
+    val got = c.wider(FmDiv, div_member(k), OpDiv(k, mode), two_values(fa, sb), signed, n, None) match
+        Ok(v) -> v
+        Err(e) -> return c.refuse(i, e)
+    val fail = o match
+        Some(x) -> c.or(z, x)
+        None -> z
+
+    c.bind_result(i, 0, one_value(if mode == DmPoison then c.b.select(fail, c.poison(n), got) else got))
+    ""
+end r_div
+
+// `shl`, `shr.s`, `shr.u` at a register width no instruction covers as it is. By a constant: the
+// amount taken modulo the width (`mod`) or poison at the width and above (`poison`), then the steps,
+// the wider instruction or the routine (`shift_const`). By a variable: the amount taken modulo the
+// width, or checked against it with poison above, then the wider instruction or the routine.
+r_shift(c: *Legaliser, i: InstId) -> string
+    if stays(c, i) then return copy_plain(c, i)
+
+    val (kind, mode) = c.src.inst_at(i).op match
+        OpShift(k, m) -> (k, m)
+        _ -> (ShShl, AmMod)
+    val n = c.bits(c.arg_ty(i, 0))
+    val x = c.one(c.src.arg(i, 0))
+
+    if c.src.value_at(c.src.arg(i, 1)).def is DConst(_)
+        val k = shift_amount(c.m, c.src, i)
+
+        if mode == AmPoison && k >= u64(n)
+            c.bind_result(i, 0, one_value(c.poison(n)))
+            return ""
+
+        val v = c.shift_const(kind, x, u32(k % u64(n)), n) match
+            Ok(v) -> v
+            Err(e) -> return c.refuse(i, e)
+
+        c.bind_result(i, 0, one_value(v))
+        return ""
+
+    val a = c.one(c.src.arg(i, 1))
+    val (amt, big) = if mode == AmMod then (c.amount_mod(a, n, n), None) else
+        val big = c.b.cmp(CcUge, a, c.int(n, i64(n)))
+
+        (c.b.select(big, c.int(n, 0), a), Some(big))
+    val v = c.wider(FmShift, shift_member(kind), OpShift(kind, AmMod), one_value(x), kind == ShShrS, n, Some(amt)) match
+        Ok(v) -> v
+        Err(e) -> return c.refuse(i, e)
+
+    c.bind_result(i, 0, one_value(big match
+        Some(b) -> c.b.select(b, c.poison(n), v)
+        None -> v))
+    ""
+end r_shift
+
+// `clz`, `ctz`, `popcnt` at a register width no instruction covers (`count_at`); the other counts stay.
+r_count(c: *Legaliser, i: InstId) -> string
+    if stays(c, i) then return copy_plain(c, i)
+
+    val kind = c.src.inst_at(i).op match
+        OpCount(k) -> k
+        _ -> CtPopcnt
+    val v = c.count_at(kind, c.one(c.src.arg(i, 0)), c.bits(c.arg_ty(i, 0))) match
+        Ok(v) -> v
+        Err(e) -> return c.refuse(i, e)
+
+    c.bind_result(i, 0, one_value(v))
+    ""
+
+// The step's pattern table: the four integer families at a register width.
+row_patterns() -> Patterns[Legaliser, Key]
+    val ps: Patterns[Legaliser, Key] = patterns()
+
+    ps.add("rows: mul", Key(FaArith, KLegal), r_mul)
+    ps.add("rows: div/rem", Key(FaDiv, KLegal), r_div)
+    ps.add("rows: shift", Key(FaShift, KLegal), r_shift)
+    ps.add("rows: count", Key(FaCount, KLegal), r_count)
+    ps
