@@ -1,0 +1,374 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf, buf_filled}
+
+// The proofs of a description's relaxations and symbol roles on its forms' semantics (D1492, D1493), which
+// `verify_target` runs on a sound description. A relaxation is run against its branch with every state
+// the target has at every value its units take (patterns for a state without units): the branch and the
+// sequence must go to the same place, the target or past, and leave the same states and stores. A symbol
+// role is run against its final form at symbol addresses near the instruction, far from it and at the top
+// of memory, with several addends: the twin with the symbol's address, the final form with the number the
+// role makes of it, must end the same way and write the same results, states and stores.
+
+// The machine the proofs run on: the values read, the results written, the states, the instruction's
+// address and the next one's, the symbol's address, and the stores made.
+private struct AsmHost
+    args: Buf[u64]
+    res: Buf[u64]
+    states: Buf[u64]
+    pc: u64
+    next: u64
+    sym: u64
+    stored: Buf[string]
+
+// What memory answers a load of `bytes` bytes at `addr` with in the proofs: a number made of the address,
+// so two loads agree exactly where they read the same place.
+private loaded(addr: u64, bytes: u32) -> u128 = u128((addr *% 0x9e3779b97f4a7c15) ^ u64(bytes))
+
+impl SemHost for AsmHost
+    sem_arg(*self, k: u32) -> u64 = if usize(k) < self.args.len() then self.args[usize(k)] else 0
+
+    sem_put(*self, k: u32, v: u64)
+        if usize(k) < self.res.len() then self.res[usize(k)] = v
+
+    sem_state(*self, i: u32) -> u64 = self.states[usize(i)]
+
+    sem_set_state(*self, i: u32, v: u64)
+        self.states[usize(i)] = v
+
+    sem_load(*self, addr: u64, bytes: u32, atomic: bool) -> Result[u128, string] = Ok(loaded(addr, bytes))
+
+    sem_store(*self, addr: u64, bytes: u32, v: u128, atomic: bool) -> string
+        self.stored.push(s"${bytes} bytes of ${v} at ${addr}")
+        ""
+
+    sem_frame(*self, base: FrameBase, slot: u32, off: u64) -> u64 = 0x8000 +% off
+
+    sem_sym(*self, global: bool, n: u32, off: u64) -> u64 = self.sym +% off
+
+    sem_float(*self, k: SemFloat, w: u32, aw: u32, a: u64, b: u64, c: u64, rm: u64) -> (u64, u32) = (0, 0)
+
+    sem_fault(*self, kind: string) -> string = ""
+
+    sem_pc(*self) -> Option[u64] = Some(self.pc)
+
+    sem_next(*self) -> Option[u64] = Some(self.next)
+
+    override sem_unspec(*self) -> u64 = 0x5a5a5a5a5a5a5a5a
+end SemHost
+
+// The address the proofs put an instruction at.
+private val PROOF_PC: u64 = 0x400
+
+// All ones in the low `n` bits, `n` up to 64.
+private ones64(n: u32) -> u64 = if n >= 64 then ~u64(0) else (u64(1) << u64(n)) - 1
+
+// Runs instance `op` of `t` on `h`: how it ended.
+private run_on[F, C](t: TargetDesc[F, C], op: F, h: *AsmHost) -> SemEnd
+    val d = desc_of(t, op)
+    val bound = bind_sem(d.sem.unwrap(), d, op, t.states)
+    var n: usize = 0
+
+    for o in d.operands
+        if writes_value(o) then n += 1
+
+    h.res = buf_filled(n, u64(0))
+
+    var scratch: Buf[u128] = buf_filled(2 * bound.steps.len(), u128(0))
+
+    eval_sem(bound, h, scratch)
+
+// End `e` as the proofs write it.
+private end_text(e: SemEnd) -> string = e match
+    SeNext -> "goes on"
+    SeGo(k) -> s"branches to label ${k}"
+    SeJump(a) -> s"jumps to ${a}"
+    SeTrap(v) -> s"traps with ${v}"
+    SeModel -> "is the model's"
+    SeFault(w) -> s"faults: ${w}"
+
+// What `h` holds after a run: the results, the states and the stores.
+private after_text(h: AsmHost) -> string
+    var rs: Buf[string] = buf()
+    var ss: Buf[string] = buf()
+
+    for r in h.res
+        rs.push(s"${r}")
+
+    for s in h.states
+        ss.push(s"${s}")
+
+    s"results [${rs.join(", ")}], states [${ss.join(", ")}], stores [${h.stored.join("; ")}]"
+
+// The bytes of `d`'s shortest encoding, 0 where it has none.
+private shortest_bytes[C](d: Desc[C]) -> u64
+    var out: u64 = 0
+
+    for e in d.encodings
+        val n = u64(e.pattern.bytes.len / 8)
+
+        if out == 0 || n < out then out = n
+
+    out
+
+// `to` with every field `from` has of the same name, but `skip`, copied over (a twin's immediates into its
+// final form).
+carry_fields[F](from: F, to: F, skip: string) -> F
+    var out = to
+
+    for f in operand_fields(to)
+        if f.path == skip then continue
+
+        operand_value(from, f.path) match
+            Some(v) ->
+                with_operand(out, f.path, v) match
+                    Some(x) -> out = x
+                    None -> ()
+            None -> ()
+
+    out
+
+// The place of label `name` among `d`'s labels, or -1.
+private label_place[C](d: Desc[C], name: string) -> i64
+    var k: i64 = 0
+
+    for o in d.operands
+        if o.kind is OkLabel(_)
+            if o.name == name then return k
+
+            k += 1
+
+    -1
+
+// Every state of `t` at each of the values the proofs give it: every value of its units where it has
+// units, else none, all ones and alternate bits.
+private state_values[F, C](t: TargetDesc[F, C]) -> Buf[Buf[u64]]
+    var out: Buf[Buf[u64]] = buf()
+
+    for s in t.states
+        var vs: Buf[u64] = buf()
+
+        if !s.units.is_empty()
+            for v in 0..<(u64(1) << u64(s.units.len()))
+                vs.push(v)
+        else
+            for p in [u64(0), ~u64(0), 0x5555555555555555]
+                vs.push(p & ones64(s.bits))
+
+        out.push(vs)
+
+    out
+
+// Every combination of `vals`, one value of each list: the states the proofs start from.
+private combinations(vals: Buf[Buf[u64]]) -> Buf[Buf[u64]]
+    var out: Buf[Buf[u64]] = buf()
+
+    out.push(buf())
+
+    for vs in vals
+        var next: Buf[Buf[u64]] = buf()
+
+        for c in out
+            for v in vs
+                var x = c.copy()
+
+                x.push(v)
+                next.push(x)
+
+        out = next
+
+    out
+
+// Every defect the proofs find in `t`'s relaxations and symbol roles, one line each; none where `t` states
+// no semantics.
+asm_proof_errors[F, C: Eq](t: TargetDesc[F, C]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    if !t.forms.any((fd) -> fd.desc.sem.is_some()) then return out
+
+    for r in t.roles.symbols
+        val bad = sym_proof(t, r)
+
+        if bad != "" then out.push(s"symbol role of '${form_name(r.form)}': ${bad}")
+
+    for r in t.relaxes
+        val bad = relax_proof(t, r)
+
+        if bad != "" then out.push(s"relaxation of '${form_name(r.form)}': ${bad}")
+
+    out
+
+// The symbol addresses the proof of a role tries, near the instruction, far from it and at the top of an
+// address space of `bits` bits; and the addends.
+private sym_samples(bits: u32) -> Buf[u64]
+    var out: Buf[u64] = buf()
+
+    for v in [PROOF_PC + 0x10, PROOF_PC - 0x22, 0x1234, 0x3456, ones64(bits) - 0xf]
+        out.push(v & ones64(bits))
+
+    out
+
+private val ADDENDS: [3]i64 = [0, 2, -1]
+
+// The first disagreement of twin `r.form` with its final form, or "".
+private sym_proof[F, C: Eq](t: TargetDesc[F, C], r: SymRole[F]) -> string
+    val d = desc_of(t, r.form)
+    val e = desc_of(t, r.final)
+    val fin = form_name(r.final)
+    val o = operand_named(e, r.operand).unwrap()
+    val range = o.kind match
+        OkImm(x) -> x
+        OkLabel(x) -> x
+        _ -> ImmRange(0, 0, 1)
+    val add_range = operand_named(d, r.addend).unwrap().kind match
+        OkImm(x) -> x
+        _ -> ImmRange(0, 0, 1)
+    val label = label_place(e, r.operand)
+    val next = PROOF_PC + shortest_bytes(e)
+    val amask = ones64(t.addr_bits)
+    var reads: usize = 0
+    var ran = 0
+
+    for x in d.operands
+        if reads_value(x) then reads += 1
+
+    for s in sym_samples(t.addr_bits)
+        for a in ADDENDS
+            if range_error(add_range, a) != "" then continue
+
+            val x = i128(s) + i128(a) - (if r.pcrel then i128(PROOF_PC) else 0)
+            val v = sym_part(r, x, t.addr_bits)
+
+            if v < i128(range.lo) || v > i128(range.hi) || range_error(range, i64(v)) != "" then continue
+
+            val twin = with_operand(r.form, r.addend, OvInt(i128(a))).unwrap_or(r.form)
+            val fop = if label >= 0 then carry_fields(r.form, r.final, r.operand)
+                else with_operand(carry_fields(r.form, r.final, r.operand), r.operand, OvInt(v)).unwrap()
+
+            for p in [u64(0), ~u64(0), 0x5555555555555555]
+                for q in [u64(0x1234), ~u64(0)]
+                    val args = buf_filled(reads, q)
+                    var states: Buf[u64] = buf()
+
+                    for sd in t.states
+                        states.push(p & ones64(sd.bits))
+
+                    var ht = AsmHost(args.copy(), buf(), states.copy(), PROOF_PC, next, s, buf())
+                    var hf = AsmHost(args.copy(), buf(), states.copy(), PROOF_PC, next, s, buf())
+                    val et = run_on(t, twin, &ht)
+                    var ef = run_on(t, fop, &hf)
+
+                    // The final form's label is the address its distance names.
+                    if label >= 0 && ef == SeGo(u32(label)) then ef = SeJump((PROOF_PC +% u64.wrap(v)) & amask)
+
+                    // A jump to the next instruction is going on: a twin choosing its next address says it so.
+                    val got = et match
+                        SeJump(z) -> if (z & amask) == (next & amask) then SeNext else SeJump(z & amask)
+                        z -> z
+
+                    ef = ef match
+                        SeJump(z) -> if (z & amask) == (next & amask) then SeNext else ef
+                        z -> z
+                    val a_text = s"${end_text(got)}, ${after_text(ht)}"
+                    val b_text = s"${end_text(ef)}, ${after_text(hf)}"
+
+                    ran += 1
+
+                    if a_text != b_text then return s"at symbol ${s} + ${a}, the twin ${a_text}; '${fin}' with '${r.operand}' = ${v} ${b_text}"
+
+    if ran == 0 then return s"no symbol address the proof tries puts '${r.operand}' of '${fin}' in its range"
+
+    ""
+end sym_proof
+
+// The first disagreement of relaxation `r` with its branch, or "".
+private relax_proof[F, C: Eq](t: TargetDesc[F, C], r: Relax[F]) -> string
+    val d = desc_of(t, r.form)
+    val amask = ones64(t.addr_bits)
+    var lens: Buf[u64] = buf()
+    var total: u64 = 0
+
+    for s in r.steps
+        val e = desc_of(t, s.form)
+        val n = u64(e.encodings[step_encoding(e, s.operand).unwrap()].pattern.bytes.len / 8)
+
+        lens.push(n)
+        total += n
+
+    val past = (PROOF_PC + total) & amask
+
+    // A target every step that goes there by a label reaches from where it is.
+    var target: Option[u64] = None
+
+    for off in [i64(0x100), -0x100, 0x40, -0x40, 0x10, -0x10]
+        var fits = true
+        var at = PROOF_PC
+
+        for k in 0..<r.steps.len()
+            val s = r.steps[k]
+
+            if s.to == RxTarget
+                operand_named(desc_of(t, s.form), s.operand).unwrap().kind match
+                    OkLabel(range) -> if range_error(range, off - i64(at - PROOF_PC)) != "" then fits = false
+                    _ -> ()
+
+            at += lens[k]
+
+        if fits
+            target = Some(u64.wrap(i64(PROOF_PC) + off) & amask)
+            break
+
+    val to = target match
+        Some(x) -> x
+        None -> return "no target address the proof tries is reached by every step that goes there"
+    val where = (a: u64) -> if a == to then "to the target" elif a == past then "past" else s"to ${a}"
+
+    for states in combinations(state_values(t))
+        // The branch itself.
+        var hb = AsmHost(buf(), buf(), states.copy(), PROOF_PC, PROOF_PC + shortest_bytes(d), 0, buf())
+        val b = run_on(t, r.form, &hb) match
+            SeGo(0) -> "to the target"
+            SeNext -> "past"
+            x -> end_text(x)
+
+        // The sequence, step by step, from the same states.
+        var hs = AsmHost(buf(), buf(), states.copy(), PROOF_PC, PROOF_PC, 0, buf())
+        var at = PROOF_PC
+        var seq = "past"
+
+        for k in 0..<r.steps.len()
+            val s = r.steps[k]
+            val e = desc_of(t, s.form)
+            val dest = if s.to == RxTarget then to else past
+            val label = label_place(e, s.operand)
+            val op = if label >= 0 then s.form else with_operand(s.form, s.operand, OvInt(i128(dest))).unwrap()
+
+            hs.pc = at
+            hs.next = (at + lens[k]) & amask
+
+            val end = run_on(t, op, &hs)
+            var done = true
+
+            end match
+                SeNext -> done = false
+                SeGo(j) -> seq = if i64(j) == label then where(dest) else end_text(end)
+                SeJump(a) -> seq = where(a & amask)
+                x -> seq = end_text(x)
+
+            if done then break
+
+            at = (at + lens[k]) & amask
+
+        val a_text = s"${b}, ${after_text(hb)}"
+        val s_text = s"${seq}, ${after_text(hs)}"
+
+        if a_text != s_text
+            var vs: Buf[string] = buf()
+
+            for i in 0..<t.states.len()
+                vs.push(s"${t.states[i].name} = ${states[i]}")
+
+            return s"with ${vs.join(", ")} the branch goes ${a_text}; the steps go ${s_text}"
+
+    ""
+end relax_proof

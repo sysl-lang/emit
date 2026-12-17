@@ -1,0 +1,889 @@
+module sh.sysl.emit.backend
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.hex_string
+import sh.sysl.emit.ir.{Level, OpDesc, RkNone, Checker, InstId, BlockId, ValueId, Func, new_func, SigId, LkInternal, NOWHERE, EFF_CONTROL,
+    EFF_ALL, FuncId, GlobalId, SymFunc, SymGlobal}
+import sh.sysl.emit.obj.{bitty8_target, k48_link_target, CodeRef, RtName, RtSym, FuncPlace, emit_reloc_type, RelocHow, BitField, FmPcRel, CkSigned,
+    TargetDesc as LinkDesc}
+
+// The function assembler (`asm.sysl`, `asm_desc.sysl`, `asm_reloc.sysl`, `asm_check.sysl`; D1490–D1499) on
+// a toy target of its own, `ax`, an 8-bit machine with byte-encoded instructions of 1 to 3 bytes, linked
+// through Bitty8's relocation kinds: a branch with a short and a long encoding, a conditional branch with
+// one encoding that relaxes to its inverse over a jump, a branch with neither, a branch whose short
+// encoding holds only at some distances, and twins naming symbols.
+
+enum AxCls derives Hash
+    AxReg
+
+enum AxOp derives Eq, Hash
+    // `add d, s`, one byte.
+    AxAdd
+    // `br t`: three bytes, or two within -128 to 127.
+    AxBr
+    // `bz t` and `bnz t`: two bytes, within -128 to 127, on the flag `f.z`.
+    AxBz
+    AxBnz
+    // `jmp nn` and `call nn`: three bytes.
+    AxJmp(@immediate nn: i64)
+    AxCall(@immediate nn: i64)
+    // `ldi d, #n`: two bytes.
+    AxLdi(@immediate n: i64)
+    // `odd t`: three bytes, or two where the target is 4 to 6 bytes on.
+    AxOdd
+    // `near t`: two bytes, within -128 to 127, and no relaxation.
+    AxNear
+    // `ret`, one byte.
+    AxRet
+    // A form with no encoding.
+    AxNoEnc
+    // The twins: `call s+a`, `ldi d, #lo(s+a)`, `ldi d, #hi(s+a)`, `br s+a`, `bz s+a`.
+    AxCallS(@operand sym: string, @immediate add: i64)
+    AxLdiLoS(@operand sym: string, @immediate add: i64)
+    AxLdiHiS(@operand sym: GlobalId, @immediate add: i64)
+    AxBrS(@operand sym: string, @immediate add: i64)
+    AxBzS(@operand sym: FuncId, @immediate add: i64)
+end AxOp
+
+private zf(s: Sem) -> SV = s.state("f.z", 1)
+
+ax_shape(op: AxOp) -> Desc[AxCls]
+    val s = new_sem()
+    val near = label[AxCls]("t", -128, 127, 1)
+    val far = label[AxCls]("t", -32768, 32767, 1)
+
+    op match
+        AxAdd ->
+            s.set("d", s.add(s.r("d", 8), s.r("s", 8)))
+            desc([usedef("d", AxReg), use("s", AxReg)], "add {d}, {s}", "0001ddss", [bind("d", "d"), bind("s", "s")]).with_sem(s)
+        AxBr ->
+            s.branch("t")
+            desc([far], "br {t}", "tttttttttttttttt00000010", [bind("t", "t")]).encoded("tttttttt00000011", [bind("t", "t")], [within("t", -128, 127)]).with_sem(s)
+        AxBz ->
+            s.branch_if(zf(s), "t")
+            desc([near], "bz {t}", "tttttttt00000100", [bind("t", "t")]).reads("f").with_sem(s)
+        AxBnz ->
+            s.branch_if(s.bxor(zf(s), s.k(1, 1)), "t")
+            desc([near], "bnz {t}", "tttttttt00000101", [bind("t", "t")]).reads("f").with_sem(s)
+        AxJmp(_) ->
+            s.jump(s.r("nn", 16))
+            desc([imm[AxCls]("nn", 0, 65535)], "jmp {nn}", "nnnnnnnnnnnnnnnn00000110", [bind("n", "nn")]).with_sem(s)
+        AxCall(_) ->
+            s.jump(s.r("nn", 16))
+            desc([imm[AxCls]("nn", 0, 65535)], "call {nn}", "nnnnnnnnnnnnnnnn00000111", [bind("n", "nn")]).with_sem(s)
+        AxLdi(_) ->
+            s.set("d", s.r("n", 8))
+            desc([def("d", AxReg), imm("n", 0, 255)], "ldi {d}, #{n}", "nnnnnnnn001000dd", [bind("d", "d"), bind("n", "n")]).with_sem(s)
+        AxOdd ->
+            s.branch("t")
+            desc([far], "odd {t}", "tttttttttttttttt00001000", [bind("t", "t")]).encoded("tttttttt00001001", [bind("t", "t")], [within("t", 4, 6)]).with_sem(s)
+        AxNear ->
+            s.branch("t")
+            desc([near], "near {t}", "tttttttt00001010", [bind("t", "t")]).with_sem(s)
+        AxRet ->
+            s.jump(s.k(0, 16))
+            desc[AxCls]([], "ret", "00001011", []).with_sem(s)
+        AxNoEnc ->
+            s.jump(s.k(0, 16))
+            syntax_desc[AxCls]([], "noenc").with_sem(s)
+        AxCallS(_, _) ->
+            s.jump(s.sym("sym", s.r("add", 16)))
+            syntax_desc([sym[AxCls]("sym"), imm("add", -32768, 65535)], "call {sym}+{add}").with_sem(s)
+        AxLdiLoS(_, _) ->
+            s.set("d", s.extract(s.sym("sym", s.r("add", 16)), 0, 8))
+            syntax_desc([def("d", AxReg), sym[AxCls]("sym"), imm("add", -32768, 65535)], "ldi {d}, #lo({sym}+{add})").with_sem(s)
+        AxLdiHiS(_, _) ->
+            s.set("d", s.extract(s.sym("sym", s.r("add", 16)), 8, 8))
+            syntax_desc([def("d", AxReg), sym[AxCls]("sym"), imm("add", -32768, 65535)], "ldi {d}, #hi({sym}+{add})").with_sem(s)
+        AxBrS(_, _) ->
+            s.jump(s.sym("sym", s.r("add", 16)))
+            syntax_desc([sym[AxCls]("sym"), imm("add", -32768, 65535)], "br {sym}+{add}").with_sem(s)
+        AxBzS(_, _) ->
+            val to = s.sym("sym", s.r("add", 16))
+
+            s.jump(s.select(zf(s), to, s.next(16)))
+            syntax_desc([sym[AxCls]("sym"), imm("add", -32768, 65535)], "bz {sym}+{add}").reads("f").with_sem(s)
+end ax_shape
+
+private ax_roles() -> Roles[AxOp, AxCls]
+    var r: Roles[AxOp, AxCls] = Roles()
+
+    r.symbols.push(sym_role(AxCallS("", 0), AxCall(0), "nn"))
+    r.symbols.push(sym_role(AxLdiLoS("", 0), AxLdi(0), "n").part(0, 8))
+    r.symbols.push(sym_role(AxLdiHiS(GlobalId(0), 0), AxLdi(0), "n").part(8, 8))
+    r.symbols.push(sym_role(AxBrS("", 0), AxBr, "t").pc_relative())
+    r.symbols.push(sym_role(AxBzS(FuncId(0), 0), AxBz, "t").pc_relative())
+    r
+
+// `bz t` where it does not reach: `bnz past; jmp t`; `bnz t`: `bz past; br t`, the branch's long form.
+private ax_relax() -> Relax[AxOp] = relaxation(AxBz, "t", [relax_step(AxBnz, "t", RxPast), relax_step(AxJmp(0), "nn", RxTarget)])
+
+private ax_relax_near() -> Relax[AxOp] = relaxation(AxBnz, "t", [relax_step(AxBz, "t", RxPast), relax_step(AxBr, "t", RxTarget)])
+
+ax_target() -> TargetDesc[AxOp, AxCls]
+    var banks: Buf[BankDesc] = buf()
+    var classes: Buf[ClassDesc[AxCls]] = buf()
+    var states: Buf[StateDesc] = buf()
+
+    banks.push(bank_desc("r", [0, 1, 2, 3], [], []))
+    classes.push(class_desc(AxReg, "reg", 0, [0, 1, 2, 3], 8))
+    states.push(state_desc("f", 1, ["z"]))
+
+    var t = TargetDesc("ax", banks, classes, describe_forms(op -> ax_shape(op)), states, 16)
+
+    t.roles = ax_roles()
+    t.relaxes.push(ax_relax())
+    t.relaxes.push(ax_relax_near())
+    t
+
+struct AxL
+end AxL
+
+impl Level for AxL
+    type Op = AxOp
+    type Ty = AxCls
+    type Rule = AxCls
+    type Env = u32
+
+    desc(op: AxOp) -> OpDesc[AxCls]
+        val branch = op == AxBr || op == AxBz || op == AxBnz || op == AxOdd || op == AxNear
+        val term = branch || op == AxRet || op is AxJmp(_)
+
+        OpDesc(if term then EFF_CONTROL else if op is AxCall(_) || op is AxCallS(_, _) then EFF_ALL else 0, false, term, branch, RkNone, 0, 0, false,
+            use_count(ax_shape(op)), AxReg)
+
+    word(op: AxOp) -> string = op_word(ax_shape(op), op)
+
+    ty_text(env: u32, t: AxCls) -> string = "reg"
+
+    refers(c: *Checker[AxL], i: InstId) -> string = ""
+
+    check(c: *Checker[AxL], b: BlockId, i: InstId) = ()
+end Level
+
+// The description each test assembles with; a test that changes it says so.
+@thread_local
+var AX_DESC: Option[TargetDesc[AxOp, AxCls]] = None
+
+struct AxT
+end AxT
+
+impl Target for AxT
+    type L = AxL
+
+    description() -> TargetDesc[AxOp, AxCls] = AX_DESC match
+        Some(t) -> t
+        None -> ax_target()
+end Target
+
+// -- building and assembling toy functions --------------------------------------------------------------
+
+private af() -> &Func[AxL]
+    AX_DESC = None
+    new_func[AxL]("f", SigId(0), LkInternal, [])
+
+// An operation at the end of block `b` with as many results as its form writes; its first, or an invalid
+// value.
+private ai(f: &Func[AxL], b: BlockId, op: AxOp, args: []const ValueId = [], to: []const BlockId = []) -> ValueId
+    var rs: Buf[AxCls] = buf()
+    var ss: Buf[(BlockId, []const ValueId)] = buf()
+
+    for o in ax_shape(op).operands
+        if writes_value(o) then rs.push(AxReg)
+
+    for b2 in to
+        ss.push((b2, []))
+
+    val i = f.inst(b, op, args, rs.view(), ss.view(), 0, "", NOWHERE)
+
+    if rs.is_empty() then ValueId(0) else f.inst_at(i).result(0)
+
+// `n` additions at the end of `b`, each of one byte.
+private pad(f: &Func[AxL], b: BlockId, n: u32)
+    val v = ai(f, b, AxLdi(1))
+
+    for _ in 0..<n
+        ai(f, b, AxAdd, [v, v])
+
+// Register 1 for every value of `f`.
+private regs_of(f: &Func[AxL]) -> Buf[PReg]
+    var out: Buf[PReg] = buf()
+
+    // One past the values: a test's `ValueId(0)` of a function with none is register 1 too.
+    out.resize(f.values.len() + 1, 1)
+    out
+
+private ax(f: &Func[AxL]) -> Result[AsmCode, string] = assemble_func[AxT](f, regs_of(f), bitty8_target())
+
+private ref_line(r: CodeRef) -> string
+    val to = r.to match
+        RtName(n) -> n
+        RtSym(SymFunc(g)) -> s"func ${u32(g)}"
+        RtSym(SymGlobal(g)) -> s"global ${u32(g)}"
+
+    s"${r.at} ${r.rel.name} ${to} ${r.addend}"
+
+private refs_text(c: AsmCode) -> string
+    var out: Buf[string] = buf()
+
+    for r in c.refs
+        out.push(ref_line(r))
+
+    out.join("; ")
+
+private hex(b: []const u8) -> string = hex_string(b)
+
+// The layout's lines, `;`-joined, leaving out the padding's lines.
+private shape_text(c: AsmCode) -> string
+    var out: Buf[string] = buf()
+
+    for l in c.layout
+        if !l.ends_with(" AxAdd") && !l.ends_with(" AxLdi") then out.push(l)
+
+    out.join("; ")
+
+private lines_of(b: Buf[string]) -> string = b.join("\n")
+
+// -- the description ------------------------------------------------------------------------------------
+
+@test
+asm_the_toy_is_sound()
+    assert_eq(lines_of(verify_target(ax_target())), "")
+
+// A description of forms whose only encodings are `bits` bits long, one form each.
+private widths(bits: []const u32) -> TargetDesc[AxOp, AxCls]
+    var fs: Buf[FormDesc[AxOp, AxCls]] = buf()
+
+    for b in bits
+        var p = ""
+
+        for _ in 0..<b
+            p = p + "0"
+
+        fs.push(FormDesc(Form(AxRet, "w"), desc[AxCls]([], "w", p, [])))
+
+    TargetDesc("w", buf(), buf(), fs)
+
+@test
+asm_code_is_aligned_to_the_greatest_common_divisor_of_the_encodings()
+    assert_eq(code_align(ax_target()), 1)
+    assert_eq(code_align(widths([16, 32])), 2)
+    assert_eq(code_align(widths([32])), 4)
+    assert_eq(code_align(widths([32, 64])), 4)
+    assert_eq(code_align(widths([24, 16])), 1)
+    // A target with no encoding at all keeps no alignment.
+    assert_eq(code_align(widths([])), 1)
+
+@test
+asm_the_relocations_each_role_and_step_takes()
+    assert_eq(lines_of(reloc_table(bitty8_target(), ax_target())),
+        "AxCallS: 'nn' of AxCall (encoding 1) by abs16 at byte 1, addend + 0\n" +
+        "AxLdiLoS: 'n' of AxLdi (encoding 1) by lo8 at byte 1, addend + 0\n" +
+        "AxLdiHiS: 'n' of AxLdi (encoding 1) by hi8 at byte 1, addend + 0\n" +
+        "AxBrS: 't' of AxBr: no relocation of bitty8-none writes it\n" +
+        "AxBzS: 't' of AxBz (encoding 1) by rel8 at byte 1, addend + 1\n" +
+        "relaxation of AxBz, step 2: 'nn' of AxJmp (encoding 1) by abs16 at byte 1, addend + 0")
+    // The 48K's kinds write none of a byte machine's fields.
+    assert_eq(lines_of(reloc_table(k48_link_target(), ax_target())),
+        "AxCallS: 'nn' of AxCall: no relocation of k48-none writes it\n" +
+        "AxLdiLoS: 'n' of AxLdi: no relocation of k48-none writes it\n" +
+        "AxLdiHiS: 'n' of AxLdi: no relocation of k48-none writes it\n" +
+        "AxBrS: 't' of AxBr: no relocation of k48-none writes it\n" +
+        "AxBzS: 't' of AxBz: no relocation of k48-none writes it\n" +
+        "relaxation of AxBz, step 2: 'nn' of AxJmp: no relocation of k48-none writes it")
+
+// -- which relocation kind writes an operand ---------------------------------------------------------------
+
+// A one-operand description of a 32-bit instruction, its operand `x` (`lo` to `hi`, scaled by `sc`) held
+// as `b`, a label where `lab` says.
+private one(b: Bind, lo: i64, hi: i64, sc: i64, lab: bool = false) -> Desc[AxCls] =
+    desc([if lab then label[AxCls]("x", lo, hi, sc) else imm[AxCls]("x", lo, hi, sc)], "x {x}", "xxxxxxxxxxxxxxxxxxxxx00000000000", [b])
+
+private fit_text(f: Option[RelocFit]) -> string = f match
+    Some(x) -> s"${x.kind} at ${x.at} ${x.delta}"
+    None -> "none"
+
+private fit48(d: Desc[AxCls], pcrel: bool, shift: u32 = 0, bits: u32 = 0) -> string =
+    fit_text(fit_reloc(k48_link_target(), d, d.encodings[0], "x", pcrel, shift, bits))
+
+@test
+asm_a_kind_fits_where_it_sends_every_bit_where_the_encoding_does()
+    // The 48K's b21: a distance in halfwords, 21 bits from bit 11 of a 4-byte word.
+    assert_eq(fit48(one(bind("x", "x"), -2097152, 2097150, 2, true), true), "6 at 0 0")
+    // A distance in bytes is not one in halfwords.
+    assert_eq(fit48(one(bind("x", "x"), -1048576, 1048575, 1, true), true), "none")
+    // In words, neither.
+    assert_eq(fit48(one(bind("x", "x"), -4194304, 4194300, 4, true), true), "none")
+    // An absolute address is not a distance: abs21-in-halfwords is no kind of the format.
+    assert_eq(fit48(one(bind("x", "x"), 0, 4194302, 2), false), "none")
+    // The high 21 bits of an address, absolute and PC-relative.
+    assert_eq(fit48(one(bind("x", "x"), 0, 2097151, 1), false, 11), "1 at 0 0")
+    assert_eq(fit48(one(bind("x", "x"), 0, 2097151, 1), true, 11), "3 at 0 0")
+    // The same field as a whole address fits nothing: bits 0 to 20 are not where hi21 takes its bits.
+    assert_eq(fit48(one(bind("x", "x"), 0, 2097151, 1), false), "none")
+
+@test
+asm_a_part_of_an_address_fits_only_where_its_bits_do()
+    // Bits 11 up, but only 10 of them: hi21 writes 21.
+    assert_eq(fit48(one(bind("x", "x"), 0, 2097151, 1), false, 11, 10), "none")
+    // A field holding the operand from its bit 1 sends bit 12 of the address to bit 11.
+    assert_eq(fit48(one(bind_part("x", "x", 1), 0, 4194303, 1), false, 11), "none")
+
+@test
+asm_a_complemented_or_biased_part_fits_nothing()
+    assert_eq(fit48(one(bind_part("x", "x", 0, 2, true), -2097152, 2097150, 2, true), true), "none")
+    // A biased whole operand fits, the bias moved into the addend; a biased part does not.
+    assert_eq(fit48(one(bind_part("x", "x", 0, 0, false, 4), -2097148, 2097150, 2, true), true), "6 at 0 -4")
+    assert_eq(fit48(one(bind_part("x", "x", 0, 0, false, 4), 0, 2097151, 1), false, 11), "none")
+
+@test
+asm_an_operand_held_nowhere_or_named_by_no_operand_fits_nothing()
+    val d = desc([imm[AxCls]("x", 0, 2097151), imm("y", 0, 1)], "x {x}", "xxxxxxxxxxxxxxxxxxxxx00000000000", [bind("x", "x")])
+
+    assert_eq(fit_text(fit_reloc(k48_link_target(), d, d.encodings[0], "y", false, 11, 0)), "none")
+    assert_eq(fit_text(fit_reloc(k48_link_target(), d, d.encodings[0], "z", false, 11, 0)), "none")
+
+@test
+asm_a_field_split_in_two_fits_only_if_the_parts_agree()
+    // Two fields of one operand: the low 10 bits and the high 11, in their places, fit as one.
+    val d = desc([imm[AxCls]("x", 0, 2097151)], "x {x}", "hhhhhhhhhhhllllllllll00000000000", [bind_part("l", "x", 0), bind_part("h", "x", 10)])
+
+    assert_eq(fit_text(fit_reloc(k48_link_target(), d, d.encodings[0], "x", false, 11, 0)), "1 at 0 0")
+
+    // Swapped, they put the high bits low.
+    val e = desc([imm[AxCls]("x", 0, 2097151)], "x {x}", "hhhhhhhhhhhllllllllll00000000000", [bind_part("l", "x", 11), bind_part("h", "x", 0)])
+
+    assert_eq(fit_text(fit_reloc(k48_link_target(), e, e.encodings[0], "x", false, 11, 0)), "none")
+
+    // Parts of one operand that disagree on the bias fit nothing.
+    val g = desc([imm[AxCls]("x", 0, 2097151)], "x {x}", "hhhhhhhhhhhllllllllll00000000000",
+        [bind_part("l", "x", 0, 0, false, 1), bind_part("h", "x", 10)])
+
+    assert_eq(fit_text(fit_reloc(k48_link_target(), g, g.encodings[0], "x", false, 11, 0)), "none")
+
+@test
+asm_a_kind_fits_at_the_byte_its_bytes_start_at()
+    // A byte field in the second byte of two, and in the first.
+    val hi = desc([imm[AxCls]("x", 0, 255)], "x {x}", "xxxxxxxx00000000", [bind("x", "x")])
+    val lo = desc([imm[AxCls]("x", 0, 255)], "x {x}", "00000000xxxxxxxx", [bind("x", "x")])
+
+    assert_eq(fit_text(fit_reloc(bitty8_target(), hi, hi.encodings[0], "x", false, 0, 8)), "1 at 1 0")
+    assert_eq(fit_text(fit_reloc(bitty8_target(), lo, lo.encodings[0], "x", false, 0, 8)), "1 at 0 0")
+    assert_eq(fit_text(fit_reloc(bitty8_target(), lo, lo.encodings[0], "x", false, 8, 8)), "2 at 0 0")
+    // A PC-relative byte in the second byte: the addend makes up the byte's place.
+    assert_eq(fit_text(fit_reloc(bitty8_target(), hi, hi.encodings[0], "x", true, 0, 0)), "3 at 1 1")
+    assert_eq(fit_text(fit_reloc(bitty8_target(), lo, lo.encodings[0], "x", true, 0, 0)), "3 at 0 0")
+    // A byte straddling two is no kind's.
+    val mid = desc([imm[AxCls]("x", 0, 255)], "x {x}", "0000xxxxxxxx0000", [bind("x", "x")])
+
+    assert_eq(fit_text(fit_reloc(bitty8_target(), mid, mid.encodings[0], "x", false, 0, 8)), "none")
+
+@test
+asm_a_whole_address_keeps_its_kinds_scale()
+    // A kind taking a distance's bits 1 to 21 unscaled sends them where b21 does, but it would neither
+    // check the distance is even nor say it is halfwords: a halfword field is not its.
+    var fs: Buf[BitField] = buf()
+
+    fs.push(BitField(1, 21, 11))
+
+    var hows: Buf[RelocHow] = buf()
+
+    hows.push(RelocHow("bits", FmPcRel, 4, 0, 22, CkSigned, true, fs))
+
+    val link = LinkDesc("odd", 2, 0, 0, hows, buf())
+    val d = one(bind("x", "x"), -2097152, 2097150, 2, true)
+
+    assert_eq(fit_text(fit_reloc(link, d, d.encodings[0], "x", true, 0, 0)), "none")
+    assert_eq(fit48(d, true), "6 at 0 0")
+
+@test
+asm_a_part_takes_only_its_bits_of_a_wider_field()
+    // The low byte of an address in a 16-bit field fits LO8 at its first byte only as a part of 8 bits.
+    val d = desc([imm[AxCls]("x", 0, 65535)], "x {x}", "xxxxxxxxxxxxxxxx", [bind("x", "x")])
+
+    assert_eq(fit_text(fit_reloc(bitty8_target(), d, d.encodings[0], "x", false, 0, 8)), "1 at 0 0")
+    assert_eq(fit_text(fit_reloc(bitty8_target(), d, d.encodings[0], "x", false, 0, 9)), "none")
+    assert_eq(fit_text(fit_reloc(bitty8_target(), d, d.encodings[0], "x", false, 0, 0)), "0 at 0 0")
+
+@test
+asm_a_role_takes_its_part_of_the_address()
+    val lo = sym_role(AxLdiLoS("", 0), AxLdi(0), "n").part(0, 8)
+    val hi = sym_role(AxLdiLoS("", 0), AxLdi(0), "n").part(8, 8)
+    val pc = sym_role(AxBrS("", 0), AxBr, "t").pc_relative()
+    val pchi = sym_role(AxBrS("", 0), AxBr, "t").pc_relative().part(8, 0)
+
+    assert_eq(sym_part(lo, 0x1234, 16), 0x34)
+    assert_eq(sym_part(hi, 0x1234, 16), 0x12)
+    // An address wraps at its width.
+    assert_eq(sym_part(hi, 0x11234, 16), 0x12)
+    // A distance is signed, and its high part shifts arithmetically.
+    assert_eq(sym_part(pc, -3, 16), -3)
+    assert_eq(sym_part(pc, 0xfffd, 16), -3)
+    assert_eq(sym_part(pchi, -0x300, 16), -3)
+    assert_eq(sym_part(pchi, 0x7f00, 16), 0x7f)
+
+@test
+asm_a_relocated_field_holds_zeros_whatever_its_range()
+    // `call`'s address made to start at 1: the assembler encodes 1, then clears the bits the linker fills.
+    val f = af()
+
+    ai(f, f.entry(), AxCallS("puts", 0))
+
+    val call = desc([imm[AxCls]("nn", 1, 65535)], "call {nn}", "nnnnnnnnnnnnnnnn00000111", [bind("n", "nn")]).with_sem(call_sem())
+    var t = ax_target()
+    var fd = t.forms[form_index(AxCall(0))]
+
+    fd.desc = call
+    t.forms[form_index(AxCall(0))] = fd
+    AX_DESC = Some(t)
+    assert_eq(hex(ax(f).unwrap().bytes.view()), "070000")
+    AX_DESC = None
+
+private call_sem() -> Sem
+    val s = new_sem()
+
+    s.jump(s.r("nn", 16))
+    s
+
+// -- layout --------------------------------------------------------------------------------------------
+
+@test
+asm_straight_line_code()
+    val f = af()
+    val e = f.entry()
+    val v = ai(f, e, AxLdi(0x5a))
+
+    ai(f, e, AxAdd, [v, v])
+    ai(f, e, AxRet)
+
+    val c = ax(f).unwrap()
+
+    // ldi r1, #0x5a; add r1, r1; ret.
+    assert_eq(hex(c.bytes.view()), "215a150b")
+    assert_eq(refs_text(c), "")
+    assert_eq(lines_of(c.layout), "0 AxLdi\n2 AxAdd\n3 AxRet")
+    assert_eq(c.name, "f")
+    assert_eq(c.passes, 1)
+
+@test
+asm_an_empty_function_is_no_bytes()
+    val f = af()
+    val c = ax(f).unwrap()
+
+    assert_eq(hex(c.bytes.view()), "")
+    assert_eq(lines_of(c.layout), "")
+    assert_eq(c.passes, 1)
+
+@test
+asm_a_loop_branches_back()
+    val f = af()
+    val e = f.entry()
+    val l = f.block(f.body(), [], "l")
+    val x = f.block(f.body(), [], "x")
+    val v = ai(f, e, AxLdi(1))
+
+    ai(f, e, AxBr, [], [l])
+    ai(f, l, AxAdd, [v, v])
+    ai(f, l, AxBz, [], [l, x])
+    ai(f, x, AxRet)
+
+    val c = ax(f).unwrap()
+
+    // ldi; br +2; add; bz -1; ret.
+    assert_eq(hex(c.bytes.view()), "210103021504ff0b")
+    assert_eq(lines_of(c.layout), "0 AxLdi\n2 AxBr encoding 2\n4 AxAdd\n5 AxBz\n7 AxRet")
+    assert_eq(c.passes, 1)
+
+@test
+asm_a_block_with_nothing_in_it_is_where_the_next_starts()
+    val f = af()
+    val e = f.entry()
+    val l = f.block(f.body(), [], "l")
+    val x = f.block(f.body(), [], "x")
+
+    ai(f, e, AxBr, [], [l])
+    ai(f, x, AxRet)
+
+    // `l` is empty and in the layout: a branch to it goes where `x` starts.
+    assert_eq(hex(ax(f).unwrap().bytes.view()), "03020b")
+
+@test
+asm_the_layout_follows_the_bodys_block_order()
+    val f = af()
+    val e = f.entry()
+    val a = f.block(f.body(), [], "a")
+    val b = f.block(f.body(), [], "b")
+
+    ai(f, e, AxBr, [], [b])
+    ai(f, a, AxRet)
+    ai(f, b, AxBr, [], [a])
+
+    // Laid out e, a, b: the first branch goes on 3 bytes, the second back 1.
+    assert_eq(hex(ax(f).unwrap().bytes.view()), "0303" + "0b" + "03ff")
+
+    // Reordered b before a.
+    val g = af()
+    val e2 = g.entry()
+    val a2 = g.block(g.body(), [], "a")
+    val b2 = g.block(g.body(), [], "b")
+
+    ai(g, e2, AxBr, [], [b2])
+    ai(g, a2, AxRet)
+    ai(g, b2, AxBr, [], [a2])
+    var order = g.regions[0].blocks
+
+    order[1] = b2
+    order[2] = a2
+    assert_eq(hex(ax(g).unwrap().bytes.view()), "0302" + "0302" + "0b")
+
+@test
+asm_a_branch_falls_through_to_the_next_block()
+    val f = af()
+    val e = f.entry()
+    val t = f.block(f.body(), [], "t")
+    val n = f.block(f.body(), [], "n")
+
+    ai(f, e, AxBz, [], [t, n])
+    ai(f, n, AxRet)
+    ai(f, t, AxRet)
+
+    // bz +3 falls through to `n`... but `t` comes first in the body, so it does not.
+    assert_eq(ax(f).unwrap_err(), "@f: 'AxBz' falls through to block 2, which does not follow block 0")
+
+    val g = af()
+    val e2 = g.entry()
+    val n2 = g.block(g.body(), [], "n")
+    val t2 = g.block(g.body(), [], "t")
+
+    ai(g, e2, AxBz, [], [t2, n2])
+    ai(g, n2, AxRet)
+    ai(g, t2, AxRet)
+    assert_eq(hex(ax(g).unwrap().bytes.view()), "04030b0b")
+
+// -- relaxation --------------------------------------------------------------------------------------------
+
+// A function whose entry branches by `op` to a block `gap` bytes past the branch's end (`gap` of 0 the
+// next), and whose last block returns.
+private forward(op: AxOp, gap: u32) -> &Func[AxL]
+    val f = af()
+    val e = f.entry()
+    val p = f.block(f.body(), [], "p")
+    val t = f.block(f.body(), [], "t")
+    val v = ValueId(0)
+
+    if op == AxBz || op == AxBnz then ai(f, e, op, [], [t, p]) else ai(f, e, op, [], [t])
+
+    for _ in 0..<gap
+        ai(f, p, AxAdd, [v, v])
+
+    ai(f, t, AxRet)
+    f
+
+// A function whose block `l` is `gap` bytes of additions before a branch by `op` back to `l`.
+private backward(op: AxOp, gap: u32) -> &Func[AxL]
+    val f = af()
+    val e = f.entry()
+    val l = f.block(f.body(), [], "l")
+    val x = f.block(f.body(), [], "x")
+    val v = ValueId(0)
+
+    ai(f, e, AxRet)
+
+    for _ in 0..<gap
+        ai(f, l, AxAdd, [v, v])
+
+    if op == AxBz then ai(f, l, op, [], [l, x]) else ai(f, l, op, [], [l])
+    ai(f, x, AxRet)
+    f
+
+@test
+asm_a_short_branch_reaches_its_limit_forward_and_no_further()
+    // Reaching 127 bytes on: the branch is 2 bytes, the gap 125.
+    val at = ax(forward(AxBz, 125)).unwrap()
+
+    assert_eq(shape_text(at), "0 AxBz; 127 AxRet")
+    assert_eq(hex(at.bytes[0..<2]), "047f")
+
+    // One more and it relaxes: bnz over the jmp, the jmp to the function's own byte 131.
+    val past = ax(forward(AxBz, 126)).unwrap()
+
+    assert_eq(shape_text(past), "0 AxBz relaxation 1: AxBnz AxJmp; 131 AxRet")
+    assert_eq(hex(past.bytes[0..<5]), "0505060000")
+    assert_eq(refs_text(past), "3 abs16 f 131")
+    assert_eq(past.passes, 2)
+
+@test
+asm_a_short_branch_reaches_its_limit_backward_and_no_further()
+    // Back 128 bytes: the gap is 128, the branch at its end.
+    val at = ax(backward(AxBz, 128)).unwrap()
+
+    assert_eq(shape_text(at), "0 AxRet; 129 AxBz; 131 AxRet")
+    assert_eq(hex(at.bytes[129..<131]), "0480")
+
+    val past = ax(backward(AxBz, 129)).unwrap()
+
+    assert_eq(shape_text(past), "0 AxRet; 130 AxBz relaxation 1: AxBnz AxJmp; 135 AxRet")
+    assert_eq(hex(past.bytes[130..<135]), "0505060000")
+    assert_eq(refs_text(past), "133 abs16 f 1")
+
+@test
+asm_an_unconditional_branch_takes_its_longer_encoding_past_the_short_ones_reach()
+    assert_eq(shape_text(ax(forward(AxBr, 125)).unwrap()), "0 AxBr encoding 2; 127 AxRet")
+    assert_eq(shape_text(ax(forward(AxBr, 126)).unwrap()), "0 AxBr encoding 1; 129 AxRet")
+    assert_eq(hex(ax(forward(AxBr, 126)).unwrap().bytes[0..<3]), "028100")
+    assert_eq(shape_text(ax(backward(AxBr, 128)).unwrap()), "0 AxRet; 129 AxBr encoding 2; 131 AxRet")
+    assert_eq(shape_text(ax(backward(AxBr, 129)).unwrap()), "0 AxRet; 130 AxBr encoding 1; 133 AxRet")
+    assert_eq(hex(ax(backward(AxBr, 129)).unwrap().bytes[130..<133]), "027fff")
+
+@test
+asm_one_branch_growing_pushes_another_out_of_reach()
+    // `bz` reaches `q` 127 bytes on, over `br`; `br` does not reach `t`. The first pass grows `br`, which
+    // moves `q` a byte further: the second grows `bz`, and the third finds both hold.
+    val f = af()
+    val e = f.entry()
+    val m = f.block(f.body(), [], "m")
+    val p = f.block(f.body(), [], "p")
+    val q = f.block(f.body(), [], "q")
+    val r = f.block(f.body(), [], "r")
+    val t = f.block(f.body(), [], "t")
+    val v = ValueId(0)
+
+    ai(f, e, AxBz, [], [q, m])
+    ai(f, m, AxBr, [], [t])
+
+    for _ in 0..<123
+        ai(f, p, AxAdd, [v, v])
+
+    ai(f, q, AxRet)
+
+    for _ in 0..<10
+        ai(f, r, AxAdd, [v, v])
+
+    ai(f, t, AxRet)
+
+    val c = ax(f).unwrap()
+
+    assert_eq(shape_text(c), "0 AxBz relaxation 1: AxBnz AxJmp; 5 AxBr encoding 1; 131 AxRet; 142 AxRet")
+    assert_eq(c.passes, 3)
+
+@test
+asm_growth_is_monotone_where_a_shorter_way_would_hold_again()
+    // `odd` is short only 4 to 6 bytes from its target. One byte past it, the target is 3 bytes on when
+    // `odd` is short and 4 when long: short does not hold, so it grows; grown, short would hold. A rule
+    // choosing each pass's shortest that holds flips between the two for ever; growth never shrinks, so
+    // it settles long on the second pass.
+    val c = ax(forward(AxOdd, 1)).unwrap()
+
+    assert_eq(shape_text(c), "0 AxOdd encoding 1; 4 AxRet")
+    assert_eq(hex(c.bytes.view()), "080400" + "15" + "0b")
+    assert_eq(c.passes, 2)
+    // Two bytes past, short holds from the start.
+    assert_eq(shape_text(ax(forward(AxOdd, 2)).unwrap()), "0 AxOdd encoding 2; 4 AxRet")
+    assert_eq(ax(forward(AxOdd, 2)).unwrap().passes, 1)
+
+@test
+asm_a_branch_no_way_reaches_is_refused()
+    assert_eq(ax(forward(AxNear, 125)).unwrap().layout[0], "0 AxNear")
+    assert_eq(ax(forward(AxNear, 126)).unwrap_err(), "@f: 'AxNear' at 0: label 't' of 'AxNear': 128 is not within -128 to 127")
+    assert_eq(ax(backward(AxNear, 129)).unwrap_err(), "@f: 'AxNear' at 130: label 't' of 'AxNear': -129 is not within -128 to 127")
+
+@test
+asm_a_relaxation_to_a_label_reaches_as_far_as_its_step_does()
+    // `bnz` relaxes to `bz` over a long `br`, which reaches 32767 bytes from its start, 2 past the
+    // relaxation's.
+    val at = ax(forward(AxBnz, 32764)).unwrap()
+
+    assert_eq(shape_text(at), "0 AxBnz relaxation 1: AxBz AxBr; 32769 AxRet")
+    assert_eq(hex(at.bytes[0..<5]), "0405" + "02ff7f")
+    assert_eq(refs_text(at), "")
+
+@test
+asm_a_relaxation_whose_step_does_not_reach_is_refused()
+    assert_eq(ax(forward(AxBnz, 32765)).unwrap_err(),
+        "@f: 'AxBnz' at 0: label 't' of 'AxBnz': 32770 is not within -128 to 127, and no relaxation of it reaches")
+
+@test
+asm_a_relaxations_address_no_kind_writes_is_refused()
+    val f = forward(AxBz, 200)
+
+    assert_eq(assemble_func[AxT](f, regs_of(f), k48_link_target()).unwrap_err(),
+        "@f: the relaxation of 'AxBz' holds an address in 'nn' of 'AxJmp', and no relocation of k48-none writes it")
+
+// -- symbols -----------------------------------------------------------------------------------------------
+
+@test
+asm_a_call_to_a_symbol_is_a_relocation()
+    val f = af()
+    val e = f.entry()
+
+    ai(f, e, AxCallS("puts", 0))
+    ai(f, e, AxCallS("puts", -3))
+    ai(f, e, AxRet)
+
+    val c = ax(f).unwrap()
+
+    assert_eq(hex(c.bytes.view()), "070000" + "070000" + "0b")
+    assert_eq(refs_text(c), "1 abs16 puts 0; 4 abs16 puts -3")
+    assert_eq(lines_of(c.layout), "0 AxCall\n3 AxCall\n6 AxRet")
+
+@test
+asm_a_global_s_halves_are_relocations()
+    val f = af()
+    val e = f.entry()
+
+    ai(f, e, AxLdiLoS("table", 5))
+    ai(f, e, AxLdiHiS(GlobalId(3), 5))
+
+    val c = ax(f).unwrap()
+
+    // ldi r1 twice, the immediates zeros.
+    assert_eq(hex(c.bytes.view()), "2100" + "2100")
+    assert_eq(refs_text(c), "1 lo8 table 5; 3 hi8 global 3 5")
+
+@test
+asm_a_branch_to_a_function_is_pc_relative()
+    val f = af()
+    val e = f.entry()
+    val n = f.block(f.body(), [], "n")
+
+    ai(f, e, AxBzS(FuncId(2), 0), [], [n])
+    ai(f, n, AxRet)
+
+    val c = ax(f).unwrap()
+
+    assert_eq(hex(c.bytes.view()), "0400" + "0b")
+    // `rel8` counts from its byte, 1 past the branch's start: the addend gives it back.
+    assert_eq(refs_text(c), "1 rel8 func 2 1")
+
+@test
+asm_a_symbol_no_kind_writes_is_refused()
+    val f = af()
+
+    ai(f, f.entry(), AxBrS("far", 0))
+    assert_eq(ax(f).unwrap_err(), "@f: 'AxBrS' refers to 'far', and no encoding of 'AxBr' has a relocation of bitty8-none that writes 't'")
+
+    val g = af()
+
+    ai(g, g.entry(), AxCallS("x", 0))
+    assert_eq(assemble_func[AxT](g, buf(), k48_link_target()).unwrap_err(),
+        "@f: 'AxCallS' refers to 'x', and no encoding of 'AxCall' has a relocation of k48-none that writes 'nn'")
+
+    val h = af()
+
+    ai(h, h.entry(), AxLdiHiS(GlobalId(7), 0))
+    assert_eq(assemble_func[AxT](h, buf(), k48_link_target()).unwrap_err(),
+        "@f: 'AxLdiHiS' refers to global 7, and no encoding of 'AxLdi' has a relocation of k48-none that writes 'n'")
+
+@test
+asm_a_twin_naming_no_symbol_is_refused()
+    val f = af()
+
+    ai(f, f.entry(), AxCallS("", 0))
+    assert_eq(ax(f).unwrap_err(), "@f: 'AxCallS' names no symbol in 'sym'")
+
+// -- refusals of the function's shape -------------------------------------------------------------------
+
+@test
+asm_a_form_with_no_encoding_is_refused()
+    val f = af()
+
+    ai(f, f.entry(), AxNoEnc)
+    assert_eq(ax(f).unwrap_err(), "@f: 'AxNoEnc' has no encoding")
+
+@test
+asm_successors_the_form_has_no_label_for_are_refused()
+    val f = af()
+    val e = f.entry()
+    val a = f.block(f.body(), [], "a")
+    val b = f.block(f.body(), [], "b")
+
+    ai(f, e, AxRet, [], [a, b])
+    assert_eq(ax(f).unwrap_err(), "@f: 'AxRet' has 2 successors, and its form names 0 labels")
+
+    val g = af()
+
+    ai(g, g.entry(), AxBr)
+    assert_eq(ax(g).unwrap_err(), "@f: 'AxBr' has 0 successors, and its form names 1 label")
+
+    val h = af()
+    val e3 = h.entry()
+    val a3 = h.block(h.body(), [], "a")
+
+    ai(h, e3, AxBz, [], [a3, a3, a3])
+    assert_eq(ax(h).unwrap_err(), "@f: 'AxBz' has 3 successors, and its form names 1 label")
+
+@test
+asm_too_few_values_are_refused()
+    val f = af()
+
+    ai(f, f.entry(), AxAdd, [ValueId(0)])
+    assert_eq(ax(f).unwrap_err(), "@f: 'AxAdd' has 1 value read, and its form has more")
+
+    val g = af()
+
+    g.inst(g.entry(), AxLdi(1), [], [], [], 0, "", NOWHERE)
+    assert_eq(ax(g).unwrap_err(), "@f: 'AxLdi' has 0 results, and its form has more")
+
+@test
+asm_structured_regions_are_refused()
+    val f = af()
+
+    f.inst(f.entry(), AxRet, [], [], [], 1, "", NOWHERE)
+    assert_eq(ax(f).unwrap_err(), "@f: it holds 1 structured region; the assembler lays out flat code")
+
+    val g = af()
+
+    g.inst(g.entry(), AxRet, [], [], [], 2, "", NOWHERE)
+    assert_eq(ax(g).unwrap_err(), "@f: it holds 2 structured regions; the assembler lays out flat code")
+
+@test
+asm_a_register_no_value_was_given_is_refused()
+    val f = af()
+    val v = ai(f, f.entry(), AxLdi(1))
+
+    ai(f, f.entry(), AxAdd, [v, v])
+    // No registers at all: each value's is -1, which no class holds.
+    assert(assemble_func[AxT](f, buf(), bitty8_target()).unwrap_err().starts_with("@f: 'AxLdi' at 0: "))
+
+// -- a module's code ---------------------------------------------------------------------------------------
+
+@test
+asm_a_modules_functions_are_placed_in_order_at_their_alignment()
+    val r = CodeRef(1, RtName("g"), emit_reloc_type(bitty8_target(), 0), 2)
+    var a = AsmCode("a", buf(), buf(), buf(), 1)
+    var b = AsmCode("b", buf(), buf(), buf(), 1)
+    var c = AsmCode("c", buf(), buf(), buf(), 1)
+
+    a.bytes.extend([1, 2, 3])
+    a.refs.push(r)
+    b.bytes.extend([4, 5])
+    b.refs.push(r)
+    c.bytes.extend([6])
+
+    var fs: Buf[AsmCode] = buf()
+
+    fs.push(a)
+    fs.push(b)
+    fs.push(c)
+
+    val code = module_code(fs, 2)
+
+    assert_eq(hex(code.bytes.view()), "010203000405" + "06")
+    assert_eq(code.funcs.len(), 3)
+    assert(code.funcs[0] == FuncPlace("a", 0, 3))
+    assert(code.funcs[1] == FuncPlace("b", 4, 2))
+    assert(code.funcs[2] == FuncPlace("c", 6, 1))
+    assert_eq(code.refs.len(), 2)
+    assert_eq(code.refs[0].at, 1)
+    assert_eq(code.refs[1].at, 5)
+    assert_eq(code.refs[1].addend, 2)
+    assert_eq(code.align, 2)
+
+    fs.pop()
+
+    val one = module_code(fs, 1)
+
+    assert_eq(hex(one.bytes.view()), "0102030405")
+    assert_eq(one.funcs[1].at, 3)
+    assert_eq(module_code(buf(), 4).bytes.len(), 0)

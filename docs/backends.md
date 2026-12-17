@@ -157,8 +157,9 @@ predicate's encoder. The rules are:
 - For a variable-length ISA, an encoding is a **sequence of units**, each with its own pattern: x86's
   prefixes, opcode, ModRM, SIB, displacement and immediate. The forms that differ by ModRM shape are
   separate forms, chosen by operand kind.
-- Short and long variants (x86 `jmp rel8`/`rel32`, a Thumb branch) name each other with
-  `relaxes_to`. Branch relaxation (D129, shared) reads only that link and the fixup range.
+- Short and long variants (x86 `jmp rel8`/`rel32`, a Thumb branch) are encodings of one form (D1000).
+  A branch that no encoding reaches has **relaxations**, which are target data (D1492). Branch
+  relaxation (D129, shared) reads the encodings, the relaxations and the ranges, and nothing else.
 
 The encoder is generic: OR the fixed bits with each field's transformed value. The **decoder** is a
 decision tree built from every form's mask and value, the same algorithm as LLVM's
@@ -177,8 +178,14 @@ first in the description among encodings of one length, and `encode_with(k)` wri
 assembler's `.W`). `decode_form(t, bits, width)` is the reference decoder: a linear scan for the first
 encoding of that length whose fixed bits match, which then reads every operand back. The decision tree
 above is derived later and checked against it. Short and long encodings of one form replace
-`relaxes_to` where the choice depends only on the operands (D1000). `relaxes_to` stays for branch
-reach.
+`relaxes_to` where the choice depends only on the operands (D1000).
+
+**Decided (Claude, 2026-12-17, D1492):** `relaxes_to` is gone. Where a branch must become something
+other than an encoding of its own form, `TargetDesc.relaxes` lists `relaxation(form, label, steps)`:
+forms in order, each with the operand holding the address and where it goes, the branch's target or
+past the sequence. Bitty8's `Jcc t` is `Jcc' past; JMP t` (D1496). A single link to a longer form could
+not say "the inverse over a jump", and a conditional branch with no long form needs exactly that. Each
+relaxation is proved against the branch's semantics from every flag state.
 
 ### Assembly syntax
 
@@ -623,6 +630,22 @@ instruction. **Decided (Claude, 2026-12-11, D179, D181):** the writers and the l
 data live in the member `obj/`, which imports no target; a table entry is a `RelocType` — the type
 number, pc-relative or not, the log₂ of the bytes it writes, and where its addend goes (none, a paired
 relocation, or the relocated bytes) — so the writer needs nothing else from the target.
+
+**Decided (Claude, 2026-12-17, D1490–D1501):** the assembler of every description-encoded target is
+`backend/asm.sysl`. `assemble_func[T](f, regs, link)` lays out a final function in its body's block order.
+Each instruction grows from its shortest way (an encoding, or a relaxation) and never shrinks, so the
+layout reaches its fixed point in at most Σ(ways − 1) + 1 passes (D1491). A branch falls through only to
+the next block (D1497). A **fixup kind is no longer listed**: the kind that writes an operand is
+**derived** by matching the encoding's bit map for the address against each kind of the format's link
+description (D1494). The addend takes up the field's bias and the patched bytes' offset in the
+instruction. An encoding no kind fits is `local_only`. `reloc_table(link, t)` prints the result per target.
+A symbol reaches an instruction through a **symbol twin** (D1493): a syntax-only form with `sym` and
+`add` and a role naming its final form, the operand and the part of the address it holds. Each role is
+proved against semantics. An absolute jump a relaxation writes is relocated against the function's own
+symbol (D1495). `module_code` hands `obj`'s `assemble` the functions at the gcd of the target's
+encoding lengths (D1490). Bitty8 and the 48K link, through `emit-ld`, to images that match `b8as` +
+`b8ld` and `k48as` + `k48ld` byte for byte (`b8/tests_asm.sysl`, `k48/tests_asm.sysl`). A64 keeps its
+own encoder.
 
 The object format follows from the target id's os: `darwin` → Mach-O, `linux`/`none-elf` → ELF, and
 `none` → `emit-ld`'s **flat image** (D1004, superseding D37 with D560), for Bitty8 and other bare

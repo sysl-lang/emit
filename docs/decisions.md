@@ -12108,6 +12108,197 @@ rewrite adds no operation, its location is declared deleted.
 **Why:** the value it became has no operation to hold a place; the alternative, fusing into the next
 user, puts a load's line on an unrelated operation.
 
+## D1490. One function assembler for every description-encoded target
+*2026-12-17 · `backend/asm.sysl`*
+
+**Question:** what turns a final MIR function — selected, allocated and framed — into bytes and
+relocations on Bitty8, the 48K and every later description-encoded target?
+**Decision:** one shared assembler, `assemble_func[T](f, regs, link)`, reading only the description and
+the format's link description (`obj.TargetDesc`). It lays the blocks out in the body's order, each
+block's start a label, and writes each instruction by the codec (`encode_with`). A function's code keeps
+the **greatest common divisor of the target's encoding lengths** as its alignment (Bitty8 1, the 48K 2,
+A64 4), so every instruction stays on its grid. `module_code` places a module's functions one after
+another at that alignment and hands `obj`'s `assemble` a `Code`, which adds the module's data sections
+and the symbol table. A64 keeps its hand-written encoder (`a64/`), whose output does not change.
+**Alternatives:** *an assembler per target*: Bitty8 and the 48K would each own a copy of layout,
+relaxation and relocation code that the description already determines. *Text out, the project's
+assembler in*: it would make EMIT depend on `b8as`/`k48as` at run time and lose the derived checks.
+**Why:** everything an assembler needs is already in the description (encodings, guards, ranges), so
+the code is target-neutral. This is LLVM's `MCAssembler` without the per-target `MCAsmBackend` and
+`MCCodeEmitter`, which the description replaces.
+
+## D1491. Layout grows each instruction from its shortest way and never shrinks it
+*2026-12-17 · `backend/asm.sysl`*
+
+**Question:** how is the layout's fixed point found when an instruction's length depends on where its
+target is?
+**Decision:** each instruction has **ways**: its form's encodings, then the description's relaxations
+of it (D1492), ordered by length, encodings first among equals. Every instruction starts at its first
+way. A pass computes every address from the current ways, then moves each instruction whose way does
+not hold to the next way after it that does. It never moves back. The passes repeat until none moves.
+**Termination:** a pass that does not finish moves at least one instruction one way on, and no
+instruction has more ways than its form's encodings and relaxations, so there are at most Σ(ways − 1)
++ 1 passes. The toy test `asm_growth_is_monotone_where_a_shorter_way_would_hold_again` has a form whose
+short encoding holds only when the branch itself is long (`within(t, 4, 6)` one byte before its target).
+Under "each pass takes the shortest way that holds now", that case flips for ever. Here it settles in
+two passes. An instruction with no way left is refused, and its shortest way gives the reason
+(`'AxNear' at 0: label 't' of 'AxNear': 128 is not within -128 to 127`), with ", and no relaxation of it
+reaches" where it had one.
+**Alternatives:** *start long and shrink*: not optimal, and it oscillates under the same guards.
+*Szymanski's optimal assignment*: optimal only for monotone span functions, and NP-hard once alignment
+or guards like D1000's enter. *Recompute from shortest each pass*: does not terminate (the test above).
+**Why:** monotone growth is what `k48as` does (`isa79/docs/asm-syntax.md` § Choosing the encoding), so
+the images agree. It needs no per-target code, and its termination is a counting argument, not a hope.
+
+## D1492. A relaxation is target data: steps going to the target or past the branch
+*2026-12-17 · `backend/asm_desc.sysl`, `backend/asm_check.sysl`*
+
+**Question:** how does a description say what a branch becomes where no encoding of it reaches — above
+all a conditional branch with no long form?
+**Decision:** `TargetDesc.relaxes` lists `relaxation(form, label, steps)`. Each step is a form, the
+operand holding the address, and where it goes: `RxTarget` (the branch's target) or `RxPast` (the
+instruction after the relaxation). A conditional branch with no long form becomes **its inverse over a
+long jump**: Bitty8's `JZ t` is `JNZ past; JMP t`. The description names the inverse, and the
+assembler holds no rule about conditions. Each step is written with its shortest encoding whose guards
+do not read the address (`step_encoding`), so a relaxation's length is fixed. The checks refuse:
+- a label that is no label;
+- another value or label on the branch;
+- no steps;
+- a step with no address operand, with other value operands, or with no encoding;
+- a step whose every encoding reads the address;
+- no step to the target.
+`relax_proof` runs the branch and the steps from every state of the target's state units and requires
+the same destination ("to the target" or "past") and the same results, states and stores. A wrong
+inverse (`bz` over the jump in place of `bnz`) is refused with the states that tell it apart.
+**Alternatives:** *`relaxes_to` per form* (the earlier spec): one link names a longer form, but it
+cannot say "inverse over a jump", which needs two forms and a second destination. *A hook*: it could
+not be proved.
+**Why:** the sequence is data the proof can check, and the same shape serves every inverted-branch
+machine (6502, Z80, Thumb-1).
+
+## D1493. Symbol twins: a symbol and an addend where a final form has an address
+*2026-12-17 · `backend/asm_desc.sysl`, `b8/ops.sysl`, `k48/ops.sysl`*
+
+**Question:** Bitty8's and the 48K's forms carry only numbers, so how does final MIR say `CALL puts` or
+`LD A, #lo(table+3)`?
+**Decision:** like the frame twins (D1352), a **symbol twin** is a syntax-only form with `@operand sym`
+(a name, a `GlobalId` or a `FuncId`) and `@immediate add`. A `SymRole` in `Roles.symbols` names its
+final form, the operand that holds the address, and the part of it: `.pc_relative()` for a distance,
+and `.part(shift, bits)` for the bits from `shift` up (`bits` of them, 0 for all). The assembler writes
+the twin as its final form with that operand as zeros, and adds a relocation (D1494). The checks refuse:
+- a second role for one twin;
+- a twin that is its own final form, or that has an encoding;
+- a final form with no encoding;
+- a symbol that is no symbol, an addend that is no immediate;
+- an operand that holds no address;
+- a label that is not PC-relative, or that is a part;
+- a part past the address width;
+- other operands that differ from the final form's.
+`sym_proof` runs the twin at several symbol addresses and addends against the final form with the
+operand set to the part the role names, and requires the same end, results, states and stores. In the
+proof a jump to the next instruction counts as going on (D1499). Bitty8 has twelve twin shapes (33
+forms) and the 48K seven (13 forms).
+**Alternatives:** *a symbol operand on every form*: every form would have two shapes, and the frame
+twins already show the pattern. *Symbols resolved before encoding*: impossible for an external
+symbol.
+**Why:** the twin states in semantics what the instruction does with the symbol, and the proof holds
+the role to it. A role that names the wrong byte is refused at `verify_target`, not found at link time.
+
+## D1494. A relocation kind is derived from the bits, not listed
+*2026-12-17 · `backend/asm_reloc.sysl`*
+
+**Question:** how does the assembler know which relocation kind of a format writes an operand?
+**Decision:** by matching bit maps. An encoding sends each bit of the address (through the role's part,
+the field's scale and bias, and the pattern's letters) to an instruction bit. A kind of the format's
+link description (D565) sends each value bit (through its scale and fields) to a bit of the bytes it
+patches. The kind that writes the operand is the first whose map equals the encoding's at some byte,
+with the same formula (absolute or PC-relative). A whole address must keep the kind's scale; a part
+takes it as 0. The **addend** absorbs the field's bias and, for a PC-relative kind, how far into the
+instruction the patched bytes start: Bitty8's `JR` gets REL8 at byte 1 with addend −1 (D1133). An
+encoding no kind fits is **local**: a reference through it is refused (`'AxBrS' refers to 'far', and no
+encoding of 'AxBr' has a relocation of bitty8-none that writes 't'`). `reloc_table(link, t)` lists every
+role and every relaxation's address with the kind it gets, and each target's test asserts the list.
+**Alternatives:** *a hand-written `reloc(format, kind)` table* (D161): it can disagree with the
+encoding, and nothing would check it.
+**Why:** both sides are already data, so the table follows from them. A disagreement cannot exist,
+because there is no second statement to disagree with.
+
+## D1495. A relaxation's absolute jump is relocated against its own function
+*2026-12-17 · `backend/asm.sysl`*
+
+**Question:** Bitty8's long jump (`JMP nn`) is absolute, so a relaxed branch to a label inside the
+function needs an address the assembler does not know. What does it refer to?
+**Decision:** the function's own symbol, plus the label's offset as the addend (`3 abs16 main 133`).
+No local symbols are made.
+**Alternatives:** *a local symbol per label* (as `b8as` writes `main.skip`): more symbols, and the same
+image.
+**Why:** the function's symbol always exists, and the linker gives the same bytes (checked against
+`b8ld`).
+
+## D1496. Bitty8: `JR` relaxes to `JMP`, and each `Jcc` to its inverse over `JMP`
+*2026-12-17 · `b8/describe.sysl`*
+
+**Question:** what does Bitty8 do past −126…129 bytes?
+**Decision:** `JR t` becomes `JMP t`. `Jcc t` becomes `Jcc' +3; JMP t`, where `b8_inverse` pairs Z/NZ,
+C/NC, N/NN, V/NV, LT/GE and GT/LE. All thirteen relaxations are proved (D1492). The 48K's `Bcc`
+reaches ±1 MB through its 32-bit encoding (D1000), so it needs no relaxation.
+**Alternatives:** none worth having. Bitty8 has no long relative branch.
+**Why:** it is what `b8cc` writes by hand.
+
+## D1497. A branch falls through only to the next block
+*2026-12-17 · `backend/asm.sysl`*
+
+**Question:** a conditional branch in MIR has two successors and its form one label. Where does the
+second go?
+**Decision:** a branch whose successors are one more than its form's labels falls through to the last
+successor, which must be the next block in the layout. Otherwise it is refused (`'AxBz' falls through
+to block 2, which does not follow block 0`). Any other count is refused too.
+**Alternatives:** *insert a jump*: that is block placement's job, before the assembler.
+**Why:** the assembler writes what it is given, and a missing jump is a bug upstream.
+
+## D1498. A host-made address has its step's width
+*2026-12-17 · `backend/sem.sysl`*
+
+**Question:** `eval_sem` held every step's value to its width except frame addresses and symbols. Is
+that right?
+**Decision:** no, and it is fixed. `SoFrame`, `SoSlotAt` and `SoSymAt` are masked like every other
+step, so a 16-bit `sym + add` past 0xFFFF wraps (`sem_an_address_the_host_makes_has_the_steps_width`).
+The symbol proof found the bug: `ST [counter−1], A` stored at 0x1040F.
+**Alternatives:** *masking in each host*: every host would have to remember to do it.
+**Why:** a step's value has its width. That is the vocabulary's own rule (D932).
+
+## D1499. In a proof, a jump to the next instruction is going on
+*2026-12-17 · `backend/asm_check.sysl`*
+
+**Question:** a twin of a conditional branch to a symbol must say "jump to `sym` or to the next
+instruction" (`select(z, sym, next)`), while its final form says "branch to `t`, or go on". Are those
+the same?
+**Decision:** yes. The proof reads a jump to the instruction's next address as going on, on both sides.
+**Alternatives:** *a conditional jump step in the vocabulary*: a step that exists only to spell this.
+**Why:** the two mean the same thing, and the proof compares meanings.
+
+## D1500. The 48K: `%pclo` measures from its own instruction
+*2026-12-17 · `k48/describe.sysl`, `k48/semantics.sysl`*
+
+**Question:** `LA rd, sym` is `ADDPC` then `ADDI`, both measuring from the `ADDPC`
+(`isa79/docs/object-format.md`), but a twin's semantics can see only its own pc. What does `ADDI d, s,
+%pclo(sym+a)` mean?
+**Decision:** it adds the low 11 bits of `sym + a − pc`, where pc is its own address. A selector making
+`LA` gives the `ADDI` an addend 4 more than the `ADDPC`'s, exactly as `k48as` writes PCLO11's addend. The
+proof holds the role to that meaning. The test links `ADDPC table+0; ADDI table+4` to `k48as`'s `LA r2,
+table` image byte for byte.
+**Alternatives:** *a paired twin of two instructions*: a form is one instruction.
+**Why:** it is the object format's own convention, stated as semantics.
+
+## D1501. A twin's addend has the format's addend range
+*2026-12-17 · `b8/describe.sysl`, `k48/describe.sysl`*
+
+**Question:** what range does `add` take?
+**Decision:** what the format's relocation can hold: −32768…32767 for `.b8o` (a 16-bit wide field) and
+the signed 32 bits of `.k48o`.
+**Alternatives:** *any i64*: an addend the writer then refuses.
+**Why:** an addend the object cannot carry is refused when the twin is made, not when it is written.
+
 ## D1540. The global a pointer parameter is sampled with is one whose address escapes
 *2026-12-17 · `opt/…/validate.sysl` (`writable_global`, `sample_args`) · supersedes D1381's choice of global*
 
