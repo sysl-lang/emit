@@ -276,6 +276,17 @@ Three ways of making the comparison, from cheapest to strongest:
 | exhaustive | every input at widths ≤ 8 (one binary op is 65 536 pairs), which covers `i1`, `i8` and all of Bitty8's native arithmetic | every `sysl test` |
 | SMT | both sides as bit-vector terms, refinement checked by a solver, the method of VeriISLE and Alive2 | a later member, offline, before a release |
 
+**Decided (Claude, 2026-12-16, D1030–D1040):** the check is `backend/verify_rules.sysl`, run by
+`verify_target` over a description's `rules` once every other check passes (D1031). The template's
+meaning is the reference interpreter's and the code's its forms' semantics, compared by D261's
+refinement (D1030); `opt/`'s prover is not reused, because its sides are IR terms. Both cheap tiers run
+in every `sysl test` (D1032). A state is any value at entry unless the target fixes it (A64 fixes
+`FPCR` and `FPSR` at 0, D1033). Rules whose code is the machine model's are listed with a reason and
+refused templates counted apart (D1034). A poison input's register holds 0, and an open IR choice is
+also tried at that value (D1035). Outputs are compared in their low bits, in the whole register at a
+width the target keeps extended (A64's `i1`), and may be state units (D1036, D1037). The SMT tier is
+open (D1038). A64's templates are listed in `a64/rule_check.sysl` (D1040).
+
 A peephole is MIR to MIR, so both of its sides come from the description, and it is checked the same
 way. The MIR interpreter of D128 becomes a **derived** artifact, so a new target gets the oracle for
 free. The shared conformance suite (D129) remains the end-to-end check.
@@ -532,6 +543,10 @@ green and adds the description's tests beside them. No step is big-bang.
    by its form's semantics.
 5. **Turn on the selection check** (D153) for the 52 rules (D120). Any rule it refutes is a bug, fixed
    in the same piece of work.
+   **Done (D1030–D1040):** every key of A64's table is reached by a template or left to the machine model
+   with a reason; every case refines on both tiers (`a64/tests_rule_check.sysl`), and `verify_target`
+   runs the check. The selector's own strength reduction and known-divisor shortcuts left it for the
+   optimiser (D1039).
 6. **Add encodings**, checked against the system assembler (`clang -c` and `objdump -d`; this machine
    has no `llvm-mc`) as the rung-2 oracle. Derive the decoder and the parser. A64's encoder came first,
    ahead of steps 1–5 (D171): its bit patterns, already checked, move into `describe` here unchanged.

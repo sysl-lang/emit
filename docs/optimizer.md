@@ -2,8 +2,12 @@
 
 This page is the design of EMIT's optimiser: what it is built from, how its rewrite rules are
 written and proved, how a target's instructions become selection rules without anyone writing them,
-what gets built in which order, and how it is kept correct. Nothing on this page is built yet.
-Every choice is logged in [`decisions.md`](decisions.md) and cited as `D<n>`; the IR it works on is
+what gets built in which order, and how it is kept correct. **Status:** most of it is built, and each
+section says which part by a **Built** or **Not built** marker (promotion, the e-graph core, facts,
+loops, selection by extraction, `-O1` inlining and the module phase, memory partitions and alias
+rules 1 to 3, proved rules); what is not built is vectorisation (f), profile hooks (h), `-O2`'s
+inlining trials, alias rules 4 and 5, and the back session on legal IR (`foundation.md` C9). Where a
+section has no marker, read it as design. Every choice is logged in [`decisions.md`](decisions.md) and cited as `D<n>`; the IR it works on is
 [`ir.md`](ir.md), the machine level is [`mir.md`](mir.md), and the target description it reads is
 [`backends.md`](backends.md).
 

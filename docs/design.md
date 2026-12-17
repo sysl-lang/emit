@@ -18,11 +18,11 @@ alternatives, its reasons and its trigger for revisiting, are logged in
 | Pointer provenance unspecified; `inttoptr`/`ptrtoint` round trips and pointer comparisons miscompile | A stated provenance model, with integer↔pointer casts given meaning in the interpreter |
 | The C ABI is the front end's job — every front end re-implements clang's argument classification | **EMIT owns the ABI.** A front end describes a signature in C terms (struct by value, varargs) and EMIT lowers it per target |
 | Three instruction selectors (SelectionDAG, FastISel, GlobalISel) and two pass managers | One selector and one pass manager, at every optimisation level |
-| TableGen, a separate language for target descriptions | Target descriptions are sysl data, checked by the sysl compiler and folded at compile time |
+| TableGen, a separate language for target descriptions | Target descriptions are sysl data, checked by the sysl compiler and built once per thread at run time (heap data cannot fold; D900) |
 | 8- and 16-bit targets second-class (AVR and MSP430 limp; the 6502 needed a fork) | Small targets are first-class: legalisation splits any width, `int` may be 16 bits, pointers 16 bits, and few registers is a normal case |
 | Wide integers (`i128` division, `i256`) handled unevenly across back ends | Any width is legal in the IR; legalisation lowers every operation for every target |
 | Global state (`LLVMContext`, `cl::opt`): hard to run in parallel or embed | No global state. A module is a value; functions compile in parallel; output is deterministic |
-| Debug information as metadata that passes silently drop | A source location is a field of every instruction; the verifier checks it survives |
+| Debug information as metadata that passes silently drop | A source location is a field of every instruction; the verifier checks that one is present (a pass that drops a location is refused); that a location survives a pass, fused with the others it merges, is not yet checked (`foundation.md` C13, ranked item 8) |
 | Strict floating point (`constrained` intrinsics) bolted on afterwards | The floating-point environment (rounding, exceptions) is an attribute of each operation from the start |
 | An unstable C++ API and unversioned textual IR | A stable sysl API, and textual and binary IR forms that carry a version |
 | `-O0` that is still slow | Compile speed is a requirement: index-based storage, few allocations, a fast path for unoptimised code |
@@ -130,8 +130,9 @@ out the ones that would cost EMIT its stated semantics or its compile speed.
 6. **Locations that record merges.** MLIR has fused locations, for one operation made from
    several, and call-site locations, for inlined code. EMIT already has inlined-at scopes
    (`ir.md § Source locations`). A **fused** location is added so that CSE, GVN and if-conversion
-   keep every source position they merge, and the verifier's "the location survives" check stays
-   honest.
+   keep every source position they merge. A fused location is not built yet, so the verifier checks
+   only that a location is present; the survival check that would stay honest with it is
+   `foundation.md` ranked item 8 (C13).
 7. **Graph regions.** A region kind whose operations are not ordered by SSA dominance. Nothing uses
    it yet. It is reserved for an e-graph held in the IR, and arrives with it (D5).
 
