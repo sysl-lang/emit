@@ -248,6 +248,9 @@ struct Session
     cond_reads: Buf[(u32, u32)]
     gone: Buf[bool]
     hollow: Buf[bool]
+    // The sessions of the rounds before this one, kept where the session is checked: the branches they
+    // settled stay settled here, so their judgments are audited and sampled with this one's (D1154).
+    before: Buf[&Session]
 
     push(*self, v: GVal) -> u32
         self.vals.push(v)
@@ -281,6 +284,17 @@ struct Session
     exits(*self) -> string = exits_text(self)
 
     truths(*self) -> string = truths_text(self)
+
+    // The judgments of the rewrites that are no rule of the table, as text (`judge.sysl`).
+    claims(*self) -> string = claims_text(self)
+
+    // The root a comparison's union chain starts from, the newest refinement of a value, and whether a
+    // value is never poison where an exit's test stands (D1152), for the tests of the judgments.
+    root_value(*self, v: u32) -> u32 = root_of(self, v)
+
+    newest_value(*self, v: u32) -> u32 = newest(self, v)
+
+    never_poison_at(*self, on: u32, ex: Exit) -> bool = never_poison_at_exit(self, on, ex)
 
     range(*self, v: ValueId) -> string = range_text(self, self.of[v.ix()])
 
@@ -578,7 +592,11 @@ struct Session
         val known = self.x.ranges[usize(cur)]
 
         if known.known && known.ulo == known.uhi && self.bits(ty) != 0 && self.const_in(cur) == NONE && alts < self.budget.alternatives
-            cur = self.union(cur, self.const_int(ty, i64.wrap(known.ulo)), RULE_KNOWN)
+            val c = self.const_int(ty, i64.wrap(known.ulo))
+            val u = self.union(cur, c, RULE_KNOWN)
+
+            self.x.judge(Claim(J_KNOWN, P_FACTS, cur, u, cur, c, NONE, NONE, NONE, NONE, i64.wrap(known.ulo)))
+            cur = u
 
         if cur != id then self.table.put(key, cur)
 
@@ -865,6 +883,7 @@ struct Session
             self.of[x.result(0).ix()] = v
             self.dropped[i.ix()] = true
             self.x.unfrozen += 1
+            self.x.judge(Claim(J_UNFREEZE, P_FACTS, NONE, NONE, v, v, NONE, n, k, u32(i), 0))
             return true
 
         val op = poison_mode(x.op)
@@ -880,9 +899,12 @@ struct Session
 
         self.loc = x.loc
         self.depth = 0
-        self.of[x.result(0).ix()] = self.node(op, args, self.f.type_of(x.result(0)))
+        val made = self.node(op, args, self.f.type_of(x.result(0)))
+
+        self.of[x.result(0).ix()] = made
         self.dropped[i.ix()] = true
         self.x.untrapped += 1
+        self.x.judge(Claim(J_UNTRAP, P_SCOPE, NONE, NONE, made, made, NONE, n, k, u32(i), 0))
         true
     end settled_pinned
 
@@ -911,7 +933,7 @@ struct Session
 
         if self.type_of(g) != self.m.bool_type() || self.const_in(g) != NONE then return g
 
-        val known = condition_at(self, g, n, k)
+        val (known, why) = condition_at(self, g, n, k)
 
         if known == NONE then return g
 
@@ -919,6 +941,7 @@ struct Session
 
         self.x.settled_args.put((u64(i.ix()) << 16) | u64(j), c)
         self.x.settled_uses += 1
+        self.x.judge(Claim(J_CONST, why.by, why.why, NONE, g, c, j, n, k, u32(i), i64(known)))
         c
 
     // What exit `i` out of region `r` passes in the function being written: its operands but those for
@@ -1676,10 +1699,21 @@ struct Session
     end text
 
     // Why the graph is not what a session may hold, or "": every operand older than its user, every
-    // union between two values of one type, and every union the one its rule makes of the node at
-    // the bottom of its chain (`docs/optimizer.md § Correctness`, 5); then every step a load's walk
-    // took and every load moved out of its loop (`memory_audit`, D466).
+    // union between two values of one type, and every union by a rule of the table the one its rule
+    // makes of the node at the bottom of its chain (`docs/optimizer.md § Correctness`, 5); every
+    // judgment by its premise, and every rewrite of a judged kind with one (`claims_audit`, D971); then
+    // every step a load's walk took and every load moved out of its loop (`memory_audit`, D466). The
+    // sessions of the rounds before, whose settled branches this one keeps, are audited first (D1154).
     audit(*self) -> string
+        for k in 0..<self.before.len()
+            val a = self.before[k].audit_round()
+
+            if a != "" then return s"round ${k + 1}: ${a}"
+
+        self.audit_round()
+
+    // `audit` of this session alone.
+    audit_round(*self) -> string
         for v in 0..<self.vals.len()
             val x = self.vals[v]
 
@@ -1689,9 +1723,18 @@ struct Session
 
                     if usize(o) >= v then return s"g${v} uses g${o}, which is not older"
 
-            if x.kind == K_UNION
-                if self.type_of(x.a) != x.ty || self.type_of(x.b) != x.ty then return s"g${v} joins values of two types"
+            if x.kind == K_UNION && (self.type_of(x.a) != x.ty || self.type_of(x.b) != x.ty) then return s"g${v} joins values of two types"
 
+        // The judgments come before the rules: a wrong judgment makes the rules applied above it
+        // disagree too, and the judgment is the cause to name.
+        val judged = claims_audit(self)
+
+        if judged != "" then return judged
+
+        for v in 0..<self.vals.len()
+            val x = self.vals[v]
+
+            if x.kind == K_UNION && !judged_rule(x.c)
                 var root = x.a
 
                 while self.vals[usize(root)].kind == K_UNION
@@ -1699,19 +1742,10 @@ struct Session
 
                 self.depth = 0
 
-                if x.c == RULE_REC || x.c == RULE_EXIT || x.c == RULE_SHARE
-                    val why = loop_union_error(self, u32(v))
-
-                    if why != "" then return s"g${v}: ${why}"
-                else if x.c == RULE_KNOWN
-                    val r = self.x.ranges[usize(x.a)]
-                    val c = self.ival(x.b)
-
-                    if c.is_none() || c.unwrap().poison || !r.known || r.ulo != r.uhi || c.unwrap().w[0] != r.ulo then return s"g${v}: g${x.b} is not the one number the facts of g${x.a} allow"
-                else if self.apply(usize(x.c), root) != x.b then return s"g${v}: rule '${self.rules[usize(x.c)].name}' does not make g${x.b} of g${root}"
+                if self.apply(usize(x.c), root) != x.b then return s"g${v}: rule '${self.rules[usize(x.c)].name}' does not make g${x.b} of g${root}"
 
         memory_audit(self)
-    end audit
+    end audit_round
 
     // Term `t` under the bindings `b` as a value of the graph: what a rule's side stands for.
     instance(*self, t: Term, b: Buf[u32], want: TypeId) -> u32
@@ -1771,8 +1805,19 @@ struct Session
     // pointer is its address. A loop's parameter with a recurrence is what it starts as, stepped as
     // it goes round as many times as the sample says, so a parameter the loop phase added is held to
     // the node it stands for on that arrival (D405). The first union whose refinement is poison or
-    // another value where the original is a value, or "".
+    // another value where the original is a value, or "". Then every judgment of the session is taken
+    // on the sample where its premise holds (`claims_sampled`, D971). The sessions of the rounds
+    // before are sampled first (D1154).
     consistent(*self, samples: u32) -> string
+        for k in 0..<self.before.len()
+            val c = self.before[k].consistent_round(samples)
+
+            if c != "" then return s"round ${k + 1}: ${c}"
+
+        self.consistent_round(samples)
+
+    // `consistent` of this session alone.
+    consistent_round(*self, samples: u32) -> string
         val pw = self.m.ptr_bits
 
         for k in 0..<samples
@@ -1852,7 +1897,8 @@ struct Session
                             _ -> ok = false
                 else
                     // A union is worth what it was made for; its refinement is held to that. An exit's
-                    // union holds only on the arrivals its loop reaches, which no sample knows.
+                    // union holds only on the arrivals its loop reaches: its judgment is taken below,
+                    // once the sample has given the trip count.
                     ok = known[usize(x.a)]
                     value = got[usize(x.a)]
 
@@ -1863,6 +1909,10 @@ struct Session
 
                 known.push(ok)
                 got.push(value)
+
+            val judged = claims_sampled(self, k, known, got)
+
+            if judged != "" then return judged
 
             // Each step a load's walk took past a write: the two accesses do not meet. A pointer that
             // came from outside is a sampled number, so only the rules on known allocations and on
@@ -1875,7 +1925,7 @@ struct Session
                     return s"g${jd.a} (${jd.abytes} bytes) and g${jd.b} (${jd.bbytes} bytes) meet on sample ${k}, though '${rule_text(jd.rule)}' says they do not"
 
         ""
-    end consistent
+    end consistent_round
 end Session
 
 // `a` stepped once by `op` and `b`, as a sample is: an integer operation as the interpreter gives it,
@@ -1911,14 +1961,17 @@ private val COST_MAX: u64 = 1 << 40
 session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget) -> &Session =
     session_for(m, f, flow, dom, forest, rules, budget, unit_costs())
 
-// The same, with the target's addressing forms as `costs` gives them.
+// The same, with the target's addressing forms as `costs` gives them. The sessions of the rounds
+// before are kept, so that `audit` and `consistent` take them too.
 session_for(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs) -> &Session =
-    session_in(m, f, flow, dom, forest, rules, budget, costs, escaped_globals(m))
+    session_in(m, f, flow, dom, forest, rules, budget, costs, escaped_globals(m), true)
 
-// The same, with which of the module's globals escaped (`escaped_globals`) already known.
-session_in(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs, globals: Buf[bool]) -> &Session
+// The same, with which of the module's globals escaped (`escaped_globals`) already known; with `keep`,
+// the sessions of the rounds before are kept in `before`.
+session_in(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopForest, rules: Buf[Rule], budget: Budget, costs: Costs, globals: Buf[bool], keep: bool) -> &Session
     var s = one_session(m, f, flow, dom, forest, rules, budget, costs, globals, buf_filled(f.insts.len(), NONE))
     var rounds: u32 = 1
+    var before: Buf[&Session] = buf()
 
     // Each round settles what it can, and the next is over the flow graph without the sides those
     // branches never take, so its dominators, loops, memory and facts are of the paths left (D751).
@@ -1926,9 +1979,12 @@ session_in(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: LoopFores
         val g = pruned_flow(f, s.found)
         val d = dominators(g)
 
+        if keep then before.push(s)
+
         s = one_session(m, f, g, d, loop_forest(g, d), rules, budget, costs, globals, s.found)
         rounds += 1
 
+    s.before = before
     s
 
 // One session over `f` whose flow graph is `flow`, with the branches `choice` settles settled.
@@ -1948,7 +2004,7 @@ private one_session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: 
         buf_filled(f.insts.len(), false), 0, memory_of(m, f, flow, globals, budget.partitions), phase(costs), choice, buf(),
         flat_blocks(f, flow, dom, flat), buf_filled(f.regions.len(), false), buf_filled(f.regions.len(), NONE),
         buf_filled(f.values.len(), NONE), buf_filled(f.values.len(), NONE), buf(), buf(), buf_filled(f.values.len(), false),
-        buf_filled(f.insts.len(), false))
+        buf_filled(f.insts.len(), false), buf())
 
     s.build_graph()
     s.extract()
