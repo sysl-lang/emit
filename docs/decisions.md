@@ -9361,6 +9361,27 @@ the dialect machinery arrives with the parser.
 **Why:** rung 2 is about the assembler's text. When the 48K gets a MIR level (R9), its MIR text can be
 this, or a dialect of it.
 
+## D1090. Placement visits the picked values in the order they are written from
+*2026-12-17 · `optimizer.md` § what is built (placement, D345) · fixes a panic D950 exposed*
+
+**Question:** placement worked out each node's earliest point in index order (twice), and its latest
+point in reverse index order, which assumes an operand is always older than its user. The loop phase
+breaks that: a value it reads as a parameter plus a constant (D950) is a node made after every value
+the function had. When an older node read it — the comparison a `loop` carries as a parameter, in
+seed 2952 — the younger node was visited before its user had pushed its place down to it, so it was
+never placed. Writing the comparison panicked: "graph value 47 is not available where it is used".
+**Decision:** placement walks the picked graph once (depth first, operands of each picked node by its
+picks) for an order where every value comes after what it is written from. The earliest points follow
+that order and the latest points follow it reversed. The "twice" pass is gone.
+**Alternatives:** *Renumber the loop phase's nodes* so every operand is older: a union cannot reorder
+what is already in the graph, and every table indexed by value would move. *Repeat the passes until
+nothing changes*: a fixed point found by repetition, quadratic in the depth of young-into-old chains,
+for an order that one walk gives. *Refuse a pick younger than its users in the loop phase*: it would
+give up the sharing exactly where a carried value reads the family.
+**Why:** placement's correctness rests on visiting users before operands. That is a property of the
+picked graph, not of when a node was made, and every later phase that makes nodes (the loop phase,
+pinned twins, future rewrites by judgment) can rely on it without care for numbering.
+
 ## D1130. The small machines' formats are one reader and one writer, driven by a format value
 *2026-12-17 · `retro-targets.md` § 9, R8 · `toolchain.md` § Small machines' formats*
 
