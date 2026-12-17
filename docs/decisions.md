@@ -12091,8 +12091,8 @@ move the pass knows it makes.
 address, an offset, a shift amount, a narrowing `trunc`); a derived form's interior operations arrive
 already fused into its operations' locations by the back session (D1476). A trap block is keyed by
 the file, line and column of the first place of the check's own IR location (no scope), as the single location was before, and its `brk` holds every sharing check's
-location fused. An operation selected as no instruction and a block never reached are declared
-deleted. A memory operand folded by allocation into its family's memory form (D1450's `foldOp`) keeps
+location fused. An operation selected as no instruction, a block never reached, and an operation
+that waited for its user and was never read (a `va.end`'s address) are declared deleted. A memory operand folded by allocation into its family's memory form (D1450's `foldOp`) keeps
 the instruction's location.
 **Alternatives:** key trap blocks by the whole (fused) location — more trap blocks, different bytes.
 **Why:** the A64 code is byte-for-byte what it was, and the `brk` still names every check that reaches
