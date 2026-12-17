@@ -1,0 +1,590 @@
+module sh.sysl.emit.backend
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sh.sysl.emit.ir.{Level, OpDesc, RkNone, Checker, InstId, BlockId, ValueId, SlotId, Func, new_func, SigId, LkInternal, NOWHERE,
+    EFF_READS, EFF_WRITES, EFF_CONTROL, CcEq}
+
+// Location-polymorphic operands (`family.sysl`, D994, D1450–D1459) on a toy target of its own, `q`: two
+// allocatable registers `r0` and `r1`, so a third live value spills. Its addition reads its second operand
+// `m` from a register, and its family's members read it from an immediate (`addi`), from a frame object
+// (`adds`, a twin the frame pass makes `addsp`) and from memory (`addm`). The rest of its forms are the
+// ways a family is stated or derived wrongly, each refused by its own message.
+
+enum WfCls derives Hash
+    WfReg
+    // `r0` alone.
+    WfLow
+
+enum WfOp derives Eq, Hash
+    // `d = imm`.
+    WfLi(@immediate imm: i64)
+    // `d = n + m`, the family's form.
+    WfAdd
+    // `d = n + imm`, `d = n +` the word `off` bytes into slot `s`, the word at `sp + off`, and the word at `p`.
+    WfAddI(@immediate imm: i64)
+    WfAddS(@operand s: SlotId, @immediate off: i64)
+    WfAddSp(@immediate off: i64)
+    WfAddM
+    WfCopy
+    WfSt(@operand s: SlotId, @immediate off: i64)
+    WfLd(@operand s: SlotId, @immediate off: i64)
+    // Returns `n` in `r0`.
+    WfRet
+    WfJmp
+    // `d = n - m`.
+    WfSub
+    // `d = n + k`: a member reading the value from another register.
+    WfAddK
+    // `d = n + (imm & 0xff)`: a member whose term is no location.
+    WfAddMask(@immediate imm: i64)
+    // `d = n +` the word in slot `s` at an offset in register `q`.
+    WfAddSq(@operand s: SlotId)
+    // `d = n + (imm + n)`: a term reading the form's other operand.
+    WfAddN(@immediate imm: i64)
+    // `d = n + imm`, its operands in another order, of another class, of another kind or direction, with
+    // another register, without `n` (its semantics reads a name it lacks), tied, setting a state.
+    WfAddIRev(@immediate imm: i64)
+    WfAddILow(@immediate imm: i64)
+    WfAddIAny(@immediate imm: i64)
+    WfAddIDir(@immediate imm: i64)
+    WfAddIX(@immediate imm: i64)
+    WfAddINoN(@immediate imm: i64)
+    WfAddITied(@immediate imm: i64)
+    WfAddIFlag(@immediate imm: i64)
+    // `d = n + m`, tied; setting `f.c` by its description; ignoring `m`; with no semantics.
+    WfAddT
+    WfAddF
+    WfIgn
+    WfNoSem
+    // `a = a + m`.
+    WfAcc
+    // `n` handed out in the register `r` names.
+    WfOut(@operand r: u8)
+    // A spill that stores its value with its low bit flipped.
+    WfStBad(@operand s: SlotId, @immediate off: i64)
+
+private wf_sem(op: WfOp) -> Option[Sem]
+    val s = new_sem()
+    val r = (name: string) -> s.r(name, 64)
+    val add_d = (v: SV) -> s.set("d", s.add(r("n"), v))
+    val slot_word = (off: SV) -> s.load(s.frame(BaSlot("s"), off), 64)
+
+    op match
+        WfLi(_) -> s.set("d", r("imm"))
+        WfAdd | WfAddT | WfAddF -> add_d(r("m"))
+        WfAddI(_) | WfAddIRev(_) | WfAddILow(_) | WfAddIAny(_) | WfAddIDir(_) | WfAddIX(_) | WfAddITied(_) | WfAddIFlag(_) -> add_d(r("imm"))
+        WfAddS(_, _) -> add_d(slot_word(r("off")))
+        WfAddSp(_) -> add_d(s.load(s.frame(BaSp, r("off")), 64))
+        WfAddM -> add_d(s.load(r("p"), 64))
+        WfCopy -> s.set("d", r("n"))
+        WfSt(_, _) -> s.store(s.frame(BaSlot("s"), r("off")), r("n"))
+        WfLd(_, _) -> s.set("d", slot_word(r("off")))
+        WfRet -> s.model("a return")
+        WfJmp -> s.branch("t")
+        WfSub -> s.set("d", s.sub(r("n"), r("m")))
+        WfAddK -> add_d(r("k"))
+        WfAddMask(_) -> add_d(s.band(r("imm"), s.k(0xff, 64)))
+        WfAddSq(_) -> add_d(slot_word(r("q")))
+        WfAddN(_) -> add_d(s.add(r("imm"), r("n")))
+        WfAddINoN(_) -> s.set("d", s.add(r("n"), r("imm")))
+        WfIgn -> s.set("d", r("n"))
+        WfNoSem -> return None
+        WfAcc -> s.set("a", s.add(r("a"), r("m")))
+        WfOut(_) -> s.model("an output")
+        WfStBad(_, _) -> s.store(s.frame(BaSlot("s"), r("off")), s.bxor(r("n"), s.k(1, 64)))
+
+    Some(s)
+
+private wf_shape(op: WfOp) -> Desc[WfCls]
+    val d = def("d", WfReg)
+    val n = use("n", WfReg)
+    val m = use("m", WfReg)
+    val i8 = imm[WfCls]("imm", 0, 255)
+
+    op match
+        WfLi(_) -> syntax_desc([d, imm[WfCls]("imm", -128, 127)], "li {d}, {imm}")
+        WfAdd -> syntax_desc([d, n, m], "add {d}, {n}, {m}")
+        WfAddI(_) -> syntax_desc([d, n, i8], "addi {d}, {n}, {imm}")
+        WfAddS(_, _) -> syntax_desc([d, n, slot[WfCls]("s"), imm("off", 0, 4095)], "adds {d}, {n}, [{s}+{off}]")
+        WfAddSp(_) -> syntax_desc([d, n, imm[WfCls]("off", 0, 4095)], "addsp {d}, {n}, [sp+{off}]")
+        WfAddM -> syntax_desc([d, n, use("p", WfReg)], "addm {d}, {n}, [{p}]")
+        WfCopy -> syntax_desc([d, n], "mov {d}, {n}")
+        WfSt(_, _) -> syntax_desc([n, slot[WfCls]("s"), imm("off", 0, 4095)], "st {n}, [{s}+{off}]")
+        WfLd(_, _) -> syntax_desc([d, slot[WfCls]("s"), imm("off", 0, 4095)], "ld {d}, [{s}+{off}]")
+        WfRet -> syntax_desc([n], "ret {n}", [Fixed("n", 0)])
+        WfJmp -> syntax_desc([label[WfCls]("t", -512, 508, 4)], "jmp {t}")
+        WfSub -> syntax_desc([d, n, m], "sub {d}, {n}, {m}")
+        WfAddK -> syntax_desc([d, n, use("k", WfReg)], "addk {d}, {n}, {k}")
+        WfAddMask(_) -> syntax_desc([d, n, i8], "addmask {d}, {n}, {imm}")
+        WfAddSq(_) -> syntax_desc([d, n, slot[WfCls]("s"), use("q", WfReg)], "addsq {d}, {n}, [{s}+{q}]")
+        WfAddN(_) -> syntax_desc([d, n, i8], "addn {d}, {n}, {imm}")
+        WfAddIRev(_) -> syntax_desc([n, d, i8], "addirev {d}, {n}, {imm}")
+        WfAddILow(_) -> syntax_desc([d, use("n", WfLow), i8], "addilow {d}, {n}, {imm}")
+        WfAddIAny(_) -> syntax_desc([d, use_any[WfCls]("n"), i8], "addiany {d}, {n}, {imm}")
+        WfAddIDir(_) -> syntax_desc([usedef("d", WfReg), n, i8], "addidir {d}, {n}, {imm}")
+        WfAddIX(_) -> syntax_desc([d, n, use("x", WfReg), i8], "addix {d}, {n}, {x}, {imm}")
+        WfAddINoN(_) -> syntax_desc([d, use("x", WfReg), i8], "addinon {d}, {x}, {imm}")
+        WfAddITied(_) -> syntax_desc([d, n, i8], "additied {d}, {n}, {imm}", [Tied("d", "n")])
+        WfAddIFlag(_) -> syntax_desc([d, n, i8], "addiflag {d}, {n}, {imm}").sets("f.c")
+        WfAddT -> syntax_desc([d, n, m], "addt {d}, {n}, {m}", [Tied("d", "n")])
+        WfAddF -> syntax_desc([d, n, m], "addf {d}, {n}, {m}").sets("f.c")
+        WfIgn -> syntax_desc([d, n, m], "ign {d}, {n}, {m}")
+        WfNoSem -> syntax_desc([d, n, m], "nosem {d}, {n}, {m}")
+        WfAcc -> syntax_desc([usedef("a", WfReg), m], "acc {a}, {m}")
+        WfOut(_) -> syntax_desc([n, preg[WfCls]("r", WfReg)], "out {n}, r{r}", [Placed("n", "r")])
+        WfStBad(_, _) -> syntax_desc([n, slot[WfCls]("s"), imm("off", 0, 4095)], "stbad {n}, [{s}+{off}]")
+
+private wf_desc(op: WfOp) -> Desc[WfCls] = wf_sem(op) match
+    Some(s) -> wf_shape(op).with_sem(s)
+    None -> wf_shape(op)
+
+// The family every test starts from: `add`'s `m` in an immediate, a frame object and memory.
+private wf_family() -> FamilyDesc[WfOp] = family(WfAdd, "m", [WfAddI(0), WfAddS(SlotId(0), 0), WfAddM])
+
+// The toy: `r0` and `r1` the allocator's, `r2` and `r3` reserved; a state `f` of one unit `c`; its spill,
+// its reload and the frame access of `adds`; and the families `fams`.
+private wf_target(fams: []const FamilyDesc[WfOp]) -> TargetDesc[WfOp, WfCls]
+    var banks: Buf[BankDesc] = buf()
+    var classes: Buf[ClassDesc[WfCls]] = buf()
+    var states: Buf[StateDesc] = buf()
+
+    banks.push(bank_desc("r", [0, 1], [2, 3], []))
+    classes.push(class_desc(WfReg, "reg", 0, [0, 1, 2, 3]))
+    classes.push(class_desc(WfLow, "low", 0, [0]))
+    states.push(state_desc("f", 1, ["c"]))
+
+    var t = TargetDesc("q", banks, classes, describe_forms(op -> wf_desc(op)), states)
+
+    t.roles.copies.push(copy_role(Some(WfReg), Some(WfReg), WfCopy))
+    t.roles.spills.push(slot_role(Some(WfReg), WfSt(SlotId(0), 0)))
+    t.roles.reloads.push(slot_role(Some(WfReg), WfLd(SlotId(0), 0)))
+    t.roles.jump = Some(WfJmp)
+    t.roles.frame_access.push(access_role(WfAddS(SlotId(0), 0), WfAddSp(0), "off"))
+    t.allocates = true
+    t.families.extend(fams)
+    t
+
+private wf_word(op: WfOp) -> string = op_word(wf_shape(op), op)
+
+struct WfL
+end WfL
+
+impl Level for WfL
+    type Op = WfOp
+    type Ty = WfCls
+    type Rule = WfCls
+    type Env = u32
+
+    desc(op: WfOp) -> OpDesc[WfCls]
+        val effects = op match
+            WfAddS(_, _) | WfAddSp(_) | WfAddM | WfLd(_, _) -> EFF_READS
+            WfSt(_, _) | WfStBad(_, _) -> EFF_WRITES
+            WfRet | WfJmp -> EFF_CONTROL
+            _ -> 0
+
+        OpDesc(effects, false, op == WfRet || op == WfJmp, op == WfJmp, RkNone, 0, 0, false, use_count(wf_shape(op)), WfReg)
+
+    word(op: WfOp) -> string = wf_word(op)
+
+    ty_text(env: u32, t: WfCls) -> string = "reg"
+
+    refers(c: *Checker[WfL], i: InstId) -> string = ""
+
+    check(c: *Checker[WfL], b: BlockId, i: InstId) = ()
+end Level
+
+// Whether the toy states its family; each test that allocates says.
+@thread_local
+var WF_FAMILY: bool = true
+
+struct WfT
+end WfT
+
+impl Target for WfT
+    type L = WfL
+
+    description() -> TargetDesc[WfOp, WfCls] = if WF_FAMILY then wf_target([wf_family()]) else wf_target([])
+end Target
+
+// -- building, printing and running toy functions ----------------------------------------------------------
+
+private wff() -> &Func[WfL] = new_func[WfL]("t", SigId(0), LkInternal, [])
+
+private wfi(f: &Func[WfL], b: BlockId, op: WfOp, args: []const ValueId) -> ValueId
+    var rs: Buf[WfCls] = buf()
+
+    for o in wf_shape(op).operands
+        if writes_value(o) then rs.push(WfReg)
+
+    val i = f.inst(b, op, args, rs.view(), [], 0, "", NOWHERE)
+
+    if rs.is_empty() then ValueId(0) else f.inst_at(i).result(0)
+
+// Instance `i` of `f` in the toy's syntax, a value by its register, a slot by its name.
+private inst_text(f: &Func[WfL], reg: Buf[PReg], i: InstId) -> string
+    val n = f.inst_at(i)
+    val d = wf_shape(n.op)
+    var names: Buf[string] = buf()
+    var texts: Buf[string] = buf()
+    var a: u32 = 0
+    var r: u32 = 0
+
+    for o in d.operands
+        names.push(o.name)
+
+        val v = if is_value_kind(o.kind)
+            val id = if writes_value(o) then n.result(r) else f.arg(i, a)
+
+            if writes_value(o) then r += 1 else a += 1
+
+            s"r${reg[id.ix()]}"
+        else
+            operand_value(n.op, o.name) match
+                Some(OvInt(x)) -> s"${x}"
+                Some(OvId(_, k)) -> "$" + f.slots[usize(k)].name
+                _ -> "?"
+
+        texts.push(v)
+
+    render_syntax(parse_syntax(d.syntax).unwrap(), p -> p match
+        SHole(name, _) ->
+            var out = HoleText("", false)
+
+            for k in 0..<names.len()
+                if names[k] == name then out = HoleText(texts[k], true)
+
+            out
+        _ -> HoleText("", false))
+
+private wf_text(f: &Func[WfL], reg: Buf[PReg]) -> string
+    var out: Buf[string] = buf()
+
+    for bi in 0..<f.blocks.len()
+        for i in f.blocks[bi].insts
+            out.push(inst_text(f, reg, i))
+
+    out.join("\n")
+
+private struct WfHost
+    reg: Buf[u64]
+    mem: Buf[u64]
+    args: Buf[u64]
+    res: Buf[u64]
+
+impl SemHost for WfHost
+    sem_arg(*self, k: u32) -> u64 = self.args[usize(k)]
+    sem_put(*self, k: u32, v: u64) = self.res[usize(k)] = v
+    sem_state(*self, i: u32) -> u64 = 0
+    sem_set_state(*self, i: u32, v: u64) = ()
+    sem_load(*self, addr: u64, bytes: u32, atomic: bool) -> Result[u128, string] = Ok(u128(self.mem[usize((addr / 8) % 64)]))
+
+    sem_store(*self, addr: u64, bytes: u32, v: u128, atomic: bool) -> string
+        self.mem[usize((addr / 8) % 64)] = u64.wrap(v)
+        ""
+
+    sem_frame(*self, base: FrameBase, slot: u32, off: u64) -> u64 = 256 + u64(slot) * 8 + off
+    sem_sym(*self, global: bool, n: u32, off: u64) -> u64 = 0
+    sem_float(*self, k: SemFloat, w: u32, aw: u32, a: u64, b: u64, c: u64, rm: u64) -> (u64, u32) = (0, 0)
+    sem_fault(*self, kind: string) -> string = ""
+    sem_pc(*self) -> Option[u64] = None
+    sem_next(*self) -> Option[u64] = None
+
+// Runs allocated `f`, whose values hold `reg`, with memory `mem`, to the value it returns, following its jumps.
+private run(f: &Func[WfL], reg: Buf[PReg], mem: []const u64) -> u64
+    var h = WfHost(buf_filled(4, u64(0)), buf_filled(64, u64(0)), buf(), buf())
+
+    for k in 0..<mem.len
+        h.mem[k] = mem[k]
+
+    var b = f.entry()
+    var steps = 0
+
+    while steps < 1000
+        steps += 1
+
+        for i in f.block_at(b).insts
+            val n = f.inst_at(i)
+
+            if n.op == WfRet then return h.reg[usize(reg[f.arg(i, 0).ix()])]
+
+            if n.op == WfJmp
+                b = f.succ(i, 0).block
+                break
+
+            val d = wf_desc(n.op)
+            val s = bind_sem(d.sem.unwrap(), d, n.op, buf())
+
+            h.args = buf()
+
+            for k in 0..<n.args_len
+                h.args.push(h.reg[usize(reg[f.arg(i, k).ix()])])
+
+            h.res = buf_filled(usize(n.nresults), u64(0))
+            eval_sem(s, &h, buf_filled(2 * s.steps.len(), u128(0)))
+
+            for k in 0..<n.nresults
+                h.reg[usize(reg[n.result(k).ix()])] = h.res[usize(k)]
+
+    0
+
+// `a = 1; b = 2; c = 3; t = a + b; u = t + c; v = u + a; return v`: three values live at `c` and two
+// registers, so one spills.
+private three_live() -> &Func[WfL]
+    val f = wff()
+    val e = f.entry()
+    val a = wfi(f, e, WfLi(1), [])
+    val b = wfi(f, e, WfLi(2), [])
+    val c = wfi(f, e, WfLi(3), [])
+    val t = wfi(f, e, WfAdd, [a, b])
+    val u = wfi(f, e, WfAdd, [t, c])
+
+    wfi(f, e, WfRet, [wfi(f, e, WfAdd, [u, a])])
+    f
+
+// The families of `fams` on the toy as text, or their refusals.
+private fams_of(fams: []const FamilyDesc[WfOp]) -> string = families_text(wf_target(fams))
+
+// The one family `form.operand` of `members`, as `fams_of` gives it.
+private fam(form: WfOp, operand: string, members: []const WfOp) -> string = fams_of([family(form, operand, members)])
+
+// -- the families ------------------------------------------------------------------------------------------
+
+// Each member's location is derived from its semantics (D1451): an immediate, a frame object at an offset,
+// memory.
+@test
+family_locations_are_derived()
+    assert_eq(fams_of([wf_family()]), "WfAdd.m: WfAddI immediate 'imm', WfAddS frame object 's' at offset 'off', WfAddM memory")
+    assert_eq(family_name(wf_family()), "WfAdd.m")
+    assert_eq(loc_word(LcImm("x")), "immediate 'x'")
+    assert_eq(loc_word(LcSlot("s", "o")), "frame object 's' at offset 'o'")
+    assert_eq(loc_word(LcMem), "memory")
+
+// A description with no families has none, and nothing to fold.
+@test
+family_none_is_empty()
+    val t = wf_target([])
+
+    assert_eq(families_text(t), "")
+    assert_eq(fold_table(t).len(), 0)
+    assert_eq(family_check(t).members, 0)
+
+// A family is a form, its operand and its members, in order.
+@test
+family_states_its_parts()
+    val fd = family(WfAdd, "m", [WfAddI(7), WfAddM])
+
+    assert(fd.form == WfAdd)
+    assert_eq(fd.operand, "m")
+    assert_eq(fd.members.len(), 2)
+    assert(fd.members[0] == WfAddI(7))
+    assert(fd.members[1] == WfAddM)
+
+// -- the refusals of a family ------------------------------------------------------------------------------
+
+@test
+family_refuses_a_written_operand()
+    assert_eq(fam(WfAdd, "d", [WfAddI(0)]), "family 'WfAdd.d': operand 'd' is written; a family varies an operand its form only reads")
+    assert_eq(fam(WfAcc, "a", [WfAddI(0)]), "family 'WfAcc.a': operand 'a' is read and written; a family varies an operand its form only reads")
+
+@test
+family_refuses_an_operand_no_register()
+    assert_eq(fam(WfAddI(0), "imm", [WfAddM]), "family 'WfAddI.imm': operand 'imm' is an immediate; a family varies a register its form reads")
+    assert_eq(fam(WfAdd, "z", [WfAddI(0)]), "family 'WfAdd.z': its form has no operand 'z'")
+
+@test
+family_refuses_a_constrained_operand()
+    assert_eq(fam(WfRet, "n", [WfAddI(0)]), "family 'WfRet.n': operand 'n' is fixed to a register")
+    assert_eq(fam(WfAddT, "n", [WfAddI(0)]), "family 'WfAddT.n': operand 'n' is tied to 'd'")
+    assert_eq(fam(WfOut(0), "n", [WfAddI(0)]), "family 'WfOut.n': operand 'n' is placed in a register an operand names")
+
+@test
+family_refuses_no_members_and_no_semantics()
+    assert_eq(fam(WfAdd, "m", []), "family 'WfAdd.m': it has no members")
+    assert_eq(fam(WfNoSem, "m", [WfAddI(0)]), "family 'WfNoSem.m': its form 'WfNoSem' has no semantics")
+    assert_eq(fam(WfIgn, "m", [WfAddI(0)]), "family 'WfIgn.m': its form's semantics never reads 'm'")
+
+@test
+family_refuses_its_own_form_a_repeat_and_a_second_statement()
+    assert_eq(fam(WfAdd, "m", [WfAdd]), "family 'WfAdd.m': member 'WfAdd' is the family's own form")
+    assert_eq(fam(WfAdd, "m", [WfAddI(0), WfAddI(5)]), "family 'WfAdd.m': member 'WfAddI' is listed twice")
+    assert_eq(fams_of([wf_family(), family(WfAdd, "m", [WfAddI(1)])]), "family 'WfAdd.m' is stated twice")
+
+// Each refusal of a member is said, every one of them.
+@test
+family_refuses_every_bad_member()
+    assert_eq(fam(WfAdd, "m", [WfNoSem, WfSub]), "family 'WfAdd.m': member 'WfNoSem' has no semantics\nfamily 'WfAdd.m': member 'WfSub' does not compute what its form does with 'm' read from somewhere else: no one term of its semantics stands for every read of it")
+
+// A member's term must be a location.
+@test
+family_refuses_a_term_no_location()
+    assert_eq(fam(WfAdd, "m", [WfAddK]), "family 'WfAdd.m': member 'WfAddK' reads its value from a register 'k'; a family's register is its own form's")
+    assert_eq(fam(WfAdd, "m", [WfAddMask(0)]), "family 'WfAdd.m': member 'WfAddMask' reads its value as and (r imm:64), (const 255:64):64, which is no location: an immediate, a frame object or memory")
+    assert_eq(fam(WfAdd, "m", [WfAddSq(SlotId(0))]), "family 'WfAdd.m': member 'WfAddSq' reads frame object 's' at r q:64; a frame object is read at an immediate offset")
+    assert_eq(fam(WfAdd, "m", [WfAddSp(0)]), "family 'WfAdd.m': member 'WfAddSp' reads frame sp, (r off:64):64, a frame area no allocation places a value in")
+    assert_eq(fam(WfAdd, "m", [WfAddN(0)]), "family 'WfAdd.m': member 'WfAddN' reads 'm' as add (r imm:64), (r n:64):64, which reads 'n', an operand of its form")
+
+// A member's shape must be its form's but for the location.
+@test
+family_refuses_another_shape()
+    assert_eq(fam(WfAdd, "m", [WfAddIRev(0)]), "family 'WfAdd.m': member 'WfAddIRev' has its register operands in another order than its form: 'n' where its form has 'd'")
+    assert_eq(fam(WfAdd, "m", [WfAddILow(0)]), "family 'WfAdd.m': member 'WfAddILow' takes 'n' of class 'low', which lacks a register of its form's class 'reg'")
+    assert_eq(fam(WfAdd, "m", [WfAddIAny(0)]), "family 'WfAdd.m': member 'WfAddIAny' has 'n' as a register of any class, and its form as a register")
+    assert_eq(fam(WfAdd, "m", [WfAddIDir(0)]), "family 'WfAdd.m': member 'WfAddIDir' has 'd' as a usedef, and its form as a def")
+    assert_eq(fam(WfAdd, "m", [WfAddIX(0)]), "family 'WfAdd.m': member 'WfAddIX' has register operand 'x', which its form does not")
+    assert_eq(fam(WfAdd, "m", [WfAddINoN(0)]), "family 'WfAdd.m': member 'WfAddINoN' has no register operand 'n', which its form has")
+    assert_eq(fam(WfAdd, "m", [WfAddITied(0)]), "family 'WfAdd.m': member 'WfAddITied' has constraint tied('d', 'n'), and its form does not")
+    assert_eq(fam(WfAddT, "m", [WfAddI(0)]), "family 'WfAddT.m': member 'WfAddI' lacks its form's constraint tied('d', 'n')")
+    assert_eq(fam(WfAdd, "m", [WfAddIFlag(0)]), "family 'WfAdd.m': member 'WfAddIFlag' sets state 'f.c', and its form does not")
+    assert_eq(fam(WfAddF, "m", [WfAddI(0)]), "family 'WfAddF.m': member 'WfAddI' does not set state 'f.c', as its form does")
+
+// A member reading memory may name an address register its term alone reads.
+@test
+family_takes_an_address_register()
+    assert_eq(fam(WfAdd, "m", [WfAddM]), "WfAdd.m: WfAddM memory")
+    assert_eq(fam(WfAdd, "n", [WfAddM]), "family 'WfAdd.n': member 'WfAddM' does not compute what its form does with 'n' read from somewhere else: no one term of its semantics stands for every read of it")
+
+// -- the check of the members ----------------------------------------------------------------------------
+
+// Every member runs against its form: each immediate sample, each boundary value of the slot and the
+// memory word, on every pattern of the state.
+@test
+family_check_runs_every_member()
+    val r = family_check(wf_target([wf_family()]))
+
+    assert_eq(r.errors.len(), 0)
+    assert_eq(r.members, 3)
+    assert(r.runs > 100)
+    assert_eq(family_errors(wf_target([wf_family()])).len(), 0)
+
+// A frame object's value gets there by the spill role, so a spill that changes it is caught.
+@test
+family_check_catches_a_bad_spill()
+    var t = wf_target([family(WfAdd, "m", [WfAddS(SlotId(0), 0)])])
+
+    t.roles.spills = buf()
+    t.roles.spills.push(slot_role(Some(WfReg), WfStBad(SlotId(0), 0)))
+
+    assert_eq(family_errors(t).join("\n"), "family 'WfAdd.m': member 'WfAddS' disagrees with its form on [0x0, 0x0] and states 0x0: it goes on, writing [1]; states [0], frame [0: 1], stores []; its form goes on, writing [0]; states [0], frame [0: 1], stores []")
+
+// A frame object is reached only through a spill role.
+@test
+family_check_needs_a_spill_role()
+    var t = wf_target([family(WfAdd, "m", [WfAddS(SlotId(0), 0)])])
+
+    t.roles.spills = buf()
+    assert_eq(family_errors(t).join("\n"), "family 'WfAdd.m': member 'WfAddS' reads a frame object, and the description has no spill role for class 'reg'")
+
+// -- the fold table --------------------------------------------------------------------------------------
+
+// The fold table is derived: a row for each member that reads a frame object through a frame-access twin.
+@test
+fold_table_is_derived()
+    val t = wf_target([wf_family()])
+    val folds = fold_table(t)
+
+    assert_eq(fold_text(t), "WfAdd.m -> WfAddS")
+    assert_eq(folds.len(), 1)
+    assert(folds[0].form == WfAdd)
+    assert_eq(folds[0].arg, 1)
+    assert(folds[0].member == WfAddS(SlotId(0), 0))
+    assert_eq(folds[0].slot, "s")
+    assert_eq(folds[0].offset, "off")
+
+// A member reading a frame object with no frame access role is no row; nor is an immediate or memory one.
+@test
+fold_table_needs_a_frame_access()
+    var t = wf_target([wf_family()])
+
+    t.roles.frame_access = buf()
+    assert_eq(fold_text(t), "")
+    assert_eq(fold_text(wf_target([family(WfAdd, "m", [WfAddI(0), WfAddM])])), "")
+
+// A family on the first operand folds that one.
+@test
+fold_table_names_the_operand()
+    val t = wf_target([family(WfAdd, "n", [WfAddS(SlotId(0), 0)])])
+
+    assert_eq(fold_table(t)[0].arg, 0)
+    assert_eq(fold_text(t), "WfAdd.n -> WfAddS")
+
+// A fold row's rows for an instance, and the member it makes: the slot given, the offset 0.
+@test
+fold_into_makes_the_member()
+    val folds = fold_table(wf_target([wf_family()]))
+
+    assert_eq(folds_for(folds, WfAdd).len(), 1)
+    assert_eq(folds_for(folds, WfSub).len(), 0)
+    assert_eq(folds_for(buf(), WfAdd).len(), 0)
+    assert(fold_into(folds[0], WfAdd, SlotId(3)) == WfAddS(SlotId(3), 0))
+
+// -- folding in allocation ----------------------------------------------------------------------------------
+
+// With the family, the spilled value is read from its slot by `adds`, and no reload is made (D1455).
+@test
+fold_folds_a_spill_into_its_use()
+    WF_FAMILY = true
+
+    val f = three_live()
+    val asg = allocate[WfT](f).unwrap()
+
+    assert_eq(wf_text(f, asg.reg), "li r0, 1\nst r0, [$spill0+0]\nli r1, 2\nst r1, [$spill1+0]\nli r1, 3\nadds r0, r0, [$spill1+0]\nadd r0, r0, r1\nadds r0, r0, [$spill0+0]\nret r0")
+    assert_eq(asg.spills, 2)
+    assert_eq(run(f, asg.reg, []), 7)
+
+// Without it, the same function reloads.
+@test
+fold_without_a_family_reloads()
+    WF_FAMILY = false
+
+    val f = three_live()
+    val asg = allocate[WfT](f).unwrap()
+
+    assert_eq(wf_text(f, asg.reg), "li r0, 1\nst r0, [$spill0+0]\nli r0, 2\nli r1, 3\nst r1, [$spill2+0]\nld r1, [$spill0+0]\nadd r0, r1, r0\nld r1, [$spill2+0]\nadd r0, r0, r1\nld r1, [$spill0+0]\nadd r0, r0, r1\nret r0")
+    assert_eq(run(f, asg.reg, []), 7)
+    WF_FAMILY = true
+
+// A spilled value an operation reads twice needs a register: it is reloaded, not folded.
+@test
+fold_reloads_a_value_read_twice()
+    WF_FAMILY = true
+
+    val f = wff()
+    val e = f.entry()
+    val a = wfi(f, e, WfLi(1), [])
+    val b = wfi(f, e, WfLi(2), [])
+    val c = wfi(f, e, WfLi(3), [])
+    val t = wfi(f, e, WfAdd, [a, c])
+    val u = wfi(f, e, WfAdd, [b, b])
+
+    wfi(f, e, WfRet, [wfi(f, e, WfAdd, [t, u])])
+
+    val asg = allocate[WfT](f).unwrap()
+
+    assert_eq(wf_text(f, asg.reg), "li r0, 1\nli r1, 2\nst r1, [$spill1+0]\nli r1, 3\nadd r0, r0, r1\nld r1, [$spill1+0]\nadd r1, r1, r1\nadd r0, r0, r1\nret r0")
+    assert_eq(run(f, asg.reg, []), 8)
+
+// The use a spill folds into may be in a later block: the distances to a use needing a register cross the
+// jump.
+@test
+fold_folds_across_a_jump()
+    WF_FAMILY = true
+
+    val f = wff()
+    val e = f.entry()
+    val x = f.block(f.body(), [], "x")
+    val a = wfi(f, e, WfLi(1), [])
+    val b = wfi(f, e, WfLi(2), [])
+    val c = wfi(f, e, WfLi(3), [])
+
+    f.inst(e, WfJmp, [], [], [(x, [])], 0, "", NOWHERE)
+
+    val t = wfi(f, x, WfAdd, [a, b])
+    val u = wfi(f, x, WfAdd, [t, c])
+
+    wfi(f, x, WfRet, [wfi(f, x, WfAdd, [u, a])])
+
+    val asg = allocate[WfT](f).unwrap()
+
+    assert_eq(wf_text(f, asg.reg), "li r0, 1\nst r0, [$spill0+0]\nli r1, 2\nst r1, [$spill1+0]\nli r1, 3\njmp ?\nadds r0, r0, [$spill1+0]\nadd r0, r0, r1\nadds r0, r0, [$spill0+0]\nret r0")
+    assert_eq(run(f, asg.reg, []), 7)
