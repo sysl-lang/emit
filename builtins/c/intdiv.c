@@ -12,14 +12,12 @@ static u64 udivmod(u64 n, u64 d, u64 *r) {
     u64 rem = 0;
     int i;
 
+    /* Before step `i` the remainder is at most the 63 - i bits of `n` already taken, since a subtraction
+     * only lowers it, so the shift never loses a bit. */
     for (i = 63; i >= 0; i--) {
-        /* A remainder at or past 2^63 shifts its top bit out: it is then surely at least `d`, and the
-         * subtraction, modulo 2^64, is exact. */
-        u64 top = rem >> 63;
-
         rem = (rem << 1) | ((n >> i) & 1);
 
-        if (top || rem >= d) {
+        if (rem >= d) {
             rem -= d;
             q |= (u64)1 << i;
         }
