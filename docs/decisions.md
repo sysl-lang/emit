@@ -10955,3 +10955,170 @@ The check does not run in the compiler.
 result fixed by the description; *trusting derivation* — D262 forbids it.
 **Why:** the description is fixed when EMIT is built, so a check in the gate is a check of every
 compile; a test also shows the check refuting a wrong pattern.
+
+## D1320. Level 0 reads a form as a piece: every register write a pure expression, state writes allowed, a two-address register an input
+*2026-12-17 · `optimizer.md` § Rules derived from instruction semantics · `backend/…/derive.sysl` (`Piece`, `piece_of`, `derive_form`)*
+
+**Decision:** derivation reads each form as a **piece**: registers and immediates in, each register it
+writes a pure expression of them, any state it writes (flags) left aside, at most one conditional
+branch to its one label as its last step. A form that writes several registers gives one rule for
+each write (`"<form> <operand>"`); a form that writes flags gives its register's rule like any other
+(D1296's refusal of `adds` is withdrawn); a read-and-write register (`usedef`, Bitty8's accumulator) is
+one more input. A value that reads a state is not level 0: it needs the setter, which is level 1.
+**Alternatives:** *refusing every form with an effect* (D1296 as built) — leaves Bitty8 and the 48K,
+where every ALU form sets flags, with almost nothing; *treating a flag write as a second output* — no
+IR node is a flag, so no pattern could name it.
+**Why:** a flag write that no reader consumes changes nothing a rule claims; the selection check runs
+the form with its effects and holds the register to the pattern, so leaving the state aside is checked,
+not assumed. Unlike LLVM's TableGen patterns, which need an `implicit-def` annotation per pattern, the
+description says it once.
+
+## D1321. A derived rule is steps of forms over sources, answering a write, a joined pair or a branch's way
+*2026-12-17 · `optimizer.md` § Rules derived from instruction semantics · `backend/…/derive.sysl` (`DSrc`, `DStep`, `DOut`, `rule_code`), `verify_rules.sysl` (`RoConst`, `RuleSplit`, `RuleJoin`)*
+
+**Decision:** one model serves level 0 and level 1: a rule is a list of steps, each a form instance
+whose reads name an operand of the rule, a part of one (`%0.8:8`), a write of an earlier step, or a
+constant; it answers one write, two writes joined as a pair, or a branch's way (taken or not). The
+selection check gained what it needs to run such code: a constant exit (`RoConst`, the branch's two
+ways as 1 and 0), a value split from an input where the code starts, and two values joined where it
+ends.
+**Alternatives:** *a separate representation for compositions* — two checks, two emitters, two
+printers; *macro-instructions in the description* — the author writes what the search finds.
+**Why:** a level-0 rule is a one-step level-1 rule, so one check and one emitter cover both.
+
+## D1322. The writes of one instance are a tuple: a node of it needed makes its siblings free
+*2026-12-17 · `optimizer.md` § Extraction · `opt/…/select.sysl` (`MachRule.group`, `tuple_needed`), `graph.sysl` (`Session.msib`)*
+
+**Decision:** the rules a multi-output form gives share a group id. The back session links the machine
+nodes of one group over the same operands in a ring; extraction prices a machine node as already paid
+where a sibling in its ring is needed, so `divmod`'s second result, or `addsub`'s, costs nothing once
+the first is chosen. An unread result is free because nothing asks for it.
+**Alternatives:** *tuple e-classes* (one class for the whole result tuple, as in some e-graph
+instruction selectors) — every IR node would need a projection; *ignoring the second result* — prices
+a two-result instruction as two.
+**Why:** the ring is a side table on nodes the graph already has; extraction stays one bottom-up pass.
+
+## D1323. A rule joins the matcher only where a node can be its root: no branch, no `i1` operand, at most three operands
+*2026-12-17 · `optimizer.md` § Rules derived from instruction semantics · `backend/…/derive.sysl` (`matchable`), `opt/…/select.sysl` (`MachRule.matched`)*
+
+**Decision:** every derived rule is checked, but only those the back session can match enter its table:
+a branch rule is not (the graph holds no control flow), nor a rule with an `i1` operand (an `i1` is a
+condition in a flags register, not a value in a register), nor one of more than three operands. The
+table keeps every rule's index so a pick names the rule by its place in the derivation.
+**Alternatives:** *dropping unmatchable rules from the derivation* — they would go unchecked, and the
+coverage test could not see them.
+**Why:** a branch rule is selected where branches are (the hand rules, or R7's selection on the small
+targets) and still owes its proof.
+
+## D1324. Of two forms computing the same pattern, the one that writes no state is kept
+*2026-12-17 · `backend/…/derive.sysl` (`derive_with`)*
+
+**Decision:** derivation reads forms that write no state first; a later form with the same pattern
+and immediates is refused as computing what the first does. A64's `add` is kept over `adds`.
+**Alternatives:** *keeping both and letting cost decide* — equal cost, so the choice would be the order
+of the description.
+**Why:** a form that writes no flag leaves a live flag alone, which the scheduler and the flags-as-SSA
+machinery (D1180) both prefer.
+
+## D1325. A write of `ext.u(cmp)` also covers the `i1`, and a target with no rule set checks at width 1
+*2026-12-17 · `backend/…/derive.sysl` (`output_rules`, `check_cases`)*
+
+**Decision:** where a write is the zero extension of a comparison (the 48K's `SLT`, A64's `cset`), a
+second rule covers the `i1` itself: the register holds 0 or 1, which is how a target without a flag
+value holds a condition. A target whose description has no rule set yet checks with `i1` as the one
+clean width.
+**Why:** the IR's comparisons are `i1`; without this the 48K's `SLT` covers `ext.u(cmp)`, which the IR
+rarely has, and not the comparison, which it has everywhere.
+
+## D1326. Patterns are put in one canonical shape before they are compared or matched
+*2026-12-17 · `backend/…/derive.sysl` (`canonical`, `tidy`)*
+
+**Decision:** a derived pattern is tidied: operations on literals alone fold; a wrapping truncation is
+pushed through the operations whose low bits depend on low bits only and cancels against an extension;
+an extension to its own width goes; `x + 0`, `x | 0`, `x ^ 0`, `x & ~0` and shifts by 0 go; `0 − x` is
+`neg`, `x ^ ~0` is `not`; and a `.mod` shift's or a rotation's amount masked by `width − 1` loses the
+mask (the 48K's `sll` reads `and(y, 31)`).
+**Alternatives:** *D262's general simplifier* — a rewrite engine to maintain; *matching modulo the
+e-graph's rules* — the graph does not hold the forms' shapes.
+**Why:** each step is an identity at the widths it applies to, checked by the rule check anyway; a
+dozen of them cover every description EMIT has.
+
+## D1327. An IR node's hand price is three times its cheapest single-node rule's cost
+*2026-12-17 · `opt/…/select.sysl` (`ir_own`, `Session.mhand`)*
+
+**Decision:** D1293 priced an IR node left to the hand rules at 3; it is now 3 × the cost of the
+cheapest matched rule whose pattern is that node alone, or 3 where there is none. A machine node stays
+2 × its rule's cost.
+**Why:** a node a level-1 rule covers in two instructions takes two from the hand rules too (A64's
+`cmp` + `cset`, `sdiv` + `msub`); priced at 3 against 4 the derived rule could never win, and the
+measurement would say level 1 does nothing when it does what the hand rule does.
+
+## D1328. The level-1 catalogue is finite and read from the legal table
+*2026-12-17 · `optimizer.md` § Rules derived from instruction semantics · `backend/…/compose.sysl` (`catalogue`, `coverage_keys`)*
+
+**Decision:** at each register width the legal table holds: `add`, `sub`, `and`, `or`, `xor`, `not`,
+`neg`; `mul`, the four divisions, the variable shifts, `clz`, `ctz`, `popcnt` where their rows have an
+instruction at that width; each constant shift by each step its row lists, or by an immediate where it
+lists none; the ten comparisons, as `i1` values and as branches; `select`; and the extensions to and
+truncations from each wider register width. Coverage adds a load and a store at each memory width.
+**Alternatives:** *every IR operation at every width* — most are legalised away before selection;
+*multi-operation entries* (D999's `DBNZ`, sticky-Z equality) — need a pattern language for loops and
+memory the catalogue does not have.
+**Why:** the legal table already says what reaches selection; the catalogue is exactly that.
+
+## D1329. A composition's immediates are fixed at 0, 1 or −1 or are the entry's own; a zero register may be read; slow forms are steps only of slow entries
+*2026-12-17 · `backend/…/compose.sysl` (`FIXED`, `usable_of`, `oper_options`, `divides`)*
+
+**Decision:** in a composition, an immediate a form reads is one of 0, 1 and −1 (as its check takes
+them) or an immediate operand of the entry, whose check it then becomes; a register read may be a
+register its bank reads as zero (the 48K's `r0`); a form that multiplies or divides is a step only of
+an entry that multiplies or divides.
+**Alternatives:** *every immediate sample* — the search grows by the samples' product and finds
+nothing more; *costing forms by latency* — no description states latency yet, and `x / x` then `* y`
+would still be found where costs tie.
+**Why:** 0, 1 and −1 make every idiom the three targets use (`xori −1`, `sltiu 1`, `and #0` keeping
+the carry); the slow-form rule removed `ext.u := movz 1; umull`, `cmp.ne := sub; udiv`.
+
+## D1330. The search: one step, then two, then three as a chain through a state; pairs of byte forms; a table checked in as text
+*2026-12-17 · `optimizer.md` § Rules derived from instruction semantics · `backend/…/compose.sysl` (`search_level1`, `search_entry`, `search_pair`, `level1_rules`, `level1_file`), `tools/derive-search`, `*/level1.sysl`*
+
+**Decision:** for each entry level 0 does not cover, the search tries one step (a form with its
+operands permuted), then two joined by data dependence (a register or a state the first writes and
+the second reads), then three as a chain whose middle step sets a state the last reads; an entry over
+a register pair searches three steps only as a branch, and a pair entry may also be two byte forms
+writing the halves. A candidate is screened on 24 inputs under four state patterns, then judged by the
+selection check; the cheapest of the fewest steps is kept. The result is a table of text lines checked
+into each target (`level1.sysl`), written by `tools/derive-search`, read back by `level1_rules`, and
+held to a fresh search by a test.
+**Alternatives:** *searching at compiler start* — tens of seconds a run; *a binary table* — unreviewable;
+*register chains of three* — over A64's 967 forms the search ran past five minutes.
+**Why:** the table is reviewable data, as D999 asked; the staleness test catches a description change
+the table no longer matches.
+
+## D1331. Every legal key of a small target is covered or authored with a reason
+*2026-12-17 · `b8/tests_level1.sysl`, `k48/tests_level1.sysl` (`coverage_errors`)*
+
+**Decision:** each target's tests list the keys no derived rule covers with the reason for each; the
+test fails on an uncovered key not listed, a listed key a rule covers, a listed name that is no key,
+and a listed key with no reason.
+**Why:** the list is the target's hand-rule debt, visible and kept honest in both directions.
+
+## D1332. Level-1 rules are proved by z3 over every input and starting state
+*2026-12-17 · `backend/…/derive_smt.sysl` (`derived_query`), `opt/…/smt.sysl` (`pattern_smt`, `op_smt`), `driver/tests_derive_smt.sysl`*
+
+**Decision:** each level-1 rule at each sample of its immediates becomes an SMT-LIB query: the forms'
+bound semantics as bit-vector definitions over free registers and free states, the pattern with its
+poison, and an assertion that the pattern is not poison and the code answers otherwise (a branch, the
+other way). `unsat` is the proof. The driver tests run every table through z3, and show a wrong rule
+and a wrong polarity refused.
+**Why:** the check is exhaustive at 8 bits and samples boundaries above; the 48K's 32-bit rules need
+the proof, and D347's solver tier is already in the gate.
+
+## D1333. A64 selects a multi-step pick by emitting its steps in order
+*2026-12-17 · `a64/…/select.sysl` (`select_picked`), `a64/…/pipeline.sysl` (`a64_derived`)*
+
+**Decision:** a picked level-1 rule emits each step's instance in turn, its reads the operands'
+registers or the earlier steps' results; every instance is made before any is emitted, so a refusal
+emits nothing. A rule that reads a part, a zero register or answers a pair is left to the hand rules
+on A64, which has none.
+**Why:** the selector already emits one instance per pick; a loop over steps is the whole change.
