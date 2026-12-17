@@ -8187,6 +8187,126 @@ code: then it would not be in the description.
 **Why:** an alignment fault is the architecture's, so it belongs to the form; whether the run models
 it is the machine's.
 
+## D950. Recurrences one constant apart share a parameter
+*2026-12-16 · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-16, D950)*
+
+**Question:** once cmit's loop bodies were written in line (D912), `bytes.c`'s `fill` kept two
+pointers one byte apart (`continue 'while %6, %8` with `%p.1` always `%6 - 1`), and `-O1` code grew.
+The choice (D404) took a new parameter for one recurrence and left every other recurrence of the same
+step computing itself, or going round beside it. When are two recurrences one induction variable?
+**Decision:** two values with recurrences in one loop are one **family** where they have one type,
+one step (the same graph value, or two equal constants) and starts that differ by a constant. When a
+trial of the choice takes a value as a parameter, every other member of its family the trial reads —
+a node, or a parameter the loop already has — is read as the new parameter plus the constant. In the
+trial's cost a shared member is free where the constant is 0 or every read of it is an address that
+folds the constant (D951), and one node (the add) otherwise; what it was made of is no longer needed,
+and a parameter the loop had, shared, stops going round. Made, each is a union by its own rule
+(`share`) of the member with `ptr.add`/`add.wrap` of the parameter and the constant, which extraction
+is told to pick; the audit finds the constant again from the two recurrences, and the samples step
+both parameters and compare. A read past the exit takes the same value — the parameter plus the
+constant — so a shared parameter read after its loop needs no exit value of its own.
+**Steps that differ** make no family: two pointers stepped by 12 and 16 stay what they were. **An
+offset that does not fold** costs its add, so the choice takes a sharing only where the trial as a
+whole is cheaper; either member may be the taken one, so of `p + 12i` and `p + 12i + 16380` the one
+whose offset to the other folds is taken. **Several members** each get their own constant against
+the one parameter (three stores four apart: one parameter, offsets -4 and -8).
+**Alternatives:** *LLVM's loop strength reduction* builds a table of uses (`LSRUse`), enumerates
+"formulae" for each — base registers, a scaled register, an immediate — by a battery of generators,
+prunes the cross product by heuristics (`NarrowSearchSpace*`, a cap on the problem size) and asks
+`TargetTransformInfo` to compare register-count tuples; sharing is found as a side effect of formulae
+landing on the same registers, and the expander then writes code no cost model saw. *SCEV-keyed
+grouping before choosing* (one IV per `{a,+,b}` with equal `b`, always) — it would share where the
+offset costs an add in every iteration and nothing is saved.
+**Why:** here sharing is a property of the facts the loop phase already has (two recurrences and an
+exact constant between them), priced by the same count the choice uses for everything else and by
+the target's own address forms; no second expression language, no formula enumeration, and what is
+written is exactly what was priced.
+
+## D951. A constant offset is free only where the target's address form takes it
+*2026-12-16 · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-16, D951)*
+
+**Decision:** `Costs` names the displacement a load or store folds: any offset from `disp_min` to
+`disp_max`, or a non-negative multiple of the size accessed up to `disp_units` of them. AArch64's are
+the defaults, -256 to 255 (`ldur`/`stur`) and 4095 units (`ldr`/`str`), and `address_costs()` takes
+them. The choice reads them for a shared member's constant and for every address `base + constant`
+it prices; one of several sizes takes only the unscaled range. A target with no base-plus-offset
+form (`indexed` false) folds nothing.
+**Alternatives:** *treat every constant offset as free* (what D404 did) — a pointer stored through at
++257 then looks free, and the choice keeps a second parameter where the address alone would do.
+*Ask the back end's selector* — the optimiser would depend on the back end; the ranges are three
+numbers of the target's description.
+**Why:** sharing (D950) trades a parameter for an offset; the trade is only right where the offset
+costs nothing, and only the target's forms say where that is.
+
+## D952. A parameter keeps going round while anything reads it — past the exit, or as a loop's start
+*2026-12-16 · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-16, D952)*
+
+**Question:** `sort.c`'s scans `while (v[i] < x) i++;` gained a pointer beside `i` once their bodies
+were in line, and `insertion`'s outer loop a pointer beside `i`: the choice priced `i` as gone, then
+D406 kept it, because `i` was read after the loop (the region result D910 sees through) or as the
+start of the inner loop (`j = i - 1`), and the choice's walk looked at neither. Is that the model's
+choice or a bug in it?
+**Decision:** a bug, fixed in the walk. Uses outside the loop are walked through what changes in it,
+pricing nothing, and a parameter of the loop they reach keeps its step in the price. And a parameter
+with a recurrence of any loop the walk reaches needs what it is given inside the loop being priced:
+its step for the loop's own, and also its start for one of a loop inside.
+**Why:** the price must be of what will be written; D406 writes a parameter anything reads, so the
+choice must count every reader D406 counts.
+
+## D953. A test may move to a parameter the loop already has
+*2026-12-16 · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-16, D953)*
+
+**Decision:** a trial may move an exit's test to a parameter of the loop with a recurrence — not only
+to one the trial adds — where the exit's trip count gives it a value (D403's conditions); the test
+then reads that parameter, which keeps going round — or, where the parameter is shared (D950, D955),
+reads it as the taken value plus a constant, which the trial's cost counts. These are tried first,
+so of two readings that cost the same, the one that adds nothing is taken.
+**Why:** `fill`'s pointer is a parameter already; with the count's test moved to it the count is gone
+and nothing is added. Only a new parameter could take a test before, so the choice had to add a
+second pointer to drop the count.
+
+## D954. Two starts are compared as sums
+*2026-12-16 · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-16, D954)*
+
+**Decision:** the constant between two members is found by writing each start as a sorted list of
+values plus a constant, through `ptr.add`, `add` and `sub` of a constant, and comparing the lists. The
+start of the taken value is split only through operations that are never poison (`add.wrap`, a plain
+`ptr.add`), so the parameter plus the constant is the shared value wherever that value is not poison;
+the shared one's start may be split through any mode, since only where it is a value does it have to
+agree. An extension, a product or anything else is one value of the list.
+**Limit:** `ext.s (j + 1)` and `ext.s j` are two values, so `&v[j + 1]` beside `&v[j]` in
+`insertion`'s inner loop is not shared. Splitting an extension needs the no-wrap argument on every
+arrival, not just at the start (an `add.poison.s` that does not wrap at the start may wrap later), and
+is left for a fact that says so.
+**Alternatives:** *a canonical linear form with coefficients* (SCEV's `SCEVAddExpr` with scaled
+operands) — more matches, and the same soundness question for every narrow operand; the sum covers
+`p + 1` against `p`, offsets added to one product, and constant starts.
+**Why:** the cases the corpus shows are sums; a comparison that is exact and cheap is worth more than
+a general one whose every rule needs its own proof.
+
+## D955. Sharing is whole: a taken value takes its whole family
+*2026-12-16 · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-16, D955)*
+
+**Decision:** a trial that takes a value shares every member of its family it does not take; it does
+not try each member shared and not shared. A value already shared is not a candidate. A parameter a
+test was moved to may be shared like any member: the test then reads it as the taken value plus a
+constant, and the trial's cost counts that add — no rule refuses the trial, the price does.
+**Alternatives:** *per-member choice* — a member whose offset does not fold might be cheaper left
+computing itself; that is a second search dimension of 2^members trials, for a case (a non-folding
+offset beside a free scaled index) where the greedy search already declines the whole sharing when
+it is dearer.
+**Why:** keeps the search linear in the candidates; the trial's price is still exact for what is made.
+
+## D956. `--emit-ir` optimises at the target's costs
+*2026-12-16 · `cmit.md` · Decided (Claude, 2026-12-16, D956)*
+
+**Question:** `cmit --emit-ir -O1` ran the optimiser with unit costs, while `-S`, `-c` and a link run
+it with AArch64's `address_costs()` (D872). The IR it showed was not the IR compiled: a scan whose
+counter is its result showed a pointer the compiled code does not have.
+**Decision:** `--emit-ir` optimises with the target's costs, and with the checks `--no-verify` turns
+off, as the back end does.
+**Why:** `--emit-ir` exists to show what the optimiser did to the program being compiled.
+
 ## D970. A promise enters the IR only with its undefined-behaviour item and its interpreter check
 *2026-12-16 · `foundation.md` § 3 (C2, C3, C23); `ir.md` § Memory, § Functions, globals and attributes · Decided (Claude, 2026-12-16, D970)*
 
