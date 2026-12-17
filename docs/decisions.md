@@ -38,6 +38,8 @@ long-running constant-folding disagreements, finally written down as "unspecifie
 **Why:** WebAssembly made exactly this choice (non-deterministic NaN bits, with sign and payload
 preservation for the bit operations) and it is the only rule that every target can meet at zero cost
 and that keeps the algebra (commutativity, CSE of float operations) sound.
+**Note (2026-12-17, D1432):** narrowed: the NaN is the canonical quiet NaN or a NaN operand's payload,
+quietened, with either sign — every target's behaviour, and a set the interpreter can enumerate.
 
 ## D2. What do `fmin`, `fmax`, `fminnum` and `fmaxnum` mean?
 *2026-12-10 · `ir.md` § Floating point*
@@ -3600,6 +3602,9 @@ replaced, so a run does not depend on the machine the interpreter runs on. The s
 **Alternatives:** *Keep the host's NaN* — makes the reference depend on the host's architecture.
 **Why:** a reference has one answer per input; a differential run against native code compares
 NaN results as a set (any quiet NaN), which is `interpreter.md`'s rule already.
+**Note (2026-12-17, D1432):** a single run still gives the canonical NaN; enumeration gives the rest of
+the set (the canonical NaN and each NaN operand's payload, either sign), so `--nan=random` is no longer
+needed and is not built.
 
 ## D303. Only `rne` rounds in the interpreter; `dyn` and `observe` run in the default environment
 *2026-12-11 · `ir.md` § Floating point; `interpreter.md` § Values · Decided (Claude, 2026-12-11, D303)*
@@ -8871,6 +8876,8 @@ enumeration the interpreter does not have yet; it would recover the 5%.
 **Decision:** `Outcome.choices` counts the `freeze` operations that ran on poison. A run with none is
 deterministic.
 **Why:** without the count, a comparison cannot tell a deterministic run from one sample of a set.
+**Note (2026-12-17):** superseded by D1439 (the count is of every choice point) and, for the fuzzer's
+setting aside, by D1438 (a reference that chose is compared as a set).
 
 ## D1020. Six verdicts
 *2026-12-16 · `interpreter.md` § The fuzzer*
@@ -9996,6 +10003,8 @@ for costs and offsets, where a 64-bit number is what is meant; the audit is the 
 operand.
 **Why:** a judgment states what an operation computes, and the operations are modular. A check that
 is stricter than the semantics refuses correct programs, and a refusal in a checked compile stops it.
+**Note (2026-12-17, D1438):** the campaign's 1,004 "choice" seeds were set aside by the oracle, not
+compared; from D1438 they are compared as sets (counts in `foundation.md` item 10).
 
 ## D1170. A target hands the stage pipeline its stages through `Stages: Target`
 *2026-12-17 · `foundation.md` § 3 (C8), § 5 item 7; applies D129, D973 · Decided (Claude, 2026-12-17, D1170)*
@@ -10625,6 +10634,8 @@ is a skeleton change the legaliser has already shaped.
 own at `-O1`.
 **Why:** a session on new IR is new rewrites; the checks that make the first session trustworthy
 are what make the second one so.
+**Note (2026-12-17, D1438):** the rewritten legal IR's stage is now compared as a set of outcomes,
+included in the reference set, so the programs whose reference made a choice are checked here too.
 
 ## D1254. A two-result operation stays in the skeleton, so a constant carry is not folded
 *2026-12-17 · `optimizer.md` § Two placements of one engine · a recorded limit*
@@ -11383,6 +11394,9 @@ function); enumerating choices (item 10 of the follow-ups; until then a choice i
 the fuzzer does, D1019).
 **Why:** `interpreter.md`'s refinement, applied to a function rather than a program: memory the
 caller can see is part of the outcome, and an address is a choice the interpreter makes.
+**Note (2026-12-17, D1437):** "made a choice proves nothing" is superseded: each sample is a set of
+runs and is compared by inclusion, this comparison judging each pair; only an incomplete set is left
+out.
 
 ## D1383. Which passes, and `prune` checked by its text
 *2026-12-17 · `opt/…/manager.sysl`, `opt/…/inline.sysl`, `opt/…/module.sysl` (`constant_globals_checked`, `pruned`)*
@@ -11432,3 +11446,152 @@ compile checks nothing and `--validate` checks something.
 **Decision:** the module-wide helpers the tests use run with validation on and panic with the
 refusal, so every existing promotion and rotation test is validated too.
 **Why:** those suites are the largest body of hand-written inputs to the two passes.
+
+## D1430. A run is a tree of choice points, replayed from a script and walked depth first
+*2026-12-17 · `interpreter.md` § What a comparison checks · `interp/…/choice.sysl`, `machine.sysl` (`choose`, `run_scripted`) · Decided (Claude, 2026-12-17, D1430)*
+
+**Question:** foundation item 10 asks the interpreter to enumerate a run's choices and compare by set
+inclusion. How does one run become a set?
+**Decision:** every nondeterministic step is a *choice point* with a number of alternatives; the
+machine takes alternative `script[k]` at its `k`-th point and 0 past the script's end, and records each
+point's count. `enumerate` replays the function from scratch for each path, depth first: after a run it
+finds the deepest point with an alternative left, and the next script is the path up to it with that
+point advanced. Alternative 0 is what every run took before, so a caller that does not enumerate sees
+no change, bit for bit.
+**Alternatives:** *Fork the machine at each point* (snapshot frames, memory and the float environment)
+— saves re-running the prefix, but the machine's state is buffers shared by reference, so a snapshot
+is a deep copy of memory per point, and a missed field is a silent wrong answer. *Breadth first* — the
+same runs in a worse order: a budget would stop with no complete subtree. *Random sampling of paths*
+(what `--freeze=random` was) — proves nothing.
+**Why:** the interpreter is deterministic given its choices, so replay is exact by construction and
+needs no new state; the prefix re-run costs at most the run's length per path, small against the
+sets' sizes, and the same mechanism serves every kind of choice.
+
+## D1431. A `freeze` of `i1`–`i8` is enumerated; a wider one, a float's or a pointer's is sampled
+*2026-12-17 · `interpreter.md` § What a comparison checks · `machine.sysl` (`freeze`) · Decided (Claude, 2026-12-17, D1431)*
+
+**Decision:** a `freeze` of a poison integer of at most 8 bits has 2^w alternatives: the first is zero,
+or the seeded value under `--freeze=random`, and each next one more, modulo 2^w. Anything wider, a
+float and a pointer is *sampled*: one alternative (zero or the seeded value, as before), and the run's
+set is then incomplete, naming the freeze.
+**Alternatives:** *Enumerate `i16`* — 65,536 runs a point; one point is past any useful budget.
+*Boundary values for wide freezes (0, 1, −1, the extremes)* — still a sample, so the set stays
+incomplete and the cost buys nothing a refutation can use. *Symbolic values* (a frozen value as an SMT
+variable, outcomes solved for) — the sound treatment, and a different interpreter; not built.
+**Why:** the brief's bound, and the honest one: a set is either every outcome or says why not, and a
+comparison against an incomplete set is never a pass (D1436).
+
+## D1432. An arithmetic NaN is held pending and decided where its bits are read; its choices are the canonical NaN and its operands' payloads
+*2026-12-17 · `ir.md` § Floating point (D1 narrowed), `interpreter.md` · `machine.sysl` (`pend`, `settled`, `decide`, `keeps_nans`), `choice.sysl` · Decided (Claude, 2026-12-17, D1432)*
+
+**Question:** D1 made a NaN result's sign and payload unspecified: "some quiet NaN". Enumerating every
+quiet NaN is 2^52 alternatives, and a choice at every NaN an operation makes multiplies the runs of a
+program that never looks at one.
+**Decision:** two parts. *The set:* an arithmetic NaN result is the canonical quiet NaN or a NaN
+operand's payload, quietened and converted to the result's format (fraction moved to the top of a wider
+field, cut from the top of a narrower one), with either sign — IEEE 754 § 6.2.3's propagation, with
+the default NaN's sign left open. `ir.md`'s D1 text is narrowed to this set (a spec change). *The
+timing:* the machine holds a NaN result *pending* (`IVal.nan`): its words are the first alternative's,
+and the operations whose answer does not depend on a NaN's bits — float arithmetic, comparisons,
+conversions to integers, `select`, `freeze`, block, region and call arguments to a function with a body
+and no variadic area, a return to a caller — keep it pending. Every other operation (`bitcast`, a
+store, an atomic, a host call, the entry's return, …) decides it first: a choice point over its
+sources. A NaN made from a pending NaN lists it as a source, so choosing that source decides the
+operand first and the two agree; `fneg` and `fabs` of a pending NaN read the same one through a sign
+operation. A NaN an atomic read-modify-write stores is decided there. At most 4,096 NaNs are held and a
+chain of sources is at most 64 long; past either, a NaN is decided where it is made, so deciding never
+recurses deeper and memory stays bounded.
+**Alternatives:** *Any quiet NaN* (D1 as written) — not enumerable, so every NaN that reaches an
+outcome would leave its set incomplete, and no target needs more: x86 and AArch64 propagate an
+operand's payload or give a default NaN (x86's negative), RISC-V and AArch64 with `DN` give the positive
+canonical one, and a soft-float runtime picks one of these. *WebAssembly's rule* (canonical when every
+NaN operand is canonical, else any arithmetic NaN) — still not enumerable. *Decide each NaN where it is
+made* — exact too, but multiplies every program's runs by the NaNs it makes, though most are only
+compared or converted. *Forget correlation and copy a pending operand's sources* — cheaper, and wrong:
+it invents outcomes in which a NaN and the NaN made from it disagree, so a refutation could be false.
+**Why:** the set is what every real target produces and keeps `fadd`, `fmul` and `fma` commutative,
+which is all D1 needed; deciding at the read makes a NaN cost runs only when its bits are seen, and the
+correlation makes the set exactly the program's outcomes — neither more (false refutations) nor fewer
+(missed miscompiles).
+
+## D1433. A `cmpxchg` comparing a poison side is a choice point
+*2026-12-17 · `ir.md` § Atomics and the memory model · `machine.sysl` (`compares`) · Decided (Claude, 2026-12-17, D1433)*
+
+**Decision:** a `cmpxchg` (or each half of a `cmpxchg.pair`) whose comparison has a poison side has two
+alternatives, equal and unequal; the first is the interpreter's old fixed answer (two poison sides
+equal, one unequal).
+**Why:** the spec already says the poison side is a frozen value, "so the comparison may go either
+way"; the fixed answer was an unrecorded choice, and an unrecorded choice makes a set look complete
+when it is not.
+
+## D1434. `ptr.from_exposed` is not a choice point
+*2026-12-17 · `interpreter.md` § What a comparison checks (a spec change) · applies D91*
+
+**Question:** `interpreter.md` listed "every candidate allocation" of `ptr.from_exposed` among the
+choices to enumerate.
+**Decision:** it has none to enumerate: the interpreter leaves gaps between allocations, so an address
+names at most one live exposed allocation (D91), and where two could touch the IR's rule is angelic —
+the provenance that makes the program defined — not a free choice. The page now says so.
+**Why:** a choice point with one alternative is noise in every path and every count. If the layout ever
+lets two footprints touch, the angelic rule belongs at the first access, not at the cast.
+
+## D1435. A set has a budget of runs, and says why it is incomplete
+*2026-12-17 · `interpreter.md` § What a comparison checks · `choice.sysl` (`enumerate`, `Behaviours`) · Decided (Claude, 2026-12-17, D1435)*
+
+**Decision:** `enumerate` makes at most `budget` runs (`CHOICE_BUDGET`, 256: one `i8` freeze, or eight
+`i1`s). The set is *complete* when the walk ended by itself; otherwise `unknown` gives the first
+reason met: a sampled choice point, `the choice budget of N runs was exceeded`, a run that met more
+than 65,536 choice points (what one run records), a run that is inconclusive, or one that could not be
+made.
+**Alternatives:** *A time budget* — not reproducible. *Stopping at the first sampled point* — the runs
+made still refute what lies outside them when the other side is complete, and they still prove
+"in the set" for a target's runs, which the fuzzer reports.
+**Why:** a budget makes the cost of a comparison bounded and the same on every machine, and the
+reason keeps "we did not look" apart from "we looked and it holds".
+
+## D1436. Inclusion: an outcome outside a complete set is a refutation; anything undecided is unknown
+*2026-12-17 · `interpreter.md` § What a comparison checks · `choice.sysl` (`included`, `outcome_refines`) · Decided (Claude, 2026-12-17, D1436)*
+
+**Decision:** `included(before, after, refines)` holds each run after to the runs before by the
+caller's judgment of a pair (refines, differs, or unknown). A run after that no run before allows is
+a *refutation* only when the set before is complete and no pair was unknown; it names the path that
+gave it. Otherwise the answer is *unknown*, and so is an inclusion that holds over an incomplete set
+after. Only a complete after set, every run allowed, is *proved*. `outcome_refines` is the generic pair
+judgment (`interpreter.md`'s refinement on the outcome alone); validation and the fuzzer pass their
+own.
+**Alternatives:** *Treat an incomplete set as complete* — the source of every false "pass" in sampled
+differential testing. *Equality of sets* — refuses every rewrite that removes an outcome, which is
+what merging freezes and folding NaNs are for.
+**Why:** refinement is inclusion; the three answers keep the claim exactly as strong as the evidence.
+
+## D1437. Translation validation compares sets: a sample that chose is compared, not set aside
+*2026-12-17 · `optimizer.md` § Correctness · `opt/…/validate.sysl` (`probe`, `checked`, `pair_refines`, `run_set`) · supersedes D1382's "a choice proves nothing" · Decided (Claude, 2026-12-17, D1437)*
+
+**Decision:** each sample is run as a set before the pass and after it, with D1382's comparison as the
+pair judgment (unknown where it proved nothing). A sample is kept when its reference set is complete
+and the set moved by `VALIDATION_PAD` is included in it both ways; a pass is refused when the
+inclusion is refuted. A refusal between two single runs reads as it did; one between sets names the run
+after, by its path, that no run before gives.
+**Why:** the samples item 14 set aside were exactly the ones where a pass that mishandles `freeze` or a
+NaN would show; with the sets they are checked, at the cost of the sets' runs on those samples only.
+
+## D1438. The fuzzer's oracle holds every run to the reference set; a choice program is proved or left undecided
+*2026-12-17 · `interpreter.md` § The fuzzer · `fuzz/…/oracle.sysl` (`judge`, `line_refines`, `in_set`), `reduce.sysl` (`judgment_key`) · supersedes D1019's setting aside · Decided (Claude, 2026-12-17, D1438)*
+
+**Decision:** the reference is the input's set of outcomes. Each IR stage is enumerated and its set
+compared by inclusion; each seeded random run, each MIR run and each native run is one outcome, which
+must be in the set. A line outside a complete reference set is a disagreement, as before. A program
+whose reference made no choice agrees when nothing disagrees, as before (a stage's own sampled choice is
+compared by its sample). One whose reference made a choice is `proved` when every set is complete and
+included and every single run is in the reference set; otherwise it is `choice`, keyed in a campaign by
+what left it undecided: `choice (sampled)`, `choice (budget)`, `choice (other)`.
+**Why:** the 1,004 seeds per 20,000 that D1019 set aside are compared now, and the verdict never claims
+more than the comparison showed.
+
+## D1439. `Outcome.choices` counts every choice point a run met
+*2026-12-17 · `interpreter.md` § What a comparison checks · supersedes D1019's count · Decided (Claude, 2026-12-17, D1439)*
+
+**Decision:** the count is the run's choice points of every kind — `freeze` of poison (sampled ones
+too), a NaN decided, a poison comparison — not the `freeze` operations alone.
+**Why:** "a run with none is deterministic" is the property callers use the count for, and a decided NaN
+or a poison comparison breaks it just as a freeze does.
