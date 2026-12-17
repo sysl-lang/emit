@@ -1,0 +1,216 @@
+module sh.sysl.emit.b8
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{parse_module}
+import sh.sysl.emit.backend.{TargetDesc, CallSite, CallCode, MInst, FrameFacts, FrameInst, lower_call, lay_frame, frame_code, resolve_minst, call_code_text,
+    inst_vals, form_index, form_name, call_clobbers, find_convention}
+
+// Calls lowered through Bitty8's named conventions (D1406–D1409): each helper convention of `libb8rt` and
+// b8cc's `c`, as MIR in `b8as`'s syntax with the values unallocated, the frame around the call laid out
+// and its prologue and epilogue written: what the selection of R9 starts from.
+
+private val LAYOUTS = "emit 1\nlayout %s3 = struct { i8 @0, i8 @1, i8 @2 } size 3 align 1\n"
+
+// The names of `n` limbs of value `v`: `%a`, `%a.1`, …
+private limbs(v: string, n: u32) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for j in 0..<n
+        out.push(if j == 0 then v else s"${v}.${j}")
+
+    out
+
+// A value of each of `ns` limbs, named `%a`, `%b`, … (results `%r`, `%s`, …).
+private vals(first: u8, ns: []const u32) -> Buf[Buf[string]]
+    var out: Buf[Buf[string]] = buf()
+
+    for k in 0..<ns.len
+        out.push(limbs(if k < 26 then "%" + string(char(u32(first) + u32(k))) else s"%v${k}", ns[k]))
+
+    out
+
+private frame_text(xs: Buf[FrameInst[BOp]]) -> Buf[string]
+    val t = b8_target()
+    var out: Buf[string] = buf()
+
+    for x in xs
+        out.push(b8_text(t.forms[usize(form_index(x.op))], inst_vals(t, x).view()))
+
+    out
+
+// The call of `@g`, declared by `decl`, under convention `conv`, passing arguments of `args` limbs and
+// returning results of `results` limbs (each `%a`… and `%r`…), in a function `@f` doing nothing else:
+// `out` and its outgoing bytes, the prologue, the call, the epilogue; or the refusal.
+private lowered(conv: string, decl: string, args: []const u32, results: []const u32, extra: string = "()", t: TargetDesc[BOp, B8Cls] = b8_target()) -> string
+    val m = parse_module(LAYOUTS + decl + "\n" + s"decl @x${extra}\n", 16).unwrap()
+    val site = CallSite("g", conv, m.funcs[0].sig, m.sig_at(m.funcs[1].sig).params.copy(), vals(u8('a'), args), vals(u8('r'), results), 16)
+    var code = lower_call(t, m, "f", site) match
+        Ok(c) -> c
+        Err(e) -> return s"refused: ${e}"
+    val fr = lay_frame(t, FrameFacts("f", code.slots, code.out, true, false, buf())) match
+        Ok(f) -> f
+        Err(e) -> return s"refused: ${e}"
+
+    for k in 0..<code.before.len()
+        code.before[k] = resolve_minst(t, code.before[k], fr, code.slots, "f") match
+            Ok(x) -> x
+            Err(e) -> return s"refused: ${e}"
+
+    for k in 0..<code.after.len()
+        code.after[k] = resolve_minst(t, code.after[k], fr, code.slots, "f") match
+            Ok(x) -> x
+            Err(e) -> return s"refused: ${e}"
+
+    val fc = frame_code(t, fr, "f").unwrap()
+    var out: Buf[string] = buf()
+
+    out.push(s"out ${code.out}")
+    out.extend(frame_text(fc.prologue).view())
+    out.push(call_code_text(t, code, (op, vs) -> b8_text(t.forms[usize(form_index(op))], vs.view())))
+    out.extend(frame_text(fc.epilogue).view())
+    out.join("\n")
+end lowered
+
+// A call destroys A, B, D and X and keeps Y, under every convention.
+@test
+a_bitty8_call_destroys_all_but_y()
+    val t = b8_target()
+
+    for n in ["c", "b8rt16", "b8rt64", "b8rtf"]
+        assert_eq(call_clobbers(t, find_convention(t, n).unwrap()), buf_of([REG_A, REG_B, REG_D, REG_X]))
+
+private buf_of(rs: []const u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    out.extend(rs)
+    out
+
+// `b8rt16`'s `__mul16`: its operands in D and X, its answer in D; nothing on the stack, no frame.
+@test
+b8rt16_multiplies_in_registers()
+    assert_eq(lowered("b8rt16", "decl @g(i16, i16) -> i16", [1, 1], [1]),
+        "out 0\nCALL g  ; in D=%a X=%b; out %r=D; destroys A B D X")
+
+// `b8rt64`'s `__shl64`: the value pushed first (at 2), the count at 0, and the answer written over the
+// value's slot, read back after the call.
+@test
+b8rt64_shifts_in_place()
+    assert_eq(lowered("b8rt64", "decl @g(i64, i16) -> i64", [4, 1], [4]),
+        "out 10\nADD SP, #0xFFF6\nST [SP+2], %a\nST [SP+4], %a.1\nST [SP+6], %a.2\nST [SP+8], %a.3\n" +
+        "ST [SP+0], %b\nCALL g  ; in -; out -; destroys A B D X\nLD %r, [SP+2]\nLD %r.1, [SP+4]\n" +
+        "LD %r.2, [SP+6]\nLD %r.3, [SP+8]\nADD SP, #0x000A")
+
+// `b8rtf`'s `__addsf3` on two `float`s, softened: a pushed first (at 4), then b (at 0), the answer in D:X.
+@test
+b8rtf_adds_floats_on_the_stack()
+    assert_eq(lowered("b8rtf", "decl @g(i32, i32) -> i32", [2, 2], [2]),
+        "out 8\nADD SP, #0xFFF8\nST [SP+4], %a\nST [SP+6], %a.1\nST [SP+0], %b\nST [SP+2], %b.1\n" +
+        "CALL g  ; in -; out %r=D %r.1=X; destroys A B D X\nADD SP, #0x0008")
+
+// `c`'s `long long` result comes back through a hidden address the caller passes first, at 0: a slot of
+// the caller's frame, its address made by `LEA`, its words loaded after the call.
+@test
+c_returns_a_long_long_through_a_hidden_address()
+    assert_eq(lowered("c", "decl @g(i16) -> i64", [1], [4]),
+        "out 4\nADD SP, #0xFFF4\nST [SP+2], %a\nLEA %ret.addr, [SP+4]\nST [SP+0], %ret.addr\n" +
+        "CALL g  ; in -; out -; destroys A B D X\nLD %r, [SP+4]\nLD %r.1, [SP+6]\nLD %r.2, [SP+8]\n" +
+        "LD %r.3, [SP+10]\nADD SP, #0x000C")
+
+// A struct-returning C call: the destination's address is the first argument, on the stack like any.
+@test
+c_passes_an_sret_destination_first()
+    assert_eq(lowered("c", "decl @g(i16) -> sret %s3", [1, 1], []),
+        "out 4\nADD SP, #0xFFFC\nST [SP+0], %a\nST [SP+2], %b\nCALL g  ; in -; out -; destroys A B D X\n" +
+        "ADD SP, #0x0004")
+
+// Variadic arguments follow the named ones on the stack.
+@test
+c_passes_variadic_arguments_after_the_named()
+    assert_eq(lowered("c", "decl @g(ptr, ...) -> i16", [1, 1, 2], [1], "(i16, i32)"),
+        "out 8\nADD SP, #0xFFF8\nST [SP+0], %a\nST [SP+2], %b\nST [SP+4], %c\nST [SP+6], %c.1\n" +
+        "CALL g  ; in -; out %r=D; destroys A B D X\nADD SP, #0x0008")
+
+// -- refusals -------------------------------------------------------------------------------------
+
+// A convention the description does not have is refused at the call, by name.
+@test
+an_unknown_convention_is_refused_at_the_call()
+    assert_eq(lowered("b8rtx", "decl @g(i16, i16) -> i16", [1, 1], [1]), "refused: @f: call @g: convention `b8rtx` is not described")
+
+// What the boundary refuses is refused at the call.
+@test
+a_boundary_refusal_is_refused_at_the_call()
+    assert_eq(lowered("b8rt16", "decl @g(i16, i16, i16)", [1, 1, 1], []),
+        "refused: @f: call @g: passes 3 arguments, and convention `b8rt16` takes at most 2")
+
+// A `byval` struct copied to the stack is not lowered.
+@test
+a_byval_copy_is_refused()
+    assert_eq(lowered("c", "decl @g(byval %s3)", [1], []),
+        "refused: @f: call @g: argument 0 travels as `copy 0:3`, which call lowering does not place")
+
+// Limbs that do not match the boundary are refused.
+@test
+mismatched_limbs_are_refused()
+    assert_eq(lowered("b8rt16", "decl @g(i16, i16) -> i16", [2, 1], [1]),
+        "refused: @f: call @g: argument 0 has 2 limbs, and travels in one register")
+    assert_eq(lowered("b8rt16", "decl @g(i16, i16) -> i16", [1, 1], [2]),
+        "refused: @f: call @g: returns 2 limbs, and its boundary 1 registers")
+    assert_eq(lowered("b8rt16", "decl @g(i16, i16) -> i16", [1], [1]),
+        "refused: @f: call @g: passes 1 arguments, and its boundary places 2")
+    assert_eq(lowered("c", "decl @g(i16)", [2], []),
+        "refused: @f: call @g: argument 0 has 2 limbs, and its 2-byte stack slot holds 1")
+    assert_eq(lowered("c", "decl @g(i32)", [1], []),
+        "refused: @f: call @g: argument 0 has 1 limbs, and its 4-byte stack slot holds 2")
+    assert_eq(lowered("c", "decl @g(i24)", [2], []), "out 4\nADD SP, #0xFFFC\nST [SP+0], %a\nST [SP+2], %a.1\nCALL g  ; in -; out -; destroys A B D X\nADD SP, #0x0004")
+
+// A stack argument past what `ST [SP+o]` reaches (255) is refused, by its offset.
+@test
+a_stack_argument_beyond_reach_is_refused()
+    var ps: Buf[string] = buf()
+    var ns: Buf[u32] = buf()
+
+    for _ in 0..<129
+        ps.push("i16")
+        ns.push(1)
+
+    assert_eq(lowered("c", s"decl @g(${ps.join(", ")})", ns.view(), []),
+        "refused: @f: call @g: argument 128 is 256 bytes from the stack pointer, beyond what 'BStWStk' reaches")
+
+// A description missing a role the lowering needs is refused by the role.
+@test
+a_missing_role_is_refused()
+    var t = b8_target()
+
+    t.roles.frame_addr = None
+    assert_eq(lowered("c", "decl @g(i16) -> i64", [1], [4], "()", t),
+        "refused: @f: call @g: returns through a hidden address, and the description has no frame address role")
+
+    var u = b8_target()
+
+    u.roles.calls = buf()
+    assert_eq(lowered("b8rt16", "decl @g(i16, i16) -> i16", [1, 1], [1], "()", u), "refused: @f: call @g: the description has no call role")
+
+    var v = b8_target()
+
+    v.roles.frame_access = buf()
+    assert_eq(lowered("b8rt16", "decl @g(i16) -> i16", [1], [1], "()", v), "out 0\nCALL g  ; in D=%a; out %r=D; destroys A B D X")
+    assert_eq(lowered("c", "decl @g(i16, i16)", [1, 1], [], "()", v),
+        "refused: @f: call @g: argument 0 stores 2 bytes, and the description has no frame access storing that many")
+    assert_eq(lowered("b8rt64", "decl @g(i64, i16) -> i64", [4, 1], [4], "()", v),
+        "refused: @f: call @g: argument 0 stores 2 bytes, and the description has no frame access storing that many")
+
+// A byte argument of `c` is stored by the byte form, in its word's low byte (`ST [SP+o], r` and
+// `ST [SP+o], p` print alike; the form is checked by name).
+@test
+c_stores_a_char_by_its_byte()
+    val t = b8_target()
+    val m = parse_module("emit 1\ndecl @g(i16 sext from i8, i16)\n", 16).unwrap()
+    val code = lower_call(t, m, "f", CallSite("g", "c", m.funcs[0].sig, buf(), vals(u8('a'), [1, 1]), buf(), 16)).unwrap()
+
+    assert_eq(form_name(code.before[0].op), "BStStk")
+    assert_eq(form_name(code.before[1].op), "BStWStk")
+    assert_eq(lowered("c", "decl @g(i16 sext from i8, i16)", [1, 1], []),
+        "out 4\nADD SP, #0xFFFC\nST [SP+0], %a\nST [SP+2], %b\nCALL g  ; in -; out -; destroys A B D X\n" +
+        "ADD SP, #0x0004")

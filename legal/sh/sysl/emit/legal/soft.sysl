@@ -1,0 +1,634 @@
+module sh.sysl.emit.legal
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// Softening (`docs/mir.md § Legalisation`, D1400–D1405): a float format the table computes in software
+// is held as the integer of its width, by a step of its own before the type step. Every value of the
+// format becomes an integer of the same bits; a constant keeps its bits; a load, a store and a `bitcast`
+// move the same bits; `fneg` and `fabs` are the sign bit flipped or cleared; and every other operation
+// on the format is a call of a routine the table names. The type step then legalises those integers as
+// it does any other (`i64` is four limbs on Bitty8), and the call lowering places them as the integers
+// they are, which is how a soft-float convention passes a float.
+//
+// The arithmetic routines are the rows' (D1213). Comparisons and conversions have contracts of their own,
+// so the table states them as data here: a comparison routine by what it answers for each outcome, and a
+// conversion by the types it converts between.
+
+// The four outcomes of comparing two floats, in the order a comparison routine's answers are listed.
+enum FOrd
+    FoLt
+    FoEq
+    FoGt
+    FoUn
+
+// Every outcome, in that order.
+val FORDS: [4]FOrd = [FoLt, FoEq, FoGt, FoUn]
+
+// A comparison routine: the format it compares, its name and convention, the width of the integer it
+// answers, and what it answers when a < b, a == b, a > b and when they are unordered (either a NaN).
+// Bitty8's `__cmpsf2` answers −1, 0, 1, 2; compiler-rt's `__lesf2` −1, 0, 1, 1; its `__gesf2` −1, 0, 1, −1;
+// its `__unordsf2` 0, 0, 0, 1.
+struct CmpRoutine
+    bits: u32
+    name: string
+    cc: string
+    answer: u32
+    lt: i64
+    eq: i64
+    gt: i64
+    un: i64
+
+    // What it answers for outcome `o`.
+    answer_for(self, o: FOrd) -> i64 = o match
+        FoLt -> self.lt
+        FoEq -> self.eq
+        FoGt -> self.gt
+        FoUn -> self.un
+
+// One side of a conversion: a float format, or an integer of `bits` bits, signed or not.
+struct SoftTy derives Eq
+    float: bool
+    bits: u32
+    signed: bool = false
+
+// A float format of `bits` bits.
+float_ty(bits: u32) -> SoftTy = SoftTy(true, bits)
+
+// An integer of `bits` bits, signed as `signed` says.
+int_ty(bits: u32, signed: bool) -> SoftTy = SoftTy(false, bits, signed)
+
+// `t` as a refusal writes it: `f32`, `i64`, `u32`.
+soft_ty_text(t: SoftTy) -> string = if t.float then s"f${t.bits}" elif t.signed then s"i${t.bits}" else s"u${t.bits}"
+
+// A conversion routine: what it converts from and to, its name, and its convention. Its contract is C's
+// conversion: exact where the result can hold the value, toward zero from a float to an integer, to
+// nearest with ties to even otherwise; a value the result cannot hold gives what the routine gives.
+struct ConvRoutine
+    from: SoftTy
+    to: SoftTy
+    name: string
+    cc: string
+
+// A table's software floating point: the formats it holds as integers, and the routines that compare
+// and convert them.
+struct SoftFloat
+    formats: Buf[u32] = buf()
+    compares: Buf[CmpRoutine] = buf()
+    convs: Buf[ConvRoutine] = buf()
+
+    // Whether the format of `bits` bits is computed in software.
+    softens(self, bits: u32) -> bool = self.formats.contains(bits)
+
+    // The places in `compares` of the routines that compare the format of `bits` bits, in order.
+    compares_at(self, bits: u32) -> Buf[u32]
+        var out: Buf[u32] = buf()
+
+        for k in 0..<self.compares.len()
+            if self.compares[k].bits == bits then out.push(u32(k))
+
+        out
+
+    // The conversion routine from `from` to `to`, exactly.
+    conv(self, from: SoftTy, to: SoftTy) -> Option[ConvRoutine]
+        for c in self.convs
+            if c.from == from && c.to == to then return Some(c)
+
+        None
+end SoftFloat
+
+// The conversion routines libgcc names (and compiler-rt after it) between the formats `fs` and the
+// integers `is`, each by the convention `cc_of` gives it: `__extendsfdf2`, `__truncdfsf2`, `__fixsfsi`,
+// `__fixunsdfdi`, `__floatsisf`, `__floatundidf`. A format or an integer is named by its machine mode: `sf`
+// and `df`, `si` and `di`.
+libgcc_convs(fs: []const u32, is: []const u32, cc_of: &Fn(SoftTy, SoftTy) -> string) -> Buf[ConvRoutine]
+    var sides: Buf[(SoftTy, SoftTy, string)] = buf()
+    val fmode = (b: u32) -> if b == 32 then "sf" else "df"
+    val imode = (b: u32) -> if b == 32 then "si" else "di"
+
+    for a in fs
+        for b in fs
+            if a < b then sides.push((float_ty(a), float_ty(b), s"__extend${fmode(a)}${fmode(b)}2"))
+            if a > b then sides.push((float_ty(a), float_ty(b), s"__trunc${fmode(a)}${fmode(b)}2"))
+
+    for f in fs
+        for i in is
+            sides.push((float_ty(f), int_ty(i, true), s"__fix${fmode(f)}${imode(i)}"))
+            sides.push((float_ty(f), int_ty(i, false), s"__fixuns${fmode(f)}${imode(i)}"))
+            sides.push((int_ty(i, true), float_ty(f), s"__float${imode(i)}${fmode(f)}"))
+            sides.push((int_ty(i, false), float_ty(f), s"__floatun${imode(i)}${fmode(f)}"))
+
+    var out: Buf[ConvRoutine] = buf()
+
+    for (from, to, name) in sides
+        out.push(ConvRoutine(from, to, name, cc_of(from, to)))
+
+    out
+end libgcc_convs
+
+// -- comparisons ----------------------------------------------------------------------------------
+
+// Whether `p` holds for outcome `o`.
+pred_holds(p: FPred, o: FOrd) -> bool = p match
+    FpOeq -> o == FoEq
+    FpOne -> o == FoLt || o == FoGt
+    FpOlt -> o == FoLt
+    FpOle -> o == FoLt || o == FoEq
+    FpOgt -> o == FoGt
+    FpOge -> o == FoGt || o == FoEq
+    FpOrd -> o != FoUn
+    FpUeq -> o == FoEq || o == FoUn
+    FpUne -> o != FoEq
+    FpUlt -> o == FoLt || o == FoUn
+    FpUle -> o != FoGt
+    FpUgt -> o == FoGt || o == FoUn
+    FpUge -> o != FoLt
+    FpUno -> o == FoUn
+
+// The outcomes `p` holds for, as four bits: bit k for `FORDS[k]`.
+pred_mask(p: FPred) -> u32
+    var m: u32 = 0
+
+    for k in 0..<4
+        if pred_holds(p, FORDS[k]) then m = m | (u32(1) << u32(k))
+
+    m
+
+// Whether `cmp.cc a, k` holds for integers `w` bits wide.
+cc_holds(cc: Cc, a: i64, k: i64, w: u32) -> bool
+    // Each read at `w` bits, unsigned and signed, in a width that holds both readings.
+    val span = i128(1) << i128(w)
+    val ua = ((i128(a) % span) + span) % span
+    val uk = ((i128(k) % span) + span) % span
+    val sa = if ua >= span / 2 then ua - span else ua
+    val sk = if uk >= span / 2 then uk - span else uk
+
+    cc match
+        CcEq -> ua == uk
+        CcNe -> ua != uk
+        CcSlt -> sa < sk
+        CcSle -> sa <= sk
+        CcSgt -> sa > sk
+        CcSge -> sa >= sk
+        CcUlt -> ua < uk
+        CcUle -> ua <= uk
+        CcUgt -> ua > uk
+        CcUge -> ua >= uk
+end cc_holds
+
+// The integer comparisons, in the order the search tries them.
+val CCS: [10]Cc = [CcEq, CcNe, CcSlt, CcSle, CcSgt, CcSge, CcUlt, CcUle, CcUgt, CcUge]
+
+// One test of a comparison routine's answer: routine `routine` of the table's `compares`, its answer
+// compared by `cc` with the constant `k`.
+struct CmpTest derives Eq
+    routine: u32
+    cc: Cc
+    k: i64
+
+// How an `fcmp` is computed (D1402): one test, or two joined by `and` (`either` false) or `or`.
+struct CmpPlan
+    first: CmpTest
+    second: Option[CmpTest]
+    either: bool
+
+// The outcomes test `t` of routine `r` holds for, as `pred_mask` writes them.
+private test_mask(r: CmpRoutine, t: CmpTest) -> u32
+    var m: u32 = 0
+
+    for k in 0..<4
+        if cc_holds(t.cc, r.answer_for(FORDS[k]), t.k, r.answer) then m = m | (u32(1) << u32(k))
+
+    m
+
+// The tests of routine `at` that tell its outcomes apart differently, each the first the search meets
+// for its set of outcomes: every comparison, in `CCS`'s order, with every answer the routine gives, then
+// one above each, then one below each.
+private tests_of(s: SoftFloat, at: u32) -> Buf[(u32, CmpTest)]
+    val r = s.compares[usize(at)]
+    var ks: Buf[i64] = buf()
+
+    for d in [0, 1, -1]
+        for o in FORDS
+            val k = r.answer_for(o) + d
+
+            if !ks.contains(k) then ks.push(k)
+
+    var out: Buf[(u32, CmpTest)] = buf()
+    var seen: Buf[u32] = buf()
+
+    for cc in CCS
+        for k in ks
+            val t = CmpTest(at, cc, k)
+            val m = test_mask(r, t)
+
+            if !seen.contains(m)
+                seen.push(m)
+                out.push((m, t))
+
+    out
+end tests_of
+
+// How `fcmp.p` on the format of `bits` bits is computed from the table's comparison routines: one test of
+// one routine's answer where one does; else two tests of one routine; else of two routines, the earlier
+// first; `and` before `or` at each. `None` where no two tests do.
+cmp_plan(s: SoftFloat, bits: u32, p: FPred) -> Option[CmpPlan]
+    val want = pred_mask(p)
+    val rs = s.compares_at(bits)
+    var all: Buf[Buf[(u32, CmpTest)]] = buf()
+
+    for r in rs
+        all.push(tests_of(s, r))
+
+    for ts in all
+        for (m, t) in ts
+            if m == want then return Some(CmpPlan(t, None, false))
+
+    for x in 0..<all.len()
+        for y in x..<all.len()
+            for a in 0..<all[x].len()
+                val (ma, ta) = all[x][a]
+                val from = if x == y then a + 1 else 0
+
+                for b in from..<all[y].len()
+                    val (mb, tb) = all[y][b]
+
+                    if ma & mb == want then return Some(CmpPlan(ta, Some(tb), false))
+                    if ma | mb == want then return Some(CmpPlan(ta, Some(tb), true))
+
+    None
+end cmp_plan
+
+// Plan `pl` as a line: `__cmpsf2 ne 0 and __cmpsf2 ne 2`.
+cmp_plan_text(s: SoftFloat, pl: CmpPlan) -> string
+    val one = (t: CmpTest) -> s"${s.compares[usize(t.routine)].name} ${cc_name(t.cc)} ${t.k}"
+
+    pl.second match
+        Some(t) -> s"${one(pl.first)} ${if pl.either then "or" else "and"} ${one(t)}"
+        None -> one(pl.first)
+
+// Every predicate's plan on the format of `bits` bits, a line each: `oeq: __cmpsf2 eq 0`, or `oeq: none`.
+cmp_plans_text(s: SoftFloat, bits: u32) -> string
+    var out: Buf[string] = buf()
+
+    for p in FPREDS
+        val how = cmp_plan(s, bits, p) match
+            Some(pl) -> cmp_plan_text(s, pl)
+            None -> "none"
+
+        out.push(s"${fpred_name(p)}: ${how}")
+
+    out.join("\n")
+
+// Every float predicate, in the IR's order.
+val FPREDS: [14]FPred = [FpOeq, FpOne, FpOlt, FpOle, FpOgt, FpOge, FpOrd, FpUeq, FpUne, FpUlt, FpUle, FpUgt, FpUge, FpUno]
+
+// -- conversions ----------------------------------------------------------------------------------
+
+// The routine an integer conversion of the format `f` bits wide uses for an integer of `n` bits signed as
+// `signed` says, `to_int` saying the direction, and whether it is the routine's own signedness: the
+// narrowest routine at least `n` bits wide of the same signedness, or one wider than `n` of the other,
+// where an unsigned value fits a wider signed one (D1403). `None` where none does.
+conv_for(s: SoftFloat, f: u32, n: u32, signed: bool, to_int: bool) -> Option[ConvRoutine]
+    var best: Option[ConvRoutine] = None
+    var at: u32 = 0
+    var same = false
+
+    for c in s.convs
+        val (fl, it) = if to_int then (c.from, c.to) else (c.to, c.from)
+
+        if !fl.float || fl.bits != f || it.float then continue
+
+        val fits = if it.signed == signed then it.bits >= n else !signed && it.signed && it.bits > n
+
+        if !fits then continue
+
+        // The narrowest wins; of two as wide, the one of the value's own signedness.
+        val better = best.is_none() || it.bits < at || (it.bits == at && !same && it.signed == signed)
+
+        if better
+            best = Some(c)
+            at = it.bits
+            same = it.signed == signed
+
+    best
+end conv_for
+
+// -- the step -------------------------------------------------------------------------------------
+
+// Why a value of type `ty` is outside what softening takes for table `t` ("" when it is inside): a float
+// format the table neither computes nor softens, and every vector.
+soft_outside(m: &Module, t: LegalTable, ty: TypeId) -> string
+    val inside = m.type_at(ty) match
+        TFloat(f) -> f != BF16 && (t.holds_float(float_bits(f)) || t.soft.softens(float_bits(f)))
+        TVec(_, _) -> false
+        _ -> true
+
+    if inside then "" else s"the pass legalises integers, pointers, ${t.float_names()}; ${type_text(m, ty)} is outside it"
+
+// Type `ty` after softening for table `t`: the integer as wide as a softened format, else itself.
+soft_type(m: &Module, t: LegalTable, ty: TypeId) -> TypeId = m.type_at(ty) match
+    TFloat(f) -> if f != BF16 && t.soft.softens(float_bits(f)) then m.int(float_bits(f)) else ty
+    _ -> ty
+
+// Signature `s` after softening for table `t`: each type softened, every attribute as it was.
+soft_sig(m: &Module, t: LegalTable, s: SigId) -> Result[SigId, string]
+    val sig = m.sig_at(s)
+    var ps: Buf[TypeId] = buf()
+    var rs: Buf[TypeId] = buf()
+
+    for p in sig.params
+        val e = soft_outside(m, t, p)
+
+        if e != "" then return Err(e)
+
+        ps.push(soft_type(m, t, p))
+
+    for r in sig.results
+        val e = soft_outside(m, t, r)
+
+        if e != "" then return Err(e)
+
+        rs.push(soft_type(m, t, r))
+
+    Ok(m.sig_at_call(ps.view(), sig.attrs.view(), rs.view(), sig.rattrs.view(), sig.variadic, sig.cc, sig.extras))
+end soft_sig
+
+// Whether a value of type `ty` is of a softened format.
+private is_soft(m: &Module, t: LegalTable, ty: TypeId) -> bool = soft_type(m, t, ty) != ty
+
+impl Legaliser
+    // Type `t` after softening.
+    soft_ty(*self, t: TypeId) -> TypeId = soft_type(self.m, self.t, t)
+
+    // Whether original operation `i` reads or gives a value of a softened format.
+    touches_soft(self, i: InstId) -> bool
+        val n = self.src.inst_at(i)
+
+        for k in 0..<n.args_len
+            if is_soft(self.m, self.t, self.arg_ty(i, k)) then return true
+
+        for k in 0..<n.nresults
+            if is_soft(self.m, self.t, self.src.type_of(n.result(k))) then return true
+
+        false
+
+    // The key original operation `i` is softened by.
+    soft_key(self, i: InstId) -> Key
+        val n = self.src.inst_at(i)
+
+        if !self.touches_soft(i) then return Key(FaPlain, KLegal)
+
+        float_family(self.m, self.src, i) match
+            Some((fam, _)) -> return Key(fam match
+                FmFNeg -> FaSoftSign
+                FmFAbs -> FaSoftSign
+                FmFCmp -> FaSoftCmp
+                FmFExt -> FaSoftConv
+                FmFTrunc -> FaSoftConv
+                FmFToI -> FaSoftConv
+                FmIToF -> FaSoftConv
+                _ -> FaSoftCall, KLegal)
+            None -> ()
+
+        n.op match
+            OpBitcast(_) -> Key(FaSoftBitcast, KLegal)
+            OpRmw(k, _, _, _) -> if rmw_float(k) then Key(FaSoftRmw, KLegal) else Key(FaPlain, KLegal)
+            _ -> Key(FaPlain, KLegal)
+    end soft_key
+
+    // Why original operation `i`, on the format of `w` bits computed in software, cannot be softened in
+    // the environment `env`, or "": the software keeps no environment, and rounds to nearest, ties to
+    // even, so an operation that `rounds` may name no other static mode. An exact one (`fext`, `fcmp`,
+    // `ftoi`, `frem`) gives the same answer in every mode, and its mode is dropped.
+    soft_env(self, i: InstId, env: FpEnv, w: u32, rounds: bool) -> string
+        if env.observe then return self.refuse(i, s"observes the floating-point environment, and ${self.t.name} computes f${w} in software, which keeps none")
+
+        if rounds && env.round != RnNearestEven && env.round != RnDynamic
+            return self.refuse(i, s"rounds `${round_name(env.round)}`, and ${self.t.name} computes f${w} in software, which rounds to nearest, ties to even")
+
+        ""
+end Legaliser
+
+// The width of the float format of type `t`, or 0.
+private fbits(m: &Module, t: TypeId) -> u32 = m.type_at(t) match
+    TFloat(f) -> float_bits(f)
+    _ -> 0
+
+// A float operation with a routine of its own in its row (`fadd` is `__addsf3`, D1213): a call of it on the
+// operands frozen, each the integer of its format; refused where the row has no routine at the format.
+s_call(c: *Legaliser, i: InstId) -> string
+    val (fam, w) = float_family(c.m, c.src, i).unwrap()
+    val n = c.src.inst_at(i)
+    val e = c.soft_env(i, op_env(n.op), w, fam != FmFRem)
+
+    if e != "" then return e
+
+    val rt = c.t.choose(fam, w) match
+        WRoutine(rw, at) -> if rw == w then c.t.routine_at(fam, at) else return c.refuse(i, c.unavailable(fam, w))
+        _ -> return c.refuse(i, c.unavailable(fam, w))
+    var ps: Buf[TypeId] = buf()
+    var args: Buf[ValueId] = buf()
+
+    for k in 0..<n.args_len
+        ps.push(c.soft_ty(c.arg_ty(i, k)))
+        args.push(c.b.freeze(c.one(c.src.arg(i, k))))
+
+    var rs: Buf[TypeId] = buf()
+
+    rs.push(c.soft_ty(c.src.type_of(n.result(0))))
+
+    val got = c.call_routine(rt.names[0], ps, args, rs) match
+        Ok(vs) -> vs
+        Err(why) -> return c.refuse(i, why)
+
+    c.bind_result(i, 0, got)
+    ""
+end s_call
+
+// `fneg` and `fabs` on a format held as an integer: the sign bit flipped, or cleared. Both are exact on
+// every value, a NaN's payload included, as IEEE 754 has them.
+s_sign(c: *Legaliser, i: InstId) -> string
+    val (fam, w) = float_family(c.m, c.src, i).unwrap()
+    val x = c.one(c.src.arg(i, 0))
+    val sign = u64(1) << u64(w - 1)
+    var res: Buf[ValueId] = buf()
+
+    res.push(if fam == FmFNeg then c.xor(x, c.word(w, sign)) else c.and(x, c.word(w, low_mask(w) & ~sign)))
+    c.bind_result(i, 0, res)
+    ""
+
+// The answer of comparison routine `at` on `a` and `b`.
+private answer(c: *Legaliser, at: u32, w: u32, a: ValueId, b: ValueId) -> Result[ValueId, string]
+    val r = c.t.soft.compares[usize(at)]
+    var ps: Buf[TypeId] = buf()
+    var args: Buf[ValueId] = buf()
+    var rs: Buf[TypeId] = buf()
+
+    ps.push(c.ty(w))
+    ps.push(c.ty(w))
+    args.push(a)
+    args.push(b)
+    rs.push(c.ty(r.answer))
+
+    val got = c.call_routine(r.name, ps, args, rs)?
+
+    Ok(got[0])
+
+// `fcmp.p` on a format held as an integer: the tests of the comparison routines' answers its plan names
+// (`cmp_plan`, D1402), each routine called once, on the operands frozen.
+s_fcmp(c: *Legaliser, i: InstId) -> string
+    val n = c.src.inst_at(i)
+    val p = n.op match
+        OpFCmp(p, _, _) -> p
+        _ -> FpOeq
+    val w = fbits(c.m, c.arg_ty(i, 0))
+    val e = c.soft_env(i, op_env(n.op), w, false)
+
+    if e != "" then return e
+
+    val pl = cmp_plan(c.t.soft, w, p) match
+        Some(pl) -> pl
+        None -> return c.refuse(i, s"compares f${w} by `${fpred_name(p)}`, and no test of ${c.t.name}'s comparison routines' answers says it")
+    val a = c.b.freeze(c.one(c.src.arg(i, 0)))
+    val b = c.b.freeze(c.one(c.src.arg(i, 1)))
+    val r1 = pl.first.routine
+    val x1 = answer(c, r1, w, a, b) match
+        Ok(v) -> v
+        Err(why) -> return c.refuse(i, why)
+    val aw = (t: CmpTest) -> c.t.soft.compares[usize(t.routine)].answer
+    var got = c.b.cmp(pl.first.cc, x1, c.int(aw(pl.first), pl.first.k))
+
+    pl.second match
+        Some(t2) ->
+            var x2 = x1
+
+            if t2.routine != r1
+                x2 = answer(c, t2.routine, w, a, b) match
+                    Ok(v) -> v
+                    Err(why) -> return c.refuse(i, why)
+
+            val g2 = c.b.cmp(t2.cc, x2, c.int(aw(t2), t2.k))
+
+            got = if pl.either then c.or(got, g2) else c.and(got, g2)
+        None -> ()
+
+    var res: Buf[ValueId] = buf()
+
+    res.push(got)
+    c.bind_result(i, 0, res)
+    ""
+end s_fcmp
+
+// A conversion to or from a format held as an integer: a call of the table's conversion routine
+// (D1403). Between two formats, the routine for exactly them. To an integer, in `poison` mode only (a
+// routine answers a value out of range as it likes), the narrowest routine that holds the integer, its
+// answer cut to the integer's width; from an integer, the narrowest that holds it, the integer extended
+// to the routine's width as its sign says.
+s_conv(c: *Legaliser, i: InstId) -> string
+    val n = c.src.inst_at(i)
+    val from = c.arg_ty(i, 0)
+    val to = c.src.type_of(n.result(0))
+    val rounds = n.op match
+        OpIToF(_, _, _) -> true
+        OpFTrunc(_, _) -> true
+        _ -> false
+    val e = c.soft_env(i, op_env(n.op), if fbits(c.m, from) != 0 then fbits(c.m, from) else fbits(c.m, to), rounds)
+
+    if e != "" then return e
+
+    val x = c.b.freeze(c.one(c.src.arg(i, 0)))
+    var ps: Buf[TypeId] = buf()
+    var args: Buf[ValueId] = buf()
+    var rs: Buf[TypeId] = buf()
+    val name = c.t.name
+    var cut: u32 = 0
+    val rt = n.op match
+        OpFToI(signed, mode, _, _) ->
+            val nb = c.bits(to)
+
+            if mode != FiPoison
+                return c.refuse(i, s"converts f${fbits(c.m, from)} to ${type_text(c.m, to)} in `${ftoi_mode_name(mode)}` mode, and ${name}'s conversion routines answer a value out of range as they like, so only `poison` is softened")
+
+            conv_for(c.t.soft, fbits(c.m, from), nb, signed, true) match
+                Some(r) ->
+                    ps.push(c.soft_ty(from))
+                    args.push(x)
+                    rs.push(c.ty(r.to.bits))
+
+                    if r.to.bits > nb then cut = nb
+
+                    r
+                None -> return c.refuse(i, s"converts f${fbits(c.m, from)} to ${soft_ty_text(int_ty(nb, signed))}, and ${name} has no routine that wide")
+        OpIToF(signed, _, _) ->
+            val nb = c.bits(from)
+
+            conv_for(c.t.soft, fbits(c.m, to), nb, signed, false) match
+                Some(r) ->
+                    ps.push(c.ty(r.from.bits))
+                    args.push(if r.from.bits > nb then c.b.ext(signed, c.ty(r.from.bits), x) else x)
+                    rs.push(c.soft_ty(to))
+                    r
+                None -> return c.refuse(i, s"converts ${soft_ty_text(int_ty(nb, signed))} to f${fbits(c.m, to)}, and ${name} has no routine that wide")
+        _ ->
+            val (fb, tb) = (fbits(c.m, from), fbits(c.m, to))
+
+            c.t.soft.conv(float_ty(fb), float_ty(tb)) match
+                Some(r) ->
+                    ps.push(c.soft_ty(from))
+                    args.push(x)
+                    rs.push(c.soft_ty(to))
+                    r
+                None -> return c.refuse(i, s"converts f${fb} to f${tb}, and ${name} has no routine for it")
+    val got = c.call_routine(rt.name, ps, args, rs) match
+        Ok(vs) -> vs
+        Err(why) -> return c.refuse(i, why)
+    var res: Buf[ValueId] = buf()
+
+    res.push(if cut != 0 then c.b.trunc(TrWrap, c.ty(cut), got[0]) else got[0])
+    c.bind_result(i, 0, res)
+    ""
+end s_conv
+
+// A `bitcast` touching a softened format: nothing where both sides are the same integer after softening
+// (`bitcast i32, f32`), else the cast between what they become.
+s_bitcast(c: *Legaliser, i: InstId) -> string
+    val n = c.src.inst_at(i)
+    val from = c.soft_ty(c.arg_ty(i, 0))
+    val to = c.soft_ty(c.src.type_of(n.result(0)))
+    val x = c.one(c.src.arg(i, 0))
+    var res: Buf[ValueId] = buf()
+
+    res.push(if from == to then x else c.b.bitcast(to, x))
+    c.bind_result(i, 0, res)
+    ""
+
+// A float `rmw` on a softened format: its arithmetic would be a routine inside the atomic loop, which is
+// not written.
+s_rmw(c: *Legaliser, i: InstId) -> string
+    val k = c.src.inst_at(i).op match
+        OpRmw(k, _, _, _) -> k
+        _ -> RwFAdd
+
+    c.refuse(i, s"computes on ${type_text(c.m, c.arg_ty(i, 1))}, which ${c.t.name} computes in software, and a float `rmw.${rmw_name(k)}` is not softened")
+
+// An operation of the softening step's own type mapping: a load of a softened format loads the integer.
+soft_op(c: *Legaliser, op: Op) -> Op = op match
+    OpLoad(t, a, v) -> OpLoad(c.soft_ty(t), a, v)
+    OpLoadAtomic(t, o, a, v) -> OpLoadAtomic(c.soft_ty(t), o, a, v)
+    OpLoadAtomicPair(t, o, a, v) -> OpLoadAtomicPair(c.soft_ty(t), o, a, v)
+    OpVaArg(t) -> OpVaArg(c.soft_ty(t))
+    _ -> op
+
+// The softening step's patterns; everything else is copied with its types softened (`copy_plain`).
+soft_patterns() -> Patterns[Legaliser, Key]
+    val ps: Patterns[Legaliser, Key] = patterns()
+
+    ps.add("soften a call", Key(FaSoftCall, KLegal), s_call)
+    ps.add("soften a sign", Key(FaSoftSign, KLegal), s_sign)
+    ps.add("soften fcmp", Key(FaSoftCmp, KLegal), s_fcmp)
+    ps.add("soften a conversion", Key(FaSoftConv, KLegal), s_conv)
+    ps.add("soften bitcast", Key(FaSoftBitcast, KLegal), s_bitcast)
+    ps.add("soften rmw", Key(FaSoftRmw, KLegal), s_rmw)
+    ps
+end soft_patterns

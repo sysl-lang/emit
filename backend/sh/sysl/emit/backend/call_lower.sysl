@@ -1,0 +1,422 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{Text}
+import sh.sysl.emit.ir.{Module, SigId, TypeId}
+
+// A call lowered through a named convention (`docs/backends.md § Calls through a named convention`,
+// D1406–D1409): the callee's convention is looked up by name in the description (`find_convention`) and
+// its boundary computed from the call's value signature (`classify_sig`). The arguments the boundary puts
+// in registers become the call instruction's fixed uses, its result registers its fixed defs, and the
+// registers the convention destroys its clobbers: operand constraints on one instruction, the way the
+// allocator reads them (D129), not copies into and out of physical registers. Stack arguments are stored
+// into the outgoing area at the stack pointer by the frame-access role's own form; a result written over an
+// argument's slot (`in_place`) is loaded back from it; a result through a hidden address gets a frame slot
+// of the caller's, whose address is passed as the boundary says and whose words are loaded after the call.
+//
+// It is written once over the description, for every target whose selection does not lower calls itself
+// (Bitty8, the 48K); A64's own lowering (`a64/calls.sysl`) is unchanged.
+
+// What a call site passes to the lowering: the callee's symbol; the convention it is called by; its
+// signature as values (`(f32, f32) -> f32` for `__addsf3`, before legalisation split anything); the types of
+// the variadic arguments it passes past the signature; the name of each limb of each argument and each
+// result, low limb first; and the bits of a limb, a register's.
+struct CallSite
+    callee: string
+    conv: string
+    sig: SigId
+    extra: Buf[TypeId]
+    args: Buf[Buf[string]]
+    results: Buf[Buf[string]]
+    limb: u32
+
+// An instruction of lowered code: its op, whose immediates and frame objects it holds, and the register of
+// each register operand in its description's order: a physical one, or `VREG` plus the number of a value
+// named in `CallCode.names`.
+struct MInst[F]
+    op: F
+    regs: Buf[i64]
+
+// The first number standing for a value rather than a register.
+val VREG: i64 = 1000
+
+// A fixed register operand of the call: value `value` (a number past `VREG`) in register `reg`.
+struct Fixed derives Eq
+    value: i64
+    reg: PReg
+
+// A call lowered: the instructions before it (the stores of the stack arguments, the hidden result's
+// address), the call, its fixed uses and defs and the registers it destroys, the instructions after it
+// (results loaded back), the bytes of outgoing arguments it stores at the stack pointer, the frame slots
+// it needs, its boundary, and the names of its values.
+struct CallCode[F]
+    before: Buf[MInst[F]]
+    call: MInst[F]
+    uses: Buf[Fixed]
+    defs: Buf[Fixed]
+    clobbers: Buf[PReg]
+    after: Buf[MInst[F]]
+    out: u32
+    slots: Buf[SlotFact]
+    boundary: Boundary
+    names: Buf[string]
+    callee: string
+
+// The name of the slot a hidden result lives in.
+val RET_SLOT: string = "ret"
+
+// The registers a call under convention `cc` destroys, in ascending order: of each bank, those the
+// convention states, else those the bank states, else every allocatable register it does not keep.
+call_clobbers[F, C](t: TargetDesc[F, C], cc: CallConv[C]) -> Buf[PReg]
+    var out: Buf[PReg] = buf()
+
+    for b in t.banks
+        var own: Option[Buf[PReg]] = None
+
+        for cb in cc.banks
+            if cb.bank == b.name then own = Some(cb.clobbered.copy())
+
+        val rs = own match
+            Some(rs) -> rs
+            None -> b.clobbered match
+                Some(rs) -> rs.copy()
+                None ->
+                    var xs: Buf[PReg] = buf()
+
+                    for r in b.allocatable
+                        if !b.callee_saved.contains(r) then xs.push(r)
+
+                    xs
+
+        for r in rs
+            if !out.contains(r) then out.push(r)
+
+    out.sort_stable_by((a, b) -> a < b)
+    out
+end call_clobbers
+
+// The bytes form description `d` stores (`store`) or loads, by its semantics: the width of the value its
+// one store writes, or of its one load; 0 where it does neither.
+mem_bytes[C](d: Desc[C], store: bool) -> u32
+    val sem = d.sem match
+        Some(x) -> x
+        None -> return 0
+
+    for st in sem.steps
+        st.op match
+            SoStore(_, v, _) -> if store then return sem.steps[usize(v)].w / 8
+            SoLoad(_, _) -> if !store then return st.w / 8
+            _ -> ()
+
+    0
+
+// The frame-access role whose final form stores (`store`) or loads one register's `bytes` bytes at an
+// offset from the stack pointer, if the description has one: of the width its semantics moves, its one
+// register operand besides the stack pointer a use or a def.
+private access_for[F, C: Eq](t: TargetDesc[F, C], store: bool, bytes: u32) -> Option[AccessRole[F]]
+    for r in t.roles.frame_access
+        val d = desc_of(t, r.final)
+        var n = 0
+        var wanted = true
+
+        for o in d.operands
+            if !is_value_kind(o.kind) || r.sp.contains(o.name) then continue
+
+            n += 1
+
+            if store && o.dir != DUse then wanted = false
+            if !store && o.dir != DDef then wanted = false
+
+        if n == 1 && wanted && mem_bytes(d, store) == bytes then return Some(r)
+
+    None
+end access_for
+
+// An instance of the final form of access role `r` at offset `off` from the stack pointer, its one value
+// operand `v`; refused where the form does not reach `off`. `what` names the access in the refusal.
+private sp_access[F, C](t: TargetDesc[F, C], r: AccessRole[F], off: i64, v: i64, fname: string, what: string) -> Result[MInst[F], string]
+    val d = desc_of(t, r.final)
+
+    if takes_imm(t, d, r.offset, i128(off)) != Some(true)
+        return Err(s"${what} is ${off} bytes from the stack pointer, beyond what '${form_name(r.final)}' reaches")
+
+    val op = with_operand(r.final, r.offset, OvInt(i128(off))) match
+        Some(x) -> x
+        None -> return Err(s"@${fname}: form '${form_name(r.final)}' cannot hold its operand '${r.offset}'")
+    var regs: Buf[i64] = buf()
+
+    for o in d.operands
+        if !is_value_kind(o.kind) then continue
+
+        regs.push(if r.sp.contains(o.name) then i64(preg_or_none(t.frame.stack_pointer)) else v)
+
+    Ok(MInst(op, regs))
+
+// The lowering's own state: the description, the call site and what it has written.
+private struct Lowering[F, C]
+    t: TargetDesc[F, C]
+    fname: string
+    site: CallSite
+    names: Buf[string] = buf()
+    before: Buf[MInst[F]] = buf()
+    after: Buf[MInst[F]] = buf()
+    uses: Buf[Fixed] = buf()
+    defs: Buf[Fixed] = buf()
+    slots: Buf[SlotFact] = buf()
+
+impl[F, C: Eq] Lowering[F, C]
+    // The number standing for the value named `n`, added the first time.
+    value(*self, n: string) -> i64
+        for k in 0..<self.names.len()
+            if self.names[k] == n then return VREG + i64(k)
+
+        self.names.push(n)
+        VREG + i64(self.names.len() - 1)
+
+    // The stores of the limbs `ls` of a value of `bytes` bytes at `off` in the outgoing area.
+    store_at(*self, ls: Buf[string], off: u32, bytes: u32, what: string) -> Result[(), string]
+        val lb = self.site.limb / 8
+        val need = (bytes + lb - 1) / lb
+
+        if u32(ls.len()) != need then return Err(s"${what} has ${ls.len()} limbs, and its ${bytes}-byte stack slot holds ${need}")
+
+        for j in 0..<ls.len()
+            val at = u32(j) * lb
+            val w = if bytes - at < lb then bytes - at else lb
+            val r = access_for(self.t, true, w) match
+                Some(r) -> r
+                None -> return Err(s"${what} stores ${w} bytes, and the description has no frame access storing that many")
+
+            self.before.push(sp_access(self.t, r, i64(off + at), self.value(ls[j]), self.fname, what)?)
+
+        Ok(())
+
+    // The loads of the limbs `ls` from `off` at the stack pointer, after the call.
+    load_at(*self, ls: Buf[string], off: u32, what: string) -> Result[(), string]
+        val lb = self.site.limb / 8
+        val r = access_for(self.t, false, lb) match
+            Some(r) -> r
+            None -> return Err(s"${what} loads ${lb} bytes, and the description has no frame access loading that many")
+
+        for j in 0..<ls.len()
+            self.after.push(sp_access(self.t, r, i64(off + u32(j) * lb), self.value(ls[j]), self.fname, what)?)
+
+        Ok(())
+
+    // The twin of access role `r` (a frame object's) on slot `slot` at `off` into it, its value `v`.
+    twin(*self, r: AccessRole[F], slot: u32, off: i64, v: i64) -> Result[MInst[F], string]
+        val d = desc_of(self.t, r.form)
+        var op = with_operand(r.form, slot_operand(d), OvId("Slot", slot)) match
+            Some(x) -> x
+            None -> return Err(s"@${self.fname}: form '${form_name(r.form)}' cannot hold its frame object")
+
+        op = with_operand(op, r.offset, OvInt(i128(off))) match
+            Some(x) -> x
+            None -> return Err(s"@${self.fname}: form '${form_name(r.form)}' cannot hold its operand '${r.offset}'")
+
+        var regs: Buf[i64] = buf()
+
+        for o in d.operands
+            if is_value_kind(o.kind) then regs.push(v)
+
+        Ok(MInst(op, regs))
+end Lowering[F, C]
+
+// Call site `site` of function `fname` lowered under `t` for module `m`, or why it cannot be.
+lower_call[F, C: Eq](t: TargetDesc[F, C], m: &Module, fname: string, site: CallSite) -> Result[CallCode[F], string]
+    val at = s"@${fname}: call @${site.callee}"
+    val cc = find_convention(t, site.conv) match
+        Some(c) -> c
+        None -> return Err(s"${at}: convention `${site.conv}` is not described")
+    val b = classify_sig(t, site.conv, m, site.sig, site.extra.view()) match
+        Ok(b) -> b
+        Err(e) -> return Err(s"${at}: ${e}")
+
+    if b.params.len() != site.args.len() then return Err(s"${at}: passes ${site.args.len()} arguments, and its boundary places ${b.params.len()}")
+
+    var c = Lowering(t, fname, site)
+
+    for k in 0..<b.params.len()
+        val ls = site.args[k]
+        val what = s"argument ${k}"
+
+        b.params[k] match
+            PsReg(r) ->
+                if ls.len() != 1 then return Err(s"${at}: ${what} has ${ls.len()} limbs, and travels in one register")
+
+                c.uses.push(Fixed(c.value(ls[0]), r))
+            PsLimbs(rs) ->
+                if ls.len() != rs.len() then return Err(s"${at}: ${what} has ${ls.len()} limbs, and travels in ${rs.len()} registers")
+
+                for j in 0..<rs.len()
+                    c.uses.push(Fixed(c.value(ls[j]), rs[j]))
+            PsSretPtr(r) -> c.uses.push(Fixed(c.value(ls[0]), r))
+            PsStack(off, bytes) -> c.store_at(ls, off, bytes, s"${at}: ${what}")?
+            PsSretStack(off) -> c.store_at(ls, off, site.limb / 8, s"${at}: ${what}")?
+            p -> return Err(s"${at}: ${what} travels as `${pass_text(p)}`, which call lowering does not place")
+
+    // The results, a limb each, in order.
+    var limbs: Buf[string] = buf()
+
+    for r in site.results
+        limbs.extend(r.view())
+
+    b.ret match
+        RmNone ->
+            if limbs.len() != b.results.len() then return Err(s"${at}: returns ${limbs.len()} limbs, and its boundary ${b.results.len()} registers")
+
+            for j in 0..<limbs.len()
+                c.defs.push(Fixed(c.value(limbs[j]), b.results[j]))
+        RmInPlace(k) -> b.params[usize(k)] match
+            PsStack(off, _) -> c.load_at(limbs, off, s"${at}: the result over argument ${k}")?
+            p -> return Err(s"${at}: returns over argument ${k}, which travels as `${pass_text(p)}`, and only a stack slot is read back")
+        RmHidden(hp) ->
+            val lb = site.limb / 8
+            val slot = u32(c.slots.len())
+
+            // Aligned to its limbs, up to the stack's alignment (D1362).
+            val align = if lb < t.frame.stack_align then lb else t.frame.stack_align
+
+            c.slots.push(SlotFact(RET_SLOT, u64(limbs.len()) * u64(lb), u64(align)))
+
+            val addr = c.value("%ret.addr")
+            val fa = t.roles.frame_addr match
+                Some(r) -> r
+                None -> return Err(s"${at}: returns through a hidden address, and the description has no frame address role")
+
+            c.before.push(c.twin(fa, slot, 0, addr)?)
+
+            hp match
+                PsSretPtr(r) -> c.uses.push(Fixed(addr, r))
+                PsSretStack(off) ->
+                    var one: Buf[string] = buf()
+
+                    one.push("%ret.addr")
+                    c.store_at(one, off, lb, s"${at}: the hidden address")?
+                p -> return Err(s"${at}: its hidden address travels as `${pass_text(p)}`, which call lowering does not place")
+
+            val ld = access_for(t, false, lb) match
+                Some(r) -> r
+                None -> return Err(s"${at}: loads ${lb} bytes, and the description has no frame access loading that many")
+
+            for j in 0..<limbs.len()
+                c.after.push(c.twin(ld, slot, i64(u32(j) * lb), c.value(limbs[j]))?)
+
+    val role = if t.roles.calls.is_empty() then return Err(s"${at}: the description has no call role") else t.roles.calls[0]
+    val call = direct_call(t, role.form, site.callee)?
+
+    Ok(CallCode(c.before, call, c.uses, c.defs, call_clobbers(t, cc), c.after, b.stack, c.slots, b, c.names, site.callee))
+end lower_call
+
+// The direct call `form`: its register operands the link register, where it writes one, and its address
+// left for the symbol.
+private direct_call[F, C](t: TargetDesc[F, C], form: F, callee: string) -> Result[MInst[F], string]
+    var regs: Buf[i64] = buf()
+
+    for o in desc_of(t, form).operands
+        if is_value_kind(o.kind) then regs.push(i64(preg_or_none(t.frame.link_register)))
+
+    Ok(MInst(form, regs))
+
+// The values instance `x` writes: each register operand's register (or value number), each immediate's.
+minst_vals[F, C](t: TargetDesc[F, C], x: MInst[F]) -> Buf[i64]
+    val d = desc_of(t, x.op)
+    var out: Buf[i64] = buf()
+    var k: usize = 0
+
+    for o in d.operands
+        if is_value_kind(o.kind)
+            out.push(if k < x.regs.len() then x.regs[k] else -1)
+            k += 1
+        else
+            out.push(operand_value(x.op, o.name) match
+                Some(OvInt(v)) -> i64(v)
+                _ -> 0)
+
+    out
+
+// Instance `x` with its twins on frame objects made their final forms at their slots' distances from
+// the stack pointer in frame `fr`; refused where the final form does not reach.
+resolve_minst[F, C: Eq](t: TargetDesc[F, C], x: MInst[F], fr: Frame, slots: Buf[SlotFact], fname: string) -> Result[MInst[F], string]
+    val s = slot_named(t, x.op) match
+        Some(s) -> s
+        None -> return Ok(x)
+    var r = t.roles.frame_addr.unwrap()
+
+    for a in t.roles.frame_access
+        if same_form(a.form, x.op) then r = a
+
+    val inner = operand_value(x.op, r.offset) match
+        Some(OvInt(v)) -> i64(v)
+        _ -> 0
+    val v = if x.regs.is_empty() then -1 else x.regs[0]
+
+    sp_access(t, r, fr.slot_at[usize(s)] + inner, v, fname, s"@${fname}: slot $${slots[usize(s)].name}")
+
+// The text of value number or register `v`: the value's name past `VREG`, else the bank's name for it.
+mir_reg_text[F, C](t: TargetDesc[F, C], v: i64, names: Buf[string]) -> string
+    if v >= VREG && v - VREG < i64(names.len()) then return names[usize(v - VREG)]
+
+    for b in t.banks
+        for n in b.names
+            if i64(n.reg) == v then return n.name
+
+    s"r${v}"
+
+// Call code `c` as text, a line an instruction: the instructions before, the call with its fixed uses
+// and defs and the registers it destroys, the instructions after. `print` writes an instance in the
+// target's syntax; a register it writes as `r1000` and on stands for the value of that number.
+call_code_text[F, C](t: TargetDesc[F, C], c: CallCode[F], print: &Fn(F, Buf[i64]) -> string) -> string
+    var out: Buf[string] = buf()
+    val line = (x: MInst[F]) -> named(print(x.op, minst_vals(t, x)), c.names)
+
+    for x in c.before
+        out.push(line(x))
+
+    var ins: Buf[string] = buf()
+    var outs: Buf[string] = buf()
+    var gone: Buf[string] = buf()
+
+    for u in c.uses
+        ins.push(s"${mir_reg_text(t, i64(u.reg), c.names)}=${mir_reg_text(t, u.value, c.names)}")
+
+    for d in c.defs
+        outs.push(s"${mir_reg_text(t, d.value, c.names)}=${mir_reg_text(t, i64(d.reg), c.names)}")
+
+    for r in c.clobbers
+        gone.push(mir_reg_text(t, i64(r), c.names))
+
+    out.push(s"${call_text(t, c.call, c.callee, c.names)}  ; in ${if ins.is_empty() then "-" else ins.join(" ")}; out ${if outs.is_empty() then "-" else outs.join(" ")}; destroys ${gone.join(" ")}")
+
+    for x in c.after
+        out.push(line(x))
+
+    out.join("\n")
+end call_code_text
+
+// Text `s` with each value number a target's printer wrote as `r1000` and on replaced by its name.
+private named(s: string, names: Buf[string]) -> string
+    var out = s
+
+    for k in 0..<names.len()
+        val j = names.len() - 1 - k
+
+        out = out.replace_all(s"r${VREG + i64(j)}", names[j])
+
+    out
+
+// The call instance `x` in its form's syntax, its address the symbol `callee` and each register by its
+// bank's name.
+private call_text[F, C](t: TargetDesc[F, C], x: MInst[F], callee: string, names: Buf[string]) -> string
+    val d = desc_of(t, x.op)
+    val vals = minst_vals(t, x)
+
+    render_syntax(parse_syntax(d.syntax).unwrap(), p -> p match
+        SHole(name, _) ->
+            var text = callee
+
+            for i in 0..<d.operands.len()
+                if d.operands[i].name == name && is_value_kind(d.operands[i].kind) then text = mir_reg_text(t, vals[i], names)
+
+            HoleText(text, true)
+        _ -> HoleText("", false))

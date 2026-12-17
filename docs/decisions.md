@@ -8600,6 +8600,8 @@ third-party dependency where an in-house oracle already exists. *Rewrite Bitty8'
 tuned and tested (`rtcheck/`).
 **Why:** a runtime that exists and is checked is reused through conventions stated as data. One that
 does not exist is written once, portably, for every target that lacks it.
+**Note (2026-12-17):** the portable builtins exist as the `builtins` member and are checked against the
+interpreter; their shape and checker are D1411. The softening that calls them is D1400–D1405.
 
 ## D999. Derived selection on these machines: multi-output inversion and a catalogue search
 *2026-12-16 · `retro-targets.md` § 5 · refines D262*
@@ -8678,6 +8680,8 @@ EMIT off from the machine's existing library. *8-byte alignment on the 48K*: the
 8-byte access to gain from it.
 **Why:** on Bitty8 interoperation is worth more than a faster convention. On the 48K, EMIT is the
 first compiler, so the convention it fixes becomes the machine's.
+**Note (2026-12-17):** both conventions now lower calls (D1406–D1409), and Bitty8's two `abi` choices
+are features, selected as groups (D1410). The four Bitty8 combinations are checked end to end.
 
 ## D1004. EMIT's own object format for both machines; foreign formats as imports and as an oracle
 *2026-12-16 · `retro-targets.md` § 6 · applies D560–D565*
@@ -11446,6 +11450,214 @@ compile checks nothing and `--validate` checks something.
 **Decision:** the module-wide helpers the tests use run with validation on and panic with the
 refusal, so every existing promotion and rotation test is validated too.
 **Why:** those suites are the largest body of hand-written inputs to the two passes.
+
+## D1400. Softening is a legalisation step of its own, before the type step, from IR to IR
+*2026-12-17 · `mir.md` § Legalisation · `legal/…/soft.sysl`, `legalise.sysl` (`soften`)*
+
+**Question:** on a target with no float register (Bitty8, the 48K), where does a float become integers
+and its operations calls?
+**Decision:** a separate step, `soften`, run by `legalise` before the type step whenever the table's
+`soft.formats` is non-empty. It rewrites every function so that each value of a softened format is the
+integer of its width (`f32` → `i32`, `f64` → `i64`), every constant its bits, float poison integer
+poison, and each operation on the format: `fadd`/`fsub`/`fmul`/`fdiv`/`frem` a call of its row's routine
+(D1213) on frozen operands, `fneg`/`fabs` an `xor`/`and` of the sign bit, `fcmp` a test of comparison
+routines' answers (D1402), a conversion a call (D1403), a `bitcast` nothing or an integer cast; loads,
+stores, `select`, block arguments, calls, returns, `va.arg` and indirect signatures carry the integer.
+The type step then legalises those integers like any other (`i64` is four limbs on Bitty8), and the
+rows step sees only integers. A refusal in either step puts the module back as given.
+**Alternatives:** LLVM's SoftenFloat type action, interleaved with integer expansion in one
+type-legaliser (a float is "softened" to an illegal integer, which is then expanded in the same walk);
+softening in call lowering or instruction selection; a float type kept to selection with soft-float
+instructions.
+**Why:** one concern per step. Softening only needs to know which formats are software and which
+routines exist; everything about how wide integers are held stays in the type step, which already has
+its differential check. Interleaving the two is the source of a long tail of LLVM bugs (each expansion
+and each softening hook must handle the other's half-legal values). An IR→IR step is checked by the
+same interpreter oracle as the rest of legalisation (`soft_routines_ir`), and a table with nothing
+softened skips it entirely, so A64 is untouched.
+
+## D1401. A table states its software floating point as data: formats, comparison routines by their answers, conversions by their types
+*2026-12-17 · `legal/…/soft.sysl` (`SoftFloat`), `table_check.sysl` · `b8/…/table.sysl`, `k48/…/table.sysl`*
+
+**Decision:** `LegalTable.soft: SoftFloat` holds the softened formats, a list of comparison routines
+(format, name, convention, answer width, and the answer for each of less, equal, greater, unordered),
+and a list of conversion routines (from and to, each a float format or a signed or unsigned integer
+width, name, convention). `libgcc_convs` generates libgcc's names (`__extendsfdf2`, `__fixunsdfsi`,
+`__floatdisf`…) for given formats and integer widths. `table_errors` refuses a softened format other
+than 32 or 64 bits, one also held in a register, one listed twice, a comparison of an unsoftened format
+or answering in no width, a conversion with no softened side, a float side that is no format, an integer
+side of no width, and a convention the target does not define. `float_names` lists softened formats
+(`f32 and f64 in software`). `convention_of` answers for these routines too. Bitty8: `__cmpsf2`/`__cmpdf2`
+(−1, 0, 1, 2 in 16 bits, `b8rtf`); conversions to `double` or a 64-bit integer by `b8rt64`, the rest by
+`b8rtf`. The 48K: compiler-rt's `__le?f2`, `__ge?f2`, `__unord?f2` (32-bit answers), all by `c`.
+**Alternatives:** float rows for compare and convert with routine names (rejected in D1213: their
+contracts are not the operation's own); hard-coding compiler-rt's contract.
+**Why:** the comparison contract is exactly what differs between runtimes (compiler-rt's `__lesf2`
+answers 1 for unordered, `__gesf2` −1, b8rt's `__cmpsf2` 2). Stating it as data lets one search find the
+tests (D1402) for any runtime, and lets the checker reject a table that cannot work.
+
+## D1402. A float comparison is planned by search over tests of the routines' answers
+*2026-12-17 · `legal/…/soft.sysl` (`cmp_plan`)*
+
+**Decision:** for predicate p, softening looks for one integer test `cmp.cc answer, k` of one routine
+that holds on exactly p's outcomes, k drawn from the routine's answers and their neighbours; failing
+that, two such tests joined by `and` (tried first) or `or`, the first routine preferred. Each routine
+is called once even when tested twice. No plan is a refusal (`compares f32 by 'uno', and no test of
+soft32's comparison routines' answers says it`). Bitty8's plans are b8cc's (`ole` is `slt 1`, `oge`
+`ult 2`); the 48K's use `__unordsf2` only for `ord`/`uno`.
+**Alternatives:** a fixed table of predicate → routine (LLVM's `getCmpLibcall` with its hand-written
+`OEQ_F32`… and second-call `UO_F32` for `ueq`/`one`).
+**Why:** the fixed table bakes one runtime's contract into the compiler and has had wrong entries
+(the `une`/`ueq` libcall pairs were fixed more than once). A search over stated contracts is correct by
+construction for every runtime, and its output is printed and tested per target.
+
+## D1403. A soft conversion calls the narrowest routine that holds the integer; `ftoi` is softened in `poison` mode only
+*2026-12-17 · `legal/…/soft.sysl` (`conv_for`, `s_conv`)*
+
+**Decision:** `fext`/`ftrunc` call the routine for exactly their two formats. `ftoi` to an n-bit
+integer calls the narrowest routine of its signedness at least n bits wide (an unsigned one may take a
+strictly wider signed one), its answer cut with `trunc.wrap`; `itof` from n bits extends by the
+integer's signedness to the narrowest routine's width. `ftoi` in `sat` or `trap` mode is refused: a
+libgcc routine answers an out-of-range value as it likes, which refines only `poison`.
+**Alternatives:** expanding `sat`/`trap` into range tests around the call (by soft comparisons against
+the bounds); a routine per integer width.
+**Why:** the poison mode is what C needs, and its out-of-range result is poison, so any routine answer
+refines it. The checked modes are a follow-up that needs no new design (compare with D1402, then call).
+
+## D1404. Software keeps no floating-point environment
+*2026-12-17 · `legal/…/soft.sysl` (`soft_env`)*
+
+**Decision:** an operation on a softened format that observes the environment is refused
+(`observes the floating-point environment, and soft32 computes f32 in software, which keeps none`); one
+that rounds (`fadd`…`fdiv`, `ftrunc`, `itof`) with a static mode other than `rne` or `dyn` is refused
+(`rounds 'rtz', and …, which rounds to nearest, ties to even`); `dyn` is taken as nearest; an exact
+operation's mode (`fcmp`, `fext`, `ftoi`, `frem`) and `signal` are dropped. A float `rmw` on a softened
+format is refused.
+**Alternatives:** a software environment (libgcc's `__fe*` in soft-fp, a global mode word passed to
+every routine).
+**Why:** neither Bitty8's runtime nor compiler-rt's soft-float keeps flags or modes; refusing says so
+rather than computing a different answer. The default environment is the only one C programs without
+`<fenv.h>` see.
+
+## D1405. A softened float in the differential check travels as the integer of its bits
+*2026-12-17 · `legal/…/diffcheck.sysl` (`soft_routines_ir`, `float_edges`)*
+
+**Decision:** the bench writes every routine softening calls in IR from the table itself: limbs joined
+into the integer, `bitcast` to the float, the interpreter's own float operation, and split back;
+comparison routines answer by their data. Arguments and results of softened formats pass as integers,
+and a result is read back as a float, so NaN payloads are compared as D366 says. `float_edges` holds ±0,
+the extreme subnormals, the smallest normal, ±1, 1.5, 2.5, the largest finite either side, ±∞, quiet,
+signalling and negative NaNs, and poison.
+**Why:** it checks the softening, not the routines (those are checked by the builtins' own checker,
+D1411), and it does so on each real table (Bitty8's four limbs, the 48K's pairs).
+
+## D1406. A call through a named convention is lowered once, over the description, from its value signature
+*2026-12-17 · `backends.md` § Calls through a named convention · `backend/…/call_lower.sysl`*
+
+**Question:** how does a call on Bitty8 or the 48K become machine code, given conventions that differ per
+callee (`b8rt16`, `b8rt64`, `b8rtf`, `c`)?
+**Decision:** `lower_call(t, m, f, site)` reads the callee's convention by name (`find_convention`) and the
+boundary of its **value signature** (`classify_sig`: `(f32, f32) -> f32` for `__addsf3`, not the limbs
+legalisation made of it), then places each argument's limbs as the boundary says. Written once in
+`backend`, for every target whose own selection does not lower calls; A64's `calls.sysl` is unchanged.
+The value signature comes from the call site: for a routine, from the table's family and the format;
+for a C function, its signature before legalisation (R9 carries it through).
+**Alternatives:** classify the legalised (limb) signature, as LLVM's `CallingConv` tables see split
+`i32` pieces with `isSplit` flags; a per-target `LowerCall` as LLVM writes per target.
+**Why:** a convention places *values* (a `long long` goes through a hidden address on Bitty8, two
+registers on the 48K): limbs have lost that fact, which is why LLVM needs split flags and per-target
+patch-ups. One lowering over data means a new convention is a table entry, not code.
+
+## D1407. Registers a call passes and answers are fixed operands of the call, not copies
+*2026-12-17 · `backend/…/call_lower.sysl` (`CallCode.uses`, `defs`, `clobbers`)*
+
+**Decision:** an argument in a register is a fixed use of the call instruction (`in D=%a X=%b`), a result
+a fixed def (`out %r=D`), and the registers the convention destroys its clobbers; no copy to or from a
+physical register is written. The allocator satisfies the constraints (D129), inserting a move only
+where a value must be elsewhere too.
+**Alternatives:** LLVM's `CopyToReg`/`CopyFromReg` glued around the call, later coalesced.
+**Why:** the copies are pure noise the coalescer must remove, and their gluing is a source of
+scheduling bugs; on Bitty8, where D is the only accumulator, a constraint is also the truthful
+statement of what the hardware needs.
+
+## D1408. Stack arguments are stored into an outgoing area at the stack pointer by the frame-access role
+*2026-12-17 · `backend/…/call_lower.sysl` (`store_at`)*
+
+**Decision:** the frame reserves the largest call's outgoing bytes at the stack pointer (`Frame.out`),
+and each stack argument's limbs are stored there by the final form of the frame-access role that
+stores that many bytes (by its semantics' width), at the boundary's offset: `ST [SP+4], %a` on Bitty8,
+`SW %e, [r15]` on the 48K. A result over an argument (`in_place`, `b8rt64`) is loaded back from the
+argument's slot after the call. An offset the form does not reach is refused by name (`argument 128 is
+256 bytes from the stack pointer, beyond what 'BStWStk' reaches`); a `byval` copy is refused.
+**Alternatives:** pushes (`PUSH` on Bitty8, as b8cc writes), adjusting SP around each call.
+**Why:** an area fixed for the whole function keeps every frame offset constant, which the frame
+layout (D1355) and the allocator's spill slots assume; it is also what `c`'s "caller removes the
+arguments" means with no per-call adjustment. Pushes are a later size optimisation, not a convention.
+
+## D1409. A result through a hidden address lives in a slot of the caller's frame
+*2026-12-17 · `backend/…/call_lower.sysl`*
+
+**Decision:** for `RmHidden`, the lowering asks for a frame slot `$ret` of the result's bytes (aligned
+to a limb, up to the stack's alignment, D1362), passes its address (made by the frame-address role:
+`LEA %ret.addr, [SP+4]`, `ADDI %ret.addr, r15, 0`) where the boundary says (on the stack, or in r1),
+and loads the result's limbs from the slot after the call. The callee's answer of the address (`back`)
+is not read. An IR `sret` destination is an ordinary pointer argument.
+**Why:** the value is the caller's to hold; a slot is the one place that is both addressable and
+already in the frame's accounting.
+
+## D1410. Features are groups of alternatives, selected once, read by the description functions as parameters
+*2026-12-17 · `backends.md` § Features and subtargets · `backend/…/features.sysl`, `b8/…/abi.sysl`, `b8/…/table.sysl`*
+
+**Question:** how are Bitty8's `-mint32` and `-mdouble=32` (D1003) expressed, without a copy of the
+description per combination?
+**Decision:** a target lists `FeatureDesc`s (name, group, `abi`, default); `select_features` picks one of
+each group, the asked one or the default, and refuses an unknown name (`bitty8 has no feature 'fpu'`),
+two of one group (`bitty8: 'int32' and 'int16' are both 'int', and one is in force at a time`) and a
+group with neither. Bitty8's groups are `int` (`int16`, `int32`) and `double` (`double64`, `double32`),
+all `abi`. `bitty8_abi(features)` gives a `B8Abi` that `bitty8_table(abi)` reads: under `double32` the
+table softens `f32` alone and names no `df` routine (b8cc links none); `int32` changes no row and no
+rule, since the conventions place values by their size. `B8Abi.guards()` names the symbols b8cc's
+objects reference (`__b8_abi_int32`, `__b8_abi_double32`) so that a mixed link fails. The four
+combinations are checked end to end: C compiled by cmit under each, classified and legalised
+(`driver/tests_b8_features.sysl`).
+**Alternatives:** D159's per-target `enum Feature` bitset with implications; a description copy per
+ABI (b8cc's multilib); C-level `-m` flags only in cmit.
+**Why:** an ABI choice is "exactly one of", which a bitset with implications cannot state and must
+check separately; groups make the refusal fall out. D159's bitset remains right for additive ISA
+extensions and composes with groups (an extension is a group of one with no default and a "none"
+alternative). Parameters, not copies, keep one description to verify.
+
+## D1411. The portable builtins are C in a workspace member, one generic implementation per operation family, checked by the interpreter
+*2026-12-17 · `retro-targets.md` § 3 · refines D998 · `builtins/c/softfloat.c`, `builtins/c/intdiv.c`, `builtins/…/tests_check.sysl`*
+
+**Question:** what shape do EMIT's portable builtins (D998) take, and what makes them trustworthy?
+**Decision:** a workspace member, `builtins`, holds C sources (`c/softfloat.c`, `c/intdiv.c`) that the
+member embeds (`source(name)`), so a driver links them without a path. The routines carry compiler-rt's
+names and signatures and the C convention: `__addsf3`…`__divdf3`, `__lesf2`…`__unorddf2`,
+`__extendsfdf2`, `__truncdfsf2`, `__fix{,uns}{sf,df}{si,di}`, `__float{,un}{si,di}{sf,df}`, and
+`__{,u}{div,mod}di3`. The soft float is one implementation over a format record (width, fraction bits,
+bias), with each value as its bits in a `u64`, instantiated by thin entry points for binary32 and
+binary64. It uses integers only, with no float operation and no division at all (a quotient is a
+shift-and-subtract loop), so it compiles for a machine with neither. It rounds to nearest, ties
+to even, keeps no environment and gives the format's canonical quiet NaN. A float-to-integer
+conversion out of range saturates and NaN gives 0, which is one defined answer inside compiler-rt's
+undefined case (the IR's `ftoi.poison`, which the softening emits, D1403). `si` means `int`, so the
+width follows `__SIZEOF_INT__` (Bitty8's `int16`/`int32`, D1410). The checker compiles each file with
+cmit, runs every routine in the IR interpreter, and compares against the interpreter's own exact
+operation (D366): the format's edges in every pair, plus seeded random values from an LCG whose
+exponents cover the whole range, including subnormals. Arithmetic: 1000 cases per routine. Comparisons:
+700 per routine, checked against `fcmp` by each family's contract for unordered (1 for `le`, `eq`, `lt`,
+`ne`, `cmp`; −1 for `ge`, `gt`). Conversions: 344 or 313 per routine, with the oracle's poison cases
+counted and skipped. Division: 2704 pairs per routine, with a zero divisor and `MIN / −1` (poison in the
+oracle) skipped. Every check answered 0 wrong. Bitty8 keeps `libb8rt` (D998).
+**Alternatives:** *A copy of each routine per format*: twice the code to check, and the bugs that come
+from the copies differing. *Berkeley SoftFloat*: D998 refused it. *Routines written in sysl*: they
+would need sysl for every target, while cmit already compiles C for each EMIT target, and C is what a
+C runtime's users can read. *Checking against the host's FPU*: it would check one target's hardware,
+and not the IR semantics that the softening promises.
+**Why:** the oracle is the semantics the softening is defined by, so agreement over edges and random
+values is the property that matters. A generic core makes the two formats one piece of code to get
+right.
 
 ## D1430. A run is a tree of choice points, replayed from a script and walked depth first
 *2026-12-17 · `interpreter.md` § What a comparison checks · `interp/…/choice.sysl`, `machine.sysl` (`choose`, `run_scripted`) · Decided (Claude, 2026-12-17, D1430)*

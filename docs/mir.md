@@ -92,7 +92,7 @@ target's **legality table**:
 | a vector narrower than a register | **widen**: pad with poison lanes, or, for an operation that could trap (a `trap` mode, a division), with a neutral value — zero, or one for a divisor — so a padding lane never traps |
 | a vector wider than a register | **split** into halves until legal |
 | a vector of an illegal element type | **scalarise** |
-| a float type with no hardware (`f128` on AArch64) | **soften**: a call into EMIT's runtime per operation |
+| a float type with no hardware (`f32` and `f64` on Bitty8 and the 48K) | **soften**: the integer of its bits, and a call into the runtime per operation (below) |
 | an operation with no instruction (`popcnt` on scalar AArch64, `frem`) | **expand** into other operations, or **call** the runtime |
 | an atomic wider than the target's lock-free width | **call** the runtime |
 
@@ -115,6 +115,23 @@ The pass is the member `legal/` (module `sh.sysl.emit.legal`). It covers integer
 float formats the table lists; a vector, and a float format the table does not list, are refused by
 name (`the pass legalises integers, pointers, f32 and f64; f128 is outside it`) until their rows of
 the table exist.
+
+**Softening.** A table may instead list float formats it computes in software (`soft.formats`: 32 and
+64 on Bitty8 and the 48K, 32 alone on Bitty8 under `-mdouble=32`). A step of its own, `soften`, runs
+before the type step and rewrites every function so that a value of such a format is the integer of
+its width, with the same bits: constants keep their bits, loads, stores, `select`, block arguments,
+calls, returns and `bitcast`s move the integer, `fneg` and `fabs` flip and clear its sign bit, and every
+other operation is a call. The arithmetic rows' routines are called as above (`__addsf3`). A
+comparison is one or two integer tests of the answers of the table's comparison routines, each stated
+by what it answers for less, equal, greater and unordered, and the tests are found by search, not
+written per predicate (`ole` on Bitty8 is `__cmpsf2 slt 1`; `ueq` on the 48K is `__lesf2 ne -1 and
+__gesf2 ne 1`). A conversion calls the routine the table names for its two types, the narrowest that
+holds the integer (libgcc's names: `__extendsfdf2`, `__fixunsdfsi`, `__floatdisf`); `ftoi` is softened
+in `poison` mode only. The software keeps no floating-point environment: an operation that observes
+it, or one that rounds under a static mode other than `rne`, is refused by name. The type step then
+holds the integers as it holds any (`f64` is four `i16` limbs on Bitty8), so a soft-float convention
+passes a float exactly as it passes the integer. A table that softens nothing never runs the step
+(**Decided (Claude, 2026-12-17, D1400–D1405)**).
 
 **Floats.** The table lists the float widths the target computes in a register (`floats`: 32 and 64
 on AArch64). A value of a listed format is legal as it is, so every float operation is copied

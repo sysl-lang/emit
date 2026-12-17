@@ -223,7 +223,7 @@ expansion (D1201). A64's output does not change. The tables are `bitty8_table()`
 D1208), `k48_table()` (`k48/table.sysl`, D1209) and `aarch64_table()` (D1210). Bitty8's runtime needs a
 fourth name: `__addsf3` and the other `float` helpers take *a* pushed first, the reverse of the C
 order, so they are `b8rtf`, beside `b8rt16`, `b8rt64` (the in-place helpers) and `c` (D1208). A float
-value is still refused on both machines; holding a float in integer registers is R6's (D1213).
+value is held in integer registers and its operations become calls: the softening step (R6, D1400–D1405).
 
 ### 2.7 Sixteen-bit pointers
 
@@ -294,7 +294,7 @@ with no other change.
 | multiply | `__mul16` (registers), `__mul32` (C convention), `__mul64` (in place) | `MUL`, `MULH`, `MULHU` |
 | divide | `__div16`… `__udiv64` from `libb8rt` | `DIV`…`REMU`; **the divide traps**, so a `poison`-mode division guards its divisor (`mir.md` § Selection) |
 | shifts | one bit per instruction; variable by `__shl16`… | native |
-| floats | `libb8rt`'s soft float | software: D998 |
+| floats | `libb8rt`'s soft float, by `b8rtf` and `b8rt64`; `f32` alone under `double32` | the portable builtins (D1411), by `c` |
 | `i1` | a condition, held in flag units | a condition |
 
 **Decision D998: the runtime is chosen per target, and conventions are data.**
@@ -309,8 +309,10 @@ with no other change.
 - **The 48K gets EMIT's portable builtins.** They are C with compiler-rt's names and the C convention,
   compiled by cmit for any target without a runtime of its own: soft `float` and `double`, and wide
   multiply and divide where a target lacks them. They are checked against the IR interpreter's IEEE
-  arithmetic, which is already exact (D366), at boundary values and on yalibc's float vectors. No
-  third-party soft-float library is vendored; the oracle exists in-house.
+  arithmetic, which is already exact (D366), at boundary values and on seeded random values whose
+  exponents span the format (D1411; yalibc's float vectors check yalibc's formatting, not these
+  routines, so they are not the oracle here). No third-party soft-float library is vendored; the oracle
+  exists in-house.
 - **The C library is yalibc** on both. Bitty8 has its port (`libc/arch/bitty8`). The 48K needs one
   (`errno`, `setjmp`/`longjmp`, the `SYSCALL` stubs), which is a cross-repository item.
 
@@ -562,7 +564,7 @@ members and are tested on A64 and the toy target before either new target uses t
 | R3 | **Done (2026-12-17, D1200–D1216).** **Legal table per family** (D997, *shared*): availability rows, routines with named CCs; A64's table moved to `a64/` (foundation item 7); the 48K's and Bitty8's tables; `i8`/`i16` legal values | foundation item 7 | D997 |
 | R4 | **Done (2026-12-17, D1180–D1185).** **Flags as SSA values** (D992, *shared*): implicit state operands derived from effects, state classes of one register, rematerialisation and the state roles, the verifier's liveness rule in place of adjacency; A64 stays green, its objects byte for byte as before; Bitty8's and the 48K's operands derived and tested; the toy of `backend/tests_state.sysl` runs a carry across a load, a recomputed carry and a saved `z` | foundation item 1 | D992 |
 | R5 | **Done (2026-12-17, D1320–D1333).** **Rung 3 for both**: level-0 inversion over multi-output forms and the level-1 catalogue search (D999, *shared*), on the extraction of foundation item 11; legal coverage for both tables. Each description names its `int_classes` and its immediate `preds` for level 0 to reach it (D1296, D1297). Built: level 0 over several writes and over flag-setting forms (D1320), one rule model for both levels (D1321), tuples (D1322), the catalogue (D1328) and its search (D1329, D1330), checked-in tables `b8/level1.sysl` (32 rules) and `k48/level1.sysl` (20) held to a fresh search, every rule proved by z3 (D1332), coverage of every legal key — Bitty8 47 of 72 derived, 25 authored with reasons; the 48K 35 of 46, 11 authored (D1331). Neither description needed a predicate; both name their classes | R3, R4, foundation items 6 and 11 | D999 |
-| R6 | **Conventions and the runtime** (D998, D1003, *shared* CC primitives): `in_place(k)`, named callee conventions, Bitty8's ABI and its `-mint32`/`-mdouble=32` features, the 48K's ABI; EMIT's portable builtins (soft float first), checked against the IR interpreter | step 7 | D998, D1003 |
+| R6 | **Done (2026-12-17, D1400–D1411).** **Conventions and the runtime** (D998, D1003, *shared* CC primitives): `in_place(k)`, named callee conventions, Bitty8's ABI and its `-mint32`/`-mdouble=32` features, the 48K's ABI; EMIT's portable builtins (soft float first), checked against the IR interpreter. Built: the softening step in `legalise()` — a float of a soft format is its bits in integer limbs, arithmetic and conversions become routine calls, comparisons a routine plus a test chosen by searching the routines' answers (D1400–D1405); calls lowered once over the description from their value signature, through each named convention, to MIR with fixed registers, outgoing stack stores and hidden-result slots (D1406–D1409); features as groups, Bitty8's `int16`/`int32` and `double64`/`double32` as `abi` parameters of one description, all four combinations checked from C (D1410); the `builtins` member — soft `float`/`double` and 64-bit division in C, compiled by cmit and checked against the interpreter, every routine exact (D1411) | step 7 | D998, D1003 |
 | R7 | **Done (2026-12-17, D1350–D1363).** **The frame generalised** (D996, *shared*): optional link register and frame pointer, frame roles, reach tiers, the pre-allocation frame bound; the 48K's frame from `MOVEM`/`LINK`; A64's `stp` pairing moved to the roles | foundation item 16 | D996 |
 | R8 | **Done (2026-12-17, D1130–D1139).** **Objects and the linker** (D1004): the relocation tables above, flat-image output and archives in `emit-ld`, readers and writers for `.b8o`/`.b8a`/`.k48o`/`.k48a`, the byte-identical-image test | — (parallel to R5–R7) | D1004 |
 | R9 | **The 48K runs, rungs 4–7**: allocation (unchanged allocator), the switch lowering with the `CASE` role (D1002, *shared*), code models (D1001), `k48run/` with `k48emu`, the conformance suite on three paths | R5–R8; a yalibc port for the 48K (cross-repository, reported to its owner) | D1001, D1002, D1005 |

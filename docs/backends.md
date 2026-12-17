@@ -458,6 +458,32 @@ convention is 20 rules (`a64/abi.sysl`), Bitty8's four (`b8/abi.sysl`) and the 4
 `sext`/`zext`, `indirect` is `by_copy`; `shadow`, `eightbytes` and `classify_override` are not built
 (D1279).
 
+### Calls through a named convention
+
+A call on a target whose selection does not lower calls itself (Bitty8, the 48K) is lowered once, over
+the description (`backend/call_lower.sysl`, **Decided (Claude, 2026-12-17, D1406–D1409)**). The callee's
+convention is found by name, and the boundary of the call's **value** signature (`(f32, f32) -> f32`, not
+the limbs legalisation made of it) says where each limb goes: an argument in a register is a fixed use
+of the call instruction and a result a fixed def, the convention's destroyed registers its clobbers, with
+no copies around it; a stack argument is stored into the outgoing area at the stack pointer by the
+frame-access role storing that many bytes; a result written over an argument (`in_place`) is loaded
+back from that argument's slot; a result through a hidden address gets a frame slot of the caller's,
+whose address is passed as the boundary says. Bitty8's `__addsf3` by `b8rtf`:
+
+```
+out 8
+ADD SP, #0xFFF8
+ST [SP+4], %a
+ST [SP+6], %a.1
+ST [SP+0], %b
+ST [SP+2], %b.1
+CALL __addsf3  ; in -; out %r=D %r.1=X; destroys A B D X
+ADD SP, #0x0008
+```
+
+An offset the store does not reach, a `byval` copy, and a convention the description does not have are
+refused by name at the call.
+
 ## Roles and the closed set of hooks
 
 Generic passes ask for instructions by **role**, and the description answers with a form and an
@@ -544,6 +570,14 @@ Per-function features, which are attributes on a function as in clang's `target(
 non-`abi` features, and a mismatch is refused when the function is verified, not at link time. The
 target id parses a feature name once, in the driver, into the enum.
 
+An ABI choice that is one of several alternatives is a **group** (`backend/features.sysl`, **Decided
+(Claude, 2026-12-17, D1410)**): each `FeatureDesc` names its group and whether it is its default, and
+`select_features` keeps exactly one of each, refusing an unknown name and two of one group by name.
+The target's description functions take the selection as a parameter: Bitty8's `int` group (`int16`,
+`int32` for `-mint32`) and `double` group (`double64`, `double32` for `-mdouble=32`) give a `B8Abi`
+that `bitty8_table(abi)` reads, softening `f32` alone under `double32`; the conventions need no
+parameter, since they place values by size.
+
 ## Scheduling and cost
 
 Scheduling data is **optional and absent until measured** (D160, consistent with D35). Without it:
@@ -596,6 +630,24 @@ The exhaustive tier of the selection check covers all of Bitty8's native arithme
 selection rule is proved correct by enumeration, without a solver. The register-unit model also covers
 x86's partial registers and RISC-V's compressed register subset (`c.*` forms over `x8–x15` are a
 class), so the odd cases of the large targets need no special treatment either.
+
+### Floats in software, and the runtime that answers them
+
+A target with no float registers names its float formats in the table's `soft` field
+(**Decided (Claude, 2026-12-17, D1400–D1405)**). `legalise()` then runs a **softening** step first: a
+value of a soft format becomes its bits in an integer of the same width (then limbs, like any wide
+integer), and each operation on it becomes a call through the routine row's named convention. Sign
+operations (`fneg`, `fabs`, `fcopysign`) and `bitcast` are integer bit operations. A comparison is a
+routine call plus an integer test, chosen by searching the comparison routines' documented answers for
+one that gives the predicate (D1402). A conversion is the routine for the pair of types, and a
+`ftoi` is softened only in `poison` mode (D1403). An operation that observes or sets the environment,
+or rounds other than to nearest, is refused by name (D1404). The step is checked by the legaliser's
+differential checker over each format's edges (D1405).
+
+Where the runtime comes from is the target's choice (D998). Bitty8 names `libb8rt`'s helpers. Every
+other target names the **portable builtins**, the workspace member `builtins`: C with compiler-rt's
+names and the C convention, compiled by cmit, and checked by running each routine in the IR interpreter
+against the interpreter's exact operation (**Decided (Claude, 2026-12-17, D1411)**).
 
 ## The bring-up ladder
 
