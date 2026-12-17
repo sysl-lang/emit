@@ -254,11 +254,12 @@ has no selector code of its own. Bitty8's `impl Stages` is five one-line members
   what no instruction says. `verify_target` checks each one's shape;
 - **the legal table and the conventions**, for calls and parameters.
 
-It selects each operation by the cheapest rule whose pattern matches. A single-use operand in the same
-block is folded into the pattern, and a commutative operation is also tried with its operands swapped.
+It selects each operation by the cheapest rule whose pattern matches. A pure operation whose one use is in
+its own block waits for that use, so a pattern covering it folds it there (D1523); otherwise the use
+selects it on demand. A commutative operation is also tried with its operands swapped.
 The selector writes the rest itself:
 - a compare used by one branch is the branch, and any other branch tests its value against zero;
-- a `select` is a diamond whose join block takes the chosen value;
+- a `select` that no rule's pattern covers is a diamond whose join block takes the chosen value;
 - an edge that carries values goes through a block of its own (D1520);
 - a constant offset from a pointer or a frame object is folded into the memory form's displacement;
 - an `i1` is extended (D1519);

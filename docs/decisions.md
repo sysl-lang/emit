@@ -12523,6 +12523,26 @@ at the wrong line, and the check would refuse it.
 **Why:** a description-driven target owes the debugger the same places as a hand-written one, and
 sharing the rule means one implementation for every such target.
 
+## D1523. A pure operation waits for its one use, so a rule's pattern can cover it
+*2026-12-17 · `backend/select_desc.sysl`*
+
+**Question:** the walk selected each operation in block order. An operand's operation was therefore
+already selected by the time its user's rule looked at it, and a pattern covering more than one operation
+could never match. That includes Bitty8's derived sign spread `select(trunc(shr(x, 7)), -1, 0)`, which
+is one `EXT`. When should an operand's operation be selected?
+**Decision:** a pure operation is set aside when its one use is an operand in its own block. Pure here
+means arithmetic, negation, bitwise, `not`, a shift, a truncation or an extension. Its user's rule folds
+it where a pattern covers it, and fuses its place there (D1522). Otherwise the user selects it on demand,
+at the point of use. A `select` is matched against the rules before it is made a diamond.
+**Alternatives:**
+- *Selecting bottom-up over the whole block*, as a DAG selector does: it reorders more and gains nothing
+  here.
+- *Leaving patterns to one operation each*: derivation already finds wider patterns, and dropping them
+  wastes that work.
+
+**Why:** this is the same discipline as A64's pending operations (D1479). A pattern derivation finds is
+only worth its proof if the selector can use it.
+
 ## D1540. The global a pointer parameter is sampled with is one whose address escapes
 *2026-12-17 · `opt/…/validate.sysl` (`writable_global`, `sample_args`) · supersedes D1381's choice of global*
 
