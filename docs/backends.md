@@ -239,6 +239,49 @@ floating-point arithmetic.
 | simulator of encoded bytes | decoder + semantics | none |
 | size of an instruction | encoding | none |
 | level-0 selection rules | semantics, operand kinds, `preds`, `int_classes`, `cost` | derived (D1296–D1299): `backend/derive.sysl` turns every form that writes one integer register from a pure expression into a rule the back session's extraction prices and selection emits; the hand rules (`a64/rules.sysl`) stay as the fallback of every operation no picked rule covers. An immediate is an `ImmRange` or a named predicate the description lists in `preds` with its test and samples (D1297); a form's `cost` (default 1) is what extraction weighs it by (D1298) |
+| a target's level and its selector | operands, effects, semantics, roles | derived for a description-driven target (D1510–D1517): Bitty8's level and selection are the shared `backend/select_level.sysl` and `backend/select_desc.sysl`; A64 keeps `level.sysl` and its hand fallback |
+
+### The description-driven selector
+
+A target written as data selects through **one shared selector** (`backend/select_desc.sysl`, D1510), and
+has no selector code of its own. Bitty8's `impl Stages` is five one-line members. The selector reads:
+
+- **the rules**: those derived at level 0, the target's level-1 table, then its **authored rules**;
+- **the memory and constant forms**, found in the semantics (D1515). A memory form is one load or store
+  through a register, a register plus an offset, an absolute address, a frame object or the incoming
+  area. A constant form writes one register from an immediate and reads nothing;
+- **the selection roles** (D1512): `arg`, `ret`, `call`, `address`, `parts` and `join`, the forms for
+  what no instruction says. `verify_target` checks each one's shape;
+- **the legal table and the conventions**, for calls and parameters.
+
+It selects each operation by the cheapest rule whose pattern matches. A pure operation whose one use is in
+its own block waits for that use, so a pattern covering it folds it there (D1523); otherwise the use
+selects it on demand. A commutative operation is also tried with its operands swapped.
+The selector writes the rest itself:
+- a compare used by one branch is the branch, and any other branch tests its value against zero;
+- a `select` that no rule's pattern covers is a diamond whose join block takes the chosen value;
+- an edge that carries values goes through a block of its own (D1520);
+- a constant offset from a pointer or a frame object is folded into the memory form's displacement;
+- an `i1` is extended (D1519);
+- a call is lowered by `call_lower` and written as the call role, its arguments widened to what carries
+  them and its results narrowed by the part role (D1521).
+
+Each instruction holds the source place of the operation it was selected for. An operation folded into
+another's instruction fuses its place there, and one that selects nothing is declared deleted, so the
+survival check holds after selection (D1522, as A64's does by D1479).
+
+The level is read from the description in the same way (`desc_check`, D1513): each operand's class, each
+immediate's range, the registers a placed operand names, and the arguments at the head of the entry. A
+value's class is the narrowest that holds its width (D1514).
+
+**Authored rules** (D1511) are the keys derivation leaves open (D1331), written as level-1 lines
+(`entry := Form srcs ; … => out`) and read by `authored_rules`. Each one goes through the same rule
+check as a derived rule (exhaustive at 8 bits, at the boundaries above) and is proved by z3 (D1332).
+Bitty8's 19 are in `b8/authored.sysl`. `key_sources` reports what covers each legal key: derived, level
+1, authored, shared, or none. Bitty8 has none.
+
+Rung 3 is completed by running the selected MIR (`backend/select_run.sysl`, D1518): each function becomes
+the rule check's code and runs, at every input, as the forms' semantics against the IR interpreter.
 
 Today a single op such as `madd` is stated five times, in `ops.sysl` (the variant, its name, its typing
 rule, its operand count) and in `run.sysl` (its step). After migration it is stated once.
@@ -536,6 +579,7 @@ which no target overrides.
 | calls out, moves the stack pointer | `roles.calls_out`, `roles.moves_sp` | described, listed once |
 | save set, restore set, restore set that returns (D996) | `set_role(form, operands, max)` | names operands, each physical registers, register values, a list or a mask; `max` at least 1, and equal to the count of single registers where there is no list or mask |
 | jump table (D1002) | `JumpTableRole(form, index, bound, entry_bytes, base, inline)`, `base` one of `TbAbsolute`, `TbTable`, `TbJump` | entries of 1, 2, 4 or 8 bytes; no result; the index is a register it reads; the bound, if named, an immediate |
+| argument, return, call, address, parts, join (D1512) | `roles.arg`, `roles.ret`, `roles.call`, `roles.address`, `roles.parts`, `roles.join`: the forms the description-driven selector writes where no instruction says the thing | an argument has one result, placed in a physical-register operand, and no operand; a return writes nothing, places its values in a register list and is one of `returns`; a call places its arguments and results in register lists, has a symbol operand and is one of `calls`; an address has one result, no operand and a symbol operand; a part has one result that is an extract of its one operand, from a bit no earlier part reads; a join has one result that is its first operand above its second |
 | state save and restore (D1183) | `TargetDesc.state_roles` | as before, and a save names its class (D1226) |
 | set moves (D1350) | `.at(offset, move)`, `.moving(move)`, `.on_sp(operands)`, `.returning(k)`: `SmAt`, `SmPre`, `SmPost`, `SmPush`, `SmPop` | an offset operand for `SmAt`/`SmPre`/`SmPost`; every register operand a list member or a named stack pointer |
 | return, stack-pointer moves, link, unlink, frame pointer set, stack pointer from it, probe, address addition (D1351) | `roles.returns`; `frame_role(form, imm)` with `.subtracting()`, `.wrapping()`, `.on_sp`, `.on_fp`, `.on_addr` | the immediate is one; every register operand named as the stack pointer, the frame pointer or the address |

@@ -12299,6 +12299,250 @@ the signed 32 bits of `.k48o`.
 **Alternatives:** *any i64*: an addend the writer then refuses.
 **Why:** an addend the object cannot carry is refused when the twin is made, not when it is written.
 
+## D1510. A description-driven target selects through a shared selector, with no hand code of its own
+*2026-12-17 · `backend/select_desc.sysl`, `b8/level.sysl`*
+
+**Question:** `retro-targets.md` § 1 says the retro targets are built as description data, not written
+by hand as A64's member was. A64's fallback selector is hand code. How is a description-driven target's
+fallback expressed?
+**Decision:** a shared selector in `backend/` covers what derivation cannot. That is control flow, block
+arguments, `select`, constants, globals and symbol addresses, frame addresses, loads and stores, calls
+and returns, the incoming parameters, and the widths at each boundary. It reads only the target's data:
+- the rules (derived, level 1, authored);
+- the memory and constant forms read from the semantics (D1515);
+- the selection roles (D1512);
+- the legal table and the conventions.
+
+The keys derivation leaves open go in a per-target list of authored rules (D1511). Bitty8 has **no
+selector code of its own**: its `impl Stages` is five one-line members. Hand-written per-target
+selector code stays the last resort, and none was needed.
+**Alternatives:**
+- *A hand selector per target, as A64's*: it repeats control flow and calls in every target, and it is
+  code the rule check cannot see.
+- *Everything as rules, control flow included*: a block argument, a call's lowering and a branch's
+  successors are not patterns over values, and writing them as patterns only moves the hand code into
+  a rule language.
+- *A generic DAG matcher*: the derived rules already match trees, and the shared selector's
+  single-use folding covers the DAG cases Bitty8 meets.
+
+**Why:** a new target written as data should cost only data. Everything Bitty8 computes is either a
+checked rule or a role whose shape is checked (D1512), so the selector's own code is the only
+unchecked part, and it is shared. LLVM's SelectionDAG fallback is per-target C++ (`*ISelDAGToDAG.cpp`
+and `*ISelLowering.cpp`), which is exactly what this avoids. A64 is not moved onto the shared selector
+here, and its output is unchanged (69 objects compared with `diff -r`).
+
+## D1511. Authored rules: level-1 lines, marked authored, checked like derived ones
+*2026-12-17 · `backend/compose.sysl`, `b8/authored.sysl`*
+
+**Question:** how are the keys that D1331 left authored written, and how are they checked?
+**Decision:** in the same line format as the level-1 table (`entry := Form srcs ; … => out`), read by
+`authored_rules`, which marks each rule `authored` and names it `authored <entry>`. Every authored rule
+goes through the rule check (`check_cases`): exhaustive at 8 bits, at the boundaries above. Each is also
+proved by z3, as the level-1 rules are (D1332). Bitty8 authors 19 rules:
+- four signed 8-bit compares (bias by `0x80`, then the unsigned compare);
+- `ext.s` to 16 bits (`SHL`, then `SBC A, A` copies the sign);
+- `and`, `or`, `xor` on 16 bits, one half at a time;
+- `shr.s.mod` of 16 bits by 8;
+- ten 16-bit compares as values.
+
+The other 6 of the 25 keys D1331 left open are the shared selector's: two `select`s, two loads and two
+stores.
+**Alternatives:**
+- *A separate authored-rule language*: a second format for the same thing.
+- *Searching harder for these keys*: the search space for multi-step 16-bit sequences on an 8-bit
+  machine is large, and a person writes them in minutes.
+
+**Why:** one format and one check mean an authored rule cannot be trusted less than a derived one.
+
+## D1512. Selection roles: argument, return, call, address, parts, join
+*2026-12-17 · `backend/roles.sysl`, `backend/select_roles.sysl`, `b8/describe.sysl`*
+
+**Question:** the shared selector writes things no instruction says: a value arriving in a physical
+register, a return of values in registers, a call with its register uses and results, a symbol's
+address, a half of a register pair and a pair joined from halves. How does it name the forms?
+**Decision:** six roles on `Roles`:
+
+| role | form |
+|---|---|
+| `arg` | one result placed in a physical-register operand |
+| `ret` | a list of values placed in a list of registers; one of `returns` |
+| `call` | arguments and results placed in register lists, with a symbol operand; one of `calls` |
+| `address` | one result, no operand, a symbol operand |
+| `parts` | one result and one operand; the result is an extract of the operand, from a distinct bit |
+| `join` | one result and two operands; the result is the first above the second |
+
+`check_select_roles`, run by `verify_target`, refuses each wrong shape by name. Bitty8's are pseudo forms
+with semantics (`ARG`, `RET`, `CALL`, `LD p, #sym+off`, `HI`/`LO`, `PAIR`). A part or join role form is
+left out of derivation: the selector writes it, and a rule that used it would be one more way to say a
+register copy.
+**Alternatives:** *passing the forms to the selector as arguments*: then the description would not say
+them and the check could not see them.
+**Why:** a role is data the description carries and the target check holds, as for copies and spills
+(D158).
+
+## D1513. A description-driven target's level is read from its description
+*2026-12-17 · `backend/select_level.sysl`, `b8/level.sysl`*
+
+**Question:** what does `impl Level` contain for a target written as data?
+**Decision:** nothing of its own. Each fact is read from the description:
+- effects: a call or model form is all effects, a load reads, a store writes, a terminator is control;
+- targets: labels, plus the fall-through of a conditional branch;
+- the class of each operand and result;
+- immediates, checked against their operands' ranges;
+- the registers a placed operand names;
+- arguments at the head of the entry.
+
+The verifier's messages are `desc_check`'s. `B8L` is 20 lines of forwarding.
+**Alternatives:** *a hand level per target*: A64's is 300 lines, and every line of it repeats a fact the
+description already states.
+**Why:** this is the same argument as D1510, one layer down.
+
+## D1514. A value's class is the narrowest that holds its width; a shared register is enough
+*2026-12-17 · `backend/select_level.sysl`*
+
+**Question:** which class does the selector give a value, and when does the verifier accept a value of
+one class in an operand of another?
+**Decision:** a value of `w` bits gets the narrowest class at least `w` wide, and among those the one
+with the most registers (Bitty8: `r8`, `r16`). The verifier accepts an operand whose class has the same
+width as the form's and shares a register with it. The narrower register set is the allocator's
+constraint to meet, not an error.
+**Alternatives:** *exact class equality*: every `ADD A, B` would need a copy into `a` and one into `b`
+before allocation, and those copies are the allocator's to place.
+**Why:** classes before allocation say what a value is. Which register it lands in is the allocator's
+decision (`docs/mir.md`).
+
+## D1515. Memory and constant forms are found in the semantics
+*2026-12-17 · `backend/select_mem.sysl`*
+
+**Question:** how does the shared selector find the forms that load, store and make constants?
+**Decision:** by reading each form's semantics. A memory form is one load or one store of a width, with
+an address that is one of: a register, a register plus an immediate, an absolute address, a frame
+object plus an offset, or the incoming area plus an offset. A constant form writes one register from an
+immediate or a literal and reads nothing. The cheapest that fits is chosen. Bitty8 has 21 memory forms
+and 3 constant forms.
+**Alternatives:** *roles for each*: Bitty8 alone would need twenty-one entries, each restating what its
+semantics already says.
+**Why:** the semantics are the description's truth (D930), and a fact derived from them cannot disagree
+with them.
+
+## D1516. A description-driven target reads no picks
+*2026-12-17 · `b8/level.sysl`*
+
+**Question:** `select_all` receives the back session's picks (D1180). Does the shared selector use them?
+**Decision:** no. It chooses by the cheapest matching rule, and `machine_rules` stays `None` for Bitty8.
+**Alternatives:** *reading picks*: the picks name A64's rules by index, so a target would need the back
+session to run on its own rule set first.
+**Why:** this keeps the item bounded. Extraction over the target's own rules can be added when the e-graph
+knows them.
+
+## D1517. One MIR printer for every description-driven target
+*2026-12-17 · `backend/select_print.sysl`, `b8/describe.sysl`*
+
+**Question:** how is a description-driven target's MIR printed?
+**Decision:** `desc_func_text` prints from the forms' templates, with values by their IR names, classes
+by the description's names, and a conditional branch's fall-through as `, else ^b`. A part form's
+template names its half (`HI`, `LO`), so the printed text says which byte is taken.
+**Alternatives:** *a printer per target*: hand code again (D1510).
+**Why:** a template is the description's text for the form.
+
+## D1518. Rung 3 runs the selected MIR as rule code; frame memory sits below the address width
+*2026-12-17 · `backend/select_run.sysl`, `backend/verify_rules.sysl`*
+
+**Question:** how is selected MIR run against the IR interpreter, and where does the check put frame
+objects on a 16-bit target?
+**Decision:** `mir_rule_code` turns a selected function into the rule check's code:
+- arguments and incoming loads become the code's inputs;
+- the return role becomes its exit;
+- a not-taken successor becomes a jump.
+
+`check_selected` then runs every function through `run_code` at every input (exhaustively at 8 bits, at
+the boundaries above) and compares with the IR interpreter. The check's frame memory used to start at
+`0x10000`, above every 16-bit value. That address does not survive a 16-bit register, so a 16-bit
+target faulted at 0. It now starts at `rule_mem_base(addr_bits)`: `0x10000` above 16 bits (A64 is
+unchanged), and the top half of the address space at 16 bits or fewer (`0x8000`).
+**Alternatives:**
+- *Running MIR in the interpreter itself*: it would need a second machine model beside the forms'
+  semantics, which are already the machine.
+- *One memory base for all targets, below 16 bits*: on a 64-bit target a small input could then name
+  frame memory.
+
+**Why:** rung 3 needs no new interpreter, and the check now runs at the width the target addresses.
+
+## D1519. An `i1` is extended by the shared selector
+*2026-12-17 · `backend/select_desc.sysl`*
+
+**Question:** `ext.u`/`ext.s` of an `i1` has no derived rule (no form reads one bit). Who selects it?
+**Decision:** the shared selector. An `i1` is held as 0 or 1 (D1325), so zero-extension widens the
+register, and sign-extension widens it and then negates it with the target's negation rule.
+**Alternatives:** *an authored rule per width*: the same two steps written once per target.
+**Why:** it follows from the representation of an `i1`, which every target shares.
+
+## D1520. A conditional edge carrying values goes through a block of its own
+*2026-12-17 · `backend/select_desc.sysl`*
+
+**Question:** a branch form's taken target carries no arguments on Bitty8. How does `br.if %c, ^a(%x),
+^b` select?
+**Decision:** an edge that carries values is sent to a new block holding only a jump with those values.
+The branch targets that block.
+**Alternatives:** *copies before the branch*: they would run on both paths and need the allocator to
+undo them.
+**Why:** this is the usual critical-edge split, and the jump role says the jump.
+
+## D1521. A call's argument is widened to what carries it, its result narrowed by the part role
+*2026-12-17 · `backend/select_desc.sysl`*
+
+**Question:** what width does a call argument travel at, and how is a narrower result taken back?
+**Decision:** a register argument is widened to the limb. A stack argument is widened to its slot's
+bytes, up to a limb, so an `i8` is stored with an 8-bit store. A result arrives in a limb and is cut back
+with the part role from bit 0, or a truncating rule where none fits. A declaration is left out of the
+selected functions, as A64's selection does.
+**Alternatives:** *always widening to the limb*: the stack slot's store would then need a 16-bit form,
+where the convention placed one byte.
+**Why:** the convention's placement says the width, so the selector reads it from the convention.
+
+## D1522. The shared selector keeps every place as A64's selection does
+*2026-12-17 · `backend/select_desc.sysl`*
+
+**Question:** the survival check (D1475) runs after selection. How does the shared selector keep each
+operation's source place?
+**Decision:** the same way as A64's (D1479). Each instruction gets the location of the IR operation it
+was selected for. An operand selected on demand gets its own location, and the location in use is put
+back afterwards. An operation folded into another's instruction fuses its place into that instruction's
+location:
+- a compare folded into its branch;
+- an address or constant offset folded into a memory form;
+- an operand a rule's pattern covers.
+
+These are declared deleted:
+- an operation that selected no instruction holding its place (a `freeze`, a pointer cast, an `assume`,
+  a `select` with a poison side);
+- every operation of a block the walk never reached.
+
+**Alternatives:** *the place of the operation at the head of each block*: the debugger would then stop
+at the wrong line, and the check would refuse it.
+**Why:** a description-driven target owes the debugger the same places as a hand-written one, and
+sharing the rule means one implementation for every such target.
+
+## D1523. A pure operation waits for its one use, so a rule's pattern can cover it
+*2026-12-17 · `backend/select_desc.sysl`*
+
+**Question:** the walk selected each operation in block order. An operand's operation was therefore
+already selected by the time its user's rule looked at it, and a pattern covering more than one operation
+could never match. That includes Bitty8's derived sign spread `select(trunc(shr(x, 7)), -1, 0)`, which
+is one `EXT`. When should an operand's operation be selected?
+**Decision:** a pure operation is set aside when its one use is an operand in its own block. Pure here
+means arithmetic, negation, bitwise, `not`, a shift, a truncation or an extension. Its user's rule folds
+it where a pattern covers it, and fuses its place there (D1522). Otherwise the user selects it on demand,
+at the point of use. A `select` is matched against the rules before it is made a diamond.
+**Alternatives:**
+- *Selecting bottom-up over the whole block*, as a DAG selector does: it reorders more and gains nothing
+  here.
+- *Leaving patterns to one operation each*: derivation already finds wider patterns, and dropping them
+  wastes that work.
+
+**Why:** this is the same discipline as A64's pending operations (D1479). A pattern derivation finds is
+only worth its proof if the selector can use it.
+
 ## D1540. The global a pointer parameter is sampled with is one whose address escapes
 *2026-12-17 · `opt/…/validate.sysl` (`writable_global`, `sample_args`) · supersedes D1381's choice of global*
 
