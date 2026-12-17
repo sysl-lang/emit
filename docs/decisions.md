@@ -8567,3 +8567,271 @@ frame pointer, the frame roles, the jump-table role and the state roles. The sha
 and 12) price an encoding's size by its operands and run the catalogue search of D999.
 **Why:** each of these is cheap while the step is being built and costly to retrofit after A64 is
 the only user of the shape.
+
+## D1050. A pattern is 1 to 8 whole bytes; encodings of different lengths overlap on the bits read first
+*2026-12-16 · `backends.md` § Encoding · refines D171*
+
+**Question:** every pattern was 32 bits (A64's). The 48K's 16-bit forms are 16. Bitty8's run from one
+byte to three. What length may a pattern have, and when do two of different lengths collide?
+**Decision:** a pattern is any whole number of bytes from 1 to 8 (`bits_error`: "pattern '…' has N
+bits, not a whole number of bytes from 1 to 8"), encoded into a `u64` and written little-endian
+(`Encoded.le_bytes`). Two encodings of different forms overlap when they have the same length and some
+word matches both ("both match"), or when they have different lengths and the shorter one's pattern
+matches the low bits of the longer one ("both begin"). The low bits are what a little-endian decoder
+reads first. The 32-bit helpers stay as wrappers.
+**Alternatives:** *a sequence of units per encoding*, as this page first said for x86: right for x86's
+prefixes, and no target here needs it. A 48K or Bitty8 instruction is one pattern. *A fixed 32 bits
+with a length field*: this only moves the problem.
+**Why:** this is the smallest change that describes both new machines and keeps A64's patterns as
+they are. Units can be added later as a sequence of these patterns.
+
+## D1051. Guards are four kinds; the encoder writes the shortest encoding that holds, the first among equals
+*2026-12-16 · `backends.md` § Encoding · decides the guard shape D1000 left open*
+
+**Question:** D1000 gives a form several encodings, each guarded. What can a guard say, and which
+encoding is written when several hold?
+**Decision:** a guard is one of four kinds:
+- `same(a, b)`: two operands are equal;
+- `equals(x, v)`: an operand has one value;
+- `differs(x, v)`: an operand does not have one value;
+- `within(x, lo, hi, scale)`: an operand lies in a narrower range.
+
+An encoding holds of an instance when all its guards hold. `encode_form` writes the shortest
+encoding that holds, and the first in the description among those of one length. `encode_with(k)`
+writes encoding k or refuses ("encoding k of 'F' does not hold of these operands"). An assembler's
+`.W` uses it. The description lists a form's long encoding first and its short ones in the target's
+own preference order. The 48K's order is `isa79`'s `compress`, which is why every row of the k48
+table agrees with `k48as`.
+
+`verify_target` checks the guards:
+- a guard names an operand of its form;
+- a guard does not compare an operand with itself, or a register with an immediate;
+- a range guard is on a number, appears once per operand, and lies inside the operand's own range;
+- a fixed value is one the operand can hold;
+- a form whose every encoding is guarded is refused, because an instance none of them hold of would
+  have no encoding.
+
+**Alternatives:**
+- *Arbitrary predicates over the operands*: the decoder and the allocator's hints could not read
+  them as data.
+- *Class subsets as a fifth kind*: no 48K form needs one yet, since `differs` covers "not r0".
+- *The longest encoding first*: a compressing assembler writes the shortest, and the table has to
+  match it.
+
+**Why:** four kinds cover every 16-bit form of the 48K and are simple enough to invert. The decoder
+fills in an operand that a guard fixes, and a later allocator reads `same` as a hint to make the two
+operands equal.
+
+## D1052. A field holds a part of an operand: bits from `lo` of `(v − bias) / scale`, complemented or not
+*2026-12-16 · `backends.md` § Encoding · spec change: replaces the transform list `reg`, `imm`, `scaled(k)`, `pcrel(k)`, `split(hi, lo)`, `neg`*
+
+**Question:** the 48K splits immediates across fields (a 16-bit form's `j:iiii`), scales them (a
+halfword offset), stores some complemented (DBNZ's short form keeps `~(off / 2)`) and stores some
+offset by one (a bit field's `width − 1`). The page listed one transform for each of these. Which shape
+should the description use?
+**Decision:** one shape, `bind_part(letter, name, lo, scale, invert, bias)`. The field holds the
+bits from `lo` up of `(v − bias) / scale`, complemented when `invert` is set. A plain `bind` is the
+part from bit 0 with scale 1. The parts of one operand must:
+- hold its bits from 0 up, each bit once ("the fields of 'x' do not hold its bits from 0 up, each once");
+- share one scale, complement and bias ("… offset, divide or complement it differently");
+- use a power-of-two scale;
+- take no bits past 63.
+
+The field width the parts give is checked against the operand's range, or against the guard's range
+where an encoding narrows it. `read_operands` inverts every step when decoding.
+**Alternatives:** *the transform list*: six special cases where one shape does, and `split` alone
+could not say "split and complemented". *A function per field*: not data, so the decoder could not
+invert it.
+**Why:** each transform the page listed is a setting of these four numbers. ADR's `immhi:immlo` is
+two parts, a page offset is a scale, and `neg` is a complement. The one shape gives an encoder and a
+decoder that both follow from the data.
+
+## D1053. The decoder is a linear reference now; the decision tree comes later with it as its oracle
+*2026-12-16 · `backends.md` § Encoding · decides step 6's decoder shape (D1009)*
+
+**Question:** this page plans a decision tree like `FixedLenDecoderEmitter`. Is it built now?
+**Decision:** `decode_form(t, bits, width)` scans every form's encodings of that length for the
+first whose fixed bits match, then reads the operands back. It is the reference decoder. The tree
+will be derived from the same masks once a simulator or disassembler needs speed, and it will be
+tested against the reference on every row of every target's table.
+
+Overlap is checked only between different forms. A form's own encodings may share words, because the
+48K's `ADD rd, rd, rt` and `ADD rd, rs, r0` short forms are one form. A register field whose class
+excludes the other encoding's fixed value in those bits does not overlap. The 48K's `nz` class has no
+r0, so a field over it never collides with a pattern that fixes 0 there.
+
+**Alternatives:** *build the tree now*: it would be built without a user, and the 2313-row table
+already runs the linear decoder in 0.3 s.
+**Why:** the brief said to build the decoder only if it was cheap. The linear one was cheap. It
+gives the tree something to be checked against, and class-aware overlap is what lets the 48K's
+r0-means-pc forms share opcodes with their register twins.
+
+## D1054. A target states its address width
+*2026-12-16 · `backends.md` § The target description · refines D1006*
+
+**Question:** `frame`, `sym` and a load's address were 64 bits in the semantics checks. The 48K's
+addresses are 32 bits and Bitty8's are 16.
+**Decision:** `TargetDesc.addr_bits`, 1 to 64, default 64 ("an address has N bits; a target's has 1
+to 64"). `verify_sem` checks that every address a semantics forms or reads has that width: a load's
+or store's address, `frame`, `sym`, `pc`, `next` and `jump`.
+**Alternatives:** *take it from the data layout*: the layout is cmit's (D129), and the description
+does not hold one yet. When the layout arrives, it reads this field.
+**Why:** D1006 says nothing below the IR may assume 64-bit pointers. This field is where the semantics
+checks learn the width.
+
+## D1055. A bank may name a zero register, and it must be reserved
+*2026-12-16 · `backends.md` § Register file*
+
+**Decision:** `BankDesc.zero` (`with_zero(r)`) names a register that reads as 0 and ignores writes:
+the 48K's r0, which A64's `xzr` will also use when its bank moves to the description. The check
+refuses a zero register that is not reserved ("bank 'gpr': zero register 0 is not reserved").
+**Alternatives:** *a class property*: zero-ness belongs to the register, whatever class names it.
+**Why:** the allocator must never hand out the zero register, and saying so in the bank lets the
+verifier prove it.
+
+## D1056. `pc`, `next` and `jump` are in the vocabulary; an instruction with no address faults on them
+*2026-12-16 · `backends.md` § The semantic vocabulary · spec change: `pc` was listed but not built*
+
+**Question:** the 48K reads its own address (ADDPC, pc-based loads), links the next one (JAL, JALR)
+and jumps to a computed address (JALR). MIR before layout has no addresses.
+**Decision:** three steps:
+- `pc(w)` is the instruction's own address;
+- `next(w)` is the address after it, which depends on the encoding's length, so a 16-bit `JAL` links
+  `addr + 2`;
+- `jump(addr)` ends the instruction at an address, as `SeJump(addr)`.
+
+The host answers `sem_pc` and `sem_next` with `Option[u64]`. `None` makes the step fault with "the
+instruction has no address". A64's MIR runner answers `None` and refuses `SeJump` by name.
+**Alternatives:** *pc as a state*: it is not machine state the semantics may set. *Leave pc-relative
+forms to the model*: ADDPC and the pc-based loads would lose their semantics.
+**Why:** this is exactly what the interpreter can know at each level. After layout, the simulator
+answers with addresses.
+
+## D1057. A state's units are listed from bit 0; effects and semantics agree unit by unit
+*2026-12-16 · `backends.md` § The semantic vocabulary · implements D991; spec change to its examples' order*
+
+**Decision:** `state_desc(name, bits, units)`, where unit i is bit i, so the 48K's `nzcv` is
+`[c, v, z, n]` and A64's is `[v, c, z, n]`. Semantics and effects name `nzcv` whole or `nzcv.z`. A read
+of a unit is one bit, and a write of a unit changes only that bit. `verify_sem` compares effects
+with semantics atom by atom, where a whole-state name covers every unit. Its messages name the state as
+written ("semantics reads state 'fl', which its effects do not say"). A state's declaration is
+checked: it has a name with no `.`, 1 to 128 bits, units only if it has as many as bits, and no unit
+named twice or left unnamed. An effect naming an undeclared state or unit is refused.
+**Alternatives:** *list the units as D991's examples did (`n z c v`)*: that reads well but leaves
+the bit positions to a second table.
+**Why:** listing from bit 0 makes the order the layout, so a whole-state read and a unit read agree
+with no extra data.
+
+## D1058. A target may add its own immediate formats; `HEX` is shared
+*2026-12-16 · `backends.md` § Assembly syntax · refines D890*
+
+**Decision:**
+- `HEX` joins `hex` as a shared format: `0x` and uppercase digits, as `k48as` writes LUI and COP.
+- `TargetDesc.formats` names the formats the target's own printer adds, such as the 48K's `regs`, a
+  MOVEM list in braces.
+- The syntax and alias checks accept a shared format or one of the target's own. Any other format is
+  still refused.
+
+**Alternatives:**
+- *Put every target's formats in the shared list*: shared code would name a target's notation.
+- *Make MOVEM's mask a list operand*: the encoding holds a mask, and the printer only spells it.
+
+**Why:** the format is a promise the target's printer keeps. Declaring it lets the check stay exact
+without the shared member knowing the notation.
+
+## D1059. The 48K's forms: base-pc twins, `nz` and `frame` classes, immediates as `@immediate` fields
+*2026-12-16 · `retro-targets.md` § 9, R1*
+
+**Question:** in the offset and indexed forms, base r0 means pc. The auto-modify forms, DBNZ and CAS
+refuse r0, and LINK and UNLK also refuse r15. How are these stated?
+**Decision:** each form whose base may be pc has a twin form for pc (`KLoadPc`, `KStorePc`,
+`KLoadXPc`, `KJalrPc`, `KMovemPc`, `KSwapPc`, `KCasPc`). The twin's encoding fixes the base field to 0,
+and its semantics reads `pc`. Three classes over one bank:
+- `gpr` holds r0–r15;
+- `nz` holds r1–r15, for a base or count that may not be r0;
+- `frame` holds r1–r14, for LINK and UNLK.
+
+Each immediate an instruction carries is an `@immediate` field of its op, so a form is an opcode and
+its finite parameters (`KAluR(OAdd)`, `KMovem(true, true)`). The 48K has 159 forms with 226 encodings: 159 of 32 bits and 67 of 16.
+**Alternatives:** *one form with a class whose r0 the semantics reads as pc*: that is a special case
+in the shared evaluator, which the landing review refuses. *A flag operand*: this restates the twin
+with a guard.
+**Why:** a twin is two short descriptions, and each has a plain meaning. The overlap check keeps
+them apart by class (D1053).
+
+## D1060. The 48K's legality between operands is not stated yet; its cases skip the instances it refuses
+*2026-12-16 · `retro-targets.md` § 9, R1*
+
+**Question:** a bit field must satisfy `pos + width ≤ 32`, and a MOVEM load with writeback may not list
+its base. Neither is a property of one operand's range.
+**Decision:** for now, the description states only per-operand ranges. The k48 member's
+`k48_legal` says which instances the 48K refuses, and the case generator leaves them out of the table.
+The encoder would write either relation's bad instances, and the 48K would raise *illegal
+instruction* on them. Selection never produces them because no rule emits them yet. A relational
+constraint kind arrives with the first rule that can emit one (R5), and `k48_legal` becomes that kind.
+**Alternatives:** *a predicate operand now*: it has no user before selection, and its shape would be
+a guess.
+**Why:** both relations are recorded and tested (`k48_legality_the_operands_ranges_do_not_say`). The
+gap is named, and it closes where it first matters.
+
+## D1061. Which 48K forms the semantics states and which are the machine model's
+*2026-12-16 · `retro-targets.md` § 9, R1*
+
+**Decision:** every ALU, immediate, shift, bit-field, multiply and divide, load and store, SWAP, CAS,
+Bcc, DBNZ, JAL and JALR form is stated in full:
+- the flags are set unit by unit, from `isa.md`'s table;
+- a divide by zero is `need(…, "divide by zero")`;
+- an alignment check is `need(…, "misaligned")`, made before any write;
+- an auto-modify load writes the base before rd, so a load into its own base keeps the loaded value;
+- SWAP and CAS are atomic, and CAS always writes, putting the old word back when the compare fails.
+
+The model's are:
+- LINK and UNLK, which move r15, the frame pass's register;
+- MOVEM, whose transfers are as many as its mask has bits;
+- CASE, which loads only for a selector in range, and the vocabulary has no conditional load;
+- SYSCALL, BREAK, ERET, WAIT, MFSR, MTSR, XSR and the TLB forms, which touch the privileged state;
+- COP.
+
+**Alternatives:** *state MOVEM by unrolling its mask*: one form's semantics would have 16 optional
+transfers. *A conditional load step for CASE*: added when the switch role needs CASE's meaning (R9,
+D1002).
+**Why:** every form the selector will emit before R9 has full semantics. What remains needs either a
+loop or the frame's ownership of r15, which the model already has.
+
+## D1062. Rung 2 is a checked-in table written by `k48as`'s own library, and its rows are the tests
+*2026-12-16 · `retro-targets.md` § 9, R1 · the shape D1005 asked for*
+
+**Decision:** `k48_cases` makes the cases. For each encoding of each form it builds two base instances
+its guards hold of: one with every operand a step in from its ends, and one with every operand at its
+lowest. From each base it moves every operand in turn through its boundaries:
+- for a register, the class's lowest and highest;
+- for a number, both ends of the range this encoding takes, a step in from each, 0, and one step
+  either side of 0.
+
+An instance the encoder writes in 16 bits is also tried with `.W`. `tools/k48-oracle`, which is not a
+workspace member because its path dependencies reach `~/dev/isa79`, does three things:
+- assembles each case with `isa79`'s `assemble`;
+- checks that `isa79`'s `format(decode(…))` writes the bytes back as the same text;
+- writes `k48/…/tests_table_data.sysl`.
+
+The tests hold the description to every row:
+- the table is exactly the cases;
+- each case prints as its text and encodes to its bytes;
+- each decodes back to its form, encoding and operands;
+- every encoding of every form has a row.
+
+**Alternatives:** *run k48as from the tests*: the workspace would then depend on a repository outside
+the org. *Hand-written vectors*: they cover what someone thought of.
+**Why:** the table is the assembler's own answer, it is reviewable in a diff, and regenerating it is
+one command. A description change that moves a byte fails a row.
+
+## D1063. The 48K's templates are `k48as`'s text
+*2026-12-16 · `retro-targets.md` § 9, R1 · refines D892 for a target with no MIR text yet*
+
+**Decision:** the 48K's syntax templates are the assembler's spelling: `ADD r1, r2, r3`,
+`LW r1, [r2 + 8]`, `BNE .-8`. A branch target is a byte distance from the instruction. `.W` is not in
+any template. The case printer adds it, as the assembler's request for the first encoding (D1051).
+**Alternatives:** *MIR text first, the assembler's as a dialect*: no 48K MIR exists to print, and
+the dialect machinery arrives with the parser.
+**Why:** rung 2 is about the assembler's text. When the 48K gets a MIR level (R9), its MIR text can be
+this, or a dialect of it.

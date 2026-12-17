@@ -514,7 +514,7 @@ members and are tested on A64 and the toy target before either new target uses t
 
 | # | item | needs | closes |
 |---|---|---|---|
-| R1 | **48K description, rung 1–2**: a member `k48/` with the forms' operands, syntax (the project's dialect), guarded encodings (D1000, built here, *shared*), semantics, register file and states with units (D991, *shared*); checked byte for byte against `k48as` and recorded | desc-sem (step 4), step 6's decoder shape | D991, D1000 |
+| R1 | **Done (2026-12-16, D1050–D1063).** **48K description, rung 1–2**: a member `k48/` with the forms' operands, syntax (the project's dialect), guarded encodings (D1000, built here, *shared*), semantics, register file and states with units (D991, *shared*); checked byte for byte against `k48as` and recorded | desc-sem (step 4), step 6's decoder shape | D991, D1000 |
 | R2 | **Bitty8 description, rung 1–2**: a member `b8/` likewise, with register units and sub-registers (D993, *shared*); checked against `b8as`; the pointer-width audit (D1006); the `backends.md` corrections (D1007) | R1's shared parts | D993, D1006, D1007 |
 | R3 | **Legal table per family** (D997, *shared*): availability rows, routines with named CCs; A64's table moved to `a64/` (foundation item 7); the 48K's and Bitty8's tables; `i8`/`i16` legal values | foundation item 7 | D997 |
 | R4 | **Flags as SSA values** (D992, *shared*): implicit state operands derived from effects, state classes of one register, rematerialisation and the state roles, the verifier's liveness rule in place of adjacency; A64 stays green | foundation item 1 | D992 |
@@ -527,6 +527,31 @@ members and are tested on A64 and the toy target before either new target uses t
 | R11 | **Bitty8 runs, rungs 4–7**: units in the allocator's pressure count, the frame on Bitty8, `b8run/` with `b8emu`, the conformance suite; then the measure of foundation item 20 against b8cc's `bench/` | R6–R10 | D1005 |
 | R12 | **The exact allocator as a yardstick** (D995): the tree-decomposition solver beside the decoupled one, compared on Bitty8 and on small A64 functions, its numbers in `bench.md`; adopted where it wins | R11 | D995 |
 | R13 | **Instructions with no IR meaning** (D1008): target intrinsics in the IR, when the first one is wanted | — | D1008 |
+
+**R1 is done (Claude, 2026-12-16, D1050–D1063).** The member `k48/` describes the 48K in 159 forms
+and 226 encodings (67 of them 16-bit):
+- operands over three classes of one bank (`gpr`, `nz` without r0, `frame` without r0 and r15);
+- templates in `k48as`'s text;
+- the register file with r0 as its zero register;
+- `nzcv` with units `c v z n`;
+- semantics for every form, in full or handed to the model (D1061);
+- base-pc forms as twins (D1059).
+
+It passes `verify_target`, semantics included (rung 1). Rung 2 is a 2313-row table that
+`tools/k48-oracle` writes with `isa79`'s own assembler. Each row is checked to disassemble back to
+its text. The tests require every row to print, encode and decode exactly, and every encoding of every
+form to have a row (D1062). `k48as` and the description agree on every row, and no disagreement with
+`isa.md` was found. The shared parts R1 built are:
+- encodings of 1 to 8 bytes, several to a form, each guarded (D1050, D1051);
+- field parts with scale, complement and bias (D1052);
+- the generic encoder, and a linear reference decoder in place of the decision tree (D1053);
+- state units (D1057);
+- the address width (D1054) and the zero register (D1055);
+- `pc`, `next` and `jump` (D1056);
+- target printer formats and `HEX` (D1058).
+
+Two relations between operands, a bit field inside the word and a MOVEM load not listing its base,
+are left to the member until a rule can emit them (D1060).
 
 R1 and R2 can run in parallel. R8 can run beside R3–R7. Nothing in R1–R8 waits for an allocator
 change, so both machines are checked for correctness of encoding and selection before either runs a
@@ -547,4 +572,4 @@ program, which is the property D163's ladder was built for.
 
 ## Decisions
 
-D990–D1009, in [`decisions.md`](decisions.md).
+D990–D1009 and D1050–D1063, in [`decisions.md`](decisions.md).
