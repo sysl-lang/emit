@@ -388,11 +388,20 @@ resolve_frame[T: Target](f: &Func[T::L], reg: Buf[PReg], fr: Frame) -> string
 
                 if fr.dynamic then return "@" + f.name + s": it moves the stack pointer at run time, and '${word}' reaches its frame object from the stack pointer"
 
-                if !r.sp.is_empty() then return "@" + f.name + s": '${T.op_word(r.final)}' names the stack pointer as a register operand, which the frame pass cannot give it a value of"
+                // The stack pointer a final form names as a register operand is the value it holds in the
+                // body, which the entry's arg role stands for until the prologue moves it (D1570).
+                var sp: Option[ValueId] = None
+
+                if !r.sp.is_empty()
+                    body_sp[T](f, reg) match
+                        Ok(v) -> sp = Some(v)
+                        Err(e) -> return e
 
                 val d = fr.slot_at[usize(k)] + i64(int_operand(op, r.offset))
 
                 if reaches(t, r, d)
+                    if sp is Some(s) then set_args(f, i, final_args(t, f, i, op, r.final, r.sp, s))
+
                     set_op(f, i, with_operand(carried(op, r.final, r.offset), r.offset, OvInt(i128(d))).unwrap())
                 elif addr && t.roles.addr_add is Some(add)
                     // The farthest the form reaches with the low bits of `d` cleared, then the rest added.
@@ -414,7 +423,10 @@ resolve_frame[T: Target](f: &Func[T::L], reg: Buf[PReg], fr: Frame) -> string
                     for c in firsts
                         if c > 0 && c < d && reaches(t, r, c) && takes_sure(t, desc_of(t, add.form), add.imm, i128(d - c))
                             val first = with_operand(carried(op, r.final, r.offset), r.offset, OvInt(i128(c))).unwrap()
-                            val v = makeValue(f, bid, first, buf(), f.type_of(res), f.inst_at(i).loc)
+                            val first_args = sp match
+                                Some(s) -> final_args(t, f, i, op, r.final, r.sp, s)
+                                None -> buf()
+                            val v = makeValue(f, bid, first, first_args, f.type_of(res), f.inst_at(i).loc)
 
                             if reg.len() <= v.ix() then reg.resize(v.ix() + 1, NOREG)
 
@@ -442,40 +454,250 @@ end resolve_frame
 
 // -- writing the code into the function ------------------------------------------------------------------
 
-// Instance `x` as an operation of `f` at the end of block `b`; an instance with register operands is
-// refused, as the frame pass has no values to give them.
-private place_inst[T: Target](f: &Func[T::L], b: BlockId, x: FrameInst[T::L::Op], loc: LocId) -> string
-    if !x.regs.is_empty() then return "@" + f.name + s": the frame's '${T.op_word(x.op)}' has register operands, which the frame pass cannot give values"
+// -- the frame's own register operands (D1570) ---------------------------------------------------------------
 
-    makeEffect(f, b, x.op, buf(), loc)
+// The value each physical register holds in the code the frame pass writes: what the pass last wrote
+// there, or, before it writes one, what the register held when the function was entered.
+struct Pins
+    regs: Buf[PReg]
+    vals: Buf[ValueId]
+
+    // The value register `r` holds, if the pass has given it one.
+    at(self, r: PReg) -> Option[ValueId]
+        for k in 0..<self.regs.len()
+            if self.regs[k] == r then return Some(self.vals[k])
+
+        None
+
+    // Register `r` now holds `v`.
+    set(self, r: PReg, v: ValueId)
+        for k in 0..<self.regs.len()
+            if self.regs[k] == r
+                self.vals[k] = v
+                return
+
+        self.regs.push(r)
+        self.vals.push(v)
+
+    // A copy of its own, so one epilogue's writes leave the next one's start as the prologue left it.
+    copy(self) -> Pins
+        var rs: Buf[PReg] = buf()
+        var vs: Buf[ValueId] = buf()
+
+        rs.extend(self.regs.view())
+        vs.extend(self.vals.view())
+        Pins(rs, vs)
+
+no_pins() -> Pins = Pins(buf(), buf())
+
+// The arg role's instance placing its value in register `r`: the form with the register its `Placed`
+// constraint names set to `r`. `None` where the description fills no arg role.
+private arg_in[F, C](t: TargetDesc[F, C], r: PReg) -> Option[F]
+    val a = t.roles.arg match
+        Some(x) -> x
+        None -> return None
+
+    for c in desc_of(t, a).constraints
+        if c is Placed(_, field) then return with_operand(a, field, OvInt(i128(r)))
+
+    None
+
+// A value of class `cls` holding what register `r` held when `f` was entered: the arg role's instance,
+// placed first in the entry, `r` recorded as its register in `reg`; or why there is none.
+entry_value[T: Target](f: &Func[T::L], reg: Buf[PReg], r: PReg, cls: T::L::Ty, who: string) -> Result[ValueId, string]
+    val op = arg_in(T.description(), r) match
+        Some(x) -> x
+        None -> return Err("@" + f.name + s": ${who} names register ${T.reg_name(cls, r)}, and the description fills no arg role to give it the value it holds on entry")
+    val e = f.entry()
+    val old = takeBlock(f, e)
+    val v = makeValue(f, e, op, buf(), cls, NOWHERE)
+
+    for i in old
+        keep(f, e, i)
+
+    if reg.len() <= v.ix() then reg.resize(v.ix() + 1, NOREG)
+
+    reg[v.ix()] = r
+    Ok(v)
+end entry_value
+
+// The class the description gives the stack pointer: the first holding its register.
+private sp_class[F, C](t: TargetDesc[F, C], sp: PReg) -> Option[C]
+    for c in t.classes
+        if c.regs.contains(sp) then return Some(c.class)
+
+    None
+
+// The value the body's frame accesses read the stack pointer from: the entry's own, made once, which the
+// prologue's last move of the stack pointer replaces when the frame code is written (`insert_frame_code`).
+body_sp[T: Target](f: &Func[T::L], reg: Buf[PReg]) -> Result[ValueId, string]
+    val t = T.description()
+    val sp = preg_or_none(t.frame.stack_pointer)
+
+    if sp == NOREG then return Err("@" + f.name + ": a frame access names the stack pointer as a register operand, and the description names no stack pointer register")
+
+    entry_held[T](f, reg, sp) match
+        Some(v) -> return Ok(v)
+        None -> ()
+
+    entry_value[T](f, reg, sp, sp_class(t, sp).unwrap(), "a frame access")
+
+// The value an arg role instance at the top of the entry holds of register `r`, if there is one.
+private entry_held[T: Target](f: &Func[T::L], reg: Buf[PReg], r: PReg) -> Option[ValueId]
+    val t = T.description()
+    val a = t.roles.arg match
+        Some(x) -> x
+        None -> return None
+
+    for i in f.block_at(f.entry()).insts
+        val n = f.inst_at(i)
+
+        if !same_form(n.op, a) then break
+
+        if n.nresults == 1 && n.result(0).ix() < reg.len() && reg[n.result(0).ix()] == r then return Some(n.result(0))
+
+    None
+
+// The values final form `to` reads in place of twin `op`'s, instance `i` of `f`: each operand `sp` names
+// the stack pointer `s`, every other the twin's of the same name.
+private final_args[F, C, L: Level](t: TargetDesc[F, C], f: &Func[L], i: InstId, op: F, to: F, sp: Buf[string], s: ValueId) -> Buf[ValueId]
+    var names: Buf[string] = buf()
+
+    for o in desc_of(t, op).operands
+        if reads_value(o) then names.push(o.name)
+
+    var out: Buf[ValueId] = buf()
+
+    for o in desc_of(t, to).operands
+        if !reads_value(o) then continue
+
+        if sp.contains(o.name) then out.push(s)
+        else
+            args_by_name(f, i, names, o.name) match
+                Some(v) -> out.push(v)
+                None -> ()
+
+    out
+
+// Instance `x` as an operation of `f` at the end of block `b`. Each register operand reads the value
+// `pins` holds of its register, or the entry's (`entry_value`), and each it writes is a new value in it,
+// which `pins` then holds; `reg` records each new value's register (D1570).
+private place_inst[T: Target](f: &Func[T::L], b: BlockId, x: FrameInst[T::L::Op], loc: LocId, reg: Buf[PReg], pins: Pins) -> string
+    if x.regs.is_empty()
+        makeEffect(f, b, x.op, buf(), loc)
+        return ""
+
+    val d = desc_of(T.description(), x.op)
+    val who = s"the frame's '${T.op_word(x.op)}'"
+    var args: Buf[ValueId] = buf()
+    var results: Buf[T::L::Ty] = buf()
+    var written: Buf[PReg] = buf()
+    var k: usize = 0
+
+    for o in d.operands
+        if !is_value_kind(o.kind) then continue
+
+        val r = if k < x.regs.len() then x.regs[k] else NOREG
+
+        k += 1
+
+        val cls = o.kind match
+            OkReg(c) -> c
+            _ -> return "@" + f.name + s": ${who} has a register list '${o.name}', which the frame pass gives no values"
+
+        if r == NOREG then return "@" + f.name + s": ${who} names no register for its operand '${o.name}'"
+
+        if reads_value(o)
+            val held = pins.at(r) match
+                Some(p) -> p
+                None ->
+                    val made = entry_value[T](f, reg, r, cls, who) match
+                        Ok(x) -> x
+                        Err(e) -> return e
+
+                    pins.set(r, made)
+                    made
+
+            args.push(held)
+
+        if writes_value(o)
+            results.push(cls)
+            written.push(r)
+
+    val i = make(f, b, x.op, args, results, loc)
+
+    for q in 0..<written.len()
+        val v = f.inst_at(i).result(u32(q))
+
+        if reg.len() <= v.ix() then reg.resize(v.ix() + 1, NOREG)
+
+        reg[v.ix()] = written[q]
+        pins.set(written[q], v)
+
     ""
+end place_inst
 
 // The prologue written at the top of the entry, and an epilogue before each return; where the epilogue
-// returns itself, the return goes.
-insert_frame_code[T: Target](f: &Func[T::L], fr: Frame) -> string
+// returns itself, the return goes. `reg` gains the register of each value the frame code makes. Where
+// the body's frame accesses read the stack pointer (`body_sp`), they read the value the prologue leaves.
+insert_frame_code[T: Target](f: &Func[T::L], fr: Frame, reg: Buf[PReg]) -> string
     val t = T.description()
     val code = frame_code(t, fr, f.name) match
         Ok(c) -> c
         Err(e) -> return e
+    val pins = no_pins()
+    val sp = preg_or_none(t.frame.stack_pointer)
+    val entry_sp = if sp == NOREG then None else entry_held[T](f, reg, sp)
+
+    if entry_sp is Some(v) then pins.set(sp, v)
+
+    val e = f.entry()
+    val old_e = takeBlock(f, e)
+    // The values arriving in registers stay first, before the prologue that may read them.
+    var lead: usize = 0
+
+    t.roles.arg match
+        Some(a) ->
+            while lead < old_e.len() && same_form(f.inst_at(old_e[lead]).op, a)
+                keep(f, e, old_e[lead])
+                lead += 1
+        None -> ()
+
+    val first = f.insts.len()
+
+    for x in code.prologue
+        val m = place_inst[T](f, e, x, NOWHERE, reg, pins)
+
+        if m != "" then return m
+
+    val last = f.insts.len()
+
+    for k in lead..<old_e.len()
+        keep(f, e, old_e[k])
+
+    entry_sp match
+        Some(v) ->
+            val now = pins.at(sp).unwrap()
+
+            if now != v
+                for k in 0..<f.insts.len()
+                    if k < first || k >= last then replaceIn(f, InstId(u32(k)), v, now)
+        None -> ()
 
     for bi in 0..<f.blocks.len()
         val bid = BlockId(u32(bi))
         val old = takeBlock(f, bid)
 
-        if bid == f.entry()
-            for x in code.prologue
-                val e = place_inst[T](f, bid, x, NOWHERE)
-
-                if e != "" then return e
-
         for i in old
             val n = f.inst_at(i)
 
             if is_return_of(t, n.op)
-                for x in code.epilogue
-                    val e = place_inst[T](f, bid, x, n.loc)
+                val after = pins.copy()
 
-                    if e != "" then return e
+                for x in code.epilogue
+                    val m = place_inst[T](f, bid, x, n.loc, reg, after)
+
+                    if m != "" then return m
 
                 if code.returns then continue
 
@@ -496,7 +718,7 @@ frame[T: Target](f: &Func[T::L], reg: Buf[PReg], saved: Buf[PReg]) -> Result[Fra
         if e != "" then return Err(e)
 
         if T.description().frames
-            val c = insert_frame_code[T](f, fr)
+            val c = insert_frame_code[T](f, fr, reg)
 
             if c != "" then return Err(c)
 

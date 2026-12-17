@@ -1,0 +1,1037 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sh.sysl.emit.ir.{Func, Level, BlockId, InstId, ValueId, SlotId, RegionId, LocId, NOWHERE}
+
+// The allocator of a register file with sub-registers (`docs/retro-targets.md` § 4, D1571–D1576). The
+// decoupled SSA allocator (D31) rests on a fact of regular files: where every value fits every register of
+// its part, a point whose pressure is at most the part's size can always be coloured. Bitty8's file breaks
+// it — D is A and B, an 8-bit value lives in A or B and a pointer in X or Y, and an operation's operand may
+// want A alone — so a pressure count can say "fits" where no assignment exists. Here pressure is counted
+// in register units and the assignment is found, not presumed, one block at a time:
+//
+// - **Values cross a block boundary in their frame slots.** A value another block reads is stored once,
+//   after the operations that define it; a block parameter is a slot its predecessors' edges write. So
+//   every block starts with no value in a register, and a choice made in one block never constrains
+//   another.
+// - **Within a block, each group of operations is solved exactly.** A group is one operation, or a run
+//   joined by state one of the allocator's own moves would overwrite: a reload sets Bitty8's N, Z and V, so
+//   a `CMP` and the `SBC` that reads its Z — where that Z matters (`essential_read`) — are one group, and
+//   nothing is placed between them. The group's operands and results, and every value held in a register
+//   across it, are given registers by a search over their allowed registers (the operand's class, a fixed
+//   register, the value's own class) in which no two values live at one point share a unit, a value live
+//   across a call is in no register the call destroys, and a tied result shares its operand's register.
+//   The search prices moving an operand, reloading it, and storing a value it pushes out, and keeps the
+//   cheapest.
+// - **The moves before a group are one parallel move**: a value in place stays, one whose target is free
+//   moves by a copy role whose forms' classes hold both registers or by a reload from its slot, and a cycle
+//   is broken by storing one value and reloading it.
+// - **A read the description lets an operation take from a frame object** (the fold table, D1454) is
+//   folded where the value is in its slot and in no register, needing no register at all (D994).
+
+// Whether target `T`'s file has a register made of others, which the decoupled allocator's count of
+// registers cannot price: then the local allocator allocates (D1571).
+has_units[T: Target]() -> bool
+    for b in T.description().banks
+        if !b.parts.is_empty() then return true
+
+    false
+
+// The registers of class `c` the allocator may hand out.
+private class_regs[T: Target](c: T::L::Ty) -> Buf[PReg]
+    val t = T.description()
+    val k = class_desc_of(t, c)
+    var out: Buf[PReg] = buf()
+
+    for r in k.regs
+        if usize(k.bank) < t.banks.len() && t.banks[usize(k.bank)].allocatable.contains(r) then out.push(r)
+
+    out
+
+// The registers in both `a` and `b`, in `a`'s order.
+private meet(a: Buf[PReg], b: Buf[PReg]) -> Buf[PReg]
+    var out: Buf[PReg] = buf()
+
+    for r in a
+        if b.contains(r) then out.push(r)
+
+    out
+
+// Whether registers `r` and `s` of bank `bank` share a unit.
+private aliased[T: Target](bank: u32, r: PReg, s: PReg) -> bool
+    if r == s then return true
+
+    val us = T.units_of(bank, s)
+
+    for u in T.units_of(bank, r)
+        if us.contains(u) then return true
+
+    false
+
+// -- reading an operation ----------------------------------------------------------------------------------
+
+// One value an operation reads or writes: the value, its place among the operation's operands or
+// results, and the registers it may be in there.
+struct LOp
+    v: usize
+    at: u32
+    allowed: Buf[PReg]
+
+// What the allocator reads of an operation: the values it reads and writes, the pairs of a read and a
+// result that share a register (a `usedef` operand, a `Tied` constraint), and whether it is a call.
+struct LShape
+    uses: Buf[LOp]
+    defs: Buf[LOp]
+    ties: Buf[(u32, u32)]
+    call: bool
+
+// The registers value `v` may be in as an operand of class `cls` (none for any class) or fixed in `fixed`.
+private allowed_at[T: Target](f: &Func[T::L], v: usize, cls: Option[T::L::Ty], fixed: PReg) -> Buf[PReg]
+    val own = class_regs[T](f.values[v].ty)
+
+    if fixed != NOREG then return meet(own, [fixed])
+
+    cls match
+        Some(c) -> meet(own, class_regs[T](c))
+        None -> own
+
+// Operation `i` of `f` as the allocator reads it.
+local_shape[T: Target](f: &Func[T::L], i: InstId) -> LShape
+    val n = f.inst_at(i)
+    val d = desc_of(T.description(), n.op)
+    val fu = T.fixed_uses(n.op, n.args_len)
+    val fd = T.fixed_defs(n.op, n.nresults)
+    var uses: Buf[LOp] = buf()
+    var defs: Buf[LOp] = buf()
+    var ties: Buf[(u32, u32)] = buf()
+    var ua: u32 = 0
+    var da: u32 = 0
+
+    for o in d.operands
+        if !is_value_kind(o.kind) then continue
+
+        val cls: Option[T::L::Ty] = o.kind match
+            OkReg(c) -> Some(c)
+            _ -> None
+        val list = o.kind is OkRegs
+
+        if reads_value(o)
+            loop
+                if ua >= n.args_len then break
+
+                val fx = if usize(ua) < fu.len() then fu[usize(ua)] else NOREG
+                val v = f.arg(i, ua).ix()
+
+                uses.push(LOp(v, ua, allowed_at[T](f, v, cls, fx)))
+                ua += 1
+
+                if !list then break
+
+        if writes_value(o)
+            loop
+                if da >= n.nresults then break
+
+                val fx = if usize(da) < fd.len() then fd[usize(da)] else NOREG
+                val v = n.result(da).ix()
+
+                defs.push(LOp(v, da, allowed_at[T](f, v, cls, fx)))
+                da += 1
+
+                if !list then break
+
+        if o.dir == DUseDef && ua > 0 && da > 0 then ties.push((ua - 1, da - 1))
+
+    val tu = T.tied_use(n.op)
+
+    if tu >= 0 && n.nresults == 1 then ties.push((u32(tu), 0))
+
+    LShape(uses, defs, ties, T.is_call(n.op))
+end local_shape
+
+// -- which reads of state bind operations together ---------------------------------------------------------
+
+// The steps step `op` of a semantics reads. A field that may be a step's index and may be a number is
+// counted as a step, which only ever makes a read count where it might not (`essential_read`).
+private sem_refs(op: SemOp) -> Buf[u32]
+    var out: Buf[u32] = buf()
+
+    op match
+        SoArith(_, a, b) | SoDiv(_, a, b) | SoBitwise(_, a, b) | SoShift(_, a, b) | SoCount(_, a, b) | SoCmp(_, a, b) ->
+            out.push(a)
+            out.push(b)
+        SoSelect(c, a, b) ->
+            out.push(c)
+            out.push(a)
+            out.push(b)
+        SoZext(a) | SoSext(a) | SoTrunc(a) | SoLoad(a, _) | SoJump(a) | SoTrap(a) | SoRaised(a) -> out.push(a)
+        SoExtract(a, lo) ->
+            out.push(a)
+            out.push(lo)
+        SoConcat(a, b) | SoStore(a, b, _) | SoFrame(_, a) ->
+            out.push(a)
+            out.push(b)
+        SoSym(_, a) | SoSet(_, a) | SoSetState(_, a) | SoRequire(a, _) | SoBranchIf(a, _) | SoPut(_, a) | SoSetStateAt(_, a) -> out.push(a)
+        SoSetUnitAt(_, _, a) | SoGoIf(a, _) -> out.push(a)
+        SoFloat(_, a, b, c, rm) ->
+            out.push(a)
+            out.push(b)
+            out.push(c)
+            out.push(rm)
+        _ -> ()
+
+    out
+end sem_refs
+
+// Whether state `name` (a whole state or one unit) holds unit `unit`.
+private holds_unit(name: string, unit: string) -> bool = name == unit || unit.starts_with(name + ".")
+
+// Whether an operation of semantics `s` reads unit `unit` for anything but that unit's own new value, or
+// for that too where `live_after` says the unit's new value is read later (D1572). Bitty8's `SBC` reads Z
+// only to make its own Z (a borrow chain's Z is sticky), so a `SBC` whose Z nothing reads binds nothing to
+// the `CMP` before it. No semantics: every read counts.
+essential_read(s: Option[Sem], unit: string, live_after: bool) -> bool
+    val sem = s match
+        Some(x) -> x
+        None -> return true
+    val n = sem.steps.len()
+    var dep: Buf[bool] = buf_filled(n, false)
+
+    for i in 0..<n
+        val op = sem.steps[i].op
+        var d = op match
+            SoState(name) -> holds_unit(name, unit)
+            _ -> false
+
+        for a in sem_refs(op)
+            if usize(a) < i && dep[usize(a)] then d = true
+
+        dep[i] = d
+
+        val effect = op match
+            SoSet(_, _) | SoStore(_, _, _) | SoRequire(_, _) | SoBranchIf(_, _) | SoJump(_) | SoTrap(_) | SoPut(_, _) | SoGoIf(_, _) -> true
+            SoSetState(_, _) | SoSetStateAt(_, _) | SoSetUnitAt(_, _, _) -> true
+            _ -> false
+
+        if !effect || !d then continue
+
+        val own = op match
+            SoSetState(name, _) -> name == unit
+            _ -> false
+
+        if !own || live_after then return true
+
+    false
+end essential_read
+
+// The state units a move of the allocator's own may write: what the reloads, the spills and the copies write.
+private risky_units[T: Target]() -> Buf[u32]
+    val t = T.description()
+    var forms: Buf[T::L::Op] = buf()
+
+    for r in t.roles.reloads
+        forms.push(r.form)
+
+    for r in t.roles.spills
+        forms.push(r.form)
+
+    for r in t.roles.copies
+        forms.push(r.form)
+
+    var out: Buf[u32] = buf()
+
+    for op in forms
+        val so = T.state_ops(op)
+
+        for u in so.sets
+            if !out.contains(u) then out.push(u)
+
+        for u in so.clobbers
+            if !out.contains(u) then out.push(u)
+
+    out
+
+// The groups of `insts`, a block's operations in order, as `[first, last]` pairs (D1572): an operation
+// reading a unit `risky` names that an earlier one of the block wrote, where the read is essential, joins
+// every operation from the writer to it into one group. A read of such a unit no operation of the block
+// wrote, which an allocator's move at the top of the block could overwrite, is refused.
+groups_of[T: Target](f: &Func[T::L], insts: Buf[InstId], risky: Buf[u32]) -> Result[Buf[(usize, usize)], string]
+    val t = T.description()
+    val names = state_units(t.states)
+    val n = insts.len()
+    var lo: Buf[usize] = buf()
+
+    for k in 0..<n
+        lo.push(k)
+
+    for k in 0..<n
+        val op = f.inst_at(insts[k]).op
+        val so = T.state_ops(op)
+
+        for u in so.uses
+            if !risky.contains(u) then continue
+
+            var j: i64 = -1
+            var x = k
+
+            while x > 0
+                x -= 1
+
+                if T.state_ops(f.inst_at(insts[x]).op).writes(u)
+                    j = i64(x)
+                    break
+
+            // Whether the unit's value after this operation is read again: by a later operation of the block
+            // before one writes it, or, with none writing it, perhaps by a successor.
+            var after = true
+
+            for l in k + 1..<n
+                val sl = T.state_ops(f.inst_at(insts[l]).op)
+
+                if sl.uses.contains(u) then break
+
+                if sl.writes(u)
+                    after = false
+                    break
+
+            if !essential_read(desc_of(t, op).sem, names[usize(u)], after) then continue
+
+            if j < 0 then return Err("@" + f.name + s": '${T.op_word(op)}' reads ${names[usize(u)]}, which no earlier operation of its block sets, so the allocator cannot keep its own moves from overwriting it")
+
+            if usize(j) < lo[k] then lo[k] = usize(j)
+
+    var out: Buf[(usize, usize)] = buf()
+    var k: usize = 0
+
+    while k < n
+        var first = k
+        var last = k
+        var more = true
+
+        // The group from `first` reaches to the last operation whose own start lies within it.
+        while more
+            more = false
+
+            for m in last + 1..<n
+                if lo[m] <= last
+                    last = m
+                    more = true
+
+        // An operation whose start lies before `first` was merged into an earlier group already.
+        for m in first..last + 1
+            if lo[m] < first then first = lo[m]
+
+        out.push((first, last))
+        k = last + 1
+
+    Ok(out)
+end groups_of
+
+// -- the search --------------------------------------------------------------------------------------------
+
+// One value the search places: an operand from before the group (`kind` 0), a result of the group (1), or
+// a value held in a register across it that the group does not name (2). It is live from point `lo` to
+// `hi` within the group — point `2k` is operation `k` reading, `2k + 1` its results written — and `after`
+// says whether it is live after the group. `cur` is the register it is in now, `stored` whether its slot
+// holds it, and `tie` the place among the search's values of one it must share a register with, or -1.
+struct GVar
+    v: usize
+    kind: u32
+    lo: u32
+    hi: u32
+    after: bool
+    allowed: Buf[PReg]
+    cur: PReg
+    stored: bool
+    bank: u32
+    tie: i64
+
+// What the search chose for a value: its register (`NOREG` for a value it pushed out), and whether it
+// stays there after the group.
+struct GPick
+    reg: PReg
+    stays: bool
+
+// The search's state: the values, the points of the group's calls, and the best choice found.
+struct UnitSearch
+    vars: Buf[GVar]
+    calls: Buf[u32]
+    end: u32
+    order: Buf[usize]
+    pick: Buf[GPick]
+    best: Buf[GPick]
+    best_cost: i64
+    nodes: u64
+
+// The most choices the search tries in one group before keeping the best it found.
+private val SEARCH_LIMIT: u64 = 200000
+
+// The points value `x` is live at under choice `p`: from `lo` to `hi`, or to the group's end where it stays.
+private span(s: *UnitSearch, x: GVar, p: GPick) -> (u32, u32) = if p.stays then (x.lo, s.end) else (x.lo, x.hi)
+
+// Whether choice `p` for value `k` agrees with every choice made before it.
+private fits[T: Target](s: *UnitSearch, k: usize, p: GPick, upto: usize) -> bool
+    val x = s.vars[k]
+
+    if p.reg == NOREG then return true
+
+    val (a, b) = span(s, x, p)
+
+    // A value live across a call is in no register the call destroys.
+    for c in s.calls
+        if a <= 2 * c && b >= 2 * c + 1 && T.call_clobbered(x.bank).contains(p.reg) then return false
+
+    for q in 0..<upto
+        val j = s.order[q]
+        val y = s.vars[j]
+        val py = s.pick[j]
+
+        if py.reg == NOREG then continue
+
+        if x.tie == i64(j) || y.tie == i64(k)
+            if py.reg != p.reg then return false
+
+        if y.bank != x.bank then continue
+
+        val (c, d) = span(s, y, py)
+
+        if a <= d && c <= b && aliased[T](x.bank, p.reg, py.reg) then return false
+
+    true
+end fits
+
+// What choice `p` for value `x` costs: a move or a reload of an operand, a store and a later reload of
+// one the group pushes out of its register, and nothing for a result.
+private cost_of[T: Target](x: GVar, p: GPick) -> i64
+    val store: i64 = if x.stored then 0 else 1
+
+    x.kind match
+        0 ->
+            var c: i64 = 0
+
+            if p.reg != x.cur
+                c += if x.cur == NOREG then 2 elif copy_by_regs[T](x.bank, p.reg, x.cur).is_some() then 1 else 2 + store
+
+            if x.after && !p.stays then c += 1 + store
+
+            c
+        2 -> if p.reg == NOREG then 1 + store else 0
+        _ -> 0
+
+// The choices value `x` has, the likeliest first.
+private choices(x: GVar) -> Buf[GPick]
+    var out: Buf[GPick] = buf()
+
+    if x.kind == 2
+        out.push(GPick(x.cur, true))
+        out.push(GPick(NOREG, false))
+        return out
+
+    var regs: Buf[PReg] = buf()
+
+    if x.cur != NOREG && x.allowed.contains(x.cur) then regs.push(x.cur)
+
+    for r in x.allowed
+        if !regs.contains(r) then regs.push(r)
+
+    for r in regs
+        if x.kind == 1
+            out.push(GPick(r, x.after))
+        else
+            if x.after then out.push(GPick(r, true))
+
+            out.push(GPick(r, false))
+
+    out
+
+private search_from[T: Target](s: *UnitSearch, q: usize, cost: i64)
+    if s.nodes >= SEARCH_LIMIT && s.best_cost >= 0 then return
+
+    s.nodes += 1
+
+    if s.best_cost >= 0 && cost >= s.best_cost then return
+
+    if q == s.order.len()
+        s.best_cost = cost
+        s.best = buf()
+        s.best.extend(s.pick.view())
+        return
+
+    val k = s.order[q]
+
+    for p in choices(s.vars[k])
+        if fits[T](s, k, p, q)
+            s.pick[k] = p
+            search_from[T](s, q + 1, cost + cost_of[T](s.vars[k], p))
+
+    s.pick[k] = GPick(NOREG, false)
+
+// -- copies by register --------------------------------------------------------------------------------------
+
+// The copy role whose form writes register `dst` from register `src` of bank `bank`: one whose form's
+// result class holds `dst` and whose operand class holds `src` (D1573).
+copy_by_regs[T: Target](bank: u32, dst: PReg, src: PReg) -> Option[T::L::Op]
+    val t = T.description()
+
+    for r in t.roles.copies
+        val d = desc_of(t, r.form)
+        var to_ok = false
+        var from_ok = false
+
+        for o in d.operands
+            o.kind match
+                OkReg(c) ->
+                    val k = class_desc_of(t, c)
+
+                    if k.bank == bank
+                        if writes_value(o) && k.regs.contains(dst) then to_ok = true
+
+                        if reads_value(o) && !writes_value(o) && k.regs.contains(src) then from_ok = true
+                _ -> ()
+
+        if to_ok && from_ok then return Some(r.form)
+
+    None
+
+// -- the walk ----------------------------------------------------------------------------------------------
+
+// The local allocator's state for one function.
+struct Local
+    // The register of each value; `NOREG` for one never in a register (a parameter, kept in its slot).
+    reg: Buf[PReg]
+    // Each value's frame slot, or -1 before it has one; and whether the slot holds the value.
+    slot: Buf[i64]
+    stored: Buf[bool]
+    // Whether a block other than its own reads the value.
+    global: Buf[bool]
+    // In the block being walked: the values in registers, each with the value that holds it now (itself,
+    // or a reload or copy of it) and the register.
+    held: Buf[usize]
+    holder: Buf[ValueId]
+    in_reg: Buf[PReg]
+    // How many spill slots were made.
+    spills: u32
+    swaps: u32
+
+private grow_to[L: Level](f: &Func[L], c: *Local)
+    while c.reg.len() < f.values.len()
+        c.reg.push(NOREG)
+        c.slot.push(-1)
+        c.stored.push(false)
+        c.global.push(false)
+
+// The slot of value `v`, made where it has none.
+private slot_of[T: Target](f: &Func[T::L], c: *Local, v: usize) -> SlotId
+    grow_to(f, c)
+
+    if c.slot[v] < 0
+        val bytes = T.slot_bytes(f.values[v].ty)
+        val align = if bytes > T.stack_align() then T.stack_align() else bytes
+
+        c.slot[v] = i64(u32(f.slot(s"spill${v}", u64(bytes), align)))
+        c.spills += 1
+
+    SlotId(u32(c.slot[v]))
+
+// Where value `v` is held in a register in the block being walked, if it is.
+private held_at(c: *Local, v: usize) -> i64
+    for k in 0..<c.held.len()
+        if c.held[k] == v then return i64(k)
+
+    -1
+
+private unhold(c: *Local, v: usize)
+    val k = held_at(c, v)
+
+    if k >= 0
+        c.held.remove(usize(k))
+        c.holder.remove(usize(k))
+        c.in_reg.remove(usize(k))
+
+private hold(c: *Local, v: usize, h: ValueId, r: PReg)
+    unhold(c, v)
+    c.held.push(v)
+    c.holder.push(h)
+    c.in_reg.push(r)
+
+// Stores value `v`, held by `h`, to its slot at the end of block `b`, where its slot does not hold it yet.
+private store[T: Target](f: &Func[T::L], c: *Local, b: BlockId, v: usize, h: ValueId, loc: LocId)
+    grow_to(f, c)
+
+    if c.stored[v] then return
+
+    var args: Buf[ValueId] = buf()
+
+    args.push(h)
+    makeEffect(f, b, T.spill_op(f.values[v].ty, slot_of[T](f, c, v)), args, loc)
+    c.stored[v] = true
+
+// A value of `v`'s class holding `v` in register `r`, made at the end of block `b`: a copy from `h` in
+// `from` where a copy role moves between the two, else a reload from `v`'s slot.
+private bring[T: Target](f: &Func[T::L], c: *Local, b: BlockId, v: usize, h: ValueId, from: PReg, r: PReg, loc: LocId) -> ValueId
+    val ty = f.values[v].ty
+    val bank = T.bank_of(ty)
+    val made = if from != NOREG && copy_by_regs[T](bank, r, from) is Some(op)
+        var args: Buf[ValueId] = buf()
+
+        args.push(h)
+        makeValue(f, b, op, args, ty, loc)
+    else
+        makeValue(f, b, T.reload_op(ty, slot_of[T](f, c, v)), buf(), ty, loc)
+
+    grow_to(f, c)
+    c.reg[made.ix()] = r
+    made
+
+// The last place each value is read in `insts` (by an operand or as a branch argument), or -1.
+private last_uses[L: Level](f: &Func[L], insts: Buf[InstId]) -> Buf[i64]
+    var out: Buf[i64] = buf_filled(f.values.len(), -1)
+
+    for k in 0..<insts.len()
+        for u in usesOf(f, insts[k])
+            out[u] = i64(k)
+
+    out
+
+// Allocates `f`, a flat function with a body, by the local allocator (D1571); the assignment, or the first
+// thing that could not be allocated.
+allocate_local[T: Target](f: &Func[T::L]) -> Result[Assignment, string]
+    val entry = f.entry()
+
+    if f.block_at(entry).nparams > 0 then return Err(s"@${f.name}: the entry block has parameters, which the local allocator cannot place")
+
+    split_edges[T](f)
+
+    val cfg = cfg_of(f)
+    val live = liveness(f, cfg)
+    var c = Local(buf(), buf(), buf(), buf(), buf(), buf(), buf(), 0, 0)
+
+    grow_to(f, &c)
+
+    // A value another block reads lives there in its slot; a block's parameter is its slot.
+    for b in cfg.rpo
+        for v in 0..<live.live_in[b].len()
+            if live.live_in[b][v] then c.global[v] = true
+
+        val blk = f.block_at(BlockId(u32(b)))
+
+        for k in 0..<blk.nparams
+            val p = blk.param(k).ix()
+
+            slot_of[T](f, &c, p)
+            c.stored[p] = true
+
+    val risky = risky_units[T]()
+    val folds = fold_table(T.description())
+
+    for b in cfg.rpo
+        val e = walk_block[T](f, &c, BlockId(u32(b)), live.live_out[b], risky, folds)
+
+        if e != "" then return Err(e)
+
+    // The parameters are slots now, so no block has any and no branch passes any.
+    for b in 0..<f.blocks.len()
+        var blk = f.blocks[b]
+
+        blk.nparams = 0
+        f.blocks[b] = blk
+
+    for i in 0..<f.insts.len()
+        val n = f.insts[i]
+
+        for k in 0..<n.succ_len
+            if f.succ(InstId(u32(i)), k).args_len > 0 then setSuccArgs(f, InstId(u32(i)), k, buf())
+
+    grow_to(f, &c)
+
+    var saved: Buf[PReg] = buf()
+
+    for v in 0..<c.reg.len()
+        val r = c.reg[v]
+
+        if r != NOREG && holds(T.callee_saved(T.bank_of(f.values[v].ty)), r) && !saved.contains(r) then saved.push(r)
+
+    Ok(Assignment(c.reg, c.spills, c.swaps, saved))
+end allocate_local
+
+// Every edge that passes values and leaves a branch with more than one target made a block of its own,
+// which jumps with them: so each edge's moves have a place of their own.
+private split_edges[T: Target](f: &Func[T::L])
+    val nb = f.blocks.len()
+
+    for b in 0..<nb
+        val t = f.last(BlockId(u32(b))) match
+            Some(x) -> x
+            None -> continue
+        val n = f.inst_at(t)
+
+        if n.succ_len < 2 then continue
+
+        for k in 0..<n.succ_len
+            val s = f.succ(t, k)
+
+            if s.args_len == 0 then continue
+
+            var args: Buf[ValueId] = buf()
+
+            for a in f.succ_args(s)
+                args.push(a)
+
+            var none: Buf[T::L::Ty] = buf()
+            val e = f.block(RegionId(0), none.view(), "edge")
+            var targets: Buf[(BlockId, []const ValueId)] = buf()
+            var nres: Buf[T::L::Ty] = buf()
+            var noargs: Buf[ValueId] = buf()
+
+            targets.push((s.block, args.view()))
+            f.inst(e, T.jump_op(), noargs.view(), nres.view(), targets.view(), 0, "", n.loc)
+            retarget(f, t, k, e)
+
+// Walks block `b`, group by group; the first refusal, or "".
+private walk_block[T: Target](f: &Func[T::L], c: *Local, b: BlockId, live_out: Buf[bool], risky: Buf[u32], folds: Buf[Fold[T::L::Op]]) -> string
+    c.held.clear()
+    c.holder.clear()
+    c.in_reg.clear()
+
+    val old = takeBlock(f, b)
+    val groups = groups_of[T](f, old, risky) match
+        Ok(g) -> g
+        Err(e) -> return e
+    val last = last_uses(f, old)
+
+    for (first, end) in groups
+        val e = walk_group[T](f, c, b, old, first, end, last, live_out, folds)
+
+        if e != "" then return e
+
+    ""
+
+// Whether value `v` is live after place `k` of the block: read later in it, or live out of it.
+private live_after(last: Buf[i64], live_out: Buf[bool], v: usize, k: usize) -> bool =
+    (v < last.len() && last[v] > i64(k)) || (v < live_out.len() && live_out[v])
+
+// Allocates operations `first` to `end` of `old`, block `b`'s operations, as one group, writing the moves
+// before them, them, and the stores after them into `b`.
+private walk_group[T: Target](f: &Func[T::L], c: *Local, b: BlockId, old: Buf[InstId], first: usize, end: usize, last: Buf[i64], live_out: Buf[bool],
+        folds: Buf[Fold[T::L::Op]]) -> string
+    grow_to(f, c)
+
+    val n = end - first + 1
+    val loc = f.inst_at(old[first]).loc
+
+    // A read from a value in its slot, in no register, folded into the member reading the slot (D1454).
+    if n == 1 && f.inst_at(old[first]).succ_len == 0
+        val i = old[first]
+        val op = f.inst_at(i).op
+
+        for r in folds_for(folds, op)
+            val k = folds[usize(r)].arg
+            val v = f.arg(i, k).ix()
+
+            if held_at(c, v) < 0 && c.stored[v]
+                var args: Buf[ValueId] = buf()
+
+                for j in 0..<f.inst_at(i).args_len
+                    if j != k then args.push(f.arg(i, j))
+
+                foldOp(f, i, fold_into(folds[usize(r)], op, slot_of[T](f, c, v)), args)
+                break
+
+    // The values of the group.
+    var vars: Buf[GVar] = buf()
+    var calls: Buf[u32] = buf()
+    var shapes: Buf[LShape] = buf()
+
+    for k in 0..<n
+        shapes.push(local_shape[T](f, old[first + k]))
+
+        if shapes[k].call then calls.push(u32(k))
+
+    for k in 0..<n
+        val sh = shapes[k]
+
+        for u in sh.uses
+            var at: i64 = -1
+
+            for x in 0..<vars.len()
+                if vars[x].v == u.v then at = i64(x)
+
+            if at < 0
+                val h = held_at(c, u.v)
+                // An operand made inside the group is its own result, already listed.
+                vars.push(GVar(u.v, 0, 0, 2 * u32(k), live_after(last, live_out, u.v, end), u.allowed, if h >= 0 then c.in_reg[usize(h)] else NOREG,
+                    c.stored[u.v], T.bank_of(f.values[u.v].ty), -1))
+                at = i64(vars.len() - 1)
+            else
+                var x = vars[usize(at)]
+
+                x.allowed = meet(x.allowed, u.allowed)
+                x.hi = 2 * u32(k)
+                vars[usize(at)] = x
+
+        for d in sh.defs
+            vars.push(GVar(d.v, 1, 2 * u32(k) + 1, 2 * u32(k) + 1, live_after(last, live_out, d.v, end), d.allowed, NOREG, false, T.bank_of(f.values[d.v].ty), -1))
+
+        for (ua, da) in sh.ties
+            var uv: i64 = -1
+            var dv: i64 = -1
+
+            for x in 0..<vars.len()
+                if usize(ua) < sh.uses.len() && vars[x].v == sh.uses[usize(ua)].v then uv = i64(x)
+
+                if usize(da) < sh.defs.len() && vars[x].v == sh.defs[usize(da)].v then dv = i64(x)
+
+            if uv >= 0 && dv >= 0
+                var x = vars[usize(dv)]
+
+                x.tie = uv
+                vars[usize(dv)] = x
+
+    // A result read later in the group lives to its last read there.
+    for x in 0..<vars.len()
+        if vars[x].kind == 1
+            var y = vars[x]
+
+            for k in 0..<n
+                for u in shapes[k].uses
+                    if u.v == y.v && 2 * u32(k) > y.hi then y.hi = 2 * u32(k)
+
+            vars[x] = y
+
+    // A value named twice as a result is defined twice: a description defect the verifier refuses first.
+    for x in 0..<vars.len()
+        if vars[x].allowed.is_empty() then return "@" + f.name + s": value ${vars[x].v} of '${T.op_word(f.inst_at(old[first]).op)}' has no register its class and its operand allow"
+
+    // Each value in a register across the group that the group does not name.
+    for k in 0..<c.held.len()
+        val v = c.held[k]
+        var named = false
+
+        for x in vars
+            if x.v == v then named = true
+
+        if named || !live_after(last, live_out, v, if first == 0 then 0 else first - 1) then continue
+
+        if first == 0 && !live_after(last, live_out, v, 0) && (last[v] < 0) then continue
+
+        vars.push(GVar(v, 2, 0, 2 * u32(n) - 1, true, buf(), c.in_reg[k], c.stored[v], T.bank_of(f.values[v].ty), -1))
+
+    // The search, the most constrained values first and those the group does not name last.
+    var order: Buf[usize] = buf()
+
+    for kind in [0, 1]
+        for x in 0..<vars.len()
+            if vars[x].kind == u32(kind) then order.push(x)
+
+    order.sort_stable_by((a, b) -> vars[a].kind == 2 && vars[b].kind != 2 || (vars[a].kind != 2 && vars[b].kind != 2 && vars[a].allowed.len() < vars[b].allowed.len()))
+
+    for x in 0..<vars.len()
+        if vars[x].kind == 2 then order.push(x)
+
+    var s = UnitSearch(vars, calls, 2 * u32(n) - 1, order, buf_filled(vars.len(), GPick(NOREG, false)), buf(), -1, 0)
+
+    search_from[T](&s, 0, 0)
+
+    if s.best_cost < 0
+        return "@" + f.name + s": no assignment of registers holds the operands and results of '${T.op_word(f.inst_at(old[first]).op)}'" +
+            (if n > 1 then s" and the ${n - 1} operations its state binds to it" else "")
+
+    val pick = s.best
+
+    // Out of registers: each value pushed out, and each operand that leaves its register, stored first.
+    for x in 0..<vars.len()
+        val y = vars[x]
+        val p = pick[x]
+        val h = held_at(c, y.v)
+
+        if y.kind == 2 && p.reg == NOREG
+            store[T](f, c, b, y.v, c.holder[usize(h)], loc)
+            unhold(c, y.v)
+        elif y.kind == 0 && y.after && !p.stays && h >= 0
+            store[T](f, c, b, y.v, c.holder[usize(h)], loc)
+
+    // The operands into place, as one parallel move.
+    var pending: Buf[usize] = buf()
+    var holder_of: Buf[ValueId] = buf()
+
+    for x in 0..<vars.len()
+        val h = held_at(c, vars[x].v)
+
+        holder_of.push(if h >= 0 then c.holder[usize(h)] else ValueId(u32(vars[x].v)))
+
+        if vars[x].kind == 0 && pick[x].reg != vars[x].cur then pending.push(x)
+
+    var cur: Buf[PReg] = buf()
+
+    for x in 0..<vars.len()
+        cur.push(if vars[x].kind == 2 && pick[x].reg == NOREG then NOREG else vars[x].cur)
+
+    while !pending.is_empty()
+        var done = false
+
+        for q in 0..<pending.len()
+            val x = pending[q]
+            val y = vars[x]
+            val to = pick[x].reg
+            var free = true
+
+            // Free: no other value that still needs its register sits on a unit of the target.
+            for z in 0..<vars.len()
+                if z != x && cur[z] != NOREG && vars[z].bank == y.bank && aliased[T](y.bank, to, cur[z]) then free = false
+
+            if !free then continue
+
+            if cur[x] != NOREG && copy_by_regs[T](y.bank, to, cur[x]).is_none()
+                store[T](f, c, b, y.v, holder_of[x], loc)
+
+            holder_of[x] = bring[T](f, c, b, y.v, holder_of[x], cur[x], to, loc)
+            cur[x] = to
+            pending.remove(q)
+            done = true
+            break
+
+        if done then continue
+
+        // A cycle: one of its values goes through its slot.
+        val x = pending[0]
+
+        if cur[x] != NOREG
+            store[T](f, c, b, vars[x].v, holder_of[x], loc)
+            cur[x] = NOREG
+            c.swaps += 1
+        else
+            return "@" + f.name + s": the operands of '${T.op_word(f.inst_at(old[first]).op)}' cannot be moved into place"
+
+    // An edge's values into its target's parameter slots, before the branch that takes it.
+    val tail = old[end]
+
+    if f.inst_at(tail).succ_len > 0
+        val e = edge_moves[T](f, c, b, tail, loc)
+
+        if e != "" then return e
+
+    // The operations, each reading its operands' holders and its results in their registers.
+    for k in 0..<n
+        val i = old[first + k]
+
+        for u in shapes[k].uses
+            for x in 0..<vars.len()
+                if vars[x].v == u.v && vars[x].kind == 0 then setOperand(f, i, u.at, holder_of[x])
+
+        keep(f, b, i)
+
+        for d in shapes[k].defs
+            for x in 0..<vars.len()
+                if vars[x].v == d.v && vars[x].kind == 1 then c.reg[d.v] = pick[x].reg
+
+    // What the group leaves in registers: each operand that stays, each result read later.
+    for x in 0..<vars.len()
+        val y = vars[x]
+
+        if y.kind == 0
+            if pick[x].stays then hold(c, y.v, holder_of[x], pick[x].reg) else unhold(c, y.v)
+        elif y.kind == 1
+            if y.after then hold(c, y.v, ValueId(u32(y.v)), pick[x].reg)
+
+    // Each result another block reads, stored once.
+    for x in 0..<vars.len()
+        val y = vars[x]
+
+        if y.kind == 1 && c.global[y.v] then store[T](f, c, b, y.v, ValueId(u32(y.v)), loc)
+
+    // What is no longer live leaves the registers.
+    var gone: Buf[usize] = buf()
+
+    for v in c.held
+        if !live_after(last, live_out, v, end) then gone.push(v)
+
+    for v in gone
+        unhold(c, v)
+
+    ""
+end walk_group
+
+// The moves of branch `t`'s edges at the end of block `b` (D1571): every value it passes stored in its own
+// slot, then each target parameter's slot written from the slot of the value passed to it, as one parallel
+// move of slots, a cycle broken through a slot of its own.
+private edge_moves[T: Target](f: &Func[T::L], c: *Local, b: BlockId, t: InstId, loc: LocId) -> string
+    val n = f.inst_at(t)
+
+    for k in 0..<n.succ_len
+        val s = f.succ(t, k)
+        val sb = f.block_at(s.block)
+        var args: Buf[usize] = buf()
+
+        for a in f.succ_args(s)
+            args.push(a.ix())
+
+        for a in args
+            val h = held_at(c, a)
+
+            if h >= 0 then store[T](f, c, b, a, c.holder[usize(h)], loc)
+
+            if !c.stored[a] then return "@" + f.name + s": value ${a} is passed to ^${sb.name} and is in no register and no slot"
+
+        // Each move: the parameter's slot from the slot holding the value passed.
+        var dst: Buf[SlotId] = buf()
+        var src: Buf[SlotId] = buf()
+        var ty: Buf[T::L::Ty] = buf()
+
+        for j in 0..<args.len()
+            val p = sb.param(u32(j)).ix()
+
+            if p == args[j] then continue
+
+            dst.push(slot_of[T](f, c, p))
+            src.push(slot_of[T](f, c, args[j]))
+            ty.push(f.values[p].ty)
+
+        while !dst.is_empty()
+            var at: i64 = -1
+
+            for q in 0..<dst.len()
+                var read = false
+
+                for r in 0..<src.len()
+                    if r != q && src[r] == dst[q] then read = true
+
+                if !read
+                    at = i64(q)
+                    break
+
+            if at < 0
+                // A cycle: the first move's source copied to a slot of its own, which its readers read.
+                val tmp = SlotId(u32(f.slot(s"swap${c.swaps}", u64(T.slot_bytes(ty[0])), 1)))
+                val old = src[0]
+
+                c.swaps += 1
+                copy_slot[T](f, c, b, ty[0], old, tmp, loc)
+
+                for r in 0..<src.len()
+                    if src[r] == old then src[r] = tmp
+
+                continue
+
+            val q = usize(at)
+
+            if dst[q] != src[q] then copy_slot[T](f, c, b, ty[q], src[q], dst[q], loc)
+
+            dst.remove(q)
+            src.remove(q)
+            ty.remove(q)
+
+    // Nothing is in a register past the branch.
+    c.held.clear()
+    c.holder.clear()
+    c.in_reg.clear()
+    ""
+end edge_moves
+
+// Slot `from` copied to slot `to` through the first register of class `ty`, at the end of block `b`.
+private copy_slot[T: Target](f: &Func[T::L], c: *Local, b: BlockId, ty: T::L::Ty, from: SlotId, to: SlotId, loc: LocId)
+    val v = makeValue(f, b, T.reload_op(ty, from), buf(), ty, loc)
+    var args: Buf[ValueId] = buf()
+
+    grow_to(f, c)
+    c.reg[v.ix()] = class_regs[T](ty)[0]
+    args.push(v)
+    makeEffect(f, b, T.spill_op(ty, to), args, loc)
