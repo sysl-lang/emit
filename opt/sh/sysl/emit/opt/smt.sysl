@@ -1,6 +1,7 @@
 module sh.sysl.emit.opt
 
 import sysl.buf.{Buf, buf}
+import sysl.text.{str_builder}
 import sh.sysl.emit.ir.*
 
 // The solver tier (`docs/optimizer.md § What is proved`, D347): a rule at one assignment of widths as
@@ -81,6 +82,26 @@ private trailing(a: string, w: u32) -> string
 
     out
 
+// How many zeros are above the highest set bit of `a`'s `w` bits, as `w` bits.
+private leading(a: string, w: u32) -> string
+    var out = bv(i64(w), w)
+
+    for k in 0..<w
+        out = s"(ite (= ((_ extract ${k} ${k}) ${a}) #b1) ${bv(i64(w - 1 - k), w)} ${out})"
+
+    out
+
+// `a`'s `w` bits in pieces of `size` bits, in the other order.
+private reversed(a: string, w: u32, size: u32) -> string
+    if w == size then return a
+
+    var out = "(concat"
+
+    for k in 0..<(w / size)
+        out = out + s" ((_ extract ${k * size + size - 1} ${k * size}) ${a})"
+
+    out + ")"
+
 private cc_smt(cc: Cc) -> string = cc match
     CcEq -> "="
     CcNe -> "distinct"
@@ -120,7 +141,12 @@ private encoded(op: Op, xs: Buf[Sm], to: u32) -> Sm
                 _ -> ""
 
             if on == "" then no() else Sm(false, s"(${name} ${a.v} ${b})", either(poison, on), w)
-        OpNeg(m) -> if m == OvWrap then Sm(false, s"(bvneg ${a.v})", poison, w) else no()
+        // `neg` is `0 − x`, and overflows as that subtraction does.
+        OpNeg(m) -> m match
+            OvWrap -> Sm(false, s"(bvneg ${a.v})", poison, w)
+            OvPoison(SgS) -> Sm(false, s"(bvneg ${a.v})", either(poison, overflows("bvsub", bv(0, w), a.v, w, true)), w)
+            OvPoison(SgU) -> Sm(false, s"(bvneg ${a.v})", either(poison, overflows("bvsub", bv(0, w), a.v, w, false)), w)
+            _ -> no()
         // `abs` of the least signed value is itself, or poison with `poison.s`.
         OpAbs(m) ->
             val negative = s"(bvslt ${a.v} ${bv(0, w)})"
@@ -179,9 +205,21 @@ private encoded(op: Op, xs: Buf[Sm], to: u32) -> Sm
 
             Sm(false, s"(${name} ${a.v} ${b})", either(poison, if signed then either(zero, min) else zero), w)
         OpCount(k) -> k match
-            CtPopcnt -> Sm(false, popcount(a.v, w), poison, w)
-            CtCtz -> Sm(false, trailing(a.v, w), poison, w)
-            _ -> no()
+            CtPopcnt -> if xs.len() == 1 then Sm(false, popcount(a.v, w), poison, w) else no()
+            CtCtz -> if xs.len() == 1 then Sm(false, trailing(a.v, w), poison, w) else no()
+            CtClz -> if xs.len() == 1 then Sm(false, leading(a.v, w), poison, w) else no()
+            CtBswap -> if xs.len() == 1 && w % 8 == 0 then Sm(false, reversed(a.v, w, 8), poison, w) else no()
+            CtBitrev -> if xs.len() == 1 then Sm(false, reversed(a.v, w, 1), poison, w) else no()
+            // The amount is taken modulo the width; a shift by the width gives 0, so an amount of 0
+            // gives the value back.
+            CtRotl | CtRotr ->
+                if xs.len() != 2 || xs[1].w != w then return no()
+
+                val by = s"(bvurem ${xs[1].v} ${bv(i64(w), w)})"
+                val back = s"(bvsub ${bv(i64(w), w)} ${by})"
+                val (first, second) = if k == CtRotl then ("bvshl", "bvlshr") else ("bvlshr", "bvshl")
+
+                Sm(false, s"(bvor (${first} ${a.v} ${by}) (${second} ${a.v} ${back}))", poison, w)
         OpCmp(cc) ->
             if xs.len() != 2 || xs[1].w != w then return no()
 
@@ -193,7 +231,16 @@ private encoded(op: Op, xs: Buf[Sm], to: u32) -> Sm
 
             Sm(false, s"(ite ${c} ${xs[1].v} ${xs[2].v})", either(a.p, s"(ite ${c} ${xs[1].p} ${xs[2].p})"), xs[1].w)
         OpExt(signed, _) -> if to > w then Sm(false, wider(a.v, to - w, signed), poison, to) else no()
-        OpTrunc(m, _) -> if to < w && m == TrWrap then Sm(false, s"((_ extract ${to - 1} 0) ${a.v})", poison, to) else no()
+        // A `poison` mode's value is poison where it does not come back by the extension of its sign.
+        OpTrunc(m, _) ->
+            if to >= w then return no()
+
+            val cut = s"((_ extract ${to - 1} 0) ${a.v})"
+
+            m match
+                TrWrap -> Sm(false, cut, poison, to)
+                TrPoisonU -> Sm(false, cut, either(poison, s"(distinct ${wider(cut, w - to, false)} ${a.v})"), to)
+                TrPoisonS -> Sm(false, cut, either(poison, s"(distinct ${wider(cut, w - to, true)} ${a.v})"), to)
         _ -> no()
 end encoded
 
@@ -336,3 +383,262 @@ end rule_queries
 
 // What goes before the queries of one solver run: bit-vectors only, and a limit on each answer.
 val SOLVER_HEADER: string = "(set-logic QF_BV)\n(set-option :timeout 60000)\n"
+
+// -- the solver tier of the fact transfer functions (D1100) ----------------------------------------
+
+// A word as the solver sees it (`transfer.sysl`'s `Word`): a bit-vector term of `w` bits. Each
+// operation over a term is named by a `define-fun` pushed to `defs`, so a term the transfer functions
+// read many times is written once; a word of constants alone, which has no `defs`, is written out
+// where it is used.
+struct Sw
+    e: string
+    w: u32
+    defs: Option[Buf[string]]
+
+private defs_of(a: Sw, b: Sw) -> Option[Buf[string]] = if a.defs.is_some() then a.defs else b.defs
+
+private named(defs: Option[Buf[string]], e: string, w: u32) -> Sw = defs match
+    Some(d) ->
+        val name = s"t${d.len()}"
+
+        d.push(s"(define-fun ${name} () (_ BitVec ${w}) ${e})\n")
+        Sw(name, w, defs)
+    None -> Sw(e, w, None)
+
+private binary(op: string, a: Sw, b: Sw) -> Sw = named(defs_of(a, b), s"(${op} ${a.e} ${b.e})", a.w)
+
+private test(op: string, a: Sw, b: Sw) -> Sw = named(defs_of(a, b), s"(ite (${op} ${a.e} ${b.e}) #b1 #b0)", 1)
+
+impl Word for Sw
+    lit(v: u128, w: u32) -> Sw = Sw(s"(_ bv${v & mask_of(w)} ${w})", w, None)
+    width(self) -> u32 = self.w
+    band(self, o: Sw) -> Sw = binary("bvand", self, o)
+    bor(self, o: Sw) -> Sw = binary("bvor", self, o)
+    bxor(self, o: Sw) -> Sw = binary("bvxor", self, o)
+    bnot(self) -> Sw = named(self.defs, s"(bvnot ${self.e})", self.w)
+    add(self, o: Sw) -> Sw = binary("bvadd", self, o)
+    sub(self, o: Sw) -> Sw = binary("bvsub", self, o)
+    mul(self, o: Sw) -> Sw = binary("bvmul", self, o)
+    udiv(self, o: Sw) -> Sw = binary("bvudiv", self, o)
+    urem(self, o: Sw) -> Sw = binary("bvurem", self, o)
+    shl(self, o: Sw) -> Sw = binary("bvshl", self, o)
+    lshr(self, o: Sw) -> Sw = binary("bvlshr", self, o)
+    eq(self, o: Sw) -> Sw = test("=", self, o)
+    ult(self, o: Sw) -> Sw = test("bvult", self, o)
+    ule(self, o: Sw) -> Sw = test("bvule", self, o)
+    slt(self, o: Sw) -> Sw = test("bvslt", self, o)
+    sle(self, o: Sw) -> Sw = test("bvsle", self, o)
+    pick(self, a: Sw, b: Sw) -> Sw = named(defs_of(self, Sw("", 0, defs_of(a, b))), s"(ite (= ${self.e} #b1) ${a.e} ${b.e})", a.w)
+    zext(self, to: u32) -> Sw = if to == self.w then self else named(self.defs, s"((_ zero_extend ${to - self.w}) ${self.e})", to)
+    sext(self, to: u32) -> Sw = if to == self.w then self else named(self.defs, s"((_ sign_extend ${to - self.w}) ${self.e})", to)
+    trunc(self, to: u32) -> Sw = if to == self.w then self else named(self.defs, s"((_ extract ${to - 1} 0) ${self.e})", to)
+    bit(self, k: u32) -> Sw = named(self.defs, s"((_ extract ${k} ${k}) ${self.e})", 1)
+
+// What a node's transfer function is given: the operation, its operands' facts as solver terms, and
+// the widths the operands' and the node's facts are kept at, as `t_node_bits` takes them.
+struct NodeArgs
+    op: Op
+    a: KFacts[Sw]
+    b: KFacts[Sw]
+    c: KFacts[Sw]
+    wa: u32
+    wb: u32
+    w: u32
+
+// A transfer function as a query asks about it: the part of a node's facts that `t_node_bits`,
+// `t_node_range` or `t_node_sound` gives, or a planted one. The other parts may be anything.
+type Transfer = &Fn(NodeArgs, Part) -> KFacts[Sw]
+
+// The transfer functions of `transfer.sysl`, part by part.
+the_transfer(n: NodeArgs, part: Part) -> KFacts[Sw]
+    val none = t_opaque(Sw.lit(0, 1))
+
+    part match
+        PtBits -> KFacts(t_node_bits(n.op, n.a, n.b, n.c, n.wa, n.wb, n.w), none.range, none.sound)
+        PtRange -> KFacts(none.bits, t_node_range(n.op, n.a, n.b, n.c, n.wa, n.wb, n.w), none.sound)
+        PtSound -> KFacts(none.bits, none.range, t_node_sound(n.op, n.a, n.b, n.c, n.wa, n.wb, n.w))
+
+// That the value `v` fits bits `b`, and that it lies in range `r`.
+private fits_bits(b: KBits[Sw], v: string) -> string = s"(and (= (bvand ${v} ${b.zero.e}) (_ bv0 ${b.zero.w})) (= (bvand ${v} ${b.one.e}) ${b.one.e}))"
+
+private within(r: KRange[Sw], v: string) -> string =
+    s"(or (= ${r.known.e} #b0) (and (bvule ${r.ulo.e} ${v}) (bvule ${v} ${r.uhi.e}) (bvsle ${r.slo.e} ${v}) (bvsle ${v} ${r.shi.e})))"
+
+// That `part` of facts `f` does not hold of the value `v`, poison where `p`: what a refutation shows.
+private fails(part: Part, f: KFacts[Sw], v: string, p: string) -> string = part match
+    PtBits -> s"(and (not ${p}) (not ${fits_bits(f.bits, v)}))"
+    PtRange -> s"(and (not ${p}) (not ${within(f.range, v)}))"
+    PtSound -> s"(and (= ${f.sound.e} #b1) ${p})"
+
+// Value `k` of a query: `x{k}` of `w` bits, poison where `p{k}`, with facts kept at `fw` bits (0 for
+// none). The declarations and the assumptions that its facts hold of it — a fact holds where the value
+// is not poison, and a sound value is not — and the facts as words.
+private fact_value(k: u32, w: u32, fw: u32, defs: Buf[string]) -> (string, KFacts[Sw])
+    val word = (name: string, n: u32) -> Sw(s"${name}${k}", n, Some(defs))
+    var out = s"(declare-const x${k} (_ BitVec ${w}))\n(declare-const p${k} Bool)\n(declare-const s${k} (_ BitVec 1))\n"
+
+    out = out + s"(assert (=> (= s${k} #b1) (not p${k})))\n"
+
+    if fw == 0 then return (out, t_opaque(word("s", 1)))
+
+    for name in ["z", "o", "lo", "hi", "slo", "shi"]
+        out = out + s"(declare-const ${name}${k} (_ BitVec ${fw}))\n"
+
+    out = out + s"(declare-const r${k} (_ BitVec 1))\n"
+
+    val f = KFacts(KBits(word("z", fw), word("o", fw)), KRange(word("r", 1), word("lo", fw), word("hi", fw), word("slo", fw), word("shi", fw)), word("s", 1))
+
+    (out + s"(assert (or p${k} (and ${fits_bits(f.bits, s"x${k}")} ${within(f.range, s"x${k}")})))\n", f)
+
+// `op` over `xs` as a fact query reads it: `encoded`, and the pointer operations on addresses, a
+// pointer being an integer of its width (D698). An `inbounds` `ptr.add` may be poison anywhere, `q`.
+private fact_encoded(op: Op, xs: Buf[Sm], to: u32) -> Sm = op match
+    OpPtrAdd(inbounds) ->
+        if xs.len() != 2 || xs[1].w != xs[0].w then return no()
+
+        Sm(false, s"(bvadd ${xs[0].v} ${xs[1].v})", either(either(xs[0].p, xs[1].p), if inbounds then "q" else "false"), xs[0].w)
+    OpPtrAddr -> if xs.len() == 1 then xs[0] else no()
+    OpPtrWithAddr -> if xs.len() == 2 && xs[1].w == xs[0].w then Sm(false, xs[1].v, either(xs[0].p, xs[1].p), xs[0].w) else no()
+    _ -> encoded(op, xs, to)
+
+// The query that the encoding a fact query reads `op` by, over the constants `args` (each a value and
+// its width), gives `value` of `to` bits, or poison where `poison`: `unsat` where it does, "" where it
+// has no encoding. The driver's tests hold each encoding to the interpreter by it.
+encoding_query(op: Op, args: Buf[(u64, u32)], to: u32, value: u64, poison: bool) -> string
+    var xs: Buf[Sm] = buf()
+
+    for (v, w) in args
+        xs.push(Sm(false, bv(i64.wrap(v), w), "false", w))
+
+    val r = fact_encoded(op, xs, to)
+
+    if r.bad || r.w != to then return ""
+
+    val claim = if poison then s"(not ${r.p})" else s"(or ${r.p} (distinct ${r.v} ${bv(i64.wrap(value), to)}))"
+
+    s"(push)\n(declare-const q Bool)\n(assert (not q))\n(assert ${claim})\n(check-sat)\n(pop)\n"
+
+// Whether facts are kept at `w` bits.
+private kept_at(w: u32) -> u32 = if w > 64 then 0 else w
+
+// The query that `part` of node `op`'s facts, as `transfer` makes them, holds of the node's value:
+// operands of `ws` bits, the node's of `to`. "" where the operation has no encoding at those widths, or
+// `part` is bits or a range and none are kept at `to`. `unsat` is a proof at those widths.
+fact_query_by(transfer: Transfer, op: Op, part: Part, ws: Buf[u32], to: u32) -> string
+    if part != PtSound && kept_at(to) == 0 then return ""
+
+    var defs: Buf[string] = buf()
+    var out = "(push)\n"
+    var fs: Buf[KFacts[Sw]] = buf()
+    var xs: Buf[Sm] = buf()
+
+    for k in 0..<ws.len()
+        val (text, f) = fact_value(u32(k), ws[k], kept_at(ws[k]), defs)
+
+        out = out + text
+        fs.push(f)
+        xs.push(Sm(false, s"x${k}", s"p${k}", ws[k]))
+
+    if op == OpPtrAdd(true) then out = out + "(declare-const q Bool)\n"
+
+    val r = fact_encoded(op, xs, to)
+
+    if r.bad || r.w != to then return ""
+
+    val opaque = t_opaque(Sw.lit(1, 1))
+    val at = (k: usize) -> if k < fs.len() then fs[k] else opaque
+    val width = (k: usize) -> if k < ws.len() then kept_at(ws[k]) else 0
+    val f = transfer(NodeArgs(op, at(0), at(1), at(2), width(0), width(1), kept_at(to)), part)
+    var text = str_builder()
+
+    text.push(out)
+
+    for d in defs
+        text.push(d)
+
+    text.push(s"(assert ${fails(part, f, r.v, r.p)})\n(check-sat)\n(pop)\n")
+    text.finish()
+end fact_query_by
+
+// How many operands node `op` has.
+private operands_of(op: Op) -> u32 = op match
+    OpNot | OpNeg(_) | OpAbs(_) | OpExt(_, _) | OpTrunc(_, _) | OpPtrAddr -> 1
+    OpCount(k) -> if k == CtRotl || k == CtRotr then 2 else 1
+    OpSelect -> 3
+    _ -> 2
+
+// Every query of `part` of node `op`'s facts as `transfer` makes them, over `among`, each with the
+// widest width it involves: one width for the operands and the result (a `select`'s condition is
+// `i1`, a comparison's result too), and for `ext` and `trunc` each pair of widths the operation joins.
+fact_queries_by(transfer: Transfer, op: Op, part: Part, among: []const u32) -> Buf[(u32, string)]
+    var out: Buf[(u32, string)] = buf()
+    val add = (ws: Buf[u32], to: u32, top: u32) ->
+        val q = fact_query_by(transfer, op, part, ws, to)
+
+        if q != "" then out.push((top, q))
+
+    for from in among
+        for to in among
+            var ws: Buf[u32] = buf()
+
+            op match
+                OpExt(_, _) ->
+                    if from < to
+                        ws.push(from)
+                        add(ws, to, to)
+                OpTrunc(_, _) ->
+                    if to < from
+                        ws.push(from)
+                        add(ws, to, from)
+                _ ->
+                    if from == to
+                        for k in 0..<operands_of(op)
+                            ws.push(if op == OpSelect && k == 0 then 1 else from)
+
+                        add(ws, if op is OpCmp(_) then 1 else from, from)
+
+    out
+end fact_queries_by
+
+fact_queries(op: Op, part: Part, among: []const u32) -> Buf[(u32, string)] = fact_queries_by((n: NodeArgs, p: Part) -> the_transfer(n, p), op, part, among)
+
+// The query that `part` of what the lemma `name` gives holds of a value of `w` bits: `narrow`, a
+// value's bits and range narrowing each other (`t_narrow`), or `union`, the facts of one value two ways
+// (`t_union`). "" for `sound`, which neither makes, and where no facts are kept at `w`.
+fact_lemma_query(name: string, part: Part, w: u32) -> string
+    if part == PtSound || kept_at(w) == 0 then return ""
+
+    var defs: Buf[string] = buf()
+    val (first, a) = fact_value(0, w, w, defs)
+    var out = "(push)\n" + first
+    var made = (a.bits, a.range)
+
+    if name == "union"
+        val (second, b) = fact_value(1, w, w, defs)
+
+        out = out + second + "(assert (= x1 x0))\n(assert (= p1 p0))\n"
+        made = t_union(a, b)
+    else made = t_narrow(a.bits, a.range, w)
+
+    var text = str_builder()
+
+    text.push(out)
+
+    for d in defs
+        text.push(d)
+
+    val (bits, range) = made
+
+    text.push(s"(assert ${fails(part, KFacts(bits, range, a.sound), "x0", "p0")})\n(check-sat)\n(pop)\n")
+    text.finish()
+
+// Every query of lemma `name`'s `part` over `among`, each with its width.
+fact_lemma_queries(name: string, part: Part, among: []const u32) -> Buf[(u32, string)]
+    var out: Buf[(u32, string)] = buf()
+
+    for w in among
+        val q = fact_lemma_query(name, part, w)
+
+        if q != "" then out.push((w, q))
+
+    out
