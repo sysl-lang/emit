@@ -8923,6 +8923,16 @@ is found, and that the judgment names that run.
 **Why:** a run that is never compared looks exactly like a run that always agrees. Planting proves the
 comparison reads every run, without inventing a miscompile for each stage.
 
+## D1029. A loop may carry counters of its counter's family
+*2026-12-16 · `interpreter.md` § The fuzzer · D950*
+
+**Decision:** a generated `loop` carries up to two more counters besides its own. Each has the
+counter's type, starts at 0 or a constant below 64, and steps at the loop's `continue` by 1, 2, 4
+or 8. An escape's `continue` passes any value instead.
+**Why:** induction variables one constant apart, or scaled, are what D950's sharing merges at `-O1`.
+Without them the oracle would never test that pass. An escape breaking the recurrence tests the
+case where sharing must not happen.
+
 ## D1050. A pattern is 1 to 8 whole bytes; encodings of different lengths overlap on the bits read first
 *2026-12-16 · `backends.md` § Encoding · refines D171*
 
