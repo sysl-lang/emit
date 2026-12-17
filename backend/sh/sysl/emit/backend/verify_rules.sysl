@@ -1,0 +1,696 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.fmt
+import sh.sysl.emit.ir.{Module, Function, TInt, TFloat, TPtr, float_bits}
+import sh.sysl.emit.interp.{run_func, default_options, IVal, int_val, poison_val, float_val, poison_float, of_u64, Outcome, EReturned,
+    ETrapped, EUndefined}
+
+// The selection check (`docs/backends.md § Checking selection and peepholes`, D153, D1030–D1039): each
+// selection rule runs on **templates**, the smallest IR with its key and side condition, and the machine
+// code it makes must refine the template. The template's meaning is the reference interpreter's (the IR
+// is the spec); the machine code's is its forms' semantics (`sem.sysl`), run here by `run_code` over a
+// machine of its own. Refinement is D261's, as the rule prover of `opt/` states it: undefined behaviour
+// in the IR allows anything; a trap must be the same trap; a poison result allows any value; every other
+// result must be the same in its low bits (D96), and in every bit of its register where the target keeps
+// values of that width extended (A64's `i1`, D122). The machine side is total: it is run under several
+// choices of what the template does not fix — the bits above each narrow input, the state the code
+// starts with, every `unspec` — and every choice must refine.
+//
+// Machine code is held as data (`RuleCode`), not as a target's MIR: blocks of instructions over numbered
+// values, each instruction one form with the values it reads and writes. A form may write several values,
+// and a template's output may be a value or one **unit** of a state (D991), so the check is the same
+// once state units are SSA values (D992, D1009).
+
+// Where a template's output is in the machine: a value, or bit `bit` of state `state`.
+enum RuleOut derives Eq
+    RoValue(v: u32)
+    RoUnit(state: string, bit: u32)
+
+// A branch's target: a block, and the values passed to its parameters.
+struct RuleSucc
+    block: u32
+    args: Buf[u32]
+
+// One instruction: its form's instance, the values it reads and writes (by number), and its successors.
+struct RuleInst[F]
+    op: F
+    args: Buf[u32]
+    results: Buf[u32]
+    succs: Buf[RuleSucc] = buf()
+
+// A block: its parameters, its instructions, and, where it ends the code, the outputs it returns.
+struct RuleBlock[F]
+    params: Buf[u32]
+    insts: Buf[RuleInst[F]]
+    exit: Option[Buf[RuleOut]] = None
+
+// A rule's machine code: its blocks, the first the entry; the width each value has in its register; the
+// value each of the template's parameters arrives in; and the bytes of each frame object it names.
+struct RuleCode[F]
+    blocks: Buf[RuleBlock[F]]
+    widths: Buf[u32]
+    inputs: Buf[u32]
+    slots: Buf[u64] = buf()
+
+// One template: its name (the side condition it stands for), the keys of the rules that ran on it, its IR
+// (a module whose `@main` is the template), and the code the rules made, or why they refused it.
+struct RuleCase[F]
+    name: string
+    keys: Buf[string]
+    ir: &Module
+    code: RuleCode[F]
+    refused: string = ""
+
+// What a state holds where a template starts: `fixed`, or, where it is `None`, any value (D1033).
+struct StateEntry
+    name: string
+    fixed: Option[u64]
+
+// A trap the machine code may end with, by its value (A64's `brk` number), and the IR's kind it is.
+struct TrapKind
+    value: u64
+    kind: string
+
+// A rule the check cannot run, and why: its meaning is the machine model's (D931, D1034).
+struct ModelRule
+    key: string
+    reason: string
+
+// One floating-point operation as `SemHost.sem_float` receives it: `k` of `a`, `b`, `c` (each `aw` bits)
+// answering `w` bits, rounding in mode `rm`.
+struct FloatOp
+    k: SemFloat
+    w: u32
+    aw: u32
+    a: u64
+    b: u64
+    c: u64
+    rm: u64
+
+// A target's floating-point arithmetic: the result of a `FloatOp` and the status flags it raises.
+type FloatArith = &Fn(FloatOp) -> (u64, u32)
+
+// A target's selection rules as the check reads them (D1031): the key of every rule of the table, those
+// left to the machine model with their reason, the templates, what each state holds at the start, the
+// traps, the widths the target keeps extended in their registers, and its floating-point arithmetic, the
+// same `SemHost.sem_float` its interpreter uses.
+struct RuleSet[F]
+    keys: Buf[string]
+    model: Buf[ModelRule]
+    cases: Buf[RuleCase[F]]
+    entry: Buf[StateEntry]
+    traps: Buf[TrapKind]
+    clean: Buf[u32]
+    float: FloatArith
+
+// What the check did: its refusals, one line each, and how many templates it proved by each tier, how many
+// it found refused, and how many assignments of inputs it ran.
+struct RuleReport
+    errors: Buf[string]
+    exhaustive: u32
+    boundary: u32
+    refused: u32
+    assignments: u64
+
+// -- the tiers ------------------------------------------------------------------------------------------
+
+// The widest input every one of whose values is tried (D1032).
+val EXHAUSTIVE_BITS: u32 = 8
+
+// Step 4's 33 boundary values (D935): each integer width's edges, each float format's, and two addresses.
+private val EDGES: []const u64 = [0, 1, 2, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000, 0xffffffff,
+    0x7fffffffffffffff, 0x8000000000000000, 0xffffffffffffffff, 0x7ff8000000000000, 0x7ff0000000000001, 0x7ff0000000000000,
+    0xfff0000000000000, 0x3ff0000000000000, 0x4330000000000000, 0xc3e0000000000000, 0x000fffffffffffff, 0x7fc00000, 0x7f800001,
+    0x7f800000, 0xff800000, 0x3f800000, 0x007fffff, 0x4b000000, 0xcf000000, 0x100100, 0x100101]
+
+// Single-precision boundary values: the zeros, ±1, ½, ±1½, 2½, the largest, the smallest denormal and
+// normal, the infinities, a quiet and a signalling NaN with a sign, the first float with no fraction, the
+// powers of two at 2³¹ and 2⁶³ and their negatives, and the largest below 2³¹.
+private val F32_EDGES: []const u64 = [0, 0x80000000, 0x3f800000, 0xbf800000, 0x3f000000, 0x3fc00000, 0xbfc00000, 0x40200000,
+    0x7f7fffff, 0x00000001, 0x00800000, 0x007fffff, 0x7f800000, 0xff800000, 0x7fc00000, 0xffc00001, 0x7f800001, 0x4b000000,
+    0xcf000000, 0x4f000000, 0x5f000000, 0xdf000000, 0x4effffff]
+
+// The same for double precision.
+private val F64_EDGES: []const u64 = [0, 0x8000000000000000, 0x3ff0000000000000, 0xbff0000000000000, 0x3fe0000000000000,
+    0x3ff8000000000000, 0xbff8000000000000, 0x4004000000000000, 0x7fefffffffffffff, 0x0000000000000001, 0x0010000000000000,
+    0x000fffffffffffff, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000, 0xfff8000000000001, 0x7ff0000000000001,
+    0x4330000000000000, 0xc1e0000000000000, 0x41e0000000000000, 0x43e0000000000000, 0xc3e0000000000000, 0x41dfffffffc00000]
+
+// Seeded values past the edges, the same every run.
+private val RANDOM: u32 = 4
+
+private mask64(n: u32) -> u64 = if n >= 64 then ~u64(0) else (u64(1) << u64(n)) - 1
+
+// One input as both sides receive it: the interpreter's value, and the register's bits below the input's
+// width (0 for poison: a register holds a value, and the one the interpreter's `freeze` picks, D1035).
+private struct Given
+    ir: IVal
+    reg: u64
+
+private int_given(n: u32, x: u64) -> Given = Given(int_val(n, of_u64(n, x & mask64(n))), x & mask64(n))
+
+private float_given(n: u32, x: u64) -> Given
+    var w: Buf[u64] = buf()
+
+    w.push(x & mask64(n))
+    Given(float_val(n, w), x & mask64(n))
+
+// The values tried for an integer input of `n` bits: every one where `n` is at most `EXHAUSTIVE_BITS`;
+// else the boundary values cut to `n` bits, the width's own edges and `RANDOM` seeded values. Poison last.
+private int_values(n: u32, seed: u64) -> Buf[Given]
+    var out: Buf[u64] = buf()
+
+    if n <= EXHAUSTIVE_BITS
+        for x in 0..<(u64(1) << u64(n))
+            out.push(x)
+    else
+        val min = u64(1) << u64(n - 1)
+
+        for x in EDGES
+            add_new(out, x & mask64(n))
+
+        for x in [0, 1, 2, 3, mask64(n), mask64(n) - 1, min - 1, min, min + 1]
+            add_new(out, x & mask64(n))
+
+        var r = seed
+
+        for _ in 0..<RANDOM
+            r = r *% 6364136223846793005 +% 1442695040888963407
+            add_new(out, (r >> 7) & mask64(n))
+
+    var gs: Buf[Given] = buf()
+
+    for x in out
+        gs.push(int_given(n, x))
+
+    gs.push(Given(poison_val(n), 0))
+    gs
+
+private add_new(out: Buf[u64], v: u64)
+    if !out.contains(v) then out.push(v)
+
+private float_values(n: u32) -> Buf[Given]
+    var out: Buf[Given] = buf()
+    val edges = if n == 32 then F32_EDGES else F64_EDGES
+
+    for x in edges
+        out.push(float_given(n, x))
+
+    out.push(Given(poison_float(n), 0))
+    out
+
+// -- running machine code -------------------------------------------------------------------------------
+
+// How a run of machine code ended: returning its outputs, trapping with a value, or faulting.
+enum RunEnd
+    ReReturned(vals: Buf[u64])
+    ReTrapped(v: u64)
+    ReFault(why: string)
+
+// The end as a message writes it.
+run_end_text(e: RunEnd) -> string = e match
+    ReReturned(vs) ->
+        var out = "ret"
+
+        for k in 0..<vs.len()
+            out = out + (if k == 0 then " 0x" else ", 0x") + hex_word(vs[k])
+
+        out
+    ReTrapped(v) -> s"trap ${v}"
+    ReFault(why) -> s"fault: ${why}"
+
+private hex_word(v: u64) -> string = fmt.hex(v)
+
+// Where the machine's memory starts, and how many bytes the frame objects get between them.
+val RULE_MEM_BASE: u64 = 0x10000
+private val SLOT_GAP: u64 = 64
+
+// The machine `run_code` runs semantics on: a value per number, the states, the frame objects' memory,
+// the instance running, and the choices a run makes.
+private struct RuleHost
+    vals: Buf[u64]
+    widths: Buf[u32]
+    states: Buf[u64]
+    mem: Buf[u8]
+    slots: Buf[u64]
+    float: FloatArith
+    args: Buf[u32] = buf()
+    results: Buf[u32] = buf()
+    unspec: u64 = 0
+
+    // Why `bytes` bytes at `a` are not in memory, or "".
+    outside(self, a: u64, bytes: u32) -> string
+        val size = u64(self.mem.len())
+
+        if a >= RULE_MEM_BASE && a - RULE_MEM_BASE <= size && size - (a - RULE_MEM_BASE) >= u64(bytes) then return ""
+
+        s"an access of ${bytes} bytes at 0x${hex_word(a)} is outside the template's memory"
+end RuleHost
+
+impl SemHost for RuleHost
+    sem_arg(*self, k: u32) -> u64 = self.vals[usize(self.args[usize(k)])]
+
+    sem_put(*self, k: u32, v: u64)
+        val n = self.results[usize(k)]
+
+        self.vals[usize(n)] = v & mask64(self.widths[usize(n)])
+
+    sem_state(*self, i: u32) -> u64 = self.states[usize(i)]
+
+    sem_set_state(*self, i: u32, v: u64)
+        self.states[usize(i)] = v
+
+    sem_load(*self, addr: u64, bytes: u32, atomic: bool) -> Result[u128, string]
+        val e = self.outside(addr, bytes)
+
+        if e != "" then return Err(e)
+
+        var v: u128 = 0
+
+        for k in 0..<bytes
+            v = v | (u128(self.mem[usize(addr - RULE_MEM_BASE) + usize(k)]) << u128(8 * k))
+
+        Ok(v)
+
+    sem_store(*self, addr: u64, bytes: u32, v: u128, atomic: bool) -> string
+        val e = self.outside(addr, bytes)
+
+        if e != "" then return e
+
+        for k in 0..<bytes
+            self.mem[usize(addr - RULE_MEM_BASE) + usize(k)] = u8((v >> u128(8 * k)) & 0xff)
+
+        ""
+
+    sem_frame(*self, base: FrameBase, slot: u32, off: u64) -> u64 = base match
+        BaSlot(_) -> if usize(slot) < self.slots.len() then self.slots[usize(slot)] +% off else 0
+        _ -> 0
+
+    sem_sym(*self, global: bool, n: u32, off: u64) -> u64 = 0
+
+    sem_float(*self, k: SemFloat, w: u32, aw: u32, a: u64, b: u64, c: u64, rm: u64) -> (u64, u32) = (self.float)(FloatOp(k, w, aw, a, b, c, rm))
+
+    sem_fault(*self, kind: string) -> string = ""
+
+    override sem_unspec(*self) -> u64 = self.unspec
+
+// The semantics of every instruction of `code`, bound to it (`bind_sem`), block by block; or why one has
+// none the check can run: a form with no description or semantics, or the machine model's.
+bind_code[F, C](t: TargetDesc[F, C], code: RuleCode[F]) -> Result[Buf[Buf[Sem]], string]
+    var out: Buf[Buf[Sem]] = buf()
+
+    for b in code.blocks
+        var row: Buf[Sem] = buf()
+
+        for n in b.insts
+            val name = form_name(n.op)
+            var found: Option[Desc[C]] = None
+
+            for d in t.forms
+                if d.form.name == name then found = Some(d.desc)
+
+            val d = found match
+                Some(d) -> d
+                None -> return Err(s"form '${name}' has no description")
+            val s = d.sem match
+                Some(s) -> s
+                None -> return Err(s"form '${name}' has no semantics")
+
+            if s.steps.len() == 1 && s.steps[0].op is SoModel(_) then return Err(s"form '${name}' is the machine model's, which the check does not run")
+
+            row.push(bind_sem(s, d, n.op, t.states))
+
+        out.push(row)
+
+    Ok(out)
+
+// The most instructions one run may execute before it is refused as one that does not end.
+private val RULE_STEPS: u32 = 10000
+
+// Runs `code` (its semantics `bound`) with its inputs holding `ins`, the states `states` (in `t.states`'
+// order) and every `unspec` answering `unspec`: what it returns, or the trap or fault it ends with.
+run_code[F, C](t: TargetDesc[F, C], code: RuleCode[F], bound: Buf[Buf[Sem]], float: FloatArith,
+        ins: Buf[u64], states: Buf[u64], unspec: u64) -> RunEnd
+    var size: u64 = 0
+    var slots: Buf[u64] = buf()
+
+    for s in code.slots
+        slots.push(RULE_MEM_BASE + size)
+        size = size + ((s + SLOT_GAP - 1) / SLOT_GAP) * SLOT_GAP + SLOT_GAP
+
+    var h = RuleHost(buf_filled(code.widths.len(), 0), code.widths, states, buf_filled(usize(size), 0), slots, float)
+
+    h.unspec = unspec
+
+    for k in 0..<code.inputs.len()
+        val n = code.inputs[k]
+
+        h.vals[usize(n)] = ins[k] & mask64(code.widths[usize(n)])
+
+    var scratch: Buf[u128] = buf()
+    var b: usize = 0
+    var steps: u32 = 0
+
+    loop
+        val blk = code.blocks[b]
+        var next: Option[usize] = None
+
+        for j in 0..<blk.insts.len()
+            val n = blk.insts[j]
+            val sem = bound[b][j]
+
+            steps += 1
+
+            if steps > RULE_STEPS then return ReFault(s"the code runs past ${RULE_STEPS} instructions")
+
+            while scratch.len() < 2 * sem.steps.len()
+                scratch.push(0)
+
+            h.args = n.args
+            h.results = n.results
+
+            val end = eval_sem(sem, &h, scratch)
+
+            end match
+                SeNext -> ()
+                SeGo(k) ->
+                    if usize(k) >= n.succs.len() then return ReFault(s"block ${b} branches to its successor ${k}, which it does not have")
+
+                    val s = n.succs[usize(k)]
+                    val to = code.blocks[usize(s.block)]
+                    var moved: Buf[u64] = buf()
+
+                    for a in s.args
+                        moved.push(h.vals[usize(a)])
+
+                    for p in 0..<to.params.len()
+                        h.vals[usize(to.params[p])] = moved[p]
+
+                    next = Some(usize(s.block))
+                    break
+                SeTrap(v) -> return ReTrapped(v)
+                SeFault(why) -> return ReFault(why)
+                SeModel -> return ReFault("the code reaches the machine model")
+
+        next match
+            Some(x) -> b = x
+            None ->
+                val outs = blk.exit match
+                    Some(o) -> o
+                    None -> return ReFault(s"block ${b} ends without a branch or a return")
+                var vs: Buf[u64] = buf()
+
+                for o in outs
+                    vs.push(out_value(t, h.vals, h.states, o))
+
+                return ReReturned(vs)
+end run_code
+
+// The value of output `o`: a value's, or one bit of a state.
+private out_value[F, C](t: TargetDesc[F, C], vals: Buf[u64], states: Buf[u64], o: RuleOut) -> u64
+    o match
+        RoValue(v) -> return vals[usize(v)]
+        RoUnit(name, bit) ->
+            for i in 0..<t.states.len()
+                if t.states[i].name == name then return (states[i] >> u64(bit)) & 1
+
+    0
+
+// -- comparing --------------------------------------------------------------------------------------------
+
+private val PATTERNS: []const u64 = [0, 0xffffffffffffffff, 0x5555555555555555]
+
+private pattern_word(k: usize) -> string = k match
+    0 -> "zero"
+    1 -> "ones"
+    _ -> "alternating"
+
+// Whether a float `want` of `n` bits is a NaN, and `got` a quiet one: any quiet NaN refines an arithmetic
+// NaN, whose sign and payload the IR leaves unspecified (D366).
+private both_nan(n: u32, want: u64, got: u64) -> bool
+    val frac = if n == 32 then 23 else 52
+    val ones = if n == 32 then u64(0xff) else u64(0x7ff)
+    val exp = (want >> u64(frac)) & ones
+    val gexp = (got >> u64(frac)) & ones
+    val fmask = (u64(1) << u64(frac)) - 1
+
+    exp == ones && want & fmask != 0 && gexp == ones && got & fmask != 0 && (got >> u64(frac - 1)) & 1 == 1
+
+// Whether output `got`, held in a register of `regw` bits, refines `want` (D261, D96, D1036).
+private out_agrees(want: IVal, got: u64, regw: u32, clean: Buf[u32]) -> bool
+    if want.poison || want.ptr then return true
+
+    val n = want.bits
+    val low = got & mask64(n)
+
+    if want.fp then return low == want.w[0] || both_nan(n, want.w[0], low)
+
+    if clean.contains(n) then return got & mask64(regw) == want.w[0]
+
+    low == want.w[0]
+
+// Why machine end `got` does not refine the IR's `want`, or "" (D261): undefined behaviour allows
+// anything; a trap must be the same kind; returned values must agree one by one.
+private refines[F](rs: RuleSet[F], code: RuleCode[F], want: Outcome, got: RunEnd) -> bool = want.end match
+    EUndefined(_, _, _) -> true
+    ETrapped(kind, _) -> got match
+        ReTrapped(v) ->
+            var ok = false
+
+            for t in rs.traps
+                if t.value == v && t.kind == kind then ok = true
+
+            ok
+        _ -> false
+    EReturned(vs) -> got match
+        ReReturned(gs) ->
+            if gs.len() != vs.len() then return false
+
+            val exit = exit_of(code)
+
+            for k in 0..<vs.len()
+                val regw = exit[k] match
+                    RoValue(v) -> code.widths[usize(v)]
+                    RoUnit(_, _) -> 1
+
+                if !out_agrees(vs[k], gs[k], regw, rs.clean) then return false
+
+            true
+        _ -> false
+    _ -> false
+
+// The outputs of `code`'s first exit, which every exit shares.
+private exit_of[F](code: RuleCode[F]) -> Buf[RuleOut]
+    for b in code.blocks
+        b.exit match
+            Some(o) -> return o
+            None -> ()
+
+    buf()
+
+// The inputs of an assignment as a message writes them.
+private given_text(gs: Buf[Given]) -> string
+    var out = ""
+
+    for k in 0..<gs.len()
+        val v = gs[k].ir
+        val ty = if v.fp then s"f${v.bits}" else s"i${v.bits}"
+        val x = if v.poison then "poison" else s"0x${hex_word(v.w[0])}"
+
+        out = out + (if k == 0 then "" else ", ") + s"%${k} = ${ty} ${x}"
+
+    out
+
+// The state values a run starts with under pattern `p`: each fixed state its value, any other the pattern.
+private entry_states[F, C](t: TargetDesc[F, C], rs: RuleSet[F], p: u64) -> Buf[u64]
+    var out: Buf[u64] = buf()
+
+    for s in t.states
+        var v = p & mask64(s.bits)
+
+        for e in rs.entry
+            if e.name == s.name
+                e.fixed match
+                    Some(x) -> v = x
+                    None -> ()
+
+        out.push(v)
+
+    out
+
+// The values each input of `f`, the template, is tried at; or why one cannot be given.
+private inputs_of(m: &Module, f: &Function, seed: u64) -> Result[Buf[Buf[Given]], string]
+    var out: Buf[Buf[Given]] = buf()
+    val ps = m.sig_at(f.sig).params
+
+    for k in 0..<ps.len()
+        m.type_at(ps[k]) match
+            TInt(n) ->
+                if n > 64 then return Err(s"its parameter %${k} is i${n}, wider than the check's 64 bits")
+
+                out.push(int_values(n, seed +% u64(k) *% 0x9e3779b97f4a7c15))
+            TFloat(fz) -> out.push(float_values(float_bits(fz)))
+            TPtr(_) -> return Err(s"its parameter %${k} is a pointer, which the check cannot give; take the address of a slot")
+            _ -> return Err(s"its parameter %${k} is of a type the check does not give")
+
+    Ok(out)
+
+// Whether `got` refines the template run with each poison input replaced by the value its register holds
+// (D1035). A defined value refines poison, and an operation given a more defined operand allows no more
+// than it did, so this allows nothing the poison run does not; it covers a choice the interpreter makes
+// one way where the IR allows either, as `cmpxchg` comparing poison does (D483), and the interpreter does
+// not enumerate them.
+private refines_frozen[F](rs: RuleSet[F], c: RuleCase[F], given: Buf[Given], got: RunEnd) -> bool
+    var any = false
+    var args: Buf[IVal] = buf()
+
+    for g in given
+        if g.ir.poison
+            any = true
+            args.push(if g.ir.fp then float_given(g.ir.bits, g.reg).ir else int_given(g.ir.bits, g.reg).ir)
+        else
+            args.push(g.ir)
+
+    any && refines(rs, c.code, run_func(c.ir, "main", args, default_options()), got)
+
+// Every defect of case `c` (at most one: the first assignment that refutes it), and the assignments run.
+check_case[F, C](t: TargetDesc[F, C], rs: RuleSet[F], c: RuleCase[F], seed: u64) -> (Buf[string], u64)
+    var out: Buf[string] = buf()
+    val at = s"case '${c.name}' (${c.keys.join(", ")})"
+
+    if c.refused != "" then return (out, 0)
+
+    var main: Option[&Function] = None
+
+    for f in c.ir.funcs
+        if f.name == "main" then main = Some(f)
+
+    val f = main match
+        Some(f) -> f
+        None ->
+            out.push(s"${at}: the template has no @main")
+            return (out, 0)
+    val values = inputs_of(c.ir, f, seed) match
+        Ok(v) -> v
+        Err(e) ->
+            out.push(s"${at}: ${e}")
+            return (out, 0)
+
+    if values.len() != c.code.inputs.len()
+        out.push(s"${at}: the template has ${values.len()} parameters and the code ${c.code.inputs.len()} inputs")
+        return (out, 0)
+
+    val bound = bind_code(t, c.code) match
+        Ok(b) -> b
+        Err(e) ->
+            out.push(s"${at}: ${e}")
+            return (out, 0)
+    var at_k: Buf[usize] = buf_filled(values.len(), 0)
+    var runs: u64 = 0
+
+    loop
+        var given: Buf[Given] = buf()
+        var args: Buf[IVal] = buf()
+
+        for k in 0..<values.len()
+            given.push(values[k][at_k[k]])
+            args.push(values[k][at_k[k]].ir)
+
+        val want = run_func(c.ir, "main", args, default_options())
+
+        runs += 1
+
+        want.end match
+            EReturned(_) -> ()
+            ETrapped(_, _) -> ()
+            EUndefined(_, _, _) -> ()
+            _ ->
+                out.push(s"${at}: at ${given_text(given)} the IR does not run: ${want.text()}")
+                return (out, runs)
+
+        for p in 0..<PATTERNS.len
+            val pat = PATTERNS[p]
+            var ins: Buf[u64] = buf()
+
+            for k in 0..<given.len()
+                val g = given[k]
+                val n = g.ir.bits
+                val regw = c.code.widths[usize(c.code.inputs[k])]
+                // Above an integer's width its register holds anything, unless the target keeps the
+                // width extended; a float fills its register.
+                val high = if g.ir.fp || rs.clean.contains(n) || n >= regw then 0 else pat & ~mask64(n) & mask64(regw)
+
+                ins.push(g.reg | high)
+
+            val got = run_code(t, c.code, bound, rs.float, ins, entry_states(t, rs, pat), pat)
+
+            if !refines(rs, c.code, want, got) && !refines_frozen(rs, c, given, got)
+                out.push(s"${at} is no refinement at ${given_text(given)}, the bits above each input, the states and every unspec " +
+                    s"${pattern_word(p)}: the IR gives ${want.text()} and the machine ${run_end_text(got)}")
+                return (out, runs)
+
+        var k: usize = 0
+
+        while k < values.len()
+            if at_k[k] + 1 < values[k].len()
+                at_k[k] = at_k[k] + 1
+                break
+
+            at_k[k] = 0
+            k += 1
+
+        if k == values.len() then break
+
+    (out, runs)
+end check_case
+
+// Whether every input of `c`'s template is tried at every value.
+is_exhaustive[F](c: RuleCase[F]) -> bool
+    for f in c.ir.funcs
+        if f.name == "main"
+            for p in c.ir.sig_at(f.sig).params
+                c.ir.type_at(p) match
+                    TInt(n) -> if n > EXHAUSTIVE_BITS then return false
+                    _ -> return false
+
+    true
+
+// The check of `rs` against `t` (D153, D1031): every key of the table is reached by a template or is the
+// machine model's, and every template's code refines it. Refused templates prove nothing and count apart.
+check_rules[F, C](t: TargetDesc[F, C], rs: RuleSet[F]) -> RuleReport
+    var r = RuleReport(buf(), 0, 0, 0, 0)
+
+    for k in rs.keys
+        var reached = false
+
+        for m in rs.model
+            if m.key == k then reached = true
+
+        for c in rs.cases
+            if c.keys.contains(k) then reached = true
+
+        if !reached then r.errors.push(s"rule '${k}' is reached by no template")
+
+    for m in rs.model
+        if !rs.keys.contains(m.key) then r.errors.push(s"rule '${m.key}' is left to the machine model, and the table has no such rule")
+
+        if m.reason == "" then r.errors.push(s"rule '${m.key}' is left to the machine model with no reason")
+
+    for i in 0..<rs.cases.len()
+        val c = rs.cases[i]
+
+        if c.refused != ""
+            r.refused += 1
+            continue
+
+        val (bad, runs) = check_case(t, rs, c, u64(i) +% 1)
+
+        r.assignments = r.assignments + runs
+        r.errors.extend(bad.view())
+
+        if bad.is_empty()
+            if is_exhaustive(c) then r.exhaustive += 1 else r.boundary += 1
+
+    r
+end check_rules
