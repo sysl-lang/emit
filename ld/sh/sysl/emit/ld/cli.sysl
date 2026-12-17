@@ -7,12 +7,13 @@ import sysl.fs.{read_bytes, read_text, write_bytes_atomic}
 import sysl.process.{capture, Exited}
 import sysl.encoding.json.parse as parse_json
 import sysl.text.from_utf8_lossy
-import sh.sysl.emit.obj.{read_emit, is_emit_object}
+import sh.sysl.emit.obj.{read_emit, is_emit_object, small_kind_of, read_small, read_small_archive, SmallFormat}
 
 // `emit-ld`, EMIT's linker as a command (`docs/toolchain.md § The linker`), and the one call the driver
 // makes: files in, a signed executable out. The SDK it links against is the one `--syslibroot` names, or
 // the one `xcrun` reports; libSystem's exports come from its `.tbd` and the SDK's version from its
-// `SDKSettings.json`.
+// `SDKSettings.json`. Given a small machine's objects and archives (`.b8o`, `.b8a`, `.k48o`, `.k48a`), it
+// links a flat image instead, with its map and symbol files (`docs/toolchain.md § Flat images`).
 
 val ld_version = "0.1.0"
 
@@ -110,6 +111,73 @@ link_files(paths: []const string, shown: []const string, out: string, entry: str
         Err(e) -> Err(one_error(s"cannot write '${out}': ${e}"))
 end link_files
 
+// The map and symbol file names for image `out`: `.bin` replaced, or the suffix added, as `k48ld` names them.
+flat_output_names(out: string) -> (string, string)
+    val stem = if out.ends_with(".bin") then out[0..<out.bytes.len - 4] else out
+
+    (s"${stem}.map", s"${stem}.sym")
+
+// The small machine's objects and archives at `paths` linked into the flat image `out`, with its map and
+// symbol files beside it: by the map in file `map_path` or the machine's default one, spanning `span`, and
+// beginning with `entry` ("" for none). Every error found, if any.
+link_flat_files(paths: []const string, out: string, map_path: Option[string], span: Span, entry: string) -> Result[(), Buf[string]]
+    var errors: Buf[string] = buf()
+    var inputs: Buf[FlatInput] = buf()
+    var fmt: Option[SmallFormat] = None
+
+    for n in paths
+        val b = read_bytes(n) match
+            Ok(b) -> b
+            Err(e) ->
+                errors.push(s"cannot read '${n}': ${e}")
+                continue
+        val (f, archive) = small_kind_of(b) match
+            Some(k) -> k
+            None ->
+                errors.push(s"${n}: neither an object nor an archive of a small machine")
+                continue
+
+        fmt match
+            Some(g) ->
+                if g.name != f.name
+                    errors.push(s"${n}: a ${f.name} file, and the link is for the ${g.name}")
+                    continue
+            None -> fmt = Some(f)
+
+        if archive
+            read_small_archive(f, b) match
+                Ok(a) -> inputs.push(FiArchive(n, f, a))
+                Err(e) -> errors.push(s"${n}: ${e.text()}")
+        else
+            read_small(f, b) match
+                Ok(o) -> inputs.push(FiObject(n, o))
+                Err(e) -> errors.push(s"${n}: ${e.text()}")
+
+    if errors.len() > 0 then return Err(errors)
+
+    val f = fmt.unwrap()
+    val r = flat_rules_for(f.target.name).unwrap()
+    val text = map_path match
+        Some(m) ->
+            read_text(m) match
+                Ok(t) -> t
+                Err(e) -> return Err(one_error(s"cannot read '${m}': ${e}"))
+        None -> r.default_map
+    val shown = map_path.unwrap_or("the default map")
+    val m = parse_memmap(text, u64(1) << (u64(8) << u64(f.target.ptr_log2)), r.phys_top) match
+        Ok(m) -> m
+        Err(e) -> return Err(one_error(s"${shown}: ${e.text()}"))
+    val l = link_flat(inputs, f.target, r, m, FlatOptions(span, entry))?
+    val (map_out, sym_out) = flat_output_names(out)
+
+    for (name, bytes) in [(out, l.image.view()), (map_out, flat_map_text(l).bytes), (sym_out, flat_sym_text(l).bytes)]
+        write_bytes_atomic(name, bytes, 0o644) match
+            Ok(_) -> ()
+            Err(e) -> return Err(one_error(s"cannot write '${name}': ${e}"))
+
+    Ok(())
+end link_flat_files
+
 private one_error(e: string) -> Buf[string]
     var b: Buf[string] = buf()
 
@@ -121,7 +189,11 @@ ld_main(args: []const string) -> int
     val o_opt = short_option('o', "file", "the executable to write (a.out)")
     val e_opt = short_option('e', "symbol", "the symbol the program starts at (main)")
     val root_opt = long_option("syslibroot", "dir", "the macOS SDK to link against (xcrun's)")
-    val spec = options("emit-ld", [o_opt, e_opt, root_opt], about = "Links EMIT objects into a signed macOS/arm64 executable.",
+    val map_opt = short_option('T', "map", "a small machine's memory map (the machine's default)")
+    val base_opt = long_option("base", "address", "a flat image begins at this physical address")
+    val stored_opt = long_flag("stored", "a flat image spans only its stored bytes")
+    val spec = options("emit-ld", [o_opt, e_opt, root_opt, map_opt, base_opt, stored_opt],
+        about = "Links EMIT objects into a signed macOS/arm64 executable, or a small machine's objects and archives into a flat image.",
         version = ld_version, operands = "<object>...")
     var argv: Buf[string] = buf()
 
@@ -139,6 +211,35 @@ ld_main(args: []const string) -> int
         Err(e) -> return fail(e.message())
 
     if p.positionals.len == 0 then return fail("no input files")
+
+    val flat = read_bytes(p.positionals[0]) match
+        Ok(b) -> small_kind_of(b).is_some()
+        Err(_) -> false
+    val flat_given = p.value(map_opt).is_some() || p.value(base_opt).is_some() || p.given(stored_opt)
+
+    if flat
+        if p.value(root_opt).is_some() then return fail("--syslibroot is for a macOS executable, and these are a small machine's files")
+
+        if p.value(base_opt).is_some() && p.given(stored_opt) then return fail("--base and --stored are two spans; give one")
+
+        var span = if p.given(stored_opt) then SpStored else SpDefault
+
+        p.value(base_opt) match
+            Some(w) ->
+                map_number(w) match
+                    Some(b) -> span = SpFrom(b)
+                    None -> return fail(s"--base: '${w}' is not a number")
+            None -> ()
+
+        return link_flat_files(p.positionals, p.value_or(o_opt, "a.bin"), p.value(map_opt), span, p.value_or(e_opt, "")) match
+            Ok(_) -> 0
+            Err(es) ->
+                for e in es
+                    eprints(s"emit-ld: error: ${e}\n")
+
+                1
+
+    if flat_given then return fail("-T, --base and --stored are for a small machine's flat image")
 
     val sdk = find_sdk(p.value(root_opt)) match
         Ok(s) -> s
