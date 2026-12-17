@@ -6377,6 +6377,9 @@ fact gives. *Facts only at proved widths* — the transfer functions are width-g
 the interpreter by exhaustion at `i1`–`i4` and by the same code at 64, unlike a rule's two sides,
 which are data that only a proof ties to the semantics.
 **Why:** it is constant folding by facts, as folding by the interpreter is not a rule either.
+*Superseded in part by D1101 (2026-12-17): facts are made only at the widths their proof is recorded
+at; at `i13` a comparison's facts are read because 13 is one of them. The `known` pseudo-rule
+stands.*
 
 ## D696. `assume %c`: a promise with no result, read by the session and dropped
 *2026-12-13 · `ir.md` § Control flow · Decided (Claude, 2026-12-13, D696)*
@@ -8368,6 +8371,8 @@ can be right at four bits and wrong at 64 (a shift amount, a sign bit, a carry o
 LLVM's `computeKnownBits` and `ConstantRange` have had exactly such bugs.
 **Why:** a fact read by a proved rule is an assumption of that proof. A proof that rests on an
 unproved assumption is only as good as the assumption.
+*Carried out by D1100–D1105 (2026-12-17): the queries exist, and facts are now gated by proved width
+(D1101), so the "until then" above no longer holds.*
 
 ## D973. The stage pipeline is shared code; a target's legal table lives in its own member
 *2026-12-16 · `foundation.md` § 3 (C8, C14); `design.md` § Targets · applies D129 · Decided (Claude, 2026-12-16, D973)*
@@ -9543,6 +9548,121 @@ give up the sharing exactly where a carried value reads the family.
 **Why:** placement's correctness rests on visiting users before operands. That is a property of the
 picked graph, not of when a node was made, and every later phase that makes nodes (the loop phase,
 pinned twins, future rewrites by judgment) can rely on it without care for numbering.
+
+## D1100. The fact transfer functions are written once, over words, and z3 proves that code
+*2026-12-17 · `optimizer.md` § Facts; `foundation.md` C4 · carries out D972; supersedes D695's "they hold at every width up to 64" · Decided (Claude, 2026-12-17, D1100)*
+
+**Question:** D972 asks for a solver query per transfer function. Written beside the functions, a
+query is a second copy of each one, and a proof of the copy says nothing of the code that runs. How
+are the queries kept to the code?
+**Decision:** the transfer functions (`opt/transfer.sysl`) are generic over a trait `Word`: the
+bit-vector operations a function needs (`and`, `add`, `udiv`, `ult`, `pick`, `zext`, `trunc`, …),
+each with SMT-LIB's meaning — wrapping arithmetic, a division by 0 giving all ones, a remainder by
+0 the dividend, a shift by the width or more giving 0. Two words implement it: `Cw`, a `u128` and a
+width, which is what the compiler runs (`facts.sysl` wraps each function over `Cw` in the shapes the
+rest of `opt/` reads); and `Sw` (`smt.sysl`), a term with shared `define-fun`s, which is what z3
+reads. One query per transfer function, part (bits, range, soundness), operand widths and result
+width says: for all operands whose facts hold where they are not poison, with each of their facts
+free, the part made by the code holds of the value the operation's encoding gives. The two words are
+held to each other on every operation at the edges of five widths (`tests_fact_solver.sysl`
+`the_two_kinds_of_word_agree`, 11,000 checks), and the encodings the queries read are held to the
+interpreter (`the_encodings_agree_with_the_interpreter`).
+**Alternatives:** *A query written by hand per function*, as D972 sketched: two copies that drift,
+and the one proved is not the one run. *Prove only at `i1`–`i4` by exhaustion* (D695): width-generic
+code can be wrong at 64 bits only (a carry out of the top bit, a shift amount at the width).
+*Generate the transfer functions from the semantics* (as abstract-interpretation synthesis does):
+precise for one operation at a time, but the narrowing between bits and ranges, and the poison
+modes, are design choices a generator does not make. LLVM's `KnownBits` and `ConstantRange` are
+hand-written and tested by enumeration at 4 bits; their bugs have lived at 64.
+**Why:** the solver proves the code the compiler runs, so a change to a transfer function changes
+its proof, and nothing can be proved that is not run. Writing the code over words that wrap found one
+bug: a subtraction's range computed `uhi − ulo` in `u64`, which stopped the compiler on an overflow
+where the range was empty (a union of contradicting facts gives one); over words it wraps, and the
+result is then thrown away (`opt/tests_transfer.sysl`
+`transfer_a_subtraction_from_an_empty_range_does_not_stop`).
+
+## D1101. Facts are used only at the widths their proof is recorded at, as rules are
+*2026-12-17 · `optimizer.md` § Facts · D343, D347, D1100 · Decided (Claude, 2026-12-17, D1101)*
+
+**Question:** with the proofs written, how does the compiler use them?
+**Decision:** as a rule is (D343). `FACT_WIDTHS` lists the widths the solver tier proves at: 1–8,
+13, 16, 32, 64, and 65 and 128, where facts are not kept and a node's soundness is all there is.
+`fact_solver(key, part)` records, for each operation (by `op_name`) and the two lemmas the facts are
+combined by (`narrow`, a value's bits and range narrowing each other, and `union`), the widest width
+of the list each part is proved at, every narrower one with it. Making a node's facts asks
+`fact_proved_by` for each part at the widths of its operands and result; a part not proved there is
+not made — no known bits, the full range, not known sound. A constant's facts, a slot's, an
+`alloca`'s and a global's address facts, and a leaf's soundness are axioms, not transfer functions,
+and are kept at every width. A pointer operation is proved as the integer operation on addresses
+(D698): `ptr.add` an addition, poison anywhere by a free choice where `inbounds`.
+**Alternatives:** *Keep D695's "every width to 64"*: a fact read by a proved rule is an assumption of
+its proof. *Prove at every width to 64*: 64 widths times 190 parts, most of it re-proving what the
+odd widths and the powers of two already reach. *Gate only bits and ranges*: soundness is the fact a
+`trap`-to-`poison` rewrite stands on, and wider nodes have it (65 and 128 are proved).
+**Why:** facts and rules are held to one standard, which is D972's aim. A node at 12 bits or 100 bits
+says nothing now; that is the price, and a width becomes usable by adding it to the list and proving
+it, not by trusting code.
+
+## D1102. A part is recorded at the widest width z3 proves within a minute a check
+*2026-12-17 · `opt/facts.sysl` `fact_solver` · D1101 · Decided (Claude, 2026-12-17, D1102)*
+
+**Question:** some proofs do not finish. A product's range, written with corners multiplied at twice
+the width, is a multiplier of 128 bits at 64; z3 gives no answer for it within a minute from 13 bits
+up. What is recorded?
+**Decision:** each part is proved at the widths of `FACT_WIDTHS` from the narrowest, with z3's own
+limit of 60 s a check; the record is the last width with every check `unsat`. Fifteen parts stop
+short of 128: `mul` in each mode (bits at 8 or 13, range at 8, soundness at 13 or 16), `div.u.poison`'s
+range at 13, `rem.u.poison`'s bits and range at 16, and `popcnt`'s range at 32. No check anywhere was
+`sat`. The proofs are re-run in the gate (`driver/tests_fact_solver.sysl`, eight tests side by side,
+about 800 s of z3 in all, the slowest groups the subtractions' ranges at about 3 s a check).
+**Alternatives:** *Record 64 and let the gate time out*: an unproved width in use is what D1101
+refuses. *Leave the product's facts unproved at every width*: they are proved at 8, and a
+multiplication by a constant still knows its low zeros where a rule turns it into a shift (the
+union's facts are what either side says). *Rewrite the product's transfer functions so z3 can prove
+them at 64*: possible (a range from the operands' magnitudes, the low zeros as a sum of counts proved
+as a lemma at the count's width), and left as its own piece of work.
+**Why:** the record states what is known, and the gate proves it again on every run, so the record
+cannot drift above what z3 proves.
+
+## D1103. A range is checked one bound at a time
+*2026-12-17 · `opt/smt.sysl` `fails` · D1100 · Decided (Claude, 2026-12-17, D1103)*
+
+**Question:** a range query denying "the value is within `[ulo, uhi]` and `[slo, shi]`" asks z3 for
+a disjunction of four refutations. At 64 bits a subtraction's range got no answer in 60 s.
+**Decision:** a range query assumes the value is not poison and the range is known, then checks each
+of the four bounds in its own scope: four `check-sat`s, every one `unsat` for a proof. A query's
+answers are counted by `fact_checks`. The subtraction's range at 64 bits is proved in about 70 s for
+the four.
+**Alternatives:** *A tactic of z3's* (`check-sat-using`): tied to one solver's version. *A longer
+limit*: it buys the same proof at a cost every gate pays, where splitting is free.
+**Why:** the bounds are independent facts, and a SAT solver searching for one counterexample learns
+clauses that the other three bounds do not need.
+
+## D1104. The encodings gain the counts, the permutations, and `neg` and `trunc`'s poison modes
+*2026-12-17 · `opt/smt.sysl` `encoded` · D347, D1100 · Decided (Claude, 2026-12-17, D1104)*
+
+**Question:** fact queries need every operation that has facts. `clz`, `bswap`, `bitrev`, `rotl`,
+`rotr`, `neg.poison.*` and `trunc.poison.*` had no SMT encoding.
+**Decision:** each is encoded in `smt.sysl`'s `encoded`, used by the rule tier too: `clz` as a chain
+from the top bit, `bswap` (a multiple of 8 bits) and `bitrev` as concatenations, `rotl` and `rotr` by
+the amount modulo the width, `neg`'s poison as the overflow of `0 − x`, and `trunc`'s as the
+extension of the result differing from the operand. Each is held to the interpreter exhaustively at
+1 to 4 bits, and `bswap` at 8 and 16 bits.
+**Alternatives:** *Leave those operations' facts unproved*: every count's range is read by rules.
+**Why:** one encoding for each operation, shared by both proof tiers and held to the interpreter.
+
+## D1105. A wrong transfer function planted in the gate must be refused
+*2026-12-17 · `driver/tests_fact_solver.sysl` · D1100 · Decided (Claude, 2026-12-17, D1105)*
+
+**Question:** a proof that cannot fail proves nothing. How is the tier shown to refuse?
+**Decision:** eighteen transfer functions broken on purpose stand in for the real ones — `and`'s
+bits by `or`'s rule, an addition without carries, ranges one short, a product's signed range from
+two corners, a sound division by a divisor that may be 0, `ptr.add.inbounds` sound, and more — and
+each must be refused (`sat`) at 8 or 16 bits and at 32 or 64, or at the widest width its part is
+recorded at below 32. The real function in the same place must be `unsat`.
+**Alternatives:** *Mutate the source and re-run z3 each time*: the planted functions are the same
+mutation, kept as a test that runs every time.
+**Why:** each is a class of bug LLVM's facts have had; the tier is shown to catch every one.
 
 ## D1130. The small machines' formats are one reader and one writer, driven by a format value
 *2026-12-17 · `retro-targets.md` § 9, R8 · `toolchain.md` § Small machines' formats*
