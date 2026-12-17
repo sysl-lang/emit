@@ -10619,3 +10619,190 @@ chains and products over the limbs simplify.
 **Alternatives:** *a pair node with projections* — the shape MLIR and Cranelift use for multi-result
 ops; it touches extraction, elaboration and every rule's matcher, and is its own piece of work.
 **Revisit when:** a measured program pays for a constant carry chain.
+
+## D1270. A calling convention is data: pools, three ordered rule lists, and the first rule that succeeds
+*2026-12-17 · `backends.md` § Calling conventions · `backend/…/cc.sysl`, `cc_classify.sysl`*
+
+**Question:** what shape the CC description takes (D157, D163 step 7, D1009).
+**Decision:** a `CallConv` names register **pools** (a class and its registers in order) and three
+lists of **rules** — named arguments, variadic arguments, results. A rule is a condition (kind:
+integer or pointer, float, vector, struct; float formats; C byte size; homogeneous-aggregate members;
+argument place) and an action: `on_regs(pool)` (a register a limb), `on_members(pool)` (a register a
+member of a homogeneous aggregate), `on_stack(round, min_align, max_align)`, `by_copy` (the address of
+a copy), `through_hidden(reg, back)` and `in_place(k)` for results. The classifier takes, for each
+value, the **first matching rule whose action succeeds**; a register rule that finds too few registers
+fails and the next rule is tried. One classifier (`classify_sig`, `classify_values`) serves every
+target; A64's, Bitty8's four and the 48K's conventions are data in `abi.sysl` of each member.
+**Alternatives:** *LLVM's CC TableGen* — registers only, the aggregate rules re-implemented in each
+front end, the mistake D157 names; *a classifier per target with shared helpers* — what A64 had, which
+grows a copy per target; *one rule per type with no fallthrough* — needs every combination written.
+**Why:** ordered first-success rules state AAPCS64, Darwin's variadics, b8cc's all-stack C and the
+Bitty8 helpers' register and in-place shapes in a dozen lines each, with no target code; the order is
+the priority the ABI documents already state in prose.
+
+## D1271. A register rule may close its pool, and fitting never splits
+*2026-12-17 · `backends.md` § Calling conventions · `cc.sysl` (`CaRegs.close`)*
+
+**Decision:** `on_regs(pool, close = true)` — when the rule matches and finds too few registers, the
+pool is exhausted for the rest of the call, so no later argument back-fills the registers left. A
+value takes all its registers or none; there is no split across registers and stack. A64's composites
+and the 48K's 8-byte values close their pools (AAPCS64 C.11, AAPCS32's NCRN rule); the 48K's struct
+over 8 bytes matches no register rule and closes nothing.
+**Alternatives:** *a `split` action* (registers then stack, AAPCS32's composite rule) — no target EMIT
+has needs it, and D1003 forbids it for the 48K; *always closing* — wrong for A64's scalars, which
+back-fill after an HFA went to the stack.
+**Why:** it is the one stateful choice the ABIs EMIT meets make, and a flag on the action states it.
+
+## D1272. The classifier's input is values, and a value wider than a register is a `Placed` list of limbs
+*2026-12-17 · `backends.md` § Calling conventions, D894, D1009 · `cc_classify.sysl` (`classify_values`, `PsLimbs`)*
+
+**Decision:** the classifier places IR values, not legalised limbs. An integer or float wider than its
+pool's class takes consecutive registers, low limb first, answered as `PsLimbs(regs)`; on the stack it
+is one slot of its bytes. A rule bounds the sizes it takes (`up_to(8)` on A64's integers), so A64
+now refuses an `i128` argument ("passes `i128`, which convention `c` places nowhere") where the old
+classifier silently put it in one register — legalisation refuses such a value before selection
+(D124), so no object changes; a test pins the difference.
+**Alternatives:** *classify after legalisation, limb by limb* — loses the value's identity, and with it
+"two registers or the stack" (the 48K, D1003) and in-place results over a wide argument (Bitty8's
+`b8rt64`).
+**Why:** D1009 asks for `Placed` lists; the value is what the ABI documents talk about.
+
+## D1273. Results are classified first, and a result through memory is a hidden first argument
+*2026-12-17 · `backends.md` § Calling conventions · `cc_classify.sysl`*
+
+**Decision:** results are placed before arguments. `through_hidden(reg, back)` passes the address in
+`reg` (A64's x8, taking no argument register) or, with `NOREG`, as an extra **first argument** placed
+by the argument rules (b8cc's and the 48K's); `back` is the register the callee answers the address in
+(D on Bitty8, r1 on the 48K), reported as `Boundary.back`. An `sret` parameter is the same thing
+spelled in the signature: `PsSretPtr(r)` when in a register, `PsSretStack(off)` on the stack; a scalar
+result through memory is `RmHidden`. Only a sole result may go through memory.
+**Alternatives:** *a target hook for the hidden pointer* — the three targets differ only in where it
+goes, which is data.
+**Why:** placing results first lets the hidden pointer take the first argument place, as C ABIs that
+pass it in the argument list require.
+
+## D1274. `in_place(k)` writes results over argument k: its registers, or its stack slot widened
+*2026-12-17 · `backends.md` § Calling conventions, D998, D1208 · `cc_classify.sysl` (`RmInPlace`, `widen_in_place`)*
+
+**Decision:** a result rule `in_place(k)` answers the results over argument `k`: in its registers if
+it came in registers (refused when they hold fewer bytes than the results), and otherwise over its
+stack slot, which is widened to the results' bytes when they are wider (`__floatsidf` converts a word
+in an eight-byte slot). The stack area grows to match. All results of a convention go over one
+argument; a convention mixing `in_place` and memory is refused by the verifier.
+**Alternatives:** *a target hook* — Bitty8's 64-bit helpers are the only user and the shape is
+regular; *a separate result area* — not what `libb8rt` does.
+**Why:** D1009 asks for it as an action, and it states `b8rt64` exactly.
+
+## D1275. A stack argument's slot: its bytes rounded, aligned between bounds; the area rounded once
+*2026-12-17 · `backends.md` § Calling conventions · `cc_classify.sysl` (`lay_out`)*
+
+**Decision:** `on_stack(round, min, max)` gives a slot of the value's bytes rounded up to `round`,
+aligned to the value's own alignment clamped to `[min, max]`. Variadic arguments start at
+`va_align` past the named ones; the whole area is rounded to `stack_align`. `reversed` lays the
+arguments last first (Bitty8's helpers push their left operand first), and is refused beside variadic
+rules. Darwin's packing (an `i8` in one byte) is `on_stack(1, 1)`; b8cc's words are `on_stack(2, 1, 1)`;
+the 48K's are `on_stack(4, 4, 4)`.
+**Why:** three numbers state every stack rule EMIT's targets have.
+
+## D1276. The verifier checks each convention statically, then totality on probes
+*2026-12-17 · `backends.md` § Checks on the description itself · `cc_verify.sysl`*
+
+**Decision:** `verify_target` checks each convention: names (one `c`, no duplicates, none empty),
+alignments powers of two, pools (named once, registers in their class, none twice), each rule's
+condition and action (a format list only on floats, real formats, a non-empty size and place range,
+aggregates only on structs, members only on aggregates and in a register wide enough for the widest
+float the list places, no stack or copy action on results, no hidden or `in_place` on arguments,
+address registers holding an address, an `in_place` argument within `max_args`), at most one argument
+results are written over, and memory and in-place not mixed. When these pass, **totality** runs: for a
+fixed set of probe values (integers of 1–128 bits, a pointer, every float format, a vector, thirteen
+structs), at each place up to two past every pool register, each value a rule *matches* must be
+*placed* — named, variadic, and as a result. "Every type classifies" in the `backends.md:311` row is
+read as this: a convention may decline a type (A64 declines `f16`), but no rule may promise and fail.
+**Alternatives:** *every type must classify* — false of every real ABI (A64 has no `f16` or vector
+argument yet); *checking only the static facts* — misses a register rule with no stack fallback.
+**Why:** a matched-and-failed value is exactly the bug a hand-written classifier had and data can
+show statically.
+
+## D1277. A convention may state its own saved and destroyed registers per bank
+*2026-12-17 · `backends.md` § Calling conventions · `cc.sysl` (`CcBank`)*
+
+**Decision:** `CallConv.banks` lists, per bank, the registers the convention keeps and destroys,
+overriding the bank's own `callee_saved`/`clobbered`; the verifier checks they partition the bank's
+allocatable registers, kept ones allocatable, destroyed ones in a class. No target states one yet —
+every current convention keeps what the bank says (Bitty8's helpers destroy A, B, X and F and keep Y,
+which is the bank's set). The allocator reads the bank until a convention differs.
+**Why:** `backends.md:311` asks for the partition per convention, and a runtime helper convention that
+keeps more than C does (a future `preserve_most`) needs it.
+
+## D1278. Refusal messages are derived from the rules
+*2026-12-17 · `cc_classify.sysl` (`placed_text`, `unplaced_why`)*
+
+**Decision:** a value no rule matches is refused naming what the list does place ("passes `f16`, and
+only integers, pointers, `f32` and `f64` are placed"); one a rule matches but cannot place is refused
+"which convention `c` places nowhere"; a struct holding a member type the list places nothing of is
+refused naming the member. The count limits read "takes at most N" and "returns at most N" — A64's
+"returns 9 values, and eight registers carry results" became "returns 9 values, and convention `c`
+returns at most 8" (`max_results`).
+**Why:** the old messages were A64's prose; the rules know what they place, so every target's refusals
+come free and stay true when a rule changes.
+
+## D1279. `promote` and `shadow` are not built; a split is a count of limbs or members
+*2026-12-17 · `backends.md` § Calling conventions*
+
+**Decision:** of the spec's actions, `reg`/`regs` became `on_regs` (limbs counted from the value's
+size), `split(parts)` became `on_members` with the `hfa_of(n)` condition, `indirect` became `by_copy`,
+`stack` gained rounding and bounds. `promote(w)` is not built: an extension is the signature's
+`sext`/`zext` attribute (D103), and the slot's C width comes from it. `shadow(pool)` (Win64 homing,
+SysV's paired counters) waits for a target that has it. `eightbytes` waits for SysV x86-64.
+`classify_override` is not built: no convention needed it.
+**Revisit when:** an x86-64 or Win64 target is described.
+
+## D1280. The 48K's C convention, completed
+*2026-12-17 · `retro-targets.md`, D1003 · `k48/…/abi.sysl`*
+
+**Decision:** D1003's sketch, completed where it was silent: a stack slot is the value's bytes
+rounded to 4, aligned to 4 (the machine has no 8-byte access); an 8-byte scalar or a struct of up to 8
+bytes that finds one register left goes on the stack and closes r1–r4 (D1271), while a larger struct,
+which never wanted registers, closes nothing; variadic arguments start word-aligned past the named
+ones; a result over 8 bytes goes through an address passed as the first argument, in r1, which the
+callee answers in r1. This is EMIT's proposal; `isa79`'s `spec.md` is not edited.
+**Why:** AAPCS32's shape on a machine with four argument registers, minus the split D1003 forbids.
+
+## D1281. Bitty8's conventions as data
+*2026-12-17 · `retro-targets.md`, D998, D1202, D1208 · `b8/…/abi.sysl`*
+
+**Decision:** `c` is b8cc's: every argument on the stack, first at the lowest address, a slot of its
+bytes rounded to 2, unaligned; results of a word in D, two in D then X, a wider one and every struct
+through a hidden first argument answered in D. `b8rt16`: D and X in, D (and X) out, at most two of
+each. `b8rt64`: last first on the stack, the result over the left operand. `b8rtf`: last first, the
+result in D or D then X. Each is checked against `bitty8/docs/abi.md` and `runtime.md` (the
+documents b8cc's output follows) in `b8/tests_abi.sysl`.
+
+## D1282. The A64 equality proof, and what replaced `abi.sysl`'s classifier
+*2026-12-17 · `backends.md` § Migrating the A64 member, step 7*
+
+**Decision:** before the old classifier was deleted, every classification the a64, driver and cmit
+suites made ran through both and was compared (187,228 calls, 712 distinct signatures with their
+variadic lists, no difference), and a generated set of 2588 signatures (45 values at
+10 places after 4 fillers, 30 variadic heads × 16 passed lists, 38 result shapes, 27 structs through
+`sret` after 10 places) gave identical `Boundary` text. The one intended difference is D1272's `i128`,
+met once in the suites (a selection test of an unlegalised `i128` result, whose message moved from the
+conversion to the signature). Every bench and cmit test object at `-O0` and `-O1` stayed byte-identical.
+The old classifier and the comparison were then deleted (`a64/abi.sysl` went from 348 hand-written
+lines to the convention's 70 and three wrappers).
+
+## D1283. `PsSretPtr` carries its register
+*2026-12-17 · `cc.sysl` (`Pass`)*
+
+**Decision:** the shared `Pass` names the register an `sret` address travels in (`PsSretPtr(r)`),
+where A64's said x8 implicitly; A64's lowering reads it. `PsLimbs` and `PsSretStack` are refused by
+A64's lowering with a message (no A64 convention produces them).
+
+## D1284. A legal table's conventions resolve against the description
+*2026-12-17 · `legal/…/table_check.sysl` (`convention_errors`)*
+
+**Decision:** `convention_errors(table, described)` refuses `c` or any convention the table lists that
+the target does not describe ("bitty8: convention `b8rtf` is not described by the target"); each
+target's tests check its table against its description's names. It lives in `legal`, which does not
+depend on `backend`, and takes the names.
+**Alternatives:** *making `table_errors` read the description* — a dependency `legal` should not have.

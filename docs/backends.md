@@ -320,7 +320,7 @@ check, so one mistake is one line. The checks the description's present fields c
 — forms, register file, operands, constraints, syntax holes, encoding completeness and field widths,
 overlap — and the generic encoder (`encode_form`) refuses a value out of range or off its scale. The
 rest arrive with the fields they read: the rule checks with step 5, the round trips with the decoder
-and parser (step 6), semantics with step 4, roles with step 8 (D1223), dead forms later, the CC with step 7. Until
+and parser (step 6), semantics with step 4, roles with step 8 (D1223), dead forms later, the CC with step 7 (done, D1276). Until
 step 6 declares aliases and decode priority, every overlap is refused.
 
 **Decided (Claude, 2026-12-16, D898, D903):** with syntax, constraints and every operand kind filled,
@@ -429,6 +429,32 @@ re-implements the aggregate rules.
 The classifier's result is the `Boundary` of D124, used by caller, callee, return and the interpreter
 alike. A convention the rules can't express gets the `classify_override` hook (default: none). Using
 it is a sign that a primitive is missing, so the decision log records it.
+
+**Decided (Claude, 2026-12-17, D1270–D1279):** the format as built (`backend/cc.sysl`,
+`cc_classify.sysl`, `cc_verify.sysl`). A target's description lists its `conventions`, one named `c`.
+A `CallConv` has:
+
+| field | what it states |
+|---|---|
+| `pools` | named register pools: a class and its registers, in order |
+| `args`, `variadic`, `results` | three ordered lists of rules; an empty `variadic` takes no variadic arguments |
+| `va_align`, `stack_align` | where the variadic area starts past the named arguments; what the stack bytes round to |
+| `reversed` | stack arguments lie last first (Bitty8's helpers) |
+| `max_args`, `max_results` | the most it takes or returns |
+| `banks` | per bank, the registers it keeps and destroys, where they differ from the bank's (D1277) |
+
+A rule's **condition**: `any_int()` (integers and pointers), `any_float(formats)`, `any_vec()`,
+`any_struct()`, narrowed by `.bytes(lo, hi)`/`.up_to(hi)` (C bytes), `.hfa_of(n)` (a homogeneous float
+aggregate of at most n members) and `.at(first, last)` (argument place). Its **action**: `on_regs(pool,
+close)` (a register a limb: a value wider than the class is a `Placed` list, `PsLimbs`, D1272),
+`on_members(pool, close)` (a register a member), `on_stack(round, min_align, max_align)`, `by_copy()`,
+and for results `through_hidden(reg, back)` and `in_place(k)`. Each value takes the first matching rule
+whose action succeeds; a register rule with too few registers left fails, and with `close` exhausts its
+pool (D1271). Results are placed first, so a hidden address can be the first argument (D1273). A64's
+convention is 20 rules (`a64/abi.sysl`), Bitty8's four (`b8/abi.sysl`) and the 48K's
+(`k48/abi.sysl`) a dozen each. `split(parts)` is `on_members`, `promote` is the signature's
+`sext`/`zext`, `indirect` is `by_copy`; `shadow`, `eightbytes` and `classify_override` are not built
+(D1279).
 
 ## Roles and the closed set of hooks
 
@@ -615,6 +641,12 @@ green and adds the description's tests beside them. No step is big-bang.
    no hand-kept list.
 7. **Write the CC as data** in place of `abi.sysl`'s classifier, compared against the existing
    `Boundary` results for every signature in the tests (D124, D40).
+   **Done (D1270–D1284):** `a64/abi.sysl` is A64's convention as data, read by the shared classifier.
+   Before the old classifier was deleted, every classification the a64, driver and cmit suites made
+   ran through both, and so did a generated set of 2588 signatures, with identical results but for
+   the intended `i128` refusal (D1272); every bench and cmit test object at `-O0` and `-O1` is
+   byte-identical. `verify_target` checks each convention (D1276), and a legal table's conventions
+   resolve against the description's (D1284).
 8. **Roles and hooks**: `materialize` from `select.sysl`'s constant code, `frame` when the frame pass
    lands, and nothing else unless something needs it.
    **Done (D1220–D1227)** for the register file and roles: the `Target` trait is derived from the

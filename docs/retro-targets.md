@@ -524,7 +524,10 @@ Each of these is a requirement on an existing item, not a new item:
 - **step 6 (encodings, decoder, parser):** guarded alternative encodings (D1000) and dialects (D890),
   designed in from the start;
 - **step 7 (the CC as data):** named conventions per callee (`b8rt16`), the `in_place(k)` action, and
-  `Placed` lists for limbs;
+  `Placed` lists for limbs; **done (D1270–D1284):** a target lists named conventions, a legal table's
+  resolve against them, `in_place(k)` writes over an argument's registers or widened slot, a wide value
+  is `PsLimbs`; Bitty8's `c`, `b8rt16`, `b8rt64`, `b8rtf` (`b8/abi.sysl`) and the 48K's `c`
+  (`k48/abi.sysl`) are described and tested, and lowering calls on them is R6;
 - **step 8 / foundation item 16 (description-first register file and roles):** register units and
   sub-registers (D993), optional link register and frame pointer, the frame roles (D996), the
   jump-table role (D1002), and the state save and restore roles. **Done (2026-12-17, D1220–D1227):**
