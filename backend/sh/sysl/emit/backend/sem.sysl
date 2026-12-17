@@ -42,15 +42,19 @@ enum SemFloat derives Eq
 // One step. The values: a constant; an operand of the instance (a register's value, an immediate's
 // number); named machine state; a value the architecture leaves unspecified; the IR's integer operations
 // (a shift's amount taken modulo the width, the IR's `mod`); a load; a frame object's or a symbol's address
-// plus an offset; a floating-point operation, rounding in the mode step `rm` holds; and the status flags
-// floating-point step `n` raised. The effects: writing a result or state, a store, a requirement the
-// machine faults without, a branch to a label (always, or where a value is 1), a trap, and handing the
-// whole instruction to the machine model. The `…At` and `Put`/`Go` steps are what `bind_sem` makes of the
-// named ones for one instance; a description never holds them.
+// plus an offset; a floating-point operation, rounding in the mode step `rm` holds; the status flags
+// floating-point step `n` raised; and the instruction's own address and the address after it, which
+// depends on the encoding written (D1055). The effects: writing a result or state, a store, a
+// requirement the machine faults without, a branch to a label (always, or where a value is 1), a jump to
+// a computed address, a trap, and handing the whole instruction to the machine model. A state's name
+// may name one unit of it, `nzcv.z` (D991). The `…At` and `Put`/`Go` steps are what `bind_sem` makes of
+// the named ones for one instance; a description never holds them.
 enum SemOp derives Eq
     SoConst(v: u128)
     SoRead(name: string)
     SoState(name: string)
+    SoPc
+    SoNext
     SoUnspec
     SoArith(k: Arith, a: u32, b: u32)
     SoDiv(k: DivKind, a: u32, b: u32)
@@ -75,11 +79,14 @@ enum SemOp derives Eq
     SoRequire(c: u32, kind: string)
     SoBranch(label: string)
     SoBranchIf(c: u32, label: string)
+    SoJump(addr: u32)
     SoTrap(v: u32)
     SoModel(reason: string)
     // Bound to an instance.
     SoArg(k: u32)
     SoStateAt(i: u32)
+    SoUnitAt(i: u32, bit: u32)
+    SoSetUnitAt(i: u32, bit: u32, v: u32)
     SoSlotAt(slot: u32, off: u32)
     SoSymAt(global: bool, n: u32, off: u32)
     SoPut(k: u32, v: u32)
@@ -111,9 +118,12 @@ struct Sem
     k(self, v: u128, w: u32) -> SV = self.push(SoConst(v), w)
     // Operand `name` at `w` bits: a register's value, or an immediate's number wrapped to `w` bits.
     r(self, name: string, w: u32) -> SV = self.push(SoRead(name), w)
-    // Machine state `name`, `w` bits wide.
+    // Machine state `name`, `w` bits wide: a whole state, or one unit of it (`nzcv.z`, one bit).
     state(self, name: string, w: u32) -> SV = self.push(SoState(name), w)
     unspec(self, w: u32) -> SV = self.push(SoUnspec, w)
+    // The instruction's own address, and the address of the one after it, `w` bits wide.
+    pc(self, w: u32) -> SV = self.push(SoPc, w)
+    next(self, w: u32) -> SV = self.push(SoNext, w)
     add(self, a: SV, b: SV) -> SV = self.push(SoArith(ArAdd, a.ix, b.ix), a.w)
     sub(self, a: SV, b: SV) -> SV = self.push(SoArith(ArSub, a.ix, b.ix), a.w)
     mul(self, a: SV, b: SV) -> SV = self.push(SoArith(ArMul, a.ix, b.ix), a.w)
@@ -142,10 +152,10 @@ struct Sem
     // `w` bits from memory at `addr`, in the target's byte order; an atomic access is one single-copy
     // access, faulting unless the address is a multiple of its size.
     load(self, addr: SV, w: u32, atomic: bool = false) -> SV = self.push(SoLoad(addr.ix, atomic), w)
-    // The address `off` bytes into frame object `base`.
-    frame(self, base: FrameBase, off: SV) -> SV = self.push(SoFrame(base, off.ix), 64)
-    // The address `off` bytes past symbol operand `name`.
-    sym(self, name: string, off: SV) -> SV = self.push(SoSym(name, off.ix), 64)
+    // The address `off` bytes into frame object `base`, as wide as `off`, which is an address.
+    frame(self, base: FrameBase, off: SV) -> SV = self.push(SoFrame(base, off.ix), off.w)
+    // The address `off` bytes past symbol operand `name`, as wide as `off`.
+    sym(self, name: string, off: SV) -> SV = self.push(SoSym(name, off.ix), off.w)
     // Floating-point operation `k` answering `w` bits, rounding in the mode `rm` holds (`NO_STEP` where it
     // rounds no way the mode chooses).
     float(self, k: SemFloat, w: u32, a: SV, b: Option[SV], c: Option[SV], rm: Option[SV]) -> SV =
@@ -160,6 +170,9 @@ struct Sem
     need(self, c: SV, kind: string) = self.effect(SoRequire(c.ix, kind))
     branch(self, label: string) = self.effect(SoBranch(label))
     branch_if(self, c: SV, label: string) = self.effect(SoBranchIf(c.ix, label))
+    // Control goes to address `addr`, which the instruction computed (a jump through a register, a
+    // switch's table, a return) (D1055).
+    jump(self, addr: SV) = self.effect(SoJump(addr.ix))
     trap(self, v: SV) = self.effect(SoTrap(v.ix))
     // The instruction is the machine model's to carry out, for `reason` (D931).
     model(self, reason: string) = self.effect(SoModel(reason))
@@ -174,17 +187,64 @@ private ix_of(v: Option[SV]) -> u32 = v match
 // All ones in `w` bits, `w` from 0 to 128.
 mask(w: u32) -> u128 = if w >= 128 then ~u128(0) else (u128(1) << u128(w)) - 1
 
-// A state the target names, and how wide it is (D932).
+// A state the target names, how wide it is (D932), and the names of its one-bit units from bit 0 up, if
+// it is made of them (D991, D1056): the 48K's `nzcv` is `c v z n`. A semantics or an effect names a whole
+// state or one unit, `nzcv.z`; a whole state is every unit of it.
 struct StateDesc derives Eq
     name: string
     bits: u32
+    units: Buf[string] = buf()
+
+// State `name` of `bits` bits made of the one-bit `units`, from bit 0 up.
+state_desc(name: string, bits: u32, units: []const string = []) -> StateDesc
+    var us: Buf[string] = buf()
+
+    us.extend(units)
+    StateDesc(name, bits, us)
+
+// Where `name` is in `states`: the state's index and the unit's bit, -1 for the whole state; `None` where
+// no state has it.
+state_place(states: Buf[StateDesc], name: string) -> Option[(u32, i32)]
+    for i in 0..<states.len()
+        val sd = states[i]
+
+        if sd.name == name then return Some((u32(i), -1))
+
+        for b in 0..<sd.units.len()
+            if s"${sd.name}.${sd.units[b]}" == name then return Some((u32(i), i32(b)))
+
+    None
+
+// Why `name` names no state or unit of `states`, or "".
+state_name_error(states: Buf[StateDesc], name: string) -> string
+    if state_place(states, name).is_some() then return ""
+
+    for sd in states
+        if name.starts_with(sd.name + ".") then return s"'${name}', a unit state '${sd.name}' does not have"
+
+    s"'${name}', which the target does not declare"
+
+// The units `name` stands for, each named `state.unit`: a unit itself, every unit of a whole state made
+// of them, or a state with no units, which is its own one.
+state_atoms(states: Buf[StateDesc], name: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for sd in states
+        if sd.name == name && !sd.units.is_empty()
+            for u in sd.units
+                out.push(s"${sd.name}.${u}")
+
+            return out
+
+    out.push(name)
+    out
 
 // -- binding ---------------------------------------------------------------------------------------
 
 // `s` bound to instance `op` of a form described as `d`: each operand read becomes the instance's value
 // (`SoArg`, by its place among the values read) or its field's number; each write a result (`SoPut`, by
 // its place among the values written); each label a successor (`SoGo`); each state its place in
-// `states`; each symbol and slot its index (D933).
+// `states`, and each unit its bit in its state (D1056); each symbol and slot its index (D933).
 bind_sem[F, C](s: Sem, d: Desc[C], op: F, states: Buf[StateDesc]) -> Sem
     var out: Buf[SemStep] = buf()
 
@@ -192,8 +252,14 @@ bind_sem[F, C](s: Sem, d: Desc[C], op: F, states: Buf[StateDesc]) -> Sem
         val w = st.w
         val b = st.op match
             SoRead(name) -> read_bound(d, op, name, w)
-            SoState(name) -> SoStateAt(state_index(states, name))
-            SoSetState(name, v) -> SoSetStateAt(state_index(states, name), v)
+            SoState(name) ->
+                val (i, bit) = state_place(states, name).unwrap_or((0, -1))
+
+                if bit < 0 then SoStateAt(i) else SoUnitAt(i, u32(bit))
+            SoSetState(name, v) ->
+                val (i, bit) = state_place(states, name).unwrap_or((0, -1))
+
+                if bit < 0 then SoSetStateAt(i, v) else SoSetUnitAt(i, u32(bit), v)
             SoSet(name, v) -> SoPut(u32(place_of(d, name, false)), v)
             SoBranch(l) -> SoGo(u32(label_index(d, l)))
             SoBranchIf(c, l) -> SoGoIf(c, u32(label_index(d, l)))
@@ -246,12 +312,6 @@ private label_index[C](d: Desc[C], name: string) -> i32
 
     0
 
-private state_index(states: Buf[StateDesc], name: string) -> u32
-    for i in 0..<states.len()
-        if states[i].name == name then return u32(i)
-
-    0
-
 // -- evaluation ------------------------------------------------------------------------------------
 
 // The machine a bound semantics runs on (D934): the instance's values and results, named state by its
@@ -277,15 +337,20 @@ trait SemHost
     sem_float(*self, k: SemFloat, w: u32, aw: u32, a: u64, b: u64, c: u64, rm: u64) -> (u64, u32)
     // The fault a failed requirement of `kind` is, or "" where this machine does not check it.
     sem_fault(*self, kind: string) -> string
+    // The instruction's own address and the address after it, or `None` where the instruction has none
+    // (MIR before layout) (D1055).
+    sem_pc(*self) -> Option[u64]
+    sem_next(*self) -> Option[u64]
     // The value an `unspec` step takes: any value, so a run picks one; the interpreter 0 (D936), the
     // selection check several (D153).
     sem_unspec(*self) -> u64 = 0
 
 // How a step of a bound semantics ended the instruction: it ran to its end, branched to successor `k`,
-// trapped with `v`, handed the instruction to the machine model, or faulted.
+// jumped to address `addr`, trapped with `v`, handed the instruction to the machine model, or faulted.
 enum SemEnd derives Eq
     SeNext
     SeGo(k: u32)
+    SeJump(addr: u64)
     SeTrap(v: u64)
     SeModel
     SeFault(why: string)
@@ -297,6 +362,9 @@ private signed_of(v: u128, w: u32) -> i128
     val x = v & mask(w)
 
     if ((x >> u128(w - 1)) & 1) == 1 then i128.wrap(x | ~mask(w)) else i128.wrap(x)
+
+// What reading the address of an instruction that has none faults with.
+val NO_ADDRESS = "the instruction has no address"
 
 // Runs bound semantics `s` on `h`, keeping each step's value in `vals`, which holds twice as many as
 // `s` has steps: each step's value, cut to its width, and then the flags each floating-point step raised,
@@ -312,6 +380,13 @@ eval_sem[H: SemHost](s: Sem, h: *H, vals: Buf[u128]) -> SemEnd
             SoConst(c) -> v = c & m
             SoArg(k) -> v = u128(h.sem_arg(k)) & m
             SoStateAt(j) -> v = u128(h.sem_state(j)) & m
+            SoUnitAt(j, bit) -> v = u128((h.sem_state(j) >> u64(bit)) & 1)
+            SoPc -> h.sem_pc() match
+                Some(a) -> v = u128(a) & m
+                None -> return SeFault(NO_ADDRESS)
+            SoNext -> h.sem_next() match
+                Some(a) -> v = u128(a) & m
+                None -> return SeFault(NO_ADDRESS)
             SoUnspec -> v = u128(h.sem_unspec()) & m
             SoArith(k, a, b) ->
                 val x = vals[a]
@@ -357,6 +432,10 @@ eval_sem[H: SemHost](s: Sem, h: *H, vals: Buf[u128]) -> SemEnd
             SoRaised(n) -> v = vals[s.steps.len() + usize(n)]
             SoPut(k, x) -> h.sem_put(k, u64.wrap(vals[x]))
             SoSetStateAt(j, x) -> h.sem_set_state(j, u64.wrap(vals[x]))
+            SoSetUnitAt(j, bit, x) ->
+                val old = h.sem_state(j) & ~(u64(1) << u64(bit))
+
+                h.sem_set_state(j, old | (u64.wrap(vals[x] & 1) << u64(bit)))
             SoStore(a, x, atomic) ->
                 val why = h.sem_store(u64.wrap(vals[a]), s.steps[x].w / 8, vals[x], atomic)
 
@@ -368,6 +447,7 @@ eval_sem[H: SemHost](s: Sem, h: *H, vals: Buf[u128]) -> SemEnd
                     if why != "" then return SeFault(why)
             SoGo(k) -> return SeGo(k)
             SoGoIf(c, k) -> if vals[c] == 1 then return SeGo(k)
+            SoJump(x) -> return SeJump(u64.wrap(vals[x]))
             SoTrap(x) -> return SeTrap(u64.wrap(vals[x]))
             SoModel(_) -> return SeModel
             _ -> ()
@@ -445,6 +525,8 @@ step_text(s: Sem, i: usize) -> string
         SoConst(v) -> s"const ${v}"
         SoRead(n) -> s"r ${n}"
         SoState(n) -> s"state ${n}"
+        SoPc -> "pc"
+        SoNext -> "next"
         SoUnspec -> "unspec"
         SoArith(k, a, b) -> s"${arith_name(k)} ${p(a)}, ${p(b)}"
         SoDiv(k, a, b) -> s"${div_name(k)} ${p(a)}, ${p(b)}"
@@ -475,10 +557,13 @@ step_text(s: Sem, i: usize) -> string
         SoRequire(c, k) -> s"require ${p(c)}, ${k}"
         SoBranch(l) -> s"branch ${l}"
         SoBranchIf(c, l) -> s"branch_if ${p(c)}, ${l}"
+        SoJump(a) -> s"jump ${p(a)}"
         SoTrap(v) -> s"trap ${p(v)}"
         SoModel(r) -> s"model ${r}"
         SoArg(k) -> s"arg ${k}"
         SoStateAt(j) -> s"state #${j}"
+        SoUnitAt(j, bit) -> s"state #${j}.${bit}"
+        SoSetUnitAt(j, bit, v) -> s"set_state #${j}.${bit}, ${p(v)}"
         SoSlotAt(sl, off) -> s"slot #${sl}, ${p(off)}"
         SoSymAt(g, n, off) -> s"${if g then "global" else "func"} #${n}, ${p(off)}"
         SoPut(k, v) -> s"put ${k}, ${p(v)}"
