@@ -213,7 +213,10 @@ relaxation, the object writers and the pass manager are written once, generic ov
 no virtual calls in hot loops. The only run-time choice is a `Backend` interface,
 `compile(module, options) -> object`, held in the driver's explicit list: no global registry. Target
 identity is structured data (arch, os, abi, typed features), not a triple string. cmit will take C
-sizes from the target's data layout. One conformance suite runs against every target.
+sizes from the target's data layout. One conformance suite runs against every target: the member
+`conform/`, a corpus of C and IR programs with their recorded output and status, held on every path a
+target has — the interpreter, natively, its simulator, its emulator — at each level (D1550–D1557,
+`backends.md § The conformance suite`).
 
 How a backend is written, meaning the target description with semantics, the checks run on it, the
 CC as data, the closed hooks and the bring-up ladder, is in [`backends.md`](backends.md) (D150–D163).

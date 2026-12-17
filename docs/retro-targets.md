@@ -488,6 +488,13 @@ to `b8ld` and `k48ld` (`toolchain.md` § Flat images).
 | 6, running | the project's emulator (`b8emu`, `k48emu`) as the machine's definition, hosted, with its system calls; and EMIT's simulator derived from the description, which must agree with it |
 | 7, conformance | the shared suite through the IR interpreter, the derived simulator and the emulator: the same output and exit status on all three |
 
+**Built (2026-12-17, D1550–D1557):** the shared suite, the member `conform/` (`backends.md § The
+conformance suite`), green on A64's interpreter and native paths at -O0, -O1 and -O2 but for A64's two
+listed gaps. Its corpus is written for these machines: `putchar` and a status alone, no assumption
+about the width of `int`, and a `// needs:` line where a program needs 64-bit integers, floats,
+`double`, varargs or integers wider than 64 bits. R9 and R11 each add a runner member whose `Machine`
+lists the target's C, its features and two `RunPath`s, the derived simulator and the emulator.
+
 **Built (2026-12-17, D1490–D1501):** rung 2 now covers functions as well as forms. Hand-built final
 MIR (straight-line code, a loop, branches at their reach on both sides and one past it, calls and
 references to globals) is assembled by the shared function assembler (`backend/asm.sysl`), written as

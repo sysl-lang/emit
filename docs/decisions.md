@@ -12327,3 +12327,132 @@ case: a non-`const` static that is never written is made constant by the same pa
 **Why:** translation validation owes the pass exactly the contexts the program can produce; an
 input outside them refuses correct optimisations, and every whole-module fact a later pass uses
 (escape, constness, alias) would meet the same false refusal.
+
+## D1550. The conformance suite is a workspace member of its own, `conform/`
+*2026-12-17 · `conform/`, `backends.md` § The conformance suite · builds D129 (6), D163 rung 7*
+
+**Question:** where does the shared suite live: in `driver/` beside the native tests, in `bench/`
+beside the other C corpus, or in a member of its own?
+**Decision:** a member of its own, `conform` (module `sh.sysl.emit.conform`): the corpus under
+`conform/corpus/`, embedded with `embed_dir` so the test needs no path at run time, and the runner.
+Its core imports no target; A64's machine and paths sit in one file of it, and a retro target's
+runner member (`b8run/`, `k48run/`) depends on `conform` and builds its own `Machine`.
+`sysl test conform` runs the whole corpus on A64's two paths at -O0, -O1 and -O2.
+**Alternatives:** *`driver/`* — the driver is A64's path to an object; a target that never links
+through it (Bitty8) would have to depend on A64 to reach its own suite. *`bench/`* — the benchmark
+measures, the suite checks, and the benchmark is not run by `sysl test`. *A suite per target* —
+exactly what D129 (6) rejected: the same program checked differently on each.
+**Why:** the suite is the one thing every target shares and none owns; a member of its own is the
+dependency shape D129 asks for (targets depend on it, it depends on no retro target).
+
+## D1551. A corpus program writes through `putchar` and ends with a status, and nothing else
+*2026-12-17 · `conform/corpus/conform.h`, `corpus.sysl`*
+
+**Question:** what may a program of the corpus call to report what it computed, given that Bitty8
+and the 48K will run it with a tiny C library?
+**Decision:** `putchar` and the exit status (`main`'s result, or `exit`), nothing more. A C program
+includes only the compiler's freestanding headers and the corpus's own `conform.h`, whose `static`
+helpers write text, decimal and hexadecimal through `putchar` without depending on the width of
+`int` (they run where it is 16 bits). Every value a program computes is written, as hexadecimal bits
+where a single wrong bit must show (floats, hashes). A program never writes `printf`, never reads
+input, and keeps its status to 0–255. A program whose expected ending is a trap writes nothing first:
+a hosted C library buffers standard output, and the signal that stops the program loses the buffer,
+so its output would differ by path for a reason that is not the back end's.
+**Alternatives:** *`printf`* — the smallest libc has none, and its formatting is libc code, not the
+back end's. *A status alone* — one byte says too little about which value was wrong. *A memory dump
+read by the runner* — needs a different hook per path (the interpreter's memory, a process's, an
+emulator's).
+**Why:** the interface every path already has, and the one whose cost a 64 KiB machine can pay.
+
+## D1552. The corpus's file conventions: `<name>.expect`, the `// needs:` line, and five features
+*2026-12-17 · `conform/sh/sysl/emit/conform/corpus.sysl`*
+
+**Question:** how is a program's expected outcome recorded, and how does it say what it needs?
+**Decision:** beside `<name>.c` or `<name>.ir` sits `<name>.expect`: its first line is `exit <0–255>`
+(no leading zero) or `trap`, and every byte after that line is the exact standard output. A program's
+first line may be `// needs: <feature> …`, each one of `i64`, `float`, `double`, `varargs` and `wide`
+(an IR integer wider than 64 bits), named once. Every entry the reader cannot run is a **problem**,
+which fails the suite: a program with no expectation, an expectation with no program, two programs
+of one name, an unknown file, an unknown or repeated feature, an empty `needs` line, a malformed first
+line. The expectations of the C programs were recorded from clang's builds at -O0 under UBSan (every
+check fatal) and at -O2, which had to agree; those of the IR programs from a C twin written with
+clang's `_BitInt(N)` and `__builtin_*_overflow`, or worked by hand where the program says so. EMIT's
+own output never wrote an expectation.
+**Alternatives:** *Two files (`.out`, `.status`)* — twice the files for one fact. *Expectations
+inline in comments* — a C comment cannot hold arbitrary bytes. *Unknown features ignored* — a typo
+would silently run a program on a machine that lacks what it needs.
+**Why:** one file, one fact, readable in a diff; and an oracle independent of the thing it checks.
+
+## D1553. A machine is data plus a list of paths behind one trait
+*2026-12-17 · `conform/sh/sysl/emit/conform/runner.sysl`*
+
+**Question:** how does a target plug its paths — its derived MIR simulator, its emulator — into the
+runner without editing the runner?
+**Decision:** a `Machine` is a name, its features, its pointer width, cmit's `Target` for its C, the
+compiler's headers, its optimiser costs, a `Buf[&RunPath]`, and its known failures. `RunPath` has
+two methods: `name()` and `run(m, level, budget) -> Ran`, where `m` is the program as the machine's
+front end left it at the level (the module phase done, the function passes not) and is the run's own.
+The interpreter's path (`InterpPath(costs)`) is shared by every machine; A64 adds `A64Native`; R11's
+`b8run/` adds Bitty8's simulator and `b8emu` as two more `RunPath`s and builds a `Machine` with its own
+C target (16-bit `int`), pointer width and costs. The runner gives each path a fresh module.
+**Alternatives:** *A closure per path* — works, but a path with state (an emulator's image, an SDK)
+reads better as a struct. *The runner choosing paths by target name* — every new target edits the
+runner. *Paths taking the source* — each would repeat the front end.
+**Why:** the one dynamic seam D129 (3) allows, placed where targets differ, and nowhere else.
+
+## D1554. The interpreter path runs the module the optimiser leaves, at the machine's costs
+*2026-12-17 · `conform/sh/sysl/emit/conform/paths.sysl`*
+
+**Question:** at -O1 and -O2, what does the interpreter path run: the unoptimised module, or the
+optimised one?
+**Decision:** the optimised one, exactly as `cmit --emit-ir -O<n>` shows it: the module phase, then
+the function passes at the machine's costs, the verifier after each, validation off (as a normal
+compile). So the interpreter path checks the front end and the optimiser, and the native path adds
+the back end, and a disagreement between the paths at one level points at the back end.
+**Alternatives:** *Always the -O0 module* — the optimiser would go unchecked by the suite.
+*Validation on* — every function run before and after every pass; it belongs to `--validate` and the
+fuzzer, and it would make the suite slow without checking the programs further.
+**Why:** each path should add exactly one stage over the last.
+
+## D1555. A64's native path: an EMIT object, EMIT's linker, and the program run on this Mac
+*2026-12-17 · `conform/sh/sysl/emit/conform/paths.sysl`*
+
+**Question:** which build does the native path make: cmit's default (Mach-O, the system's linker) or
+EMIT's own object and linker?
+**Decision:** EMIT's own: `A64Darwin().object(…, OfEmit)` with the checkers on, linked in-process by
+`link_files` with libSystem, run by `capture` with the budget's time limit. One native path.
+**Alternatives:** *The system's linker* — a `clang` process per program, and a toolchain the retro
+targets will not share. *Both* — doubles the native runs to check the object writers, which the
+driver's tests already hold to each other (D572).
+**Why:** the whole of EMIT's toolchain, no outside tool but libSystem, and the same shape the retro
+targets' runners will have (EMIT object, `emit-ld`, run).
+
+## D1556. Endings, and the budget each run gets
+*2026-12-17 · `conform/sh/sysl/emit/conform/runner.sysl`, `paths.sysl`*
+
+**Question:** how are the ways a run can end compared across paths, and how long may a run take?
+**Decision:** a run ends in `Exit(code)`, `Trapped`, `Crashed`, `Exhausted` or `Broken`, each but the
+exit carrying the path's own words. An expected `trap` is met by any `Trapped` (the interpreter's
+trap, or SIGTRAP/SIGILL natively); undefined behaviour the interpreter catches and any other signal
+are `Crashed`; the interpreter's step or depth limit and the native time limit are `Exhausted`; a
+program that does not read, verify, compile or link is `Broken`, and its output is not compared. A
+`main` with no result is `Broken` on the interpreter, since natively its status is whatever the
+register held; a status is taken modulo 256 on every path. The budget is fifty million interpreter
+steps and twenty seconds natively per run; a test passes a smaller one to provoke the limit.
+**Alternatives:** *Compare endings as text* — a trap reads differently on every path. *No budget* — a
+miscompiled loop hangs the suite.
+**Why:** the comparison is of what the program did, in the terms every path can state.
+
+## D1557. A target's known gaps are listed, still run, and must still fail
+*2026-12-17 · `conform/sh/sysl/emit/conform/runner.sysl`, `paths.sysl`*
+
+**Question:** what does the suite do with a program a target cannot run yet — A64 refusing `popcnt`
+(no SIMD in selection) and wide integers in a signature?
+**Decision:** the machine lists it as a `Known(program, path, why)`. The run is made; a failure is
+reported on a line of its own (`known failure (why): …`) and counted apart; a run that conforms is a
+failure of the suite ("remove the entry"); an entry naming no program or no path is a failure too.
+**Alternatives:** *Leave the program out* — the gap disappears from view. *`ignore` the whole level's
+test* — hides every other program with it. *Skip by a feature* — features describe programs, not a
+target's unfinished work.
+**Why:** LLVM's XFAIL with the two checks it lacks: a stale entry and an entry that names nothing
+are both caught.
