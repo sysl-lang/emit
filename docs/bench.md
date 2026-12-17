@@ -232,3 +232,24 @@ induction variable and an end-pointer test, computed in a preheader. In `fill` t
 beside the old one, one byte ahead (`continue 'while %6, %8` where `%p.1` is always `%6 - 1`): the
 loop phase keeps both instead of deriving one from the other. That is the loop phase's choice to
 revisit, not this change's; it is what the extra bytes are.
+
+## Induction variable families — 2026-12-16
+
+The loop phase reads a recurrence a constant from a parameter as that parameter plus the constant
+(D950–D956), against the base `e1c570e`, built and run back to back (base, branch, base; three timed
+runs each). Only `emit -O1` can move, and only `bytes` and `sort` changed size. The machine was busy:
+clang's own columns moved by up to 30% between the two base runs, so each run is also given as its
+ratio to that run's clang -O2.
+
+| program | -O1 size base | branch | -O1 ms base (two runs) | branch | ÷ clang -O2, base | branch |
+|---|---:|---:|---:|---:|---:|---:|
+| `bytes` | 804 | 788 | 156.9, 125.6 | 114.9 | 2.22, 2.32 | 2.25 |
+| `sort` | 888 | 816 | 161.3, 221.3 | 159.2 | 1.12, 1.13 | 1.03 |
+| every other | unchanged | unchanged | | within the base's own spread | | |
+
+`sort` is now smaller than before region results (844). Its insertion loop also reads each inner
+loop's start from the outer counter, which the cost now counts (D952). `bytes` is 8 bytes above 780.
+`fill`'s loop is one instruction shorter per iteration than at 780: it has one pointer and an
+end-pointer test (`strb`, `cmp`, `b.eq`, `add`, `b`). The end pointer `p + (n - 1)` is worked out once
+before the loop, and those three instructions are the 8 bytes. That trades bytes for time, and the
+loop phase takes it by its cost model.
