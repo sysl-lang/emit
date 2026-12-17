@@ -4,7 +4,9 @@ import sysl.buf.{Buf, buf}
 import sh.sysl.emit.backend.{Desc, OperandDesc, TargetDesc, BankDesc, ClassDesc, Constraint, Tied, Fixed, Placed, When, holds,
     syntax_desc, def, use, def_any, use_any, defs, uses, imm, pred, preg, pregs, sym, slot, attr, label, bank_desc, class_desc,
     describe_forms, forms, form_index, op_word, use_count, def_summary, use_summary, has_effect, ClassSummary, CsNone, CsOne,
-    CsOwn, EfSets, EfReads, EfClobbers, NOREG, StateOps, state_ops_of}
+    CsOwn, EfSets, EfReads, EfClobbers, NOREG, StateOps, state_ops_of, Roles, FrameDesc, RegName, reg_named, copy_role, slot_role, call_role,
+    set_role}
+import sh.sysl.emit.ir.{SlotId}
 
 // AArch64's description (`docs/backends.md § The target description`, D150, D890–D899): each form of
 // `MOp` with its operands, constraints, effects on the flags and MIR syntax, and the register file.
@@ -285,50 +287,128 @@ private str_word(a: Access) -> string = a match
     AcFS -> "str.s"
     AcFD -> "str.d"
 
-// The register file as the description states it (D857, D904): the general registers `x0`–`x30` and the
-// floating-point `v0`–`v31` (numbered 64–95), each bank with the platform's sets from `target.sysl`.
-a64_banks() -> Buf[BankDesc]
-    var out: Buf[BankDesc] = buf()
+// The registers `lo` up to but not including `hi`.
+private span(lo: u8, hi: u8) -> Buf[u8]
+    var out: Buf[u8] = buf()
 
-    out.push(bank_desc("gpr", A64T.allocatable(BANK_G).view(), A64T.reserved(BANK_G).view(), A64T.callee_saved(BANK_G).view()))
-    out.push(bank_desc("fpr", A64T.allocatable(BANK_F).view(), A64T.reserved(BANK_F).view(), A64T.callee_saved(BANK_F).view()))
+    for r in lo..<hi
+        out.push(r)
+
     out
 
+// `n` names `prefix` and a number from 0, for the registers from `base` up.
+private numbered(base: PReg, n: u8, prefix: string) -> Buf[RegName]
+    var out: Buf[RegName] = buf()
+
+    for i in 0..<n
+        out.push(reg_named(base + i, s"${prefix}${i}"))
+
+    out
+
+// The register file (D857, D904, D1220), as Darwin's AArch64 uses it. The general registers `x0`–`x30`:
+// `x0`–`x15` and `x19`–`x28` the allocator's, the ones a call destroys first, so a value that crosses no
+// call leaves the callee-saved ones, and their saves, alone; `x16` and `x17` the linker's scratch, `x18`
+// the platform's, `x29` the frame pointer, `x30` the link register, and 31 and 32 `sp` and `xzr`, all
+// reserved. A call destroys `x0`–`x17`; `x19`–`x28` survive it. The floating-point registers are a second
+// bank (D362): `v0`–`v31`, numbered 64–95, all the allocator's. A call destroys `v0`–`v7` and `v16`–`v31`;
+// the low 64 bits of `v8`–`v15` survive it, which is all a `d` or an `s` value holds.
+a64_banks() -> Buf[BankDesc]
+    var out: Buf[BankDesc] = buf()
+    var g = span(0, 16)
+    var greserved = span(16, 19)
+    var gnames = numbered(0, 31, "x")
+    var f = span(V0, V0 + 8)
+
+    g.extend(span(19, 29).view())
+    greserved.extend(span(29, 33).view())
+    gnames.push(reg_named(SP, "sp"))
+    gnames.push(reg_named(XZR, "xzr"))
+    f.extend(span(V0 + 16, V0 + 32).view())
+    f.extend(span(V0 + 8, V0 + 16).view())
+    out.push(bank_desc("gpr", g.view(), greserved.view(), span(19, 29).view()).with_clobbered(span(0, 18).view()).with_names(gnames.view()))
+    out.push(bank_desc("fpr", f.view(), [], span(V0 + 8, V0 + 16).view()).with_names(numbered(V0, 32, "d").view()))
+    out
+
+// The classes: a general register's 32-bit view is `w`, a floating-point register's is `s`; the 64-bit
+// views are written by their banks' names, `x` and `d`.
 a64_classes() -> Buf[ClassDesc[RegClass]]
     var g: Buf[PReg] = buf()
     var v: Buf[PReg] = buf()
+    var w: Buf[string] = buf()
+    var s: Buf[string] = buf()
     var out: Buf[ClassDesc[RegClass]] = buf()
 
     for r in 0..<31
         g.push(PReg(r))
+        w.push(s"w${r}")
 
     for r in 0..<32
         v.push(V0 + PReg(r))
+        s.push(s"s${r}")
 
-    out.push(class_desc(RcGpr32, "gpr32", BANK_G, g.view(), 32))
+    out.push(class_desc(RcGpr32, "gpr32", BANK_G, g.view(), 32).with_names(w.view()))
     out.push(class_desc(RcGpr64, "gpr64", BANK_G, g.view(), 64))
-    out.push(class_desc(RcFpr32, "fpr32", BANK_F, v.view(), 32))
+    out.push(class_desc(RcFpr32, "fpr32", BANK_F, v.view(), 32).with_names(s.view()))
     out.push(class_desc(RcFpr64, "fpr64", BANK_F, v.view(), 64))
     out
 
-// AArch64's whole description, which `verify_target` checks.
-a64_description() -> TargetDesc[MOp, RegClass] = TargetDesc("aarch64", a64_banks(), a64_classes(), describe_forms(op -> describe(op)), a64_states())
+// The roles (D158, D1223): `copy`, which any class takes; a spill and a reload for each class, `str` and
+// `ldr` of its width at a frame object; `b`; the calls, after which the registers a call destroys hold
+// nothing, `bl` and `blr` with their stack bytes in `stack`, and `casp`, which counts as a call for
+// allocation (D488): its pairs are fixed in `x0`–`x3`, and the allocator cannot yet move a value that
+// lives across an operation out of a register the operation fixes, so nothing may live across it in a
+// register a call destroys; a thread-local's access, which calls through its descriptor (D615), so
+// `x30` and the stack below `sp` are the callee's though every register the allocator hands out
+// survives it; `alloca` and the restore of `sp`, which move the stack pointer; and the frame's pair
+// saves and restores, `stp` before and `ldp` after (D996). A64 has no jump through a table yet.
+a64_roles() -> Roles[MOp, RegClass]
+    var r: Roles[MOp, RegClass] = Roles()
+    val at = AmFrame(FrSlot(SlotId(0)), 0)
 
-// Each form's description in `forms[MOp]()`'s order, made once per thread on first use (D900).
+    r.copies.push(copy_role(None, None, MCopy))
+
+    for c in [RcGpr32, RcGpr64, RcFpr32, RcFpr64]
+        r.spills.push(slot_role(Some(c), MStr(class_access(c), at)))
+        r.reloads.push(slot_role(Some(c), MLdr(class_access(c), if class_wide(c) then SzX else SzW, at)))
+
+    r.jump = Some(MB)
+
+    for f in forms[MOp]()
+        f.op match
+            MCall(_, _, _, _) -> r.calls.push(call_role(f.op, "stack"))
+            MCasp(_, _) -> r.calls.push(call_role(f.op))
+            MTlv(_, _) -> r.calls_out.push(f.op)
+            MAlloca(_) -> r.moves_sp.push(f.op)
+            MSpRestore -> r.moves_sp.push(f.op)
+            _ -> ()
+
+    r.save_set = Some(set_role(MSaveRegs(0, 0, 0, WbPre), ["a", "b"], 2))
+    r.restore_set = Some(set_role(MLoadRegs(0, 0, 0, WbPost), ["a", "b"], 2))
+    r
+
+// AArch64's whole description, which `verify_target` checks: 16-byte alignment at every call (the
+// architecture traps otherwise); `x29` and `x30`, saved in a frame record in every frame, as Apple's
+// tools walk frames by it; 128 bytes below `sp` a leaf may use (`docs/aarch64.md § The frame`); `x16`,
+// the linker's first scratch register, the frame pass's.
+a64_description() -> TargetDesc[MOp, RegClass]
+    var t = TargetDesc("aarch64", a64_banks(), a64_classes(), describe_forms(op -> describe(op)), a64_states())
+
+    t.roles = a64_roles()
+    t.frame = FrameDesc(16, 128, true, Some(29), Some(30), Some(16))
+    t.allocates = true
+    t
+
+// The description `A64T` answers from, made once per thread on first use (D900). Nothing changes it.
 @thread_local
-var FORM_DESCS: Option[Buf[Desc[RegClass]]] = None
+var A64_DESC: Option[TargetDesc[MOp, RegClass]] = None
+
+a64_cached() -> TargetDesc[MOp, RegClass]
+    if A64_DESC.is_none() then A64_DESC = Some(a64_description())
+
+    A64_DESC.unwrap()
 
 // The description of `op`'s form.
-op_desc(op: MOp) -> Desc[RegClass]
-    if FORM_DESCS.is_none()
-        var ds: Buf[Desc[RegClass]] = buf()
-
-        for f in forms[MOp]()
-            ds.push(describe(f.op))
-
-        FORM_DESCS = Some(ds)
-
-    FORM_DESCS.unwrap()[form_index(op)]
+op_desc(op: MOp) -> Desc[RegClass] = a64_cached().forms[form_index(op)].desc
 
 // What an operation's mnemonic is, the way the text writes it: its form's, or its alias's.
 mword(op: MOp) -> string = op_word(op_desc(op), op)
@@ -359,8 +439,8 @@ op_state(op: MOp) -> StateOps
         val states = a64_states()
         var ss: Buf[StateOps] = buf()
 
-        for f in forms[MOp]()
-            ss.push(state_ops_of(states, describe(f.op)))
+        for d in a64_cached().forms
+            ss.push(state_ops_of(states, d.desc))
 
         FORM_STATES = Some(ss)
 
