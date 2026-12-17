@@ -9,7 +9,7 @@ can be held to a number. The harness is the workspace member `bench/` (D199); it
 From the workspace root:
 
     sysl build -p bench
-    caffeinate -dimsu marshal run --dir . --units 1 -- bench/emit-bench --json bench.json
+    caffeinate -dimsu marshal run --dir . --owner emit --kind bench/run -- bench/emit-bench --json bench.json
 
 `emit-bench --help` lists the options:
 
@@ -92,7 +92,7 @@ failed link is collected, listed under `## FAILURES` and on standard error, and 
   machine is shared with other sessions' builds, and wall time would charge a run for every process
   the scheduler ran instead. CPU time still moves with cache contention, memory bandwidth and the
   frequency the chip runs at, and those all get worse when the machine is busy. Run it through
-  marshal (`--units 1`), and prefer a quiet machine for numbers that will be compared.
+  marshal (kind `bench/run`), and prefer a quiet machine for numbers that will be compared.
 - **Median after warm-up.** One untimed run fills the caches and pages in the executable, then the
   median of five runs is shown. The median ignores a single outlier in either direction, where the
   minimum would flatter a noisy machine and the mean would follow the outlier. The median is
