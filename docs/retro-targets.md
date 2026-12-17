@@ -211,6 +211,20 @@ none, so `__shl16`…; constant shifts by one bit, so a constant shift is repeat
 shifts, chosen by cost; division none, so `__div16`…. D101 becomes A64's row of the table, not a
 rule of the pass.
 
+**Built (D1200–D1216).** A row (`legal/…/table.sysl`) is the widths an instruction covers, the
+routines by ascending width (a name per operation of the family and a convention's name), whether an
+expansion covers the rest, and, for a shift by a constant, its steps. A width takes the narrowest
+instruction or routine that holds it, an instruction on a tie, then the expansion, then nothing
+(D1200). `table_errors` checks a table before it is read and names each breach, among them an unknown
+convention (D1203). Legalisation is two steps: the types as before, the rows consulted wherever an
+expansion would call a routine; then, only in a function holding one, each operation at a register
+width the row has no instruction for, done on a wider register, by its routine, by steps, or by its
+expansion (D1201). A64's output does not change. The tables are `bitty8_table()` (`b8/table.sysl`,
+D1208), `k48_table()` (`k48/table.sysl`, D1209) and `aarch64_table()` (D1210). Bitty8's runtime needs a
+fourth name: `__addsf3` and the other `float` helpers take *a* pushed first, the reverse of the C
+order, so they are `b8rtf`, beside `b8rt16`, `b8rt64` (the in-place helpers) and `c` (D1208). A float
+value is still refused on both machines; holding a float in integer registers is R6's (D1213).
+
 ### 2.7 Sixteen-bit pointers
 
 The IR already takes the pointer width from the data layout (`ir.md`: `ptr`'s "width comes from the
@@ -526,7 +540,7 @@ members and are tested on A64 and the toy target before either new target uses t
 |---|---|---|---|
 | R1 | **Done (2026-12-16, D1050–D1063).** **48K description, rung 1–2**: a member `k48/` with the forms' operands, syntax (the project's dialect), guarded encodings (D1000, built here, *shared*), semantics, register file and states with units (D991, *shared*); checked byte for byte against `k48as` and recorded | desc-sem (step 4), step 6's decoder shape | D991, D1000 |
 | R2 | **Done (2026-12-16, D1070–D1081).** **Bitty8 description, rung 1–2**: a member `b8/` likewise, with register units and sub-registers (D993, *shared*); checked against `b8as`; the pointer-width audit (D1006); the `backends.md` corrections (D1007) | R1's shared parts | D993, D1006, D1007 |
-| R3 | **Legal table per family** (D997, *shared*): availability rows, routines with named CCs; A64's table moved to `a64/` (foundation item 7); the 48K's and Bitty8's tables; `i8`/`i16` legal values | foundation item 7 | D997 |
+| R3 | **Done (2026-12-17, D1200–D1216).** **Legal table per family** (D997, *shared*): availability rows, routines with named CCs; A64's table moved to `a64/` (foundation item 7); the 48K's and Bitty8's tables; `i8`/`i16` legal values | foundation item 7 | D997 |
 | R4 | **Done (2026-12-17, D1180–D1185).** **Flags as SSA values** (D992, *shared*): implicit state operands derived from effects, state classes of one register, rematerialisation and the state roles, the verifier's liveness rule in place of adjacency; A64 stays green, its objects byte for byte as before; Bitty8's and the 48K's operands derived and tested; the toy of `backend/tests_state.sysl` runs a carry across a load, a recomputed carry and a saved `z` | foundation item 1 | D992 |
 | R5 | **Rung 3 for both**: level-0 inversion over multi-output forms and the level-1 catalogue search (D999, *shared*), on the extraction of foundation item 11; legal coverage for both tables | R3, R4, foundation items 6 and 11 | D999 |
 | R6 | **Conventions and the runtime** (D998, D1003, *shared* CC primitives): `in_place(k)`, named callee conventions, Bitty8's ABI and its `-mint32`/`-mdouble=32` features, the 48K's ABI; EMIT's portable builtins (soft float first), checked against the IR interpreter | step 7 | D998, D1003 |

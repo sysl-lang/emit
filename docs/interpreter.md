@@ -111,7 +111,9 @@ a `flag` mode gives a poison value and a poison flag (`ir.md § Integer arithmet
   before touching anything.
 
 **Decided (Claude, 2026-12-10, D90):** the layout. No address below `0x10000` is allocated, so `null`
-and small integers reach nothing. Globals are laid out first, in the module's order, then a
+and small integers reach nothing; in an address space smaller than 2²⁰ bytes the floor is a
+sixteenth of it, `0x1000` at 16 bits, so a 16-bit target's module still runs (**Decided (Claude,
+2026-12-17, D1216)**). Globals are laid out first, in the module's order, then a
 zero-byte allocation for each function's address; slots when their call starts; `alloca`s, heap
 allocations and marks when made. Each allocation leaves 16 bytes free before it and sits at a
 multiple of its alignment that is **never a multiple of twice it**, so an access stating more
