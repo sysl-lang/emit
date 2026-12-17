@@ -8568,6 +8568,159 @@ and 12) price an encoding's size by its operands and run the catalogue search of
 **Why:** each of these is cheap while the step is being built and costly to retrofit after A64 is
 the only user of the shape.
 
+## D1030. The selection check runs the template in the interpreter and the code in the form semantics; `opt/`'s prover is not reused
+*2026-12-16 · `backends.md` § Checking selection and peepholes · Decided (Claude, 2026-12-16, D1030); refines D153*
+
+**Question:** D153 says a rule's code must refine its template, and the brief asks that the mid-end
+prover's notion of refinement be reused. Can `opt/rules.sysl`'s `prove` itself check a selection rule,
+and if not, what gives each side its meaning?
+**Decision:** the template's meaning is the reference interpreter's (`interp/run_func`, the IR's
+specification); the code's is its forms' semantics, run by `eval_sem` on a machine of the check's own
+(`backend/verify_rules.sysl`). Refinement is D261's, the prover's notion, stated over the two runs:
+undefined behaviour in the IR allows anything; a trap must be the same trap (the target maps its trap
+numbers to the IR's kinds); a poison result allows any value; anything else must be the same value. The
+check is generic: a target hands it data (`RuleCode`: blocks of forms over numbered values), not its MIR.
+**Alternatives:** *reuse `prove`*: its two sides are IR terms over pure integer operations, evaluated by
+one evaluator; a rule's code is a sequence of machine forms with state, branches, memory, floats and
+traps, which no term of `prove` can hold. Teaching it forms would mean a second evaluator for the
+description inside `opt/`. *Compare against the MIR interpreter (D128)*: that interpreter now runs by the
+same semantics (D935), so it would be the same check with the machine model's conventions in the way.
+**Why:** both meanings are the ones already trusted — the IR's interpreter is the spec, and the form
+semantics are what step 4 proved equal to the hand-written interpreter. Nothing new is trusted but the
+comparison, which is twenty lines and tested on a toy target refutation by refutation.
+
+## D1031. The rules ride in the description, and `verify_target` checks them once the description is sound
+*2026-12-16 · `backends.md` § Checks on the description · Decided (Claude, 2026-12-16, D1031)*
+
+**Question:** where does a target hand its rules to the check, and when is it run?
+**Decision:** `TargetDesc` has `rules: Option[RuleSet[F]]`: every key of the rule table, the cases
+(each template selected, with the keys of the rules that ran and the code they made, or their
+refusal), the rules left to the machine model with reasons, the state each starts with, the trap
+numbers' kinds, the widths kept extended, and the float arithmetic. `verify_target` runs
+`check_rules` after every other check, and only when those found nothing: a refutation over a form with
+broken semantics would be noise. A64's `a64_checked()` is its description with the set.
+**Alternatives:** *a separate entry point*: a target could forget it; D853's point is one check.
+*Running it on every compile*: the full A64 check takes about 80 seconds.
+**Why:** the rules are part of what a target is, and the check is one more check on the description.
+
+## D1032. Two tiers in every test: exhaustive when every integer input is at most 8 bits, else boundary values
+*2026-12-16 · `backends.md` § Checking selection and peepholes · Decided (Claude, 2026-12-16, D1032)*
+
+**Decision:** a template whose integer parameters are all at most 8 bits wide is run on every
+combination of every value of each, plus poison. Any other runs the cross product of, per parameter:
+step 4's 33 boundary values (D935) cut to the width, the width's own edges (0–3, max, max−1, min−1, min,
+min+1), four seeded random values, and poison; a float parameter its format's 23 edges (zeros, ones,
+infinities, quiet and signalling NaNs, subnormals, extremes) and poison. Each assignment is run three
+times, with the bits above narrow inputs, every state the template does not fix, and every `unspec`
+all zero, all one, and alternating.
+**Alternatives:** *exhaustive at 16 bits*: 2³² pairs per binary template. *Random only*: misses the
+edges where rules break.
+**Why:** D153's two cheap tiers, and every rule key is a width class, so an `i1` or `i8` key is proved
+outright and a wide one is held to every edge its immediates and conditions distinguish.
+
+## D1033. A state is any value where a template starts, unless the target fixes it
+*2026-12-16 · `backends.md` § Checking selection and peepholes · Decided (Claude, 2026-12-16, D1033)*
+
+**Decision:** each state of the description is either *any* (run at each of the three patterns) or
+*fixed*. A64 fixes `FPCR` and `FPSR` at 0 — the IR's default environment (to nearest, no traps, no flush
+to zero, no flag raised) — and leaves `NZCV` any. Code that reads a flag it did not set is refuted.
+**Alternatives:** *every state any*: `fenv.flags` reads `FPSR`, and the IR's default environment says no
+flag is raised at entry; the check refuted a sound rule this way before the fix.
+**Why:** the entry state is a precondition the IR states; the flags are not part of it, so a rule may
+not rely on them.
+
+## D1034. Rules whose meaning is the convention's are listed with a reason; refused templates are counted apart
+*2026-12-16 · `backends.md` § Checking selection and peepholes · Decided (Claude, 2026-12-16, D1034)*
+
+**Decision:** a rule whose code is the machine model's (A64: `call`, `va`, `alloca`, `stack.save/restore`)
+is named in the rule set with a reason and not run; a name that is no key of the table, or a reason
+left empty, is refused. A template selection refuses (`popcnt` outside SIMD, `frem`, a tail call) makes
+no code, so there is nothing to refine; it is counted apart, and its exact refusal is a test. Every key
+of the table must be reached by a template or listed.
+**Why:** the machine model is the one place D931 lets the description stop; saying so per rule, with a
+reason, keeps the exception visible and the list from growing silently.
+
+## D1035. A poison input's register holds 0; a choice the IR leaves open is tried at that value too
+*2026-12-16 · `backends.md` § Checking selection and peepholes · Decided (Claude, 2026-12-16, D1035)*
+
+**Decision:** a poison parameter is given to the code as 0, the interpreter's `freeze` choice (D936).
+Where the IR lets a poison operand go either way and the interpreter takes one way (`cmpxchg` comparing
+poison, D483), the case also passes if the code refines the template run with each poison input
+replaced by the value its register holds. That allows nothing the poison run does not: a defined value
+refines poison.
+**Alternatives:** *enumerate every choice in the interpreter*: `interpreter.md`'s choice enumeration,
+not built; when it is, this fallback becomes the general rule. *Never give poison*: misses every rule
+that mishandles a frozen value.
+**Why:** the check refuted all four `cmpxchg` templates before this: the IR said "unequal" for poison
+and the machine compared the register's 0.
+
+## D1036. Outputs are compared in their width's low bits, in the whole register where the target keeps the width extended
+*2026-12-16 · `backends.md` § Checking selection and peepholes · Decided (Claude, 2026-12-16, D1036)*
+
+**Decision:** an integer output is compared in its low bits (D96), except at a width the rule set lists
+as *clean* (A64: `i1`, D122), compared in every bit of its register; such an input is given clean. A
+float is compared bit for bit, or as any NaN where both are NaN and the machine's is quiet (D366). A
+pointer result is not compared (the template has no address the code must reproduce). An output may be
+a value or one unit of a state, named as the description declares it (`nzcv.c`, D1057).
+**Why:** the comparison must hold the code to exactly what the rest of the backend relies on: D96 for
+narrow integers, D122 for A64's booleans, which branches read whole.
+
+## D1037. The check is written over multi-output forms and state units, so flags as SSA values change nothing
+*2026-12-16 · `retro-targets.md` § 9 · Decided (Claude, 2026-12-16, D1037); discharges D1009 for step 5*
+
+**Decision:** an instruction of `RuleCode` writes any number of values and any states; a block's exit
+lists outputs that are values or state units. When flags become SSA values of one-register state
+classes (D992), a flag output becomes a value and nothing in the check changes. The toy target of
+`backend/tests_verify_rules.sysl` has a form writing two values and one setting a two-unit state.
+**Why:** D1009 asked for it; the shape cost nothing extra while being written.
+
+## D1038. The solver tier for selection is open: it needs an SMT encoding of the vocabulary and of the IR's memory and traps
+*2026-12-16 · `backends.md` § Checking selection and peepholes · Open item recorded (Claude, 2026-12-16, D1038)*
+
+**Question:** can `opt/smt.sysl` (D347) prove selection rules at 64 bits?
+**Decision:** not yet; recorded as what it would take. `opt/smt.sysl` encodes rule *terms* — pure
+integer operations, a value and a poison bit each. A selection case needs (1) every step of the
+semantic vocabulary as SMT-LIB bit-vector terms (mechanical: each `SoArith`, `SoCmp`, extract, concat,
+select is one operator; `SoFloat` through the floating-point theory), (2) branches by path conditions
+over the code's acyclic blocks, (3) memory as an array, and (4) the IR side as terms: the IR ops of
+templates, including traps and loads, which `smt.sysl` does not encode. (4) is most of the work and is
+shared with any future IR-level translation validation.
+**Why:** the two cheap tiers already hold every rule; the 64-bit gap is the space between the boundary
+values, as it was for the rule table before D347.
+
+## D1039. The selector multiplies and divides as written; strength reduction and known-divisor checks are the optimiser's
+*2026-12-16 · `foundation.md` C11 · Decided (Claude, 2026-12-16, D1039)*
+
+**Question:** A64's selector turned `mul` by 1 into its operand and by a power of two into a shift, and
+dropped the zero and overflow checks of a `trap` division by a constant it could see. Both are mid-end
+rewrites: `mul.wrap x, C ⇒ shl.mod x, ctz C` and `mul x, 1 ⇒ x` are proved rules of `opt/`, and D694
+makes a `trap` that cannot trap its `poison` twin.
+**Decision:** removed from the selector. `mul` is always `mul`; a `trap` division always checks for zero,
+and a signed one for MIN / −1. At `-O1` the code is the same as before (tests:
+`arith_mul_by_a_power_of_two_is_a_shift_at_o1`, `div_by_a_constant_skips_what_cannot_fail_at_o1`). At
+`-O0` a multiplication by a constant is a `movz` and a `mul` where it was one shift, and a division by
+a constant keeps checks that cannot fire (a `cbz` on a constant; for a signed one, the `cmn`/`negs`
+pair).
+**Alternatives:** *keep them*: a target author writing optimisations is the TTI/DAG-combiner shape
+1.12 counts against EMIT, and they were unproved. *Move them into a shared selection helper*: still a
+second optimiser.
+**Why:** `-O0` promises no optimisation; the cost is a few instructions there, and the rules the
+selection check must hold get smaller.
+
+## D1040. A64's templates: one per key and side condition the rule distinguishes, in legal IR
+*2026-12-16 · `backends.md` § Checking selection and peepholes · Decided (Claude, 2026-12-16, D1040)*
+
+**Decision:** `a64/rule_check.sysl` lists the templates by name. Each is legal, flat IR (selection is
+checked alone, legalisation is not run): every arithmetic mode at 32 and 64 bits, each with constants
+on both sides at the edges of every immediate form (12-bit, shifted 12-bit, logical, negative, width
+edges); every compare and every compare folded into `select` and `br.if`; every float operation and
+predicate at both widths, the environment set and read back; every load and store width at offsets,
+scaled and unscaled indices; `copy` and `fill` up to 64 bytes; every atomic and fence ordering; and
+the control forms. Memory is a frame object (a pointer parameter would need an address the check
+cannot give). A template naming a key it did not reach would fail "reached by no template".
+**Why:** D153's step 1 — a template per side-condition class — made concrete; the names make a
+refutation's message point straight at the side condition.
+
 ## D1050. A pattern is 1 to 8 whole bytes; encodings of different lengths overlap on the bits read first
 *2026-12-16 · `backends.md` § Encoding · refines D171*
 
