@@ -29,25 +29,56 @@ an outcome the source could have had. Equality is the special case for runs with
   outcome before and after. A trap must keep its kind and the trace before it.
 - **A source run that reaches undefined behaviour** permits any outcome from that point on; the
   transformed run must still match the trace up to it.
-- **Choices** — a `freeze` of poison, a `ptr.from_exposed` with several candidates, a thread
-  schedule, the sign and payload of an arithmetic NaN result — make a set of outcomes. A seeded run
-  is one sample of the set, and a sample of the transformed program must be *allowed* by the source,
-  not equal to the source's sample under the same seed. For small cases the interpreter
-  **enumerates** the choices (every value of an `i1`–`i8` freeze, every candidate allocation, and for
-  a NaN result the canonical quiet NaN and each NaN operand's payload, with either sign) and checks
-  set inclusion directly: merging two freezes into one passes (it removes outcomes), splitting one
-  freeze into two fails (it adds them), and swapping the operands of an `fadd` passes although the
-  NaN it gives may change.
-- **NaN results** (`ir.md § Floating point`, D1): an arithmetic operation whose result is a NaN gives
-  the canonical quiet NaN (positive, only the quiet bit set in the payload). A seeded random quiet
-  NaN under `--nan=random` is designed and not built (D302). A program whose outcome differs between the two depends on
-  an unspecified choice, and its comparison runs under set inclusion. Native code is compared the
-  same way: AArch64's NaN (the first NaN operand's, quietened) is one allowed outcome. `fneg`,
-  `fabs`, `bitcast`, `select`, loads and stores keep the payload exactly and make no choice.
+- **Choices** — a `freeze` of poison, the sign and payload of an arithmetic NaN result, a `cmpxchg`
+  comparing a poison side, a thread schedule — make a set of outcomes. A seeded run is one sample of
+  the set, and a sample of the transformed program must be *allowed* by the source, not equal to the
+  source's sample under the same seed. **Built (Claude, 2026-12-17, D1430–D1439):** the interpreter
+  **enumerates** the choices (`interp/…/choice.sysl`) and checks set inclusion directly: merging two
+  freezes into one passes (it removes outcomes), splitting one freeze into two fails (it adds them),
+  and swapping the operands of an `fadd` passes although the NaN it gives may change. A
+  `ptr.from_exposed` is not a choice here: the interpreter's gaps leave it one candidate at most
+  (D91, D1434).
 
-A run's outcome counts the choices it made (`Outcome.choices`, the `freeze` operations that ran on
-poison). A run with none is deterministic, and equality is owed. A run with some is one sample of
-its set (**Decided (Claude, 2026-12-16, D1019)**).
+**What is enumerated and what is sampled (D1430–D1435).** A run is replayed from a *script*, the
+alternative to take at each choice point it meets, and the default run takes the first everywhere, so
+every caller that does not enumerate sees exactly what it saw before. `enumerate` walks the tree depth
+first, one run per path, up to a budget of runs (256 unless the caller says otherwise).
+
+| choice point | alternatives |
+|---|---|
+| `freeze` of a poison `i1`–`i8` | every value: the first zero (or the seeded value under `--freeze=random`), each next one more |
+| `freeze` of a poison wider integer, `f32`, `f64` or `ptr` | **sampled**: one alternative, zero or the seeded value |
+| an arithmetic NaN result, where its bits are first read | the canonical quiet NaN, then each NaN operand's payload quietened (converted to the result's format), each with either sign |
+| a `cmpxchg` whose comparison has a poison side | equal, or not, the first as `same_value` takes it |
+
+A NaN result is held *pending*: the operations whose answer does not depend on a NaN's bits (the
+float arithmetic, comparisons and conversions to integers, `select`, `freeze`, passing to a block, a
+region, a caller or a callee with a body) keep it pending, and every other operation decides it (D1432).
+A NaN made from a pending NaN may take its payload, so deciding the one decides the other first, and
+`fneg` and `fabs` of one read it through a sign operation; the outcomes are exactly the combinations
+the IR allows, and a NaN never read costs no run. At most 4,096 NaNs are held and a chain of sources
+is at most 64 long; past either, a NaN is decided where it is made.
+
+A set is **complete** when its runs are every outcome the function can have. It is incomplete, with
+the first reason kept, when a run meets a sampled choice point, when the budget ends the walk, when a
+run meets more than 65,536 choice points, or when a run is inconclusive or cannot be made. `included`
+(D1436) holds each run after to some run before, by the caller's refinement of a pair: an outcome
+outside a *complete* set before is a refutation; anything undecided — an incomplete set either side, a
+pair that proves nothing — is *unknown*, never a pass. Translation validation (`opt/…/validate.sysl`,
+D1437) and the fuzzer's oracle (`fuzz/…/oracle.sysl`, D1438) both compare by it. Wider freezes stay
+sampled: their sets are 2¹⁶ runs and up, and a symbolic treatment of a frozen value (solving for the
+outcomes it can reach) is not built.
+
+- **NaN results** (`ir.md § Floating point`, D1, D1432): an arithmetic operation whose result is a
+  NaN gives one of the canonical quiet NaN (positive, only the quiet bit set in the payload) and each
+  NaN operand's payload quietened, with either sign; a single run takes the canonical NaN. Native code
+  is compared the same way: AArch64's NaN (the first NaN operand's, quietened) is one allowed outcome.
+  `fneg`, `fabs`, `bitcast`, `select`, loads and stores keep the payload exactly and make no choice.
+
+A run's outcome counts the choice points it met (`Outcome.choices`): a `freeze` of poison, a NaN
+decided, a poison comparison, a sampled point included (**Decided (Claude, 2026-12-17, D1439)**,
+superseding D1019's count of freezes alone). A run with none is deterministic, and equality is owed.
+A run with some is one run of its set.
 
 Two executions of one `freeze` operation choose independently; the uses of one result all see the
 same choice. So a pass may merge two `freeze` operations, or hoist a loop-invariant one out of a loop (the
@@ -317,15 +348,17 @@ EMIT can run it, holds every run to this interpreter's, and shrinks a program th
 
   `Config.only` restricts a program to one family. `Config.limits` leaves out what the AArch64 back
   end refuses today (D1013).
-- **The oracle** (`oracle.sysl`, D1017–D1020) takes as its reference this interpreter's run of
-  `@fuzz() -> i64`, with `freeze` choosing zero. It compares that reference with the runs below, at
+- **The oracle** (`oracle.sysl`, D1017–D1020, D1438) takes as its reference this interpreter's set
+  of outcomes of `@fuzz() -> i64`, its choices enumerated. It holds to that set the runs below, at
   `-O0` and `-O1`:
-  - this interpreter at every IR stage, with zero and two random `freeze` seeds;
+  - this interpreter at every IR stage, enumerated and compared by inclusion, then one run under
+    each of two random `freeze` seeds;
   - the MIR interpreter on the selected, allocated and final MIR;
   - the program linked by EMIT's own linker and run natively.
 
-  A reference that froze poison (`Outcome.choices`, D1019) is one sample of a set, and its program
-  is counted, not compared.
+  A program whose reference made no choice *agrees* when nothing disagrees; one whose reference made
+  a choice is *proved* when every set is complete and included, and is an undecided *choice* otherwise
+  (`choice (sampled)`, `choice (budget)`, `choice (other)`), never an agreement.
 - **The reducer** (`reduce.sysl`, D1021–D1022) shrinks the program's model while the oracle's key
   holds. That key is the verdict, the first run that disagreed, and a refusal's or a crash's text. It
   writes the reduced IR text.
