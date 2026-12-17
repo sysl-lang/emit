@@ -11112,7 +11112,9 @@ poison, and an assertion that the pattern is not poison and the code answers oth
 other way). `unsat` is the proof. The driver tests run every table through z3, and show a wrong rule
 and a wrong polarity refused.
 **Why:** the check is exhaustive at 8 bits and samples boundaries above; the 48K's 32-bit rules need
-the proof, and D347's solver tier is already in the gate.
+the proof, and D347's solver tier is already in the gate. A64's four remainders (`sdiv`/`udiv` then
+`msub`) are the exception: z3 answers `unknown` after minutes on the nonlinear 32- and 64-bit query, so
+they are held by the boundary check alone and named in the test.
 
 ## D1333. A64 selects a multi-step pick by emitting its steps in order
 *2026-12-17 · `a64/…/select.sysl` (`select_picked`), `a64/…/pipeline.sysl` (`a64_derived`)*
