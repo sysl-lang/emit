@@ -402,9 +402,14 @@ in the table as the **fallback entry** of each (operation, type class) key, whic
 coverage total (D154): extraction always has a finite-cost answer.
 
 Calls, returns, block parameters, `switch`, `copy` and `fill` are skeleton operations and are
-selected by the target's code as today. A flag-setting instruction and its reader (`subs` with
-`b.lt`, `cmp` with `csel`) are selected as one fused rule, so the flags never appear as a value
-that must survive across other instructions.
+selected by the target's code as today. The flags are SSA values of one-register classes (D992,
+`mir.md` § SSA in MIR): a flag-setting instruction and its reader (`subs` with `b.lt`, `cmp` with
+`csel`) may be selected as one fused rule, placing them side by side, and that is extraction's choice
+by cost, not a rule. A rule may equally leave a flag value live across other instructions, as Bitty8's
+carry across a load. The allocator recomputes the setter, or saves the state through the target's
+roles, where a clobber parts them (D1184). **Spec change (2026-12-17, D1182):** this said the pair "are
+selected as one fused rule, so the flags never appear as a value that must survive across other
+instructions".
 
 A selection rule may build nodes of a width the target does not hold, but only as the interior of
 a pattern some machine form covers: `umulh`'s pattern is the high half of a 128-bit product, and

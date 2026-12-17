@@ -1691,6 +1691,10 @@ rule gives the same guarantee for what selection makes. *One class for both view
 then not know a `w` write's upper half is zero, nor the printer which name to write.
 **Why:** everything a later pass must not break is a property the verifier reads from the descriptor
 and the operation, so the level stays one table.
+**Superseded in part (2026-12-17, D992, D1180–D1185):** the flags are no longer outside the values.
+They are implicit state operands, SSA values of one-register classes, and the verifier checks their
+liveness, not the same-block rule. The rejected alternative above turned out to be the general case:
+the class of one register needs only rematerialisation or the save roles, never a spill.
 
 ## D119. The MIR text form, as built
 *2026-12-10 · `mir.md` § Text form (supersedes part of D38); `a64/…/print.sysl`*
@@ -9833,3 +9837,132 @@ name.
 member, though both projects' archivers list it.
 **Why:** this is the index both projects' archivers write, so EMIT's archives are their bytes (the
 oracle tests' round trips).
+
+## D1180. Implicit state operands are derived from a form's effects, never stored
+*2026-12-17 · `retro-targets.md` § 2.1, R4 · `mir.md` § SSA in MIR · implements D992*
+
+**Question:** D992 makes each instruction define and use its state units as implicit operands. Are
+they held in the operand pool, as LLVM's implicit-def and implicit-use operands are, or derived?
+**Decision:** derived, on demand, from the form's effects (`state_ops_of`, `backend/state.sysl`; a
+target answers them through `Target.state_ops`). A unit an `EfReads` names is a use; one an `EfSets`
+names is a definition; one only an `EfClobbers` names is the definition of a dead value. A whole state
+stands for each of its units, and a name the target does not declare adds nothing. A use reads the
+value of the nearest operation before it that **sets** the unit, on every path, so a use's value is as
+definite as an explicit operand's: only a set makes a new value, and a clobber makes none. Nothing is
+printed and nothing is added to the operand pool, so A64's MIR and its text do not change. A64 derives
+each form's operands once per thread (`op_state`).
+**Alternatives:** *Stored operands*: every pass that copies, prints or rewrites an instruction must
+carry them, and they drift from the description. LLVM's dead flags on `EFLAGS` defs go stale, and
+its machine verifier finds out afterwards. *Derived from the semantics*: the semantics has no word
+for "unspecified", and `verify_sem` already holds effects and semantics equal unit by unit (D1057).
+**Why:** there is one source of truth, and a change to a description changes every pass's view of
+it. The one thing a stored operand could say that a derived one cannot is "read the older value across
+a newer set". With one register per unit, no machine can do that.
+
+## D1181. A state declared `entry` is defined when a function starts
+*2026-12-17 · `backends.md` § The semantic vocabulary · `retro-targets.md` R4*
+
+**Question:** A64 reads `fpcr` and `fpsr`, and Bitty8 reads `sp`, with nothing before setting them.
+The flags, by contrast, are undefined when a function starts. How does the rule tell them apart?
+**Decision:** `StateDesc.entry` (`entry_state(name, bits, units)`) declares a state whose every unit
+the function's entry defines. Any other state is undefined until an operation sets it. A64's `fpcr`
+and `fpsr` and Bitty8's `sp` are entry states, while `nzcv` and Bitty8's `f` are not.
+**Alternatives:** *Per unit*: Bitty8's `f.i`, the interrupt enable, persists across functions, but
+only `PUSH F` (the save role, which needs no setter) and `RETI` read it. The flag moves to units
+when a form reads `f.i` alone. *Entry states outside the rule*: then a clobber of `sp` or `fpcr`
+would go unchecked.
+**Why:** a function receives such a state as it receives a parameter. Its value is defined but
+unknown, and the rule treats it so.
+
+## D1182. The verifier checks liveness of state values, at two strengths
+*2026-12-17 · `mir.md` § SSA in MIR, § The verifier, for MIR · supersedes the flags rule of D118*
+
+**Decision:** `stateFaults[T](f, allocated)` refuses a use of a unit that does not find a value:
+- nothing sets the unit before the use on some path: "reads f.c, which nothing before it sets";
+- a value comes into the block, and a clobber in a predecessor, or in a block before one, stands
+  after its setter: "reads f.c, live into ^b, but the `mul` in ^p clobbers it";
+- once allocated, a clobber stands between the setter and the use in one block: "reads f.c, but the
+  `mul` before it clobbers it"; or a call does: "reads nzcv across the call `bl`, which destroys it".
+
+Before allocation, that last case is accepted when the setter is in the use's block, because the
+allocator repairs it (D1184). A value that comes from a predecessor and is clobbered in the use's
+block cannot be repaired, so both stages refuse it. The units of one state that fail alike are one
+fault, named by the state where they are all of it ("reads nzcv"). A save role's read copies the
+state as it is, so it needs no setter. A predecessor no path reaches does not count. At a join the
+worst reach wins: nothing over a clobber over a set, and of two clobbers, the earlier operation. That
+is a join of a finite lattice, so the iteration ends. A64's `verify_mir` runs the rule once the
+skeleton's checks pass. The allocated stage's checker (`backend/check.sysl`) runs it after
+allocation and after the frame pass.
+**Alternatives:** *Keep adjacency for A64*: two rules, one of which is a special case of the
+other. *Refuse a clobber between setter and use before allocation too*: then nothing but the
+allocator's own code could ever need a repair, and a later scheduler or code motion would have to
+run selection again.
+**Why:** adjacency is the case in which every state value lives for one instruction. Liveness is the
+general rule, and it admits Bitty8's carry chains and sticky-Z compares.
+
+## D1183. The state roles save a state into a register value and restore it from one
+*2026-12-17 · `backends.md` § Roles and the closed set of hooks · `retro-targets.md` § 2.1*
+
+**Decision:** `TargetDesc.state_roles` holds `StateRole(state, save, restore)`. The save has one
+result and no operand and reads every unit of the state. The restore has one operand and no result
+and sets every unit. There is one role for each whole, declared state. `verify_target` refuses each
+defect:
+- "state 'f' has more than one role";
+- "the role of state 'q' names a state the target does not declare";
+- "… names a unit; a role keeps a whole state";
+- "the save of state 'f', form 'X', has 1 result and 2 operands; a save has one result and no
+  operand", and the restore's counterpart;
+- "… does not read every unit of it" and "… does not set every unit of it".
+
+The shared passes ask through `Target.save_state(s)`, which answers the operation and the type of its
+result, and `Target.restore_state(s)`. Both default to `None`. A64 fills neither: its compares are
+always recomputable. The toy target of `backend/tests_state.sysl` fills both.
+**Alternatives:** *A role through a spill slot*, as spill and reload are: A64 would still need two
+instructions each way. Through a value, the allocator spills the saved copy like any other value, so
+a state value itself is never spilled. *A bracketing pair with no value*, which is exactly Bitty8's
+`PUSH F` / `POP F`: the stack pointer moves between the two, and every stack-relative operand between
+them (a reload, say) would have to know. Bitty8 fills the roles with pseudo pairs through a register
+when its selection lands. If that is too costly, a stack form of the role is decided then.
+**Why:** a value is what the allocator already knows how to keep.
+
+## D1184. The allocator keeps a state value across a clobber in its block: recompute, else save, else refuse
+*2026-12-17 · `mir.md` § SSA in MIR · `retro-targets.md` R4 · implements D992 with D276*
+
+**Decision:** `repairState`, which runs before anything else in `allocate`, takes the first use in
+block order whose setter is in its block with a clobber between. It recomputes the setter just
+before the use when the setter has no effects, reads no state, and each unit it writes either already
+holds its value or is read by nothing after. Otherwise it brackets the first clobber with the
+state's save and restore, when the target fills the roles and no unit of the state the clobber sets
+is read after it. Otherwise it refuses the function, giving both reasons: "@t: ^entry: `selc` reads
+f.c across the `mul` that clobbers it; the `adc` that sets it reads state, and the target cannot
+save state 'f'". Each step mends one use and breaks none, so the walk ends. A restore is itself
+recomputable from the saved value, so a second clobber costs one instruction. Recomputing comes
+before saving because it is one instruction against two and a register. The copy's register results
+are new, dead values. The setter is an instruction, not D276's IR recipe: the instruction is the
+recipe at this level.
+**Open, recorded:** (1) A value live across a block boundary with a clobber on the way is refused,
+not repaired. The trigger to repair it is a selection that makes one. (2) Code the allocator inserts
+must not write a unit a value lives in, and the allocated stage's checker holds it to that. A64's and
+the toy's copies, spills and reloads write no state, but Bitty8's `LD` sets N, Z and V. The trigger is
+Bitty8's selection: reloads then count as clobbers, which this pass must see after spill placement.
+**Alternatives:** *Repair after the fact*, as LLVM's `X86FlagsCopyLowering` copies `EFLAGS` through
+`SETcc` and tests again: a second pass to undo the first's mistake. *Spill the flags*: slow on every
+machine, and D992 forbids it. *Fuse every setter with its reader*, as Cranelift does: Bitty8's chains
+cannot be expressed.
+**Why:** each answer is the cheapest that is correct, and a refusal names the fact that would have
+to change.
+
+## D1185. A64's flags are state values; `FlagUse` is retired and the output does not change
+*2026-12-17 · `mir.md` § The MIR data model · `a64/describe.sysl`, `a64/level.sysl`, `a64/target.sysl`*
+
+**Decision:** A64's typing rule (`ARule`) no longer carries the flags. `A64T.states()` is
+`a64_states()`, and `A64T.state_ops` is the description's derivation. The verifier's messages are the
+shared ones, so "reads the flags, but nothing before it in ^entry sets them" becomes "reads nzcv,
+which nothing before it sets". A predecessor's flags now reach a block. The old rule refused that, and
+selection never makes it, since it puts every reader beside its setter. A compare that a call parts
+from its reader is recomputed after the call (`a64/tests_level.sysl`). The fifteen benchmark programs
+and cmit's eight C test files, at `-O0` and `-O1`, compile to the same object bytes as before the
+change.
+**Alternatives:** *Keep `FlagUse` beside the state operands*: two statements of one fact.
+**Why:** A64 is the first user of the general rule, and its unchanged bytes are the evidence that the
+general rule costs it nothing.
