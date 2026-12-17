@@ -1,0 +1,235 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
+import sysl.text.{StrBuilder, str_builder}
+import sh.sysl.emit.ir.{Module, Level, Func, ValueId, InstId}
+
+// A described target's MIR as text (`docs/mir.md § Text form`, D1517): written from the description alone,
+// each instruction from its form's template, as A64's printer writes its own. Defs are left of `=`, a
+// virtual register's class written where it is defined (`%t:r16`) and its name alone where it is used;
+// physical registers by their class's names; immediates in the formats the target's `imm` writes; frame
+// objects `$slot`, symbols `@name`, targets `^b(args)`.
+
+// Hands out unique names in one namespace: the front end's, with `.1`, `.2` added on a clash, or numbers.
+private struct MirNames
+    used: Map[string, bool]
+    next: u32
+
+    fresh(*self, name: string) -> string
+        var s = name
+
+        if name == ""
+            loop
+                s = s"${self.next}"
+                self.next += 1
+
+                if self.used.get(s) is None then break
+        else
+            var k = 1
+
+            while self.used.get(s) is Some(_)
+                s = s"${name}.${k}"
+                k += 1
+
+        self.used.put(s, true)
+        s
+    end fresh
+end MirNames
+
+private struct DescPrinter[L: Level]
+    t: TargetDesc[L::Op, L::Ty]
+    m: &Module
+    f: &Func[L]
+    imm: &Fn(i128, string) -> string
+    vals: Buf[string]
+    blocks: Buf[string]
+    slots: Buf[string]
+    out: StrBuilder
+
+impl[L: Level] DescPrinter[L]
+    v(self, x: ValueId) -> string = if x.ix() < self.vals.len() && self.vals[x.ix()] != "" then "%" + self.vals[x.ix()] else s"%?${u32(x)}"
+
+    cls(self, c: L::Ty) -> string = class_desc_of(self.t, c).name
+
+    def(self, x: ValueId) -> string = self.v(x) + ":" + self.cls(self.f.type_of(x))
+
+    target(self, i: InstId, k: u32) -> string
+        val s = self.f.succ(i, k)
+        var text = if s.block.ix() < self.blocks.len() then "^" + self.blocks[s.block.ix()] else s"^?${u32(s.block)}"
+        val args = self.f.succ_args(s)
+
+        if args.len > 0
+            var parts: Buf[string] = buf()
+
+            for a in args
+                parts.push(self.v(a))
+
+            text = text + "(" + parts.join(", ") + ")"
+
+        text
+
+    // `D: %a, X: %b`: values in the registers they are placed in.
+    placed(self, vs: []const ValueId, regs: Buf[PReg]) -> string
+        var parts: Buf[string] = buf()
+
+        for k in 0..<vs.len
+            val r = if k < regs.len() then reg_name_of(self.t, self.f.type_of(vs[k]), regs[k]) else "?"
+
+            parts.push(s"${r}: ${self.v(vs[k])}")
+
+        parts.join(", ")
+
+    symbol(self, v: OperandValue) -> string = v match
+        OvId(of, k) ->
+            if of == "Global" then (if usize(k) < self.m.globals.len() then "@" + self.m.globals[usize(k)].name else s"@?${k}")
+            else if usize(k) < self.m.funcs.len() then "@" + self.m.funcs[usize(k)].name else s"@?${k}"
+        _ -> "@?"
+
+    // What hole `p` of instance `i`, of form `d`, writes.
+    hole(self, i: InstId, d: Desc[L::Ty], p: Seg) -> HoleText
+        val n = self.f.inst_at(i)
+        val a = self.f.args(i)
+
+        p match
+            SPair(v, r) ->
+                val o = operand_named(d, v).unwrap()
+                val at = usize(value_index(d, v))
+                val text = if o.dir == DDef then self.placed(self.results(i, at).view(), regs_operand(n.op, r))
+                    else self.placed(a[at..<a.len], regs_operand(n.op, r))
+
+                HoleText(text, text != "")
+            SHole(name, form) ->
+                val o = operand_named(d, name).unwrap()
+
+                o.kind match
+                    OkLabel(_) -> HoleText(self.target(i, u32(label_index(d, name))), true)
+                    OkRegs ->
+                        var parts: Buf[string] = buf()
+
+                        for k in usize(value_index(d, name))..<a.len
+                            parts.push(self.v(a[k]))
+
+                        HoleText(parts.join(", "), !parts.is_empty())
+                    OkPReg(c) -> HoleText(reg_name_of(self.t, c, PReg.wrap(int_operand(n.op, name))), true)
+                    OkPRegs(c) ->
+                        var parts: Buf[string] = buf()
+
+                        for r in regs_operand(n.op, name)
+                            parts.push(reg_name_of(self.t, c, r))
+
+                        HoleText(parts.join(", "), !parts.is_empty())
+                    OkSym -> HoleText(self.symbol(operand_value(n.op, name).unwrap()), true)
+                    OkSlot ->
+                        val s = operand_value(n.op, name).unwrap() match
+                            OvId(_, k) -> k
+                            _ -> 0
+
+                        HoleText(if usize(s) < self.slots.len() then "$" + self.slots[usize(s)] else "$?" + s"${s}", true)
+                    OkImm(_) | OkPred(_) ->
+                        val x = int_operand(n.op, name)
+
+                        HoleText((self.imm)(x, form), x != 0)
+                    OkAttr -> HoleText("", false)
+                    _ ->
+                        val at = usize(value_index(d, name))
+
+                        if o.dir == DDef then HoleText(self.v(n.result(u32(at))), true) else HoleText(self.v(a[at]), true)
+            _ -> HoleText("", false)
+
+    // Instance `i`'s results from the `at`th.
+    results(self, i: InstId, at: usize) -> Buf[ValueId]
+        val n = self.f.inst_at(i)
+        var out: Buf[ValueId] = buf()
+
+        for k in at..<usize(n.nresults)
+            out.push(n.result(u32(k)))
+
+        out
+
+    inst(*self, i: InstId)
+        val n = self.f.inst_at(i)
+        val d = desc_of(self.t, n.op)
+        var defs: Buf[string] = buf()
+
+        for k in 0..<n.nresults
+            defs.push(self.def(n.result(k)))
+
+        val rest = render_syntax(parse_syntax(syntax_rest(chosen_syntax(d, n.op))).unwrap(), p -> self.hole(i, d, p))
+        val left = if defs.is_empty() then "" else defs.join(", ") + " = "
+
+        // A conditional branch's next block, which no label of its template names.
+        var next = ""
+        var labels: u32 = 0
+
+        for o in d.operands
+            if o.kind is OkLabel(_) then labels += 1
+
+        if n.succ_len > labels then next = ", else " + self.target(i, labels)
+
+        self.out.push("    " + left + op_word(d, n.op) + (if rest == "" then "" else " " + rest) + next + "\n")
+end DescPrinter[L]
+
+// Function `f`, selected for `t` beside `m`, as text: its slots, then its blocks in order, the entry
+// unlabelled; `imm` writes an immediate in a format.
+desc_func_text[L: Level](t: TargetDesc[L::Op, L::Ty], m: &Module, f: &Func[L], imm: &Fn(i128, string) -> string) -> string
+    var vn = MirNames(map(), 0)
+    var bn = MirNames(map(), 0)
+    var sn = MirNames(map(), 0)
+    var vals: Buf[string] = buf_filled(f.values.len(), "")
+    var blocks: Buf[string] = buf_filled(f.blocks.len(), "")
+    var slots: Buf[string] = buf()
+
+    for s in f.slots
+        slots.push(sn.fresh(s.name))
+
+    val order = f.region_at(f.body()).blocks
+
+    // Names in the order the text defines them, so a block's parameters are named before a branch passes
+    // them.
+    for b in order
+        blocks[b.ix()] = if b == f.entry() then "entry" else bn.fresh(f.block_at(b).name)
+
+        val blk = f.block_at(b)
+
+        for k in 0..<blk.nparams
+            val p = blk.param(k)
+
+            vals[p.ix()] = vn.fresh(f.value_at(p).name)
+
+        for i in blk.insts
+            val n = f.inst_at(i)
+
+            for k in 0..<n.nresults
+                val r = n.result(k)
+
+                vals[r.ix()] = vn.fresh(f.value_at(r).name)
+
+    var p = DescPrinter[L](t, m, f, imm, vals, blocks, slots, str_builder())
+
+    p.out.push(s"func @${f.name} {\n")
+
+    for k in 0..<f.slots.len()
+        val s = f.slots[k]
+
+        p.out.push("    slot $" + slots[k] + s" : ${s.size} align ${s.align}\n")
+
+    if !f.slots.is_empty() then p.out.push("\n")
+
+    for b in order
+        val blk = f.block_at(b)
+
+        if b != f.entry()
+            var ps: Buf[string] = buf()
+
+            for k in 0..<blk.nparams
+                ps.push(p.def(blk.param(k)))
+
+            p.out.push("^" + blocks[b.ix()] + (if ps.is_empty() then "" else "(" + ps.join(", ") + ")") + ":\n")
+
+        for i in blk.insts
+            p.inst(i)
+
+    p.out.push("}\n")
+    p.out.finish()
+end desc_func_text

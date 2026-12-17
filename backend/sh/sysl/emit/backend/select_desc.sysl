@@ -1,0 +1,1139 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sh.sysl.emit.ir.*
+import sh.sysl.emit.legal.{LegalTable, rpo}
+import sh.sysl.emit.opt.{MPat, MpReg, MpImm, MpLit, MpOp, mach_like, mpat_text}
+
+// The shared selector of a described target (`docs/backends.md § The description-driven selector`,
+// D1510–D1516): legal, flat IR to the target's level, from data alone. Each operation a rule covers is the
+// cheapest rule whose pattern it matches — a derived rule, a level-1 composition or an authored one, all
+// checked against the forms' semantics — and what no rule can say is the selector's own, written through
+// the description: control flow and block arguments, constants (the cheapest rule making one), loads and
+// stores (the memory forms, read from their semantics), frame addresses, symbols' addresses, arguments,
+// returns and calls (`call_lower` and the selection roles). Every value is typed by the class its width
+// takes (D1514), which allocation narrows to an operand's.
+
+private val NO_VAL: u32 = 0xffffffff
+
+// What the selector selects by beside the description: the rules (derived, level 1 and authored, a tie
+// going to the earlier), the memory forms, the constant forms, and the legal table, whose routines name
+// their conventions and whose limb is a call's.
+struct SelectBy[F]
+    rules: Buf[Derived[F]]
+    mem: Buf[MemForm[F]]
+    consts: Buf[ConstForm[F]]
+    table: LegalTable
+
+// What the shared selector made of a module: its functions, and how many operations each source selected
+// — a derived rule, a level-1 one, an authored one, and the selector's own code.
+struct DescSelected[L: Level]
+    funcs: Buf[&Func[L]]
+    counts: Buf[u32]
+
+// Where a selected operation came from, as `DescSelected.counts` numbers it.
+val SRC_DERIVED: usize = 0
+val SRC_LEVEL1: usize = 1
+val SRC_AUTHORED: usize = 2
+val SRC_SHARED: usize = 3
+
+// The source of rule `r`.
+rule_source[F](r: Derived[F]) -> usize = if r.authored then SRC_AUTHORED else if r.level == 0 then SRC_DERIVED else SRC_LEVEL1
+
+// What one rule was matched with: register operand `k`'s IR value (or none), immediate `k`'s number, the
+// operations the pattern covered beyond its root, and what it costs with its constants made.
+private struct Match
+    regs: Buf[u32]
+    imms: Buf[i128]
+    covered: Buf[InstId]
+    cost: u64
+
+private copy_match(mt: Match) -> Match = Match(mt.regs.copy(), mt.imms.copy(), mt.covered.copy(), mt.cost)
+
+// The IR operation a pattern's operation stands for: a pointer's offset is an addition at the address width.
+private match_op(op: Op) -> Op = op match
+    OpPtrAdd(_) -> OpArith(ArAdd, OvWrap)
+    _ -> op
+
+// Whether the operands of `op` may be swapped.
+private commutes(op: Op) -> bool = op match
+    OpArith(k, _) -> k is ArAdd || k is ArMul
+    OpBit(_) -> true
+    OpCmp(cc) -> cc is CcEq || cc is CcNe
+    _ -> false
+
+// The width of register operand `name` of `d`: its class's.
+private operand_width[F, C: Eq](t: TargetDesc[F, C], d: Desc[C], name: string) -> u32 = operand_named(d, name) match
+    Some(o) -> o.kind match
+        OkReg(c) -> class_desc_of(t, c).bits
+        _ -> 0
+    None -> 0
+
+// A symbol as text: `@name`.
+private sym_text(m: &Module, s: Sym) -> string = s match
+    SymGlobal(g) -> "@" + m.globals[g.ix()].name
+    SymFunc(f) -> "@" + m.func_at(f).name
+
+// The selector's state over one function.
+private struct DSel[L: Level]
+    t: TargetDesc[L::Op, L::Ty]
+    by: SelectBy[L::Op]
+    m: &Module
+    src: &Function
+    f: &Func[L]
+    vals: Buf[u32]
+    uses: Buf[u32]
+    covered: Buf[bool]
+    blocks: Buf[u32]
+    cur: BlockId
+    at: BlockId
+    loc: LocId
+    own: Boundary
+    counts: Buf[u32]
+
+impl[L: Level] DSel[L]
+    // The refusal of operation `i`: `@f: word: why`.
+    refuse(self, i: InstId, why: string) -> string = s"@${self.src.name}: ${IrLevel.word(self.src.inst_at(i).op)}: ${why}"
+
+    // The width of a value of IR type `ty`: an integer's, a pointer's, or 0.
+    bits_of(self, ty: TypeId) -> u32 = self.m.type_at(ty) match
+        TInt(n) -> n
+        TPtr(_) -> self.m.ptr_bits
+        _ -> 0
+
+    vbits(self, v: ValueId) -> u32 = self.bits_of(self.src.type_of(v))
+
+    // The class a value of `bits` bits is typed by.
+    cls(self, bits: u32) -> Result[L::Ty, string] = value_class(self.t, bits) match
+        Some(c) -> Ok(c)
+        None -> Err(s"@${self.src.name}: no register class holds ${bits} bits")
+
+    // The class IR value `v` is typed by.
+    vcls(self, v: ValueId) -> Result[L::Ty, string]
+        val b = self.vbits(v)
+
+        if b == 0 then return Err(s"@${self.src.name}: a value of ${type_text(self.m, self.src.type_of(v))}, which the selector does not hold")
+
+        self.cls(b)
+
+    // The integer IR value `v` holds, if it is a constant one: its low bits; null and poison are 0.
+    konst(self, v: ValueId) -> Option[u64] = self.src.value_at(v).def match
+        DConst(c) -> self.m.const_at(c) match
+            CInt(_, ws) -> Some(ws[0])
+            CNull(_) -> Some(0)
+            CPoison(_) -> Some(0)
+            _ -> None
+        _ -> None
+
+    is_poison(self, v: ValueId) -> bool = self.src.value_at(v).def match
+        DConst(c) -> self.m.const_at(c) is CPoison(_)
+        _ -> false
+
+    // The operation that defines `v`, if one does.
+    def_of(self, v: ValueId) -> Option[InstId] = self.src.value_at(v).def match
+        DResult(i, _) -> Some(i)
+        _ -> None
+
+    // Records that IR value `v` is MIR value `r`, naming it as the IR does.
+    bind(*self, v: ValueId, r: ValueId)
+        val name = self.src.value_at(v).name
+
+        if name != "" && self.f.value_at(r).name == "" then self.f.name_value(r, name)
+
+        self.vals[v.ix()] = u32(r)
+
+    // -- emitting -------------------------------------------------------------------------------------
+
+    emit(*self, op: L::Op, args: []const ValueId, results: []const L::Ty) -> InstId = self.f.inst(self.cur, op, args, results, [], 0, "", self.loc)
+
+    emit1(*self, op: L::Op, args: []const ValueId, c: L::Ty) -> ValueId = self.f.inst_at(self.emit(op, args, [c])).result(0)
+
+    // A jump to `to` with `args`, ending the current block.
+    jump(*self, to: BlockId, args: []const ValueId) -> Result[(), string]
+        val j = self.t.roles.jump match
+            Some(x) -> x
+            None -> return Err(s"@${self.src.name}: the description has no jump role")
+
+        self.f.inst(self.cur, j, [], [], [(to, args)], 0, "", self.loc)
+        Ok(())
+
+    // A new block of the body with no parameters.
+    fresh(*self) -> BlockId = self.f.block(self.f.body(), [], "")
+
+    // The block an edge to `to` carrying `args` goes to from a conditional branch: `to` itself where it
+    // carries none, else a block of its own that jumps there with them, so a conditional branch passes no
+    // values.
+    edge(*self, to: BlockId, args: []const ValueId) -> Result[BlockId, string]
+        if args.len == 0 then return Ok(to)
+
+        val back = self.cur
+        val b = self.fresh()
+
+        self.cur = b
+        self.jump(to, args)?
+        self.cur = back
+        Ok(b)
+
+    // -- values ---------------------------------------------------------------------------------------
+
+    // A value of `bits` bits holding `v`: the cheapest constant form of its class's width that holds it, a
+    // literal one where it is that literal.
+    materialize(*self, v: u64, bits: u32) -> Result[ValueId, string]
+        val c = self.cls(bits)?
+        val w = class_desc_of(self.t, c).bits
+        val x = if w >= 64 then v else v & ((u64(1) << u64(w)) - 1)
+        var best: Option[L::Op] = None
+        var cost = ~u64(0)
+
+        for cf in self.by.consts
+            if cf.bits != w || cf.cost >= cost then continue
+
+            val op = if cf.imm == "" then (if cf.lit == x then Some(cf.op) else None)
+                else with_operand(cf.op, cf.imm, OvInt(i128(x))).and_then(o -> if imms_in_range(self.t, o) then Some(o) else None)
+
+            op match
+                Some(o) ->
+                    best = Some(o)
+                    cost = cf.cost
+                None -> ()
+
+        val op = best match
+            Some(o) -> o
+            None -> return Err(s"@${self.src.name}: no form makes the constant ${x} of ${w} bits")
+
+        self.counts[SRC_SHARED] += 1
+        Ok(self.emit1(op, [], c))
+
+    // A symbol's address plus `off`, through the address role.
+    address(*self, sym: Sym, off: i64) -> Result[ValueId, string]
+        val op = address_form(self.t, sym, off) match
+            Some(x) -> x
+            None -> return Err(s"@${self.src.name}: the description has no address role reaching ${sym_text(self.m, sym)}+${off}")
+
+        self.counts[SRC_SHARED] += 1
+        Ok(self.emit1(op, [], self.cls(self.m.ptr_bits)?))
+
+    // The MIR value IR value `v` reads as here: its selected value, a constant made, or an operation the
+    // selector folded into its users, made now for a use that cannot fold it.
+    reg(*self, v: ValueId) -> Result[ValueId, string]
+        val have = self.vals[v.ix()]
+
+        if have != NO_VAL then return Ok(ValueId(have))
+
+        self.src.value_at(v).def match
+            DConst(c) -> self.m.const_at(c) match
+                CAddr(_, sym, off) -> self.address(sym, off)
+                CFloat(_, _) -> Err(s"@${self.src.name}: a float constant, which the selector does not make")
+                _ -> self.materialize(self.konst(v).unwrap(), self.vbits(v))
+            DResult(i, _) ->
+                if self.covered[i.ix()]
+                    self.covered[i.ix()] = false
+                    self.inst(i)?
+
+                    val now = self.vals[v.ix()]
+
+                    if now != NO_VAL then return Ok(ValueId(now))
+
+                Err(s"@${self.src.name}: a value used before it is selected")
+            DParam(_, _) -> Err(s"@${self.src.name}: a parameter with no value")
+
+    // The MIR values of IR values `vs` (each `NO_VAL` or an IR value).
+    regs_of(*self, vs: Buf[u32]) -> Result[Buf[u32], string]
+        var out: Buf[u32] = buf_filled(vs.len(), NO_VAL)
+
+        for k in 0..<vs.len()
+            if vs[k] != NO_VAL then out[k] = u32(self.reg(ValueId(vs[k]))?)
+
+        Ok(out)
+
+    // -- rules ----------------------------------------------------------------------------------------
+
+    // `mt` with IR value `v` matched to pattern `p` of rule `r`, or `None` where it does not match.
+    fits(*self, r: Derived[L::Op], p: MPat, v: ValueId, mt: Match) -> Option[Match]
+        var m = mt
+
+        p match
+            MpReg(k, b) ->
+                if self.vbits(v) != b then return None
+
+                val have = m.regs[usize(k)]
+
+                if have != NO_VAL then return if have == u32(v) then Some(m) else None
+
+                m.regs[usize(k)] = u32(v)
+
+                // A constant in a register is made first.
+                if self.konst(v).is_some() then m.cost += 1
+
+                Some(m)
+            MpImm(k, b) ->
+                if self.vbits(v) != b then return None
+
+                val x = self.konst(v)?
+                val c = r.checks[usize(k)]?
+
+                if !imm_takes(c, x) then return None
+
+                m.imms[usize(k)] = imm_value(c, x)
+                Some(m)
+            MpLit(y, b) -> if self.vbits(v) == b && self.konst(v) == Some(y) then Some(m) else None
+            MpOp(_, _, _) ->
+                // An inner operation is folded only where this is its one use, in the same block.
+                val i = self.def_of(v)?
+
+                if self.uses[v.ix()] != 1 || self.src.inst_at(i).block != self.at || self.vals[v.ix()] != NO_VAL then return None
+
+                var got = self.fits_op(r, p, i, m)?
+
+                got.covered.push(i)
+                Some(got)
+
+    // `mt` with operation `i` matched to the operation pattern `p`, its operands in order or, where it
+    // commutes, swapped; `None` where it does not match.
+    fits_op(*self, r: Derived[L::Op], p: MPat, i: InstId, mt: Match) -> Option[Match]
+        val (op, bits, args) = p match
+            MpOp(o, b, a) -> (o, b, a)
+            _ -> return None
+        val n = self.src.inst_at(i)
+        val iop = match_op(n.op)
+
+        if !mach_like(op, iop) || n.nresults < 1 || self.vbits(n.result(0)) != bits then return None
+
+        val xs = self.src.args(i)
+
+        if xs.len != args.len() then return None
+
+        var m = copy_match(mt)
+        var ok = true
+
+        for k in 0..<args.len()
+            self.fits(r, args[k], xs[k], m) match
+                Some(x) -> m = x
+                None ->
+                    ok = false
+                    break
+
+        if ok then return Some(m)
+
+        if !commutes(iop) || args.len() != 2 then return None
+
+        m = copy_match(mt)
+        m = self.fits(r, args[0], xs[1], m)?
+        self.fits(r, args[1], xs[0], m)
+
+    // The cheapest rule matching operation `i`: a branch rule (`branch`) or a value rule; `None` where none
+    // does.
+    best_rule(*self, i: InstId, branch: bool) -> Option[(usize, Match)]
+        var best: Option[(usize, Match)] = None
+
+        for k in 0..<self.by.rules.len()
+            val r = self.by.rules[k]
+
+            if (r.out is DoBranch(_)) != branch || !(r.pat is MpOp(_, _, _)) then continue
+
+            val mt = self.fits_op(r, r.pat, i, Match(buf_filled(r.slots.len(), NO_VAL), buf_filled(r.slots.len(), i128(0)), buf(), r.cost)) match
+                Some(x) -> x
+                None -> continue
+            val better = best match
+                Some((_, b)) -> mt.cost < b.cost
+                None -> true
+
+            if better then best = Some((k, mt))
+
+        best
+
+    // Rule `k` run over the MIR values `ins` of its register operands and its immediates `imms`: each step
+    // an instruction. A branch rule's last step ends the block, its label going to `on.0` and its next block
+    // to `on.1`. The value it answers, if any.
+    run_rule(*self, k: usize, ins: Buf[u32], imms: Buf[i128], on: Option[(BlockId, BlockId)]) -> Result[Option[ValueId], string]
+        val r = self.by.rules[k]
+        var results: Buf[Buf[ValueId]] = buf()
+
+        for j in 0..<r.steps.len()
+            val st = r.steps[j]
+            val op = r.instance_of(j, imms) match
+                Some(x) -> x
+                None -> return Err(s"@${self.src.name}: rule '${r.name}': a form cannot hold its immediates")
+            val d = desc_of(self.t, op)
+            var args: Buf[ValueId] = buf()
+
+            for rd in st.reads
+                if rd.imm then continue
+
+                args.push(rd.src match
+                    DsOp(x) -> ValueId(ins[usize(x)])
+                    DsRes(s, w) -> results[usize(s)][usize(w)]
+                    DsPart(x, lo, _) -> self.part(ValueId(ins[usize(x)]), lo)?
+                    DsConst(v) -> self.materialize(u64.wrap(v), operand_width(self.t, d, rd.name))?)
+
+            var cs: Buf[L::Ty] = buf()
+
+            for w in st.writes
+                cs.push(self.cls(w)?)
+
+            var outs: Buf[ValueId] = buf()
+
+            if j + 1 == r.steps.len() && on.is_some()
+                val (label, next) = on.unwrap()
+
+                self.f.inst(self.cur, op, args.view(), cs.view(), [(label, []), (next, [])], 0, "", self.loc)
+            else
+                val at = self.emit(op, args.view(), cs.view())
+
+                for w in 0..<cs.len()
+                    outs.push(self.f.inst_at(at).result(u32(w)))
+
+            results.push(outs)
+
+        self.counts[rule_source(r)] += 1
+
+        r.out match
+            DoWrite(s, w) -> Ok(Some(results[usize(s)][usize(w)]))
+            DoJoin(hs, hw, ls, lw) -> Ok(Some(self.join(results[usize(hs)][usize(hw)], results[usize(ls)][usize(lw)], pat_bits(r.pat))?))
+            DoBranch(_) -> Ok(None)
+    end run_rule
+
+    // The part of `v` from bit `lo`, through the part role reading it.
+    part(*self, v: ValueId, lo: u32) -> Result[ValueId, string]
+        val op = part_form(self.t, lo) match
+            Some(x) -> x
+            None -> return Err(s"@${self.src.name}: the description has no part role reading from bit ${lo}")
+        val d = desc_of(self.t, op)
+
+        Ok(self.emit1(op, [v], self.cls(operand_width(self.t, d, value_names_of(d, true)[0]))?))
+
+    // `hi` above `lo`, through the join role.
+    join(*self, hi: ValueId, lo: ValueId, bits: u32) -> Result[ValueId, string]
+        val op = self.t.roles.join match
+            Some(x) -> x
+            None -> return Err(s"@${self.src.name}: the description has no join role")
+
+        Ok(self.emit1(op, [hi, lo], self.cls(bits)?))
+
+    // -- operations -----------------------------------------------------------------------------------
+
+    // Operation `i` selected by its cheapest value rule.
+    by_rule(*self, i: InstId) -> Result[(), string]
+        val (k, mt) = self.best_rule(i, false) match
+            Some(b) -> b
+            None ->
+                val n = self.src.inst_at(i)
+                val on = if n.args_len > 0 then s" on ${type_text(self.m, self.src.type_of(self.src.arg(i, 0)))}" else ""
+
+                return Err(self.refuse(i, s"selection has no rule for it${on}"))
+
+        for c in mt.covered
+            self.covered[c.ix()] = true
+
+        val v = self.run_rule(k, self.regs_of(mt.regs)?, mt.imms, None)?.unwrap()
+
+        self.bind(self.src.inst_at(i).result(0), v)
+        Ok(())
+
+    // A branch on IR value `c` to `yes` where it holds and `no` where it does not, ending the block.
+    branch(*self, c: ValueId, yes: BlockId, no: BlockId) -> Result[(), string]
+        // A comparison used only here is the branch's own, where a branch rule covers it.
+        self.def_of(c) match
+            Some(j) ->
+                if self.covered[j.ix()]
+                    self.best_rule(j, true) match
+                        Some((k, mt)) ->
+                            for x in mt.covered
+                                self.covered[x.ix()] = true
+
+                            val taken = self.by.rules[k].out is DoBranch(true)
+
+                            self.run_rule(k, self.regs_of(mt.regs)?, mt.imms, Some(if taken then (yes, no) else (no, yes)))?
+                            return Ok(())
+                        None -> ()
+            None -> ()
+
+        self.branch_value(self.reg(c)?, yes, no)
+
+    // A branch on MIR value `x` against 0: to `yes` where it is not 0.
+    branch_value(*self, x: ValueId, yes: BlockId, no: BlockId) -> Result[(), string]
+        val w = class_desc_of(self.t, self.f.type_of(x)).bits
+
+        for k in 0..<self.by.rules.len()
+            val r = self.by.rules[k]
+
+            if !(r.out is DoBranch(_)) then continue
+
+            val parts = r.pat match
+                MpOp(OpCmp(cc), _, args) -> if args.len() == 2 && (cc is CcNe || cc is CcEq) then Some((cc is CcNe, args[0], args[1])) else None
+                _ -> None
+            val (ne, a, z) = parts match
+                Some(p) -> p
+                None -> continue
+            val ka = a match
+                MpReg(ka, b) -> if b == w then ka else continue
+                _ -> continue
+            var ins: Buf[u32] = buf_filled(r.slots.len(), NO_VAL)
+            val imms: Buf[i128] = buf_filled(r.slots.len(), i128(0))
+            val zero = z match
+                MpImm(kz, b) -> b == w && (r.checks[usize(kz)] match
+                    Some(ch) -> imm_takes(ch, 0)
+                    None -> false)
+                MpLit(y, b) -> b == w && y == 0
+                MpReg(kz, b) ->
+                    if b == w
+                        ins[usize(kz)] = u32(self.materialize(0, w)?)
+                        true
+                    else false
+                _ -> false
+
+            if !zero then continue
+
+            ins[usize(ka)] = u32(x)
+
+            // `x != 0` holds where `x` does, `x == 0` where it does not; the label goes where the rule's
+            // branch is taken.
+            val holds = (r.out is DoBranch(true)) == ne
+
+            self.run_rule(k, ins, imms, Some(if holds then (yes, no) else (no, yes)))?
+            return Ok(())
+
+        Err(s"@${self.src.name}: no rule branches on a value of ${w} bits")
+    end branch_value
+
+    // `select c, a, b`: a value poison on one side is the other; else a branch to two blocks that each
+    // pass one to a block whose parameter is the result.
+    select(*self, i: InstId) -> Result[(), string]
+        val n = self.src.inst_at(i)
+        val c = self.src.arg(i, 0)
+        val a = self.src.arg(i, 1)
+        val b = self.src.arg(i, 2)
+        val r = n.result(0)
+
+        if self.is_poison(a) then return Ok(self.bind(r, self.reg(b)?))
+
+        if self.is_poison(b) || a == b then return Ok(self.bind(r, self.reg(a)?))
+
+        val x = self.reg(a)?
+        val y = self.reg(b)?
+        val join = self.f.block(self.f.body(), [self.vcls(r)?], "")
+        val yes = self.fresh()
+        val no = self.fresh()
+
+        self.branch(c, yes, no)?
+        self.cur = yes
+        self.jump(join, [x])?
+        self.cur = no
+        self.jump(join, [y])?
+        self.cur = join
+        self.counts[SRC_SHARED] += 1
+        self.bind(r, self.f.block_at(join).param(0))
+        Ok(())
+
+    // What address `p` is: a frame object's (`addr $s` folded into the access), a register plus a constant
+    // (`ptr.add` of one, folded), or a register.
+    private addr_parts(self, p: ValueId) -> (Option[SlotId], ValueId, i64)
+        val j = self.def_of(p) match
+            Some(j) -> j
+            None -> return (None, p, 0)
+
+        if !self.covered[j.ix()] then return (None, p, 0)
+
+        self.src.inst_at(j).op match
+            OpAddr(s) -> (Some(s), p, 0)
+            OpPtrAdd(_) -> (None, self.src.arg(j, 0), i64.wrap(self.konst(self.src.arg(j, 1)).unwrap()))
+            _ -> (None, p, 0)
+
+    // The cheapest memory form moving `bits` bits (`load` or not) at address `p`: the form with its
+    // address's immediates and frame object set, its value operand, and the MIR value its address register
+    // reads, if it reads one.
+    mem_at(*self, i: InstId, load: bool, bits: u32, p: ValueId) -> Result[(L::Op, string, Option[ValueId]), string]
+        val (slot, base, off) = self.addr_parts(p)
+        var best: Option[(L::Op, MemForm[L::Op])] = None
+        var cost = ~u64(0)
+
+        for mf in self.by.mem
+            if mf.load != load || mf.bits != bits || mf.cost >= cost then continue
+
+            val got = mf.addr match
+                MaSlot(s, o) -> slot match
+                    Some(sl) -> with_operand(mf.op, s, OvId("Slot", u32(sl))).and_then(x -> with_operand(x, o, OvInt(0)))
+                    None -> None
+                MaRegOff(_, o) -> if slot.is_some() then None else with_operand(mf.op, o, OvInt(i128(off)))
+                MaReg(_) -> if slot.is_some() || off != 0 then None else Some(mf.op)
+                _ -> None
+
+            val op = got match
+                Some(g) -> g
+                None -> continue
+
+            if !imms_in_range(self.t, op) then continue
+
+            cost = mf.cost
+            best = Some((op, mf))
+
+        best match
+            Some((op, mf)) ->
+                val addr = if mf.addr is MaSlot(_, _) then None else Some(self.reg(base)?)
+
+                Ok((op, mf.value, addr))
+            None ->
+                // The folded address made after all, and the access through a register.
+                if p != base || slot.is_some()
+                    val j = self.def_of(p).unwrap()
+
+                    self.covered[j.ix()] = false
+                    self.inst(j)?
+
+                    return self.mem_at(i, load, bits, p)
+
+                Err(self.refuse(i, s"no memory form ${if load then "loads" else "stores"} ${bits} bits there"))
+    end mem_at
+
+    // `load` and `store` through the memory forms.
+    memory(*self, i: InstId) -> Result[(), string]
+        val n = self.src.inst_at(i)
+
+        n.op match
+            OpLoad(_, _, _) ->
+                val r = n.result(0)
+                val (op, _, addr) = self.mem_at(i, true, class_desc_of(self.t, self.vcls(r)?).bits, self.src.arg(i, 0))?
+                var args: Buf[ValueId] = buf()
+
+                addr match
+                    Some(a) -> args.push(a)
+                    None -> ()
+
+                self.bind(r, self.emit1(op, args.view(), self.vcls(r)?))
+            OpStore(_, _) ->
+                val v = self.src.arg(i, 0)
+                val x = self.reg(v)?
+                val (op, value, addr) = self.mem_at(i, false, class_desc_of(self.t, self.vcls(v)?).bits, self.src.arg(i, 1))?
+                val d = desc_of(self.t, op)
+                var args: Buf[ValueId] = buf()
+
+                // The values in the order the form reads them.
+                for o in d.operands
+                    if reads_value(o)
+                        if o.name == value then args.push(x)
+                        else addr match
+                            Some(a) -> args.push(a)
+                            None -> ()
+
+                self.emit(op, args.view(), [])
+            _ -> ()
+
+        self.counts[SRC_SHARED] += 1
+        Ok(())
+
+    // `addr $s`: the frame-address role's twin on the slot.
+    frame_address(*self, i: InstId, s: SlotId) -> Result[(), string]
+        val role = self.t.roles.frame_addr match
+            Some(r) -> r
+            None -> return Err(self.refuse(i, "the description has no frame address role"))
+        val d = desc_of(self.t, role.form)
+        val op = with_operand(role.form, slot_operand(d), OvId("Slot", u32(s))).and_then(x -> with_operand(x, role.offset, OvInt(0))) match
+            Some(x) -> x
+            None -> return Err(self.refuse(i, s"form '${form_name(role.form)}' cannot hold its frame object"))
+        val r = self.src.inst_at(i).result(0)
+
+        self.counts[SRC_SHARED] += 1
+        self.bind(r, self.emit1(op, [], self.vcls(r)?))
+        Ok(())
+
+    // `call @f(args)`, lowered by `call_lower` and made the call role over its values.
+    call(*self, i: InstId, callee: FuncId) -> Result[(), string]
+        val n = self.src.inst_at(i)
+        val g = self.m.func_at(callee)
+        val conv = self.by.table.convention_of(g.name).unwrap_or(conv_name(self.m.sig_at(g.sig).cc))
+        var args: Buf[Buf[string]] = buf()
+        var results: Buf[Buf[string]] = buf()
+        var names: Buf[(string, ValueId)] = buf()
+
+        val limb = self.by.table.limb()
+        val placed = classify_sig(self.t, conv, self.m, g.sig, []) match
+            Ok(b) -> b.params
+            Err(e) -> return Err(self.refuse(i, e))
+
+        // Each argument widened to what carries it: a stack slot's bytes, up to a limb, or a register's limb.
+        for k in 0..<n.args_len
+            var one: Buf[string] = buf()
+            val a = self.src.arg(i, k)
+            val w = if k < placed.len() then placed[k] match
+                PsStack(_, bytes) -> if bytes * 8 < limb then bytes * 8 else limb
+                _ -> limb
+            else limb
+
+            one.push(s"%a${k}")
+            args.push(one)
+            names.push((s"%a${k}", self.widen(self.reg(a)?, self.vbits(a), if w < self.vbits(a) then self.vbits(a) else w)?))
+
+        for k in 0..<n.nresults
+            var one: Buf[string] = buf()
+
+            one.push(s"%r${k}")
+            results.push(one)
+
+        val code = lower_call(self.t, self.m, self.src.name, CallSite(g.name, conv, g.sig, buf(), args, results, self.by.table.limb()))?
+        var slots: Buf[u32] = buf()
+
+        for s in code.slots
+            slots.push(u32(self.f.slot(s.name, s.size, u32(s.align))))
+
+        // `vals[k]`: the MIR value of the lowering's value `k`, once known.
+        var vals: Buf[u32] = buf_filled(code.names.len(), NO_VAL)
+
+        for k in 0..<code.names.len()
+            for (nm, v) in names
+                if nm == code.names[k] then vals[k] = u32(v)
+
+        for mi in code.before
+            self.lowered(i, mi, slots, vals)?
+
+        var avs: Buf[ValueId] = buf()
+        var ars: Buf[PReg] = buf()
+
+        for u in code.uses
+            val v = vals[usize(u.value - VREG)]
+
+            if v == NO_VAL then return Err(self.refuse(i, "call lowering passes a value it never wrote"))
+
+            avs.push(ValueId(v))
+            ars.push(u.reg)
+
+        var rcs: Buf[L::Ty] = buf()
+        var rrs: Buf[PReg] = buf()
+
+        for d in code.defs
+            rcs.push(self.cls(limb)?)
+            rrs.push(d.reg)
+
+        val op = call_form(self.t, SymFunc(callee), ars, rrs, code.out) match
+            Some(x) -> x
+            None -> return Err(self.refuse(i, "the description has no call role over registers"))
+        val at = self.emit(op, avs.view(), rcs.view())
+
+        for k in 0..<code.defs.len()
+            vals[usize(code.defs[k].value - VREG)] = u32(self.f.inst_at(at).result(u32(k)))
+
+        for mi in code.after
+            self.lowered(i, mi, slots, vals)?
+
+        for k in 0..<n.nresults
+            val want = s"%r${k}"
+            val r = n.result(k)
+
+            for j in 0..<code.names.len()
+                if code.names[j] == want && vals[j] != NO_VAL then self.bind(r, self.narrow(ValueId(vals[j]), limb, self.vbits(r))?)
+
+            if self.vals[n.result(k).ix()] == NO_VAL then return Err(self.refuse(i, s"call lowering answers no value for result ${k}"))
+
+        self.counts[SRC_SHARED] += 1
+        Ok(())
+    end call
+
+    // Instruction `mi` of a lowered call, its value numbers standing for `vals` (filled with what it
+    // writes), a frame object for its slot here.
+    lowered(*self, i: InstId, mi: MInst[L::Op], slots: Buf[u32], vals: Buf[u32]) -> Result[(), string]
+        val d = desc_of(self.t, mi.op)
+        var op = mi.op
+        val so = slot_operand(d)
+
+        if so != ""
+            val k = operand_value(op, so) match
+                Some(OvId(_, n)) -> n
+                _ -> 0
+
+            op = with_operand(op, so, OvId("Slot", slots[usize(k)])).ok_or(self.refuse(i, "a lowered instruction cannot hold its frame object"))?
+
+        var args: Buf[ValueId] = buf()
+        var cs: Buf[L::Ty] = buf()
+        var defs: Buf[usize] = buf()
+        var k: usize = 0
+
+        for o in d.operands
+            if !is_value_kind(o.kind) then continue
+
+            val x = if k < mi.regs.len() then mi.regs[k] else -1
+
+            k += 1
+
+            if x < VREG then return Err(self.refuse(i, s"call lowering places register ${x}, where the selector writes values"))
+
+            val at = usize(x - VREG)
+
+            if reads_value(o)
+                if vals[at] == NO_VAL then return Err(self.refuse(i, "call lowering reads a value it never wrote"))
+
+                args.push(ValueId(vals[at]))
+
+            if writes_value(o)
+                cs.push(self.cls(operand_width(self.t, d, o.name))?)
+                defs.push(at)
+
+        val made = self.emit(op, args.view(), cs.view())
+
+        for j in 0..<defs.len()
+            vals[defs[j]] = u32(self.f.inst_at(made).result(u32(j)))
+
+        Ok(())
+
+    // -- one operation --------------------------------------------------------------------------------
+
+    // Operation `i`, selected at the end of the current block.
+    inst(*self, i: InstId) -> Result[(), string]
+        val n = self.src.inst_at(i)
+
+        self.loc = n.loc
+
+        n.op match
+            OpExt(signed, _) -> if self.vbits(self.src.arg(i, 0)) == 1 then self.ext_bool(i, signed) else self.by_rule(i)
+            OpArith(_, _) | OpNeg(_) | OpBit(_) | OpNot | OpShift(_, _) | OpCmp(_) | OpTrunc(_, _) | OpPtrAdd(_) -> self.by_rule(i)
+            OpSelect -> self.select(i)
+            OpFreeze | OpPtrAddr | OpPtrExpose | OpPtrFromExposed(_) ->
+                self.bind(n.result(0), self.reg(self.src.arg(i, 0))?)
+                Ok(())
+            OpPtrWithAddr ->
+                self.bind(n.result(0), self.reg(self.src.arg(i, 1))?)
+                Ok(())
+            OpAssume -> Ok(())
+            OpLoad(_, _, _) | OpStore(_, _) -> self.memory(i)
+            OpAddr(s) -> self.frame_address(i, s)
+            OpCall(callee) -> self.call(i, callee)
+            OpBr ->
+                val s = self.src.succ(i, 0)
+                var args: Buf[ValueId] = buf()
+
+                for v in self.src.succ_args(s)
+                    args.push(self.reg(v)?)
+
+                self.counts[SRC_SHARED] += 1
+                self.jump(BlockId(self.blocks[s.block.ix()]), args.view())
+            OpBrIf ->
+                val (yes, no) = (self.src.succ(i, 0), self.src.succ(i, 1))
+                var ya: Buf[ValueId] = buf()
+                var na: Buf[ValueId] = buf()
+
+                for v in self.src.succ_args(yes)
+                    ya.push(self.reg(v)?)
+
+                for v in self.src.succ_args(no)
+                    na.push(self.reg(v)?)
+
+                val y = self.edge(BlockId(self.blocks[yes.block.ix()]), ya.view())?
+                val o = self.edge(BlockId(self.blocks[no.block.ix()]), na.view())?
+
+                self.branch(self.src.arg(i, 0), y, o)
+            OpRet ->
+                var vs: Buf[ValueId] = buf()
+
+                for v in self.src.args(i)
+                    vs.push(self.widen(self.reg(v)?, self.vbits(v), self.by.table.limb())?)
+
+                val op = ret_form(self.t, self.own.results) match
+                    Some(x) -> x
+                    None -> return Err(self.refuse(i, "the description has no return role over registers"))
+
+                self.counts[SRC_SHARED] += 1
+                self.f.inst(self.cur, op, vs.view(), [], [], 0, "", self.loc)
+                Ok(())
+            _ -> Err(self.refuse(i, "the shared selector does not select it"))
+    end inst
+
+    // `ext` of an `i1`, which its register holds as 0 or 1 (D1325): zero-extended, its value widened to the
+    // result's class; sign-extended, that value negated, 0 or all ones.
+    ext_bool(*self, i: InstId, signed: bool) -> Result[(), string]
+        val r = self.src.inst_at(i).result(0)
+        val x = self.reg(self.src.arg(i, 0))?
+        val w = class_desc_of(self.t, self.vcls(r)?).bits
+        var v = self.widen(x, 1, w)?
+
+        if signed
+            val (k, j) = self.unary_rule(o -> o is OpNeg(_), w, w) match
+                Some(x) -> x
+                None -> return Err(self.refuse(i, s"no rule negates ${w} bits"))
+            var ins: Buf[u32] = buf_filled(self.by.rules[k].slots.len(), NO_VAL)
+
+            ins[usize(j)] = u32(v)
+            v = self.run_rule(k, ins, buf_filled(ins.len(), i128(0)), None)?.unwrap()
+
+        self.counts[SRC_SHARED] += 1
+        self.bind(r, v)
+        Ok(())
+
+    // -- widths at a boundary -------------------------------------------------------------------------
+
+    // The cheapest value rule over one register operand of `from` bits answering `bits` bits whose
+    // operation `want` accepts: (the rule, its operand).
+    private unary_rule(self, want: &Fn(Op) -> bool, from: u32, bits: u32) -> Option[(usize, u32)]
+        var best: Option[(usize, u32)] = None
+        var cost = ~u64(0)
+
+        for k in 0..<self.by.rules.len()
+            val r = self.by.rules[k]
+
+            if r.out is DoBranch(_) || r.cost >= cost then continue
+
+            r.pat match
+                MpOp(op, b, args) ->
+                    if b == bits && args.len() == 1 && want(op)
+                        args[0] match
+                            MpReg(j, w) ->
+                                if w == from
+                                    best = Some((k, j))
+                                    cost = r.cost
+                            _ -> ()
+                _ -> ()
+
+        best
+
+    // MIR value `x`, an integer of `from` bits, as one of `to` bits, zero-extended where it is narrower.
+    widen(*self, x: ValueId, from: u32, to: u32) -> Result[ValueId, string]
+        if class_desc_of(self.t, self.f.type_of(x)).bits >= to then return Ok(x)
+
+        val (k, j) = self.unary_rule(o -> o is OpExt(false, _), class_desc_of(self.t, self.f.type_of(x)).bits, to) match
+            Some(r) -> r
+            None -> return Err(s"@${self.src.name}: no rule widens ${from} bits to ${to}")
+        var ins: Buf[u32] = buf_filled(self.by.rules[k].slots.len(), NO_VAL)
+
+        ins[usize(j)] = u32(x)
+        self.run_rule(k, ins, buf_filled(ins.len(), i128(0)), None)?.ok_or(s"@${self.src.name}: the rule widening ${from} bits answers no value")
+
+    // MIR value `x` of `from` bits cut to its low `to` bits: the part role from bit 0 where one is that wide,
+    // else a truncating rule.
+    narrow(*self, x: ValueId, from: u32, to: u32) -> Result[ValueId, string]
+        val want = class_desc_of(self.t, self.cls(to)?).bits
+
+        if want >= from then return Ok(x)
+
+        part_form(self.t, 0) match
+            Some(p) ->
+                val d = desc_of(self.t, p)
+
+                if operand_width(self.t, d, value_names_of(d, true)[0]) == want then return self.part(x, 0)
+            None -> ()
+
+        val (k, j) = self.unary_rule(o -> o is OpTrunc(_, _), from, want) match
+            Some(r) -> r
+            None -> return Err(s"@${self.src.name}: no rule narrows ${from} bits to ${want}")
+        var ins: Buf[u32] = buf_filled(self.by.rules[k].slots.len(), NO_VAL)
+
+        ins[usize(j)] = u32(x)
+        self.run_rule(k, ins, buf_filled(ins.len(), i128(0)), None)?.ok_or(s"@${self.src.name}: the rule narrowing ${from} bits answers no value")
+
+    // -- the function's own boundary ------------------------------------------------------------------
+
+    // Each parameter where its convention places it: a register's through the argument role, a stack
+    // slot's loaded from the incoming area by the memory form reading it.
+    prologue(*self) -> Result[(), string]
+        if self.own.ret != RmNone then return Err(s"@${self.src.name}: it returns through memory, which the shared selector does not write")
+
+        val e = self.src.entry()
+        val limb = self.by.table.limb()
+
+        for k in 0..<self.src.block_at(e).nparams
+            val p = self.src.param(u32(k))
+            val bits = self.vbits(p)
+            val c = self.vcls(p)?
+
+            if k >= self.own.params.len() then return Err(s"@${self.src.name}: parameter ${k} has no place in its boundary")
+
+            val v = self.own.params[k] match
+                PsReg(r) ->
+                    val op = arg_form(self.t, r) match
+                        Some(x) -> x
+                        None -> return Err(s"@${self.src.name}: parameter ${k} arrives in a register, and the description has no argument role")
+                    val wide = self.emit1(op, [], self.cls(limb)?)
+
+                    self.narrow(wide, limb, bits)?
+                PsStack(off, _) ->
+                    var got: Option[L::Op] = None
+
+                    for mf in self.by.mem
+                        if mf.load && got.is_none() && mf.bits == class_desc_of(self.t, c).bits
+                            mf.addr match
+                                MaIn(o) -> got = with_operand(mf.op, o, OvInt(i128(off))).and_then(x -> if imms_in_range(self.t, x) then Some(x) else None)
+                                _ -> ()
+
+                    val op = got match
+                        Some(x) -> x
+                        None -> return Err(s"@${self.src.name}: parameter ${k} is ${off} bytes into the incoming area, and no memory form loads ${bits} bits from there")
+
+                    self.emit1(op, [], c)
+                ps -> return Err(s"@${self.src.name}: parameter ${k} travels as `${pass_text(ps)}`, which the shared selector does not receive")
+
+            self.counts[SRC_SHARED] += 1
+            self.bind(p, v)
+
+        Ok(())
+    end prologue
+end DSel[L]
+
+// Whether every immediate of instance `op` is in its operand's range.
+imms_in_range[F, C](t: TargetDesc[F, C], op: F) -> bool
+    for o in desc_of(t, op).operands
+        o.kind match
+            OkImm(r) -> if range_error(r, i64(int_operand(op, o.name))) != "" then return false
+            _ -> ()
+
+    true
+
+// Operation `i` of `f` as the selector folds it into its users, where it may: a comparison whose one use is
+// the condition of a branch or a `select` in its block; a frame object's address, or a register plus a
+// constant, every use of which is the address of a load or a store in its block.
+private folds(m: &Module, f: &Function, i: InstId, uses: Buf[u32]) -> bool
+    val n = f.inst_at(i)
+
+    if n.nresults != 1 then return false
+
+    val r = n.result(0)
+    var at: Buf[(InstId, u32)] = buf()
+
+    for j in f.block_at(n.block).insts
+        val xs = f.args(j)
+
+        for k in 0..<xs.len
+            if xs[k] == r then at.push((j, u32(k)))
+
+        for s in 0..<f.inst_at(j).succ_len
+            for v in f.succ_args(f.succ(j, s))
+                if v == r then return false
+
+    if u32(at.len()) != uses[r.ix()] then return false
+
+    n.op match
+        OpCmp(_) -> at.len() == 1 && at[0].1 == 0 && (f.inst_at(at[0].0).op is OpBrIf || f.inst_at(at[0].0).op is OpSelect)
+        OpAddr(_) | OpPtrAdd(_) ->
+            if n.op is OpPtrAdd(_)
+                val c = f.args(i)[1]
+
+                val constant = f.value_at(c).def match
+                    DConst(k) -> m.const_at(k) is CInt(_, _)
+                    _ -> false
+
+                if !constant then return false
+
+            for (j, k) in at
+                val op = f.inst_at(j).op
+
+                if !((op is OpLoad(_, _, _) && k == 0) || (op is OpStore(_, _) && k == 1)) then return false
+
+            !at.is_empty()
+        _ -> false
+end folds
+
+// Function `f` of `m`, legal and flat, selected by the shared selector for `t` with `by`: the function, and
+// how many operations each source selected (`SRC_DERIVED`…).
+select_desc_func[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: &Module, f: &Function) -> Result[(&Func[L], Buf[u32]), string]
+    val g = new_func[L](f.name, f.sig, f.linkage, [])
+
+    g.effects = f.effects
+    g.file = f.file
+    g.used = f.used
+
+    for l in 1..<f.locs.len()
+        val at = f.locs[l]
+
+        g.loc_in(at.file, at.line, at.col, at.scope)
+
+    g.scopes.extend(f.scopes.view())
+
+    for sl in f.slots
+        g.slot(sl.name, sl.size, sl.align)
+
+    var counts: Buf[u32] = buf_filled(4, u32(0))
+
+    if !f.is_defined() then return Ok((g, counts))
+
+    val conv = by.table.convention_of(f.name).unwrap_or(conv_name(m.sig_at(f.sig).cc))
+    val own = classify_sig(t, conv, m, f.sig, []) match
+        Ok(b) -> b
+        Err(e) -> return Err(s"@${f.name}: its signature ${e}")
+    val order = rpo(f, f.body())
+    var uses: Buf[u32] = buf_filled(f.values.len(), u32(0))
+
+    for b in order
+        for i in f.block_at(b).insts
+            val n = f.inst_at(i)
+
+            if n.nregions > 0 then return Err(s"@${f.name}: ${IrLevel.word(n.op)}: selection takes flattened IR, and this operation owns regions")
+
+            for v in f.args(i)
+                uses[v.ix()] += 1
+
+            for k in 0..<n.succ_len
+                for v in f.succ_args(f.succ(i, k))
+                    uses[v.ix()] += 1
+
+    var c = DSel[L](t, by, m, f, g, buf_filled(f.values.len(), NO_VAL), uses, buf_filled(f.insts.len(), false), buf_filled(f.blocks.len(), NO_VAL),
+        g.entry(), f.entry(), NOWHERE, own, counts)
+
+    for b in order
+        for i in f.block_at(b).insts
+            if folds(m, f, i, uses) then c.covered[i.ix()] = true
+
+    // Every block is made first, so a branch may name one selected after it.
+    for b in order
+        val blk = f.block_at(b)
+        var ps: Buf[L::Ty] = buf()
+
+        for k in 0..<blk.nparams
+            ps.push(c.vcls(blk.param(k))?)
+
+        val nb = if b == f.entry() then g.entry() else g.block(g.body(), ps.view(), blk.name)
+
+        c.blocks[b.ix()] = u32(nb)
+
+        if b != f.entry()
+            for k in 0..<blk.nparams
+                c.bind(blk.param(k), g.block_at(nb).param(k))
+
+    c.prologue()?
+
+    for b in order
+        c.cur = BlockId(c.blocks[b.ix()])
+        c.at = b
+
+        for i in f.block_at(b).insts
+            if !c.covered[i.ix()] then c.inst(i)?
+
+    Ok((g, c.counts))
+end select_desc_func
+
+// What covers each key of `coverage_keys(lt)` (D1331, D1511): the first of `rules` whose pattern is the
+// key's — `derived` at level 0, `level 1`, `authored` — else the shared selector (`shared`), which writes
+// a `select` as a branch and a load or a store through a memory form of its width, else `none`.
+key_sources[F](lt: LegalTable, rules: Buf[Derived[F]], mem: Buf[MemForm[F]]) -> Buf[(string, string)]
+    var out: Buf[(string, string)] = buf()
+    val words = ["derived", "level 1", "authored"]
+
+    for k in coverage_keys(lt)
+        var src = "none"
+
+        for r in rules
+            if src == "none" && (if r.out is DoBranch(_) then "br " else "") + mpat_text(r.pat) == k then src = words[rule_source(r)]
+
+        if src == "none"
+            if k.starts_with("select(") then src = "shared"
+
+            for mf in mem
+                if k == s"${if mf.load then "load" else "store"} i${mf.bits}" && (mf.addr is MaReg(_) || mf.addr is MaRegOff(_, _)) then src = "shared"
+
+        out.push((k, src))
+
+    out
+
+// Every function of `m` selected as `select_desc_func` selects one: the functions, and the counts of what
+// selected them summed.
+select_desc[L: Level](t: TargetDesc[L::Op, L::Ty], by: SelectBy[L::Op], m: &Module) -> Result[DescSelected[L], string]
+    var out: Buf[&Func[L]] = buf()
+    var counts: Buf[u32] = buf_filled(4, u32(0))
+
+    // A declaration has no body to select; as A64's selection does, it is left out.
+    for f in m.funcs
+        if !f.is_defined() then continue
+
+        val (g, cs) = select_desc_func[L](t, by, m, f)?
+
+        out.push(g)
+
+        for k in 0..<4
+            counts[k] += cs[k]
+
+    Ok(DescSelected(out, counts))
+
