@@ -46,6 +46,14 @@ enum Family
     // A float operation whose row covers its format with no instruction: a routine (`frem`'s `fmod`),
     // or nothing.
     FaFloatCall
+    // In the softening step (`soft.sysl`, D1400): an operation on a softened format done by its row's
+    // routine; `fneg` and `fabs`; `fcmp`; a conversion; a `bitcast`; a float `rmw`.
+    FaSoftCall
+    FaSoftSign
+    FaSoftCmp
+    FaSoftConv
+    FaSoftBitcast
+    FaSoftRmw
     FaSwitch
     // The atomic accesses, whatever their type (`atomic.sysl`); a fence only passes along.
     FaAtomic
@@ -84,6 +92,9 @@ struct Legaliser
     asis: bool = false
     // In the second step, whether each value of the function being rewritten is used, by `ValueId`.
     used: Buf[bool] = buf()
+    // Whether this is the softening step (D1400): every integer is taken as it is, and a softened float
+    // format becomes the integer of its width.
+    soft: bool = false
 
     // -- types ------------------------------------------------------------------------------------
 
@@ -145,6 +156,14 @@ struct Legaliser
     constant(*self, c: ConstId) -> Buf[ValueId]
         var out: Buf[ValueId] = buf()
         val t = const_type(self.m.const_at(c))
+
+        // Softened, a float constant is the integer of its bits, and float poison the integer's.
+        if self.soft && self.soft_ty(t) != t
+            out.push(self.m.const_at(c) match
+                CFloat(_, ws) -> self.b.constant(self.m.constant(CInt(self.soft_ty(t), ws)))
+                _ -> self.b.poison(self.soft_ty(t)))
+
+            return out
 
         self.hold(t) match
             HLegal -> out.push(self.b.constant(c))
@@ -261,9 +280,13 @@ struct Legaliser
 
     // Appends the types a value of type `t` becomes to `out`, or answers why it cannot become any.
     legal_types(*self, t: TypeId, out: Buf[TypeId]) -> string
-        val e = outside(self.m, self.t, t)
+        val e = self.outside_of(t)
 
         if e != "" then return e
+
+        if self.soft
+            out.push(self.soft_ty(t))
+            return ""
 
         self.hold(t) match
             HPromote(r) -> out.push(self.ty(r))
@@ -342,6 +365,9 @@ struct Legaliser
 
         if bad != "" then return bad
 
+        // Softening leaves the environment to the type step, which sees no float of a softened format.
+        if self.soft then return apply(self.pats, self, self.key(i), i, copy_plain)
+
         val env = op_env(n.op)
 
         // A static mode the target cannot name on an instruction is the mode in force for the one
@@ -374,23 +400,28 @@ struct Legaliser
         val n = self.src.inst_at(i)
 
         for k in 0..<n.args_len
-            val e = outside(self.m, self.t, self.arg_ty(i, k))
+            val e = self.outside_of(self.arg_ty(i, k))
 
             if e != "" then return self.refuse(i, e)
 
         for k in 0..<n.nresults
-            val e = outside(self.m, self.t, self.src.type_of(n.result(k)))
+            val e = self.outside_of(self.src.type_of(n.result(k)))
 
             if e != "" then return self.refuse(i, e)
 
         ""
     end unheld
 
+    // Why a value of type `t` is outside what this step takes, or "".
+    outside_of(self, t: TypeId) -> string = if self.soft then soft_outside(self.m, self.t, t) else outside(self.m, self.t, t)
+
     // The refusal of original operation `i` for `why`: `@f: add: …`.
     refuse(self, i: InstId, why: string) -> string = s"@${self.src.name}: ${op_word(self.src.inst_at(i).op)}: ${why}"
 
     // The key original operation `i` is rewritten by.
     key(self, i: InstId) -> Key
+        if self.soft then return self.soft_key(i)
+
         val op = self.src.inst_at(i).op
         val a0 = (f: Family) -> Key(f, self.class_at(i, 0))
 
@@ -482,7 +513,20 @@ legalise(m: &Module, t: LegalTable) -> string
 
     if bad != "" then return s"the table: ${bad}"
 
+    val n0 = m.funcs.len()
+    // The functions as they were given, which a refusal after softening puts back.
+    var given: Buf[&Function] = buf()
+
+    for k in 0..<n0
+        given.push(m.funcs[k])
+
+    val soft = soften(m, t)
+
+    if soft != "" then return soft
+
+    // The routines softening declared are legalised with the functions.
     val n = m.funcs.len()
+    val undo = (e: string) -> undo_to(m, given, e)
     var sigs: Buf[SigId] = buf()
 
     for k in 0..<n
@@ -490,25 +534,18 @@ legalise(m: &Module, t: LegalTable) -> string
 
         legal_sig(m, t, f.sig) match
             Ok(s) -> sigs.push(s)
-            Err(e) -> return s"@${f.name}: its signature: ${e}"
+            Err(e) -> return undo(s"@${f.name}: its signature: ${e}")
 
     val pats = legal_patterns()
     var out: Buf[&Function] = buf()
 
     for k in 0..<n
-        legalise_func(m, t, pats, sigs, k, false) match
+        legalise_func(m, t, pats, sigs, k, StTypes) match
             Ok(g) -> out.push(g)
-            Err(e) ->
-                // The runtime routines declared for the functions before it go with them.
-                while m.funcs.len() > n
-                    m.funcs.pop()
-
-                return e
-
-    var olds: Buf[&Function] = buf()
+            // The runtime routines declared for the functions before it go with them.
+            Err(e) -> return undo(e)
 
     for k in 0..<n
-        olds.push(m.funcs[k])
         m.funcs[k] = out[k]
 
     val rows = row_patterns()
@@ -516,19 +553,65 @@ legalise(m: &Module, t: LegalTable) -> string
     for k in 0..<n
         if !needs_rows(m, t, m.funcs[k]) then continue
 
-        legalise_func(m, t, rows, sigs, k, true) match
+        legalise_func(m, t, rows, sigs, k, StRows) match
             Ok(g) -> m.funcs[k] = g
-            Err(e) ->
-                for j in 0..<n
-                    m.funcs[j] = olds[j]
-
-                while m.funcs.len() > n
-                    m.funcs.pop()
-
-                return e
+            Err(e) -> return undo(e)
 
     ""
 end legalise
+
+// Puts the functions `given` back as `m`'s, dropping every routine declared since, and answers `e`.
+private undo_to(m: &Module, given: Buf[&Function], e: string) -> string
+    for j in 0..<given.len()
+        m.funcs[j] = given[j]
+
+    while m.funcs.len() > given.len()
+        m.funcs.pop()
+
+    e
+
+// The softening step (D1400): where the table softens a format, every function of `m` is replaced by its
+// copy with each value of a softened format the integer of its width and each operation on one a call or
+// its integer equivalent (`soft.sysl`). A table that softens nothing leaves `m` as it is. Answers "" or
+// the first refusal, with `m` as it was.
+soften(m: &Module, t: LegalTable) -> string
+    if t.soft.formats.is_empty() then return ""
+
+    val n = m.funcs.len()
+    var given: Buf[&Function] = buf()
+    var sigs: Buf[SigId] = buf()
+
+    for k in 0..<n
+        val f = m.funcs[k]
+
+        given.push(f)
+
+        soft_sig(m, t, f.sig) match
+            Ok(s) -> sigs.push(s)
+            Err(e) -> return s"@${f.name}: its signature: ${e}"
+
+    val pats = soft_patterns()
+    var out: Buf[&Function] = buf()
+
+    for k in 0..<n
+        legalise_func(m, t, pats, sigs, k, StSoft) match
+            Ok(g) -> out.push(g)
+            Err(e) -> return undo_to(m, given, e)
+
+    for k in 0..<n
+        m.funcs[k] = out[k]
+
+    ""
+end soften
+
+// Which step of legalisation a function is written by.
+enum Phase
+    // Softening (D1400).
+    StSoft
+    // The types made legal.
+    StTypes
+    // The operations at a register's width written by the rows (D1201).
+    StRows
 
 // Signature `s` with every type replaced by what it becomes. Attributes travel with their values: a
 // promoted `i8 sext` becomes `i32 sext from i8` (the extension is made at the boundary, and the target
@@ -598,9 +681,9 @@ held_types(m: &Module, t: LegalTable, ty: TypeId, out: Buf[TypeId]) -> string
 
     ""
 
-// The legalised copy of function `k`: its types made legal, or, as the second step (`second`), its
+// The legalised copy of function `k` by step `step`: its floats softened, its types made legal, or its
 // already legal operations written by the rows.
-private legalise_func(m: &Module, t: LegalTable, pats: Patterns[Legaliser, Key], sigs: Buf[SigId], k: usize, second: bool) -> Result[&Function, string]
+private legalise_func(m: &Module, t: LegalTable, pats: Patterns[Legaliser, Key], sigs: Buf[SigId], k: usize, step: Phase) -> Result[&Function, string]
     val f = m.funcs[k]
     val s = sigs[k]
     val g = new_function(f.name, s, f.linkage, m.sig_at(s).params.view())
@@ -622,9 +705,14 @@ private legalise_func(m: &Module, t: LegalTable, pats: Patterns[Legaliser, Key],
 
     var c = Legaliser(m, t, f, Builder(m, g, g.entry(), NOWHERE), vals, blocks, regions, sigs, pats)
 
-    if second
-        c.asis = true
-        c.used = uses_of(f)
+    step match
+        StSoft ->
+            c.asis = true
+            c.soft = true
+        StRows ->
+            c.asis = true
+            c.used = uses_of(f)
+        StTypes -> ()
 
     val e = c.region(f.body(), g.body(), Some(g.entry()))
 
@@ -674,7 +762,7 @@ copy_plain(c: *Legaliser, i: InstId) -> string
 
     val op = n.op match
         OpCallIndirect(s) ->
-            val ls = legal_sig(c.m, c.t, s) match
+            val ls = (if c.soft then soft_sig(c.m, c.t, s) else legal_sig(c.m, c.t, s)) match
                 Ok(ls) -> ls
                 Err(e) -> return c.refuse(i, e)
 
@@ -688,7 +776,7 @@ copy_plain(c: *Legaliser, i: InstId) -> string
             OpVaArg(results[0])
         OpBreak(r) -> OpBreak(RegionId(c.regions[r.ix()]))
         OpContinue(r) -> OpContinue(RegionId(c.regions[r.ix()]))
-        op -> if c.directed then with_env(op, c.mode_env(op_env(op))) else op
+        op -> if c.soft then soft_op(c, op) elif c.directed then with_env(op, c.mode_env(op_env(op))) else op
     val label = if n.nregions > 0 then c.src.region_at(n.region(0)).label else ""
     val j = c.b.f.inst(c.b.cur, op, args.view(), results.view(), succs.view(), n.nregions, label, c.b.loc)
     var at = 0

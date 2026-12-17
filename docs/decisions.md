@@ -11319,3 +11319,103 @@ plus `addr_add` of the rest, the candidates being each low-bits-cleared value an
 past two steps it is refused (`@f: slot $s is N bytes from the stack pointer, beyond what 'W' and the
 address addition reach in two steps`).
 **Why:** D166's two-step reach, read from the roles.
+
+## D1400. Softening is a legalisation step of its own, before the type step, from IR to IR
+*2026-12-17 · `mir.md` § Legalisation · `legal/…/soft.sysl`, `legalise.sysl` (`soften`)*
+
+**Question:** on a target with no float register (Bitty8, the 48K), where does a float become integers
+and its operations calls?
+**Decision:** a separate step, `soften`, run by `legalise` before the type step whenever the table's
+`soft.formats` is non-empty. It rewrites every function so that each value of a softened format is the
+integer of its width (`f32` → `i32`, `f64` → `i64`), every constant its bits, float poison integer
+poison, and each operation on the format: `fadd`/`fsub`/`fmul`/`fdiv`/`frem` a call of its row's routine
+(D1213) on frozen operands, `fneg`/`fabs` an `xor`/`and` of the sign bit, `fcmp` a test of comparison
+routines' answers (D1402), a conversion a call (D1403), a `bitcast` nothing or an integer cast; loads,
+stores, `select`, block arguments, calls, returns, `va.arg` and indirect signatures carry the integer.
+The type step then legalises those integers like any other (`i64` is four limbs on Bitty8), and the
+rows step sees only integers. A refusal in either step puts the module back as given.
+**Alternatives:** LLVM's SoftenFloat type action, interleaved with integer expansion in one
+type-legaliser (a float is "softened" to an illegal integer, which is then expanded in the same walk);
+softening in call lowering or instruction selection; a float type kept to selection with soft-float
+instructions.
+**Why:** one concern per step. Softening only needs to know which formats are software and which
+routines exist; everything about how wide integers are held stays in the type step, which already has
+its differential check. Interleaving the two is the source of a long tail of LLVM bugs (each expansion
+and each softening hook must handle the other's half-legal values). An IR→IR step is checked by the
+same interpreter oracle as the rest of legalisation (`soft_routines_ir`), and a table with nothing
+softened skips it entirely, so A64 is untouched.
+
+## D1401. A table states its software floating point as data: formats, comparison routines by their answers, conversions by their types
+*2026-12-17 · `legal/…/soft.sysl` (`SoftFloat`), `table_check.sysl` · `b8/…/table.sysl`, `k48/…/table.sysl`*
+
+**Decision:** `LegalTable.soft: SoftFloat` holds the softened formats, a list of comparison routines
+(format, name, convention, answer width, and the answer for each of less, equal, greater, unordered),
+and a list of conversion routines (from and to, each a float format or a signed or unsigned integer
+width, name, convention). `libgcc_convs` generates libgcc's names (`__extendsfdf2`, `__fixunsdfsi`,
+`__floatdisf`…) for given formats and integer widths. `table_errors` refuses a softened format other
+than 32 or 64 bits, one also held in a register, one listed twice, a comparison of an unsoftened format
+or answering in no width, a conversion with no softened side, a float side that is no format, an integer
+side of no width, and a convention the target does not define. `float_names` lists softened formats
+(`f32 and f64 in software`). `convention_of` answers for these routines too. Bitty8: `__cmpsf2`/`__cmpdf2`
+(−1, 0, 1, 2 in 16 bits, `b8rtf`); conversions to `double` or a 64-bit integer by `b8rt64`, the rest by
+`b8rtf`. The 48K: compiler-rt's `__le?f2`, `__ge?f2`, `__unord?f2` (32-bit answers), all by `c`.
+**Alternatives:** float rows for compare and convert with routine names (rejected in D1213: their
+contracts are not the operation's own); hard-coding compiler-rt's contract.
+**Why:** the comparison contract is exactly what differs between runtimes (compiler-rt's `__lesf2`
+answers 1 for unordered, `__gesf2` −1, b8rt's `__cmpsf2` 2). Stating it as data lets one search find the
+tests (D1402) for any runtime, and lets the checker reject a table that cannot work.
+
+## D1402. A float comparison is planned by search over tests of the routines' answers
+*2026-12-17 · `legal/…/soft.sysl` (`cmp_plan`)*
+
+**Decision:** for predicate p, softening looks for one integer test `cmp.cc answer, k` of one routine
+that holds on exactly p's outcomes, k drawn from the routine's answers and their neighbours; failing
+that, two such tests joined by `and` (tried first) or `or`, the first routine preferred. Each routine
+is called once even when tested twice. No plan is a refusal (`compares f32 by 'uno', and no test of
+soft32's comparison routines' answers says it`). Bitty8's plans are b8cc's (`ole` is `slt 1`, `oge`
+`ult 2`); the 48K's use `__unordsf2` only for `ord`/`uno`.
+**Alternatives:** a fixed table of predicate → routine (LLVM's `getCmpLibcall` with its hand-written
+`OEQ_F32`… and second-call `UO_F32` for `ueq`/`one`).
+**Why:** the fixed table bakes one runtime's contract into the compiler and has had wrong entries
+(the `une`/`ueq` libcall pairs were fixed more than once). A search over stated contracts is correct by
+construction for every runtime, and its output is printed and tested per target.
+
+## D1403. A soft conversion calls the narrowest routine that holds the integer; `ftoi` is softened in `poison` mode only
+*2026-12-17 · `legal/…/soft.sysl` (`conv_for`, `s_conv`)*
+
+**Decision:** `fext`/`ftrunc` call the routine for exactly their two formats. `ftoi` to an n-bit
+integer calls the narrowest routine of its signedness at least n bits wide (an unsigned one may take a
+strictly wider signed one), its answer cut with `trunc.wrap`; `itof` from n bits extends by the
+integer's signedness to the narrowest routine's width. `ftoi` in `sat` or `trap` mode is refused: a
+libgcc routine answers an out-of-range value as it likes, which refines only `poison`.
+**Alternatives:** expanding `sat`/`trap` into range tests around the call (by soft comparisons against
+the bounds); a routine per integer width.
+**Why:** the poison mode is what C needs, and its out-of-range result is poison, so any routine answer
+refines it. The checked modes are a follow-up that needs no new design (compare with D1402, then call).
+
+## D1404. Software keeps no floating-point environment
+*2026-12-17 · `legal/…/soft.sysl` (`soft_env`)*
+
+**Decision:** an operation on a softened format that observes the environment is refused
+(`observes the floating-point environment, and soft32 computes f32 in software, which keeps none`); one
+that rounds (`fadd`…`fdiv`, `ftrunc`, `itof`) with a static mode other than `rne` or `dyn` is refused
+(`rounds 'rtz', and …, which rounds to nearest, ties to even`); `dyn` is taken as nearest; an exact
+operation's mode (`fcmp`, `fext`, `ftoi`, `frem`) and `signal` are dropped. A float `rmw` on a softened
+format is refused.
+**Alternatives:** a software environment (libgcc's `__fe*` in soft-fp, a global mode word passed to
+every routine).
+**Why:** neither Bitty8's runtime nor compiler-rt's soft-float keeps flags or modes; refusing says so
+rather than computing a different answer. The default environment is the only one C programs without
+`<fenv.h>` see.
+
+## D1405. A softened float in the differential check travels as the integer of its bits
+*2026-12-17 · `legal/…/diffcheck.sysl` (`soft_routines_ir`, `float_edges`)*
+
+**Decision:** the bench writes every routine softening calls in IR from the table itself: limbs joined
+into the integer, `bitcast` to the float, the interpreter's own float operation, and split back;
+comparison routines answer by their data. Arguments and results of softened formats pass as integers,
+and a result is read back as a float, so NaN payloads are compared as D366 says. `float_edges` holds ±0,
+the extreme subnormals, the smallest normal, ±1, 1.5, 2.5, the largest finite either side, ±∞, quiet,
+signalling and negative NaNs, and poison.
+**Why:** it checks the softening, not the routines (those are checked by the builtins' own checker,
+D1420), and it does so on each real table (Bitty8's four limbs, the 48K's pairs).
