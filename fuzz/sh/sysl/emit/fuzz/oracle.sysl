@@ -1,0 +1,305 @@
+module sh.sysl.emit.fuzz
+
+import sysl.buf.{Buf, buf}
+import sysl.fmt
+import sysl.fs.{temp_dir, remove_dir_all, write_bytes_atomic}
+import sysl.process.{capture, Exited, Signalled, TimedOut}
+import sh.sysl.emit.ir.{Module, parse_module, verify_text}
+import sh.sysl.emit.interp.{run_func, Options, Outcome, EReturned, EExited, ETrapped, EUndefined, EInconclusive, EError}
+import sh.sysl.emit.opt.{OptLevel, O0, O1, opt_level_name}
+import sh.sysl.emit.a64.{Stage, StInput, StPromoted, StRotated, StRewritten, StLegalised, StFlattened, Checks, MirModule, PReg,
+    compile_with, allocate_module, finalize_module, run_mir, run_alloc, run_final, MEnd, MReturned, MTrapped, MError, brk_kind,
+    encode_module, text_code_with, emit_reloc, emit_pointer, a64_target, print_mir}
+import sh.sysl.emit.obj.{assemble, write_emit, read_emit}
+import sh.sysl.emit.ld.{Sdk, Dylib, find_sdk, libsystem, link, Input, LinkOptions, write_exe, ExeOptions}
+
+// The oracle (D1017–D1020). A program's outcome is what `@fuzz() -> i64` gives: its result, or a trap
+// of a kind. The reference is the IR interpreter's run of the program as written, `freeze` choosing
+// zero. Every other run must give the same outcome:
+//
+// - the interpreter at every IR stage of `-O0` and `-O1` (the input, after `promote`, `rotate` and
+//   `egraph`, after legalisation and after flattening), with `freeze` choosing zero and then at random
+//   under each of `Oracle.seeds` seeds;
+// - the MIR interpreter on the selected, the allocated and the final MIR of each level;
+// - the program natively, linked by EMIT's linker with a `@main` that prints the result, at each level.
+//   A native trap is a signal, which says no kind, so it is held to "a trap".
+//
+// When the reference run chose a value for a `freeze` of poison, its outcome is one sample of a set,
+// and an equal outcome is not owed; such a program is counted as choice-dependent and not compared
+// (the interpreter does not enumerate choices yet, `docs/interpreter.md § What a comparison checks`).
+
+// What one run saw: where it ran, and its outcome as one line (`ret 0x2a`, `trap (overflow)`).
+struct Seen
+    stage: string
+    got: string
+
+// How a program fared.
+enum Verdict
+    // Every run agreed with the reference.
+    VAgree
+    // A run disagreed.
+    VDisagree
+    // The back end refused the program (a stage's checker, or a feature it does not compile): a bug
+    // or a limit of EMIT's, but not a wrong answer.
+    VRefused
+    // The reference made a choice, so nothing was compared.
+    VChoice
+    // The reference reached a limit.
+    VInconclusive
+    // The program is not one the oracle may judge: it does not parse or verify, or its reference run
+    // has undefined behaviour or an error. From the generator, a bug in the generator.
+    VInvalid
+
+verdict_name(v: Verdict) -> string = v match
+    VAgree -> "agree"
+    VDisagree -> "disagree"
+    VRefused -> "refused"
+    VChoice -> "choice"
+    VInconclusive -> "inconclusive"
+    VInvalid -> "invalid"
+
+// The judgment of one program: the verdict, the reference outcome, every run, and the first that
+// disagreed (`stage: got`), or why the program was not judged.
+struct Judgment
+    verdict: Verdict
+    reference: string
+    runs: Buf[Seen]
+    first: string
+
+    // `stage: got`, the key a reducer holds a disagreement to: which run, and what it saw.
+    text(self) -> string = s"${verdict_name(self.verdict)}: ${self.first}"
+
+// The native half of the oracle: the SDK's libSystem, read once, and a directory for executables.
+struct Native
+    sdk: Sdk
+    dylib: Dylib
+    dir: string
+
+native_setup() -> Result[Native, string]
+    val sdk = find_sdk(None)?
+    val d = libsystem(sdk)?
+    val dir = temp_dir("emit-fuzz-") match
+        Ok(d) -> d
+        Err(e) -> return Err(s"no temporary directory: ${e}")
+
+    Ok(Native(sdk, d, dir))
+
+native_teardown(n: Native) = remove_dir_all(n.dir).unwrap()
+
+// How the oracle runs a program: the random seeds `freeze` is run under besides zero, the levels, the
+// MIR interpreter, and the native runs when `native` is set.
+struct Oracle
+    seeds: u32
+    levels: Buf[OptLevel]
+    mir: bool
+    native: Option[Native]
+    // Steps an interpreter run may take before it is inconclusive.
+    max_steps: u64 = 20000000
+    // A test's hand on the comparison, as `Checks.tamper` is on the pipeline: what each run saw is
+    // passed through it (its run's name, its outcome) before it is held to the reference, so a test
+    // can plant the disagreement a run exists to find.
+    plant: Option[&Fn(string, string) -> string] = None
+
+// Every level and every run, with `native` for the native ones.
+full_oracle(native: Option[Native]) -> Oracle
+    var ls: Buf[OptLevel] = buf()
+
+    ls.push(O0)
+    ls.push(O1)
+    Oracle(2, ls, true, native)
+
+hex64(x: u64) -> string = "0x" + fmt.hex(x)
+
+// An interpreter outcome as one line.
+outcome_line(o: Outcome) -> string = o.end match
+    EReturned(vs) -> if vs.len() != 1 then "ret ?" else if vs[0].poison then "ret poison" else "ret " + hex64(vs[0].w[0])
+    EExited(c) -> s"exit ${c}"
+    ETrapped(kind, _) -> s"trap (${kind})"
+    EUndefined(_, _, _) -> o.text()
+    EInconclusive(_) -> "inconclusive"
+    EError(m) -> "error: " + m
+
+// A MIR interpreter outcome as one line.
+mend_line(e: MEnd) -> string = e match
+    MReturned(rs) -> "ret " + hex64(rs[0])
+    MTrapped(k, _, _) -> s"trap (${brk_kind(k)})"
+    MError(why) -> "error: " + why
+
+// The interpreter's run of `@fuzz` in `m`.
+interp_run(m: &Module, random: bool, seed: u64, steps: u64) -> Outcome = run_func(m, "fuzz", buf(), Options("fuzz", random, seed, steps, 10000, 16777216))
+
+// What standard output and status `got` of a native run say, as an outcome line.
+native_line(text: string, ok: bool, sig: int) -> string
+    if !ok then return if sig == 5 then "trap" else s"signal ${sig}"
+
+    val t = text.trim()
+
+    if t.len != 16 then return s"printed '${t}'"
+
+    var x: u64 = 0
+
+    for c in t.bytes
+        val d = if c >= u8('a') then u64(c - u8('a') + 10) else u64(c - u8('0'))
+
+        x = x * 16 + d
+
+    "ret " + hex64(x)
+
+// Module `m`, at final MIR, encoded, linked with libSystem by EMIT's linker and run.
+private native_run(n: Native, fm_text: Result[Buf[u8], string]) -> string
+    val bytes = fm_text match
+        Ok(b) -> b
+        Err(e) -> return "refused: " + e
+    val f = read_emit(bytes.view()) match
+        Ok(f) -> f
+        Err(e) -> return "the object does not read back: " + e.text()
+    var inputs: Buf[Input] = buf()
+
+    inputs.push(Input("t.o", f))
+
+    val img = link(inputs, n.dylib, LinkOptions()) match
+        Ok(i) -> i
+        Err(es) -> return "link: " + es.join("; ")
+    val exe = write_exe(img, ExeOptions("t", n.dylib, n.sdk.version)) match
+        Ok(b) -> b
+        Err(e) -> return "link: " + e
+    val path = n.dir + "/t"
+
+    write_bytes_atomic(path, exe.view(), 0o755) match
+        Ok(_) -> ()
+        Err(e) -> return s"cannot write ${path}: ${e}"
+
+    capture(path, [], timeout = 20000) match
+        Ok(out) -> out.status match
+            Exited(0) -> native_line(out.text, true, 0)
+            Exited(c) -> s"exit ${c}"
+            Signalled(s) -> native_line("", false, s)
+            TimedOut -> "timed out"
+        Err(e) -> s"cannot run: ${e}"
+end native_run
+
+// The name of IR stage `s` in a run's place: `promoted IR`.
+private ir_stage(s: Stage) -> string = s match
+    StInput -> "input IR"
+    StPromoted -> "promoted IR"
+    StRotated -> "rotated IR"
+    StRewritten -> "rewritten IR"
+    StLegalised -> "legalised IR"
+    StFlattened -> "flattened IR"
+    _ -> ""
+
+// Program `text` run at level `l` everywhere `o` says, each run added to `runs`.
+private run_level(text: string, l: OptLevel, o: Oracle, runs: Buf[Seen])
+    val lv = opt_level_name(l)
+    val m = parse_module(text, 64) match
+        Ok(m) -> m
+        Err(d) ->
+            runs.push(Seen(s"${lv} parse", "error: " + d.message))
+            return
+    val hook: &Fn(Stage, MirModule, Buf[Buf[PReg]]) = (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) ->
+        val name = ir_stage(s)
+
+        if name != "" && !(s == StInput && l != O0)
+            runs.push(Seen(s"${lv} ${name}", outcome_line(interp_run(mm.m, false, 0, o.max_steps))))
+
+            for k in 0..<o.seeds
+                runs.push(Seen(s"${lv} ${name}, freeze seed ${k + 1}", outcome_line(interp_run(mm.m, true, u64(k + 1), o.max_steps))))
+
+    val mm = compile_with(m, Checks(true, Some(hook), l)) match
+        Ok(mm) -> mm
+        Err(e) ->
+            runs.push(Seen(s"${lv} compile", "refused: " + e))
+            return
+
+    if o.mir then runs.push(Seen(s"${lv} selected MIR", mend_line(run_mir(mm, "fuzz", []))))
+
+    val am = allocate_module(mm) match
+        Ok(a) -> a
+        Err(e) ->
+            runs.push(Seen(s"${lv} allocation", "refused: " + e))
+            return
+
+    if o.mir then runs.push(Seen(s"${lv} allocated MIR", mend_line(run_alloc(am, "fuzz", []))))
+
+    val fm = finalize_module(am) match
+        Ok(f) -> f
+        Err(e) ->
+            runs.push(Seen(s"${lv} frame", "refused: " + e))
+            return
+
+    if o.mir then runs.push(Seen(s"${lv} final MIR", mend_line(run_final(fm, "fuzz", []))))
+
+    o.native match
+        Some(n) ->
+            val obj = encode_module(fm) match
+                Ok(t) -> assemble(m, text_code_with(t, emit_reloc), emit_pointer()) match
+                    Ok(ob) -> write_emit(ob, a64_target())
+                    Err(e) -> Err(e)
+                Err(e) -> Err(e)
+
+            runs.push(Seen(s"${lv} native", native_run(n, obj)))
+        None -> ()
+end run_level
+
+// Program `text` compiled at level `l` and printed as the MIR selection gives allocation, or why not:
+// what a reduced program is read through.
+selected_mir(text: string, l: OptLevel) -> string
+    val m = parse_module(text, 64) match
+        Ok(m) -> m
+        Err(d) -> return "error: " + d.message
+
+    compile_with(m, Checks(true, None, l)) match
+        Ok(mm) -> print_mir(mm)
+        Err(e) -> "refused: " + e
+
+// Whether `got`, seen by run `stage`, agrees with reference outcome `want`: the same line, or for a
+// native run a trap where the reference trapped of any kind.
+agrees(stage: string, want: string, got: string) -> bool
+    if got == want then return true
+
+    stage.ends_with("native") && got == "trap" && want.starts_with("trap (")
+
+// Program `text` judged by `o`.
+judge(text: string, o: Oracle) -> Judgment
+    val m = parse_module(text, 64) match
+        Ok(m) -> m
+        Err(d) -> return Judgment(VInvalid, "", buf(), "the program does not parse: " + d.message)
+    val v = verify_text(m)
+
+    if v != "" then return Judgment(VInvalid, "", buf(), "the program does not verify: " + v)
+
+    val r = interp_run(m, false, 0, o.max_steps)
+    val want = outcome_line(r)
+
+    r.end match
+        EInconclusive(_) -> return Judgment(VInconclusive, want, buf(), want)
+        EReturned(_) -> ()
+        ETrapped(_, _) -> ()
+        _ -> return Judgment(VInvalid, want, buf(), "the reference run is not an outcome: " + want)
+
+    if want == "ret poison" then return Judgment(VInvalid, want, buf(), "the reference run returned poison")
+
+    if r.choices > 0 then return Judgment(VChoice, want, buf(), s"the reference run made ${r.choices} choices")
+
+    var runs: Buf[Seen] = buf()
+
+    for l in o.levels
+        run_level(text, l, o, runs)
+
+    for k in 0..<runs.len()
+        val s = runs[k]
+        val got = o.plant match
+            Some(p) -> p(s.stage, s.got)
+            None -> s.got
+
+        runs[k] = Seen(s.stage, got)
+
+        if got == "inconclusive" then continue
+
+        if !agrees(s.stage, want, got)
+            val v = if got.starts_with("refused: ") then VRefused else VDisagree
+
+            return Judgment(v, want, runs, s"${s.stage}: ${got}")
+
+    Judgment(VAgree, want, runs, "")
+end judge

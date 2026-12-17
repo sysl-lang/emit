@@ -1,0 +1,419 @@
+module sh.sysl.emit.fuzz
+
+import sysl.buf.{Buf, buf}
+import sysl.fmt
+import sysl.text.{str_builder}
+
+// A generated program as the generator builds it and the reducer shrinks it (D1011): functions of
+// regions of blocks of operations, each operation a *form* — its text with holes for its operands,
+// types and targets — so that every reduction (an operand made a constant, a type narrowed, a branch
+// made a jump) is one edit of the model, whatever the operation. The printer writes the IR's text;
+// the IR's own parser and verifier are what judge it.
+
+// The type of a generated value.
+enum Ty derives Eq
+    TInt(bits: u32)
+    TPtr
+    TF32
+    TF64
+
+ty_text(t: Ty) -> string = t match
+    TInt(n) -> s"i${n}"
+    TPtr -> "ptr"
+    TF32 -> "f32"
+    TF64 -> "f64"
+
+// The width of integer type `t`, or 0.
+int_bits(t: Ty) -> u32 = t match
+    TInt(n) -> n
+    _ -> 0
+
+// A value: its number in its function and its type.
+struct Val
+    id: u32
+    ty: Ty
+
+// An operand.
+enum Arg
+    // A value of the function.
+    AVal(v: Val)
+    // A constant: an integer's low bits, or a float's bits.
+    AConst(ty: Ty, bits: u128)
+    // The address of a global or a function, `@name`.
+    ASym(name: string)
+
+// The mask of `n` low bits, `n` up to 128.
+low_mask(n: u32) -> u128 = if n >= 128 then ~u128(0) else (u128(1) << u128(n)) - 1
+
+// `x` as an integer constant of `n` bits.
+int_const(n: u32, x: u128) -> Arg = AConst(TInt(n), x & low_mask(n))
+
+// The type of operand `a`; a symbol is a pointer.
+arg_ty(a: Arg) -> Ty = a match
+    AVal(v) -> v.ty
+    AConst(t, _) -> t
+    ASym(_) -> TPtr
+
+// `n` hexadecimal digits of `x`.
+private hex_digits(x: u128, n: u32) -> string
+    var b = str_builder()
+    var k = n
+
+    while k > 0
+        k -= 1
+        b.push(fmt.hex(u64((x >> u128(4 * k)) & 15)))
+
+    b.finish()
+
+arg_text(a: Arg) -> string = a match
+    AVal(v) -> s"%v${v.id}"
+    AConst(t, x) -> t match
+        TInt(n) -> s"i${n} ${x}"
+        TF32 -> "f32 0x" + hex_digits(x, 8)
+        TF64 -> "f64 0x" + hex_digits(x, 16)
+        TPtr -> "ptr null"
+    ASym(name) -> "@" + name
+
+// What an operation is: a plain operation, written by its form, or a structured one.
+enum Kind
+    KOp
+    KIf
+    KLoop
+    KBlock
+
+// A jump's target: a block of the same region, and the arguments it is passed.
+struct Target
+    block: u32
+    args: Buf[Arg]
+
+// An operation. A plain one is its `form`, where `{k}` is operand `k`, `{*}` every operand from the
+// first after those a `{k}` names, `{Tk}` type `k`, `{Bk}` target `k` (`^b3(%v1)`) and `{Sk}` a
+// signature of the types, the first `k` its parameters and the rest its results. An `if` has
+// operand 0 as its condition and one or two arm regions; a `loop` has its parameters' initial values
+// as operands and one body; a `block` has one body. `label` names a `loop` or a `block`.
+struct Inst
+    kind: Kind
+    results: Buf[Val]
+    form: string
+    types: Buf[Ty]
+    args: Buf[Arg]
+    targets: Buf[Target]
+    regions: Buf[Region]
+    label: string
+
+    // A copy sharing nothing with this one.
+    clone(self) -> Inst
+        var ts: Buf[Target] = buf()
+
+        for t in self.targets
+            ts.push(Target(t.block, t.args.copy()))
+
+        var rs: Buf[Region] = buf()
+
+        for r in self.regions
+            rs.push(r.clone())
+
+        Inst(self.kind, self.results.copy(), self.form, self.types.copy(), self.args.copy(), ts, rs, self.label)
+end Inst
+
+// A plain operation of form `form`.
+op(results: Buf[Val], form: string, types: Buf[Ty], args: Buf[Arg]) -> Inst = Inst(KOp, results, form, types, args, buf(), buf(), "")
+
+// A block: its number (the entry block of a region is never jumped to and is printed with no label),
+// its parameters and its operations, the last one its terminator.
+struct Block
+    id: u32
+    params: Buf[Val]
+    insts: Buf[Inst]
+
+    clone(self) -> Block
+        var is: Buf[Inst] = buf()
+
+        for i in self.insts
+            is.push(i.clone())
+
+        Block(self.id, self.params.copy(), is)
+
+// A region: its entry block's parameters (a loop's) and its blocks, the entry first.
+struct Region
+    params: Buf[Val]
+    blocks: Buf[Block]
+
+    clone(self) -> Region
+        var bs: Buf[Block] = buf()
+
+        for b in self.blocks
+            bs.push(b.clone())
+
+        Region(self.params.copy(), bs)
+
+// A stack slot of a function.
+struct Slot
+    name: string
+    size: u32
+    align: u32
+
+// A function: its name, parameters, result types, slots and body.
+struct Func
+    name: string
+    params: Buf[Val]
+    results: Buf[Ty]
+    slots: Buf[Slot]
+    body: Region
+
+    clone(self) -> Func = Func(self.name, self.params.copy(), self.results.copy(), self.slots.copy(), self.body.clone())
+
+// A global: a scalar of type `ty` holding `init`, or, when `ty` is `None`, `size` bytes whose 64-bit
+// words are `words`, least significant byte first.
+struct Global
+    name: string
+    ty: Option[Ty]
+    init: u128
+    size: u32
+    align: u32
+    words: Buf[u64]
+
+    clone(self) -> Global = Global(self.name, self.ty, self.init, self.size, self.align, self.words.copy())
+
+// A program: its globals and its functions, `@fuzz` first; the entry the oracle runs is `@fuzz() ->
+// i64`. `wrapped` adds the `@main` that prints `@fuzz`'s result for a native run.
+struct Prog
+    globals: Buf[Global]
+    funcs: Buf[Func]
+
+    clone(self) -> Prog
+        var gs: Buf[Global] = buf()
+
+        for g in self.globals
+            gs.push(g.clone())
+
+        var fs: Buf[Func] = buf()
+
+        for f in self.funcs
+            fs.push(f.clone())
+
+        Prog(gs, fs)
+end Prog
+
+// -- printing ------------------------------------------------------------------------------------
+
+// ` -> i32`, ` -> (i32, i8)`, or nothing.
+results_text(ts: []const Ty) -> string
+    if ts.len == 0 then return ""
+
+    if ts.len == 1 then return " -> " + ty_text(ts[0])
+
+    var parts: Buf[string] = buf()
+
+    for t in ts
+        parts.push(ty_text(t))
+
+    " -> (" + parts.join(", ") + ")"
+
+private args_text(xs: []const Arg) -> string
+    var parts: Buf[string] = buf()
+
+    for a in xs
+        parts.push(arg_text(a))
+
+    parts.join(", ")
+
+target_text(t: Target) -> string = if t.args.len() == 0 then s"^b${t.block}" else s"^b${t.block}(${args_text(t.args.view())})"
+
+private is_digit(c: u8) -> bool = c >= u8('0') && c <= u8('9')
+
+// The text of plain operation `i` after its results: its form with every hole filled.
+form_text(i: Inst) -> string
+    val f = i.form.bytes
+    var b = str_builder()
+    var k: usize = 0
+    var named: usize = 0
+
+    while k < f.len
+        if f[k] != u8('{')
+            b.push_char(char(f[k]))
+            k += 1
+            continue
+
+        var j = k + 1
+
+        while f[j] != u8('}')
+            j += 1
+
+        val what = f[k + 1]
+        var n: usize = 0
+
+        for d in (if is_digit(what) then k + 1 else k + 2)..<j
+            n = n * 10 + usize(f[d] - u8('0'))
+
+        if what == u8('*')
+            b.push(args_text(i.args.view()[named..<i.args.len()]))
+        else if what == u8('T')
+            b.push(ty_text(i.types[n]))
+        else if what == u8('B')
+            b.push(target_text(i.targets[n]))
+        else if what == u8('S')
+            var ps: Buf[string] = buf()
+
+            for t in i.types.view()[0..<n]
+                ps.push(ty_text(t))
+
+            b.push("(" + ps.join(", ") + ")" + results_text(i.types.view()[n..<i.types.len()]))
+        else
+            b.push(arg_text(i.args[n]))
+
+            if n + 1 > named then named = n + 1
+
+        k = j + 1
+
+    b.finish()
+end form_text
+
+private indent(depth: u32) -> string
+    var b = str_builder()
+
+    for _ in 0..<depth
+        b.push("    ")
+
+    b.finish()
+
+private results_lhs(rs: []const Val) -> string
+    if rs.len == 0 then return ""
+
+    var parts: Buf[string] = buf()
+
+    for r in rs
+        parts.push(s"%v${r.id}")
+
+    parts.join(", ") + " = "
+
+private result_types(rs: []const Val) -> Buf[Ty]
+    var ts: Buf[Ty] = buf()
+
+    for r in rs
+        ts.push(r.ty)
+
+    ts
+
+private params_text(ps: []const Val) -> string
+    var parts: Buf[string] = buf()
+
+    for p in ps
+        parts.push(s"%v${p.id}: ${ty_text(p.ty)}")
+
+    parts.join(", ")
+
+private print_inst(out: Buf[string], i: Inst, depth: u32)
+    val lhs = indent(depth) + results_lhs(i.results.view())
+    val rt = results_text(result_types(i.results.view()).view())
+    val label = if i.label == "" then "" else s" '${i.label}"
+
+    i.kind match
+        KOp -> out.push(lhs + form_text(i))
+        KIf ->
+            out.push(s"${lhs}if ${arg_text(i.args[0])}${rt} {")
+            print_region(out, i.regions[0], depth + 1)
+
+            if i.regions.len() > 1
+                out.push(indent(depth) + "} else {")
+                print_region(out, i.regions[1], depth + 1)
+
+            out.push(indent(depth) + "}")
+        KLoop ->
+            val ps = i.regions[0].params
+            var inits: Buf[string] = buf()
+
+            for k in 0..<ps.len()
+                inits.push(s"%v${ps[k].id} = ${arg_text(i.args[k])}")
+
+            val head = if ps.len() == 0 then "" else " (" + inits.join(", ") + ")"
+
+            out.push(s"${lhs}loop${label}${head}${rt} {")
+            print_region(out, i.regions[0], depth + 1)
+            out.push(indent(depth) + "}")
+        KBlock ->
+            out.push(s"${lhs}block${label}${rt} {")
+            print_region(out, i.regions[0], depth + 1)
+            out.push(indent(depth) + "}")
+end print_inst
+
+private print_region(out: Buf[string], r: Region, depth: u32)
+    for k in 0..<r.blocks.len()
+        val b = r.blocks[k]
+
+        if k > 0
+            val ps = if b.params.len() == 0 then "" else "(" + params_text(b.params.view()) + ")"
+
+            out.push(s"${indent(depth - 1)}^b${b.id}${ps}:")
+
+        for i in b.insts
+            print_inst(out, i, depth)
+
+// `func @name(…) -> … { … }`, one line per element.
+private print_func(out: Buf[string], f: Func)
+    out.push(s"func @${f.name}(${params_text(f.params.view())})${results_text(f.results.view())} {")
+
+    for s in f.slots
+        out.push(s"    slot $$${s.name} : ${s.size} align ${s.align}")
+
+    print_region(out, f.body, 1)
+    out.push("}")
+
+// The text of `@main`, which prints `@fuzz`'s result as sixteen hexadecimal digits and a newline and
+// returns 0: what a native run of a program shows.
+val MAIN_TEXT: string = raw"""
+    decl @putchar(i32) -> i32
+    func @main() -> i32 export {
+        %h = call @fuzz()
+        loop (%k = i64 60) {
+            %d = shr.u.mod %h, %k
+            %n = and %d, i64 15
+            %t = trunc.wrap i32, %n
+            %big = cmp.uge %t, i32 10
+            %c = select %big, i32 87, i32 48
+            %ch = add.wrap %t, %c
+            %r = call @putchar(%ch)
+            %last = cmp.eq %k, i64 0
+            if %last {
+                break
+            }
+            %k2 = sub.wrap %k, i64 4
+            continue %k2
+        }
+        %nl = call @putchar(i32 10)
+        ret i32 0
+    }
+    """
+
+// Program `p` as IR text, with `@main` when `wrapped`.
+print_prog(p: Prog, wrapped: bool) -> string
+    var out: Buf[string] = buf()
+    var sizes: Buf[u32] = buf()
+
+    out.push("emit 1")
+
+    for g in p.globals
+        if g.ty.is_none() && !sizes.contains(g.size)
+            sizes.push(g.size)
+            out.push(s"layout %a${g.size} = array ${g.size} x i8 size ${g.size} align 1")
+
+    for g in p.globals
+        g.ty match
+            Some(t) -> out.push(s"global @${g.name} : ${ty_text(t)} = ${arg_text(AConst(t, g.init))}, align ${g.align}")
+            None ->
+                var pieces: Buf[string] = buf()
+
+                for k in 0..<g.words.len()
+                    pieces.push(s"${8 * k}: i64 ${g.words[k]}")
+
+                out.push(s"global @${g.name} : %a${g.size} = { ${pieces.join(", ")} }, align ${g.align}")
+
+    for f in p.funcs
+        print_func(out, f)
+
+    var text = out.join("\n") + "\n"
+
+    if wrapped then text = text + MAIN_TEXT + "\n"
+
+    text
+end print_prog
