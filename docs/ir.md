@@ -997,7 +997,8 @@ is fused again from its places in the new scope.
 locations of every operation that became one of its nodes — a hash-cons hit, a union, a redundant load
 or pinned operation found again — and the operation elaboration writes for the class carries it. A
 class nothing writes (folded to a constant, rewritten to an operand) is declared deleted; a skeleton
-operation that reads a class only through a leaf carries the leaf's places with its own.
+operation that reads a class only through a leaf carries the leaf's places with its own. A machine
+node holds the places of every node its form's pattern matched.
 
 **Decided (Claude, 2026-12-17, D1478):** legalisation gives each operation of an expansion the location
 of the operation it expands; it declares deleted an unreached block and an operation it rewrites to no
@@ -1006,9 +1007,9 @@ end; rotation's guard `yield` and latch `break` leave in the stead of the top te
 its place with their own.
 
 **Decided (Claude, 2026-12-17, D1479):** selection gives each MIR instruction its IR operation's
-location, fused with the location of every operation the instruction covers (a folded address, a
-derived pattern's interior operations). A trap block is shared by the checks at one source position —
-the file, line and column of the first place of the check's own location — and its `brk` holds every
+location, fused with the location of every operation the instruction folds (an address, an offset,
+a shift amount). A trap block is shared by the checks at one source position — the file, line and
+column of the first place of the check's own location — and its `brk` holds every
 sharing check's location fused. An IR operation selected as no instruction, and a block the walk never
 reaches, are declared deleted.
 

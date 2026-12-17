@@ -12051,12 +12051,14 @@ MIR function for a declaration, so its check pairs each defined function with it
 and a plain compile pays nothing (the A64 bytes and compile time of a plain `cmit` are unchanged).
 
 ## D1476. An e-graph class's location fuses every operation that became one of its nodes
-*2026-12-17 · `ir.md` § Source locations · `opt/…/graph.sysl` (`merge_loc`, `written_locs`, `skeleton_loc`, `drop_unwritten`), `opt/…/select.sysl` (`mach_emit`) · Decided (Claude, 2026-12-17, D1476)*
+*2026-12-17 · `ir.md` § Source locations · `opt/…/graph.sysl` (`merge_loc`, `written_locs`, `skeleton_loc`, `drop_unwritten`), `opt/…/select.sysl` (`mach_loc`, `mach_emit`) · Decided (Claude, 2026-12-17, D1476)*
 
 **Decision:** a hash-cons hit, a redundant pinned operation or load, an unfrozen value fuse the new
 operation's location into the node's; at elaboration each class's location (its nodes' and its unions'
 fused) goes to the operation written for its extracted node. A class whose value nothing writes is
-declared deleted; a skeleton operation reading a leaf carries the leaf's places.
+declared deleted; a skeleton operation reading a leaf carries the leaf's places. A machine node (a
+derived rule's form) holds the fused location of every node its pattern matched, so a `madd` holds the
+`add`'s place and the `mul`'s.
 **Alternatives:** the first location wins (before); the extracted node's own location only.
 **Why:** the extracted node is often not the one the source wrote (a `mul` chosen as `shl`); the
 class is what the source wrote, so its places are the honest ones.
@@ -12083,11 +12085,12 @@ phase's fold declares folded operations and unreached blocks.
 move the pass knows it makes.
 
 ## D1479. Selection fuses what an instruction covers; trap blocks are shared by source position
-*2026-12-17 · `mir.md` § Selection, `ir.md` § Source locations · `a64/…/select.sysl` (`fold`, `cover`, `trap_block`, `trap_place`, `select_or_drop`), `a64/…/calls.sysl` · Decided (Claude, 2026-12-17, D1479)*
+*2026-12-17 · `mir.md` § Selection, `ir.md` § Source locations · `a64/…/select.sysl` (`fold`, `trap_block`, `trap_place`, `select_or_drop`), `a64/…/calls.sysl` · Decided (Claude, 2026-12-17, D1479)*
 
-**Decision:** an instruction holds its IR operation's location fused with each folded or covered
-operation's. A trap block is keyed by the file, line and column of the first place of the check's own
-IR location (no scope), as the single location was before, and its `brk` holds every sharing check's
+**Decision:** an instruction holds its IR operation's location fused with each folded operation's (an
+address, an offset, a shift amount, a narrowing `trunc`); a derived form's interior operations arrive
+already fused into its operations' locations by the back session (D1476). A trap block is keyed by
+the file, line and column of the first place of the check's own IR location (no scope), as the single location was before, and its `brk` holds every sharing check's
 location fused. An operation selected as no instruction and a block never reached are declared
 deleted. A memory operand folded by allocation into its family's memory form (D1450's `foldOp`) keeps
 the instruction's location.

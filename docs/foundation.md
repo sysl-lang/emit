@@ -250,9 +250,18 @@ strengthens the foundation, not by run-time speed.
    supersede D253. It closes C9, and it is the prerequisite of item 11.
 7. **Done (2026-12-17, D1170–D1172).** **Move the pipeline into `backend/` (D973).** Make the stage sequence and checker wiring generic
    over `T: Target`, and move `aarch64_table()` into `a64/`. Mechanical. It closes C8 and C14.
-8. **Fused locations, and a survival check (user decision, D22).** Hash-consing and elaboration fuse
+8. **Done (Claude, 2026-12-17, D1470–D1480).** **Fused locations, and a survival check (user decision, D22).** Hash-consing and elaboration fuse
    the locations of what they merge. A test asserts that every source location before a pass
-   appears after it, alone or fused. It closes C13 and C20.
+   appears after it, alone or fused. It closes C13 and C20. **Built:** a fused location is an arena
+   entry over a sorted, deduplicated, flat set of places (`#{12:7, "u.h":3:1 in 2}`), parsed,
+   printed, verified, and carried into MIR with the scopes. Hash-consing, unions, redundant loads and
+   pinned operations, machine nodes, inlining, rotation and selection's folds fuse; promotion, the
+   module fold, legalisation and selection declare what they delete. The survival check runs on
+   validation's switch after every optimiser rewrite and after legalisation, flattening, selection,
+   allocation and the frame pass. Seeds 0–19,999 at `-O0` and `-O1`, native: 18,761 agree, 408
+   proved, 701 and 130 undecided (sampled, budget), 0 refuted, 0 places lost — the same counts as
+   before. The A64 objects of the bench and `cmit/tests/c` at `-O0`–`-O2` are byte-identical;
+   `cmit` over them takes 3.56 s against 3.52 s plain and 13.40 s against 13.13 s with `--validate`.
 9. **Interpreter threads and race detection (UB item 4).** Seeded scheduling at `sync` operations,
    vector clocks, and per-byte last-access records. It closes C19.
 10. **Done (Claude, 2026-12-17, D1430–D1439).** **Choice enumeration in the interpreter.** Enumerate every `freeze` of `i1`–`i8`, every
