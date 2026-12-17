@@ -1,0 +1,148 @@
+module sh.sysl.emit.b8
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{parse_module, SlotId}
+import sh.sysl.emit.backend.{Frame, FrameFacts, SlotFact, FrameInst, PReg, classify_sig, lay_frame, frame_code, inst_vals, access_tiers, reach_of,
+    shortest_reach, tier_gain, reaches, form_index, desc_of, verify_target, TargetDesc}
+
+// Bitty8's frame from its roles (`docs/retro-targets.md` § 4, D996, D1360): `PUSH` and `POP` of the
+// registers a function keeps, no link register (a call pushes its return address) and no frame pointer,
+// `ADD SP, #nn` moving the stack pointer by its two's complement, `RET` left where it is; and its frame
+// objects reached through `[SP+o]`, one byte of offset. The prologues and epilogues are the shared pass's
+// (`backend/frame_code.sysl`), written here in `b8as`'s syntax.
+
+// Frame instances in Bitty8's syntax.
+private insts_text(xs: Buf[FrameInst[BOp]]) -> string
+    val t = b8_target()
+    var out: Buf[string] = buf()
+
+    for x in xs
+        out.push(b8_text(t.forms[usize(form_index(x.op))], inst_vals(t, x).view()))
+
+    out.join("; ")
+
+// The frame of a function with `facts`: its prologue and epilogue, or the refusal.
+private code_of(facts: FrameFacts) -> string
+    val t = b8_target()
+    val fr = lay_frame(t, facts) match
+        Ok(f) -> f
+        Err(e) -> return e
+
+    frame_code(t, fr, facts.name) match
+        Ok(c) -> insts_text(c.prologue) + " | " + insts_text(c.epilogue) + (if c.returns then " | returns" else "")
+        Err(e) -> e
+
+private slots(sizes: []const u64) -> Buf[SlotFact]
+    var out: Buf[SlotFact] = buf()
+
+    for k in 0..<sizes.len
+        out.push(SlotFact(s"s${k}", sizes[k], 1))
+
+    out
+
+private regs(rs: []const PReg) -> Buf[PReg]
+    var out: Buf[PReg] = buf()
+
+    out.extend(rs)
+    out
+
+private facts(sizes: []const u64, out: u32, call: bool, saved: []const PReg, dynamic: bool = false) -> FrameFacts =
+    FrameFacts("f", slots(sizes), out, call, dynamic, regs(saved))
+
+@test
+b8_frame_the_description_is_sound()
+    assert_eq(verify_target(b8_target()).len(), 0)
+
+@test
+b8_frame_a_leaf_with_nothing_has_no_frame()
+    assert_eq(code_of(facts([], 0, false, [])), " | ")
+
+@test
+b8_frame_locals_move_the_stack_pointer_by_their_twos_complement()
+    // Bitty8 has no red zone: a leaf's 8 bytes of slots are a frame. Down by 8 is `ADD SP, #0xFFF8`.
+    assert_eq(code_of(facts([8], 0, false, [])), "ADD SP, #0xFFF8 | ADD SP, #0x0008")
+    assert_eq(code_of(facts([1, 2], 0, false, [])), "ADD SP, #0xFFFD | ADD SP, #0x0003")
+
+@test
+b8_frame_a_caller_saves_nothing_for_its_return_address()
+    // A call pushes its return address, so a caller with no slots and no kept register makes no frame code.
+    assert_eq(code_of(facts([], 0, true, [])), " | ")
+
+@test
+b8_frame_a_kept_register_is_pushed_and_popped()
+    // Y is the register a call keeps: pushed before the locals, popped after.
+    assert_eq(code_of(facts([16], 0, true, [REG_Y])), "PUSH Y; ADD SP, #0xFFF0 | ADD SP, #0x0010; POP Y")
+    assert_eq(code_of(facts([], 0, false, [REG_X, REG_Y])), "PUSH Y; PUSH X | POP X; POP Y")
+
+@test
+b8_frame_a_large_frame_lies_past_the_one_byte_offset()
+    // 300 bytes: one move, as `ADD SP` takes any word; a slot past 255 is reached through X (D1359).
+    assert_eq(code_of(facts([300], 0, false, [])), "ADD SP, #0xFED4 | ADD SP, #0x012C")
+
+    val t = b8_target()
+    val ld = t.roles.frame_access[1]
+
+    assert_eq(reach_of(t, ld), 255)
+    assert_eq(shortest_reach(t), 255)
+    assert(reaches(t, ld, 255) && !reaches(t, ld, 256))
+    // One tier: no gain in ordering.
+    assert_eq(access_tiers(t, ld).len(), 1)
+    assert_eq(tier_gain(t, ld), 0)
+
+@test
+b8_frame_a_function_that_moves_the_stack_pointer_is_refused()
+    // No frame pointer to address the frame from.
+    assert_eq(code_of(facts([4], 0, false, [], true)), "@f: it moves the stack pointer at run time, which needs a frame pointer, and the target keeps no frame record")
+
+@test
+b8_frame_outgoing_stack_arguments_lie_below_the_slots()
+    // `@g(ptr, i32, f32, i16)` passes 12 bytes on the stack under the C convention: the area at SP, and the
+    // caller's slot above it.
+    val m = parse_module("emit 1\ndecl @x()\ndecl @g(ptr, i32, f32, i16)\n", 16).unwrap()
+    val b = classify_sig(b8_target(), "c", m, m.funcs[1].sig, m.sig_at(m.funcs[0].sig).params.view()).unwrap()
+
+    assert_eq(b.stack, 12)
+
+    val f = facts([2], b.stack, true, [])
+    val fr = lay_frame(b8_target(), f).unwrap()
+
+    assert_eq(fr.out, 12)
+    assert_eq(fr.slot_at[0], 12)
+    assert_eq(code_of(f), "ADD SP, #0xFFF2 | ADD SP, #0x000E")
+
+@test
+b8_frame_the_twins_resolve_to_the_stack_forms()
+    // Each twin's final form and the form through X.
+    val t = b8_target()
+    var out: Buf[string] = buf()
+
+    for r in t.roles.frame_access
+        out.push(s"${desc_of(t, r.form).syntax} -> ${desc_of(t, r.final).syntax} / ${desc_of(t, r.via.unwrap()).syntax}")
+
+    assert_eq(out.join("\n"),
+        "ST [{s}+{o}], {r} -> ST [SP+{o}], {r} / ST [{x}{o:sign}], {r}\n" +
+        "LD {r}, [{s}+{o}] -> LD {r}, [SP+{o}] / LD {r}, [{x}{o:sign}]\n" +
+        "ST [{s}+{o}], {p} -> ST [SP+{o}], {p} / ST [{x}{o:sign}], {p}\n" +
+        "LD {p}, [{s}+{o}] -> LD {p}, [SP+{o}] / LD {p}, [{x}{o:sign}]")
+    assert_eq(desc_of(t, t.roles.frame_addr.unwrap().final).syntax, "LEA {x}, [SP+{o}]")
+
+@test
+b8_frame_every_class_spills_and_reloads_through_a_twin()
+    // A byte class by `ST [$s+0], r`, a word class by `ST [$s+0], p`.
+    val t = b8_target()
+    var out: Buf[string] = buf()
+
+    for r in t.roles.spills
+        out.push(s"${class_name_of(t, r.class.unwrap())} ${desc_of(t, r.form).syntax}")
+
+    assert_eq(out.join("\n"),
+        "r8 ST [{s}+{o}], {r}\na ST [{s}+{o}], {r}\nb ST [{s}+{o}], {r}\n" +
+        "acc16 ST [{s}+{o}], {p}\nx ST [{s}+{o}], {p}\ny ST [{s}+{o}], {p}\nptr ST [{s}+{o}], {p}\nr16 ST [{s}+{o}], {p}")
+    assert_eq(t.roles.reloads.len(), 8)
+
+private class_name_of(t: TargetDesc[BOp, B8Cls], c: B8Cls) -> string
+    for d in t.classes
+        if d.class == c then return d.name
+
+    "?"
