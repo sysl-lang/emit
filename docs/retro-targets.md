@@ -488,6 +488,14 @@ to `b8ld` and `k48ld` (`toolchain.md` § Flat images).
 | 6, running | the project's emulator (`b8emu`, `k48emu`) as the machine's definition, hosted, with its system calls; and EMIT's simulator derived from the description, which must agree with it |
 | 7, conformance | the shared suite through the IR interpreter, the derived simulator and the emulator: the same output and exit status on all three |
 
+**Built (2026-12-17, D1490–D1501):** rung 2 now covers functions as well as forms. Hand-built final
+MIR (straight-line code, a loop, branches at their reach on both sides and one past it, calls and
+references to globals) is assembled by the shared function assembler (`backend/asm.sysl`), written as
+`.b8o`/`.k48o`, and linked by `emit-ld`. The images match what `b8as` + `b8ld` and `k48as` + `k48ld` make
+of the same function byte for byte. `tools/b8-asm-oracle` and `tools/k48-asm-oracle` recorded those
+images, so the suite does not run either project. Rung 6 needs nothing further from the assembler. What
+`b8run/` and `k48run/` will run is this output: R9 and R11 take it as built.
+
 The emulators enter EMIT as dependencies of a **runner member per target** (`b8run/`, `k48run/`), so
 that no other member depends on a repository outside the org. The derived simulator needs each
 platform's system calls, which are a small per-platform table (Bitty8's `TRAP` services, the 48K's
