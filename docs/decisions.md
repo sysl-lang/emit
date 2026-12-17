@@ -8334,7 +8334,7 @@ A promise with no UB item and no check is exactly the kind of assumption LLVM ha
 should not hold one, even as a plan.
 
 ## D971. Every rewrite that is not a rule of the table leaves a judgment that is re-checked and sampled
-*2026-12-16 · `foundation.md` § 3 (C5, C6); `optimizer.md` § Correctness · Decided (Claude, 2026-12-16, D971) · built by D1150–D1156*
+*2026-12-16 · `foundation.md` § 3 (C5, C6); `optimizer.md` § Correctness · Decided (Claude, 2026-12-16, D971) · built by D1150–D1157*
 
 **Question:** rules are proved (D261), and memory judgments are recorded and sampled (D466). But the
 loop phase's unions (`RULE_REC`, `RULE_EXIT`), the unions with the one number the facts allow
@@ -9954,3 +9954,21 @@ the side settled; an exit union is compared on the arrivals the sample's trip co
 scope by design, and every sample outside it would be a false refutation.
 **Why:** the sample is the test of the premise as much as of the rewrite: a rewrite right where its
 premise holds and a premise that holds where it is used are the two halves of being right.
+
+## D1157. The audit's arithmetic on a judgment is modulo the value's width
+*2026-12-17 · `optimizer.md` § Correctness · from D971's checked campaign · Decided (Claude, 2026-12-17, D1157)*
+
+**Question:** the checked `-O1` campaign (seeds 0–19,999) refused three programs, none a miscompile.
+Seeds 4556 and 16183 shared an `i7` and an `i5` parameter as another plus a constant the loop phase
+works out as a 64-bit difference (-65 for an `i7` 63), and the audit compared the two as 64-bit
+numbers. Seed 2692 left a loop after no trips, so the test moved to a pointer compares it with its own
+start, `@g0`, a constant the audit could not turn into a number. Which side moves?
+**Decision:** the audit does. A share's constant and a start difference are compared modulo 2 to the
+width of the value, as the operation computes them; an exit with no distance (no trips, or a step that
+wraps to 0) only needs the test's far side to be the start itself, whatever it is. A recurrence whose
+loop is not in the function is refused by its message rather than by an index out of range.
+**Alternatives:** *Make the loop phase record `k` reduced to the width*: the phase's `k` is also used
+for costs and offsets, where a 64-bit number is what is meant; the audit is the one reading it as an
+operand.
+**Why:** a judgment states what an operation computes, and the operations are modular. A check that
+is stricter than the semantics refuses correct programs, and a refusal in a checked compile stops it.
