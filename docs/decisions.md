@@ -3234,6 +3234,9 @@ FastISel: a second rule set per target, undoing a row of D6. *The graph at `-O0`
 cost for no rewrites.
 **Why:** it is the measured cause 3, and it is where "optimise" and "select" stop disagreeing on cost.
 **Revisit when:** D275's extraction sign appears.
+**Note (2026-12-17, D1290):** built at level 0 with the hand selector kept as each operation's fallback
+priced at its own cost, not at infinity, and with picks carried to selection instead of MIR emitted by
+elaboration; see D1290–D1295.
 
 ## D259. Extraction is greedy over the DAG, frequency-weighted, with the target's cost
 *2026-12-11 · `optimizer.md` § Extraction and elaboration · Decided (Claude, 2026-12-11, D259)*
@@ -3287,6 +3290,9 @@ derived rule passes D153's and D261's checks.
 *Trust the derivation* — one bug would be every target's.
 **Why:** the description already holds semantics for the encoder's and interpreter's sake (D152); a
 back-end author gets selection from what they had to write anyway.
+**Note (2026-12-17, D1296):** level 0 is built (`backend/…/derive.sysl`), and its rules pass D153's check
+in the gate (D1299). Some forms the spec listed as level 0 are not: they read the flags, compute on their
+immediates, or need a width the legal graph never holds.
 
 ## D263. Promotion is EMIT's pass; cmit keeps lowering locals to slots
 *2026-12-11 · `optimizer.md` § (a) Promotion · Decided (Claude, 2026-12-11, D263)*
@@ -10806,3 +10812,146 @@ the target does not describe ("bitty8: convention `b8rtf` is not described by th
 target's tests check its table against its description's names. It lives in `legal`, which does not
 depend on `backend`, and takes the names.
 **Alternatives:** *making `table_errors` read the description* — a dependency `legal` should not have.
+
+## D1290. Selection by extraction: the target hands the back session machine rules as data, and the hand selector is the fallback
+*2026-12-17 · `optimizer.md` § Selection is extraction · `opt/…/select.sysl`, `opt/…/legality.sysl` (`table`, `picks`), `backend/…/pipeline.sysl` (`machine_rules`)*
+
+**Question:** D258 puts selection inside the back session. How much of it, now, and through what
+interface, without the optimiser naming a target?
+**Decision:** a target answers `machine_rules()`, a `MachTable` of `MachRule`s (a pattern of IR
+integer operations over register and immediate operands, a check on each immediate, the form's cost),
+and the pipeline hands it to the back session inside the `Legality` it already passes (D1251). After
+the graph is built, each node a rule matches gets a machine node beside it, and extraction prices both
+(D1293). A picked machine node is elaborated as its pattern's IR plus a pick, which selection turns into
+the form (D1294); every node not picked as a machine node is selected by D120's hand rules, which stay
+total. At `-O0` nothing changes: there is no session.
+**Alternatives:** *Machine nodes emitted as MIR straight from the session* — the session's output
+would stop being IR, so the checker after the stage, the interpreters and the IR fuzzer's oracle
+would lose the stage; and every hand rule (calls, addresses, flags) would have to move at once.
+*Rules as target code (a matcher per target)* — the selection D262 replaces.
+**Why:** the extraction becomes the place where selection's cost and the optimiser's agree, which is
+D258's point, while the IR stays the contract every checker reads. The fallback boundary is a rule's
+existence: no rule, the hand selector.
+
+## D1291. Machine nodes sit beside nodes, not in their classes, and are added after the analyses
+*2026-12-17 · `optimizer.md` § Selection is extraction · `opt/…/select.sysl` (`select_machine`, `K_MACH`)*
+
+**Decision:** a machine node is a graph value of kind `K_MACH` pointing at the node it stands for
+(`mroot`), its rule (`mrule`) and its operands; it is linked from its node (`mhead`/`mnext`), never
+unioned into the class. The pass runs after `build_graph`, so facts, ranges, the loop phase and the
+memory walks never see one. A node gets at most eight. Only integer nodes the table holds get them,
+and a rule whose pattern names an operation the table refuses gets none.
+**Alternatives:** *a union of the machine node into the class* — every analysis and the audit's
+class walk would have to tell machine nodes apart, and a union means "equal", which a refinement
+(D1292) is not.
+**Why:** a machine node is a cost choice for one node, not a new value; keeping it out of the classes
+keeps every proof about classes as it was.
+
+## D1292. A pattern operation stands for every node it refines: `wrap` for the `poison` modes, `mod` for `poison` shifts, `trunc.wrap` for any truncation
+*2026-12-17 · `optimizer.md` § Selection is extraction · `opt/…/select.sysl` (`mach_like`)*
+
+**Decision:** a machine's `add` wraps, so its pattern says `add.wrap`, and it matches `add.wrap` and
+every `add.poison.*`; likewise `sub`, `mul` and `neg`. A `mod` shift matches a `poison` one, and a
+`trunc.wrap` every truncation. Nothing else is loosened: a `trap` or `flag` mode, a division's mode,
+an extension's sign must be equal.
+**Alternatives:** *exact operations only* — cmit's signed arithmetic is `poison.s`, so no derived rule
+would ever match C code.
+**Why:** where the node is poison any value refines it; where it is not, the two are equal. A test
+runs every pair at every input, poison among them, at widths 1 to 6 (68,880 cases) and truncations
+from every width to every narrower one up to 7.
+
+## D1293. In the back session an IR node costs the hand selector's 3 and a machine node twice its form's cost, each weighed by how often its place runs
+*2026-12-17 · `optimizer.md` § Extraction and elaboration · `opt/…/select.sysl` (`ir_own`, `mach_own`, `mach_freq`)*
+
+**Decision:** with a machine table, an IR node costs 3 and a machine node 2 × its form's cost plus 2
+for each register operand that is a constant (which the selector must make), each times
+8^(loop depth, at most 4) of the node's first place. A node needed by an earlier round is free as
+before. Without a table the costs are D259's unit ones, so the session before legalisation is
+untouched.
+**Alternatives:** *the same unit for both* — a machine node and the IR node it stands for would tie,
+and a hand rule that folds more (an address, a flag) would lose to a derived one for nothing.
+*Frequency in every session* — changes the mid-end's choices for no measured gain, outside this item.
+**Why:** 3 against 2 makes a one-instruction machine form win over the hand selector's single
+instruction (they are the same instruction where both exist), a fused form (one `madd` for a `mul`
+and an `add`) win over two, and leaves the hand selector the operations it folds into something else
+— a constant out of an immediate's range, which the hand rules may put in a `sub` or a `movk` pair.
+**Revisit when:** the hand rules are themselves machine rules and every cost is the description's.
+
+## D1294. A picked machine node is elaborated as its pattern's IR, and the pick travels to selection by value maps
+*2026-12-17 · `optimizer.md` § Selection is extraction · `opt/…/select.sysl` (`mach_emit`, `Pick`), `legal/…/flatten.sysl` (`flatten_mapped`), `backend/…/pipeline.sysl` (`carried`), `a64/…/select.sysl` (`select_picked`)*
+
+**Decision:** elaboration writes the pattern fresh over the machine node's operands (so a `madd`'s
+product is a `mul` of its own, read once) and records `Pick(root, rule, operands)`. The pass manager
+keeps the picks by function; flattening answers what each value became and the pipeline maps the
+picks across, dropping one whose values are gone. The selector emits a pick's form when it selects
+the root, the immediates read from the operand constants; the pattern's inner operations stay pending,
+read by nothing, and are never selected. A pick whose immediates the form's fields cannot hold falls
+back to the hand rules.
+**Alternatives:** *a pick as an attribute on the IR operation* — the IR would carry target data;
+*selection re-matching the patterns itself* — a second matcher that could disagree with extraction's.
+**Why:** the IR after the session is still exact IR, so the checker, the interpreters and the fuzzer
+see the stage as before; the pick is only advice that selection can always ignore.
+
+## D1295. The audit and class consistency hold each machine node to its node
+*2026-12-17 · `optimizer.md` § Judgments · `opt/…/select.sysl` (`mach_audit`, `mach_sample`, `mach_refines`)*
+
+**Decision:** the audit checks each machine node's operands are older, its node is older and of its
+type, and its rule, matched at its node again, binds exactly its operands. Class consistency runs each
+machine node's pattern on its operands' samples and holds the result to its node's sample (equal where
+the node is not poison).
+**Why:** the machine nodes are new rewrites in all but name, and D1253's nets are what make rewrites
+trustworthy; a planted operand, a planted rule and a reordered node each have a test.
+
+## D1296. Level-0 rules are derived from each form's semantics by shared code that names no target
+*2026-12-17 · `optimizer.md` § Rules derived from instruction semantics · `backend/…/derive.sysl` (`derive_rules`)*
+
+**Decision:** a form gets a rule when it writes exactly one register of a class the target holds
+integers in (`int_classes`), reads no register it writes, reads only such registers, ranged immediates
+and described predicates, has no effect, no fixed or placed operand, and its semantics has one effect,
+that write, of a value built from integer operations no wider than 64 bits, rooted at an operation
+over at most three operands, not computed on immediates alone. The value is read as IR: `sub 0, x` as
+`neg`, `xor x, -1` as `not`, an `extract` as a shift and a `trunc`, a select guarding a division with a
+constant as the division (the IR leaves those inputs undefined, and the check holds it to that). An
+immediate that, fixed at 0, simplifies the pattern (a shifted operand at amount 0) makes a second rule.
+A rule whose pattern and immediates an earlier form's has is not made twice. Every other form is
+listed with the reason.
+**Alternatives:** *hand rules for what derivation covers* — the TableGen/ISLE cost D262 removes;
+*deriving from forms over any class* — a float `fneg` is an integer `xor` of its bits, and would be
+picked for an integer `xor` in a register bank no integer lives in.
+**Why:** AArch64 gets 98 rules from 88 of its 967 forms with no line of A64 code, and a toy target
+in the tests gets its rules the same way.
+
+## D1297. An immediate is a range or a target-described predicate, and an integer operand field is writable
+*2026-12-17 · `backends.md` § The target description · `backend/…/desc.sysl` (`ImmPred`, `preds`), `backend/…/forms.sysl` (`operand_from`)*
+
+**Decision:** a derived rule tests a constant against the operand's `ImmRange` (read as signed where
+the range reaches below 0) or against a predicate the description lists in `preds` (a name, a test,
+and sample values for the check); a form naming a predicate the target does not describe is not
+derived. `with_operand` now writes an `OvInt` into an integer field that holds it, so a rule's
+instance is made by the same code the roles use.
+**Why:** A64's `arith` and `logical` immediates are predicates, and they are most of its immediates.
+
+## D1298. Each form states its cost, 1 by default; the address forms the optimiser counts as free are read from the loads' semantics
+*2026-12-17 · `backends.md` § Scheduling and cost; `optimizer.md` § (d) · `backend/…/desc.sysl` (`cost`), `backend/…/derive.sysl` (`address_costs_of`), `a64/…/pipeline.sysl`*
+
+**Decision:** `Desc.cost` (default 1) is what extraction weighs a form by. `Costs.indexed` and
+`Costs.scaled`, which A64 stated by hand as `Costs(true, true)`, are read from the description: a load
+whose address semantics is a base plus a register or an immediate makes `indexed`, a base plus a
+register shifted makes `scaled`. The displacement range and the call figures stay `Costs`' own, for
+item 12, as does extraction choosing an address form itself.
+**Why:** the booleans mirrored the hand selector's folding by hand (audit C10); now they mirror the
+description, which the semantic check already holds to the encoder and the interpreter.
+
+## D1299. Derived rules are checked by the hand rules' check in the test gate, and the derived list is pinned
+*2026-12-17 · `optimizer.md` § Rules derived from instruction semantics · `backend/…/derive.sysl` (`derived_cases`, `check_derived`)*
+
+**Decision:** each derived rule becomes one case per combination of its immediates' samples: a
+template of its pattern over parameters for its registers, and code that is the form's one instance
+over them. `check_derived` runs them through `check_rules` (D153, D1031) with the target's entry
+states, traps, clean widths and float arithmetic. The A64 suite asserts no error over its 486,264
+assignments, and the exact list of its 98 rules, so a description change that changes a rule is seen.
+The check does not run in the compiler.
+**Alternatives:** *checking at the compiler's first use* — about a second at every `cmit` start for a
+result fixed by the description; *trusting derivation* — D262 forbids it.
+**Why:** the description is fixed when EMIT is built, so a check in the gate is a check of every
+compile; a test also shows the check refuting a wrong pattern.

@@ -1,0 +1,432 @@
+module sh.sysl.emit.backend
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+import sh.sysl.emit.opt.{MPat, MpReg, MpOp, mpat_text, mach_candidates}
+
+// Level-0 rules derived from a description (`derive.sysl`, D1296–D1299), on a toy target no other code
+// knows: derivation reads only the description, so a target with none of A64's code gets its rules.
+
+enum DCls derives Hash
+    D64
+    D32
+    DF
+
+enum DOp derives Eq, Hash
+    DAdd
+    DAddI(@immediate k: i64)
+    DSubI(@immediate k: i64)
+    DMadd
+    DShlAdd(@immediate amt: i64)
+    DNeg
+    DNot
+    DAndB(@immediate mask: i64)
+    DMov
+    DLd(@immediate off: i64)
+    DAdds
+    DTwo
+    DDiv
+    DWide
+    DBfx(@immediate lsb: i64, @immediate width: i64)
+    DFix
+    DNoSem
+    DPredX(@immediate k: i64)
+    DAdd2
+    DTied
+    DExtr
+    DSext
+    DFour
+    DSel
+    DMixed
+    DState
+    DCmp
+    DRor(@immediate amt: i64)
+    DNarrow(@immediate k: i8)
+    DFNeg
+    DFBits
+    DCopy
+    DNotL
+
+// Each form's semantics: 64-bit registers but for `DSubI`, `DShlAdd` and `DSext`'s source.
+private d_sem(op: DOp) -> Option[Sem]
+    val s = new_sem()
+
+    op match
+        DAdd -> s.set("d", s.add(s.r("n", 64), s.r("m", 64)))
+        DAddI(_) -> s.set("d", s.add(s.r("n", 64), s.r("k", 64)))
+        DSubI(_) -> s.set("d", s.sub(s.r("n", 32), s.r("k", 32)))
+        DMadd -> s.set("d", s.add(s.mul(s.r("n", 64), s.r("m", 64)), s.r("a", 64)))
+        DShlAdd(_) -> s.set("d", s.add(s.r("n", 32), s.shl(s.r("m", 32), s.r("amt", 32))))
+        DNeg -> s.set("d", s.sub(s.k(0, 64), s.r("n", 64)))
+        DNot -> s.set("d", s.bnot(s.r("n", 64)))
+        DAndB(_) -> s.set("d", s.band(s.r("n", 64), s.r("mask", 64)))
+        DMov -> s.set("d", s.r("n", 64))
+        DLd(_) -> s.set("d", s.load(s.add(s.r("n", 64), s.r("off", 64)), 64))
+        DAdds -> s.set("d", s.add(s.r("n", 64), s.r("m", 64)))
+        DTwo ->
+            s.set("d", s.r("n", 64))
+            s.set("e", s.r("n", 64))
+        DDiv ->
+            val x = s.r("n", 64)
+            val y = s.r("m", 64)
+            val zero = s.k(0, 64)
+            val min = s.k(u128(1) << 63, 64)
+            val wraps = s.band(s.cmp(CcEq, x, min), s.cmp(CcEq, y, s.k(mask(64), 64)))
+            val q = s.select(wraps, min, s.div(DvDivS, x, y))
+
+            s.set("d", s.select(s.cmp(CcEq, y, zero), zero, q))
+        DWide -> s.set("d", s.extract(s.mul(s.zext(s.r("n", 64), 128), s.zext(s.r("m", 64), 128)), 64, 64))
+        DBfx(_, _) ->
+            val keep = s.sub(s.k(64, 64), s.r("width", 64))
+
+            s.set("d", s.band(s.lshr(s.r("n", 64), s.r("lsb", 64)), s.lshr(s.k(mask(64), 64), keep)))
+        DFix -> s.set("d", s.add(s.r("n", 64), s.r("m", 64)))
+        DNoSem -> return None
+        DPredX(_) -> s.set("d", s.add(s.r("n", 64), s.r("k", 64)))
+        DAdd2 -> s.set("d", s.add(s.r("n", 64), s.r("m", 64)))
+        DTied -> s.set("d", s.sub(s.r("n", 64), s.r("m", 64)))
+        DExtr -> s.set("d", s.zext(s.extract(s.r("n", 64), 8, 16), 64))
+        DSext -> s.set("d", s.sext(s.r("n", 32), 64))
+        DFour -> s.set("d", s.add(s.add(s.r("n", 64), s.r("m", 64)), s.add(s.r("a", 64), s.r("b", 64))))
+        DSel -> s.set("d", s.select(s.cmp(CcUlt, s.r("n", 64), s.r("m", 64)), s.r("n", 64), s.r("m", 64)))
+        DMixed -> s.set("d", s.add(s.r("n", 64), s.zext(s.r("n", 32), 64)))
+        DState -> s.set("d", s.add(s.r("n", 64), s.state("f", 64)))
+        DCmp -> s.set("d", s.zext(s.cmp(CcEq, s.r("n", 64), s.r("m", 64)), 64))
+        DRor(_) -> s.set("d", s.rotr(s.r("n", 64), s.r("amt", 64)))
+        DNarrow(_) -> s.set("d", s.add(s.r("n", 64), s.r("k", 64)))
+        DFNeg -> s.set("d", s.bxor(s.r("n", 64), s.k(u128(1) << 63, 64)))
+        DFBits -> s.set("d", s.bxor(s.r("n", 64), s.k(1, 64)))
+        DCopy -> s.set("d", s.r("s", 64))
+        DNotL -> s.set("d", s.bxor(s.k(mask(64), 64), s.r("n", 64)))
+
+    Some(s)
+
+private d_shape(op: DOp) -> Desc[DCls] = op match
+    DAdd -> syntax_desc([def("d", D64), use("n", D64), use("m", D64)], "add")
+    DAddI(_) -> syntax_desc([def("d", D64), use("n", D64), imm[DCls]("k", 0, 255)], "addi")
+    DSubI(_) -> syntax_desc([def("d", D32), use("n", D32), imm[DCls]("k", -8, 6, 2)], "subi")
+    DMadd -> syntax_desc([def("d", D64), use("n", D64), use("m", D64), use("a", D64)], "madd").costing(2)
+    DShlAdd(_) -> syntax_desc([def("d", D32), use("n", D32), use("m", D32), imm[DCls]("amt", 0, 31)], "addsh")
+    DNeg -> syntax_desc([def("d", D64), use("n", D64)], "neg")
+    DNot -> syntax_desc([def("d", D64), use("n", D64)], "not")
+    DAndB(_) -> syntax_desc([def("d", D64), use("n", D64), pred[DCls]("mask", "byte")], "andb")
+    DMov -> syntax_desc([def("d", D64), use("n", D64)], "mov")
+    DLd(_) -> syntax_desc([def("d", D64), use("n", D64), imm[DCls]("off", 0, 4)], "ld")
+    DAdds -> syntax_desc([def("d", D64), use("n", D64), use("m", D64)], "adds").sets("f")
+    DTwo -> syntax_desc([def("d", D64), def("e", D64), use("n", D64)], "two")
+    DDiv -> syntax_desc([def("d", D64), use("n", D64), use("m", D64)], "div")
+    DWide -> syntax_desc([def("d", D64), use("n", D64), use("m", D64)], "mulh")
+    DBfx(_, _) -> syntax_desc([def("d", D64), use("n", D64), imm[DCls]("lsb", 0, 63), imm[DCls]("width", 1, 64)], "bfx")
+    DFix -> syntax_desc([def("d", D64), use("n", D64), use("m", D64)], "fix", [Fixed("m", 2)])
+    DNoSem -> syntax_desc([def("d", D64), use("n", D64)], "nosem")
+    DPredX(_) -> syntax_desc([def("d", D64), use("n", D64), pred[DCls]("k", "missing")], "predx")
+    DAdd2 -> syntax_desc([def("d", D64), use("n", D64), use("m", D64)], "add2")
+    DTied -> syntax_desc([def("d", D64), use("n", D64), use("m", D64)], "subt", [Tied("d", "n")])
+    DExtr -> syntax_desc([def("d", D64), use("n", D64)], "extr")
+    DSext -> syntax_desc([def("d", D64), use("n", D32)], "sext")
+    DFour -> syntax_desc([def("d", D64), use("n", D64), use("m", D64), use("a", D64), use("b", D64)], "add4")
+    DSel -> syntax_desc([def("d", D64), use("n", D64), use("m", D64)], "minu")
+    DMixed -> syntax_desc([def("d", D64), use("n", D64)], "mixed")
+    DState -> syntax_desc([def("d", D64), use("n", D64)], "state")
+    DCmp -> syntax_desc([def("d", D64), use("n", D64), use("m", D64)], "cmpeq")
+    DRor(_) -> syntax_desc([def("d", D64), use("n", D64), imm[DCls]("amt", 0, 63)], "ror")
+    DNarrow(_) -> syntax_desc([def("d", D64), use("n", D64), imm[DCls]("k", 0, 200)], "addn")
+    DFNeg -> syntax_desc([def("d", DF), use("n", DF)], "fneg")
+    DFBits -> syntax_desc([def("d", D64), use("n", DF)], "fbits")
+    DCopy -> syntax_desc([def_any("d"), use_any("s")], "copy")
+    DNotL -> syntax_desc([def("d", D64), use("n", D64)], "notl")
+
+private d_describe(op: DOp) -> Desc[DCls] = d_sem(op) match
+    Some(s) -> d_shape(op).with_sem(s)
+    None -> d_shape(op)
+
+// The toy target: two classes over one bank, and the predicate `byte` (a mask of the low eight bits).
+private d_target() -> TargetDesc[DOp, DCls]
+    var banks: Buf[BankDesc] = buf()
+    var classes: Buf[ClassDesc[DCls]] = buf()
+    var samples: Buf[i128] = buf()
+
+    banks.push(bank_desc("gpr", [0, 1, 2], [3], [2]))
+    classes.push(class_desc(D64, "x", 0, [0, 1, 2, 3]))
+    classes.push(class_desc(D32, "w", 0, [0, 1, 2, 3], 32))
+    classes.push(class_desc(DF, "f", 0, [0, 1, 2, 3]))
+    samples.push(1)
+    samples.push(0x80)
+    samples.push(0xff)
+
+    var t = TargetDesc("derive-toy", banks, classes, describe_forms(op -> d_describe(op)))
+
+    t.preds.push(ImmPred("byte", (v: i128, bits: u32) -> v >= 1 && v <= 255, samples))
+    t.int_classes.push(D64)
+    t.int_classes.push(D32)
+    t
+
+// The rules, a line each: name, pattern, cost, immediates fixed.
+private rules_text(d: Derivation[DOp]) -> string
+    var out = ""
+
+    for r in d.rules
+        var fixed = ""
+
+        for (n, v) in r.fixed
+            fixed = fixed + s" ${n}=${v}"
+
+        out = out + s"${r.name}: ${mpat_text(r.pat)} cost ${r.cost}${fixed}\n"
+
+    out
+
+private refused_text(d: Derivation[DOp]) -> string
+    var out = ""
+
+    for (n, why) in d.refused
+        out = out + s"${n}: ${why}\n"
+
+    out
+
+// Every form the toy describes as one pure register write gets its rule; the patterns read the IR's
+// operations, `sub 0, x` as `neg` and `xor x, -1` as `not`, a guarded division as the division.
+@test
+derive_the_toy_targets_rules()
+    assert_eq(rules_text(derive_rules(d_target())),
+        "DAdd: add.wrap(%0:64, %1:64) cost 1\n" +
+        "DAddI: add.wrap(%0:64, #1:64) cost 1\n" +
+        "DSubI: sub.wrap(%0:32, #1:32) cost 1\n" +
+        "DMadd: add.wrap(mul.wrap(%0:64, %1:64), %2:64) cost 2\n" +
+        "DShlAdd: add.wrap(%0:32, shl.mod(%1:32, #2:32)) cost 1\n" +
+        "DShlAdd amt=0: add.wrap(%0:32, %1:32) cost 1 amt=0\n" +
+        "DNeg: neg.wrap(%0:64) cost 1\n" +
+        "DNot: not(%0:64) cost 1\n" +
+        "DAndB: and(%0:64, #1:64) cost 1\n" +
+        "DDiv: div.s.poison(%0:64, %1:64) cost 1\n" +
+        "DTied: sub.wrap(%0:64, %1:64) cost 1\n" +
+        "DExtr: ext.u:64(trunc.wrap:16(shr.u.mod(%0:64, 0x8:64))) cost 1\n" +
+        "DSext: ext.s:64(%0:32) cost 1\n" +
+        "DSel: select(cmp.ult(%0:64, %1:64), %0:64, %1:64) cost 1\n" +
+        "DCmp: ext.u:64(cmp.eq(%0:64, %1:64)) cost 1\n" +
+        "DRor: rotr(%0:64, #1:64) cost 1\n" +
+        "DNarrow: add.wrap(%0:64, #1:64) cost 1\n")
+
+// Every other form, with why derivation leaves it to the hand rules.
+@test
+derive_the_toy_forms_left_to_the_hand_rules()
+    assert_eq(refused_text(derive_rules(d_target())),
+        "DMov: its value is an operand or a constant, which a copy or a move covers\n" +
+        "DLd: its semantics has '%3:64 = load %2'\n" +
+        "DAdds: it sets state 'f'\n" +
+        "DTwo: it writes more than one register\n" +
+        "DWide: its semantics computes '%4:128 = mul %1, %3' at 128 bits\n" +
+        "DBfx: it computes on its immediates alone\n" +
+        "DFix: its operand 'm' is fixed to a register\n" +
+        "DNoSem: it states no semantics\n" +
+        "DPredX: its immediate 'k' names predicate 'missing', which the target does not describe\n" +
+        "DAdd2: it computes what 'DAdd' does\n" +
+        "DFour: it reads 4 operands, and a graph node has at most three\n" +
+        "DMixed: its semantics reads 'n' at 32 bits of a 64-bit register\n" +
+        "DState: its semantics has '%1:64 = state f'\n" +
+        "DFNeg: it writes 'd', a register of class 'f', which holds no integer\n" +
+        "DFBits: it reads 'n', a register of class 'f', which holds no integer\n" +
+        "DCopy: it writes 'd', which is no register of one class\n" +
+        "DNotL: it computes what 'DNot' does\n")
+
+// The rule of each derived form, by its name.
+private rule_named(d: Derivation[DOp], name: string) -> Derived[DOp]
+    for r in d.rules
+        if r.name == name then return r
+
+    panic(s"no rule '${name}'")
+
+// A range takes its multiples of the scale from the bottom to the top, read as signed where it reaches
+// below 0; a predicate takes what it says.
+@test
+derive_an_immediate_takes_its_range_or_its_predicate()
+    val d = derive_rules(d_target())
+    val add = rule_named(d, "DAddI").rule()
+    val sub = rule_named(d, "DSubI").rule()
+    val and = rule_named(d, "DAndB").rule()
+
+    assert(add.takes(1, 0))
+    assert(add.takes(1, 255))
+    assert(!add.takes(1, 256))
+    assert(!add.takes(1, ~u64(0)))
+    assert(!add.takes(0, 5))
+    assert(sub.takes(1, 0xfffffff8))
+    assert(!sub.takes(1, 0xfffffff7))
+    assert(!sub.takes(1, 0xfffffffa + 1))
+    assert(sub.takes(1, 6))
+    assert(!sub.takes(1, 7))
+    assert(!sub.takes(1, 8))
+    assert(sub.takes(1, 0x1_0000_0004))
+    assert(and.takes(1, 1))
+    assert(and.takes(1, 255))
+    assert(!and.takes(1, 0))
+    assert(!and.takes(1, 256))
+
+// A constant's bits read at an immediate's width: unsigned, or signed where its range reaches below 0.
+@test
+derive_an_immediates_value()
+    var r: Option[ImmRange] = Some(ImmRange(-8, 7, 1))
+
+    assert_eq(imm_value(ImmCheck(r, None, 4), 0xf), -1)
+    assert_eq(imm_value(ImmCheck(r, None, 4), 0x7), 7)
+    assert_eq(imm_value(ImmCheck(r, None, 4), 0x18), -8)
+    assert_eq(imm_value(ImmCheck(r, None, 64), ~u64(0)), -1)
+    assert_eq(imm_value(ImmCheck(r, None, 1), 1), -1)
+    r = Some(ImmRange(0, 7, 1))
+    assert_eq(imm_value(ImmCheck(r, None, 4), 0xf), 15)
+    assert_eq(imm_value(ImmCheck(r, None, 64), ~u64(0)), i128(~u64(0)))
+    assert_eq(imm_value(ImmCheck(None, None, 8), 0x1ff), 255)
+
+// A range's samples: its ends, 0, a step in from each end and the middle; a predicate's own.
+@test
+derive_an_immediates_samples()
+    val text = (c: ImmCheck) ->
+        var out = ""
+
+        for v in imm_samples(c)
+            out = out + s"${v} "
+
+        out
+
+    assert_eq(text(ImmCheck(Some(ImmRange(0, 255, 1)), None, 64)), "0 255 1 254 127 ")
+    assert_eq(text(ImmCheck(Some(ImmRange(-8, 6, 2)), None, 32)), "-8 6 0 -6 4 -2 ")
+    assert_eq(text(ImmCheck(Some(ImmRange(3, 3, 1)), None, 32)), "3 ")
+    assert_eq(text(ImmCheck(None, Some(d_target().preds[0]), 64)), "1 128 255 ")
+
+// A derived rule's instance holds the immediates it is given and the ones it fixes; a value its field
+// cannot hold gives none.
+@test
+derive_an_instance_holds_its_immediates()
+    val d = derive_rules(d_target())
+    var imms: Buf[i128] = buf()
+
+    imms.push(0)
+    imms.push(0)
+    imms.push(17)
+    assert(rule_named(d, "DShlAdd").instance(imms).unwrap() == DShlAdd(17))
+    imms.pop()
+    assert(rule_named(d, "DShlAdd amt=0").instance(imms).unwrap() == DShlAdd(0))
+    imms.push(i128(1) << 80)
+    assert(rule_named(d, "DShlAdd").instance(imms).is_none())
+
+// Each rule fills the registers the form reads in its operands' order, from its pattern's operands; a
+// fixed immediate is left out of the pattern's.
+@test
+derive_a_rule_names_its_registers_and_immediates()
+    val d = derive_rules(d_target())
+    val r = rule_named(d, "DShlAdd")
+    val z = rule_named(d, "DShlAdd amt=0")
+
+    assert_eq(r.slots.join(","), "n,m,amt")
+    assert_eq(r.regs.len(), 2)
+    assert_eq(r.regs[1], 1)
+    assert_eq(z.slots.join(","), "n,m")
+    assert_eq(z.rule().nops, 2)
+    assert_eq(r.rule().nops, 3)
+    assert_eq(rule_named(d, "DMadd").rule().cost, 2)
+    assert_eq(rule_named(d, "DAdd").rule().cost, 1)
+
+// The table finds each rule by its root's operation.
+@test
+derive_the_table_indexes_rules_by_root()
+    val d = derive_rules(d_target())
+    val adds = mach_candidates(d.table, OpArith(ArAdd, OvPoison(SgS)))
+    var names: Buf[string] = buf()
+
+    for k in adds
+        names.push(d.table.rules[usize(k)].name)
+
+    assert_eq(names.join(","), "DAdd,DAddI,DMadd,DShlAdd,DShlAdd amt=0,DNarrow")
+    assert_eq(d.table.rules.len(), d.rules.len())
+
+// Every derived rule refines its template on every boundary assignment, through the same check the hand
+// rules take: the toy's semantics checked against its own patterns.
+@test
+derive_every_toy_rule_passes_the_check()
+    val t = d_target()
+    val d = derive_rules(t)
+    val r = check_derived(t, d)
+
+    assert_eq(r.errors.join("\n"), "")
+    assert_eq(r.refused, 2)
+    assert_eq(r.exhaustive, 0)
+    assert_eq(r.boundary + r.refused, u32(derived_cases(t, d).len()))
+    assert_eq(derived_cases(t, d).len(), 40)
+
+// A rule whose pattern says what the form does not do is caught by the check: an add said to be a sub.
+@test
+derive_the_check_refutes_a_wrong_pattern()
+    val t = d_target()
+    val d = derive_rules(t)
+    var args: Buf[MPat] = buf()
+
+    args.push(MpReg(0, 64))
+    args.push(MpReg(1, 64))
+    var wrong = d.rules[0]
+
+    wrong.pat = MpOp(OpArith(ArSub, OvWrap), 64, args)
+    d.rules[0] = wrong
+
+    val r = check_derived(t, d)
+
+    assert_eq(r.errors.len(), 1)
+    assert(r.errors[0].starts_with("case 'DAdd' (DAdd) is no refinement at "))
+
+// A sample the form's field cannot hold is a refused case, which proves nothing and is counted apart:
+// `DNarrow`'s `i8` field and its range to 200.
+@test
+derive_a_case_its_form_cannot_hold_is_refused()
+    val t = d_target()
+    var names: Buf[string] = buf()
+
+    for c in derived_cases(t, derive_rules(t))
+        if c.refused != "" then names.push(s"${c.name}: ${c.refused}")
+
+    assert_eq(names.join("\n"), "DNarrow k=200: the form's fields cannot hold the immediates\nDNarrow k=199: the form's fields cannot hold the immediates")
+
+// The toy's form `DLd`, index 9, described anew with `sem` loading from the address it gives over
+// registers `n` and `m` and immediate `off`.
+private with_load(sem: Sem) -> TargetDesc[DOp, DCls]
+    val t = d_target()
+
+    t.forms[9] = FormDesc(t.forms[9].form, syntax_desc([def("d", D64), use("n", D64), use("m", D64), imm[DCls]("off", 0, 4)], "ld").with_sem(sem))
+    t
+
+// The address forms the loads take, read from their semantics: the toy's base plus an immediate is
+// `indexed`; a base plus a register shifted is `scaled`; a base alone, or a shift of a computed amount,
+// neither.
+@test
+derive_the_address_forms_from_the_loads()
+    val c = address_costs_of(d_target())
+
+    assert(c.indexed)
+    assert(!c.scaled)
+
+    var s = new_sem()
+
+    s.set("d", s.load(s.add(s.r("n", 64), s.shl(s.r("m", 64), s.r("off", 64))), 64))
+
+    val sc = address_costs_of(with_load(s))
+
+    assert(!sc.indexed)
+    assert(sc.scaled)
+
+    s = new_sem()
+    s.set("d", s.load(s.add(s.r("n", 64), s.r("m", 64)), 64))
+
+    val ix = address_costs_of(with_load(s))
+
+    assert(ix.indexed)
+    assert(!ix.scaled)
+
+    s = new_sem()
+    s.set("d", s.load(s.r("n", 64), 64))
+    assert(!address_costs_of(with_load(s)).indexed)
+
+    s = new_sem()
+    s.set("d", s.load(s.add(s.r("n", 64), s.shl(s.r("m", 64), s.add(s.r("off", 64), s.r("off", 64)))), 64))
+    assert(!address_costs_of(with_load(s)).scaled)
+
+    s = new_sem()
+    s.set("d", s.load(s.add(s.shl(s.r("m", 64), s.r("off", 64)), s.r("n", 64)), 64))
+    assert(!address_costs_of(with_load(s)).indexed)

@@ -1,0 +1,448 @@
+module sh.sysl.emit.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
+import sysl.fmt
+import sh.sysl.emit.ir.*
+import sh.sysl.emit.interp.{IVal, int_val, eval_int, RVals, same, op_name}
+
+// Selection by extraction (`docs/optimizer.md § Selection is extraction`, D258, D1290–D1299). On legal IR
+// a target hands the back session its **machine rules**: each a pattern of IR integer operations over
+// registers and immediates, and the target form that computes it. After the graph is built, every node
+// each rule matches gets a **machine node** beside it, the form over the classes and constants the
+// pattern bound. Extraction prices a machine node with the form's cost and an IR node at the hand
+// selector's (D1293), both weighted by how often the place is reached, and picks the cheaper; a machine
+// node covers the operations of its pattern, so one `madd` beats a `mul` and an `add`. Elaboration writes
+// a picked machine node as its pattern's IR, so the function stays IR every checker reads, and records a
+// **pick**: which form the root stands for and which values are its operands. Selection emits the form
+// for a pick and the hand rules for everything else (D1294).
+//
+// Machine nodes are added after the graph's analyses, beside the nodes rather than in their classes, so
+// the facts, the loop phase and the memory walks never meet one (D1291).
+
+// A graph value that is a machine node: rule `rule` of the session's table (`Session.mrule`) over the
+// first `n` of `a`, `b`, `c` (a register's class, or the constant an immediate takes), standing for
+// node `Session.mroot`.
+val K_MACH: u8 = 4
+
+// Whether graph value `x` is written as an operation where it is picked: a node or a machine node.
+is_written(x: GVal) -> bool = x.kind == K_NODE || x.kind == K_MACH
+
+// A machine rule's pattern: IR integer operations over operands, each a register or an immediate.
+enum MPat
+    // Operand `k`, in a register: a value of the graph, an integer of `bits` bits.
+    MpReg(k: u32, bits: u32)
+    // Operand `k`, an immediate: a constant of `bits` bits the rule's `takes` admits.
+    MpImm(k: u32, bits: u32)
+    // The constant `v`, `bits` bits wide.
+    MpLit(v: u64, bits: u32)
+    // `op` over `args`, answering an integer of `bits` bits. An `ext` or a `trunc` goes to `bits`,
+    // whatever type the operation names.
+    MpOp(op: Op, bits: u32, args: Buf[MPat])
+
+// One machine rule (D1290): its name, its pattern, how many operands the pattern binds (at most three, a
+// graph node's), whether an immediate operand `k` may hold the constant `v` (its low bits, as an
+// unsigned number), and the form's cost (D160: 1 where the form states none).
+struct MachRule
+    name: string
+    pat: MPat
+    nops: u32
+    takes: &Fn(u32, u64) -> bool
+    cost: u64 = 1
+
+// The machine rules of a target, and the rules of each operation word a pattern's root is (`op_word`).
+struct MachTable
+    rules: Buf[MachRule]
+    words: Map[string, u32]
+    lists: Buf[Buf[u32]]
+
+// `rules` indexed by the word of each pattern's root; a pattern whose root is no operation is never
+// tried.
+mach_table(rules: Buf[MachRule]) -> MachTable
+    var words: Map[string, u32] = map()
+    var lists: Buf[Buf[u32]] = buf()
+
+    for k in 0..<rules.len()
+        rules[k].pat match
+            MpOp(op, _, _) ->
+                val w = op_word(op)
+                val at = words.get(w) match
+                    Some(i) -> i
+                    None ->
+                        lists.push(buf())
+                        words.put(w, u32(lists.len() - 1))
+                        u32(lists.len() - 1)
+
+                lists[usize(at)].push(u32(k))
+            _ -> ()
+
+    MachTable(rules, words, lists)
+
+// The rules whose pattern's root is an operation of `op`'s word.
+mach_candidates(t: MachTable, op: Op) -> Buf[u32] = t.words.get(op_word(op)) match
+    Some(i) -> t.lists[usize(i)]
+    None -> buf()
+
+// What elaboration wrote for a picked machine node: `root`, the value of the pattern's root operation,
+// stands for rule `rule` of the table, over `ops`, a value an operand (a constant for an immediate).
+struct Pick
+    root: ValueId
+    rule: u32
+    ops: Buf[ValueId]
+
+// The pattern as text: `add.wrap(%0:64, shl.mod(%1:64, #2:64))`, a literal `0x0:64`.
+mpat_text(p: MPat) -> string = p match
+    MpReg(k, bits) -> s"%${k}:${bits}"
+    MpImm(k, bits) -> s"#${k}:${bits}"
+    MpLit(v, bits) -> s"0x${fmt.hex(v)}:${bits}"
+    MpOp(op, bits, args) ->
+        var parts: Buf[string] = buf()
+
+        for a in args
+            parts.push(mpat_text(a))
+
+        val name = op match
+            OpExt(_, _) -> op_word_signed(op) + s":${bits}"
+            OpTrunc(_, _) -> op_name(op) + s":${bits}"
+            _ -> op_name(op)
+
+        name + "(" + parts.join(", ") + ")"
+
+private op_word_signed(op: Op) -> string = op match
+    OpExt(true, _) -> "ext.s"
+    _ -> "ext.u"
+
+// Whether a graph node of operation `op` is what pattern operation `p` stands for (D1292): the same
+// operation, or one whose meaning `p`'s refines. A `wrap` operation refines every `poison` mode of it,
+// a `mod` shift a `poison` one, and a `trunc.wrap` a `trunc.poison`: where the node is not poison the
+// two are equal, and where it is poison any value refines it.
+mach_like(p: Op, op: Op) -> bool = p match
+    OpArith(k, OvWrap) -> op match
+        OpArith(k2, m) -> k2 == k && (m == OvWrap || m is OvPoison(_))
+        _ -> false
+    OpNeg(OvWrap) -> op match
+        OpNeg(m) -> m == OvWrap || m is OvPoison(_)
+        _ -> false
+    OpShift(k, AmMod) -> op match
+        OpShift(k2, _) -> k2 == k
+        _ -> false
+    OpExt(s, _) -> op match
+        OpExt(s2, _) -> s2 == s
+        _ -> false
+    OpTrunc(TrWrap, _) -> op is OpTrunc(_, _)
+    _ -> p == op
+
+// Binds operand `k` to `v` in `b`, or answers whether it is bound to `v` already.
+private bind_op(b: Buf[u32], k: u32, v: u32) -> bool
+    if b[usize(k)] == NONE
+        b[usize(k)] = v
+        return true
+
+    b[usize(k)] == v
+
+// The defined integer constant `c` of `s` as its low 64 bits, or `None` for poison or a non-integer.
+private const_bits(s: *Session, c: u32) -> Option[u64] = s.ival(c) match
+    Some(x) -> if x.poison || x.bits > 64 then None else Some(x.w[0])
+    None -> None
+
+// Whether value `v` of `s` is pattern `p` under the bindings `b`, which it adds to. An operation is
+// sought among every alternative of `v`'s class; a failed attempt leaves `b` as it was.
+private mach_matches(s: *Session, p: MPat, v: u32, b: Buf[u32]) -> bool = p match
+    MpReg(k, bits) -> s.bits(s.type_of(v)) == bits && bind_op(b, k, v)
+    MpImm(k, bits) ->
+        val c = s.const_in(v)
+
+        c != NONE && s.bits(s.type_of(v)) == bits && const_bits(s, c).is_some() && bind_op(b, k, c)
+    MpLit(x, bits) ->
+        val c = s.const_in(v)
+
+        c != NONE && s.bits(s.type_of(v)) == bits && const_bits(s, c) == Some(x)
+    MpOp(op, bits, args) -> s.bits(s.type_of(v)) == bits && mach_alternative(s, op, args, v, b)
+
+// Whether some alternative of class `v` is `op` over `args`.
+private mach_alternative(s: *Session, op: Op, args: Buf[MPat], v: u32, b: Buf[u32]) -> bool
+    val g = s.vals[usize(v)]
+
+    if g.kind == K_UNION then return mach_alternative(s, op, args, g.b, b) || mach_alternative(s, op, args, g.a, b)
+
+    mach_node(s, op, args, v, b)
+
+// Whether node `v` itself is `op` over `args`, its operands in either order where it commutes.
+private mach_node(s: *Session, op: Op, args: Buf[MPat], v: u32, b: Buf[u32]) -> bool
+    val g = s.vals[usize(v)]
+
+    if g.kind != K_NODE || !mach_like(op, g.op) || usize(g.n) != args.len() then return false
+
+    var saved: Buf[u32] = buf()
+
+    saved.extend(b.view())
+
+    if mach_args(s, args, g.a, g.b, g.c, b) then return true
+
+    for k in 0..<saved.len()
+        b[k] = saved[k]
+
+    if desc(g.op).commutative && args.len() == 2
+        if mach_args(s, args, g.b, g.a, g.c, b) then return true
+
+        for k in 0..<saved.len()
+            b[k] = saved[k]
+
+    false
+
+private mach_args(s: *Session, args: Buf[MPat], x: u32, y: u32, z: u32, b: Buf[u32]) -> bool
+    for k in 0..<args.len()
+        if !mach_matches(s, args[k], if k == 0 then x else if k == 1 then y else z, b) then return false
+
+    true
+
+// The immediates of `p` and the width each is read at, by operand.
+private imm_bits(p: MPat, out: Buf[u32])
+    p match
+        MpImm(k, bits) -> out[usize(k)] = bits
+        MpOp(_, _, args) ->
+            for a in args
+                imm_bits(a, out)
+        _ -> ()
+
+// Whether every operation of `p` is one the target of `l` does, on types it holds (D1251): a pattern
+// may name an operation of a width the target does not hold, which no legal graph then has.
+private pattern_legal(s: *Session, l: Legality, p: MPat) -> bool = p match
+    MpOp(op, bits, args) ->
+        var types: Buf[TypeId] = buf()
+        var amount: Option[u64] = None
+
+        for k in 0..<args.len()
+            if !pattern_legal(s, l, args[k]) then return false
+
+            val w = args[k] match
+                MpReg(_, n) -> n
+                MpImm(_, n) -> n
+                MpLit(x, n) ->
+                    if k == 1 && op is OpShift(_, _) then amount = Some(x)
+
+                    n
+                MpOp(_, n, _) -> n
+
+            types.push(s.m.ty(TInt(w)))
+
+        val t = s.m.ty(TInt(bits))
+        val takes = l.takes
+
+        held_by(l, t) && takes(retyped_to(op, t), types, amount)
+    _ -> true
+
+// `op` naming type `t` where it is an `ext` or a `trunc`.
+retyped_to(op: Op, t: TypeId) -> Op = op match
+    OpExt(s, _) -> OpExt(s, t)
+    OpTrunc(m, _) -> OpTrunc(m, t)
+    _ -> op
+
+// Selection on the graph of `s` (D1290): every node a rule of `s.mtable` matches gets a machine node
+// beside it, at most `MACH_MAX` a node. The nodes are numbered after every value the build made.
+select_machine(s: *Session)
+    val t = s.mtable.unwrap()
+    val l = s.legal.unwrap()
+    val n = s.vals.len()
+    var usable: Buf[bool] = buf()
+
+    for r in t.rules
+        usable.push(pattern_legal(s, l, r.pat))
+
+    s.mfirst = u32(n)
+    s.mhead = buf_filled(n, NONE)
+
+    for v in 0..<n
+        val x = s.vals[v]
+
+        if x.kind != K_NODE || !s.held(x.ty) || s.bits(x.ty) == 0 then continue
+
+        var made: u32 = 0
+
+        for k in mach_candidates(t, x.op)
+            val r = t.rules[usize(k)]
+
+            if made >= MACH_MAX || !usable[usize(k)] then continue
+
+            val b = mach_bind(s, r, u32(v))
+
+            if b.is_some()
+                val ops = b.unwrap()
+                val m = s.push(GVal(K_MACH, x.ty, OpNot, ops[0], if ops.len() > 1 then ops[1] else NONE, if ops.len() > 2 then ops[2] else NONE,
+                    u32(ops.len()), x.loc))
+
+                s.mroot.push(u32(v))
+                s.mrule.push(k)
+                s.mnext.push(s.mhead[v])
+                s.mhead[v] = m
+                made += 1
+end select_machine
+
+// The most machine nodes one node gets.
+val MACH_MAX: u32 = 8
+
+// The operands rule `r` binds at node `v` of `s`, every immediate one it takes; or `None`.
+mach_bind(s: *Session, r: MachRule, v: u32) -> Option[Buf[u32]]
+    var b: Buf[u32] = buf_filled(usize(r.nops), NONE)
+
+    r.pat match
+        MpOp(op, bits, args) -> if s.bits(s.type_of(v)) != bits || !mach_node(s, op, args, v, b) then return None
+        _ -> return None
+
+    var widths: Buf[u32] = buf_filled(usize(r.nops), 0)
+
+    imm_bits(r.pat, widths)
+
+    for k in 0..<b.len()
+        if b[k] == NONE then return None
+
+        if widths[k] != 0
+            val takes = r.takes
+            val c = const_bits(s, b[k])
+
+            if c.is_none() || !takes(u32(k), c.unwrap()) then return None
+
+    Some(b)
+
+// How often a value placed no earlier than value `v` can be runs, as extraction weighs it (D1293): 8
+// for each loop around the first flow node where it can be computed, up to four.
+mach_freq(s: *Session, v: u32) -> u64
+    val first = s.x.first[usize(v)]
+    val depth = if first == NONE then 0 else s.forest.depth_of(first)
+
+    u64(1) << u64(3 * (if depth > 4 then 4 else depth))
+
+// What machine node `m` costs, its operands apart, unless `free`: twice its form's cost, and two for each
+// register operand extraction picked a constant for, which selection makes before it (D1293); weighed by
+// how often its node runs.
+mach_own(s: *Session, m: u32, free: bool) -> u64
+    if free then return 0
+
+    val x = s.vals[usize(m)]
+    val r = s.mtable.unwrap().rules[usize(s.mrule[usize(m - s.mfirst)])]
+    var regs: Buf[bool] = buf_filled(usize(x.n), false)
+
+    reg_operands(r.pat, regs)
+
+    var units = 2 * r.cost
+
+    for k in 0..<x.n
+        val o = if k == 0 then x.a else if k == 1 then x.b else x.c
+
+        if regs[usize(k)] && s.vals[usize(s.res[usize(o)])].kind == K_CONST then units += 2
+
+    units * mach_freq(s, s.mroot[usize(m - s.mfirst)])
+
+// Marks each operand `p` reads in a register.
+private reg_operands(p: MPat, out: Buf[bool])
+    p match
+        MpReg(k, _) -> out[usize(k)] = true
+        MpOp(_, _, args) ->
+            for a in args
+                reg_operands(a, out)
+        _ -> ()
+
+// What an IR node costs, its operands apart, unless `free`, on a session with machine rules: three units,
+// one more than a form, so a machine node of equal cost is preferred and the hand selector keeps what no
+// rule covers (D1293); weighed as a machine node is.
+ir_own(s: *Session, v: u32, free: bool) -> u64 = if free then 0 else 3 * mach_freq(s, v)
+
+// Machine node `m` of `s` written in the function being elaborated, after its operands: its pattern's
+// operations, each a fresh instruction the root alone reads, and the pick that says so.
+mach_emit(s: *Session, m: u32) -> ValueId
+    val x = s.vals[usize(m)]
+    val k = s.mrule[usize(m - s.mfirst)]
+    var ops: Buf[ValueId] = buf()
+
+    for i in 0..<x.n
+        ops.push(s.emit(s.res[usize(if i == 0 then x.a else if i == 1 then x.b else x.c)]))
+
+    val made = pattern_ir(s.m, s.g, s.at, s.mtable.unwrap().rules[usize(k)].pat, ops, x.loc)
+
+    s.picks.push(Pick(made, k, ops))
+    made
+
+// Pattern `p` written at the end of block `at` of `g`, a function of `m`, over the operand values `ops`:
+// the value of its root. A derived rule's check writes its template so too.
+pattern_ir(m: &Module, g: &Function, at: BlockId, p: MPat, ops: Buf[ValueId], loc: LocId) -> ValueId = p match
+    MpReg(k, _) -> ops[usize(k)]
+    MpImm(k, _) -> ops[usize(k)]
+    MpLit(v, bits) ->
+        val t = m.ty(TInt(bits))
+
+        g.constant(m.const_int(t, i64.wrap(v)), t)
+    MpOp(op, bits, args) ->
+        var vs: Buf[ValueId] = buf()
+
+        for a in args
+            vs.push(pattern_ir(m, g, at, a, ops, loc))
+
+        val t = m.ty(TInt(bits))
+        val j = g.inst(at, retyped_to(op, t), vs.view(), [t], [], 0, "", loc)
+
+        g.inst_at(j).result(0)
+
+// Pattern `p` on operand values `vals` (`bits` bits each, as the interpreter gives them): `None` where an
+// operation does not answer a value.
+mach_value(p: MPat, vals: Buf[IVal]) -> Option[IVal] = p match
+    MpReg(k, _) -> Some(vals[usize(k)])
+    MpImm(k, _) -> Some(vals[usize(k)])
+    MpLit(v, bits) -> Some(int_val(bits, int_words(bits, i64.wrap(v))))
+    MpOp(op, bits, args) ->
+        var xs: Buf[IVal] = buf()
+
+        for a in args
+            mach_value(a, vals) match
+                Some(x) -> xs.push(x)
+                None -> return None
+
+        eval_int(op, xs, bits) match
+            RVals(r) -> Some(r[0])
+            _ -> None
+
+// Why machine node `m` of `s` is not what the audit holds it to, or "": its operands older than it, and
+// its rule matching its node with exactly its operands (D1295).
+mach_audit(s: *Session, m: u32) -> string
+    val x = s.vals[usize(m)]
+    val v = s.mroot[usize(m - s.mfirst)]
+    val r = s.mtable.unwrap().rules[usize(s.mrule[usize(m - s.mfirst)])]
+
+    if v >= m then return s"machine node g${m} stands for g${v}, which is not older"
+
+    if x.ty != s.type_of(v) then return s"machine node g${m} is not of g${v}'s type"
+
+    val b = mach_bind(s, r, v) match
+        Some(b) -> b
+        None -> return s"machine node g${m}: rule '${r.name}' does not match g${v}"
+
+    if usize(x.n) != b.len() then return s"machine node g${m}: rule '${r.name}' binds ${b.len()} operands, not ${x.n}"
+
+    for i in 0..<b.len()
+        if b[i] != (if i == 0 then x.a else if i == 1 then x.b else x.c) then return s"machine node g${m}: rule '${r.name}' binds operand ${i} of g${v} to g${b[i]}"
+
+    ""
+
+// What machine node `m` of `s` gives on a sample: its pattern run on its operands' samples, which
+// `known` and `got` hold for every older value; `None` where an operand has none or the pattern gives
+// no value.
+mach_sample(s: *Session, m: u32, known: Buf[bool], got: Buf[IVal]) -> Option[IVal]
+    val x = s.vals[usize(m)]
+    var args: Buf[IVal] = buf()
+
+    for i in 0..<x.n
+        val o = usize(if i == 0 then x.a else if i == 1 then x.b else x.c)
+
+        if !known[o] then return None
+
+        args.push(got[o])
+
+    mach_value(s.mtable.unwrap().rules[usize(s.mrule[usize(m - s.mfirst)])].pat, args)
+
+// Why machine node `m` of `s`, giving `value` on sample `k`, does not refine its node, which gives
+// `node`, or "" (D1295).
+mach_refines(s: *Session, m: u32, value: IVal, node: IVal, k: u32) -> string
+    if node.poison || (!value.poison && same(value.w, node.w)) then return ""
+
+    val r = s.mtable.unwrap().rules[usize(s.mrule[usize(m - s.mfirst)])]
+
+    s"machine node g${m} does not refine g${s.mroot[usize(m - s.mfirst)]} by '${r.name}' on sample ${k}"

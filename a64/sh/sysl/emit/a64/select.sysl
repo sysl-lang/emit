@@ -3,7 +3,8 @@ module sh.sysl.emit.a64
 import sysl.buf.{Buf, buf, buf_filled}
 import sh.sysl.emit.ir.*
 import sh.sysl.emit.legal.{Patterns, apply, rpo}
-import sh.sysl.emit.backend.{Boundary}
+import sh.sysl.emit.opt.{Pick}
+import sh.sysl.emit.backend.{Boundary, Derived, imm_value, imm_takes}
 
 // Instruction selection for AArch64 (`docs/mir.md § Selection`, `docs/aarch64.md § Selection`): legal,
 // flat IR (`legalise`, then `flatten`) to `Func[A64]` on virtual registers, still SSA, block
@@ -147,6 +148,15 @@ struct Selector
     // virtual register holding it there, or `NO_ID`.
     hoist: bool = false
     tls: Buf[u32] = buf()
+    // Selection by extraction (D1294): by IR `InstId`, the pick of `picked` whose root it computes, or
+    // `NO_ID`; the derived rules a pick names; and how many MIR instructions selecting an operation
+    // emitted, by a derived rule and by the hand rules, and every instruction emitted.
+    chosen: Buf[u32] = buf()
+    picked: Buf[Pick] = buf()
+    derived: Buf[Derived[MOp]] = buf()
+    by_rule: u32 = 0
+    by_hand: u32 = 0
+    emitted: u32 = 0
 
     // -- types and values -------------------------------------------------------------------------
 
@@ -362,7 +372,9 @@ struct Selector
 
     // -- emitting ---------------------------------------------------------------------------------
 
-    emit(*self, op: MOp, args: []const ValueId, results: []const RegClass) -> InstId = self.f.inst(self.cur, op, args, results, [], 0, "", self.loc)
+    emit(*self, op: MOp, args: []const ValueId, results: []const RegClass) -> InstId
+        self.emitted += 1
+        self.f.inst(self.cur, op, args, results, [], 0, "", self.loc)
 
     emit1(*self, op: MOp, args: []const ValueId, c: RegClass) -> ValueId = self.f.inst_at(self.emit(op, args, [c])).result(0)
 
@@ -626,8 +638,46 @@ struct Selector
 
     // -- the walk ---------------------------------------------------------------------------------
 
-    // Selects IR operation `i` at the end of the current block.
-    select(*self, i: InstId) -> string = apply(self.pats, self, self.key(i), i, no_rule)
+    // Selects IR operation `i` at the end of the current block: the form of its derived rule where the
+    // back session picked one for it, else by the hand rules.
+    select(*self, i: InstId) -> string
+        val before = self.emitted
+
+        if i.ix() < self.chosen.len() && self.chosen[i.ix()] != NO_ID && self.select_picked(i, self.picked[usize(self.chosen[i.ix()])])
+            self.by_rule += self.emitted - before
+            return ""
+
+        val e = apply(self.pats, self, self.key(i), i, no_rule)
+
+        self.by_hand += self.emitted - before
+        e
+
+    // Pick `p`'s form for operation `i`, over its operands: whether it was written. One whose immediates
+    // its rule's checks refuse, or its form cannot hold, is left to the hand rules.
+    private select_picked(*self, i: InstId, p: Pick) -> bool
+        val r = self.derived[usize(p.rule)]
+        var imms: Buf[i128] = buf()
+
+        for k in 0..<r.slots.len()
+            r.checks[k] match
+                Some(c) -> self.imm(p.ops[k]) match
+                    Some(v) -> if imm_takes(c, v) then imms.push(imm_value(c, v)) else return false
+                    None -> return false
+                None -> imms.push(0)
+
+        val op = r.instance(imms) match
+            Some(x) -> x
+            None -> return false
+        var args: Buf[ValueId] = buf()
+
+        for k in r.regs
+            args.push(self.reg(p.ops[usize(k)]))
+
+        val res = self.result(i, 0)
+        val j = self.emit(op, args.view(), [self.rc(self.src.type_of(res))])
+
+        self.bind(res, self.f.inst_at(j).result(0))
+        true
 
     key(self, i: InstId) -> SKey
         val op = self.src.inst_at(i).op
@@ -756,7 +806,13 @@ cc_swap(cc: Cc) -> Cc = cc match
 // -- functions and modules ------------------------------------------------------------------------
 
 // The selected copy of IR function `f` (legal and flat), or the first refusal.
-select_func(m: &Module, f: &Function, pats: Patterns[Selector, SKey], hoist: bool = false) -> Result[&MFunc, string]
+select_func(m: &Module, f: &Function, pats: Patterns[Selector, SKey], hoist: bool = false) -> Result[&MFunc, string] =
+    Ok(select_counted(m, f, pats, hoist, buf(), buf())?.0)
+
+// `select_func`, with `picks` (the back session's, on `f`) selected by `rules`: the function, and how
+// many operations a derived rule and the hand rules selected (D1294).
+select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], hoist: bool, picks: Buf[Pick],
+        rules: Buf[Derived[MOp]]) -> Result[(&MFunc, u32, u32), string]
     val g = new_func[A64](f.name, f.sig, f.linkage, [])
 
     g.effects = f.effects
@@ -771,7 +827,7 @@ select_func(m: &Module, f: &Function, pats: Patterns[Selector, SKey], hoist: boo
     for sl in f.slots
         g.slot(sl.name, sl.size, sl.align)
 
-    if !f.is_defined() then return Ok(g)
+    if !f.is_defined() then return Ok((g, 0, 0))
 
     val own = classify(m, f.sig, []) match
         Ok(b) -> b
@@ -800,8 +856,15 @@ select_func(m: &Module, f: &Function, pats: Patterns[Selector, SKey], hoist: boo
                     uses[v.ix()] += 1
                     use_block[v.ix()] = u32(b)
 
+    var chosen: Buf[u32] = buf_filled(f.insts.len(), NO_ID)
+
+    for k in 0..<picks.len()
+        f.value_at(picks[k].root).def match
+            DResult(i, r) -> if r == 0 then chosen[i.ix()] = u32(k)
+            _ -> ()
+
     var c = Selector(m, f, g, vals, zext, blocks, uses, use_block, pending, g.entry(), NOWHERE, buf(), buf(), pats, own, None, 0, "",
-        hoist, buf_filled(m.globals.len(), NO_ID))
+        hoist, buf_filled(m.globals.len(), NO_ID), chosen, picks, rules)
 
     // Every block is made first, in reverse postorder, so a branch may name one selected after it.
     for b in order
@@ -852,8 +915,8 @@ select_func(m: &Module, f: &Function, pats: Patterns[Selector, SKey], hoist: boo
         c.order.push(t.block)
 
     g.regions[0] = Region(None, c.order, "")
-    Ok(g)
-end select_func
+    Ok((g, c.by_rule, c.by_hand))
+end select_counted
 
 // Whether IR operation `i` of block `b` waits for its user: pure, one result, used once, in `b`.
 private deferred(c: *Selector, b: BlockId, i: InstId) -> bool
@@ -896,16 +959,30 @@ private touches_env(op: Op) -> bool = op match
 
 // Selects every function of `m`, which is legal and flat; the declarations stay in `m`, where a call
 // names them. With `hoist`, each function reaches each thread-local once, at its entry (D616).
-select_module(m: &Module, hoist: bool = false) -> Result[MirModule, string]
-    val pats = select_patterns()
-    var out: Buf[&MFunc] = buf()
+select_module(m: &Module, hoist: bool = false, picks: Buf[Buf[Pick]] = buf()) -> Result[MirModule, string] =
+    Ok(select_module_counted(m, hoist, picks)?.0)
 
-    for f in m.funcs
+// `select_module`, with `picks[k]` the back session's picks on function `k` of `m` (D1294): the module,
+// and how many operations derived rules and the hand rules selected in it.
+select_module_counted(m: &Module, hoist: bool, picks: Buf[Buf[Pick]]) -> Result[(MirModule, u64, u64), string]
+    val pats = select_patterns()
+    val rules = if picks.is_empty() then buf() else a64_derived().rules
+    var out: Buf[&MFunc] = buf()
+    var by_rule: u64 = 0
+    var by_hand: u64 = 0
+
+    for k in 0..<m.funcs.len()
+        val f = m.funcs[k]
+
         if !f.is_defined() then continue
 
-        out.push(select_func(m, f, pats, hoist)?)
+        val (g, r, h) = select_counted(m, f, pats, hoist, if k < picks.len() then picks[k] else buf(), rules)?
 
-    Ok(MirModule(m, out))
+        out.push(g)
+        by_rule += u64(r)
+        by_hand += u64(h)
+
+    Ok((MirModule(m, out), by_rule, by_hand))
 
 // Whether `s` names a thread-local global of `m`.
 is_tls(m: &Module, s: Sym) -> bool = s match

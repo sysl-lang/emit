@@ -442,6 +442,24 @@ a pattern some machine form covers: `umulh`'s pattern is the high half of a 128-
 the rule that rewrites a division by a constant asks the rule table whether that pattern is
 covered before creating it.
 
+**Built (2026-12-17, D1290–D1299), level 0 and the machinery.** A target answers `machine_rules()`
+with the rules derived from its description (§ Rules derived from instruction semantics), and the
+pipeline hands them to the back session in its `Legality` (`opt/…/select.sysl`). After the graph and
+its analyses, each integer node a rule matches gets a **machine node** beside it, not in its class
+(D1291); a pattern operation matches every node it refines, `add.wrap` an `add.poison.s` (D1292).
+Extraction prices an IR node at 3 and a machine node at twice its form's cost plus 2 for each constant
+it needs in a register, both times 8 to the node's loop depth (D1293), so a `madd` beats a `mul` and an
+`add`, and an operation the hand rules fold elsewhere stays theirs. A picked machine node is written as
+its pattern's IR and recorded as a **pick**; flattening carries the picks to selection, which emits the
+form at the pick's root (D1294). The audit and class consistency hold each machine node to its node
+(D1295). **Spec change (2026-12-17, D1290):** this section priced IR nodes "at infinity", so the result
+was covered by machine nodes alone, and had elaboration emit MIR. The built design keeps the hand
+selector as the fallback for every operation without a rule, priced at what it emits, and keeps the
+session's output IR with picks beside it, so the checker after the stage, the interpreters and the
+fuzzer still see the stage; MIR is still made only by selection. The hand rules that remain are
+calls, memory and addresses, the flags and their readers, constants, conversions and floats; folding
+those into extraction is R5's (multi-output inversion, level 1) and item 12's (addresses).
+
 ## Rules as data, proved
 
 **Decided (Claude, 2026-12-11, D260):** every rewrite is a **rule**: a sysl data value holding a
@@ -536,6 +554,28 @@ of a double-width product, which the IR writes directly because integers have an
 addressing mode, including the scaled, sign-extended index that matmul's inner loop lacks. Level 0
 and the graph together are what GCC's `combine` does one tree at a time, done over every
 alternative at once.
+
+**Built (2026-12-17, D1296–D1299), level 0.** `backend/…/derive.sysl` reads a target's description
+and nothing else: a form writing one integer register (of the description's `int_classes`) from a pure
+expression over integer registers, ranged immediates and described predicates (`preds`, D1297) is a
+rule; every other form is listed with the reason. A toy target in `tests_derive.sysl` gets its rules
+with no A64 code. On AArch64 it derives 98 rules from 88 of the 967 forms: `add`/`sub`/`and`/`orr`/`eor`
+over registers with each shift of the second operand, and their immediates; `neg`, `mvn`, `mul`,
+`madd`, `msub`, `smull`/`umull`, `sdiv`/`udiv`, the shifts and rotates by register and by immediate,
+`clz`, `rbit`, `rev`. Each passes D153's check before it is used, in the gate (D1299). **Spec change
+(2026-12-17):** the paragraph above promised level 0 the extended operands, `umulh`/`smulh`,
+`ubfx`/`sbfx`/`bfi`, `csel`/`csinc`/`cset` and the addressing modes. None of these is level 0 as built:
+A64 describes no extended-operand form; `umulh`'s semantics computes at 128 bits, a width the legal
+graph never holds; `ubfx`'s computes on its immediates (`64 − width`), which no node is; `csel` and
+`cset` read the flags (level 1's fused setter and reader); and a load writes from memory. The
+paragraph's list is level 0 and level 1 together, and the share is 88 forms of 967, against the 90 %
+promised below for a new target's *instructions*: most of A64's 967 forms are loads, stores, atomics,
+floats and conditionals that level 0 does not reach. Counted by instruction, over the 15 bench
+programs and the 8 cmit test programs at `-O1` (2026-12-17), derived rules emitted 958 of the 3,843
+instructions selection made, 25 % (from 8 % in `printed/list.c` to 71 % in `smallarr.c`); the hand
+rules made the rest: calls and their arguments, loads and stores, compares with their branches and
+`csel`s, constants and conversions. The 90 % is level 0 and level 1 together, and level 1 (fused flag
+setters and readers, address forms) is where most of the rest is.
 
 This is how the design serves "easy back ends that work well". A back-end author writes each
 instruction's operands, encoding and semantics, which the description requires anyway for the

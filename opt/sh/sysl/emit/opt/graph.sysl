@@ -253,6 +253,22 @@ struct Session
     before: Buf[&Session]
     // On legal IR, what the target's table takes (D1251); none before legalisation.
     legal: Option[Legality] = None
+    // Selection by extraction (`select.sysl`, D1290): the target's machine rules; the first machine node;
+    // by machine node, from the first, the node it stands for, its rule and the next machine node of
+    // that node; by node, its first machine node or `NONE`; and the picks elaboration wrote.
+    mtable: Option[MachTable] = None
+    mfirst: u32 = 0
+    mroot: Buf[u32] = buf()
+    mrule: Buf[u32] = buf()
+    mnext: Buf[u32] = buf()
+    mhead: Buf[u32] = buf()
+    picks: Buf[Pick] = buf()
+
+    // Selection by extraction on a session held as a reference (`select.sysl`): its machine nodes added,
+    // how often value `v`'s place runs, and what writing node `v` by hand costs.
+    select_machines(*self) = select_machine(self)
+    freq_of(*self, v: u32) -> u64 = mach_freq(self, v)
+    hand_cost(*self, v: u32, free: bool) -> u64 = ir_own(self, v, free)
 
     push(*self, v: GVal) -> u32
         self.vals.push(v)
@@ -1201,13 +1217,10 @@ struct Session
                     pick = self.x.over_of(u32(v))
                     cost = 0
                 else if x.kind == K_NODE
-                    cost = if needed[v] then 0 else 1
-
-                    if x.n > 0 then cost += self.cost[usize(x.a)]
-
-                    if x.n > 1 then cost += self.cost[usize(x.b)]
-
-                    if x.n > 2 then cost += self.cost[usize(x.c)]
+                    // With machine rules an IR node is priced as the hand selector's and weighed by
+                    // how often it runs, as a machine node is (D1293); without, one a node.
+                    cost = if self.mtable.is_some() then ir_own(self, u32(v), needed[v]) else if needed[v] then 0 else 1
+                    cost += self.operand_costs(x)
 
                     if cost > COST_MAX then cost = COST_MAX
 
@@ -1216,6 +1229,22 @@ struct Session
                     self.legal match
                         Some(l) -> if !node_legal(self, l, u32(v)) then cost = ILLEGAL
                         None -> ()
+
+                    // A machine node beside it is picked where it costs less, its operands counted
+                    // (D1293); it is legal by its rule.
+                    if self.mtable.is_some() && v < self.mhead.len()
+                        var j = self.mhead[v]
+
+                        while j != NONE
+                            val c = self.mach_cost(j, needed)
+
+                            if c < cost
+                                cost = c
+                                pick = j
+
+                            j = self.mnext[usize(j - self.mfirst)]
+                else if x.kind == K_MACH
+                    cost = self.mach_cost(u32(v), needed)
                 else if x.kind == K_UNION
                     val refined = self.cost[usize(x.b)] <= self.cost[usize(x.a)]
 
@@ -1240,7 +1269,7 @@ struct Session
                 val v = work.pop().unwrap()
                 val x = self.vals[usize(v)]
 
-                if x.kind == K_NODE && !needed[usize(v)]
+                if (x.kind == K_NODE || x.kind == K_MACH) && !needed[usize(v)]
                     needed[usize(v)] = true
 
                     if x.n > 0 then work.push(self.res[usize(x.a)])
@@ -1249,6 +1278,24 @@ struct Session
 
                     if x.n > 2 then work.push(self.res[usize(x.c)])
     end extract
+
+    // What node or machine node `x`'s operands cost, as extraction has priced them.
+    private operand_costs(self, x: GVal) -> u64
+        var cost: u64 = 0
+
+        if x.n > 0 then cost += self.cost[usize(x.a)]
+
+        if x.n > 1 then cost += self.cost[usize(x.b)]
+
+        if x.n > 2 then cost += self.cost[usize(x.c)]
+
+        cost
+
+    // What machine node `m` costs, its operands counted, free where the last round needed it (D1293).
+    private mach_cost(*self, m: u32, needed: Buf[bool]) -> u64
+        val cost = mach_own(self, m, needed[usize(m)]) + self.operand_costs(self.vals[usize(m)])
+
+        if cost > COST_MAX then COST_MAX else cost
 
     // -- placement -----------------------------------------------------------------------------------
 
@@ -1313,7 +1360,7 @@ struct Session
             val x = self.vals[v]
 
             if x.kind == K_LEAF then first[v] = x.b
-            else if x.kind == K_NODE
+            else if x.kind == K_NODE || x.kind == K_MACH
                 var e: u32 = 0
 
                 for k in 0..<x.n
@@ -1323,13 +1370,13 @@ struct Session
 
                 // A load moved out of its loop is written where its version is (D464).
                 first[v] = self.mem.floor.get(u32(v)) match
-                    Some(q) -> q
+                    Some(q) -> if x.kind == K_MACH then e else q
                     None -> e
 
         for (v, at) in self.uses
             val r = self.res[usize(v)]
 
-            if self.vals[usize(r)].kind == K_NODE then last[usize(r)] = self.join(last[usize(r)], at)
+            if is_written(self.vals[usize(r)]) then last[usize(r)] = self.join(last[usize(r)], at)
 
         var i = order.len()
 
@@ -1339,11 +1386,11 @@ struct Session
             val v = usize(order[i])
             val x = self.vals[v]
 
-            if x.kind == K_NODE && last[v] != NONE
+            if is_written(x) && last[v] != NONE
                 var best = last[v]
                 var at = last[v]
 
-                if self.mem.floor.get(u32(v)).is_some()
+                if x.kind == K_NODE && self.mem.floor.get(u32(v)).is_some()
                     best = first[v]
                     at = first[v]
 
@@ -1360,7 +1407,7 @@ struct Session
                 for k in 0..<x.n
                     val r = self.res[usize(if k == 0 then x.a else if k == 1 then x.b else x.c)]
 
-                    if self.vals[usize(r)].kind == K_NODE then last[usize(r)] = self.join(last[usize(r)], best)
+                    if is_written(self.vals[usize(r)]) then last[usize(r)] = self.join(last[usize(r)], best)
 
         self.placed = buf()
 
@@ -1389,7 +1436,7 @@ struct Session
                     val (v, k) = path[top]
                     val x = self.vals[usize(v)]
 
-                    if x.kind == K_NODE && k < x.n
+                    if is_written(x) && k < x.n
                         val r = self.res[usize(if k == 0 then x.a else if k == 1 then x.b else x.c)]
 
                         path[top] = (v, k + 1)
@@ -1415,9 +1462,17 @@ struct Session
 
         if self.out[usize(v)] != NONE then return ValueId(self.out[usize(v)])
 
-        if x.kind != K_NODE || self.place[usize(v)] != self.node_at then panic(s"@${self.f.name}: graph value ${v} is not available where it is used")
+        if !is_written(x) || self.place[usize(v)] != self.node_at then panic(s"@${self.f.name}: graph value ${v} is not available where it is used")
 
         if self.x.over_of(v) != NONE then panic(s"@${self.f.name}: graph value ${v} is written though the loop phase replaced it")
+
+        if x.kind == K_MACH
+            val m = mach_emit(self, v)
+
+            if self.names[usize(v)] != "" then self.g.name_value(m, self.names[usize(v)])
+
+            self.out[usize(v)] = u32(m)
+            return m
 
         var args: Buf[ValueId] = buf()
 
@@ -1696,7 +1751,7 @@ struct Session
             if self.of[v] != NONE && f.values[v].name != ""
                 val r = usize(self.res[usize(self.of[v])])
 
-                if self.vals[r].kind == K_NODE && self.names[r] == "" then self.names[r] = f.values[v].name
+                if is_written(self.vals[r]) && self.names[r] == "" then self.names[r] = f.values[v].name
 
         for n in self.dom.order
             val node = self.flow.nodes[usize(n)]
@@ -1721,6 +1776,11 @@ struct Session
             if x.kind == K_LEAF then line = line + " leaf"
             else if x.kind == K_CONST then line = line + " const"
             else if x.kind == K_UNION then line = line + s" union g${x.a} g${x.b} by ${self.rule_name(x.c)}"
+            else if x.kind == K_MACH
+                line = line + s" machine '${self.mtable.unwrap().rules[usize(self.mrule[v - usize(self.mfirst)])].name}' for g${self.mroot[v - usize(self.mfirst)]}"
+
+                for k in 0..<x.n
+                    line = line + s" g${if k == 0 then x.a else if k == 1 then x.b else x.c}"
             else
                 line = line + " " + op_name(x.op)
 
@@ -1751,11 +1811,16 @@ struct Session
         for v in 0..<self.vals.len()
             val x = self.vals[v]
 
-            if x.kind == K_NODE || x.kind == K_UNION
+            if x.kind == K_NODE || x.kind == K_UNION || x.kind == K_MACH
                 for k in 0..<x.n
                     val o = if k == 0 then x.a else if k == 1 then x.b else x.c
 
                     if usize(o) >= v then return s"g${v} uses g${o}, which is not older"
+
+            if x.kind == K_MACH
+                val e = mach_audit(self, u32(v))
+
+                if e != "" then return e
 
             if x.kind == K_UNION && (self.type_of(x.a) != x.ty || self.type_of(x.b) != x.ty) then return s"g${v} joins values of two types"
 
@@ -1929,6 +1994,20 @@ struct Session
                         eval_int(x.op, args, n) match
                             RVals(vs) -> value = vs[0]
                             _ -> ok = false
+                else if x.kind == K_MACH
+                    // A machine node is its pattern over its operands, held to the node it stands for.
+                    mach_sample(self, u32(v), known, got) match
+                        Some(r) ->
+                            ok = true
+                            value = r
+
+                            val root = usize(self.mroot[v - usize(self.mfirst)])
+
+                            if known[root]
+                                val e = mach_refines(self, u32(v), r, got[root], k)
+
+                                if e != "" then return e
+                        None -> ()
                 else
                     // A union is worth what it was made for; its refinement is held to that. An exit's
                     // union holds only on the arrivals its loop reaches: its judgment is taken below,
@@ -2055,6 +2134,16 @@ private one_session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: 
 
     s.legal = legal
     s.build_graph()
+
+    // On legal IR the target's machine rules add their nodes once the graph and its analyses are done
+    // (D1290, D1291).
+    legal match
+        Some(l) ->
+            if l.table.is_some()
+                s.mtable = l.table
+                s.select_machines()
+        None -> ()
+
     s.extract()
 
     // The loop phase reads what extraction picked, and extraction then reads what the phase chose.
