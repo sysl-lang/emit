@@ -8264,3 +8264,306 @@ verifiers and its `Costs` through the trait. `aarch64_table()` moves to `a64/`. 
 two copies drift. That drift is the order-of-checkers problem D195 exists to prevent.
 **Why:** this is D129 as written. The pipeline was built inside the first target before a second
 existed, and the move costs least now.
+
+## D990. Both descriptions first; the 48K runs first, Bitty8 after the allocator items
+*2026-12-16 · `retro-targets.md` § 9 · revisits D8*
+
+**Question:** the user made Bitty8 and the 48K the next targets. In what order are they built?
+**Decision:** both descriptions climb rungs 1–3 first, in parallel, since those rungs need neither an
+allocator change nor running. Then the 48K runs (rungs 4–7), then Bitty8 after the allocator items
+(D992–D996) that only it needs.
+**Alternatives:** *Bitty8 alone first* (D8): its rung 4 waits on five shared changes, so the format
+would be tested against one unusual machine for a long time with nothing running. *The 48K alone
+first*: the format would be checked against a second A64-like machine only, and an A64-shaped
+assumption could survive until Bitty8.
+**Why:** two descriptions at once is the real test that the format fits more than A64. The 48K's
+allocator and frame need almost nothing new, so it runs C soonest, and it has no C compiler of its
+own, so EMIT is useful to it at once.
+
+## D991. Machine state has one-bit units; effects and dependences are per unit
+*2026-12-16 · `retro-targets.md` § 2.1 · refines D895, D932*
+
+**Question:** a state is read and written whole (D932), and an effect names a whole state (D895).
+Bitty8's loads write N and Z but keep C, so a carry chain crosses them. Its `ADC`/`SBC` read Z (sticky
+Z). The 48K's loads set N and Z. How is that stated?
+**Decision:** a state is declared with named one-bit units (`f`: `c z v n i h`; `nzcv`: `n z c v`).
+Effects and semantics name a state or some of its units, and every dependence is computed per unit. A
+whole-state effect means every unit, so A64's descriptions do not change.
+**Alternatives:** *Each flag its own state*: D932 rejected this for A64's four-bit moves and
+`PUSH F`-style whole reads. *Whole state only*: it cannot say that a load keeps C, so every Bitty8 carry
+chain is refused.
+**Why:** this is D162's register units applied to flags. It is exact, cheap, and the same idea in both
+places.
+
+## D992. Flag state crosses instructions as SSA values of one-register state classes
+*2026-12-16 · `retro-targets.md` § 2.1 · supersedes the flags rule of D118 and `mir.md` § SSA in MIR; changes `optimizer.md` § Selection is extraction*
+
+**Question:** a flags reader must follow its setter in the block with no flags write between (D118).
+That forbids Bitty8's `ADD D / ST / LD / ADC D` chain and its sticky-Z compares. Should flags stay
+outside allocation?
+**Decision:** no. Each instruction defines and uses its state units as implicit operands derived from
+its effects. A unit's value is a virtual register of a state class with exactly one register, and the
+allocator treats it like any class of size one. A clobber is a def of a dead value. A value that must
+survive a writer of its unit is rematerialised from its setter's recipe (D276) or saved through the
+roles `save_state`/`restore_state` where the description fills them (Bitty8's `PUSH F`/`POP F`). It is
+never spilled otherwise. The verifier checks liveness in place of adjacency. Fusing a setter with its
+reader becomes extraction's choice, not a rule. `mir.md` and `optimizer.md` change when the item that
+builds this lands.
+**Alternatives:** *Adjacency* (D118, GCC's `cc0`, SelectionDAG's glue): it cannot express a carry
+across a load. GCC removed `cc0` in GCC 12 for that reason. *Flags as a physical register, repaired
+afterwards* (LLVM's `X86FlagsCopyLowering`): a correctness pass after the fact. *Fuse every setter
+with its reader in lowering* (Cranelift since it dropped flag types): right for A64 and x86, impossible
+for multi-word chains on an 8-bit machine.
+**Why:** a class of one register is the general case of which adjacency is a special case, and the
+allocator, the checker and rematerialisation already exist for it.
+
+## D993. Register units and sub-registers arrive with Bitty8
+*2026-12-16 · `retro-targets.md` § 2.4 · applies D162, D857*
+
+**Question:** D857 deferred units until a class pair aliases in a way register numbers do not show.
+Bitty8's D is A:B. Is that the trigger, and what of Bitty8's `long` in X:D or the 48K's `long long` in
+r1:r2?
+**Decision:** yes, it is the trigger. Bitty8's units are A, B, X and Y. D is {A, B}, with `hi` (A) and
+`lo` (B) sub-registers. The classes are `r8` {A, B}, `acc16` {D}, `ptr` {X, Y} and `r16` {D, X, Y}.
+Allocation counts pressure in units, as `mir.md` specifies. Convention pairs are not classes: a wide
+integer is limbs (D97), and the convention places a list of values in a list of registers
+(`Placed`, D894).
+**Alternatives:** *Pair super-registers and pseudo instructions* (LLVM AVR's `DREGS` and
+`AVRExpandPseudoInsts`): it hides meaning from the checks. *Treat D as a separate register*: wrong,
+since writing A changes D.
+**Why:** D162 already chose units. Bitty8 is where they are first needed, and A64 keeps one unit per
+register.
+
+## D994. An operand may accept a set of locations; the fold table is derived
+*2026-12-16 · `retro-targets.md` § 2.3*
+
+**Question:** Bitty8 has three 16-bit registers and one 16-bit accumulator, but nearly every ALU form
+takes `[SP+o]`. How does the allocator use the frame as the register file it is?
+**Decision:** a use operand may accept a set of locations (a register of a class, a frame slot, an
+immediate), stated as a family of forms with one semantics that differ in that operand's location.
+Selection emits the family. The spiller counts no reload at a use that accepts a slot. After
+allocation the concrete form follows the value's location. The fold table is derived: forms equal up
+to an operand's location.
+**Alternatives:** *Folding after allocation by hand-written tables* (LLVM's `X86InstrFoldTables`): the
+allocator prices every spill as unfoldable. *Zero page as imaginary registers* (LLVM-MOS): good code
+through a 6502-specific trick. *Keep everything in registers and copy* (b8cc pushes temporaries): two
+copies per operation on Bitty8.
+**Why:** the location choice belongs to the allocator, priced by the forms that can read each
+location, and the forms already say which can.
+
+## D995. Allocation is one cost problem with two solvers; an exact one for small files
+*2026-12-16 · `retro-targets.md` § 4 · refines D31*
+
+**Question:** does the decoupled SSA allocator suit a file of four registers with an accumulator, and
+is it the only allocator (D31)?
+**Decision:** allocation is stated once as a cost problem: a location for every value at every point,
+minimising frequency-weighted copies, spills, reloads and rematerialisations under the description's
+constraints. The decoupled SSA allocator stays the default solver. An exact solver, dynamic
+programming over a tree decomposition of the CFG (Krause, CC 2013; SDCC's allocator for Z80 and STM8),
+is built for files of at most eight allocatable units, first as a yardstick against the heuristic on
+Bitty8 and on small A64 functions. It is adopted where it wins within the compile-time contract. Both
+write one allocation table and pass one checker.
+**Alternatives:** *PBQP* (Scholz and Eckstein): handles irregular files, but is heuristic once its
+reductions stop. *Graph colouring with pair extensions* (AVR, SDCC's older allocator): beaten by both.
+*The heuristic alone*: no measure of how far it is from optimal on the machine where it matters most.
+**Why:** with four registers the exact problem is small, structured programs have small treewidth
+(Thorup), and a yardstick is how D259 already treats extraction.
+
+## D996. The frame without a link register, a frame pointer or a reserved scratch; saves as roles
+*2026-12-16 · `retro-targets.md` § 4 · refines D164–D166*
+
+**Question:** the frame pass needs a link register, a frame pointer and a scratch register the
+allocator never hands out. Bitty8 has no link register and only four registers. Its frame reach is
+255 bytes, unsigned. The 48K saves registers with `MOVEM` and builds frames with `LINK`.
+**Decision:** `link_register` and `frame_pointer` are optional. There is no reserved scratch: before
+allocation the frame pass bounds the frame (every slot, plus one per value that could spill), and if
+the bound exceeds the shortest reach the description gives, far slot accesses become address
+computations on virtual registers that the allocator sees. Slots are ordered by frequency-weighted use
+and the bytes a short form saves, within reach tiers derived from the immediate ranges. Saves and
+restores are roles, `save_set`, `restore_set` and optionally `restore_set_and_return`, each with its
+largest list: `MOVEM` (with `pc`) and `LINK`/`UNLK` on the 48K, `PUSH Y`/`POP Y` on Bitty8, `stp`/`ldp`
+on A64. An interrupt handler is a convention, not code. A64 keeps its scratch `x16`.
+**Alternatives:** *A reserved scratch everywhere*: a quarter of Bitty8's file. *Generate twice*
+(b8cc): measures the frame by compiling the function twice. *Keep the `frame` hook per target*: the
+generic frame would cover only A64.
+**Why:** every fact used here is already in the description, so the generic frame covers all three
+machines.
+
+## D997. The legal table has an availability row per operation family
+*2026-12-16 · `retro-targets.md` § 2.6 · refines D100; D101 becomes A64's row*
+
+**Question:** `LegalTable` lists register widths, assumes every operation exists at each, names
+routines only for division, and follows D101's "`i8` only at memory". Bitty8 has no multiply, shifts
+one bit at a time, has no 16-bit logic, and holds `i8` values in registers.
+**Decision:** for each family (`mul`, `div`/`rem`, a shift by a variable, a shift by a constant,
+`clz`/`ctz`/`popcnt`, each float operation) the table states the widths an instruction covers, then a
+routine with its name and its convention (a named CC), then an expansion. Register widths may include
+8, and `i8` and `i16` are legal values where a register holds them. A64's table becomes the row D101
+describes. A width that needs two byte forms (Bitty8's 16-bit `and`) is legal; selection composes it.
+**Alternatives:** *Per-target `legalize_custom` for each missing operation* (LLVM's custom lowering in
+MSP430 and AVR): the same choices re-implemented per target.
+**Why:** which operations a machine lacks, and which routine replaces each, is data that every
+small target states the same way.
+
+## D998. The runtime per target: Bitty8's own, the 48K's from EMIT's portable C builtins
+*2026-12-16 · `retro-targets.md` § 3 · adds a CC action to D157*
+
+**Question:** where do multiply, divide and soft float come from on each machine?
+**Decision:** Bitty8 links `libb8rt` as built. Its helper conventions are named CCs: `b8rt16` (left in
+D, right in X, result in D, clobbers A, B, X, F), the C convention, and a result written over the left
+operand's stack slot, which is a new CC action, `in_place(k)`. The 48K gets EMIT's portable builtins:
+C with compiler-rt's names and the C convention, compiled by cmit, soft float first, checked against
+the IR interpreter's exact IEEE arithmetic (D366). The C library is yalibc on both. The 48K needs a
+yalibc port, which belongs to another repository.
+**Alternatives:** *`classify_override` for the in-place helpers*: D157 says a use means a primitive is
+missing, and every stack-runtime target (6502, Z80) needs this one. *Vendor Berkeley SoftFloat*: a
+third-party dependency where an in-house oracle already exists. *Rewrite Bitty8's helpers*: they are
+tuned and tested (`rtcheck/`).
+**Why:** a runtime that exists and is checked is reused through conventions stated as data. One that
+does not exist is written once, portably, for every target that lacks it.
+
+## D999. Derived selection on these machines: multi-output inversion and a catalogue search
+*2026-12-16 · `retro-targets.md` § 5 · refines D262*
+
+**Question:** what do D262's levels give Bitty8 and the 48K, and what must their authors still write?
+**Decision:** level 0 extends to forms with several writes (registers and state units), each a pure
+expression. A form covers a tuple of e-classes, and an unread result is free. Level 1 is a bounded
+search against a finite catalogue (each legal key, each comparison predicate at each legal width, and
+a branch on each). The search enumerates compositions of two or three forms by data dependence (setter
+and reader, load and use, the byte forms of a pair's sub-registers, a chain through a state unit) and
+keeps those equal to an entry, judged exhaustively at 8 bits and at the boundary tier above. It then
+proves the survivors with the solver tier, and checks the table in. Level 2 is unchanged. Authors
+still write `materialize` where the default is poor, the roles, the conventions, idiom rules for
+anything longer than three forms, and `asm_only` marks.
+**Alternatives:** *Substitute and simplify with the mid-end's rules* (D262's wording): `N ≠ V` of a
+difference does not simplify to `slt` without rules written for it, so derivation would depend on a
+growing set of ad hoc rules. *Hand-written fused rules per target*: what the design exists to avoid.
+**Why:** the catalogue is finite, evaluation needs no simplifier, and the proof tiers already exist.
+This finds Bitty8's reversed unsigned compare, its byte-pair logic and its sticky-Z equality, and the
+48K's compare-free test after a load and `DBNZ`.
+
+## D1000. A form may have several guarded encodings; the shortest that holds is written
+*2026-12-16 · `retro-targets.md` § 2.9 · refines D155*
+
+**Question:** each of the 48K's 16-bit forms is a 32-bit instruction under an operand condition. Are
+they forms of their own, linked by `relaxes_to`?
+**Decision:** no. A form may carry several encodings, each with a guard over its operands (equality
+of two registers, a narrower range, a register subset). The encoder writes the shortest whose guard
+holds, and the decoder maps each back to the form. Size is a function of the operands, which
+extraction prices, and the allocator takes compressibility hints derived from the guards.
+`relaxes_to` stays for choices that depend on layout (branch reach).
+**Alternatives:** *Separate forms* (LLVM RISC-V's `C` instructions with compression after
+allocation): two statements of one meaning, and hints added years later by hand.
+**Why:** the 48K's manual itself says each 16-bit form behaves exactly as its expansion. One form with
+two encodings says that literally.
+
+## D1001. Code models as data; short absolute addressing as an address space
+*2026-12-16 · `retro-targets.md` § 2.8*
+
+**Question:** the 48K reaches a global in one instruction within ±64 KB of the PC, or in two through
+`ADDPC`. A 6502-style zero page has a one-byte absolute form. How is the choice stated?
+**Decision:** the 48K has code models: `small` (the default; one PC-relative instruction, and a link
+error naming any symbol out of reach) and `medium` (the `ADDPC` pair). A zero page is an address space
+whose section's relocation kind writes one unsigned byte, so selection picks the short form from the
+IR's type. Bitty8 needs neither.
+**Alternatives:** *Linker relaxation* (RISC-V): it needs relocations over two fields, which is D161's
+revisit trigger. *Always the long form*: wasteful on a machine whose speed is its size.
+**Why:** matching LLVM's code models is right: only the program's author knows the program's size.
+The address-space treatment needs no new concept.
+
+## D1002. Switch lowering is shared; a jump table is a role described as data
+*2026-12-16 · `retro-targets.md` § 2.10*
+
+**Question:** `switch` is a skeleton operation selected by target code. The 48K has `CASE` with an
+inline relative table; Bitty8 has `JMP X`.
+**Decision:** shared code chooses a compare chain, a binary search or a table by cost. The table is a
+role: its entry width, what an entry is relative to, whether the table is inline, and whether the
+form checks the bound.
+**Alternatives:** *Per-target switch lowering* (LLVM's `TargetLowering` hooks): the same algorithm
+in every target.
+**Why:** the choice among the three is target-independent; only the table's shape is the target's.
+
+## D1003. Bitty8 uses b8cc's ABI exactly; the 48K's sketch is completed and proposed
+*2026-12-16 · `retro-targets.md` § 7*
+
+**Question:** which calling conventions?
+**Decision:** Bitty8: b8cc's `docs/abi.md`, with `-mint32` and `-mdouble=32` as `abi` features, so
+objects of either compiler link with each other and with the yalibc and `libb8rt` b8cc builds. The
+48K: `spec.md`'s sketch, completed: types of 4 bytes or more aligned to 4; r1–r4, an 8-byte scalar in
+the next two registers if both remain, a struct up to 8 bytes in up to two registers or on the stack,
+never split; variadic arguments always on the stack; results in r1 or r1:r2, larger through a hidden
+pointer in r1; r9–r13 callee-saved, r13 the frame pointer when needed; `char` unsigned. This is EMIT's
+proposal to the isa79 project. EMIT does not edit isa79's spec.
+**Alternatives:** *A new Bitty8 convention passing arguments in registers*: faster, but it would cut
+EMIT off from the machine's existing library. *8-byte alignment on the 48K*: the machine has no
+8-byte access to gain from it.
+**Why:** on Bitty8 interoperation is worth more than a faster convention. On the 48K, EMIT is the
+first compiler, so the convention it fixes becomes the machine's.
+
+## D1004. EMIT's own object format for both machines; foreign formats as imports and as an oracle
+*2026-12-16 · `retro-targets.md` § 6 · applies D560–D565*
+
+**Question:** does EMIT write `.b8o` and `.k48o`, or its own format and a converter?
+**Decision:** EMIT's own format. Both machines' relocations fit D565's six formulas with no new one
+(the table is on the page). `emit-ld` gains flat-image output (base, entry, memory map, `.map`, `.sym`)
+and archives. `obj/` gains readers of `.b8o`/`.b8a`/`.k48o`/`.k48a`, so the projects' libraries link
+unchanged, and writers of the same formats, used as an oracle: `emit-ld` and the project's linker must
+make a byte-identical image.
+**Alternatives:** *Only the projects' formats*: two toolchains per target, against D560. *Only EMIT's*:
+every runtime and library rebuilt before the first program runs.
+**Why:** one toolchain for every target, which is the user's direction, without giving up what
+already works.
+
+## D1005. The oracles for each rung: the projects' assemblers and emulators, in runner members
+*2026-12-16 · `retro-targets.md` § 6 · applies D163*
+
+**Question:** what checks each rung, and how does EMIT depend on repositories outside its org?
+**Decision:** rung 2: the project's assembler library, fed by the derived printer in the project's
+dialect, compared byte for byte, with the results recorded. Rung 3: the derived MIR interpreter
+against the IR interpreter. Rungs 6 and 7: the project's emulator, the simulator derived from the
+description and the IR interpreter must agree. The emulators enter through a runner member per target
+(`b8run/`, `k48run/`), so no other member depends on them. Each platform's system calls are a small
+table beside its convention.
+**Alternatives:** *Recorded results only*: they cannot run new programs. *Shelling out to the tools*:
+slower, and a dependency on built binaries.
+**Why:** both emulators are sysl libraries with a `step`, and they define the machines.
+
+## D1006. Nothing below the IR assumes a 64-bit pointer
+*2026-12-16 · `retro-targets.md` § 2.7*
+
+**Question:** the IR takes its pointer width from the layout. Do the legaliser, the back end and the
+object writers?
+**Decision:** they must. The first Bitty8 item audits `legal/`, `backend/` and `obj/`, with a test at
+`ptr` = 16 for every place that sizes a pointer. `ptr` is legal as `i16` on Bitty8, and address
+arithmetic wraps at 16 bits (D940).
+**Why:** D8 chose Bitty8 partly to expose exactly these assumptions. The audit makes that deliberate.
+
+## D1007. Four corrections to `backends.md` § Small and odd targets
+*2026-12-16 · `retro-targets.md` § 8 · spec change*
+
+**Decision:** the table's claims "arithmetic only at 8 bits", "`fixed(A)`", "the allocator already
+honours both" and "the flat image of D37" are wrong (16-bit operations on D; either data register
+accumulates; one register per value and no units; D37 is superseded by D560). The first Bitty8 item
+corrects the page.
+**Why:** the table was written before Bitty8's ISA was read closely.
+
+## D1008. Instructions with no IR operation are described in full and marked `asm_only`
+*2026-12-16 · `retro-targets.md` § 2.11*
+
+**Question:** `DAA`, `EI`, `DI`, `HLT`, `TRAP` (Bitty8); `SYSCALL`, `WAIT` and the system forms (48K).
+**Decision:** each has its semantics (or the machine model's) and is marked `asm_only`, the dead-form
+check's exemption, until the IR has target intrinsics. Then they become level-0 rules over those.
+**Why:** the encoder, the printer and the simulator need them now; selection needs them only when the
+IR can name them.
+
+## D1009. What D163's steps 5–8 must include so these targets are cheap
+*2026-12-16 · `retro-targets.md` § 9 · refines D163*
+
+**Decision:** step 5 (proving the rules) is written over multi-output forms and state units. Step 6
+builds guarded encodings (D1000) and dialects. Step 7 has named callee conventions, `in_place(k)` and
+`Placed` lists for limbs. Step 8 builds register units and sub-registers, an optional link register and
+frame pointer, the frame roles, the jump-table role and the state roles. The shared pipeline
+(`foundation.md` item 7) takes a target's legal table in D997's shape. Extraction and costs (items 11
+and 12) price an encoding's size by its operands and run the catalogue search of D999.
+**Why:** each of these is cheap while the step is being built and costly to retrofit after A64 is
+the only user of the shape.
