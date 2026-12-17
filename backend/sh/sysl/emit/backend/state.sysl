@@ -1,0 +1,503 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.slices.{sort}
+import sh.sysl.emit.ir.{Func, Level, BlockId, InstId, ValueId}
+
+// Machine state as SSA values (`docs/mir.md § SSA in MIR`, D992, D1180–D1188). An operation's state
+// operands are implicit: derived from its form's effects (`state_ops_of`), never written by selection and
+// never held in the operand pool. Each unit of state (`nzcv.z`, `f.c`) is a class of one register, the
+// unit itself. A use of a unit reads the value of the nearest operation before it that sets the unit, on
+// every path; a clobber is the definition of a dead value. `stateFaults` checks that every use finds a
+// live value, and `repairState` is the allocator's part: a value that must survive a clobber of its unit
+// is recomputed from its setter or saved through the target's roles, and never spilled otherwise.
+
+// The units of state an operation reads, sets and clobbers, each an index into its target's units
+// (`state_units`), ascending. A unit it sets is never also among those it clobbers.
+struct StateOps derives Eq
+    uses: Buf[u32]
+    sets: Buf[u32]
+    clobbers: Buf[u32]
+
+    // Whether it writes unit `u`, setting or clobbering it.
+    writes(self, u: u32) -> bool = self.sets.contains(u) || self.clobbers.contains(u)
+
+// An operation that touches no state.
+no_state() -> StateOps = StateOps(buf(), buf(), buf())
+
+// Every unit of `states`, named as an effect names it (`nzcv.z`; a state with no units is its own one), in
+// the order of the states and, within one, from bit 0 up.
+state_units(states: Buf[StateDesc]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for sd in states
+        out.extend(state_atoms(states, sd.name).view())
+
+    out
+
+// The state each of `state_units(states)` belongs to, by its place in `states`.
+unit_states(states: Buf[StateDesc]) -> Buf[u32]
+    var out: Buf[u32] = buf()
+
+    for i in 0..<states.len()
+        for _ in state_atoms(states, states[i].name)
+            out.push(u32(i))
+
+    out
+
+// The implicit state operands of a form described as `d` (D1180): a unit an `EfReads` names is a use, one
+// an `EfSets` names a definition, and one only an `EfClobbers` names the definition of a dead value. A whole
+// state stands for each of its units. A name `states` does not declare adds nothing (`verify_target`
+// refuses it).
+state_ops_of[C](states: Buf[StateDesc], d: Desc[C]) -> StateOps
+    val units = state_units(states)
+    var uses: Buf[u32] = buf()
+    var sets: Buf[u32] = buf()
+    var clob: Buf[u32] = buf()
+
+    for e in d.effects
+        val (name, into) = e match
+            EfReads(s) -> (s, uses)
+            EfSets(s) -> (s, sets)
+            EfClobbers(s) -> (s, clob)
+
+        for a in state_atoms(states, name)
+            for k in 0..<units.len()
+                if units[k] == a && !into.contains(u32(k)) then into.push(u32(k))
+
+    var dead: Buf[u32] = buf()
+
+    for u in clob
+        if !sets.contains(u) then dead.push(u)
+
+    sort(uses.view_mut())
+    sort(sets.view_mut())
+    sort(dead.view_mut())
+    StateOps(uses, sets, dead)
+
+// -- the rule ---------------------------------------------------------------------------------------
+
+// What reaches the top of a block for one unit, on its worst path: a setter's value on every path, a
+// clobber (by the operation's index, a non-negative code), or nothing at all. A block that writes no unit
+// passes on what reaches it.
+private val R_SET: i64 = -1
+private val R_NONE: i64 = -2
+private val R_THROUGH: i64 = -3
+
+// The worse of two reaches: nothing over a clobber over a setter; of two clobbers, the earlier operation,
+// so the meet is a join of a finite lattice and the iteration ends. Nothing (`R_NONE`) is below every
+// operation's index, so the lesser of two that are not a setter is the worse.
+private worse(a: i64, b: i64) -> i64
+    if a == R_SET then return b
+
+    if b == R_SET then return a
+
+    if a < b then a else b
+
+// Each operation's state operands, by its index in `f.insts`.
+private opsOf[T: Target](f: &Func[T::L]) -> Buf[StateOps]
+    var out: Buf[StateOps] = buf()
+
+    for n in f.insts
+        out.push(T.state_ops(n.op))
+
+    out
+
+// Whether `op` is a save role's, whose read of a whole state copies it as it is, defined or not.
+private isSave[T: Target](op: T::L::Op, nstates: usize) -> bool
+    for s in 0..<nstates
+        T.save_state(u32(s)) match
+            Some((o, _)) -> if o == op then return true
+            None -> ()
+
+    false
+
+// What reaches the top of each block, by unit: at the entry, a setter's value for a state the function
+// starts with and nothing for any other; elsewhere the worst of what leaves each predecessor (`cfg_of`
+// lists only reachable ones).
+private stateIn[L: Level](f: &Func[L], cfg: Cfg, ops: Buf[StateOps], entry: Buf[bool]) -> Buf[Buf[i64]]
+    val nu = entry.len()
+    var last: Buf[Buf[i64]] = buf()
+    var inn: Buf[Buf[i64]] = buf()
+
+    for b in 0..<f.blocks.len()
+        var l = buf_filled(nu, R_THROUGH)
+
+        for i in f.block_at(BlockId(u32(b))).insts
+            for u in ops[i.ix()].sets
+                l[usize(u)] = R_SET
+
+            for u in ops[i.ix()].clobbers
+                l[usize(u)] = i64(i.ix())
+
+        last.push(l)
+        inn.push(buf_filled(nu, R_SET))
+
+    val top = cfg.rpo[0]
+
+    for u in 0..<nu
+        inn[top][u] = if entry[u] then R_SET else R_NONE
+
+    var changed = true
+
+    while changed
+        changed = false
+
+        for b in cfg.rpo
+            if b == top then continue
+
+            for u in 0..<nu
+                var w = R_SET
+
+                for p in cfg.preds[b]
+                    val o = if last[p][u] == R_THROUGH then inn[p][u] else last[p][u]
+
+                    w = worse(w, o)
+
+                if w != inn[b][u]
+                    inn[b][u] = w
+                    changed = true
+
+    inn
+end stateIn
+
+// Which units are live out of each block: read, on some path, before anything writes them. A save role's
+// read keeps nothing live.
+private stateLiveOut[T: Target](f: &Func[T::L], cfg: Cfg, ops: Buf[StateOps], nu: usize, nstates: usize) -> Buf[Buf[bool]]
+    var out: Buf[Buf[bool]] = buf()
+    var inn: Buf[Buf[bool]] = buf()
+
+    for _ in 0..<f.blocks.len()
+        out.push(buf_filled(nu, false))
+        inn.push(buf_filled(nu, false))
+
+    var changed = true
+
+    while changed
+        changed = false
+
+        var k = cfg.rpo.len()
+
+        while k > 0
+            k -= 1
+
+            val b = cfg.rpo[k]
+
+            for u in 0..<nu
+                var o = false
+
+                for s in cfg.succs[b]
+                    if inn[s][u] then o = true
+
+                out[b][u] = o
+
+                var live = o
+                val is = f.block_at(BlockId(u32(b))).insts
+                var j = is.len()
+
+                while j > 0
+                    j -= 1
+
+                    val n = ops[is[j].ix()]
+
+                    if n.writes(u32(u)) then live = false
+
+                    if n.uses.contains(u32(u)) && !isSave[T](f.inst_at(is[j]).op, nstates) then live = true
+
+                if live != inn[b][u]
+                    inn[b][u] = live
+                    changed = true
+
+    out
+end stateLiveOut
+
+// A use of a state value the rule refuses: the operation, its block, and why.
+struct StateFault derives Eq
+    inst: InstId
+    block: BlockId
+    message: string
+
+// How one unit a use reads went wrong: nothing sets it, a clobber in its block stands after its value, or
+// a clobber in another block reaches its block. `wit` is the clobber's index.
+private enum Why derives Eq
+    WhNone
+    WhClobber(wit: i64)
+    WhInto(wit: i64)
+
+// Block `b` as a message names it: `^name`, or `block 3` where it has no name.
+block_text[L: Level](f: &Func[L], b: BlockId) -> string
+    val name = f.block_at(b).name
+
+    if name != "" then s"^${name}" else s"block ${u32(b)}"
+
+private why_text[T: Target](f: &Func[T::L], b: BlockId, w: Why, name: string) -> string = w match
+    WhNone -> s"reads ${name}, which nothing before it sets"
+    WhClobber(c) ->
+        val op = f.insts[usize(c)].op
+
+        if T.is_call(op) then s"reads ${name} across the call `${T.op_word(op)}`, which destroys it"
+        else s"reads ${name}, but the `${T.op_word(op)}` before it clobbers it"
+    WhInto(c) ->
+        val n = f.insts[usize(c)]
+
+        s"reads ${name}, live into ${block_text(f, b)}, but the `${T.op_word(n.op)}` in ${block_text(f, n.block)} clobbers it"
+
+// What is wrong with a use of a unit whose setter in the block is `src` (-1: none), whose last clobber
+// since is `clob` (-1: none), and to whose block `inn` reaches, or `None`.
+private whyOf(src: i64, clob: i64, inn: i64, allocated: bool) -> Option[Why]
+    if clob >= 0
+        if src >= 0 && !allocated then return None
+
+        if src < 0 && inn == R_NONE then return Some(WhNone)
+
+        return Some(WhClobber(clob))
+
+    if src >= 0 || inn == R_SET then return None
+
+    if inn == R_NONE then Some(WhNone) else Some(WhInto(inn))
+
+// Every use of state in `f` that finds no live value (D992, D1182), in block order: a unit nothing sets
+// before the use on some path; a unit a clobber in another block reaches; and, once `allocated`, a unit
+// clobbered or destroyed by a call between its setter and the use in one block. Before allocation that
+// last is the allocator's to repair (`repairState`) where the setter is in the use's block, and a fault
+// otherwise. A use reading several units of one state that fail alike is one fault, naming the state where
+// they are all of it.
+stateFaults[T: Target](f: &Func[T::L], allocated: bool) -> Buf[StateFault]
+    var out: Buf[StateFault] = buf()
+    val states = T.states()
+    val names = state_units(states)
+    val nu = names.len()
+
+    if !f.is_defined() then return out
+
+    val owner = unit_states(states)
+    var entry: Buf[bool] = buf()
+
+    for u in 0..<nu
+        entry.push(states[usize(owner[u])].entry)
+
+    val ops = opsOf[T](f)
+    val cfg = cfg_of(f)
+    val inn = stateIn(f, cfg, ops, entry)
+
+    for b in cfg.rpo
+        val bid = BlockId(u32(b))
+        // Per unit: the setter of its value in this block, or -1 where it comes from the predecessors; and
+        // the last clobber since, or -1.
+        var src: Buf[i64] = buf_filled(nu, -1)
+        var clob: Buf[i64] = buf_filled(nu, -1)
+
+        for i in f.block_at(bid).insts
+            val n = ops[i.ix()]
+            var whys: Buf[Option[Why]] = buf_filled(nu, None)
+
+            if !isSave[T](f.inst_at(i).op, states.len())
+                for u in n.uses
+                    whys[usize(u)] = whyOf(src[usize(u)], clob[usize(u)], inn[b][usize(u)], allocated)
+
+            for s in 0..<states.len()
+                var done: Buf[bool] = buf_filled(nu, false)
+
+                for u in 0..<nu
+                    if owner[u] != u32(s) || done[u] then continue
+
+                    whys[u] match
+                        Some(w) ->
+                            var group: Buf[string] = buf()
+                            var all = true
+
+                            for v in 0..<nu
+                                if owner[v] != u32(s) then continue
+
+                                if whys[v] == Some(w)
+                                    group.push(names[v])
+                                    done[v] = true
+                                else
+                                    all = false
+
+                            val name = if all then states[s].name else group.join(", ")
+
+                            out.push(StateFault(i, bid, why_text[T](f, bid, w, name)))
+                        None -> ()
+
+            for u in n.sets
+                src[usize(u)] = i64(i.ix())
+                clob[usize(u)] = -1
+
+            for u in n.clobbers
+                clob[usize(u)] = i64(i.ix())
+
+    out
+end stateFaults
+
+// -- the allocator's part --------------------------------------------------------------------------
+
+// A use that reads a value its block's setter made, across a clobber: the block, the use's place in it,
+// the unit, the setter, the first clobber after it, and every unit's setter at the use (-1 for none in
+// the block).
+private struct Break
+    b: usize
+    at: usize
+    unit: u32
+    setter: InstId
+    clobber: InstId
+    src: Buf[i64]
+
+// The first use of `f`, in block order, that a clobber parts from its setter in its block.
+private firstBreak[T: Target](f: &Func[T::L], cfg: Cfg, ops: Buf[StateOps], nu: usize, nstates: usize) -> Option[Break]
+    for b in cfg.rpo
+        val is = f.block_at(BlockId(u32(b))).insts
+        var src: Buf[i64] = buf_filled(nu, -1)
+        var first: Buf[i64] = buf_filled(nu, -1)
+
+        for at in 0..<is.len()
+            val i = is[at]
+            val n = ops[i.ix()]
+
+            if !isSave[T](f.inst_at(i).op, nstates)
+                for u in n.uses
+                    val k = usize(u)
+
+                    if src[k] >= 0 && first[k] >= 0
+                        return Some(Break(b, at, u, InstId(u32(src[k])), InstId(u32(first[k])), src))
+
+            for u in n.sets
+                src[usize(u)] = i64(i.ix())
+                first[usize(u)] = -1
+
+            for u in n.clobbers
+                if first[usize(u)] < 0 then first[usize(u)] = i64(i.ix())
+
+    None
+
+// Whether unit `u` is read at or after place `at` of block `b` before anything writes it.
+private liveFrom[T: Target](f: &Func[T::L], ops: Buf[StateOps], out: Buf[Buf[bool]], b: usize, at: usize, u: u32, nstates: usize) -> bool
+    val is = f.block_at(BlockId(u32(b))).insts
+
+    for k in at..<is.len()
+        val n = ops[is[k].ix()]
+
+        if n.uses.contains(u) && !isSave[T](f.inst_at(is[k]).op, nstates) then return true
+
+        if n.writes(u) then return false
+
+    out[b][usize(u)]
+
+// Why recomputing setter `s` just before the use breaks nothing, or "": it has no effects, reads no
+// state, and each unit it writes either already holds its value or is read by nothing after.
+private rematBlocker[T: Target](f: &Func[T::L], ops: Buf[StateOps], out: Buf[Buf[bool]], k: Break, names: Buf[string], nstates: usize) -> string
+    val op = f.inst_at(k.setter).op
+    val w = T.op_word(op)
+
+    if T::L.desc(op).effects != 0 then return s"the `${w}` that sets it has effects"
+
+    val n = ops[k.setter.ix()]
+
+    if !n.uses.is_empty() then return s"the `${w}` that sets it reads state"
+
+    for u in n.sets
+        if k.src[usize(u)] != i64(k.setter.ix()) && liveFrom[T](f, ops, out, k.b, k.at, u, nstates)
+            return s"recomputing the `${w}` that sets it would overwrite ${names[usize(u)]}, which is live"
+
+    for u in n.clobbers
+        if liveFrom[T](f, ops, out, k.b, k.at, u, nstates)
+            return s"recomputing the `${w}` that sets it would overwrite ${names[usize(u)]}, which is live"
+
+    ""
+
+// Why bracketing the clobber with the target's save and restore of the unit's state breaks something, or
+// "": the target has the roles, and no unit of the state the clobber sets is read after it. The clobber
+// stands before the use in its block, so it never ends the block.
+private saveBlocker[T: Target](f: &Func[T::L], ops: Buf[StateOps], out: Buf[Buf[bool]], k: Break, states: Buf[StateDesc], names: Buf[string], owner: Buf[u32]) -> string
+    val st = owner[usize(k.unit)]
+    val sname = states[usize(st)].name
+
+    if T.save_state(st).is_none() || T.restore_state(st).is_none() then return s"the target cannot save state '${sname}'"
+
+    val op = f.inst_at(k.clobber).op
+    val is = f.block_at(BlockId(u32(k.b))).insts
+    var at: usize = 0
+
+    for j in 0..<is.len()
+        if is[j] == k.clobber then at = j
+
+    for u in ops[k.clobber.ix()].sets
+        if owner[usize(u)] == st && liveFrom[T](f, ops, out, k.b, at + 1, u, states.len())
+            return s"restoring state '${sname}' would overwrite ${names[usize(u)]}, which the `${T.op_word(op)}` sets"
+
+    ""
+
+// Keeps every state value a use reads across the clobbers its block puts between them (D992, D1184):
+// recomputes the setter just before the use where `rematBlocker` finds nothing, else brackets the first
+// clobber with the target's save and restore of the state where `saveBlocker` finds nothing, and refuses
+// the function otherwise. Each step mends one use and breaks none, so the walk ends. Answers how many
+// steps it took.
+repairState[T: Target](f: &Func[T::L]) -> Result[u32, string]
+    val states = T.states()
+    val names = state_units(states)
+    val nu = names.len()
+
+    if !f.is_defined() then return Ok(0)
+
+    val owner = unit_states(states)
+    val cfg = cfg_of(f)
+    var made: u32 = 0
+
+    loop
+        val ops = opsOf[T](f)
+        val k = firstBreak[T](f, cfg, ops, nu, states.len()) match
+            Some(x) -> x
+            None -> return Ok(made)
+        val out = stateLiveOut[T](f, cfg, ops, nu, states.len())
+        val bid = BlockId(u32(k.b))
+        val use = f.block_at(bid).insts[k.at]
+        val why_remat = rematBlocker[T](f, ops, out, k, names, states.len())
+
+        if why_remat == ""
+            val s = f.inst_at(k.setter)
+            var args: Buf[ValueId] = buf()
+            var tys: Buf[T::L::Ty] = buf()
+
+            args.extend(f.args(k.setter))
+
+            for r in 0..<s.nresults
+                tys.push(f.type_of(s.result(r)))
+
+            for i in takeBlock(f, bid)
+                if i == use then make(f, bid, s.op, args, tys, f.inst_at(use).loc)
+
+                keep(f, bid, i)
+
+            made += 1
+            continue
+
+        val why_save = saveBlocker[T](f, ops, out, k, states, names, owner)
+
+        if why_save == ""
+            val st = owner[usize(k.unit)]
+            val (save, ty) = T.save_state(st).unwrap()
+            val restore = T.restore_state(st).unwrap()
+            val loc = f.inst_at(k.clobber).loc
+
+            for i in takeBlock(f, bid)
+                if i == k.clobber
+                    var none: Buf[ValueId] = buf()
+                    val v = makeValue(f, bid, save, none, ty, loc)
+
+                    keep(f, bid, i)
+
+                    var one: Buf[ValueId] = buf()
+
+                    one.push(v)
+                    makeEffect(f, bid, restore, one, loc)
+                else
+                    keep(f, bid, i)
+
+            made += 1
+            continue
+
+        val w = T.op_word(f.inst_at(use).op)
+        val c = T.op_word(f.inst_at(k.clobber).op)
+
+        return Err(s"@${f.name}: ${block_text(f, bid)}: `${w}` reads ${names[usize(k.unit)]} across the `${c}` that clobbers it; ${why_remat}, and ${why_save}")
+end repairState

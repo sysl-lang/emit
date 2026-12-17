@@ -280,8 +280,9 @@ space beyond the fixed area), `ret`, `trap`, and `kill` (a value's last use, for
 (`docs/ir.md § Storage`); it is that shape, at another level. **Decided (Claude, 2026-12-10, D118):**
 AArch64's level as built: classes `gpr32`/`gpr64` (views of one register) and `fpr32`/`fpr64` (the
 `s` and `d` views of a floating-point register, D362); the
-descriptor's typing part gives the result's class, the operands' and the flags' use; the flags are no
-value, and a reader needs a setter before it in its block with no call between; the verifier checks
+descriptor's typing part gives the result's class and the operands'; the flags are implicit state
+operands derived from each form's effects (§ SSA in MIR; D118's flags rule is superseded by D1182); the
+verifier checks
 classes, every immediate's encoding, `arg` placement, and the registers of returns and calls — a
 general class in a general register, a floating-point class in `d0`–`d7`.
 
@@ -351,9 +352,28 @@ function with a table of registers; its checker and interpreter are physical (D1
 followed by a copy or a spill store (D139). The post-allocation checker's rules, with the messages
 they give, are in `backend/check.sysl`.
 
-The flags register (NZCV on AArch64) is not allocated. Selection only emits a flags use in the same
-block as its def, with no flags-writing instruction between; the verifier checks it, and
-rematerialisation never moves a flags def.
+**Machine state is values (D992, D1180–D1185; `backend/state.sysl`).** Each instruction uses and
+defines units of state (`nzcv.z`, Bitty8's `f.c`) as **implicit operands**, derived from its form's
+effects and never stored or printed. A read is a use, a set is a definition, and a clobber is the
+definition of a dead value. Each unit is a class of exactly one register, the unit itself. A use reads
+the value of the nearest operation before it that sets the unit, on every path. A state declared
+`entry` (A64's `fpcr` and `fpsr`, Bitty8's `sp`) is defined where the function starts. Any other state
+is undefined until something sets it.
+
+The verifier checks **liveness**, not adjacency. On every path a use finds a setter, and no clobber
+in another block stands between that setter and the use. Once allocated, no clobber or call stands
+between them in one block either. Before allocation, a clobber between a setter and its use in one
+block is the allocator's to repair. It runs first: it **recomputes the setter** just before the use
+where the setter has no effects, reads no state, and overwrites nothing live. Otherwise it **brackets
+the clobber** with the target's `save_state` and `restore_state` roles, where the description fills
+them. Otherwise it refuses the function. A state value is never spilled; a saved copy is an ordinary
+value. Setting the flags beside their reader is therefore what A64's selection happens to do, not a
+rule. Bitty8's `ADD D / ST / LD / ADC D` is legal MIR, because the load sets N, Z and V and keeps C.
+
+**Spec change (2026-12-17, D1182).** This replaces "Selection only emits a flags use in the same block
+as its def, with no flags-writing instruction between; the verifier checks it, and rematerialisation
+never moves a flags def." That rule is the special case in which every state value lives for one
+instruction, and it cannot express a carry kept across a load.
 
 **Decided (Claude, 2026-12-10, D31):** SSA-based allocation as EMIT's only allocator, replacing
 the roadmap's "linear scan first" — it is little more code than linear scan, gives better results,
@@ -431,7 +451,8 @@ At each stage, for every instruction: the opcode's operand kinds and register cl
 immediate fits its encoding; tied and early-clobber constraints hold. In SSA stages, each virtual
 register is defined once and dominates its uses. After allocation: no virtual register remains, no
 two live values share a physical register, a call's clobbered registers are dead across it, and
-the flags rule above holds. After the frame pass: every frame operand is resolved, and each distance
+every state value is live in its unit at each use, with no clobber or call between it and its setter
+(§ SSA in MIR, D1182). After the frame pass: every frame operand is resolved, and each distance
 from the stack pointer fits the instruction that reads it (the frame checker, D194); and each
 callee-saved register a value lives in, general or floating-point, is saved by the prologue and
 restored before every return (D370). That the stack

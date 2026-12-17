@@ -425,6 +425,9 @@ Generic passes ask for instructions by **role**, and the description answers wit
 operand mapping (D158): `copy(class → class)`, `spill(class)`, `reload(class)`, `jump`,
 `branch(cond)`, `call_direct`, `call_indirect`, `ret`, `sp_adjust(imm)`, `load_imm(class)`,
 `frame_addr`. A role is data, and the description checks verify that the required ones are filled.
+The optional `save_state(state)` and `restore_state(state)` (`TargetDesc.state_roles`, D1183) keep a
+flag state across an operation that clobbers it, through one register value. A64 fills neither, and
+`verify_target` checks each one a target fills.
 
 What can't be data is a **hook**. This is the whole list. Adding one is a design change with its own
 decision.
