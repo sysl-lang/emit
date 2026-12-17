@@ -1,0 +1,473 @@
+module sh.sysl.emit.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.replace_all
+import sh.sysl.emit.ir.*
+import sh.sysl.emit.interp.{IVal, int_val, poison_val, eval_int, RVals, same}
+
+// Selection by extraction on the back session (`select.sysl`, D1290–D1296): machine rules add machine
+// nodes beside the nodes they match, extraction prices both, elaboration writes a picked machine node as
+// its pattern and records a pick, and the audit and class consistency hold each machine node to its node.
+
+private val R0 = MpReg(0, 32)
+private val R1 = MpReg(1, 32)
+private val R2 = MpReg(2, 32)
+
+private op2(op: Op, a: MPat, b: MPat) -> MPat
+    var args: Buf[MPat] = buf()
+
+    args.push(a)
+    args.push(b)
+    MpOp(op, 32, args)
+
+private val ADD = OpArith(ArAdd, OvWrap)
+private val MUL = OpArith(ArMul, OvWrap)
+private val SHL = OpShift(ShShl, AmMod)
+
+// An immediate below 256.
+private small(k: u32, v: u64) -> bool = v < 256
+
+// A machine's rules, at 32 bits: `madd` (a × b + c), `addsh` (a + (b << k), k < 32), `addi` (a + k,
+// k < 256), and `add`, `mul` and `shl` (by an immediate below 256) over registers.
+private rules() -> Buf[MachRule]
+    var out: Buf[MachRule] = buf()
+
+    out.push(MachRule("madd", op2(ADD, op2(MUL, R0, R1), R2), 3, small))
+    out.push(MachRule("addsh", op2(ADD, R0, op2(SHL, R1, MpImm(2, 32))), 3, (k: u32, v: u64) -> v < 32))
+    out.push(MachRule("addi", op2(ADD, R0, MpImm(1, 32)), 2, small))
+    out.push(MachRule("add", op2(ADD, R0, R1), 2, small))
+    out.push(MachRule("mul", op2(MUL, R0, R1), 2, small))
+    out.push(MachRule("shl", op2(SHL, R0, MpImm(1, 32)), 2, small))
+    out
+
+// A table of a 32- and 64-bit machine with `i1` conditions, refusing every operation `refused` names,
+// with the machine rules `ms`.
+private machine(m: &Module, refused: string, ms: Buf[MachRule]) -> Legality =
+    Legality((ty: TypeId) -> m.type_at(ty) match
+            TInt(bits) -> bits == 1 || bits == 32 || bits == 64
+            TPtr(_) -> true
+            _ -> false,
+        (op: Op, args: Buf[TypeId], amount: Option[u64]) -> !refused.contains(op_word(op)), Some(mach_table(ms)))
+
+// The back session over `@main(params) -> result` with `text`, on `machine(m, refused, ms)`.
+private session_over(params: string, result: string, text: string, refused: string, ms: Buf[MachRule]) -> (&Module, &Session)
+    val m = parsed(s"emit 1\n\nfunc @main(${params}) -> ${result} {\n${text}}\n")
+    val f = subject(m)
+    val g = flow_of(f)
+    val d = dominators(g)
+
+    (m, session_on(m, f, g, d, loop_forest(g, d), rule_table(), budget_of(O1), unit_costs(), escaped_globals(m), true, Some(machine(m, refused, ms))))
+
+// The function elaborated from `s`, its body's lines joined by `; `, then ` | ` and each pick: the root,
+// the rule and the operands.
+private written(m: &Module, s: &Session, params: string, result: string) -> string
+    val a = s.audit()
+
+    if a != "" then return s"audit: ${a}"
+
+    val c = s.consistent(24)
+
+    if c != "" then return s"consistency: ${c}"
+
+    m.funcs[0] = s.elaborate()
+
+    val v = verify_text(m)
+
+    if v != "" then return s"verify: ${v}"
+
+    val lines = replace_all(replace_all(print_module(m), "\n", "; "), "    ", "")
+    var out = replace_all(lines, s"emit 1; ; func @main(${params}) -> ${result} {; ", "")
+
+    if out.ends_with("; }; ") then out = out[0..<out.len - 5]
+
+    out + picks_text(m.funcs[0], s.picks, s.mtable.unwrap())
+
+private picks_text(f: &Function, picks: Buf[Pick], t: MachTable) -> string
+    var out = ""
+
+    for p in picks
+        var ops: Buf[string] = buf()
+
+        for o in p.ops
+            ops.push(value_text(f, o))
+
+        out = out + s" | ${value_text(f, p.root)} ${t.rules[usize(p.rule)].name}(${ops.join(", ")})"
+
+    out
+
+// Value `v` of `f` by its name, or by its number where it has none.
+private value_text(f: &Function, v: ValueId) -> string =
+    if f.values[usize(u32(v))].name != "" then s"%${f.values[usize(u32(v))].name}" else s"%${u32(v)}"
+
+private selected(params: string, result: string, text: string, refused: string = "", ms: Buf[MachRule] = rules()) -> string
+    val (m, s) = session_over(params, result, text, refused, ms)
+
+    written(m, s, params, result)
+
+// The machine nodes of the graph `s` built, a line each.
+private machine_lines(s: &Session) -> string
+    var out = ""
+
+    for line in s.text().split("\n")
+        if line.contains(" machine ") then out = out + line + "\n"
+
+    out
+
+// -- the table ------------------------------------------------------------------------------------------
+
+// The table lists each rule under its root's word, in order; a pattern whose root is no operation is
+// under none.
+@test
+select_the_table_lists_rules_by_their_root()
+    var ms = rules()
+
+    ms.push(MachRule("copy", R0, 1, small))
+
+    val t = mach_table(ms)
+
+    assert_eq(mach_candidates(t, OpArith(ArAdd, OvPoison(SgS))).len(), 4)
+    assert_eq(mach_candidates(t, OpArith(ArAdd, OvWrap))[0], 0)
+    assert_eq(mach_candidates(t, OpArith(ArAdd, OvWrap))[3], 3)
+    assert_eq(mach_candidates(t, OpArith(ArMul, OvWrap))[0], 4)
+    assert_eq(mach_candidates(t, OpShift(ShShl, AmPoison))[0], 5)
+    assert_eq(mach_candidates(t, OpBit(BwAnd)).len(), 0)
+    assert_eq(t.lists.len(), 3)
+
+// A pattern as messages write it.
+@test
+select_a_pattern_as_text()
+    var args: Buf[MPat] = buf()
+
+    args.push(MpReg(0, 64))
+    assert_eq(mpat_text(rules()[0].pat), "add.wrap(mul.wrap(%0:32, %1:32), %2:32)")
+    assert_eq(mpat_text(rules()[1].pat), "add.wrap(%0:32, shl.mod(%1:32, #2:32))")
+    assert_eq(mpat_text(MpLit(255, 8)), "0xff:8")
+    assert_eq(mpat_text(MpLit(0, 1)), "0x0:1")
+    assert_eq(mpat_text(MpOp(OpExt(true, TypeId(0)), 64, args)), "ext.s:64(%0:64)")
+    assert_eq(mpat_text(MpOp(OpExt(false, TypeId(0)), 64, args)), "ext.u:64(%0:64)")
+    assert_eq(mpat_text(MpOp(OpTrunc(TrWrap, TypeId(0)), 32, args)), "trunc.wrap:32(%0:64)")
+
+// -- which operations a pattern operation stands for (D1292) --------------------------------------------
+
+@test
+select_a_wrap_pattern_takes_every_poison_mode_and_nothing_else()
+    for k in [ArAdd, ArSub, ArMul]
+        assert(mach_like(OpArith(k, OvWrap), OpArith(k, OvWrap)))
+        assert(mach_like(OpArith(k, OvWrap), OpArith(k, OvPoison(SgS))))
+        assert(mach_like(OpArith(k, OvWrap), OpArith(k, OvPoison(SgU))))
+        assert(mach_like(OpArith(k, OvWrap), OpArith(k, OvPoison(SgSU))))
+        assert(!mach_like(OpArith(k, OvWrap), OpArith(k, OvTrap(SgS))))
+        assert(!mach_like(OpArith(k, OvWrap), OpArith(k, OvFlag(SgU))))
+        assert(!mach_like(OpArith(k, OvPoison(SgS)), OpArith(k, OvWrap)))
+
+    assert(!mach_like(OpArith(ArAdd, OvWrap), OpArith(ArSub, OvWrap)))
+    assert(mach_like(OpNeg(OvWrap), OpNeg(OvPoison(SgS))))
+    assert(mach_like(OpNeg(OvWrap), OpNeg(OvWrap)))
+    assert(!mach_like(OpNeg(OvWrap), OpNeg(OvTrap(SgU))))
+    assert(!mach_like(OpNeg(OvWrap), OpAbs(OvWrap)))
+
+@test
+select_a_mod_shift_takes_a_poison_one_of_its_kind()
+    for k in [ShShl, ShShrS, ShShrU]
+        assert(mach_like(OpShift(k, AmMod), OpShift(k, AmMod)))
+        assert(mach_like(OpShift(k, AmMod), OpShift(k, AmPoison)))
+        assert(!mach_like(OpShift(k, AmPoison), OpShift(k, AmMod)))
+
+    assert(!mach_like(OpShift(ShShl, AmMod), OpShift(ShShrU, AmMod)))
+
+@test
+select_an_extension_keeps_its_sign_and_a_wrap_trunc_takes_every_mode()
+    assert(mach_like(OpExt(true, TypeId(0)), OpExt(true, TypeId(7))))
+    assert(!mach_like(OpExt(true, TypeId(0)), OpExt(false, TypeId(0))))
+    assert(mach_like(OpTrunc(TrWrap, TypeId(0)), OpTrunc(TrPoisonS, TypeId(3))))
+    assert(mach_like(OpTrunc(TrWrap, TypeId(0)), OpTrunc(TrPoisonU, TypeId(3))))
+    assert(mach_like(OpTrunc(TrWrap, TypeId(0)), OpTrunc(TrWrap, TypeId(3))))
+    assert(!mach_like(OpTrunc(TrPoisonS, TypeId(0)), OpTrunc(TrWrap, TypeId(0))))
+
+@test
+select_any_other_operation_is_itself()
+    assert(mach_like(OpBit(BwAnd), OpBit(BwAnd)))
+    assert(!mach_like(OpBit(BwAnd), OpBit(BwOr)))
+    assert(mach_like(OpDiv(DvDivS, DmPoison), OpDiv(DvDivS, DmPoison)))
+    assert(!mach_like(OpDiv(DvDivS, DmPoison), OpDiv(DvDivS, DmTrap)))
+    assert(mach_like(OpNot, OpNot))
+    assert(!mach_like(OpCount(CtClz), OpCount(CtCtz)))
+
+// Every node a pattern operation stands for is refined by it, for every input, poison among them, at
+// every width from 1 to 6: where the node is not poison the two are equal (D1292).
+@test
+select_every_mode_a_pattern_takes_is_refined_by_it()
+    val pairs: Buf[(Op, Op)] = buf()
+
+    for k in [ArAdd, ArSub, ArMul]
+        for s in [SgS, SgU, SgSU]
+            pairs.push((OpArith(k, OvWrap), OpArith(k, OvPoison(s))))
+
+    for s in [SgS, SgU]
+        pairs.push((OpNeg(OvWrap), OpNeg(OvPoison(s))))
+
+    for k in [ShShl, ShShrS, ShShrU]
+        pairs.push((OpShift(k, AmMod), OpShift(k, AmPoison)))
+
+    var tried: u64 = 0
+
+    for (p, op) in pairs
+        assert(mach_like(p, op))
+
+        val unary = op is OpNeg(_)
+
+        for n in 1..<7
+            val top = u64(1) << u64(n)
+
+            for a in 0..<top + 1
+                for b in 0..<(if unary then u64(1) else top + 1)
+                    var args: Buf[IVal] = buf()
+
+                    args.push(if a == top then poison_val(n) else int_val(n, int_words(n, i64(a))))
+
+                    if !unary then args.push(if b == top then poison_val(n) else int_val(n, int_words(n, i64(b))))
+
+                    val want = eval_int(op, args, n)
+                    val got = eval_int(p, args, n)
+
+                    tried += 1
+
+                    want match
+                        RVals(w) -> if !w[0].poison
+                            got match
+                                RVals(g) -> assert(!g[0].poison && same(g[0].w, w[0].w))
+                                _ -> assert(false)
+                        _ -> ()
+
+    assert_eq(tried, 68880)
+
+// A `trunc.wrap` refines a `trunc.poison` from every width from 2 to 7 to every narrower one.
+@test
+select_a_wrap_trunc_refines_a_poison_one()
+    var tried: u64 = 0
+
+    for m in [TrPoisonS, TrPoisonU]
+        for from in 2..<8
+            for to in 1..<from
+                for a in 0..<(u64(1) << u64(from)) + 1
+                    var args: Buf[IVal] = buf()
+
+                    args.push(if a == u64(1) << u64(from) then poison_val(from) else int_val(from, int_words(from, i64(a))))
+
+                    val want = eval_int(OpTrunc(m, TypeId(0)), args, to)
+                    val got = eval_int(OpTrunc(TrWrap, TypeId(0)), args, to)
+
+                    tried += 1
+
+                    want match
+                        RVals(w) -> if !w[0].poison
+                            got match
+                                RVals(g) -> assert(!g[0].poison && same(g[0].w, w[0].w))
+                                _ -> assert(false)
+                        _ -> ()
+
+    assert_eq(tried, 2610)
+
+// -- machine nodes and what extraction picks (D1290, D1293) ---------------------------------------------
+
+private val FUSED = "%m = mul.wrap %a, %b\n%y = add.wrap %m, %c\nret %y\n"
+
+// A multiply and an add are one `madd`: written as its pattern, its add the pick's root.
+@test
+select_a_fused_pattern_is_one_machine_node()
+    assert_eq(selected("%a: i32, %b: i32, %c: i32", "i32", FUSED), "%0 = mul.wrap %a, %b; %y = add.wrap %0, %c; ret %y | %y madd(%a, %b, %c)")
+
+// The graph: `madd` and `add` beside the add, `mul` beside the multiply.
+@test
+select_the_machine_nodes_of_a_graph()
+    val (_, s) = session_over("%a: i32, %b: i32, %c: i32", "i32", FUSED, "", rules())
+
+    assert_eq(machine_lines(s), "g5 = machine 'mul' for g2 g0 g1\ng6 = machine 'madd' for g4 g0 g1 g3\ng7 = machine 'add' for g4 g2 g3\n")
+
+// The pattern is found whichever operand of a commutative operation the multiply is, and in a `poison`
+// mode as in `wrap`.
+@test
+select_a_pattern_is_found_in_either_order_and_any_poison_mode()
+    assert_eq(selected("%a: i32, %b: i32, %c: i32", "i32", "%m = mul.poison.s %a, %b\n%y = add.poison.su %c, %m\nret %y\n"),
+        "%0 = mul.wrap %a, %b; %y = add.wrap %0, %c; ret %y | %y madd(%a, %b, %c)")
+
+// A product two adds read is a `madd` in each: one instruction an add, the product's own gone.
+@test
+select_a_shared_product_folds_into_each_reader()
+    assert_eq(selected("%a: i32, %b: i32, %c: i32, %d: i32", "i32", "%m = mul.wrap %a, %b\n%y = add.wrap %m, %c\n%z = add.wrap %m, %d\n%r = xor %y, %z\nret %r\n"),
+        "%0 = mul.wrap %a, %b; %y = add.wrap %0, %c; %1 = mul.wrap %a, %b; %z = add.wrap %1, %d; %r = xor %y, %z; ret %r | " +
+        "%y madd(%a, %b, %c) | %z madd(%a, %b, %d)")
+
+// A product the function also returns is made once for that; the add takes it in a `madd` all the same,
+// which costs one instruction as the add would.
+@test
+select_a_product_needed_elsewhere_is_made_once()
+    assert_eq(selected("%a: i32, %b: i32, %c: i32", "(i32, i32)", "%m = mul.wrap %a, %b\n%y = add.wrap %m, %c\nret %y, %m\n"),
+        "%m = mul.wrap %a, %b; %0 = mul.wrap %a, %b; %y = add.wrap %0, %c; ret %y, %m | %m mul(%a, %b) | %y madd(%a, %b, %c)")
+
+// An immediate the rule takes is one; a constant it does not is a register the selector makes, so the
+// hand selector keeps the add, which may know a way to fold it (D1293).
+@test
+select_a_constant_in_a_register_costs_its_making()
+    assert_eq(selected("%a: i32", "i32", "%y = add.wrap %a, i32 5\nret %y\n"), "%y = add.wrap %a, i32 5; ret %y | %y addi(%a, %1)")
+    assert_eq(selected("%a: i32", "i32", "%y = add.wrap %a, i32 300\nret %y\n"), "%y = add.wrap %a, i32 300; ret %y")
+
+// The shifted operand of an add is folded, its amount an immediate the rule takes.
+@test
+select_a_shifted_operand_is_folded_by_its_amount()
+    assert_eq(selected("%a: i32, %b: i32", "i32", "%s = shl.mod %b, i32 3\n%y = add.wrap %a, %s\nret %y\n"),
+        "%0 = shl.mod %b, i32 3; %y = add.wrap %a, %0; ret %y | %y addsh(%a, %b, %2)")
+    assert_eq(selected("%a: i32, %b: i32", "i32", "%s = shl.mod %b, i32 40\n%y = add.wrap %a, %s\nret %y\n"),
+        "%s = shl.mod %b, i32 40; %y = add.wrap %s, %a; ret %y | %s shl(%b, %2) | %y add(%s, %a)")
+
+// A rule over an operation the table refuses gets no machine node, though the graph has the
+// operation: the hand selector keeps it.
+@test
+select_a_rule_the_table_refuses_an_operation_of_is_not_used()
+    val (_, s) = session_over("%a: i32, %b: i32, %c: i32", "i32", FUSED, "mul", rules())
+
+    assert_eq(machine_lines(s), "g5 = machine 'add' for g4 g2 g3\n")
+
+// A node gets at most `MACH_MAX` machine nodes, the rules first in the table first.
+@test
+select_a_node_gets_at_most_eight_machine_nodes()
+    var ms: Buf[MachRule] = buf()
+
+    for k in 0..<10
+        ms.push(MachRule(s"add${k}", op2(ADD, R0, R1), 2, small))
+
+    val (_, s) = session_over("%a: i32, %b: i32", "i32", "%y = add.wrap %a, %b\nret %y\n", "", ms)
+    val lines = machine_lines(s)
+
+    assert_eq(lines.split("\n").len, 9)
+    assert(lines.contains("'add7'"))
+    assert(!lines.contains("'add8'"))
+
+// A pattern's widths are its own: a 32-bit rule does not match a 64-bit node.
+@test
+select_a_pattern_matches_its_own_width_alone()
+    assert_eq(selected("%a: i64, %b: i64, %c: i64", "i64", FUSED), "%m = mul.wrap %a, %b; %y = add.wrap %m, %c; ret %y")
+
+// A pattern operand read twice binds one value.
+@test
+select_an_operand_read_twice_is_one_value()
+    var ms: Buf[MachRule] = buf()
+
+    ms.push(MachRule("square", op2(MUL, R0, R0), 1, small))
+    assert_eq(selected("%a: i32", "i32", "%y = mul.wrap %a, %a\nret %y\n", "", ms), "%y = mul.wrap %a, %a; ret %y | %y square(%a)")
+    assert_eq(selected("%a: i32, %b: i32", "i32", "%y = mul.wrap %a, %b\nret %y\n", "", ms), "%y = mul.wrap %a, %b; ret %y")
+
+// A literal of a pattern is matched by its value, and written by it.
+@test
+select_a_literal_is_matched_by_its_value()
+    var ms: Buf[MachRule] = buf()
+
+    ms.push(MachRule("double", op2(SHL, R0, MpLit(1, 32)), 1, small))
+    assert_eq(selected("%a: i32", "i32", "%y = shl.mod %a, i32 1\nret %y\n", "", ms), "%y = shl.mod %a, i32 1; ret %y | %y double(%a)")
+    assert_eq(selected("%a: i32", "i32", "%y = shl.mod %a, i32 2\nret %y\n", "", ms), "%y = shl.mod %a, i32 2; ret %y")
+
+// A machine node's cost counts how often its place runs: eight times in a loop.
+@test
+select_a_loop_weighs_what_runs_in_it()
+    val text = "%r = loop 'l (%i = %a) -> i32 {\n%c = cmp.sge %i, %b\nif %c {\nbreak 'l %i\n}\n%i2 = add.wrap %i, i32 1\ncontinue 'l %i2\n}\nret %r\n"
+    val (m, s) = session_over("%a: i32, %b: i32", "i32", text, "", rules())
+    val inside = s.gval(named(m, "i2"))
+
+    assert_eq(s.freq_of(inside), 8)
+    assert_eq(s.hand_cost(inside, false), 24)
+    assert_eq(s.hand_cost(inside, true), 0)
+    assert_eq(s.freq_of(s.gval(named(m, "a"))), 1)
+    assert_eq(s.hand_cost(s.gval(named(m, "a")), false), 3)
+
+// -- the checks of machine nodes (D1295) ----------------------------------------------------------------
+
+// The audit holds each machine node to its rule matched at its node: a planted operand is named.
+@test
+select_the_audit_refuses_a_planted_operand()
+    val (_, s) = session_over("%a: i32, %b: i32, %c: i32", "i32", FUSED, "", rules())
+
+    assert_eq(s.audit(), "")
+    s.vals[6].c = 0
+    assert_eq(s.audit(), "machine node g6: rule 'madd' binds operand 2 of g4 to g3")
+
+// The audit refuses a machine node whose rule does not match its node.
+@test
+select_the_audit_refuses_a_rule_that_does_not_match()
+    val (_, s) = session_over("%a: i32, %b: i32, %c: i32", "i32", FUSED, "", rules())
+
+    s.mrule[0] = 0
+    assert_eq(s.audit(), "machine node g5: rule 'madd' does not match g2")
+
+// The audit refuses a machine node that stands for a node younger than itself, or of another type.
+@test
+select_the_audit_refuses_a_machine_node_out_of_order()
+    val (_, s) = session_over("%a: i32, %b: i32, %c: i32", "i32", FUSED, "", rules())
+
+    s.mroot[0] = 7
+    assert_eq(s.audit(), "machine node g5 stands for g7, which is not older")
+
+    val (_, t) = session_over("%a: i32, %b: i32, %c: i32", "i32", FUSED, "", rules())
+
+    t.vals[5].ty = t.m.ty(TInt(64))
+    assert_eq(t.audit(), "machine node g5 is not of g2's type")
+
+// The audit refuses a machine node with more operands than its rule binds.
+@test
+select_the_audit_refuses_an_operand_count()
+    val (_, s) = session_over("%a: i32, %b: i32, %c: i32", "i32", FUSED, "", rules())
+
+    s.vals[5].n = 3
+    s.vals[5].c = 2
+    assert_eq(s.audit(), "machine node g5: rule 'mul' binds 2 operands, not 3")
+
+// Class consistency runs each machine node's pattern on its operands' samples and holds it to its node:
+// a rule planted on another's node is caught on the first sample that tells them apart.
+@test
+select_consistency_refuses_a_planted_rule()
+    val (_, s) = session_over("%a: i32, %b: i32, %c: i32", "i32", FUSED, "", rules())
+
+    assert_eq(s.consistent(24), "")
+    s.mrule[1] = 4
+    assert_eq(s.consistent(24), "machine node g6 does not refine g4 by 'mul' on sample 0")
+
+// -- picks through the pass manager (D1294) -------------------------------------------------------------
+
+// The back pass records each function's picks in the table's `picks`, by its index in the module.
+@test
+select_the_back_pass_records_picks_by_function()
+    val m = parsed("emit 1\n\nfunc @f(%a: i32) -> i32 {\n    ret %a\n}\n\nfunc @main(%a: i32, %b: i32, %c: i32) -> i32 {\n" +
+        "    %m = mul.wrap %a, %b\n    %y = add.wrap %m, %c\n    ret %y\n}\n")
+    val l = machine(m, "", rules())
+
+    assert_eq(optimise_legal(m, O1, true, unit_costs(), l, (name: string) -> ""), "")
+    assert_eq(l.picks.len(), 2)
+    assert_eq(l.picks[0].len(), 0)
+    assert_eq(picks_text(m.funcs[1], l.picks[1], l.table.unwrap()), " | %y madd(%a, %b, %c)")
+
+// At `-O0` no back session runs and nothing is picked.
+@test
+select_nothing_is_picked_at_o0()
+    val m = parsed("emit 1\n\nfunc @main(%a: i32, %b: i32, %c: i32) -> i32 {\n    %m = mul.wrap %a, %b\n    %y = add.wrap %m, %c\n    ret %y\n}\n")
+    val l = machine(m, "", rules())
+
+    assert_eq(optimise_legal(m, O0, true, unit_costs(), l, (name: string) -> ""), "")
+    assert_eq(l.picks.len(), 0)
+
+// A pattern run on values, as class consistency runs it: an operation that gives no value gives none.
+@test
+select_a_pattern_runs_on_values()
+    var vals: Buf[IVal] = buf()
+
+    vals.push(int_val(32, int_words(32, 6)))
+    vals.push(int_val(32, int_words(32, 7)))
+    vals.push(int_val(32, int_words(32, 8)))
+
+    assert_eq(mach_value(rules()[0].pat, vals).unwrap().w[0], 50)
+    assert_eq(mach_value(op2(SHL, R0, MpLit(4, 32)), vals).unwrap().w[0], 96)
+
+    var div: Buf[MPat] = buf()
+
+    div.push(R0)
+    div.push(MpLit(0, 32))
+    assert(mach_value(MpOp(OpDiv(DvDivU, DmTrap), 32, div), vals).is_none())

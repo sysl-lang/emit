@@ -1,0 +1,718 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
+import sh.sysl.emit.ir.*
+import sh.sysl.emit.opt.{MPat, MpReg, MpImm, MpLit, MpOp, MachRule, MachTable, mach_table, mpat_text, pattern_ir, Costs}
+
+// Level-0 rules derived from the description (`docs/optimizer.md § Selection is extraction`, D262,
+// D1296–D1299). A form whose semantics is one pure register write over its operands is a rule by
+// itself: its pattern is that write's value read as IR operations over the form's registers and
+// immediates, and selection by extraction matches it in the back session's graph. No hand rule states
+// what a derived one covers, and none of this code names a target: a target's description is the whole
+// input. A form derivation cannot read stays the hand selector's, each with the reason.
+//
+// What derivation reads of a form: exactly one register it writes and none it reads and writes; only
+// registers, ranged immediates and described predicates read; no effect and no state; no operand fixed
+// or placed in a register; a semantics whose only effect is that write, its value built from integer
+// operations no wider than 64 bits, rooted at an operation, at most three operands (a graph node's).
+
+// What an immediate operand of a derived rule takes: a range of the description, or a predicate the
+// target describes; `bits` is the width its semantics reads it at.
+struct ImmCheck
+    range: Option[ImmRange]
+    pred: Option[ImmPred]
+    bits: u32
+
+// The number constant bits `v` stand for in `c`'s operand: signed where its range reaches below 0.
+imm_value(c: ImmCheck, v: u64) -> i128
+    val low = if c.bits >= 64 then v else v & ((u64(1) << u64(c.bits)) - 1)
+    val signed = c.range match
+        Some(r) -> r.lo < 0
+        None -> false
+
+    if !signed then return i128(low)
+
+    if c.bits >= 64 then i128(i64.wrap(low))
+    elif (low >> u64(c.bits - 1)) & 1 == 1 then i128(low) - (i128(1) << i128(c.bits))
+    else i128(low)
+
+// Whether `c` takes the constant whose low bits are `v`.
+imm_takes(c: ImmCheck, v: u64) -> bool
+    val x = imm_value(c, v)
+
+    c.range match
+        Some(r) -> x >= i128(r.lo) && x <= i128(r.hi) && x % i128(r.scale) == 0
+        None -> c.pred match
+            Some(p) -> p.takes(x, c.bits)
+            None -> false
+
+// One derived rule: its name (the form's, and the immediate it fixes), the form it selects and the form's
+// op as described, its pattern, by pattern operand the form's operand it fills and, for an immediate,
+// what it takes, by register the form reads (in its operands' order) the pattern operand that fills it,
+// the immediates it fixes, and the form's cost.
+struct Derived[F]
+    name: string
+    form: u32
+    op: F
+    pat: MPat
+    slots: Buf[string]
+    checks: Buf[Option[ImmCheck]]
+    regs: Buf[u32]
+    fixed: Buf[(string, i128)]
+    cost: u64
+
+    // The rule the back session matches (`opt/select.sysl`).
+    rule(self) -> MachRule
+        val checks = self.checks
+
+        MachRule(self.name, self.pat, u32(self.slots.len()), (k: u32, v: u64) -> checks[usize(k)] match
+                Some(c) -> imm_takes(c, v)
+                None -> false,
+            self.cost)
+
+    // The form's op with each immediate operand holding `imms[k]` and each fixed one its value, or `None`
+    // where a field cannot hold one.
+    instance(self, imms: Buf[i128]) -> Option[F]
+        var op = self.op
+
+        for k in 0..<self.slots.len()
+            if self.checks[k].is_some()
+                op = with_operand(op, self.slots[k], OvInt(imms[k])) match
+                    Some(x) -> x
+                    None -> return None
+
+        for (name, v) in self.fixed
+            op = with_operand(op, name, OvInt(v)) match
+                Some(x) -> x
+                None -> return None
+
+        Some(op)
+end Derived
+
+// What derivation made of a target: its rules, the table the back session matches them by (rule `k` of
+// the table is `rules[k]`), and each form it did not derive a rule from, with the reason.
+struct Derivation[F]
+    rules: Buf[Derived[F]]
+    table: MachTable
+    refused: Buf[(string, string)]
+
+// The level-0 rules of `t` (D1296). A rule whose pattern and immediates an earlier form's rule already
+// has is not made twice; the later form is listed as computing what the earlier one does.
+derive_rules[F, C: Eq](t: TargetDesc[F, C]) -> Derivation[F]
+    var rules: Buf[Derived[F]] = buf()
+    var refused: Buf[(string, string)] = buf()
+    var seen: Map[string, string] = map()
+
+    for i in 0..<t.forms.len()
+        derive_form(t, u32(i)) match
+            Ok(ds) ->
+                for d in ds
+                    val key = rule_key(d)
+
+                    seen.get(key) match
+                        Some(first) -> refused.push((d.name, s"it computes what '${first}' does"))
+                        None ->
+                            seen.put(key, d.name)
+                            rules.push(d)
+            Err(why) -> refused.push((t.forms[i].form.name, why))
+
+    var ms: Buf[MachRule] = buf()
+
+    for d in rules
+        ms.push(d.rule())
+
+    Derivation(rules, mach_table(ms), refused)
+
+// What tells two derived rules apart: the pattern, and what each immediate takes.
+private rule_key[F](d: Derived[F]) -> string
+    var key = mpat_text(d.pat)
+
+    for c in d.checks
+        c match
+            Some(k) -> key = key + (k.range match
+                Some(r) -> s" [${r.lo}..${r.hi}/${r.scale}]"
+                None -> s" <${k.pred.unwrap().name}>")
+            None -> ()
+
+    key
+
+// The rules form `i` of `t` gives (its own, and one for each immediate that, fixed at 0, leaves a
+// simpler pattern), or why it gives none.
+private derive_form[F, C: Eq](t: TargetDesc[F, C], i: u32) -> Result[Buf[Derived[F]], string]
+    val fd = t.forms[usize(i)]
+    val d = fd.desc
+    val sem = d.sem match
+        Some(s) -> s
+        None -> return Err("it states no semantics")
+
+    if !d.effects.is_empty() then return Err(s"it ${effect_text(d.effects[0])}")
+
+    for c in d.constraints
+        c match
+            Fixed(name, _) -> return Err(s"its operand '${name}' is fixed to a register")
+            Placed(v, _) -> return Err(s"its operand '${v}' is placed in a register an operand names")
+            Tied(_, _) -> ()
+
+    var target = ""
+    var target_bits: u32 = 0
+    var slots: Buf[string] = buf()
+    var checks: Buf[Option[ImmCheck]] = buf()
+    var bits: Buf[u32] = buf()
+
+    for o in d.operands
+        if o.dir == DUseDef then return Err(s"it reads and writes '${o.name}'")
+
+        if o.dir == DDef
+            o.kind match
+                OkReg(c) ->
+                    if target != "" then return Err("it writes more than one register")
+
+                    if !t.int_classes.contains(c) then return Err(s"it writes '${o.name}', a register of class '${class_name(t, c)}', which holds no integer")
+
+                    target = o.name
+                    target_bits = class_bits(t, c)
+                _ -> return Err(s"it writes '${o.name}', which is no register of one class")
+        else
+            o.kind match
+                OkReg(c) ->
+                    if !t.int_classes.contains(c) then return Err(s"it reads '${o.name}', a register of class '${class_name(t, c)}', which holds no integer")
+
+                    slots.push(o.name)
+                    checks.push(None)
+                    bits.push(class_bits(t, c))
+                OkImm(r) ->
+                    slots.push(o.name)
+                    checks.push(Some(ImmCheck(Some(r), None, 0)))
+                    bits.push(0)
+                OkPred(p) ->
+                    val pred = pred_named(t, p) match
+                        Some(x) -> x
+                        None -> return Err(s"its immediate '${o.name}' names predicate '${p}', which the target does not describe")
+
+                    slots.push(o.name)
+                    checks.push(Some(ImmCheck(None, Some(pred), 0)))
+                    bits.push(0)
+                _ -> return Err(s"its operand '${o.name}' is a ${kind_word(o.kind)}")
+
+    if target == "" then return Err("it writes no register")
+
+    var written = NO_STEP
+
+    for k in 0..<sem.steps.len()
+        sem.steps[k].op match
+            SoSet(name, v) ->
+                if name != target || written != NO_STEP then return Err(s"its semantics writes '${name}' besides")
+
+                written = v
+            SoSetState(_, _) -> return Err(s"its semantics has '${step_text(sem, k)}'")
+            SoSetUnitAt(_, _, _) -> return Err(s"its semantics has '${step_text(sem, k)}'")
+            SoStore(_, _, _) -> return Err(s"its semantics has '${step_text(sem, k)}'")
+            SoRequire(_, _) -> return Err(s"its semantics has '${step_text(sem, k)}'")
+            SoBranch(_) -> return Err(s"its semantics has '${step_text(sem, k)}'")
+            SoBranchIf(_, _) -> return Err(s"its semantics has '${step_text(sem, k)}'")
+            SoJump(_) -> return Err(s"its semantics has '${step_text(sem, k)}'")
+            SoTrap(_) -> return Err(s"its semantics has '${step_text(sem, k)}'")
+            SoModel(_) -> return Err(s"its semantics has '${step_text(sem, k)}'")
+            _ -> ()
+
+    if written == NO_STEP then return Err(s"its semantics does not write '${target}'")
+
+    if sem.steps[usize(written)].w != target_bits then return Err(s"it writes ${sem.steps[usize(written)].w} bits to a ${target_bits}-bit register")
+
+    var used: Buf[bool] = buf_filled(slots.len(), false)
+    val pat = pattern_of(sem, written, slots, checks, bits, used)?
+
+    for k in 0..<slots.len()
+        if !used[k] then return Err(s"its semantics does not read '${slots[k]}'")
+
+    pat match
+        MpOp(_, _, _) -> ()
+        _ -> return Err("its value is an operand or a constant, which a copy or a move covers")
+
+    if slots.len() > 3 then return Err(s"it reads ${slots.len()} operands, and a graph node has at most three")
+
+    if on_immediates(pat) then return Err("it computes on its immediates alone")
+
+    var out: Buf[Derived[F]] = buf()
+
+    out.push(derived(fd.form.name, i, fd.form.op, pat, slots, checks, buf(), d.cost))
+
+    // An immediate that, fixed at 0, leaves a simpler pattern makes a rule of its own: a shifted
+    // operand at amount 0 is the plain one.
+    for k in 0..<slots.len()
+        val zero_taken = checks[k] match
+            Some(c) -> imm_takes(c, 0)
+            None -> false
+
+        if zero_taken
+            val p = simplified(fixed_at(pat, u32(k), 0))
+
+            if zero_literals(p) == zero_literals(pat) && p is MpOp(_, _, _)
+                var s2: Buf[string] = buf()
+                var c2: Buf[Option[ImmCheck]] = buf()
+                var fixed: Buf[(string, i128)] = buf()
+
+                for j in 0..<slots.len()
+                    if j != k
+                        s2.push(slots[j])
+                        c2.push(checks[j])
+
+                fixed.push((slots[k], 0))
+                out.push(derived(s"${fd.form.name} ${slots[k]}=0", i, fd.form.op, renumbered(p, u32(k)), s2, c2, fixed, d.cost))
+
+    Ok(out)
+end derive_form
+
+private derived[F](name: string, form: u32, op: F, pat: MPat, slots: Buf[string], checks: Buf[Option[ImmCheck]], fixed: Buf[(string, i128)],
+        cost: u64) -> Derived[F]
+    var regs: Buf[u32] = buf()
+
+    for k in 0..<slots.len()
+        if checks[k].is_none() then regs.push(u32(k))
+
+    Derived(name, form, op, pat, slots, checks, regs, fixed, cost)
+
+// How many bits a value of class `c` has.
+private class_bits[F, C: Eq](t: TargetDesc[F, C], c: C) -> u32 = class_of(t, c) match
+    Some(x) -> x.bits
+    None -> 0
+
+private class_name[F, C: Eq](t: TargetDesc[F, C], c: C) -> string = class_of(t, c) match
+    Some(x) -> x.name
+    None -> "?"
+
+private pred_named[F, C](t: TargetDesc[F, C], name: string) -> Option[ImmPred]
+    for p in t.preds
+        if p.name == name then return Some(p)
+
+    None
+
+private effect_text(e: Effect) -> string = e match
+    EfSets(s) -> s"sets state '${s}'"
+    EfReads(s) -> s"reads state '${s}'"
+    EfClobbers(s) -> s"leaves state '${s}' unspecified"
+
+// Step `ix` of `s` as a pattern: the IR operations its value is, over operands by their place in
+// `slots`. `used[k]` is set where operand `k` is read.
+private pattern_of(s: Sem, ix: u32, slots: Buf[string], checks: Buf[Option[ImmCheck]], bits: Buf[u32], used: Buf[bool]) -> Result[MPat, string]
+    val st = s.steps[usize(ix)]
+    val w = st.w
+
+    if w > 64 then return Err(s"its semantics computes '${step_text(s, usize(ix))}' at ${w} bits")
+
+    val sub = (j: u32) -> pattern_of(s, j, slots, checks, bits, used)
+
+    st.op match
+        SoConst(v) -> Ok(MpLit(u64.wrap(v), w))
+        SoRead(name) ->
+            var k: usize = 0
+
+            while k < slots.len() && slots[k] != name
+                k += 1
+
+            if k == slots.len() then return Err(s"its semantics reads '${name}', which is not an operand it reads")
+
+            used[k] = true
+
+            checks[k] match
+                Some(c) ->
+                    if c.bits != 0 && c.bits != w then return Err(s"its semantics reads '${name}' at ${c.bits} and ${w} bits")
+
+                    checks[k] = Some(ImmCheck(c.range, c.pred, w))
+                    Ok(MpImm(u32(k), w))
+                None ->
+                    if bits[k] != w then return Err(s"its semantics reads '${name}' at ${w} bits of a ${bits[k]}-bit register")
+
+                    Ok(MpReg(u32(k), w))
+        SoArith(k, a, b) ->
+            val x = sub(a)?
+            val y = sub(b)?
+
+            // `sub 0, x` is the IR's `neg`.
+            if k == ArSub && is_lit(x, 0) then return Ok(MpOp(OpNeg(OvWrap), w, one(y)))
+
+            Ok(MpOp(OpArith(k, OvWrap), w, pair(x, y)))
+        SoDiv(k, a, b) -> Ok(MpOp(OpDiv(k, DmPoison), w, pair(sub(a)?, sub(b)?)))
+        SoBitwise(k, a, b) ->
+            val x = sub(a)?
+            val y = sub(b)?
+            val ones = if w >= 64 then ~u64(0) else (u64(1) << u64(w)) - 1
+
+            // `xor x, -1` is the IR's `not`.
+            if k == BwXor && is_lit(y, ones) then return Ok(MpOp(OpNot, w, one(x)))
+
+            if k == BwXor && is_lit(x, ones) then return Ok(MpOp(OpNot, w, one(y)))
+
+            Ok(MpOp(OpBit(k), w, pair(x, y)))
+        SoShift(k, a, b) -> Ok(MpOp(OpShift(k, AmMod), w, pair(sub(a)?, sub(b)?)))
+        SoCount(k, a, b) -> if b == NO_STEP then Ok(MpOp(OpCount(k), w, one(sub(a)?))) else Ok(MpOp(OpCount(k), w, pair(sub(a)?, sub(b)?)))
+        SoCmp(c, a, b) -> Ok(MpOp(OpCmp(c), w, pair(sub(a)?, sub(b)?)))
+        SoSelect(c, a, b) ->
+            // A select guarding a division with a constant is the division: the IR leaves the division
+            // undefined on the inputs the guard picks the constant for (a zero divisor, MIN / -1), and
+            // the derived rule's check holds it to that (D1297).
+            val x = sub(a)?
+            val y = sub(b)?
+
+            if x is MpLit(_, _) && divides(y) then return Ok(y)
+
+            var args: Buf[MPat] = buf()
+
+            args.push(sub(c)?)
+            args.push(x)
+            args.push(y)
+            Ok(MpOp(OpSelect, w, args))
+        SoZext(a) -> Ok(MpOp(OpExt(false, TypeId(0)), w, one(sub(a)?)))
+        SoSext(a) -> Ok(MpOp(OpExt(true, TypeId(0)), w, one(sub(a)?)))
+        SoTrunc(a) -> Ok(MpOp(OpTrunc(TrWrap, TypeId(0)), w, one(sub(a)?)))
+        SoExtract(a, lo) ->
+            val x = sub(a)?
+            val aw = s.steps[usize(a)].w
+            val shifted = if lo == 0 then x else MpOp(OpShift(ShShrU, AmMod), aw, pair(x, MpLit(u64(lo), aw)))
+
+            Ok(if w == aw then shifted else MpOp(OpTrunc(TrWrap, TypeId(0)), w, one(shifted)))
+        _ -> Err(s"its semantics has '${step_text(s, usize(ix))}'")
+end pattern_of
+
+// Whether `p` is a division or a select of one: what a division's guard stands for.
+private divides(p: MPat) -> bool = p match
+    MpOp(OpDiv(_, _), _, _) -> true
+    _ -> false
+
+private one(a: MPat) -> Buf[MPat]
+    var out: Buf[MPat] = buf()
+
+    out.push(a)
+    out
+
+private pair(a: MPat, b: MPat) -> Buf[MPat]
+    var out: Buf[MPat] = buf()
+
+    out.push(a)
+    out.push(b)
+    out
+
+// Whether `p` has an operation over immediates and literals alone, which the graph folds away and no
+// node is.
+private on_immediates(p: MPat) -> bool = p match
+    MpOp(_, _, args) ->
+        var reg = false
+
+        for a in args
+            if on_immediates(a) then return true
+
+            if reads_register(a) then reg = true
+
+        !reg
+    _ -> false
+
+private reads_register(p: MPat) -> bool = p match
+    MpReg(_, _) -> true
+    MpOp(_, _, args) ->
+        for a in args
+            if reads_register(a) then return true
+
+        false
+    _ -> false
+
+// `p` with immediate `k` the literal `v`.
+private fixed_at(p: MPat, k: u32, v: u64) -> MPat = p match
+    MpImm(j, bits) -> if j == k then MpLit(v, bits) else p
+    MpOp(op, bits, args) ->
+        var out: Buf[MPat] = buf()
+
+        for a in args
+            out.push(fixed_at(a, k, v))
+
+        MpOp(op, bits, out)
+    _ -> p
+
+// `p` with each operation that leaves its first operand as it is by a literal 0 (a shift or rotate by
+// 0, an add, an or, a xor of 0) replaced by that operand.
+private simplified(p: MPat) -> MPat = p match
+    MpOp(op, bits, args) ->
+        var out: Buf[MPat] = buf()
+
+        for a in args
+            out.push(simplified(a))
+
+        val zero = out.len() == 2 && is_lit(out[1], 0)
+        val keeps = op match
+            OpShift(_, _) -> true
+            OpCount(CtRotl) -> true
+            OpCount(CtRotr) -> true
+            OpArith(ArAdd, _) -> true
+            OpArith(ArSub, _) -> true
+            OpBit(BwOr) -> true
+            OpBit(BwXor) -> true
+            _ -> false
+
+        if zero && keeps then out[0] else MpOp(op, bits, out)
+    _ -> p
+
+// How many literal 0s `p` has.
+private zero_literals(p: MPat) -> u32 = p match
+    MpLit(v, _) -> if v == 0 then 1 else 0
+    MpOp(_, _, args) ->
+        var n: u32 = 0
+
+        for a in args
+            n += zero_literals(a)
+
+        n
+    _ -> 0
+
+// Whether `p` is the literal `v`.
+private is_lit(p: MPat, v: u64) -> bool = p match
+    MpLit(x, _) -> x == v
+    _ -> false
+
+// `p` with operand `gone` removed: each later operand one place earlier.
+private renumbered(p: MPat, gone: u32) -> MPat = p match
+    MpReg(k, bits) -> MpReg(if k > gone then k - 1 else k, bits)
+    MpImm(k, bits) -> MpImm(if k > gone then k - 1 else k, bits)
+    MpOp(op, bits, args) ->
+        var out: Buf[MPat] = buf()
+
+        for a in args
+            out.push(renumbered(a, gone))
+
+        MpOp(op, bits, out)
+    _ -> p
+
+// -- the check of derived rules (D1299) ------------------------------------------------------------------
+
+// The values a derived rule's check gives immediate `c`: its range's ends, 0, one step, the middle and
+// one step below the top; the samples of a predicate that it takes at the operand's width.
+imm_samples(c: ImmCheck) -> Buf[i128]
+    var out: Buf[i128] = buf()
+    val add = (v: i128) -> if !out.contains(v) then out.push(v)
+
+    c.range match
+        Some(r) ->
+            val lo = i128(r.lo)
+            val hi = i128(r.hi)
+            val s = i128(r.scale)
+
+            add(lo)
+            add(hi)
+
+            if lo <= 0 && 0 <= hi then add(0)
+
+            if lo + s <= hi then add(lo + s)
+
+            if hi - s >= lo then add(hi - s)
+
+            add(lo + (hi - lo) / s / 2 * s)
+        None -> c.pred match
+            Some(p) ->
+                for v in p.samples
+                    if p.takes(v, c.bits) then add(v)
+            None -> ()
+
+    out
+
+// The cases of `d`'s rules: for each rule, one a combination of its immediates' samples, each a template
+// of its pattern and the one instance of its form that computes it.
+derived_cases[F, C: Eq](t: TargetDesc[F, C], d: Derivation[F]) -> Buf[RuleCase[F]]
+    var out: Buf[RuleCase[F]] = buf()
+
+    for r in d.rules
+        var choices: Buf[Buf[i128]] = buf()
+
+        for c in r.checks
+            choices.push(c match
+                Some(k) -> imm_samples(k)
+                None -> single(0))
+
+        var at: Buf[usize] = buf_filled(choices.len(), 0)
+
+        loop
+            var imms: Buf[i128] = buf()
+
+            for k in 0..<choices.len()
+                imms.push(choices[k][at[k]])
+
+            out.push(derived_case(t, r, imms))
+
+            var k: usize = 0
+
+            while k < choices.len()
+                if at[k] + 1 < choices[k].len()
+                    at[k] = at[k] + 1
+                    break
+
+                at[k] = 0
+                k += 1
+
+            if k == choices.len() then break
+
+    out
+end derived_cases
+
+private single(v: i128) -> Buf[i128]
+    var out: Buf[i128] = buf()
+
+    out.push(v)
+    out
+
+// Rule `r` with its immediates `imms`: a template whose `@main` is its pattern over parameters for its
+// registers, and code that is the form's one instance over them. Refused where the form cannot hold an
+// immediate.
+private derived_case[F, C: Eq](t: TargetDesc[F, C], r: Derived[F], imms: Buf[i128]) -> RuleCase[F]
+    var name = r.name
+
+    for k in 0..<r.slots.len()
+        if r.checks[k].is_some() then name = name + s" ${r.slots[k]}=${imms[k]}"
+
+    val m = new_module(64)
+    var params: Buf[TypeId] = buf()
+    var widths: Buf[u32] = buf()
+    var inputs: Buf[u32] = buf()
+
+    for k in r.regs
+        val w = operand_bits(r.pat, k)
+
+        params.push(m.int(w))
+        inputs.push(u32(widths.len()))
+        widths.push(w)
+
+    val f = m.func("main", m.sig(params.view(), [m.int(pat_bits(r.pat))], false, CvC), LkInternal)
+    val fn = m.func_at(f)
+    var ops: Buf[ValueId] = buf()
+
+    for k in 0..<r.slots.len()
+        ops.push(fn.param(0))
+
+    for k in 0..<r.regs.len()
+        ops[usize(r.regs[k])] = fn.param(u32(k))
+
+    for k in 0..<r.slots.len()
+        r.checks[k] match
+            Some(c) ->
+                val ty = m.int(c.bits)
+
+                ops[k] = fn.constant(m.const_int(ty, i64.wrap(imms[k])), ty)
+            None -> ()
+
+    var b = builder(m, f)
+
+    b.ret([pattern_ir(m, fn, fn.entry(), r.pat, ops, NOWHERE)])
+
+    var keys: Buf[string] = buf()
+
+    keys.push(r.name)
+
+    val empty: RuleCode[F] = RuleCode(buf(), buf(), buf())
+    val op = r.instance(imms) match
+        Some(x) -> x
+        None -> return RuleCase(name, keys, m, empty, "the form's fields cannot hold the immediates")
+    var args: Buf[u32] = buf()
+    var results: Buf[u32] = buf()
+    var insts: Buf[RuleInst[F]] = buf()
+    var exit: Buf[RuleOut] = buf()
+
+    for k in 0..<r.regs.len()
+        args.push(u32(k))
+
+    results.push(u32(widths.len()))
+    widths.push(pat_bits(r.pat))
+    insts.push(RuleInst(op, args, results))
+    exit.push(RoValue(results[0]))
+
+    var blocks: Buf[RuleBlock[F]] = buf()
+
+    blocks.push(RuleBlock(buf(), insts, Some(exit)))
+    RuleCase(name, keys, m, RuleCode(blocks, widths, inputs))
+end derived_case
+
+// The width operand `k` is read at in `p`.
+private operand_bits(p: MPat, k: u32) -> u32 = p match
+    MpReg(j, bits) -> if j == k then bits else 0
+    MpImm(j, bits) -> if j == k then bits else 0
+    MpOp(_, _, args) ->
+        for a in args
+            val b = operand_bits(a, k)
+
+            if b != 0 then return b
+
+        0
+    _ -> 0
+
+private pat_bits(p: MPat) -> u32 = p match
+    MpReg(_, bits) -> bits
+    MpImm(_, bits) -> bits
+    MpLit(_, bits) -> bits
+    MpOp(_, bits, _) -> bits
+
+// The check of every rule of `d` against `t`'s semantics (D153, D1299), each case's code refining its
+// template at every boundary assignment, as the hand rules' check runs: the target's own entry states,
+// traps, clean widths and float arithmetic where it states a rule set, none where it does not.
+check_derived[F, C: Eq](t: TargetDesc[F, C], d: Derivation[F]) -> RuleReport
+    var keys: Buf[string] = buf()
+
+    for r in d.rules
+        keys.push(r.name)
+
+    val cases = derived_cases(t, d)
+    val rs = t.rules match
+        Some(h) -> RuleSet(keys, buf(), cases, h.entry, h.traps, h.clean, h.float)
+        None -> RuleSet(keys, buf(), cases, buf(), buf(), buf(), (x: FloatOp) -> (u64(0), u32(0)))
+
+    check_rules(t, rs)
+
+// -- what the description says of addresses (D1298) --------------------------------------------------
+
+// The address forms `t`'s loads take for nothing, read from their semantics as derivation reads a rule's:
+// a base plus an offset, a register or an immediate (`indexed`), and a base plus a register shifted
+// (`scaled`). The offset's range and the call figures stay `Costs`' own.
+address_costs_of[F, C: Eq](t: TargetDesc[F, C]) -> Costs
+    var indexed = false
+    var scaled = false
+
+    for fd in t.forms
+        fd.desc.sem match
+            Some(sem) ->
+                var slots: Buf[string] = buf()
+                var checks: Buf[Option[ImmCheck]] = buf()
+                var bits: Buf[u32] = buf()
+
+                for o in fd.desc.operands
+                    if o.dir == DUse
+                        slots.push(o.name)
+
+                        o.kind match
+                            OkReg(c) ->
+                                checks.push(None)
+                                bits.push(class_bits(t, c))
+                            _ ->
+                                checks.push(Some(ImmCheck(None, None, 0)))
+                                bits.push(0)
+
+                for st in sem.steps
+                    st.op match
+                        SoLoad(addr, _) ->
+                            pattern_of(sem, addr, slots, checks, bits, buf_filled(slots.len(), false)) match
+                                Ok(p) ->
+                                    val (i, s) = address_shape(p)
+
+                                    indexed = indexed || i
+                                    scaled = scaled || s
+                                Err(_) -> ()
+                        _ -> ()
+            None -> ()
+
+    Costs(indexed, scaled)
+
+// Whether address `p` is a base plus an offset, and whether a base plus a register shifted.
+private address_shape(p: MPat) -> (bool, bool) = p match
+    MpOp(OpArith(ArAdd, _), _, args) ->
+        if !(args[0] is MpReg(_, _)) then return (false, false)
+
+        args[1] match
+            MpReg(_, _) -> (true, false)
+            MpImm(_, _) -> (true, false)
+            MpOp(OpShift(ShShl, _), _, xs) -> (false, xs[0] is MpReg(_, _) && !(xs[1] is MpOp(_, _, _)))
+            _ -> (false, false)
+    _ -> (false, false)
