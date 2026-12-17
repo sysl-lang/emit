@@ -116,6 +116,13 @@ struct TrapAt
 
 val NO_ID: u32 = 0xffffffff
 
+// The source line and column a trap block is shared by: those of `l`'s first place, in its file, with
+// no scope (D1479).
+private trap_place(f: &MFunc, l: LocId) -> Loc
+    val p = f.loc_at(f.first_place(l))
+
+    Loc(p.file, p.line, p.col)
+
 // The context selection rules run in.
 struct Selector
     m: &Module
@@ -157,6 +164,9 @@ struct Selector
     by_rule: u32 = 0
     by_hand: u32 = 0
     emitted: u32 = 0
+    // The location of the IR operation being selected, as the IR had it; `loc` is that with the
+    // locations of the operations selection folds into it fused in (D1479).
+    src_loc: LocId = NOWHERE
 
     // -- types and values -------------------------------------------------------------------------
 
@@ -217,6 +227,35 @@ struct Selector
             _ -> None
         _ -> None
 
+    // Makes IR operation `i`'s location the current one, for the instructions selected for it; answers
+    // what `leave` puts back.
+    enter(*self, i: InstId) -> (LocId, LocId)
+        val saved = (self.loc, self.src_loc)
+
+        self.loc = self.src.inst_at(i).loc
+        self.src_loc = self.loc
+        saved
+
+    leave(*self, saved: (LocId, LocId))
+        self.loc = saved.0
+        self.src_loc = saved.1
+
+    // Selects IR operation `i`; one selected as no instruction (a value already in its register, a
+    // promise) is deleted, and says so (D1479).
+    select_or_drop(*self, i: InstId) -> string
+        val made = self.f.insts.len()
+        val e = self.select(i)
+
+        if self.f.insts.len() == made then self.f.drop_loc(self.src.inst_at(i).loc)
+
+        e
+
+    // Pending IR operation `i` is folded into the instruction being selected, which covers it: it is
+    // selected nowhere else, and its location is fused into the current one (D1479).
+    fold(*self, i: InstId)
+        self.pending[i.ix()] = false
+        self.loc = self.f.fuse(self.loc, self.src.inst_at(i).loc)
+
     // The pending operation defining IR value `v`, if it waits for its user.
     pending_def(self, v: ValueId) -> Option[InstId] = self.src.value_at(v).def match
         DResult(i, _) -> if self.pending[i.ix()] then Some(i) else None
@@ -233,15 +272,12 @@ struct Selector
                 if self.pending[i.ix()]
                     self.pending[i.ix()] = false
 
-                    val saved = self.loc
-
-                    self.loc = self.src.inst_at(i).loc
-
-                    val e = self.select(i)
+                    val saved = self.enter(i)
+                    val e = self.select_or_drop(i)
 
                     if e != "" && self.err == "" then self.err = e
 
-                    self.loc = saved
+                    self.leave(saved)
             _ -> ()
 
         if self.vals[v.ix()] == NO_ID
@@ -391,16 +427,27 @@ struct Selector
         self.order.push(b)
         b
 
-    // The trap block for kind `k` at the current location: one per kind and source place, whichever
-    // `LocId` names the place.
+    // The trap block for kind `k` at the current location: one per kind and source line and column,
+    // whichever `LocId` names them and whatever scope they were inlined through. The place is the IR
+    // operation's own (`src_loc`), not what selection fused into it, so folding an operand never splits a
+    // trap block. A block reached again from another place has its `brk`'s location fused with that
+    // place's, so a trap shared by two inlined copies keeps both (D1479).
     trap_block(*self, k: u16) -> BlockId
+        val here = trap_place(self.f, self.src_loc)
+
         for t in self.traps
-            if t.kind == k && self.f.loc_at(t.loc) == self.f.loc_at(self.loc) then return t.block
+            if t.kind == k && trap_place(self.f, t.loc) == here
+                val brk = self.f.block_at(t.block).insts[0]
+                var x = self.f.insts[brk.ix()]
+
+                x.loc = self.f.fuse(x.loc, self.loc)
+                self.f.insts[brk.ix()] = x
+                return t.block
 
         val b = self.f.block(self.f.body(), [], "trap")
 
         self.f.inst(b, MBrk(k), [], [], [], 0, "", self.loc)
-        self.traps.push(TrapAt(k, self.loc, b))
+        self.traps.push(TrapAt(k, self.src_loc, b))
         b
 
     // Traps with kind `k` where `o` says, and continues in a new block.
@@ -487,15 +534,12 @@ struct Selector
         val a = self.arg(i, 0)
         val b = self.arg(i, 1)
         val sz = self.sz(self.aty(i, 0))
-        val saved = self.loc
-
-        self.loc = self.src.inst_at(i).loc
-
+        val saved = self.enter(i)
         val swap = self.imm(a).is_some() && self.imm(b).is_none()
 
         if swap then self.cmp(sz, b, a) else self.cmp(sz, a, b)
 
-        self.loc = saved
+        self.leave(saved)
         cc_cond(if swap then cc_swap(cc) else cc)
     end compare
 
@@ -531,9 +575,8 @@ struct Selector
         val z = self.fz(self.aty(i, 0))
         val a = self.reg(self.arg(i, 0))
         val b = self.reg(self.arg(i, 1))
-        val saved = self.loc
+        val saved = self.enter(i)
 
-        self.loc = self.src.inst_at(i).loc
         // A signalling comparison is `fcmpe`, which raises invalid for a quiet NaN too (D548); the
         // conditional compare after it runs only where the operands are ordered, so it raises nothing
         // more.
@@ -541,7 +584,7 @@ struct Selector
 
         if p == FpOne || p == FpUeq then self.emit0(MFCcmp(CoVc, 4, z), [a, b])
 
-        self.loc = saved
+        self.leave(saved)
         fpred_cond(p)
     end fcompare
 
@@ -557,7 +600,7 @@ struct Selector
         self.pending_def(p) match
             Some(j) -> self.src.inst_at(j).op match
                 OpAddr(s) ->
-                    self.pending[j.ix()] = false
+                    self.fold(j)
 
                     return (AmFrame(FrSlot(s), 0), ops)
                 OpPtrAdd(_) ->
@@ -575,19 +618,19 @@ struct Selector
                                             OpAddr(s) -> s
                                             _ -> SlotId(0)
 
-                                        self.pending[j.ix()] = false
-                                        self.pending[bj.ix()] = false
+                                        self.fold(j)
+                                        self.fold(bj)
 
                                         return (AmFrame(FrSlot(s), o), ops)
                                 None -> ()
 
                             if is_mem_offset(o, bytes)
-                                self.pending[j.ix()] = false
+                                self.fold(j)
                                 ops.push(self.reg(base))
 
                                 return (AmOff(o), ops)
                         None ->
-                            self.pending[j.ix()] = false
+                            self.fold(j)
 
                             val (sh, idx) = self.scaled(off, bytes)
 
@@ -619,7 +662,7 @@ struct Selector
                     _ -> None
 
                 if amount.unwrap_or(64) == u64(want)
-                    self.pending[j.ix()] = false
+                    self.fold(j)
 
                     return (want, self.arg(j, 0))
             None -> ()
@@ -678,6 +721,9 @@ struct Selector
         val (last, at) = r.out match
             DoWrite(s, w) -> (usize(s), usize(w))
             _ -> return false
+
+        self.cover(i, p.ops)
+
         var outs: Buf[Buf[ValueId]] = buf()
         val res = self.result(i, 0)
 
@@ -707,6 +753,18 @@ struct Selector
 
         self.bind(res, outs[last][at])
         true
+
+    // The pending operations between `i` and a pick's operands `leaves`, which its form computes without
+    // reading them, folded into it (D1479).
+    private cover(*self, i: InstId, leaves: Buf[ValueId])
+        for v in self.src.args(i)
+            if leaves.contains(v) then continue
+
+            self.pending_def(v) match
+                Some(j) ->
+                    self.fold(j)
+                    self.cover(j, leaves)
+                None -> ()
 
     key(self, i: InstId) -> SKey
         val op = self.src.inst_at(i).op
@@ -848,10 +906,8 @@ select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], hoist: 
     g.file = f.file
     g.used = f.used
 
-    for l in 1..<f.locs.len()
-        val at = f.locs[l]
-
-        g.loc(at.file, at.line, at.col)
+    g.scopes.extend(f.scopes.view())
+    g.inherit_locs(f.locs, f.fused)
 
     for sl in f.slots
         g.slot(sl.name, sl.size, sl.align)
@@ -933,8 +989,9 @@ select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], hoist: 
                 continue
 
             c.loc = n.loc
+            c.src_loc = n.loc
 
-            val err = c.select(i)
+            val err = c.select_or_drop(i)
 
             if err != "" then return Err(err)
 
@@ -942,6 +999,10 @@ select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], hoist: 
 
     for t in c.traps
         c.order.push(t.block)
+
+    // A block the walk never reached is dead: what it held is deleted (D1479).
+    for b in f.region_at(f.body()).blocks
+        if c.blocks[b.ix()] == NO_ID then drop_block_locs(g, f, b)
 
     g.regions[0] = Region(None, c.order, "")
     Ok((g, c.by_rule, c.by_hand))

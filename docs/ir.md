@@ -951,6 +951,47 @@ location syntax, separated by commas, inside braces. The printer writes them ded
 by file, line, column and scope; the parser takes any order. A set of one member prints as that
 member.
 
+**Decided (Claude, 2026-12-17, D1470):** a fused location is an entry of the function's location
+arena like any other, whose members are a range of a per-function pool (`Func.fused`). Its members
+are **places** — single locations, never `nowhere`, never fused — at least two, each place once,
+sorted by file, line, column and scope. Fusing flattens (a fused location of fused locations lists
+their places) and is unbounded: a set holds every place that contributed. Fusing makes nothing new
+when the result is one of its operands' sets (fusing with `nowhere`, with itself, with a subset), so
+repeated merging of one class does not grow the arena. Two places are compared as places (file,
+line, column, scope), not by id.
+
+**Decided (Claude, 2026-12-17, D1472):** "sorted by file" is by the file's **name**, not its index in
+the module's table, so printing a module that was read back gives the same text whatever order the
+module met its files in; members of the function's own file print without a name and sort by it. The
+parser refuses an empty set (`a fused location has at least one member`) and a set inside a set (`a
+fused location's members are places, not fused locations`); a member names a declared scope like any
+location.
+
+**Decided (Claude, 2026-12-17, D1473):** the verifier checks every fused location of a function, used
+or not: at least two members (`location 3 is fused from 1 member; a fused location has at least
+two`), all in the pool, none `nowhere`, none missing, none fused, each after the one before (`… does
+not sort after member 0: each place once, by file, line, column and scope`). An operation's scope
+check and an inlined scope's "called from an earlier scope" check read every member. An error about an
+operation at a fused location names its first place.
+
+**The survival check (Decided, Claude, 2026-12-17, D1474, D1475).** In test builds every pass is
+checked to keep the places it was given: each place an operation (or an inlined scope's call) held
+before the pass is held after it, alone or fused, or the pass **declared** deleting the operation
+that held it. A pass declares a deletion with `Func.drop_loc` at the point it deletes: the operation
+was dead (unreachable, or after code nothing falls out of), or it was replaced by a value no operation
+computes — a constant, a block parameter, an operand. Deletion is told from loss by that declaration
+alone: a place gone and undeclared is **lost**, and the pass is refused —
+``@f: pass `egraph` lost the source location #12:7: no operation holds it after the pass, and the pass
+deleted none there``. The declarations are per pass: a function written again starts with none. The
+check runs on the optimiser's validation switch (D1380) — every rewrite the pass manager or the module
+phase writes, legalisation, flattening, selection, allocation and the frame pass — so the suites, the
+bench's compiles and the fuzzer run it, and a plain `cmit` compile does not.
+
+**Decided (Claude, 2026-12-17, D1477):** inlining keeps a call's place as the inlined scope's call
+(`inlined 2 = @c  #7:12`), which the survival check counts as held — MLIR's `callsite(callee at
+caller)` chain, stored once per scope rather than in every location. A fused location of the callee
+is fused again from its places in the new scope.
+
 **Variable locations** (what DWARF and the debugger see for a source variable) are a **side table**,
 not operations. A function has a table of source variables (name, type or layout, scope) and a list
 of **bindings**: from a point in the effect skeleton, variable 3 is `%v` (or a constant, a slot, or a

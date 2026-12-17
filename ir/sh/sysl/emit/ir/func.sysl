@@ -79,11 +79,33 @@ struct Slot
 // A source location; the first of a function's is `NOWHERE`'s, file 0 line 0. `scope` is the inlined
 // scope it was inlined through, numbered from 1 into the function's `scopes`, or 0 for the function's
 // own code (`docs/ir.md § Source locations`, D877).
+//
+// A **fused** location (D1470) is the set of the places an operation made from several others came
+// from: `members` locations from `first` in the function's `fused` pool, each a single place (never
+// `NOWHERE`, never fused), at least two, no two at the same place, in `place_before` order. A single
+// place has `members` 0, and its file, line, column and scope; a fused one has those 0.
 struct Loc derives Eq, Hash
     file: u32
     line: u32
     col: u32
     scope: u32 = 0
+    first: u32 = 0
+    members: u32 = 0
+
+    is_fused(self) -> bool = self.members > 0
+
+    // The place alone: `self` with no members, which is how two places are compared (D1470).
+    place(self) -> Loc = Loc(self.file, self.line, self.col, self.scope)
+
+// Whether place `a` sorts before place `b`: by file, line, column, then scope (D1470).
+place_before(a: Loc, b: Loc) -> bool
+    if a.file != b.file then return a.file < b.file
+
+    if a.line != b.line then return a.line < b.line
+
+    if a.col != b.col then return a.col < b.col
+
+    a.scope < b.scope
 
 // A body inlined into the function (D877): the function it came from, by name, and the location of the
 // call it replaced, whose own scope is an earlier one or 0.
@@ -117,6 +139,13 @@ struct Func[L: Level]
     inline: Inlining = InlDefault
     // The bodies inlined into it, scope `k` at index `k - 1` (D877).
     scopes: Buf[InlineScope] = buf()
+    // The members of its fused locations, each location's a range of this pool (D1470).
+    fused: Buf[LocId] = buf()
+    // The locations of the operations the pass that wrote it deleted (D1474): dead, or replaced by a
+    // value no operation computes (a constant, an operand, a block parameter). The survival check
+    // (`survival.sysl`) accepts a place gone from the function only when it is here. Not inherited: each
+    // pass declares its own.
+    dropped: Buf[LocId] = buf()
 
     // A function with a body has an operation in its entry block.
     is_defined(self) -> bool = !self.blocks[0].insts.is_empty()
@@ -208,25 +237,120 @@ struct Func[L: Level]
         self.locs.push(Loc(file, line, col, scope))
         id
 
-    // The function whose code location `l` is: the innermost body it was inlined from, or this one.
+    // The function whose code location `l` is: the innermost body it was inlined from, or this one. A
+    // fused location answers for its first member.
     func_at_loc(self, l: LocId) -> string
         if l.ix() >= self.locs.len() then return self.name
 
-        val s = self.locs[l.ix()].scope
+        val s = self.locs[self.first_place(l).ix()].scope
 
         if s == 0 || usize(s) > self.scopes.len() then self.name else self.scopes[usize(s) - 1].callee
 
+    // -- fused locations (D1470) -------------------------------------------------------------------
+
+    // The places location `l` stands for: none for `NOWHERE`, its members for a fused one, else itself.
+    places(self, l: LocId) -> Buf[LocId]
+        var out: Buf[LocId] = buf()
+
+        if l == NOWHERE || l.ix() >= self.locs.len() then return out
+
+        val at = self.locs[l.ix()]
+
+        if !at.is_fused()
+            out.push(l)
+            return out
+
+        for k in 0..<at.members
+            out.push(self.fused[usize(at.first + k)])
+
+        out
+
+    // The first place of `l`: itself unless it is fused, then its first member.
+    first_place(self, l: LocId) -> LocId
+        if l.ix() >= self.locs.len() then return l
+
+        val at = self.locs[l.ix()]
+
+        if at.is_fused() then self.fused[usize(at.first)] else l
+
+    // `a` and `b` fused: the set of the places of both, one per place (D1470). Nothing new is made when
+    // the set is one of theirs: fusing with `NOWHERE`, with itself or with a subset answers the other.
+    fuse(*self, a: LocId, b: LocId) -> LocId
+        if a == b || b == NOWHERE then return a
+
+        if a == NOWHERE then return b
+
+        var all = self.places(a)
+
+        all.extend(self.places(b).view())
+        self.fused_of(all, a, b)
+
+    // Every location of `ls` fused, `NOWHERE` for none.
+    fuse_all(*self, ls: []const LocId) -> LocId
+        var acc = NOWHERE
+
+        for l in ls
+            acc = self.fuse(acc, l)
+
+        acc
+
+    // The location of the places `all`, sorted and with each place once: `a` or `b` when it is exactly
+    // theirs, the one place when there is one, else a new fused location.
+    private fused_of(*self, all: Buf[LocId], a: LocId, b: LocId) -> LocId
+        val locs = self.locs
+
+        all.sort_stable_by((x, y) -> place_before(locs[x.ix()], locs[y.ix()]))
+
+        var set: Buf[LocId] = buf()
+
+        for l in all
+            if set.is_empty() || self.locs[set[set.len() - 1].ix()].place() != self.locs[l.ix()].place() then set.push(l)
+
+        if set.len() == 1 then return set[0]
+
+        for c in [a, b]
+            if self.same_places(c, set) then return c
+
+        val id = LocId(u32(self.locs.len()))
+
+        self.locs.push(Loc(0, 0, 0, 0, u32(self.fused.len()), u32(set.len())))
+        self.fused.extend(set.view())
+        id
+    end fused_of
+
+    // Whether location `l` stands for exactly the places `set`, which is sorted with each place once.
+    private same_places(self, l: LocId, set: Buf[LocId]) -> bool
+        val ps = self.places(l)
+
+        if ps.len() != set.len() then return false
+
+        for k in 0..<ps.len()
+            if self.locs[ps[k].ix()].place() != self.locs[set[k].ix()].place() then return false
+
+        true
+
+    // Declares that the operation at `l` was deleted (D1474): see `dropped`.
+    drop_loc(*self, l: LocId)
+        if l != NOWHERE then self.dropped.push(l)
+
     // What `f` says beside its body, for a function written again from it: effects, file, `used`, how it
-    // is inlined, its inlined scopes and its locations, each at the same index.
+    // is inlined, its inlined scopes and its locations, each at the same index, fused ones too.
     inherit(*self, f: &Func[L])
         self.effects = f.effects
         self.file = f.file
         self.used = f.used
         self.inline = f.inline
         self.scopes.extend(f.scopes.view())
+        self.inherit_locs(f.locs, f.fused)
 
-        for l in 1..<f.locs.len()
-            self.locs.push(f.locs[l])
+    // Locations `locs` with fused members `fused`, after `NOWHERE`, each at its index: the arena of a
+    // function this one is written from, at any level. Only a function with no location of its own but
+    // `NOWHERE` is given them, so that each keeps its index.
+    inherit_locs(*self, locs: Buf[Loc], fused: Buf[LocId])
+        for l in 1..<locs.len()
+            self.locs.push(locs[l])
+
+        self.fused.extend(fused.view())
 
     slot(*self, name: string, size: u64, align: u32) -> SlotId
         val id = SlotId(u32(self.slots.len()))
