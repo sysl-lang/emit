@@ -631,6 +631,24 @@ selection rule is proved correct by enumeration, without a solver. The register-
 x86's partial registers and RISC-V's compressed register subset (`c.*` forms over `x8–x15` are a
 class), so the odd cases of the large targets need no special treatment either.
 
+### Floats in software, and the runtime that answers them
+
+A target with no float registers names its float formats in the table's `soft` field
+(**Decided (Claude, 2026-12-17, D1400–D1405)**). `legalise()` then runs a **softening** step first: a
+value of a soft format becomes its bits in an integer of the same width (then limbs, like any wide
+integer), and each operation on it becomes a call through the routine row's named convention. Sign
+operations (`fneg`, `fabs`, `fcopysign`) and `bitcast` are integer bit operations. A comparison is a
+routine call plus an integer test, chosen by searching the comparison routines' documented answers for
+one that gives the predicate (D1402). A conversion is the routine for the pair of types, and a
+`ftoi` is softened only in `poison` mode (D1403). An operation that observes or sets the environment,
+or rounds other than to nearest, is refused by name (D1404). The step is checked by the legaliser's
+differential checker over each format's edges (D1405).
+
+Where the runtime comes from is the target's choice (D998). Bitty8 names `libb8rt`'s helpers. Every
+other target names the **portable builtins**, the workspace member `builtins`: C with compiler-rt's
+names and the C convention, compiled by cmit, and checked by running each routine in the IR interpreter
+against the interpreter's exact operation (**Decided (Claude, 2026-12-17, D1411)**).
+
 ## The bring-up ladder
 
 A new target climbs these rungs in order, and each rung's tests stay in the target's suite. The

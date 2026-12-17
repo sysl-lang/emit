@@ -8595,6 +8595,8 @@ third-party dependency where an in-house oracle already exists. *Rewrite Bitty8'
 tuned and tested (`rtcheck/`).
 **Why:** a runtime that exists and is checked is reused through conventions stated as data. One that
 does not exist is written once, portably, for every target that lacks it.
+**Note (2026-12-17):** the portable builtins exist as the `builtins` member and are checked against the
+interpreter; their shape and checker are D1411. The softening that calls them is D1400–D1405.
 
 ## D999. Derived selection on these machines: multi-output inversion and a catalogue search
 *2026-12-16 · `retro-targets.md` § 5 · refines D262*
@@ -8673,6 +8675,8 @@ EMIT off from the machine's existing library. *8-byte alignment on the 48K*: the
 8-byte access to gain from it.
 **Why:** on Bitty8 interoperation is worth more than a faster convention. On the 48K, EMIT is the
 first compiler, so the convention it fixes becomes the machine's.
+**Note (2026-12-17):** both conventions now lower calls (D1406–D1409), and Bitty8's two `abi` choices
+are features, selected as groups (D1410). The four Bitty8 combinations are checked end to end.
 
 ## D1004. EMIT's own object format for both machines; foreign formats as imports and as an oracle
 *2026-12-16 · `retro-targets.md` § 6 · applies D560–D565*
@@ -11418,7 +11422,7 @@ and a result is read back as a float, so NaN payloads are compared as D366 says.
 the extreme subnormals, the smallest normal, ±1, 1.5, 2.5, the largest finite either side, ±∞, quiet,
 signalling and negative NaNs, and poison.
 **Why:** it checks the softening, not the routines (those are checked by the builtins' own checker,
-D1420), and it does so on each real table (Bitty8's four limbs, the 48K's pairs).
+D1411), and it does so on each real table (Bitty8's four limbs, the 48K's pairs).
 
 ## D1406. A call through a named convention is lowered once, over the description, from its value signature
 *2026-12-17 · `backends.md` § Calls through a named convention · `backend/…/call_lower.sysl`*
@@ -11495,3 +11499,35 @@ ABI (b8cc's multilib); C-level `-m` flags only in cmit.
 check separately; groups make the refusal fall out. D159's bitset remains right for additive ISA
 extensions and composes with groups (an extension is a group of one with no default and a "none"
 alternative). Parameters, not copies, keep one description to verify.
+
+## D1411. The portable builtins are C in a workspace member, one generic implementation per operation family, checked by the interpreter
+*2026-12-17 · `retro-targets.md` § 3 · refines D998 · `builtins/c/softfloat.c`, `builtins/c/intdiv.c`, `builtins/…/tests_check.sysl`*
+
+**Question:** what shape do EMIT's portable builtins (D998) take, and what makes them trustworthy?
+**Decision:** a workspace member, `builtins`, holds C sources (`c/softfloat.c`, `c/intdiv.c`) that the
+member embeds (`source(name)`), so a driver links them without a path. The routines carry compiler-rt's
+names and signatures and the C convention: `__addsf3`…`__divdf3`, `__lesf2`…`__unorddf2`,
+`__extendsfdf2`, `__truncdfsf2`, `__fix{,uns}{sf,df}{si,di}`, `__float{,un}{si,di}{sf,df}`, and
+`__{,u}{div,mod}di3`. The soft float is one implementation over a format record (width, fraction bits,
+bias), with each value as its bits in a `u64`, instantiated by thin entry points for binary32 and
+binary64. It uses integers only, with no float operation and no division at all (a quotient is a
+shift-and-subtract loop), so it compiles for a machine with neither. It rounds to nearest, ties
+to even, keeps no environment and gives the format's canonical quiet NaN. A float-to-integer
+conversion out of range saturates and NaN gives 0, which is one defined answer inside compiler-rt's
+undefined case (the IR's `ftoi.poison`, which the softening emits, D1403). `si` means `int`, so the
+width follows `__SIZEOF_INT__` (Bitty8's `int16`/`int32`, D1410). The checker compiles each file with
+cmit, runs every routine in the IR interpreter, and compares against the interpreter's own exact
+operation (D366): the format's edges in every pair, plus seeded random values from an LCG whose
+exponents cover the whole range, including subnormals. Arithmetic: 1000 cases per routine. Comparisons:
+700 per routine, checked against `fcmp` by each family's contract for unordered (1 for `le`, `eq`, `lt`,
+`ne`, `cmp`; −1 for `ge`, `gt`). Conversions: 344 or 313 per routine, with the oracle's poison cases
+counted and skipped. Division: 2704 pairs per routine, with a zero divisor and `MIN / −1` (poison in the
+oracle) skipped. Every check answered 0 wrong. Bitty8 keeps `libb8rt` (D998).
+**Alternatives:** *A copy of each routine per format*: twice the code to check, and the bugs that come
+from the copies differing. *Berkeley SoftFloat*: D998 refused it. *Routines written in sysl*: they
+would need sysl for every target, while cmit already compiles C for each EMIT target, and C is what a
+C runtime's users can read. *Checking against the host's FPU*: it would check one target's hardware,
+and not the IR semantics that the softening promises.
+**Why:** the oracle is the semantics the softening is defined by, so agreement over edges and random
+values is the property that matters. A generic core makes the two formats one piece of code to get
+right.
