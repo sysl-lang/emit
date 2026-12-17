@@ -1,0 +1,727 @@
+module sh.sysl.emit.backend
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{SlotId, FuncId, Func}
+
+// The register file's names and call-clobbered sets, the roles and the frame's facts as description data
+// (`roles.sysl`, `verify_roles.sysl`, D1220–D1229), on a toy of their own, `r`: a bank `g` of `g0`–`g3`
+// and `gw`, the pair of `g0` (bits 0 to 31) and `g1` (32 to 63), with `sp`, `fp` and `lr` reserved; a bank
+// `f` of two registers whose 32-bit view is written `s`; a state `f` of two units; and a form for each
+// shape a role may be asked to take, sound and unsound. Each derivation is asserted exactly, and each check
+// refuses its defect with its message.
+
+enum RCls derives Hash
+    RGpr
+    RWide
+    RFlt
+
+enum RMode derives Eq, Hash
+    RmSlot(@operand f: SlotId)
+    RmReg
+
+enum ROp derives Eq, Hash
+    RMov
+    RMovAny
+    RMovW
+    RMovL
+    RSt(@operand s: SlotId)
+    RLd(@operand s: SlotId)
+    RStAny(@operand s: SlotId)
+    RLdAny(@operand s: SlotId)
+    RSt2(@operand s: SlotId, @operand u: SlotId)
+    RStFn(@operand s: FuncId)
+    RNest(m: RMode)
+    RJmp
+    RJmp2
+    RBr
+    RCall(@operand stack: u32)
+    RCallNo
+    RPush
+    RPushM(@immediate mask: i64)
+    RPushL(@operand rs: Buf[PReg])
+    RPushP(@operand a: PReg, @operand b: PReg)
+    RCase(@immediate bound: i64)
+    RCaseR
+    RSave
+    RSaveAny
+    RRestore
+    RFix
+    RPlaced(@operand r: PReg, @operand rs: Buf[PReg])
+    RTied
+    RTied2
+
+private r_shape(op: ROp) -> Desc[RCls]
+    val g = (n: string) -> use(n, RGpr)
+
+    op match
+        RMov -> syntax_desc([def("d", RGpr), g("s")], "mov {s}")
+        RMovAny -> syntax_desc([def_any[RCls]("d"), use_any[RCls]("s")], "mova {s}")
+        RMovW -> syntax_desc([def("d", RWide), g("s")], "movw {s}")
+        RMovL -> syntax_desc([defs[RCls]("d"), g("s")], "movl {s}")
+        RSt(_) -> syntax_desc([g("v"), slot[RCls]("s")], "st {v}, {s}")
+        RLd(_) -> syntax_desc([def("d", RGpr), slot[RCls]("s")], "ld {s}")
+        RStAny(_) -> syntax_desc([use_any[RCls]("v"), slot[RCls]("s")], "sta {v}, {s}")
+        RLdAny(_) -> syntax_desc([def_any[RCls]("d"), slot[RCls]("s")], "lda {s}")
+        RSt2(_, _) -> syntax_desc([g("v"), slot[RCls]("s"), slot[RCls]("u")], "st2 {v}, {s}, {u}")
+        RStFn(_) -> syntax_desc([g("v"), slot[RCls]("s")], "stf {v}, {s}")
+        RNest(m) -> m match
+            RmSlot(_) -> syntax_desc([g("v"), slot[RCls]("m.f")], "stm {v}, {m.f}")
+            RmReg -> syntax_desc([g("v")], "stm {v}")
+        RJmp -> syntax_desc([label[RCls]("t", -64, 60, 4)], "j {t}")
+        RJmp2 -> syntax_desc([label[RCls]("t", -64, 60, 4), label[RCls]("e", -64, 60, 4)], "j2 {t}, {e}")
+        RBr -> syntax_desc([label[RCls]("t", -64, 60, 4)], "bz {t}").reads("f.z")
+        RCall(_) -> syntax_desc([attr[RCls]("stack")], "call")
+        RCallNo -> syntax_desc[RCls]([], "calln")
+        RPush -> syntax_desc([g("p")], "push {p}")
+        RPushM(_) -> syntax_desc([imm[RCls]("mask", 0, 255)], "pushm {mask}")
+        RPushL(_) -> syntax_desc([pregs("rs", RGpr)], "pushl {rs}")
+        RPushP(_, _) -> syntax_desc([preg("a", RGpr), preg("b", RGpr)], "pushp {a}, {b}")
+        RCase(_) -> syntax_desc([g("i"), imm[RCls]("bound", 0, 255)], "case {i}, {bound}")
+        RCaseR -> syntax_desc([def("d", RGpr), g("i")], "caser {i}")
+        RSave -> syntax_desc([def("d", RGpr)], "save").reads("f")
+        RSaveAny -> syntax_desc([def_any[RCls]("d")], "savea").reads("f")
+        RRestore -> syntax_desc([g("n")], "restore {n}").sets("f")
+        RFix -> syntax_desc([def("d", RGpr), g("a"), g("b"), g("c")], "fix {a}, {b}, {c}", [Fixed("b", 2), Fixed("d", 1)])
+        RPlaced(_, _) -> syntax_desc([def_any[RCls]("d"), g("t"), uses[RCls]("a"), preg("r", RGpr), pregs("rs", RGpr)], "placed {t}, {a@rs}, {r}",
+            [Placed("d", "r"), Placed("a", "rs")])
+        RTied -> syntax_desc([def("d", RGpr), g("a"), g("b")], "tied {a}, {b}", [Tied("d", "b")])
+        RTied2 -> syntax_desc([def("d", RGpr), def("e", RGpr), g("a"), g("b")], "tied2 {a}, {b}", [Tied("d", "b")])
+
+// `g`: `g0`–`g3` and `gw`, the pair of `g0` and `g1`, the allocator's, `g3` kept by a call; `sp`, `fp`
+// and `lr` (5 to 7) reserved. `f`: 8 and 9, the allocator's, 9 kept; its 32-bit view is written `s`.
+private r_banks() -> Buf[BankDesc]
+    var out: Buf[BankDesc] = buf()
+
+    out.push(bank_desc("g", [0, 1, 2, 3, 4], [5, 6, 7], [3])
+        .with_parts(4, [sub_reg("lo", 0, 0, 32), sub_reg("hi", 1, 32, 32)])
+        .with_names([reg_named(0, "g0"), reg_named(1, "g1"), reg_named(2, "g2"), reg_named(3, "g3"), reg_named(4, "gw"), reg_named(5, "sp"),
+            reg_named(6, "fp"), reg_named(7, "lr")]))
+    out.push(bank_desc("f", [8, 9], [], [9]).with_names([reg_named(8, "f0"), reg_named(9, "f1")]))
+    out
+
+private r_classes() -> Buf[ClassDesc[RCls]]
+    var out: Buf[ClassDesc[RCls]] = buf()
+
+    out.push(class_desc(RGpr, "gpr", 0, [0, 1, 2, 3, 5, 6, 7], 32))
+    out.push(class_desc(RWide, "wide", 0, [4], 64))
+    out.push(class_desc(RFlt, "flt", 1, [8, 9], 32).with_names(["s0", "s1"]))
+    out
+
+private r_states() -> Buf[StateDesc]
+    var out: Buf[StateDesc] = buf()
+
+    out.push(state_desc("f", 2, ["c", "z"]))
+    out
+
+// The sound toy: every role filled, the frame with a record, `fp`, `lr` and `sp` as scratch.
+private r_target() -> TargetDesc[ROp, RCls]
+    var t = TargetDesc("r", r_banks(), r_classes(), describe_forms(op -> r_shape(op)), r_states())
+
+    t.state_roles.push(StateRole("f", RSave, RRestore))
+    t.roles.copies.push(copy_role(None, None, RMovAny))
+    t.roles.spills.push(slot_role(None, RStAny(SlotId(0))))
+    t.roles.reloads.push(slot_role(None, RLdAny(SlotId(0))))
+    t.roles.jump = Some(RJmp)
+    t.roles.calls.push(call_role(RCall(0), "stack"))
+    t.roles.calls_out.push(RCallNo)
+    t.roles.moves_sp.push(RPush)
+    t.roles.save_set = Some(set_role(RPushP(0, 0), ["a", "b"], 2))
+    t.roles.restore_set = Some(set_role(RPushM(0), ["mask"], 8))
+    t.roles.restore_set_and_return = Some(set_role(RPushL(buf()), ["rs"], 4))
+    t.roles.jump_table = Some(JumpTableRole(RCase(0), "i", "bound", 4, TbTable, false))
+    t.frame = FrameDesc(16, 0, true, Some(6), Some(7), Some(5))
+    t.allocates = true
+    t
+
+private defects(t: TargetDesc[ROp, RCls]) -> string = lines(verify_target(t))
+
+private nums(rs: Buf[PReg]) -> string
+    var out = ""
+
+    for r in rs
+        out = out + (if out == "" then "" else " ") + s"${r}"
+
+    out
+
+// -- the sound toy, and what is derived from it --------------------------------------------------------------
+
+@test
+roles_the_toy_is_sound()
+    assert_eq(defects(r_target()), "")
+
+@test
+roles_a_bank_states_or_derives_what_a_call_destroys()
+    val t = r_target()
+
+    // None stated: every allocatable register a callee does not keep, in the allocator's order.
+    assert_eq(nums(t.banks[0].call_clobbered()), "0 1 2 4")
+    assert_eq(nums(t.banks[1].call_clobbered()), "8")
+    // Stated: exactly those, reserved ones too.
+    assert_eq(nums(t.banks[0].with_clobbered([4, 0, 5]).call_clobbered()), "4 0 5")
+    assert_eq(nums(t.banks[0].with_clobbered([]).call_clobbered()), "")
+    // A list of its own each time, which a caller may change.
+    var cs = t.banks[0].call_clobbered()
+
+    cs.push(9)
+    assert_eq(nums(t.banks[0].call_clobbered()), "0 1 2 4")
+
+@test
+roles_a_register_is_written_by_its_class_then_its_bank_then_any_bank()
+    val t = r_target()
+
+    assert_eq(reg_name_of(t, RFlt, 8), "s0")
+    assert_eq(reg_name_of(t, RFlt, 9), "s1")
+    assert_eq(reg_name_of(t, RGpr, 0), "g0")
+    assert_eq(reg_name_of(t, RGpr, 5), "sp")
+    // Not the class's: the class's bank's name.
+    assert_eq(reg_name_of(t, RWide, 0), "g0")
+    assert_eq(reg_name_of(t, RGpr, 4), "gw")
+    // Not the bank's: another bank's.
+    assert_eq(reg_name_of(t, RGpr, 9), "f1")
+    assert_eq(reg_name_of(t, RFlt, 0), "g0")
+    // No bank's: its number.
+    assert_eq(reg_name_of(t, RGpr, 40), "r40")
+    assert_eq(reg_name_of(t, RFlt, 255), "r255")
+
+    // A class whose names do not match its registers is written by its bank's.
+    var u = r_target()
+
+    u.classes[2] = u.classes[2].with_names(["s0"])
+    assert_eq(reg_name_of(u, RFlt, 8), "f0")
+    // The class's own bank's name wins over an earlier bank's for the same number.
+    u.banks[0] = u.banks[0].with_names([reg_named(8, "g8")])
+    assert_eq(reg_name_of(u, RFlt, 8), "f0")
+    assert_eq(reg_name_of(u, RGpr, 8), "g8")
+
+@test
+roles_a_slot_holds_whole_bytes_of_its_class()
+    var t = r_target()
+
+    assert_eq(slot_bytes_of(t, RGpr), 4)
+    assert_eq(slot_bytes_of(t, RWide), 8)
+
+    for (bits, bytes) in [(1, 1), (7, 1), (8, 1), (9, 2), (16, 2), (17, 3), (63, 8), (64, 8), (65, 9)]
+        t.classes[0].bits = u32(bits)
+        assert_eq(slot_bytes_of(t, RGpr), u32(bytes))
+
+@test
+roles_a_copy_is_the_first_role_covering_both_classes()
+    var t = r_target()
+
+    assert(copy_of(t, RGpr, RWide) == Some(RMovAny))
+    t.roles.copies = buf()
+    assert(copy_of(t, RGpr, RGpr).is_none())
+    t.roles.copies.push(copy_role(Some(RWide), Some(RGpr), RMovW))
+    t.roles.copies.push(copy_role(Some(RGpr), None, RMov))
+    t.roles.copies.push(copy_role(None, Some(RGpr), RMovL))
+    t.roles.copies.push(copy_role(None, None, RMovAny))
+    assert(copy_of(t, RWide, RGpr) == Some(RMovW))
+    assert(copy_of(t, RGpr, RGpr) == Some(RMov))
+    assert(copy_of(t, RGpr, RFlt) == Some(RMov))
+    assert(copy_of(t, RFlt, RGpr) == Some(RMovL))
+    assert(copy_of(t, RFlt, RWide) == Some(RMovAny))
+    assert(is_copy_of(t, RMovW) && is_copy_of(t, RMov) && is_copy_of(t, RMovL) && is_copy_of(t, RMovAny))
+    assert(!is_copy_of(t, RPush))
+
+@test
+roles_a_spill_or_reload_is_its_classs_own_before_every_classs()
+    var t = r_target()
+
+    assert(spill_of(t, RGpr, SlotId(5)) == Some(RStAny(SlotId(5))))
+    assert(reload_of(t, RWide, SlotId(0)) == Some(RLdAny(SlotId(0))))
+    assert(reload_of(t, RFlt, SlotId(4294967295)) == Some(RLdAny(SlotId(4294967295))))
+    // A class's own role wins over the role for every class, whichever is listed first.
+    t.roles.spills.push(slot_role(Some(RGpr), RSt(SlotId(0))))
+    t.roles.reloads.push(slot_role(Some(RGpr), RLd(SlotId(0))))
+    assert(spill_of(t, RGpr, SlotId(3)) == Some(RSt(SlotId(3))))
+    assert(reload_of(t, RGpr, SlotId(3)) == Some(RLd(SlotId(3))))
+    assert(spill_of(t, RWide, SlotId(3)) == Some(RStAny(SlotId(3))))
+    // The slot may sit inside a parameter.
+    t.roles.spills = buf()
+    t.roles.spills.push(slot_role(None, RNest(RmSlot(SlotId(0)))))
+    assert(spill_of(t, RFlt, SlotId(9)) == Some(RNest(RmSlot(SlotId(9)))))
+    // No role for the class: none.
+    t.roles.reloads = buf()
+    t.roles.reloads.push(slot_role(Some(RWide), RLdAny(SlotId(0))))
+    assert(reload_of(t, RGpr, SlotId(1)).is_none())
+
+@test
+roles_with_operand_sets_a_field_of_the_form()
+    assert(with_operand(RSt(SlotId(1)), "s", OvId("Slot", 7)) == Some(RSt(SlotId(7))))
+    assert(with_operand(RSt2(SlotId(1), SlotId(2)), "u", OvId("Slot", 7)) == Some(RSt2(SlotId(1), SlotId(7))))
+    assert(with_operand(RNest(RmSlot(SlotId(1))), "m.f", OvId("Slot", 3)) == Some(RNest(RmSlot(SlotId(3)))))
+    assert(with_operand(RStFn(FuncId(1)), "s", OvId("Func", 4)) == Some(RStFn(FuncId(4))))
+    // No such field, a field of another kind, or a field of another variant: none.
+    assert(with_operand(RSt(SlotId(1)), "t", OvId("Slot", 7)).is_none())
+    assert(with_operand(RSt(SlotId(1)), "s", OvId("Func", 7)).is_none())
+    assert(with_operand(RSt(SlotId(1)), "s", OvInt(7)).is_none())
+    assert(with_operand(RNest(RmReg), "m.f", OvId("Slot", 3)).is_none())
+    assert(with_operand(RNest(RmSlot(SlotId(1))), "m", OvId("Slot", 3)).is_none())
+    assert(with_operand(RCall(4), "stack", OvInt(8)).is_none())
+    assert(with_operand(RMov, "s", OvId("Slot", 0)).is_none())
+
+@test
+roles_calls_and_their_stack_bytes()
+    var t = r_target()
+
+    assert(is_call_of(t, RCall(0)) && is_call_of(t, RCall(48)))
+    assert(!is_call_of(t, RCallNo))
+    assert_eq(out_bytes_of(t, RCall(48)), 48)
+    assert_eq(out_bytes_of(t, RCall(0)), 0)
+    assert_eq(out_bytes_of(t, RCallNo), 0)
+    assert(form_among(t.roles.calls_out, RCallNo) && !form_among(t.roles.calls_out, RCall(0)))
+    assert(form_among(t.roles.moves_sp, RPush) && !form_among(t.roles.moves_sp, RMov))
+    // A call that names no stack bytes stores none.
+    t.roles.calls = buf()
+    t.roles.calls.push(call_role(RCall(0)))
+    assert_eq(out_bytes_of(t, RCall(48)), 0)
+    assert(is_call_of(t, RCall(48)))
+
+// `Fixed` pins a value, `Placed` puts one in the register an operand names, or a list in a list; every
+// other value is free, and the list ends at the last fixed one.
+@test
+roles_fixed_registers_come_from_the_constraints()
+    val t = r_target()
+
+    assert_eq(nums(fixed_regs_of(t, RFix, 3, true)), "255 2")
+    assert_eq(nums(fixed_regs_of(t, RFix, 1, false)), "1")
+    assert_eq(nums(fixed_regs_of(t, RMov, 1, true)), "")
+    assert_eq(nums(fixed_regs_of(t, RMov, 1, false)), "")
+    assert_eq(nums(fixed_regs_of(t, RPlaced(3, regs_list([0, 1, 2])), 4, true)), "255 0 1 2")
+    assert_eq(nums(fixed_regs_of(t, RPlaced(3, regs_list([0, 1, 2])), 1, false)), "3")
+    assert_eq(nums(fixed_regs_of(t, RPlaced(3, regs_list([])), 1, true)), "")
+    // A list no constraint places is free.
+    assert_eq(nums(fixed_regs_of(t, RMovL, 3, false)), "")
+
+@test
+roles_a_tie_is_of_the_only_result()
+    val t = r_target()
+
+    assert_eq(tied_of(t, RTied), 1)
+    assert_eq(tied_of(t, RTied2), -1)
+    assert_eq(tied_of(t, RMov), -1)
+    assert_eq(tied_of(t, RJmp), -1)
+
+@test
+roles_the_state_roles_answer_by_the_states_place()
+    var t = r_target()
+
+    assert(save_state_of(t, 0) == Some((RSave, RGpr)))
+    assert(restore_state_of(t, 0) == Some(RRestore))
+    assert(save_state_of(t, 1).is_none())
+    assert(restore_state_of(t, 1).is_none())
+    t.state_roles = buf()
+    assert(save_state_of(t, 0).is_none())
+    assert(restore_state_of(t, 0).is_none())
+
+@test
+roles_a_frames_registers_are_noreg_where_absent()
+    assert_eq(preg_or_none(Some(6)), 6)
+    assert_eq(preg_or_none(Some(0)), 0)
+    assert_eq(preg_or_none(None), NOREG)
+
+@test
+roles_the_description_of_a_form_is_found_by_its_place()
+    val t = r_target()
+
+    assert_eq(desc_of(t, RCase(9)).syntax, "case {i}, {bound}")
+    assert_eq(desc_of(t, RNest(RmReg)).syntax, "stm {v}")
+    assert_eq(desc_of(t, RNest(RmSlot(SlotId(2)))).syntax, "stm {v}, {m.f}")
+
+private regs_list(xs: []const PReg) -> Buf[PReg]
+    var out: Buf[PReg] = buf()
+
+    out.extend(xs)
+    out
+
+// -- the checks --------------------------------------------------------------------------------------------
+
+@test
+roles_a_form_out_of_order_is_refused()
+    var t = r_target()
+    val a = t.forms[0]
+
+    t.forms[0] = t.forms[1]
+    t.forms[1] = a
+    assert_eq(defects(t), "form 'RMov' is described out of order: the description lists the forms in the op type's order\n")
+
+@test
+roles_a_stated_call_clobbered_set_is_checked()
+    var t = r_target()
+
+    t.banks[0] = t.banks[0].with_clobbered([0, 1, 2, 4, 5])
+    assert_eq(defects(t), "")
+    t.banks[0] = t.banks[0].with_clobbered([0, 0, 1, 2, 4, 5])
+    assert_eq(defects(t), "bank 'g' (call-clobbered) lists register 0 more than once\n")
+    t.banks[0] = t.banks[0].with_clobbered([0, 1, 2, 3, 4])
+    assert_eq(defects(t), "bank 'g': register 3 is both callee-saved and call-clobbered\n")
+    t.banks[0] = t.banks[0].with_clobbered([0, 1, 2, 4, 40])
+    assert_eq(defects(t), "bank 'g': call-clobbered register 40 is in no class\n")
+    t.banks[0] = t.banks[0].with_clobbered([0, 2])
+    assert_eq(defects(t), "bank 'g': allocatable register 1 is neither callee-saved nor call-clobbered\n" +
+        "bank 'g': allocatable register 4 is neither callee-saved nor call-clobbered\n")
+    // A register of another bank's class is in no class of this one.
+    t.banks[0] = t.banks[0].with_clobbered([0, 1, 2, 4, 8])
+    assert_eq(defects(t), "bank 'g': call-clobbered register 8 is in no class\n")
+
+@test
+roles_the_names_are_checked()
+    var t = r_target()
+
+    t.banks[1] = t.banks[1].with_names([reg_named(8, "f0"), reg_named(9, "f1"), reg_named(8, "f2")])
+    assert_eq(defects(t), "bank 'f' names register 8 more than once\n")
+    t = r_target()
+    t.banks[1] = t.banks[1].with_names([reg_named(8, ""), reg_named(9, "f1")])
+    assert_eq(defects(t), "bank 'f' gives register 8 an empty name\n")
+    t = r_target()
+    t.classes[2] = t.classes[2].with_names(["s0"])
+    assert_eq(defects(t), "class 'flt' names 1 register and holds 2\n")
+    t.classes[2] = t.classes[2].with_names(["s0", "s1", "s2"])
+    assert_eq(defects(t), "class 'flt' names 3 registers and holds 2\n")
+    t.classes[2] = t.classes[2].with_names(["s0", ""])
+    assert_eq(defects(t), "class 'flt' gives register 9 an empty name\n")
+    // One name is one register in a bank: between the bank's names, a class's and the bank's, and two
+    // classes'; the same register under one name twice is no clash.
+    t = r_target()
+    t.banks[1] = t.banks[1].with_names([reg_named(8, "f0"), reg_named(9, "f0")])
+    assert_eq(defects(t), "bank 'f': 'f0' names register 8 and register 9\n")
+    t = r_target()
+    t.classes[2] = t.classes[2].with_names(["f1", "s1"])
+    assert_eq(defects(t), "bank 'f': 'f1' names register 9 and register 8\n")
+    t = r_target()
+    t.classes[0] = t.classes[0].with_names(["a", "b", "c", "d", "e", "f", "g"])
+    t.classes[1] = t.classes[1].with_names(["b"])
+    assert_eq(defects(t), "bank 'g': 'b' names register 1 and register 4\n")
+    t = r_target()
+    t.classes[2] = t.classes[2].with_names(["f0", "f1"])
+    assert_eq(defects(t), "")
+    // Names of different banks may meet: registers are numbered within a bank.
+    t = r_target()
+    t.banks[1] = t.banks[1].with_names([reg_named(8, "g0"), reg_named(9, "f1")])
+    assert_eq(defects(t), "")
+
+@test
+roles_a_copy_of_the_wrong_shape_is_refused()
+    var t = r_target()
+
+    t.roles.copies.push(copy_role(Some(RGpr), Some(RGpr), RSt(SlotId(0))))
+    t.roles.copies.push(copy_role(Some(RGpr), Some(RGpr), RTied))
+    t.roles.copies.push(copy_role(Some(RGpr), Some(RGpr), RJmp))
+    assert_eq(defects(t), "the copy to class 'gpr' from class 'gpr', form 'RSt', has 0 results and 1 operand; a copy has one of each\n" +
+        "the copy to class 'gpr' from class 'gpr', form 'RTied', has 1 result and 2 operands; a copy has one of each\n" +
+        "the copy to class 'gpr' from class 'gpr', form 'RJmp', has 0 results and 0 operands; a copy has one of each\n")
+
+@test
+roles_a_copy_of_the_wrong_classes_is_refused()
+    var t = r_target()
+
+    t.roles.copies.push(copy_role(Some(RGpr), Some(RGpr), RMovW))
+    t.roles.copies.push(copy_role(None, Some(RGpr), RMov))
+    t.roles.copies.push(copy_role(Some(RGpr), None, RMov))
+    t.roles.copies.push(copy_role(Some(RWide), Some(RGpr), RMovW))
+    t.roles.copies.push(copy_role(Some(RWide), Some(RFlt), RMovAny))
+    t.roles.copies.push(copy_role(Some(RGpr), Some(RGpr), RMovL))
+    assert_eq(defects(t), "the copy to class 'gpr' from class 'gpr', form 'RMovW', writes class 'wide', not class 'gpr'\n" +
+        "the copy to every class from class 'gpr', form 'RMov', writes class 'gpr', not every class\n" +
+        "the copy to class 'gpr' from every class, form 'RMov', reads class 'gpr', not every class\n" +
+        "the copy to class 'gpr' from class 'gpr', form 'RMovL', writes a list of registers\n")
+
+@test
+roles_a_spill_or_reload_of_the_wrong_shape_is_refused()
+    var t = r_target()
+
+    t.roles.spills.push(slot_role(Some(RGpr), RLd(SlotId(0))))
+    t.roles.reloads.push(slot_role(Some(RGpr), RSt(SlotId(0))))
+    assert_eq(defects(t), "the spill of class 'gpr', form 'RLd', has 1 result and 0 operands; a spill has one operand and no result\n" +
+        "the reload of class 'gpr', form 'RSt', has 0 results and 1 operand; a reload has one result and no operand\n")
+    t = r_target()
+    t.roles.spills.push(slot_role(Some(RGpr), RPush))
+    t.roles.spills.push(slot_role(Some(RWide), RSt2(SlotId(0), SlotId(0))))
+    t.roles.spills.push(slot_role(Some(RFlt), RStFn(FuncId(0))))
+    assert_eq(defects(t), "the spill of class 'gpr', form 'RPush', has 0 frame objects; a spill has one\n" +
+        "the spill of class 'wide', form 'RSt2', reads class 'gpr', not class 'wide'\n" +
+        "the spill of class 'wide', form 'RSt2', has 2 frame objects; a spill has one\n" +
+        "the spill of class 'flt', form 'RStFn', reads class 'gpr', not class 'flt'\n" +
+        "the spill of class 'flt', form 'RStFn', cannot hold a slot in its frame object 's'\n")
+    t = r_target()
+    t.roles.reloads.push(slot_role(Some(RGpr), RLd(SlotId(0))))
+    t.roles.reloads.push(slot_role(Some(RGpr), RLd(SlotId(0))))
+    t.roles.reloads.push(slot_role(Some(RGpr), RLd(SlotId(0))))
+    t.roles.spills.push(slot_role(None, RSt(SlotId(0))))
+    assert_eq(defects(t), "every class has more than one spill role\n" +
+        "the spill of every class, form 'RSt', reads class 'gpr', not every class\n" +
+        "class 'gpr' has more than one reload role\n")
+
+@test
+roles_a_jump_of_the_wrong_shape_is_refused()
+    var t = r_target()
+
+    t.roles.jump = Some(RJmp2)
+    assert_eq(defects(t), "the jump, form 'RJmp2', has 2 labels; a jump has one\n")
+    t.roles.jump = Some(RMov)
+    assert_eq(defects(t), "the jump, form 'RMov', has 0 labels; a jump has one\nthe jump, form 'RMov', has 1 result and 1 operand; a jump has none\n")
+    t.roles.jump = Some(RBr)
+    assert_eq(defects(t), "the jump, form 'RBr', reads state 'f.z'; a jump goes always\n")
+
+@test
+roles_the_calls_and_marked_forms_are_checked()
+    var t = r_target()
+
+    t.roles.calls.push(call_role(RCallNo, "stack"))
+    t.roles.calls.push(call_role(RCall(0), "bytes"))
+    assert_eq(defects(t), "the call, form 'RCallNo', has no attribute 'stack' for its stack bytes\n" +
+        "the call, form 'RCall', has no attribute 'bytes' for its stack bytes\n" +
+        "form 'RCall' is listed more than once among the calls\n")
+    t = r_target()
+    t.roles.calls_out.push(RCallNo)
+    t.roles.calls_out.push(RCallNo)
+    t.roles.moves_sp.push(RPush)
+    assert_eq(defects(t), "form 'RCallNo' is listed more than once among the calls out\n" +
+        "form 'RPush' is listed more than once among the forms that move the stack pointer\n")
+
+@test
+roles_a_set_role_of_the_wrong_shape_is_refused()
+    var t = r_target()
+
+    t.roles.save_set = Some(set_role(RPushP(0, 0), [], 2))
+    t.roles.restore_set = Some(set_role(RPushP(0, 0), ["a", "q"], 2))
+    t.roles.restore_set_and_return = Some(set_role(RJmp, ["t"], 1))
+    assert_eq(defects(t), "the save set, form 'RPushP', names no registers\n" +
+        "the restore set, form 'RPushP', has no operand 'q'\n" +
+        "the restore set, form 'RPushP', names 1 register and claims a largest list of 2\n" +
+        "the restore set that returns, form 'RJmp', names operand 't', a label; a set's registers are physical registers, register values, a list or a mask\n")
+    t = r_target()
+    t.roles.save_set = Some(set_role(RPushP(0, 0), ["a", "b"], 0))
+    t.roles.restore_set = Some(set_role(RPushP(0, 0), ["a", "b"], 3))
+    t.roles.restore_set_and_return = Some(set_role(RPush, ["p"], 2))
+    assert_eq(defects(t), "the save set, form 'RPushP', moves at most 0 registers\n" +
+        "the restore set, form 'RPushP', names 2 registers and claims a largest list of 3\n" +
+        "the restore set that returns, form 'RPush', names 1 register and claims a largest list of 2\n")
+    // A list or a mask holds as many as it claims; a single register holds one.
+    t = r_target()
+    t.roles.save_set = Some(set_role(RPushL(buf()), ["rs"], 16))
+    t.roles.restore_set = Some(set_role(RPushM(0), ["mask"], 1))
+    t.roles.restore_set_and_return = Some(set_role(RPush, ["p"], 1))
+    assert_eq(defects(t), "")
+
+@test
+roles_a_jump_table_of_the_wrong_shape_is_refused()
+    var t = r_target()
+
+    for (n, ok) in [(0, false), (1, true), (2, true), (3, false), (4, true), (5, false), (8, true), (16, false)]
+        t.roles.jump_table = Some(JumpTableRole(RCase(0), "i", "bound", u32(n), TbJump, true))
+        assert_eq(defects(t), if ok then "" else s"the jump table, form 'RCase', has entries of ${n} bytes; an entry is 1, 2, 4 or 8\n")
+
+    t.roles.jump_table = Some(JumpTableRole(RCaseR, "i", "", 2, TbAbsolute, false))
+    assert_eq(defects(t), "the jump table, form 'RCaseR', has 1 result; a jump through a table has none\n")
+    t.roles.jump_table = Some(JumpTableRole(RCase(0), "bound", "i", 1, TbAbsolute, false))
+    assert_eq(defects(t), "the jump table, form 'RCase', reads no register 'bound'\n" +
+        "the jump table, form 'RCase', has no immediate 'i' to bound the index\n")
+    t.roles.jump_table = Some(JumpTableRole(RMovL, "d", "", 2, TbTable, false))
+    assert_eq(defects(t), "the jump table, form 'RMovL', has 1 result; a jump through a table has none\n" +
+        "the jump table, form 'RMovL', reads no register 'd'\n")
+    t.roles.jump_table = Some(JumpTableRole(RPlaced(0, buf()), "a", "", 2, TbTable, false))
+    assert_eq(defects(t), "the jump table, form 'RPlaced', has 1 result; a jump through a table has none\n" +
+        "the jump table, form 'RPlaced', reads no register 'a'\n")
+
+@test
+roles_a_role_naming_a_form_with_no_description_is_refused()
+    var t = r_target()
+    var kept: Buf[FormDesc[ROp, RCls]] = buf()
+    val gone = ["RMovAny", "RStAny", "RJmp", "RCall", "RCallNo", "RPushM", "RCase"]
+
+    for d in t.forms
+        if !gone.contains(d.form.name) then kept.push(d)
+
+    t.forms = kept
+    t.allocates = false
+    assert_eq(defects(t), "form 'RMovAny' has no description\nform 'RStAny' has no description\nform 'RJmp' has no description\n" +
+        "form 'RCall' has no description\nform 'RCallNo' has no description\nform 'RPushM' has no description\n" +
+        "form 'RCase' has no description\n" +
+        "the copy to every class from every class, form 'RMovAny', has no description\n" +
+        "the spill of every class, form 'RStAny', has no description\n" +
+        "the jump, form 'RJmp', has no description\n" +
+        "form 'RCall' among the calls has no description\n" +
+        "form 'RCallNo' among the calls out has no description\n" +
+        "the restore set, form 'RPushM', has no description\n" +
+        "the jump table, form 'RCase', has no description\n")
+
+// A target that allocates owes a copy between every two classes of one bank and width, a spill and a
+// reload of each class with an allocatable register, and a jump (D1224); one that does not, none.
+@test
+roles_a_target_that_allocates_owes_every_role_the_allocator_asks_for()
+    var t = r_target()
+
+    t.roles = Roles()
+    t.roles.calls.push(call_role(RCall(0), "stack"))
+    assert_eq(defects(t), "no copy role writes class 'gpr' from class 'gpr'\n" +
+        "no copy role writes class 'wide' from class 'wide'\n" +
+        "no copy role writes class 'flt' from class 'flt'\n" +
+        "class 'gpr' has no spill role\nclass 'gpr' has no reload role\n" +
+        "class 'wide' has no spill role\nclass 'wide' has no reload role\n" +
+        "class 'flt' has no spill role\nclass 'flt' has no reload role\n" +
+        "the target allocates and fills no jump role\n")
+    t.allocates = false
+    assert_eq(defects(t), "")
+    // Two classes of one bank and width owe copies both ways; classes of other banks or widths owe none.
+    t = r_target()
+    t.banks[0] = bank_desc("g", [0, 1, 2, 3, 4], [5, 6, 7], [3])
+    t.classes[1].bits = 32
+    t.roles.copies = buf()
+    t.roles.copies.push(copy_role(Some(RGpr), Some(RGpr), RMov))
+    t.roles.copies.push(copy_role(Some(RWide), Some(RGpr), RMovW))
+    t.roles.copies.push(copy_role(None, Some(RFlt), RMovAny))
+    t.roles.spills = buf()
+    t.roles.spills.push(slot_role(Some(RGpr), RSt(SlotId(0))))
+    t.roles.spills.push(slot_role(Some(RWide), RStAny(SlotId(0))))
+    assert_eq(defects(t), "no copy role writes class 'gpr' from class 'wide'\n" +
+        "no copy role writes class 'wide' from class 'wide'\n" +
+        "class 'flt' has no spill role\n")
+    // A class with no allocatable register owes no spill: it is a defect of its own.
+    t = r_target()
+    t.banks[1] = bank_desc("f", [], [8, 9], [])
+    t.roles.spills = buf()
+    t.roles.spills.push(slot_role(Some(RGpr), RSt(SlotId(0))))
+    t.roles.spills.push(slot_role(Some(RWide), RStAny(SlotId(0))))
+    assert_eq(defects(t), "class 'flt' has no allocatable register\n")
+
+@test
+roles_the_frames_facts_are_checked()
+    var t = r_target()
+
+    val aligns: [](u32, bool) = [(0, false), (1, true), (2, true), (3, false), (12, false), (16, true), (4096, true), (2147483648, true), (4294967295, false)]
+
+    for (a, ok) in aligns
+        t.frame.stack_align = a
+        assert_eq(defects(t), if ok then "" else s"the stack's alignment is ${a} bytes; it is a power of two\n")
+
+    t = r_target()
+    t.frame.frame_pointer = None
+    assert_eq(defects(t), "a frame record needs a frame pointer and a link register\n")
+    t.frame.frame_record = false
+    assert_eq(defects(t), "")
+    t.frame.link_register = None
+    t.frame.scratch = None
+    assert_eq(defects(t), "")
+    t.frame.frame_record = true
+    t.frame.frame_pointer = Some(6)
+    assert_eq(defects(t), "a frame record needs a frame pointer and a link register\n")
+    t = r_target()
+    t.frame.frame_pointer = Some(40)
+    t.frame.link_register = Some(41)
+    t.frame.scratch = Some(42)
+    assert_eq(defects(t), "the frame pointer, register 40, is in no class\nthe link register, register 41, is in no class\n" +
+        "the scratch register, register 42, is in no class\nthe scratch register, register 42, is not reserved\n")
+    t = r_target()
+    t.frame.frame_pointer = Some(5)
+    t.frame.link_register = Some(5)
+    assert_eq(defects(t), "register 5 is both the frame pointer and the link register\n" +
+        "register 5 is both the frame pointer and the scratch register\n" +
+        "register 5 is both the link register and the scratch register\n")
+    t = r_target()
+    t.frame.scratch = Some(2)
+    assert_eq(defects(t), "the scratch register, register 2, is not reserved\n")
+    // An allocatable frame pointer is allowed: it is the 48K's, when a function needs one.
+    t.frame.scratch = Some(5)
+    t.frame.frame_pointer = Some(3)
+    assert_eq(defects(t), "")
+
+@test
+roles_a_save_names_its_class()
+    var t = r_target()
+
+    t.state_roles = buf()
+    t.state_roles.push(StateRole("f", RSaveAny, RRestore))
+    assert_eq(defects(t), "the save of state 'f', form 'RSaveAny', writes a register of any class; a save names its class\n")
+
+// -- the toy of the pipeline, whose `Target` members are the derived ones ----------------------------------
+
+@test
+roles_the_pipeline_toys_members_are_derived()
+    assert_eq(defects_of(toy_target_desc()), "")
+    assert_eq(ToyT.banks(), 2)
+    assert_eq(ToyT.bank_of(0), 0)
+    assert_eq(ToyT.bank_of(2), 1)
+    assert_eq(nums(ToyT.allocatable(0)), "0 1 2 3")
+    assert_eq(nums(ToyT.callee_saved(0)), "3")
+    assert_eq(nums(ToyT.reserved(0)), "28 29 30 31")
+    assert_eq(nums(ToyT.call_clobbered(0)), "0 1 2")
+    assert_eq(nums(ToyT.allocatable(1)), "8 9 10")
+    assert_eq(nums(ToyT.call_clobbered(1)), "8 9 10")
+    // The sub-register case: `p` is made of `l` and `h`, each one unit.
+    assert_eq(nums(ToyT.units_of(1, 10)), "8 9")
+    assert_eq(nums(ToyT.units_of(1, 8)), "8")
+    assert_eq(nums(ToyT.units_of(0, 2)), "2")
+    assert_eq(ToyT.reg_name(0, 1), "t1")
+    assert_eq(ToyT.reg_name(2, 10), "p")
+    assert_eq(ToyT.reg_name(0, 9), "h")
+    assert_eq(ToyT.op_word(TySpill(SlotId(1))), "spill")
+    assert(ToyT.copy_op(0, 0) == TyCopy)
+    assert(ToyT.spill_op(0, SlotId(3)) == TySpill(SlotId(3)))
+    assert(ToyT.reload_op(1, SlotId(2)) == TyReload(SlotId(2)))
+    assert_eq(ToyT.slot_bytes(0), 4)
+    assert_eq(ToyT.slot_bytes(1), 1)
+    assert_eq(ToyT.slot_bytes(2), 2)
+    assert(ToyT.jump_op() == TyJump)
+    assert(ToyT.is_copy(TyCopy) && !ToyT.is_copy(TyConst))
+    assert(!ToyT.is_call(TyConst) && !ToyT.calls_out(TyConst) && !ToyT.moves_sp(TyConst))
+    assert_eq(ToyT.fixed_uses(TySpill(SlotId(0)), 1).len(), 0)
+    assert_eq(ToyT.tied_use(TyCopy), -1)
+    assert(ToyT.states().is_empty())
+    assert(ToyT.save_state(0).is_none())
+    // The frame-pointer-absent case: no frame pointer and no link register.
+    assert_eq(ToyT.frame_pointer(), NOREG)
+    assert_eq(ToyT.link_register(), NOREG)
+    assert_eq(ToyT.scratch(), 28)
+    assert_eq(ToyT.stack_align(), 8)
+    assert_eq(ToyT.red_zone(), 0)
+    assert(!ToyT.frame_record())
+    assert_eq(ToyT.out_bytes(TyConst), 0)
+
+private defects_of(t: TargetDesc[MiniOp, u8]) -> string = lines(verify_target(t))
+
+// The pipeline's toy with a frame pointer, a link register and a frame record, a form that calls out
+// and one that moves the stack pointer, so each member answers from its own field.
+struct ToyFrameT
+end ToyFrameT
+
+private toy_frame_desc() -> TargetDesc[MiniOp, u8]
+    var t = toy_target_desc()
+
+    t.banks[0] = bank_desc("t", [0, 1, 2], [3, 28, 29, 30, 31], []).with_names(t.banks[0].names.view())
+    t.classes[0].regs.push(29)
+    t.classes[0].regs.push(30)
+    t.roles.calls_out.push(TyConst)
+    t.roles.moves_sp.push(TyRet)
+    t.frame = FrameDesc(32, 64, true, Some(29), Some(30), Some(28))
+    t
+
+impl Target for ToyFrameT
+    type L = ToyL
+
+    description() -> TargetDesc[MiniOp, u8] = toy_frame_desc()
+
+    frame(f: &Func[ToyL], reg: Buf[u8], fr: Frame) -> string = ""
+end Target
+
+@test
+roles_each_frame_and_marking_member_answers_from_its_own_field()
+    assert_eq(defects_of(toy_frame_desc()), "")
+    assert_eq(ToyFrameT.frame_pointer(), 29)
+    assert_eq(ToyFrameT.link_register(), 30)
+    assert_eq(ToyFrameT.scratch(), 28)
+    assert_eq(ToyFrameT.stack_align(), 32)
+    assert_eq(ToyFrameT.red_zone(), 64)
+    assert(ToyFrameT.frame_record())
+    assert(ToyFrameT.calls_out(TyConst) && !ToyFrameT.calls_out(TyRet))
+    assert(ToyFrameT.moves_sp(TyRet) && !ToyFrameT.moves_sp(TyConst))
+    assert(!ToyFrameT.is_call(TyConst))
+
+// A jump with one value is refused, as one with two is.
+@test
+roles_a_jump_with_one_value_is_refused()
+    var t = r_target()
+
+    t.roles.jump = Some(RPush)
+    assert_eq(defects(t), "the jump, form 'RPush', has 0 labels; a jump has one\nthe jump, form 'RPush', has 0 results and 1 operand; a jump has none\n")
