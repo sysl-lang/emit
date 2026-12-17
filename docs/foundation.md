@@ -146,8 +146,8 @@ will pay for. **Low** means a local inconsistency.
 | # | where | what | severity |
 |---|---|---|---|
 | C1 | `a64/rules.sysl:13–77` | About 50 selection rule functions over 90 keys, hand-written and unproved. D153's check (`backends.md:458`, step 5) is not turned on. This is the largest unproved surface on every compile path, at every level. **Closed (D1030–D1040):** the check runs in `verify_target`; every key is reached by a template or left to the machine model with a reason, and every case refines, exhaustively at `i1`–`i8` and on boundary values above (`a64/tests_rule_check.sysl`). The SMT tier is open (D1038) | **high**, closed |
-| C2 | `ir.md:836`, `ir.md:879`, `ir.md:163`, `interpreter.md:164` | The parameter promises `noalias`, `nonnull`, `align`, `deref`, `readonly` and `nocapture` are specified, listed in UB item 7, and said to be checked by the interpreter. None exists: `ir/parse.sysl:746` reads `byval`, `sext` and `zext` only. A front end written from the spec is refused | **high** (spec) |
-| C3 | `ir.md:532` | `!class` (alias classes) is specified, with no UB item. Under the closed UB list (D14) it therefore promises nothing, and rule 4 of D265 would be unsound if built as written. The spec is wrong, not just ahead of the code | **high** (spec) |
+| C2 | `ir.md:836`, `ir.md:879`, `ir.md:163`, `interpreter.md:164` | The parameter promises `noalias`, `nonnull`, `align`, `deref`, `readonly` and `nocapture` are specified, listed in UB item 7, and said to be checked by the interpreter. None exists: `ir/parse.sysl:746` reads `byval`, `sext` and `zext` only. A front end written from the spec is refused **Closed (2026-12-16, D970):** `ir.md` § Reserved promises and attributes lists the six as reserved with the parser's exact refusal (`` `,` expected, found `noalias` ``); item 7 and `interpreter.md` no longer name them | **high**, closed |
+| C3 | `ir.md:532` | `!class` (alias classes) is specified, with no UB item. Under the closed UB list (D14) it therefore promises nothing, and rule 4 of D265 would be unsound if built as written. The spec is wrong, not just ahead of the code **Closed (2026-12-16, D970):** `!class` is reserved in `ir.md` § Memory and the same table; the parser refuses `!`; rule 4 of D265 waits for a UB item | **high**, closed |
 | C4 | `opt/facts.sysl`, D695 | The fact transfer functions (known bits, ranges, soundness) are tested exhaustively at `i1`–`i4` and then used at every width up to 64. Rules are gated on proved widths (D343); facts are not. This is where LLVM's `computeKnownBits` bugs live | **high** |
 | C5 | `opt/recur.sysl:32–35`, `opt/graph.sysl:1661`, `:1814` | The loop phase's unions (`RULE_REC`, `RULE_EXIT`) and `RULE_KNOWN` come from no rule of the table. The audit re-derives them with the same code, and the samples skip `RULE_EXIT`. LSR and IndVars are LLVM's most frequent miscompile sources; this is EMIT's version of them, and it is the least checked | **high** |
 | C6 | `opt/facts.sysl`, `opt/arms.sysl`; D694, D697, D750 | Scoped-fact rewrites at uses (a `trap` made `poison`, a condition read as a constant) and settled branches are not unions, so they leave no record. Neither the audit nor class consistency sees them. Only end-to-end runs do | **high** |
@@ -161,13 +161,13 @@ will pay for. **Low** means a local inconsistency.
 | C14 | `legal/table.sysl:128–161` | `aarch64_table()` lives in the shared `legal/` member. D129: shared members name no target | **low** |
 | C15 | `a64/describe.sysl:270–271` | The description reads its register file from the `Target` impl. `backends.md` intends the reverse: the trait derived from the description. The facts are stated once, but in the wrong place | **low** (migration step 8) |
 | C16 | `backend/target.sysl:20–91` | 28 trait members against D158's "roles as data, nine hooks". Copy, spill, reload and jump are code, not role data | **low** (migration step 8) |
-| C17 | `optimizer.md:5` | "Nothing on this page is built yet." Most of it is built | **low** (spec) |
-| C18 | `design.md:21` | "Target descriptions … folded at compile time": struck by D900 | **low** (spec) |
-| C19 | `ir.md:150`, `interpreter.md:161` | "The interpreter detects every item", but item 4 (races) needs threads, which the interpreter does not have (D482, D646) | **medium** (spec) |
-| C20 | `design.md:25` | "the verifier checks it survives": it checks presence only (C13) | **low** (spec) |
+| C17 | `optimizer.md:5` | "Nothing on this page is built yet." Most of it is built **Closed (2026-12-16, D970):** `optimizer.md` line 5 is now a status line; the section markers say what is built | **low**, closed |
+| C18 | `design.md:21` | "Target descriptions … folded at compile time": struck by D900 **Closed (2026-12-16, D970):** `design.md` says built once per thread at run time (D900) | **low**, closed |
+| C19 | `ir.md:150`, `interpreter.md:161` | "The interpreter detects every item", but item 4 (races) needs threads, which the interpreter does not have (D482, D646) **Closed (2026-12-16, D970):** `ir.md` and `interpreter.md` say the interpreter detects every item but 4 and the reserved promises of 7; races are ranked item 9 | **medium**, closed |
+| C20 | `design.md:25` | "the verifier checks it survives": it checks presence only (C13) **Closed (2026-12-16, D970):** `design.md` says the verifier checks presence only; survival is ranked item 8 | **low**, closed |
 | C21 | `driver/tests_opt.sysl:45` | A skipped test waiting on a `sysl.args` gap (an option whose value is joined to it). A sysl gap, already marked | **low** |
 | C22 | `cmit/tests_lower_support.sysl:224`, `driver/tests_headers.sysl:339`, `:394`, `:451`, `cmit/tests_c99kr.sysl:171` | Tests skipped when the A64 back end refuses a construct. Correctly marked as `TODO: un-ignore`. Listed for completeness | **low** |
-| C23 | ir.md § Functions | `noreturn`, `allocates`, `cold` and `denormals` are specified function attributes that the parser does not read (`ir/parse.sysl:715–726` reads `used`, `inline.*`, `effects`). D269's frequency estimate names `cold` | **medium** (spec) |
+| C23 | ir.md § Functions | `noreturn`, `allocates`, `cold` and `denormals` are specified function attributes that the parser does not read (`ir/parse.sysl:715–726` reads `used`, `inline.*`, `effects`). D269's frequency estimate names `cold` **Closed (2026-12-16, D970):** `noreturn`, `allocates`, `cold` and `denormals` are reserved in `ir.md`, with the parser's refusals | **medium**, closed |
 
 No core member (`ir`, `opt`, `legal`, `backend`, `a64`, `interp`) has an ignored test or a TODO
 comment. That is unusual, and to the project's credit.
@@ -207,7 +207,9 @@ These are undecided and not cheap to decide. Each needs a design of its own.
   a store of another class. An effective-type rule changes with every store and has the same
   problem. This is why LLVM's TBAA semantics have never been written down.
 - **O2. `noalias` semantics.** Is it Tree Borrows, or C `restrict`'s "based on" with per-byte write
-  tags (D465's sketch)? What does the interpreter record, and what does it cost?
+  tags (D465's sketch)? What does the interpreter record, and what does it cost? The model must
+  express Fortran's rule as well as C's (D974): a dummy argument that is modified may not be
+  reached through any other name during the call, which is what nex's `inout` exclusivity gives.
 - **O3. Slot lifetimes.** Slots shorter than their function would allow stack colouring. They meet
   the same `goto` problem as D240.
 - **O4. Optimistic analysis across back edges.** Is it a skeleton SCCP, as D257 says, or an
@@ -235,7 +237,7 @@ strengthens the foundation, not by run-time speed.
 4. **Prove the fact transfer functions with z3 (D972).** For each transfer function, query "for all
    operands meeting their facts, the result meets its fact" at 8, 16, 32 and 64 bits, with a
    mutation pass. It closes C4.
-5. **Make the spec true (D970, and the spec bugs above).** In `ir.md`, mark the parameter
+5. **Make the spec true (D970, and the spec bugs above). Done (2026-12-16).** In `ir.md`, mark the parameter
    promises, `!class` and the unread function attributes as reserved. Correct the race-detection
    claim, `optimizer.md:5`, and `design.md:21` and `:25`. Docs only. It closes C2, C3, C17–C20
    and C23.

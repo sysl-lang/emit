@@ -371,6 +371,23 @@ bank carries the platform's allocatable, reserved and callee-saved sets beside t
 class is a bank and a list of register numbers, each the value its encoding field holds. Units and
 sub-registers come with the first class pair whose aliasing the numbers do not show.
 
+**Decided (Claude, 2026-12-16, D1070):** they arrived with Bitty8's D. A bank lists, for a register
+made of others, its **parts** (`with_parts(r, [sub_reg(name, reg, lo, bits), …])`): each a named
+sub-register, a register of the same bank, at bits `lo` up. A register with no parts is one unit of
+its own; one with parts has its parts' units (`reg_units`), so A64 and the 48K, whose registers have
+none, are unchanged. Two registers alias when their units meet (`regs_alias`). What an instance reads
+and writes is a list of units, registers' and states' (`instance_access`), and two instances depend
+when one writes a unit the other reads or writes (`depends`): writing A is writing part of D. The
+checks refuse parts listed twice, a register of no parts or a part of itself, a part with no name,
+a name twice, no bits, parts overlapping in bits or sharing a unit, a part ending past its register's
+class width, a part whose class width differs from its bits, and an allocatable register holding a
+reserved unit.
+
+**Decided (Claude, 2026-12-16, D1071, D1072):** a register field may hold the register **less a
+bias**, as an immediate's may (D1052): Bitty8 numbers D, X and Y 2 to 4 and its opcodes hold them as
+0 to 2. An operand of a class of **one register** is implied: it needs no field and need not be
+printed, and the decoder supplies it.
+
 **Decided (Claude, 2026-12-16, D1055, D1054):** a bank may name a **zero register** (`with_zero(r)`),
 which reads as 0 and ignores writes, as the 48K's r0 and A64's `xzr` do. It must be reserved. The
 target states its address width in `TargetDesc.addr_bits` (1 to 64, default 64), and every address its
@@ -467,7 +484,8 @@ number, pc-relative or not, the log₂ of the bytes it writes, and where its add
 relocation, or the relocated bytes) — so the writer needs nothing else from the target.
 
 The object format follows from the target id's os: `darwin` → Mach-O, `linux`/`none-elf` → ELF, and
-`none` → the **flat image** of D37, for Bitty8 and other bare targets, through the flat-image locator.
+`none` → `emit-ld`'s **flat image** (D1004, superseding D37 with D560), for Bitty8 and other bare
+targets.
 A target lists the formats it supports. The checks require every fixup kind to have a relocation in
 each supported format, or to be marked `local_only`, in which case one left unresolved is refused at
 assembly with its symbol named.
@@ -479,12 +497,12 @@ in the shared code, because every fact that makes it odd is a field of the descr
 
 | oddity | where the description says it |
 |---|---|
-| 8-bit registers, 16-bit pointers | `layout` (pointer width 16) and register classes of width 8; a 16-bit pointer class made of register **pairs**, which are registers of two units with `lo`/`hi` sub-registers |
-| arithmetic only at 8 bits | the `LegalTable` admits `i8` (and `i16` only where pair instructions exist); wider values are expanded into limbs by legalisation (D97, D99) |
-| an accumulator | operand constraints: `fixed(A)` and `tied(def, use)`; the allocator already honours both |
-| carry chains | a `C` flag declared with the register file; `adc`'s semantics reads it; the limb expansion selects to `add`/`adc` through ordinary rules |
+| 8-bit registers, 16-bit pointers | `layout` (pointer width 16), `addr_bits` 16, and classes of width 8 (`r8` {A, B}) and 16 (`ptr` {X, Y}, `acc16` {D}); D is a register **of parts**, A at bits 8 to 15 (`hi`) and B at 0 to 7 (`lo`), so its units are A's and B's (D993, D1070) |
+| 8-bit and some 16-bit arithmetic | 8-bit operations on A and B; 16-bit add, subtract, compare, negate and shift on D, and add on X and Y. The `LegalTable` admits `i8` and `i16`; wider values are expanded into limbs by legalisation (D97, D99) |
+| two accumulators | either data register accumulates: an 8-bit operation's register is an `r8` operand, read and written (`tied`). The 16-bit accumulator is D, an operand of a class of one register, which needs no encoding field (D1072). The allocator honours `tied` and `fixed` with one register per value; counting pressure in units, so that a value in D takes A and B, is R11's |
+| carry chains | the flags are state `f` with one-bit units `c z v n i h` (D991); `adc`'s semantics reads `f.c`; the limb expansion selects to `add`/`adc` through ordinary rules |
 | few registers | the register-file check requires every operand class to have an allocatable register; the CC may pass everything on the stack, which is a rule list like any other |
-| no OS, no object format | the `none` os and the flat image |
+| no OS, no object format | the `none` os and `emit-ld`'s flat image (D1004; D37 is superseded by D560) |
 | no hardware at hand | the derived simulator runs encoded bytes from the description; Bitty8's existing emulator then becomes a second, independent oracle |
 
 The exhaustive tier of the selection check covers all of Bitty8's native arithmetic, so on Bitty8 a

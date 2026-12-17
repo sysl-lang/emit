@@ -8385,6 +8385,30 @@ two copies drift. That drift is the order-of-checkers problem D195 exists to pre
 **Why:** this is D129 as written. The pipeline was built inside the first target before a second
 existed, and the move costs least now.
 
+## D974. "No high-level IR above the IR" applies inside EMIT; a front end may keep its own
+*2026-12-17 · `design.md` § Design in brief, § What EMIT takes from MLIR; `foundation.md` O2 · Decided (Claude, 2026-12-17, D974)*
+
+**Question:** the design says there is no high-level IR above the IR, and it leaves out MLIR's
+`linalg`, `tensor` and `affine`. A Fortran-class front end (nex, or a Fortran compiler) needs
+whole-array operations, fusion, temporary elimination and named kernels such as `matmul`. Does the
+rule forbid that layer?
+**Decision:** no. The rule is about EMIT: EMIT holds one IR with a closed operation set, and it has no
+dialect above it. A front end may keep its own high-level IR, as Flang keeps HLFIR and FIR, Rust MIR
+and Swift SIL, and lowers it to EMIT's loops. Array fusion, temporary elimination and the choice of a
+library kernel are the front end's, because they depend on its language's rules. Such a layer should
+define its meaning by its lowering into EMIT IR, so that its rewrites can be checked by lowering both
+sides and comparing them in the interpreter. What EMIT owes such a front end is below the array
+level: aliasing facts (O2), dependence analysis over its structured loops, vectorisation, and
+parallel runtime support. O2's model must express Fortran's rule as well as C's `restrict`: a dummy
+argument that is modified may not be reached through any other name during the call.
+**Alternatives:** *Array operations in EMIT's IR*, as `linalg` in MLIR: they would need their own
+interpreter semantics, poison rules and proofs, for a gain only array languages use, and each such
+language's rules about copies and aliasing differ. *Leave the rule's wording as it was*: it reads as
+forbidding a front end's own IR, which no back end can or should forbid.
+**Why:** this is how every serious front end on LLVM already works (Flang's optimisation happens in
+HLFIR), and it keeps EMIT's closed, interpretable, provable core. EMIT's structured loops make the
+dependence analysis that `affine` provides an analysis rather than a dialect.
+
 ## D990. Both descriptions first; the 48K runs first, Bitty8 after the allocator items
 *2026-12-16 · `retro-targets.md` § 9 · revisits D8*
 
@@ -9360,3 +9384,328 @@ any template. The case printer adds it, as the assembler's request for the first
 the dialect machinery arrives with the parser.
 **Why:** rung 2 is about the assembler's text. When the 48K gets a MIR level (R9), its MIR text can be
 this, or a dialect of it.
+
+## D1070. A register's parts are listed on its bank; units are the leaves, and access is per unit
+*2026-12-16 · `retro-targets.md` § 9, R2 · implements D993, D162 · shared*
+
+**Question:** how does a description say that Bitty8's D is A:B, and what does shared code derive?
+**Decision:** a bank carries `parts`: for a register made of others, its named sub-registers, each a
+register of the same bank at bits `lo` up of `bits` bits (`with_parts`, `sub_reg`). A register with no
+parts is its own unit; one with parts has the units of its parts, nested, ascending and each once
+(`reg_units`). From these come `regs_alias`, `sub_of` and, for an instance, `instance_access`: the
+units its register operands read and write and the state units its effects name, a clobber counted as
+a write. `depends` is a read-after-write, write-after-read or write-after-write on any unit. The
+checks refuse every malformed list (`backends.md` § Register file) and an allocatable register that
+holds a reserved unit.
+**Alternatives:** *a unit list per register* (LLVM's `RegUnits` as written by TableGen): the
+description repeats what the parts already say and can contradict them. *Sub-register indices as a
+separate table* (LLVM's `SubRegIndex`): a second namespace for what is a name on a part. *D as a
+register of its own*: wrong, writing A changes D.
+**Why:** the parts are the one fact; units, aliasing and dependence are derived from them and cannot
+disagree. A target whose registers have no parts (A64, the 48K) sees exactly what it saw before.
+
+## D1071. A register field may hold the register less a bias
+*2026-12-16 · R2 · extends D1052 to registers · shared*
+
+**Question:** Bitty8's register numbers are A 0, B 1, D 2, X 3, Y 4, and its opcodes hold D, X, Y as
+0–2 and X, Y as 0–1. How is that encoded without per-class numberings?
+**Decision:** a `bind_part` on a register operand takes the same bias as an immediate's: the field
+holds `(r − bias) / scale`. The field-width check now asks, for each register of the class, whether
+`r − bias` is non-negative, on the scale and fits, and names the highest that fails. The decoder adds
+the bias back and does not sign-extend a register. `class_excludes` reads a biased single field, so an
+opcode whose field would name a register outside the class belongs to another form.
+**Alternatives:** *a register number per class* (each class numbering its registers from 0): a
+register would have several numbers, and aliasing by number would break. *Renumber Bitty8 so the
+fields are raw*: two fields disagree (`p` holds D at 0; `q` holds X at 0).
+**Why:** one mechanism for every field, the one AVR's `LDI r16–r31` and `MOVW` pairs also need.
+
+## D1072. An operand of a class of one register is implied
+*2026-12-16 · R2 · shared*
+
+**Question:** `ADD D, #nn`, `MOV SP, X`, `EXT X` name a register no field holds. Must each be a
+fixed operand of a wider class, or not an operand at all?
+**Decision:** an operand whose class has exactly one register needs no field and no hole, and the
+decoder supplies the register (`implied_reg`). Its template may still print it. Bitty8 has classes
+`a`, `b`, `acc16`, `x` and `y` for this.
+**Alternatives:** *`fixed(r)` on a wider class*: the same meaning, with a constraint to check where the
+class already says it. *Leave such registers out of the operands*: then dependences on them are lost,
+which D1070 exists to keep.
+**Why:** it is the honest operand: a value lives in that register and nowhere else.
+
+## D1073. Bitty8's stack pointer is state, not a register
+*2026-12-16 · R2*
+
+**Decision:** SP is the 16-bit state `sp` with no units. PUSH, POP, CALL, RET, RETI, the `[SP+o]`
+modes, `LD SP, #nn`, `ADD SP, #nn` and the two `MOV`s between SP and X read or write it.
+**Alternatives:** *a register in a class of its own*: no instruction names SP among its general
+operands, the allocator must never take it, and its writes are effects of instructions that do not
+mention it.
+**Why:** it is machine state like the flags. The frame item (R7, R11) reaches it through roles.
+
+## D1074. Bitty8's registers are one bank, numbered A, B, D, X, Y
+*2026-12-16 · R2*
+
+**Decision:** one bank `regs` of registers 0–4: A, B, D (made of A at bits 8–15 and B at 0–7), X, Y.
+All five are allocatable and none is reserved; Y is callee-saved (b8cc's ABI, D1003). Classes: `r8`
+{A, B}, `a`, `b`, `acc16` {D}, `x`, `y`, `ptr` {X, Y} and `r16` {D, X, Y}. Convention pairs such as
+X:D are not classes (D993).
+**Alternatives:** *two banks, 8- and 16-bit*: D's parts would cross banks, and nothing is gained.
+**Why:** the numbering keeps every field a biased slice of one list (D1071).
+
+## D1075. Bitty8's forms: one per operation and mode, register variants as fields or as forms
+*2026-12-16 · R2*
+
+**Decision:** 162 forms. An 8-bit operation in a mode is one form whose register is an `r8` operand
+with its one-bit field; the register-to-register forms (`ADD A, B`, `ADD B, A`) are one form per
+destination, the other register implied (D1072). A 16-bit load or store is one form per mode over
+`r16`. Absolute addresses and `JMP`/`CALL` targets are immediates until R8 brings fixups.
+**Alternatives:** *the register in the op enum* for every form: four times the forms, and the
+allocator could not choose A or B.
+**Why:** the allocator chooses what the hardware lets it choose; what the hardware fixes is fixed.
+
+## D1076. Bitty8's pattern is the instruction read little-endian; a label counts from the instruction
+*2026-12-16 · R2 · applies D1050*
+
+**Decision:** a form's pattern is its bytes as one little-endian number, so the opcode is the last
+eight characters and an operand byte or word stands before it. A branch's label is its byte distance
+from the branch, −126 to 129, held as `t − 2`; the printer writes it from the next instruction, as
+`b8as` does (`JNZ -3`).
+**Alternatives:** *a big-endian pattern*: the operand word would be byte-swapped in the pattern.
+*Labels from the next instruction*: every target would count its own way; D1063 counts from the
+instruction.
+**Why:** one convention for labels across targets; the printer owns the dialect.
+
+## D1077. Bitty8's printer formats: `hex2`, `hex4`, `sign`
+*2026-12-16 · R2 · applies D1058*
+
+**Decision:** the target adds three formats: a byte and a word in upper-case hexadecimal of two and
+four digits (`#0x2A`, `[0x0200]`), and a number with its sign always written (`[X+0]`, `[Y-3]`). An
+offset from SP is unsigned and plain (`[SP+200]`).
+**Why:** they are `b8as`'s spelling, and D1058 put target formats in the target.
+
+## D1078. Rung 2 for Bitty8: a table from `b8as`, and a run of every case from `b8emu`
+*2026-12-16 · R2 · applies D1062, D1005*
+
+**Decision:** `b8_cases` makes 916 cases as D1062 does (one encoding per form, so no width). The
+non-member `tools/b8-oracle` assembles each with `b8as`'s library, checks `bitty8`'s `format(decode(…))`
+gives the same text, and writes the table. It also runs each case but `HLT` and `TRAP` one step in
+`b8emu`'s machine from three start states (`b8_start`) over a patterned memory, and writes the
+registers, PC, flags and every byte written: 2742 rows. The tests require the description's
+semantics, evaluated on a small host that composes D from its parts, to leave the same state.
+**Alternatives:** *the table alone*: rung 2 checks bytes and text, not meaning; `verify_sem` checks
+semantics against effects, not against the machine.
+**Why:** the emulator is a second, independent oracle for the semantics, and it is cheap now.
+
+## D1079. Bitty8's `HLT` and `TRAP` are the model's; `EI` and `DI` set `f.i` alone
+*2026-12-16 · R2 · applies D1061*
+
+**Decision:** `HLT` and `TRAP` are `model`: they stop or enter the monitor, which the semantic
+vocabulary does not hold. `TRAP` clobbers `f` and `sp`. `EI` and `DI` set `f.i`; the one-instruction
+interrupt shadow after `EI` is timing, the machine model's.
+**Why:** what the vocabulary cannot state is handed to the model by name, as on the 48K.
+
+## D1080. The pointer-width audit: one bug fixed, the rest recorded
+*2026-12-16 · R2 · applies D1006*
+
+**Decision:** `legal/` takes the pointer width from the module everywhere it sizes one (`p_address`,
+the generic atomic calls); both now have a test at 16 bits. The audit found a bug: a constant split
+into limbs took one 64-bit word per limb, so any limb narrower than 64 bits read past the words; it
+now takes the limb's bits (`limb_bits`). `backend/` checks addresses at `addr_bits`. Left to their
+items: the frame layout's 16-byte record and 8 bytes per saved register (`frame.sysl`, R7); `ld/`'s
+executable path, which is Mach-O's and 64-bit by its format (the small machines link through R8's
+flat image, D1132, D1136); `obj/` limits a pointer to 8 bytes, which holds.
+**Why:** D1006 asked for each place to be deliberate.
+
+## D1081. `backends.md` § Small and odd targets corrected
+*2026-12-16 · R2 · carries out D1007*
+
+**Decision:** the four corrections of D1007, and a fifth: Bitty8's pointers X and Y are 16-bit
+registers, not pairs; D alone is a pair.
+**Why:** the page described a machine with no 16-bit registers.
+
+## D1090. Placement visits the picked values in the order they are written from
+*2026-12-17 · `optimizer.md` § what is built (placement, D345) · fixes a panic D950 exposed*
+
+**Question:** placement worked out each node's earliest point in index order (twice), and its latest
+point in reverse index order, which assumes an operand is always older than its user. The loop phase
+breaks that: a value it reads as a parameter plus a constant (D950) is a node made after every value
+the function had. When an older node read it — the comparison a `loop` carries as a parameter, in
+seed 2952 — the younger node was visited before its user had pushed its place down to it, so it was
+never placed. Writing the comparison panicked: "graph value 47 is not available where it is used".
+**Decision:** placement walks the picked graph once (depth first, operands of each picked node by its
+picks) for an order where every value comes after what it is written from. The earliest points follow
+that order and the latest points follow it reversed. The "twice" pass is gone.
+**Alternatives:** *Renumber the loop phase's nodes* so every operand is older: a union cannot reorder
+what is already in the graph, and every table indexed by value would move. *Repeat the passes until
+nothing changes*: a fixed point found by repetition, quadratic in the depth of young-into-old chains,
+for an order that one walk gives. *Refuse a pick younger than its users in the loop phase*: it would
+give up the sharing exactly where a carried value reads the family.
+**Why:** placement's correctness rests on visiting users before operands. That is a property of the
+picked graph, not of when a node was made, and every later phase that makes nodes (the loop phase,
+pinned twins, future rewrites by judgment) can rely on it without care for numbering.
+
+## D1130. The small machines' formats are one reader and one writer, driven by a format value
+*2026-12-17 · `retro-targets.md` § 9, R8 · `toolchain.md` § Small machines' formats*
+
+**Decision:** `.b8o`/`.b8a` and `.k48o`/`.k48a` are one layout at two field widths: a header, sections,
+symbols, relocations and a string table. `obj/small.sysl` reads and writes both through a
+`SmallFormat` value. The value holds the magic, the field width, the section-index width, whether a
+section has an alignment byte and its limit, whether a weak import exists, the kind that is never
+placed (Bitty8's `debug`), the relocation codes with their kinds and biases (D1133), and the target the
+objects are for. What the reader takes in follows the projects' own readers:
+- a section of the unplaced kind is left out, and the section indices after it close up;
+- an undefined local symbol is refused by both formats;
+- each section's relocations are kept with their section.
+
+The writer writes relocations grouped by section, in section order. A file that lists them in another
+order reads, and writes back in section order.
+**Alternatives:** *a reader and writer per format*: two copies of one layout, which would drift apart.
+*Keep the file's relocation order*: the model holds a relocation with its section, as every other
+format EMIT reads does. Keeping a file-wide order would add a field no linker reads.
+**Why:** a third small machine is one more value, not one more module. The order rule is what both
+projects' assemblers write; the byte-identical tests hold the writer to it.
+
+## D1131. An absolute symbol is a definition of its own: `DfAbs(value)`
+*2026-12-17 · `retro-targets.md` § 9, R8*
+
+**Decision:** `Def` gains `DfAbs(value)`, a symbol that is a number and lies in no section. Both small
+machines' formats have it (section `0xFE`/`0xFFFE`), and so does a memory map's `symbol NAME = VALUE`.
+EMIT's own format stores it as definition kind 3, with a value and no size. A thread-local symbol is
+never absolute. The Mach-O writer and the Mach-O linker refuse it by name: macOS executables have no
+use for it, and writing `N_ABS` symbols nobody tested would be a promise. The dumper shows `a`/`A`/`W`.
+**Alternatives:** *an absolute symbol as a section symbol in a pseudo-section*: every walk over
+sections would need to skip it. *Keep absolutes in the small formats' readers only*: the flat linker
+would then need a second model.
+**Why:** an absolute is a kind of definition, like common. Making it a case of `Def` makes every
+`match` over definitions face it, so none can forget it.
+
+## D1132. A relocation's value wraps at the target's address width
+*2026-12-17 · `retro-targets.md` § 9, R8 · refines D565*
+
+**Decision:** `apply_how` takes the target's pointer width. Before a formula's range check, the value
+`S + A − P` (or `S + A`) is wrapped to that many bits: read signed, except for an unsigned check. A
+section's end address wraps the same way, so `__S_end` of a placement ending at the top of the space
+is 0. On AArch64 the width is 64 bits, and nothing changes.
+**Alternatives:** *check the unwrapped value*: a branch across the top of memory would be refused,
+though the machine's program counter wraps and the branch works.
+**Why:** both machines' PCs wrap: `bitty8/emu` adds with `+%=`, and the 48K's `k48ld` relocates with
+`+%`/`-%`. The value a relocation stands for is the machine's arithmetic. `b8ld` refuses a REL8 across
+the top of memory. EMIT writes it, and the oracle test records the difference.
+
+## D1133. A small format's relocation carries a bias
+*2026-12-17 · `retro-targets.md` § 9, R8 · keeps D565's six formulas*
+
+**Decision:** `SmallReloc(code, kind, bias)` maps a file's relocation code to a target kind, and the
+bias is added to the addend on reading and taken off on writing. Bitty8's REL8 is `S + A − (P + 1)`:
+it becomes the plain PC-relative formula `S + A − P` with the addend lowered by 1. All of § 6's
+relocations then fit D565's formulas unchanged: ABS16, LO8 and HI8 are absolute fields; ABS32, HI21
+and LO11 are absolute fields; PCHI21 and PCLO11 are page-relative pairs; PCREL17 and B21 are signed
+PC-relative fields, and B21 is scaled by 2.
+**Alternatives:** *a seventh formula, "PC-relative from the next byte"*: it would serve one
+relocation of one machine. *Change the 8-bit field's `at` to the next byte*: that patches the wrong
+byte.
+**Why:** a constant offset from P is what an addend is for. The format keeps its meaning, and the
+model keeps its six formulas.
+
+## D1134. A memory map is the projects' shared text, parsed into a model
+*2026-12-17 · `retro-targets.md` § 9, R8 · `toolchain.md` § Flat images*
+
+**Decision:** `ld/memmap.sysl` reads the map language both projects' linkers read: `region NAME START
+SIZE [phys PADDR]`, `place SECTION REGION [load REGION]`, `place SECTION at ADDRESS`, `symbol NAME =
+VALUE`, with `;` comments. It is read into a `MemMap` value that is checked as it is read:
+- a region is not empty, ends inside the address space, overlaps no other, and its `phys` range
+  stays under physical memory;
+- a section is placed once, in a region declared above;
+- a symbol is defined once and fits an address.
+
+The address space and the physical top are parameters, not constants.
+**Alternatives:** *a map language of EMIT's own*: maps written for `b8ld` and `k48ld` would not carry
+over. *An API instead of text*: a map is something users write.
+**Why:** a user of either machine already writes this. One parser for both, given the machine's two
+sizes, is the same choice as D1130. EMIT refuses an empty region for Bitty8 as well; `b8ld` accepts
+one.
+
+## D1135. What differs between the small machines' linkers is a `FlatRules` value
+*2026-12-17 · `retro-targets.md` § 9, R8*
+
+**Decision:** `FlatRules` states what a machine's linker does that another's does not:
+- whether each placement gets `__S_start`/`__S_end`;
+- the symbols defined from a placement (start, end, size or load address of a section), and which
+  the symbol file lists;
+- the names given the heap's start;
+- whether the archive sweep repeats until nothing is added;
+- what the image spans by default;
+- what the symbol file leaves out;
+- the top of physical memory;
+- the default map.
+
+`bitty8_rules()` and `k48_rules()` are the two values. `flat_rules_for(target name)` finds them.
+**Alternatives:** *a linker per machine*: two copies of resolution, placement and relocation.
+*Options on the command line*: a user would have to know each machine's convention to get its image.
+**Why:** the oracle tests show that these settings are the whole difference. Everything else is one
+algorithm.
+
+## D1136. The flat link: objects first, archives swept, placements as `k48ld` lays them, the image a span
+*2026-12-17 · `retro-targets.md` § 9, R8*
+
+**Decision:** `link_flat` takes objects and archives, a target, rules, a map and options.
+1. Every object loads first, in order, wherever it sits among the archives.
+2. An archive gives up members for symbols still wanted. Within one archive the sweep repeats until
+   nothing is added. Across archives, the sweep repeats only with `rescan` (the 48K).
+3. Undefined imports, duplicate globals, a global the linker or the map also defines, a common symbol
+   and a wrong target are refused, each with every place it occurs.
+4. Each section goes to its own placement, or else to its kind's. A placement starts at its region's
+   cursor, aligned to its largest input alignment; each input is aligned to its own alignment. Zero
+   sections take run addresses and store nothing.
+5. The image spans the stored bytes (`SpStored`), the stored bytes from a given physical base
+   (`SpFrom`), or the rules' default (all 64 KB for Bitty8). The entry's section goes first in its
+   placement, and the entry must be the image's first byte.
+
+**Alternatives:** *`b8ld`'s placement*: it stores a non-zero section that follows a zero one in the
+same placement at an address the zero section's size below where it runs (see below). *Always rescan*:
+Bitty8's archives would then pull members `b8ld` does not.
+**Why:** the byte-identical tests hold EMIT to both linkers on every case where they agree with their
+own specs. Where `b8ld` stores `.data` where `.bss` runs (a `.bss` input before a `.data` input in one
+placement), EMIT stores each byte where its section runs, as the Bitty8 spec's placement rule says.
+The oracle case `bss-first` records both answers.
+
+## D1137. The map file is `k48ld`'s, at the target's address width
+*2026-12-17 · `retro-targets.md` § 9, R8*
+
+**Decision:** `flat_map_text` writes `k48ld`'s map layout for both machines:
+- the image's base and size, and the entry;
+- each region's use;
+- each output section with its region, load region and stored address, then its inputs;
+- each member pulled, with the symbol it was pulled for and who wanted it.
+
+Every number is `0x` hex as wide as an address: 8 digits on the 48K, 4 on Bitty8. For the 48K the text
+is `k48ld`'s byte for byte, which the oracle tests check.
+**Alternatives:** *`b8ld`'s map for Bitty8*: it says less (no load regions, no pulls), and a second
+writer would be a second format to keep.
+**Why:** one map format answers the same questions for both machines. The Bitty8 difference is a
+listing format, not an output a program or loader reads.
+
+## D1138. `emit-ld` links a flat image when its first input is a small machine's
+*2026-12-17 · `retro-targets.md` § 9, R8 · `toolchain.md` § The linker*
+
+**Decision:** the first operand's magic chooses the mode. A `.b8o`/`.b8a`/`.k48o`/`.k48a` file means a
+flat link: `-T map`, `--base ADDR` or `--stored`, `-e SYMBOL` (none by default), and `-o` (`a.bin` by
+default). It writes the image, plus `.map` and `.sym` files named as `k48ld` names them (`.bin`
+replaced, or appended). The two modes' options are refused across modes, and so are inputs of another
+machine or format.
+**Alternatives:** *a separate `emit-ld-flat` command*: a second tool for one decision the input
+already makes. *A `--target` option*: the objects already say their target.
+**Why:** the objects carry the answer, as with D1130's magic.
+
+## D1139. A small archive's index lists every defined global, absolute ones included
+*2026-12-17 · `retro-targets.md` § 9, R8*
+
+**Decision:** `small_archive_of(format, members)` builds an archive's index from its members. Each
+member is read, and each strong global it defines, section-relative or absolute, is listed, in member
+order and then symbol order. A weak import is never listed. Two members with one name are refused.
+`read_small_archive` checks that the index names real members and that the string table holds every
+name.
+**Alternatives:** *index only section-relative globals*: an absolute global could then never pull its
+member, though both projects' archivers list it.
+**Why:** this is the index both projects' archivers write, so EMIT's archives are their bytes (the
+oracle tests' round trips).
