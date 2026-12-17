@@ -1,0 +1,383 @@
+module sh.sysl.emit.k48
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.{hex_string, hex_decode}
+import sh.sysl.emit.ir.{Level, OpDesc, RkNone, Checker, InstId, BlockId, ValueId, Func, new_func, SigId, LkInternal, NOWHERE, parse_module}
+import sh.sysl.emit.backend.{Target, TargetDesc, PReg, AsmCode, assemble_func, module_code, code_align, reloc_table, use_count, op_word}
+import sh.sysl.emit.obj.{bitty8_target, k48_format, k48_link_target, emit_reloc_type, assemble, write_small, read_small, CodeRef, RtName,
+    RtSym}
+import sh.sysl.emit.ld.{link_flat, FlatInput, FiObject, flat_rules_for, parse_memmap, FlatOptions, SpDefault}
+
+// The function assembler (`backend/asm.sysl`, D1490–D1499) on the 48K: functions built in final MIR —
+// selected, allocated and framed — assembled to exact bytes and relocations, written as `.k48o` objects,
+// and linked by EMIT's flat linker beside an object `k48as` made, into the very image `k48as` and `k48ld`
+// make of the same function (`tools/k48-asm-oracle`, `tests_asm_data.sysl`).
+
+// A case the oracle wrote: its name, its function in `k48as`'s dialect, and the image `k48ld` made — its
+// first address, its size and its bytes outside runs of zeros.
+struct AsmCase
+    name: string
+    source: string
+    base: u64
+    size: u64
+    spans: string
+
+// The 48K's forms as a level of a function's code, for the tests' functions alone.
+struct AsmK48L
+end AsmK48L
+
+impl Level for AsmK48L
+    type Op = KOp
+    type Ty = K48Cls
+    type Rule = K48Cls
+    type Env = u32
+
+    desc(op: KOp) -> OpDesc[K48Cls] = OpDesc(0, false, false, false, RkNone, 0, 0, false, use_count(k48_describe(op)), KGpr)
+
+    word(op: KOp) -> string = op_word(k48_describe(op), op)
+
+    ty_text(env: u32, t: K48Cls) -> string = "r"
+
+    refers(c: *Checker[AsmK48L], i: InstId) -> string = ""
+
+    check(c: *Checker[AsmK48L], b: BlockId, i: InstId) = ()
+end Level
+
+@thread_local
+var ASM_K48: Option[TargetDesc[KOp, K48Cls]] = None
+
+struct AsmK48T
+end AsmK48T
+
+impl Target for AsmK48T
+    type L = AsmK48L
+
+    description() -> TargetDesc[KOp, K48Cls]
+        if ASM_K48.is_none() then ASM_K48 = Some(k48_target())
+
+        ASM_K48.unwrap()
+end Target
+
+// -- building functions ------------------------------------------------------------------------------
+
+// A function and the register of each of its values.
+struct Mir
+    f: &Func[AsmK48L]
+    regs: Buf[PReg]
+
+// Function `main`, its entry block's parameters in registers `params`.
+private mir(params: []const PReg = []) -> Mir
+    var tys: Buf[K48Cls] = buf()
+
+    for _ in params
+        tys.push(KGpr)
+
+    var m = Mir(new_func[AsmK48L]("main", SigId(0), LkInternal, tys.view()), buf())
+
+    for p in params
+        m.regs.push(p)
+
+    m
+
+// Operation `op` at the end of block `b`, reading `args`, writing a result in each register of `outs`,
+// branching to `to`; its first result, or the entry's first parameter where it writes none.
+private put(m: *Mir, b: BlockId, op: KOp, args: []const ValueId = [], outs: []const PReg = [], to: []const BlockId = []) -> ValueId
+    var tys: Buf[K48Cls] = buf()
+    var ss: Buf[(BlockId, []const ValueId)] = buf()
+
+    for _ in outs
+        tys.push(KGpr)
+
+    for b2 in to
+        ss.push((b2, []))
+
+    val i = m.f.inst(b, op, args, tys.view(), ss.view(), 0, "", NOWHERE)
+
+    m.regs.resize(m.f.values.len(), 0)
+
+    for k in 0..<outs.len
+        m.regs[m.f.inst_at(i).result(u32(k)).ix()] = outs[k]
+
+    if outs.len == 0 then ValueId(0) else m.f.inst_at(i).result(0)
+
+// `n` two-byte `LI r1, 1`s at the end of `b`, each reading r0 as the entry's first parameter.
+private pads(m: *Mir, b: BlockId, n: u32)
+    for _ in 0..<n
+        put(m, b, KAluI(IAddi, 1), [ValueId(0)], [1])
+
+private asm(m: Mir) -> Result[AsmCode, string] = assemble_func[AsmK48T](m.f, m.regs, k48_link_target())
+
+private refs_text(c: AsmCode) -> string
+    var out: Buf[string] = buf()
+
+    for r in c.refs
+        val to = r.to match
+            RtName(n) -> n
+            RtSym(_) -> "?"
+
+        out.push(s"${r.at} ${r.rel.name} ${to} ${r.addend}")
+
+    out.join("; ")
+
+private hex(b: []const u8) -> string = hex_string(b)
+
+// -- linking ---------------------------------------------------------------------------------------------
+
+private unhex(s: string) -> Buf[u8]
+    var b: Buf[u8] = buf()
+
+    b.resize(s.bytes.len / 2, 0)
+    hex_decode(s.bytes, b.view_mut()).unwrap()
+    b
+
+// The bytes of `b` outside runs of 16 or more zeros, as the oracle writes them.
+private spans(b: []const u8) -> string
+    var out: Buf[string] = buf()
+    var i: usize = 0
+
+    loop
+        while i < b.len && b[i] == 0
+            i += 1
+
+        if i >= b.len then break
+
+        var j = i
+        var zeros: usize = 0
+
+        while j < b.len && zeros < 16
+            zeros = if b[j] == 0 then zeros + 1 else 0
+            j += 1
+
+        out.push(s"${i}:${hex_string(b[i..<j - zeros])}")
+        i = j
+
+    out.join(",")
+end spans
+
+// The `.k48o` object of `code` as the only function of the module `text` describes, with its data.
+private object_of(code: AsmCode, text: string) -> Buf[u8]
+    val m = parse_module("emit 1\n" + text, 32).unwrap()
+    var fs: Buf[AsmCode] = buf()
+
+    fs.push(code)
+
+    val link = k48_link_target()
+    val o = assemble(m, module_code(fs, code_align(k48_target())), emit_reloc_type(link, link.pointer)).unwrap()
+
+    write_small(k48_format(), o).unwrap()
+
+// `code` linked by EMIT's flat linker, beside `k48as`'s object of what it refers to where `aux` says, under
+// the oracle's map: `base size spans`, or the linker's errors.
+private linked(code: AsmCode, text: string, aux: bool = true) -> string
+    val fmt = k48_format()
+    var inputs: Buf[FlatInput] = buf()
+
+    inputs.push(FiObject("main.k48o", read_small(fmt, object_of(code, text).view()).unwrap()))
+
+    if aux then inputs.push(FiObject("aux.k48o", read_small(fmt, unhex(K48_ASM_AUX).view()).unwrap()))
+
+    val r = flat_rules_for(fmt.target.name).unwrap()
+    val mm = parse_memmap(K48_ASM_MAP, u64(1) << 32, r.phys_top).unwrap()
+
+    link_flat(inputs, fmt.target, r, mm, FlatOptions(SpDefault, "")) match
+        Ok(l) -> s"${l.base} ${l.image.len()} ${spans(l.image.view())}"
+        Err(es) -> es.join("\n")
+
+private val MAIN = "func @main() export {\n    ret\n}\n"
+
+// The image `k48as` and `k48ld` made of case `name`.
+private oracle(name: string) -> string
+    for c in k48_asm_cases()
+        if c.name == name then return s"${c.base} ${c.size} ${c.spans}"
+
+    panic(s"no case '${name}'")
+
+// -- the description's relocations --------------------------------------------------------------------
+
+@test
+k48asm_each_symbol_role_has_its_relocation()
+    // A call's distance in halfwords is B21; an address's bits 31:11 and 10:0 are HI21 and LO11, from pc
+    // PCHI21 and PCLO11; a load's or a store's distance is PCREL17. Each patches the word at byte 0.
+    var want: Buf[string] = buf()
+
+    want.push("KJalS: 't' of KJal (encoding 1) by b21 at byte 0, addend + 0")
+    want.push("KLuiS: 'imm' of KLui (encoding 1) by hi21 at byte 0, addend + 0")
+    want.push("KOriLoS: 'imm' of KAluI(IOri) (encoding 1) by lo11 at byte 0, addend + 0")
+    want.push("KAddpcS: 'imm' of KAddpc (encoding 1) by pchi21 at byte 0, addend + 0")
+    want.push("KAddiPcLoS: 'imm' of KAluI(IAddi) (encoding 1) by pclo11 at byte 0, addend + 0")
+
+    for w in ["LLb", "LLbu", "LLh", "LLhu", "LLw"]
+        want.push(s"KLoadPcS(${w}): 'off' of KLoadPc(${w}) (encoding 1) by pcrel17 at byte 0, addend + 0")
+
+    for w in ["SSb", "SSh", "SSw"]
+        want.push(s"KStorePcS(${w}): 'off' of KStorePc(${w}) (encoding 1) by pcrel17 at byte 0, addend + 0")
+
+    assert_eq(reloc_table(k48_link_target(), k48_target()).join("\n"), want.join("\n"))
+    // Bitty8's kinds write none of them.
+    assert(reloc_table(bitty8_target(), k48_target()).all((l) -> l.ends_with("no relocation of bitty8-none writes it")))
+    assert_eq(reloc_table(bitty8_target(), k48_target()).len(), want.len())
+
+// -- the cases -------------------------------------------------------------------------------------------
+
+@test
+k48asm_straight_line_code()
+    var m = mir([0, 14])
+    val e = m.f.entry()
+    val a = put(&m, e, KAluI(IAddi, 5), [ValueId(0)], [1])
+
+    put(&m, e, KAluR(OAdd), [a, a], [2])
+    put(&m, e, KJalr(0), [ValueId(1)], [0])
+
+    val c = asm(m).unwrap()
+
+    // LI r1, 5 and ADD r2, r1, r1 in their 16-bit forms, ADD's 32-bit one, and JR r14.
+    assert_eq(hex(c.bytes.view()), "a928" + "03890000" + "1907")
+    assert_eq(refs_text(c), "")
+    assert_eq(linked(c, MAIN), oracle("straight"))
+
+@test
+k48asm_a_loop_branches_back()
+    var m = mir([0, 14])
+    val e = m.f.entry()
+    val l = m.f.block(m.f.body(), [], "loop")
+    val x = m.f.block(m.f.body(), [], "exit")
+    val a = put(&m, e, KAluI(IAddi, 10), [ValueId(0)], [1])
+
+    put(&m, l, KAluI(IAddi, -1), [a], [1])
+    put(&m, l, KBcc(CBne), [], [], [l, x])
+    put(&m, x, KJalr(0), [ValueId(1)], [0])
+
+    val c = asm(m).unwrap()
+
+    // BNE at 4 back to 2.
+    assert_eq(hex(c.bytes.view()), "a950" + "a5f8" + "1efb" + "1907")
+    assert_eq(linked(c, MAIN), oracle("loop"))
+
+// `BEQ far` over `n` pads to `JR r14`.
+private forward(n: u32) -> AsmCode
+    var m = mir([0, 14])
+    val e = m.f.entry()
+    val p = m.f.block(m.f.body(), [], "pad")
+    val far = m.f.block(m.f.body(), [], "far")
+
+    put(&m, e, KBcc(CBeq), [], [], [far, p])
+    pads(&m, p, n)
+    put(&m, far, KJalr(0), [ValueId(1)], [0])
+    asm(m).unwrap()
+
+// `LI r1, 1`, then `n` pads and `BNE` back to them, then `JR r14`.
+private backward(n: u32) -> AsmCode
+    var m = mir([0, 14])
+    val e = m.f.entry()
+    val l = m.f.block(m.f.body(), [], "back")
+    val x = m.f.block(m.f.body(), [], "exit")
+
+    put(&m, e, KAluI(IAddi, 1), [ValueId(0)], [1])
+    pads(&m, l, n)
+    put(&m, l, KBcc(CBne), [], [], [l, x])
+    put(&m, x, KJalr(0), [ValueId(1)], [0])
+    asm(m).unwrap()
+
+@test
+k48asm_a_short_branch_reaches_254_bytes_on()
+    val c = forward(126)
+
+    assert_eq(c.layout[0], "0 KBcc(CBeq) encoding 2")
+    // The first pass also settles each LI on the 16-bit form whose guard its registers meet.
+    assert_eq(c.passes, 2)
+    assert_eq(linked(c, MAIN), oracle("reach-forward"))
+
+@test
+k48asm_past_its_reach_forward_a_branch_takes_its_long_encoding()
+    val c = forward(127)
+
+    assert_eq(c.layout[0], "0 KBcc(CBeq) encoding 1")
+    assert_eq(c.passes, 2)
+    assert_eq(linked(c, MAIN), oracle("long-forward"))
+
+@test
+k48asm_a_short_branch_reaches_256_bytes_back()
+    val c = backward(128)
+
+    assert_eq(c.layout[129], "258 KBcc(CBne) encoding 2")
+    assert_eq(linked(c, MAIN), oracle("reach-back"))
+
+@test
+k48asm_past_its_reach_back_a_branch_takes_its_long_encoding()
+    val c = backward(129)
+
+    assert_eq(c.layout[130], "260 KBcc(CBne) encoding 1")
+    assert_eq(linked(c, MAIN), oracle("long-back"))
+
+@test
+k48asm_a_call_to_an_external_function()
+    var m = mir([0, 14])
+    val e = m.f.entry()
+
+    put(&m, e, KJalS("puts", 0), [], [14])
+    put(&m, e, KJalS("puts", 4), [], [14])
+    put(&m, e, KJalr(0), [ValueId(1)], [0])
+
+    val c = asm(m).unwrap()
+
+    // JAL r14 twice, its distance zeros.
+    assert_eq(hex(c.bytes.view()), "67070000" + "67070000" + "1907")
+    assert_eq(refs_text(c), "0 b21 puts 0; 4 b21 puts 4")
+    assert_eq(linked(c, MAIN), oracle("call"))
+
+@test
+k48asm_references_to_globals()
+    var m = mir([0, 14])
+    val e = m.f.entry()
+    val hi = put(&m, e, KLuiS("counter", 0), [], [1])
+
+    put(&m, e, KOriLoS("counter", 0), [hi], [1])
+
+    // `LA`: the ADDI's distance is from itself, 4 bytes after the ADDPC.
+    val pc = put(&m, e, KAddpcS("table", 0), [], [2])
+
+    put(&m, e, KAddiPcLoS("table", 4), [pc], [2])
+
+    val w = put(&m, e, KLoadPcS(LLw, "counter", 0), [], [3])
+
+    put(&m, e, KStorePcS(SSw, "table", 4), [w])
+
+    val b = put(&m, e, KLoadPcS(LLb, "counter", 1), [], [4])
+
+    put(&m, e, KStorePcS(SSh, "table", 2), [b])
+
+    val mh = put(&m, e, KLuiS("msg", 1), [], [5])
+
+    put(&m, e, KOriLoS("msg", 1), [mh], [5])
+    put(&m, e, KJalS("tail", 0), [], [0])
+
+    val c = asm(m).unwrap()
+
+    // Every instruction with a relocation is 32 bits, its field zeros.
+    assert_eq(hex(c.bytes.view()), "a7000000" + "97080000" + "2b010000" + "07110000" + "c3010000" + "d3010000" + "33020000" + "4f020000" +
+        "a7020000" + "972a0000" + "67000000")
+    assert_eq(refs_text(c), "0 hi21 counter 0; 4 lo11 counter 0; 8 pchi21 table 0; 12 pclo11 table 4; 16 pcrel17 counter 0; " +
+        "20 pcrel17 table 4; 24 pcrel17 counter 1; 28 pcrel17 table 2; 32 hi21 msg 1; 36 lo11 msg 1; 40 b21 tail 0")
+
+    val data = "layout %s = array 3 x i8 size 3 align 1\nglobal @msg : %s = { 0: \"hi\\00\" }, align 1, constant, export\n" +
+        "global @ptr : ptr = @main, align 4\n"
+
+    assert_eq(linked(c, data + MAIN), oracle("globals"))
+
+// -- refusals --------------------------------------------------------------------------------------------
+
+@test
+k48asm_an_undefined_symbol_is_refused_by_the_linker()
+    var m = mir()
+
+    put(&m, m.f.entry(), KJalS("puts", 0), [], [14])
+    assert_eq(linked(asm(m).unwrap(), MAIN, false), "main.k48o: .text+0x00000000: undefined symbol 'puts' (b21)")
+
+@test
+k48asm_a_relocation_kind_the_format_lacks_is_refused()
+    var m = mir()
+
+    put(&m, m.f.entry(), KJalS("puts", 0), [], [14])
+    assert_eq(assemble_func[AsmK48T](m.f, m.regs, bitty8_target()).unwrap_err(),
+        "@main: 'KJalS' refers to 'puts', and no encoding of 'KJal' has a relocation of bitty8-none that writes 't'")
