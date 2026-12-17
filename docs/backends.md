@@ -785,7 +785,8 @@ A64.
 - **The paths**: the IR interpreter on the module the optimiser leaves at the level (D1554), and on A64
   the native program, an EMIT object linked by EMIT's linker and run (D1555). A retro target's runner
   member adds its derived simulator and its emulator as two more `RunPath`s, with a `Machine` of its own
-  C (a 16-bit `int` on Bitty8): nothing in the runner changes.
+  C (a 16-bit `int` on Bitty8): nothing in the runner changes. Such a path selects through the shared
+  description-driven selector (`backend/select_desc.sysl`, D1510).
 - **Known failures** (D1557) are a machine's listed gaps, still run: a failure is counted apart, and a
   run that conforms, or an entry naming no program or path, fails the suite. A64 has two: `popcnt`
   (selection does not use the SIMD registers) and `wide_args` (the convention does not place an
