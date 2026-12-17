@@ -406,8 +406,11 @@ inexact for a dropped fraction.
 `fcmp.P` raises it only for a signalling NaN. The predicate's value is the same (**Decided (Claude,
 2026-12-12, D543)**).
 
-A NaN result's sign and payload are **not specified**: each execution gives some quiet NaN, and the
-interpreter may give any. IEEE 754 leaves the choice between two NaN operands' payloads open, and
+A NaN result's sign and payload are **not specified**: each execution gives either the canonical quiet
+NaN (only the quiet bit set in the payload) or the payload of one of the operation's NaN operands,
+quietened and converted to the result's format (the fraction moved to the top of a wider field or cut
+from the top of a narrower one), and either sign (**narrowed, Claude, 2026-12-17, D1432**: every target
+gives one of these, and the set is small enough for the interpreter to enumerate). IEEE 754 leaves the choice between two NaN operands' payloads open, and
 hardware differs (x86 and AArch64 keep the first NaN operand's, RISC-V always gives its canonical NaN). Pinning one down would
 make `fadd`, `fmul` and `fma` not commutative and cost a target that disagrees an extra instruction.
 The operations that only move a value or change its sign bit — `fneg`, `fabs`, `bitcast`, `select`,
@@ -416,8 +419,9 @@ change only the sign bit.
 `fmin` and `fmax` are IEEE 754-2019 `minimum` and `maximum`, and `fminnum` and `fmaxnum` are
 `minimumNumber` and `maximumNumber`. All four order −0 below +0, so each is commutative too.
 
-**Decided (Claude, 2026-12-10, D1):** a NaN result's sign and payload are unspecified, so any quiet
-NaN may result; the non-arithmetic operations keep it. **Decided (Claude, 2026-12-10, D2):** the
+**Decided (Claude, 2026-12-10, D1; narrowed 2026-12-17, D1432):** a NaN result's sign and payload
+are unspecified among the canonical NaN and its NaN operands' payloads; the non-arithmetic operations
+keep it. **Decided (Claude, 2026-12-10, D2):** the
 2019 minimum and maximum operations, with −0 below +0.
 
 `frem` is the truncated remainder, C's `fmod`: its result has the dividend's sign, is smaller in

@@ -5,7 +5,8 @@ import sysl.fmt
 import sysl.fs.{temp_dir, remove_dir_all, write_bytes_atomic}
 import sysl.process.{capture, Exited, Signalled, TimedOut}
 import sh.sysl.emit.ir.{Module, parse_module, verify_text}
-import sh.sysl.emit.interp.{run_func, Options, Outcome, EReturned, EExited, ETrapped, EUndefined, EInconclusive, EError}
+import sh.sysl.emit.interp.{run_func, Options, Outcome, EReturned, EExited, ETrapped, EUndefined, EInconclusive, EError,
+    FuncRun, Behaviours, enumerate, included, InProved, InUnknown, InRefuted, Judged, JRefines, JDiffers, JUnknown, CHOICE_BUDGET}
 import sh.sysl.emit.opt.{OptLevel, O0, O1, opt_level_name}
 import sh.sysl.emit.backend.{Stage, StInput, StPromoted, StRotated, StRewritten, StLegalised, StLegalRewritten, StFlattened}
 import sh.sysl.emit.a64.{Checks, MirModule, PReg,
@@ -14,25 +15,30 @@ import sh.sysl.emit.a64.{Checks, MirModule, PReg,
 import sh.sysl.emit.obj.{assemble, write_emit, read_emit}
 import sh.sysl.emit.ld.{Sdk, Dylib, find_sdk, libsystem, link, Input, LinkOptions, write_exe, ExeOptions}
 
-// The oracle (D1017–D1020). A program's outcome is what `@fuzz() -> i64` gives: its result, or a trap
-// of a kind. The reference is the IR interpreter's run of the program as written, `freeze` choosing
-// zero. Every other run must give the same outcome:
+// The oracle (D1017–D1020, D1438). A program's outcome is what `@fuzz() -> i64` gives: its result, or
+// a trap of a kind. The reference is the set of outcomes of the program as written, the IR interpreter
+// enumerating its choice points (`interp/…/choice.sysl`) up to `Oracle.budget` runs. Every other run
+// must give an outcome of that set:
 //
 // - the interpreter at every IR stage of `-O0` and `-O1` (the input, after `promote`, `rotate` and
-//   `egraph`, after legalisation, after the back session and after flattening), with `freeze` choosing zero and then at random
-//   under each of `Oracle.seeds` seeds;
+//   `egraph`, after legalisation, after the back session and after flattening), enumerated, the stage's
+//   set included in the reference set; then one run at random under each of `Oracle.seeds` seeds;
 // - the MIR interpreter on the selected, the allocated and the final MIR of each level;
 // - the program natively, linked by EMIT's linker with a `@main` that prints the result, at each level.
 //   A native trap is a signal, which says no kind, so it is held to "a trap".
 //
-// When the reference run chose a value for a `freeze` of poison, its outcome is one sample of a set,
-// and an equal outcome is not owed; such a program is counted as choice-dependent and not compared
-// (the interpreter does not enumerate choices yet, `docs/interpreter.md § What a comparison checks`).
+// An outcome outside a complete reference set is a disagreement. When the reference made no choice the
+// program agrees when nothing disagrees (a stage's own sampled choice is compared by its sample, as
+// every run was before enumeration). When it made one, the program is *proved* when every stage's set
+// is complete and included and every other run is in the set, and is counted as an undecided choice
+// otherwise: the reference set or a stage's incomplete, or a pair unknown.
 
-// What one run saw: where it ran, and its outcome as one line (`ret 0x2a`, `trap (overflow)`).
+// What one run saw: where it ran, its outcome as one line (`ret 0x2a`, `trap (overflow)`), and for an
+// enumerated stage its set.
 struct Seen
     stage: string
     got: string
+    set: Option[Behaviours] = None
 
 // How a program fared.
 enum Verdict
@@ -43,7 +49,10 @@ enum Verdict
     // The back end refused the program (a stage's checker, or a feature it does not compile): a bug
     // or a limit of EMIT's, but not a wrong answer.
     VRefused
-    // The reference made a choice, so nothing was compared.
+    // The reference made a choice, and the inclusion of every run in its set was proved.
+    VProved
+    // The reference made a choice, nothing disagreed, and something could not be decided: the
+    // reference set or a stage's incomplete, or a pair unknown.
     VChoice
     // The reference reached a limit.
     VInconclusive
@@ -55,6 +64,7 @@ verdict_name(v: Verdict) -> string = v match
     VAgree -> "agree"
     VDisagree -> "disagree"
     VRefused -> "refused"
+    VProved -> "proved"
     VChoice -> "choice"
     VInconclusive -> "inconclusive"
     VInvalid -> "invalid"
@@ -100,6 +110,11 @@ struct Oracle
     // passed through it (its run's name, its outcome) before it is held to the reference, so a test
     // can plant the disagreement a run exists to find.
     plant: Option[&Fn(string, string) -> string] = None
+    // The runs an enumerated set may take before it is incomplete.
+    budget: u32 = CHOICE_BUDGET
+    // The same hand on an enumerated stage's set (its run's name, its set), so a test can plant an
+    // outcome in a set beside a first run that agrees.
+    plant_set: Option[&Fn(string, Behaviours) -> Behaviours] = None
 
 // Every level and every run, with `native` for the native ones.
 full_oracle(native: Option[Native]) -> Oracle
@@ -128,6 +143,9 @@ mend_line(e: MEnd) -> string = e match
 
 // The interpreter's run of `@fuzz` in `m`.
 interp_run(m: &Module, random: bool, seed: u64, steps: u64) -> Outcome = run_func(m, "fuzz", buf(), Options("fuzz", random, seed, steps, 10000, 16777216))
+
+// Every run of `@fuzz` in `m`, as `o` limits them.
+interp_set(m: &Module, o: Oracle) -> Behaviours = enumerate(m, "fuzz", buf(), Options("fuzz", false, 0, o.max_steps, 10000, 16777216), o.budget)
 
 // What standard output and status `got` of a native run say, as an outcome line.
 native_line(text: string, ok: bool, sig: int) -> string
@@ -202,7 +220,9 @@ private run_level(text: string, l: OptLevel, o: Oracle, runs: Buf[Seen])
         val name = ir_stage(s)
 
         if name != "" && !(s == StInput && l != O0)
-            runs.push(Seen(s"${lv} ${name}", outcome_line(interp_run(mm.m, false, 0, o.max_steps))))
+            val set = interp_set(mm.m, o)
+
+            runs.push(Seen(s"${lv} ${name}", outcome_line(set.runs[0].outcome), Some(set)))
 
             for k in 0..<o.seeds
                 runs.push(Seen(s"${lv} ${name}, freeze seed ${k + 1}", outcome_line(interp_run(mm.m, true, u64(k + 1), o.max_steps))))
@@ -270,7 +290,8 @@ judge(text: string, o: Oracle) -> Judgment
 
     if v != "" then return Judgment(VInvalid, "", buf(), "the program does not verify: " + v)
 
-    val r = interp_run(m, false, 0, o.max_steps)
+    val wanted = interp_set(m, o)
+    val r = wanted.runs[0].outcome
     val want = outcome_line(r)
 
     r.end match
@@ -281,27 +302,66 @@ judge(text: string, o: Oracle) -> Judgment
 
     if want == "ret poison" then return Judgment(VInvalid, want, buf(), "the reference run returned poison")
 
-    if r.choices > 0 then return Judgment(VChoice, want, buf(), s"the reference run made ${r.choices} choices")
-
     var runs: Buf[Seen] = buf()
 
     for l in o.levels
         run_level(text, l, o, runs)
+
+    // The first thing that could not be decided, or "".
+    var unknown = if wanted.complete() then "" else "the reference set is incomplete: " + wanted.unknown
 
     for k in 0..<runs.len()
         val s = runs[k]
         val got = o.plant match
             Some(p) -> p(s.stage, s.got)
             None -> s.got
+        // A planted outcome is a run of its own, not the stage's set.
+        val set = if got != s.got then None else s.set match
+            Some(b) -> o.plant_set match
+                Some(p) -> Some(p(s.stage, b))
+                None -> Some(b)
+            None -> None
 
-        runs[k] = Seen(s.stage, got)
+        runs[k] = Seen(s.stage, got, set)
 
-        if got == "inconclusive" then continue
+        if got.starts_with("refused: ") then return Judgment(VRefused, want, runs, s"${s.stage}: ${got}")
 
-        if !agrees(s.stage, want, got)
-            val v = if got.starts_with("refused: ") then VRefused else VDisagree
+        val why = set match
+            Some(b) -> included(wanted, b, (x: FuncRun, y: FuncRun) -> line_refines(s.stage, outcome_line(x.outcome), outcome_line(y.outcome))) match
+                InProved -> ""
+                InUnknown(w) -> s"${s.stage}: ${w}"
+                InRefuted(j, _) -> return Judgment(VDisagree, want, runs, s"${s.stage}: ${outcome_line(b.runs[usize(j)].outcome)}")
+            None -> in_set(wanted, s.stage, got) match
+                JRefines -> ""
+                JUnknown -> s"${s.stage}: ${got} is not in the incomplete reference set"
+                JDiffers -> return Judgment(VDisagree, want, runs, s"${s.stage}: ${got}")
 
-            return Judgment(v, want, runs, s"${s.stage}: ${got}")
+        if unknown == "" then unknown = why
 
-    Judgment(VAgree, want, runs, "")
+    if !wanted.chose() then return Judgment(VAgree, want, runs, "")
+
+    if unknown == "" then Judgment(VProved, want, runs, "") else Judgment(VChoice, want, runs, unknown)
 end judge
+
+// Whether outcome line `got`, seen by run `stage`, is allowed by reference line `want`: a reference that
+// returned poison or reached undefined behaviour allows anything, one that is inconclusive or an error
+// and a run that is inconclusive prove nothing, and otherwise they must agree.
+line_refines(stage: string, want: string, got: string) -> Judged
+    if want == "ret poison" || want.starts_with("UB ") then return JRefines
+
+    if want == "inconclusive" || want.starts_with("error: ") || got == "inconclusive" then return JUnknown
+
+    if agrees(stage, want, got) then JRefines else JDiffers
+
+// Whether the one outcome `got` of run `stage` is in the reference set `wanted`: allowed by some run of it,
+// unknown when a pair is or the set is incomplete, and otherwise not.
+in_set(wanted: Behaviours, stage: string, got: string) -> Judged
+    var maybe = !wanted.complete()
+
+    for x in wanted.runs
+        line_refines(stage, outcome_line(x.outcome), got) match
+            JRefines -> return JRefines
+            JUnknown -> maybe = true
+            JDiffers -> ()
+
+    if maybe then JUnknown else JDiffers
