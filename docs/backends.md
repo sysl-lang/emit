@@ -754,6 +754,44 @@ conformance suite reports the highest rung a target has reached (D163).
 Rungs 1–3 need neither hardware nor an emulator, so a target can be correct in selection before
 anything is run.
 
+## The conformance suite
+
+**Built (2026-12-17, D1550–D1557):** the workspace member `conform/`. `sysl test conform` runs it on
+A64.
+
+- **The corpus** (`conform/corpus/`) is small C and IR programs, each with `<name>.expect` beside it:
+  the first line `exit <0–255>` or `trap`, then the exact standard output. A program writes only
+  through `putchar` and its status, and a C program includes only the freestanding headers and
+  `conform.h`, whose helpers do not depend on the width of `int` (D1551). Its first line may be
+  `// needs: …`, naming any of `i64`, `float`, `double`, `varargs` and `wide`; a machine without one
+  of them reports the program skipped, with the features named (D1552). The expectations came from
+  clang (C at -O0 under UBSan and -O2, agreeing; IR through C twins with `_BitInt(N)`), never from
+  EMIT. The C programs cover 8-, 16-, 32- and 64-bit arithmetic, shifts at 0 and width − 1,
+  comparisons, conversions, control flow, dense and sparse `switch`, recursion, function pointers,
+  varargs, structs by value, arrays and pointers, globals, strings, bit-fields, unions, many
+  parameters and register pressure, binary32 and binary64, `exit`, and `__builtin_trap`; the IR
+  programs what C cannot say: i1, i3, i17, i33 and i63, the `flag` modes, `clz`/`ctz`/`popcnt`/
+  `bswap`/`bitrev`/rotations/`min`/`max`, i65, i100 and i128 inside a function and across a call,
+  structured regions with several results, and the three ways to trap.
+- **The runner** (`runner.sysl`) holds each program to its expectation on every path of a
+  **`Machine`** at a level: its features, pointer width, cmit's `Target`, headers, costs, a list of
+  `&RunPath`, and its known failures (D1553). A path is `name()` and `run(m, level, budget) -> Ran`;
+  the runner hands each a fresh module from the machine's front end. A run ends in an exit, a trap
+  (met by any trap the path reports), a crash, an exhausted budget (fifty million interpreter steps;
+  twenty seconds natively) or a build that could not be made (D1556). The report is one summary line —
+  `a64 at -O1: 74 passed, 0 failed, 2 known, 0 skipped` — then each failure (`<program> at -O1 on
+  <path>: exit 3, expected exit 0; the output differs at byte 4: expected "…", got "…"`), each known
+  failure, and each skip.
+- **The paths**: the IR interpreter on the module the optimiser leaves at the level (D1554), and on A64
+  the native program, an EMIT object linked by EMIT's linker and run (D1555). A retro target's runner
+  member adds its derived simulator and its emulator as two more `RunPath`s, with a `Machine` of its own
+  C (a 16-bit `int` on Bitty8): nothing in the runner changes. Such a path selects through the shared
+  description-driven selector (`backend/select_desc.sysl`, D1510).
+- **Known failures** (D1557) are a machine's listed gaps, still run: a failure is counted apart, and a
+  run that conforms, or an entry naming no program or path, fails the suite. A64 has two: `popcnt`
+  (selection does not use the SIMD registers) and `wide_args` (the convention does not place an
+  integer wider than 64 bits).
+
 ## Migrating the A64 member
 
 A64 today states each fact by hand in several places (`ops.sysl`, `print.sysl`, `level.sysl`,
