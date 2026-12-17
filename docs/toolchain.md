@@ -339,11 +339,9 @@ and check in what came out: `ld/…/tests_b8_oracle_data.sysl` and `tests_k48_or
 cases cover every relocation at both edges of its reach and one past each, archive pulls, the entry,
 load regions, the bare map and wrapping. `tests_oracle.sysl` holds EMIT to the image byte for byte, to
 the symbol file, and for the 48K to the map file. Each input also writes back as its project wrote it.
-Two cases record where EMIT differs from `b8ld`, and why:
-- **`bss-first`.** A `.bss` input before a `.data` input in one placement: `b8ld` stores `.data` where
-  `.bss` runs; EMIT stores it where `.data` runs (D1136).
-- **`wrap`.** A REL8 across the top of memory: `b8ld` refuses it; EMIT writes it, since the PC wraps
-  (D1132).
+EMIT and `b8ld` agree in every case; two (`bss-first`, a `.bss` input before a `.data` input in one
+placement, D1136, and `wrap`, a REL8 across the top of memory, D1132) agree since `b8ld` was fixed in
+bitty8 8345dde.
 
 ### Mach-O executable
 

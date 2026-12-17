@@ -8338,7 +8338,7 @@ A promise with no UB item and no check is exactly the kind of assumption LLVM ha
 should not hold one, even as a plan.
 
 ## D971. Every rewrite that is not a rule of the table leaves a judgment that is re-checked and sampled
-*2026-12-16 · `foundation.md` § 3 (C5, C6); `optimizer.md` § Correctness · Decided (Claude, 2026-12-16, D971)*
+*2026-12-16 · `foundation.md` § 3 (C5, C6); `optimizer.md` § Correctness · Decided (Claude, 2026-12-16, D971) · built by D1150–D1157*
 
 **Question:** rules are proved (D261), and memory judgments are recorded and sampled (D466). But the
 loop phase's unions (`RULE_REC`, `RULE_EXIT`), the unions with the one number the facts allow
@@ -9717,8 +9717,8 @@ is 0. On AArch64 the width is 64 bits, and nothing changes.
 **Alternatives:** *check the unwrapped value*: a branch across the top of memory would be refused,
 though the machine's program counter wraps and the branch works.
 **Why:** both machines' PCs wrap: `bitty8/emu` adds with `+%=`, and the 48K's `k48ld` relocates with
-`+%`/`-%`. The value a relocation stands for is the machine's arithmetic. `b8ld` refuses a REL8 across
-the top of memory. EMIT writes it, and the oracle test records the difference.
+`+%`/`-%`. The value a relocation stands for is the machine's arithmetic. `b8ld` now writes a REL8
+across the top of memory too (bitty8 8345dde), and the oracle case `wrap` matches byte for byte.
 
 ## D1133. A small format's relocation carries a bias
 *2026-12-17 · `retro-targets.md` § 9, R8 · keeps D565's six formulas*
@@ -9789,13 +9789,12 @@ algorithm.
    (`SpFrom`), or the rules' default (all 64 KB for Bitty8). The entry's section goes first in its
    placement, and the entry must be the image's first byte.
 
-**Alternatives:** *`b8ld`'s placement*: it stores a non-zero section that follows a zero one in the
-same placement at an address the zero section's size below where it runs (see below). *Always rescan*:
+**Alternatives:** *`b8ld`'s former placement*: it stored a non-zero section that follows a zero one in
+the same placement at an address the zero section's size below where it runs. *Always rescan*:
 Bitty8's archives would then pull members `b8ld` does not.
-**Why:** the byte-identical tests hold EMIT to both linkers on every case where they agree with their
-own specs. Where `b8ld` stores `.data` where `.bss` runs (a `.bss` input before a `.data` input in one
-placement), EMIT stores each byte where its section runs, as the Bitty8 spec's placement rule says.
-The oracle case `bss-first` records both answers.
+**Why:** the byte-identical tests hold EMIT to both linkers on every case. EMIT stores each byte where
+its section runs, as the Bitty8 spec's placement rule says; `b8ld` was fixed to the same in bitty8
+8345dde, and the oracle case `bss-first` matches byte for byte.
 
 ## D1137. The map file is `k48ld`'s, at the target's address width
 *2026-12-17 · `retro-targets.md` § 9, R8*
@@ -9837,6 +9836,212 @@ name.
 member, though both projects' archivers list it.
 **Why:** this is the index both projects' archivers write, so EMIT's archives are their bytes (the
 oracle tests' round trips).
+
+## D1150. A judgment is one record: kind, premise, values, place
+*2026-12-17 · `optimizer.md` § Correctness · builds D971 · Decided (Claude, 2026-12-17, D1150)*
+
+**Question:** D971 asks every rewrite that is no rule of the table to record what it relied on. What
+does the record hold, and how does a scoped query say which truth answered it?
+**Decision:** one `Claim` (`opt/judge.sysl`) for every kind: the kind (recurrence, share, exit,
+known, untrap, unfreeze, constant, settled), the premise kind (truth, facts, access, fold, scope,
+recurrence, exit, class, use) with the index of the entry it names, the union it made, the old and
+new values, the loop or block and position where it holds, the operation, and one number. The scoped
+queries that answered only yes or no now say which premise answered: `premise_at` and `known_cmp`
+return a `Premise`, `condition_at` returns the value with its premise, `truth_entry` and
+`accessed_entry` return the index of the entry that held. The session prints its judgments as text
+(`claims()`), one line each, for the tests.
+**Alternatives:** *A record type per kind*: eight tables, eight audit loops and eight text forms for
+what is the same shape. *Recording the fact itself* (a copy of the range or known bits): the facts
+of a value do not change after it is made, so its index is the fact; a copy would only drift.
+**Why:** the audit can only check a premise it can name. A boolean query that says "it holds" gives
+the audit nothing to take back to the table it came from.
+
+## D1151. The loop unions are audited by the recurrence recorded and the steps elaboration writes
+*2026-12-17 · `optimizer.md` § (c) Loops · replaces the re-derivation of D405's audit · Decided (Claude, 2026-12-17, D1151)*
+
+**Question:** the audit of `RULE_REC` and `RULE_EXIT` unions re-ran the loop phase's own code
+(`loop_union_error`) to see if it got the same answer. Code that re-derives with the same functions
+cannot find their bugs. What does the audit check instead?
+**Decision:** each union is taken against its judgment and what the session will write. A recurrence
+union: the parameter's entry (start, step, loop) is the recurrence the judgment names, the parameter
+stands at the loop's head, and the step the samples apply (`steps`) and the value carried round
+(`carried`) are the recurrence's. A share: the value is the shared parameter plus the recorded
+constant, both in the same loop with the same step, and the starts differ by it when both are
+constants. An exit: the moved entry is the judgment's, the test is the newest refinement of the
+comparison made, the parameter is a recurrence of the exit's loop with a nonzero constant step, the
+comparison is `eq`/`ne` of the parameter against start plus trip count times step (by node or, once
+folded, by number), the width holds every arrival up to the most the exit allows without wrapping,
+and the parameter is never poison where the test stands (D1152). `loop_union_error` is gone.
+**Alternatives:** *Keep re-deriving*, as before: it checks that the code is deterministic, nothing more.
+*A z3 induction query per loop*: right eventually (D971), but it needs these records to state.
+**Why:** an audit is worth what it checks independently of the code under audit. These checks read
+only the records and the graph.
+
+## D1152. An exit test moves only to a value never poison where the test stands
+*2026-12-17 · `optimizer.md` § (c) Loops · fixes a miscompile found by D971's checks · Decided (Claude, 2026-12-17, D1152)*
+
+**Question:** moving an exit test (D405, the counterpart of LLVM's LFTR) replaces `cmp %i, %n` with
+`cmp %v, %last` on another parameter `%v`. If `%v` may be poison where `%i` is not — `%v = add.wrap
+%i, %n` with `%n` poison, or a pointer start that nothing has accessed — the new test branches on
+poison where the program as written did not: undefined behaviour introduced. The sampled audit of
+exit unions found it: MATRIX's fill loop moved its test onto `%i + %n`. LLVM's LFTR has had this
+very bug (it now inserts a `freeze`).
+**Decision:** a test moves to `%v` only when `%v` is never poison at the exit: its value is sound,
+or it steps by a wrapping add (or a non-inbounds `ptr.add`) from a sound start, or a load or store
+through it (or a value it poisons) has happened before the test. A parameter the phase adds steps by
+a wrapping add, so it needs only a sound start. The audit checks the same condition from the records
+(`never_poison_at_exit`). The exit samples take arrivals 0 to 3, compare the two tests only on an
+arrival the sample's trip count reaches, and only where the truths and accesses in force at the
+exit's branch hold on the sample. **Output change at -O1:** MATRIX's fill loop keeps `%i` and its
+`cmp.sge %i2, i32 16`.
+**Alternatives:** *Insert a `freeze`* as LLVM does: it costs an operation in the loop and hides
+the question instead of answering it, and a freeze makes the value unknown to every fact after it.
+*Move only to values with no poison flags at all*: refuses the common pointer walk, which an access
+in the body already makes safe.
+**Why:** a moved test must be a refinement, and a branch on poison is not one.
+
+## D1153. A settled branch records its side and what read its condition
+*2026-12-17 · `optimizer.md` § Correctness · builds D971 for D750 · Decided (Claude, 2026-12-17, D1153)*
+
+**Question:** a branch is settled when its condition is a constant in its class, or when a use-site
+judgment reads it as one (D750). Which is the premise, and what is checked?
+**Decision:** the branch records the side, the condition's class value and the constant read, with
+premise `class` (the class's value is the constant) or `use` (the operand is in `settled_args`, and a
+`constant` judgment stands for it). The audit checks the branch's found side is the recorded one and
+that the constant selects that side (`if`/`br.if`: nonzero takes side 0; `switch`: the case that
+matches, else the default). The samples check the side the condition takes where the truths in force
+hold.
+**Alternatives:** *Leave settled branches to the audit of the use they read*: a branch settled by
+its class has no use judgment, and the side chosen is a second decision a wrong `switch` index can
+get wrong alone.
+**Why:** settling a branch deletes code; it is the rewrite with the largest effect per decision.
+
+## D1154. A checked compile keeps the sessions of its earlier rounds and audits them
+*2026-12-17 · `optimizer.md` § Correctness · fixes a gap D971's checks found · Decided (Claude, 2026-12-17, D1154)*
+
+**Question:** `session_in` runs rounds: a round that settles branches rebuilds the function and
+starts a new session, and the old one was dropped. Every judgment and every union of an earlier
+round was never audited. What is kept?
+**Decision:** when the compile is checked (`pm.audit`), each earlier round's session is kept in the
+last one's `before`, and `audit` and `consistent` check each in turn, prefixing a finding with
+`round N:`. An unchecked compile keeps none.
+**Alternatives:** *Audit each round as it ends*: the pass manager audits once per function, and a
+round's findings would need their own path out. *Keep only the judgments*: the audit of a judgment
+reads the graph it was made in.
+**Why:** a check that sees only the last round sees least of what settled branches did.
+
+## D1155. A rewrite of a judged kind with no judgment is refused, and judgments are audited before rules
+*2026-12-17 · `optimizer.md` § Correctness · builds D971 · Decided (Claude, 2026-12-17, D1155)*
+
+**Question:** how is a rewrite that forgot to record found, and in which order does the audit look?
+**Decision:** the audit lists every place a judged rewrite shows in the result: each union by a
+judged rule, each `freeze` dropped while its value is its operand's, each trapping operation whose
+result is no longer a plain value, each operand in `settled_args`, each newly settled branch. Each
+must have a judgment of its kind there; otherwise "… with no judgment" names it. The judgments are
+audited after the graph's shape and before the rules: a wrong judgment makes the rules that rest on
+its value disagree too, and the judgment is the cause to name.
+**Alternatives:** *Count judgments against rewrites*: a missing one and an extra one cancel.
+**Why:** the standard is "proved rule or checked judgment" with no third case (D971).
+
+## D1156. Class consistency samples each judgment where its premise holds
+*2026-12-17 · `optimizer.md` § Correctness · builds D971 · Decided (Claude, 2026-12-17, D1156)*
+
+**Question:** on which samples does a scoped rewrite have to agree with what it replaced?
+**Decision:** a judgment holds at a place, so a sample tests it only where every truth in force there
+holds on the sample and every pointer accessed before it is known, not poison and not null. A
+use-site constant must equal its condition's value; a dropped `freeze` must not be of poison; an
+operation made poison must not trap on non-poison operands; a settled branch's condition must take
+the side settled; an exit union is compared on the arrivals the sample's trip count reaches
+(D1152). Class consistency no longer skips `RULE_EXIT`: the exit judgments are sampled in its place.
+**Alternatives:** *Sample every judgment on every sample*: a scoped rewrite is wrong outside its
+scope by design, and every sample outside it would be a false refutation.
+**Why:** the sample is the test of the premise as much as of the rewrite: a rewrite right where its
+premise holds and a premise that holds where it is used are the two halves of being right.
+
+## D1157. The audit's arithmetic on a judgment is modulo the value's width
+*2026-12-17 · `optimizer.md` § Correctness · from D971's checked campaign · Decided (Claude, 2026-12-17, D1157)*
+
+**Question:** the checked `-O1` campaign (seeds 0–19,999) refused three programs, none a miscompile.
+Seeds 4556 and 16183 shared an `i7` and an `i5` parameter as another plus a constant the loop phase
+works out as a 64-bit difference (-65 for an `i7` 63), and the audit compared the two as 64-bit
+numbers. Seed 2692 left a loop after no trips, so the test moved to a pointer compares it with its own
+start, `@g0`, a constant the audit could not turn into a number. Which side moves?
+**Decision:** the audit does. A share's constant and a start difference are compared modulo 2 to the
+width of the value, as the operation computes them; an exit with no distance (no trips, or a step that
+wraps to 0) only needs the test's far side to be the start itself, whatever it is. A recurrence whose
+loop is not in the function is refused by its message rather than by an index out of range.
+**Alternatives:** *Make the loop phase record `k` reduced to the width*: the phase's `k` is also used
+for costs and offsets, where a 64-bit number is what is meant; the audit is the one reading it as an
+operand.
+**Why:** a judgment states what an operation computes, and the operations are modular. A check that
+is stricter than the semantics refuses correct programs, and a refusal in a checked compile stops it.
+
+## D1170. A target hands the stage pipeline its stages through `Stages: Target`
+*2026-12-17 · `foundation.md` § 3 (C8), § 5 item 7; applies D129, D973 · Decided (Claude, 2026-12-17, D1170)*
+
+**Question:** D973 moves the stage sequence (input, optimise, legalise, flatten, select, allocate,
+frame) and each stage's checkers into `backend/`, generic over `T: Target`. The sequence needs five
+things only the target knows: its legal table, the selector from flat IR to its level, the verifier of
+that level, the cost of an address the optimiser is told of, and the rules final code owes beyond the
+shared checkers (the frame's offsets and saves, for A64). A64 also refuses an integer wider than 64
+bits at a `cc c` boundary before legalisation. How does the target hand these over?
+**Decision:** a second trait, `Stages: Target`, in `backend/pipeline.sysl`: `legal_table`,
+`address_costs`, `select_all`, `verify_func`, `final_check`, and `boundary_check` with a default that
+accepts everything. The pipeline is `pipeline_compile[T: Stages]` and `pipeline_final[T: Stages]`,
+and `Checks[T: Stages]` carries the hook, whose module type is `MModule[T::L]`. A64's `compile_with`,
+`final_with`, `checked`, `unchecked`, `stage_errors` and `Checks` remain as one-line instances over
+`A64T`, so no caller outside `a64/` changes except in where it imports `Stage` and its variants from.
+**Alternatives:** *Add the members to `Target`*: every impl, test targets included, would gain six
+members it never uses, and `Target` is the trait the description work (C16) is shrinking, not
+growing. *A struct of closures handed to the pipeline*: it dispatches through a table, which D129
+rules out for a pass that can be specialised, and a target would build one per call. *A runtime
+`Backend` object*: that is the seam for the driver (D186); the passes inside it are monomorphised.
+**Why:** a supertrait keeps `Target` as the register file and ABI facts the allocator and the frame
+pass read, and puts the stage hooks beside the pipeline that calls them. A pass over `T: Stages` is
+specialised per target, as the allocator is. A second target implements six members and calls the
+same code; the test of it is `backend/tests_pipeline.sysl`, which drives the pipeline over a target
+with its own level, legal table and selector, none of them AArch64's.
+
+## D1171. The module containers are generic over the level; A64 keeps its names as aliases
+*2026-12-17 · `foundation.md` § 3 (C8); applies D129 · Decided (Claude, 2026-12-17, D1171)*
+
+**Question:** the pipeline passes a module's functions from stage to stage: `MirModule` (selected),
+`AllocModule` (with registers), `FinalModule` (with frames). They were A64 structs holding `&MFunc`.
+**Decision:** they are `MModule[L: Level]`, `AllocatedModule[L: Level]` and `FramedModule[L: Level]`
+in `backend/`, and A64 declares `type MirModule = MModule[A64]`, `type AllocModule =
+AllocatedModule[A64]`, `type FinalModule = FramedModule[A64]`. The allocation of a module's
+functions (`allocate_funcs`) and the framing of them (`frame_funcs`, with the callee-saved registers a
+function holds, from `keeps_across_calls`, over every bank of the target) are generic too; A64's
+`allocate_module`, `finalize_module` and `callee_keeps` are one-line instances.
+**Alternatives:** *Keep the structs in `a64/` and convert at the boundary*: a copy of every function
+list per stage. *Rename every use in `a64/`*: churn across the member's printer, interpreter and tests that changes
+nothing.
+**Why:** an alias is another name for the same type, and a constructor called through it builds the
+same struct (probed), so A64's tests, printer and interpreter read as before. `keeps_across_calls`
+asks the target's banks instead of naming `BANK_G` and `BANK_F`; the two agree for A64.
+
+## D1172. `aarch64_table()` is A64's; `legal/` keeps the type, and a test holds the layering
+*2026-12-17 · `foundation.md` § 3 (C14), § 5 item 7; applies D129, D973 · Decided (Claude, 2026-12-17, D1172)*
+
+**Question:** `legal/table.sysl` held AArch64's table, and about thirty `legal/` tests used it.
+`legal` cannot depend on `a64`, which depends on it. What do those tests run on, and what stops a
+shared member naming a target again?
+**Decision:** `aarch64_table()` is in `a64/table.sysl`, with the tests of its values
+(`a64/tests_table.sysl`). `legal/`'s tests run on `wide64_table()` in `legal/tests_support.sysl`: the
+same data, named `wide64`, shaped like a 64-bit machine's table and belonging to none. The layering
+is a test, `driver/tests_layering.sysl`: no manifest of `ir`, `interp`, `opt`, `legal`, `backend` or
+`obj` declares `a64`, `k48` or `b8` as a dependency, and no source file of them names a module
+`sh.sysl.emit.<target>`. The scan is textual and skips comment lines, and its own checks run on
+strings both ways (a hit, and the near misses `a64x` and a comment). Comments in shared members that
+say "on AArch64" as an example are reworded in `legal/`; the ones in `opt/`, `ir/` and `interp/` are
+other jobs' files and are left. `backend.sysl`'s `Aarch64` is a variant of the architecture a
+`Backend` reports (D129 (4)): data a driver reads, not an import, and the test does not forbid it.
+**Alternatives:** *Move the `legal/` tests into `a64/`*: they test the legalisation pass, which is
+`legal`'s, and A64's table is only one instance of it. *Make the table a test-only dependency from
+`legal` on `a64`*: a cycle. *Scan comments too*: the examples they give are true documentation, and a
+rule that rewrites them all is a rule about prose.
+**Why:** a shared member's tests must stand on the shared member alone, as the toy target's do. A
+fixture that is not a target's table cannot pass because of a target's quirk.
 
 ## D1180. Implicit state operands are derived from a form's effects, never stored
 *2026-12-17 · `retro-targets.md` § 2.1, R4 · `mir.md` § SSA in MIR · implements D992*
