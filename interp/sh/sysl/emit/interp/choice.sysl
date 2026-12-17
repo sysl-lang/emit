@@ -1,0 +1,307 @@
+module sh.sysl.emit.interp
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.Module
+
+// Choice enumeration (`docs/interpreter.md § What a comparison checks`, D1430–D1436). A run is
+// deterministic but for its choice points, each of which takes one of several alternatives:
+//
+// - a `freeze` of poison: every value of an integer of at most `MAX_ENUMERATED` bits; a wider integer, a
+//   float or a pointer is *sampled*, its one alternative zero or the seeded random value (D1431);
+// - the bits of an arithmetic NaN, decided where they are first read: the canonical quiet NaN or the
+//   payload of a NaN operand, each with either sign (D1432);
+// - a `cmpxchg` comparison with a poison side: equal or not (D1433).
+//
+// A `ptr.from_exposed` is not one: the interpreter's gaps leave it one candidate at most (D91, D1434).
+//
+// The machine takes alternative `script[k]` at its `k`-th choice point and 0 past the script's end, so a
+// run that enumerates nothing is the run every other caller makes. `enumerate` walks the tree of choice
+// points depth first, one run per leaf, up to a budget of runs. The runs it makes are a set of
+// behaviours, *complete* when every outcome the program can have is among them; `included` compares two
+// sets by inclusion, the after set within the before set, with a caller's refinement on each pair.
+
+// The widest integer whose `freeze` is enumerated.
+val MAX_ENUMERATED: u32 = 8
+
+// The choice points a run records; past them it is marked as having met too many.
+val MAX_POINTS: usize = 65536
+
+// The arithmetic NaNs a run holds undecided; past them a NaN result is decided where it is made.
+val MAX_PENDING: usize = 4096
+
+// How long a chain of pending NaNs, each a source of the next, may grow before an operand is decided
+// where the next is made, so deciding one never recurses deeper.
+val MAX_DEPTH: u32 = 64
+
+// The runs `enumerate` makes for one set unless told otherwise.
+val CHOICE_BUDGET: u32 = 256
+
+// -- pending NaNs ------------------------------------------------------------------------------------
+
+// How a pending NaN is read (`IVal.nan`'s low two bits): as it is, negated, its magnitude, or its
+// magnitude negated, which is what `fneg` and `fabs` make of one.
+val HOW_NONE: u32 = 0
+val HOW_NEG: u32 = 1
+val HOW_ABS: u32 = 2
+val HOW_NABS: u32 = 3
+
+// What reading `how` becomes after sign operation `op` (`HOW_NEG` or `HOW_ABS`).
+then_how(how: u32, op: u32) -> u32 = if op == HOW_ABS then HOW_ABS else how ^ HOW_NEG
+
+// The `n`-bit float `bits` read through `how`.
+signed_as(n: u32, bits: u64, how: u32) -> u64 = how match
+    0 -> bits
+    1 -> bits ^ sign_bit(n)
+    2 -> bits & ~sign_bit(n)
+    _ -> bits | sign_bit(n)
+
+// The `to`-bit quiet NaN with no sign whose payload is that of the `from`-bit NaN `bits`: the fraction
+// moved to the top of the wider field or cut from the top of the narrower one, as a conversion keeps it,
+// and the quiet bit set.
+nan_as(from: u32, bits: u64, to: u32) -> u64
+    val frac = bits & ((u64(1) << u64(frac_bits(from))) - 1)
+    val moved = if to > from then frac << u64(frac_bits(to) - frac_bits(from)) else frac >> u64(frac_bits(from) - frac_bits(to))
+
+    (exp_ones(to) << u64(frac_bits(to))) | moved | (u64(1) << u64(frac_bits(to) - 1))
+
+// Where a pending NaN's payload may come from.
+enum NanSrc
+    // The canonical quiet NaN.
+    NsCanon
+    // A NaN operand of `n` bits, decided.
+    NsBits(bits: u64, n: u32)
+    // A NaN operand of `n` bits that is pending NaN `set`, read through `how`.
+    NsFrom(set: u32, how: u32, n: u32)
+
+// An arithmetic NaN result not yet read: its width, its sources, the operation that made it as a choice
+// point names it, how many pending NaNs it reaches through its sources, and its bits once decided.
+struct NanSet
+    n: u32
+    srcs: Buf[NanSrc]
+    what: string
+    depth: u32
+    chosen: bool = false
+    bits: u64 = 0
+
+// `srcs` with the decided `from`-bit NaN `bits` added, unless its payload as a `to`-bit NaN is already
+// among them.
+add_bits(srcs: Buf[NanSrc], from: u32, bits: u64, to: u32)
+    val p = nan_as(from, bits, to)
+
+    if p == canonical_nan(to) then return
+
+    for s in srcs
+        if s is NsBits(b, m) && nan_as(m, b, to) == p then return
+
+    srcs.push(NsBits(bits, from))
+
+// -- sets of behaviours ------------------------------------------------------------------------------
+
+// The runs of one function on one argument list, one for each path through its choice points that
+// `enumerate` took, with the alternatives each path took; and "" when they are every outcome the
+// function can have, or why they may not be.
+struct Behaviours
+    runs: Buf[FuncRun]
+    paths: Buf[Buf[u32]]
+    unknown: string
+
+    complete(self) -> bool = self.unknown == ""
+
+    // Whether any run met a choice point.
+    chose(self) -> bool
+        for p in self.paths
+            if !p.is_empty() then return true
+
+        false
+
+    // Each distinct outcome once, as `behaviour_text` writes it, in the order the runs found them, a
+    // line each, then `incomplete: why` when the set is not complete.
+    text(self) -> string
+        var seen: Buf[string] = buf()
+
+        for r in self.runs
+            val t = behaviour_text(r)
+
+            if !seen.contains(t) then seen.push(t)
+
+        if !self.complete() then seen.push("incomplete: " + self.unknown)
+
+        seen.join("\n")
+end Behaviours
+
+// A run as a set of behaviours writes it: `ret i32 1`, or `wrote "ab", then trap (overflow) at …`.
+behaviour_text(r: FuncRun) -> string = if r.outcome.output.is_empty() then r.outcome.text() else s"wrote \"${r.outcome.output_text()}\", then ${r.outcome.text()}"
+
+// The alternatives path `p` took, as a refusal names it.
+path_text(p: Buf[u32]) -> string
+    if p.is_empty() then return "the run with no choice"
+
+    var parts: Buf[string] = buf()
+
+    for c in p
+        parts.push(s"${c}")
+
+    "the run choosing " + parts.join(", ")
+
+// Every run of function `name` of `m` on `args` under `opts`, one per path through its choice points,
+// depth first and the first alternative first, at most `budget` of them (D1435). The set is incomplete
+// when the budget ends the walk, when a run meets a sampled choice point or more than `MAX_POINTS`, or
+// when a run is inconclusive or cannot be made, and `unknown` says which came first.
+enumerate(m: &Module, name: string, args: Buf[RunArg], opts: Options, budget: u32) -> Behaviours
+    var runs: Buf[FuncRun] = buf()
+    var paths: Buf[Buf[u32]] = buf()
+    var unknown = ""
+    var script: Buf[u32] = buf()
+
+    loop
+        val s = run_scripted(m, name, args, opts, script)
+        var taken: Buf[u32] = buf()
+
+        for k in 0..<s.counts.len()
+            taken.push(if k < script.len() then script[k] else 0)
+
+        runs.push(s.run)
+        paths.push(taken)
+
+        if unknown == "" then unknown = why_incomplete(s)
+
+        var k = taken.len()
+
+        loop
+            if k == 0 then return Behaviours(runs, paths, unknown)
+
+            k -= 1
+
+            if taken[k] + 1 < s.counts[k] then break
+
+        if runs.len() >= usize(budget)
+            if unknown == "" then unknown = s"the choice budget of ${budget} runs was exceeded"
+
+            return Behaviours(runs, paths, unknown)
+
+        script = buf()
+
+        for j in 0..<k
+            script.push(taken[j])
+
+        script.push(taken[k] + 1)
+end enumerate
+
+// Why run `s` leaves its set incomplete, or "".
+private why_incomplete(s: Scripted) -> string
+    if s.overflow then return s"a run met more than ${MAX_POINTS} choice points"
+
+    if s.sampled != "" then return s"${s.sampled} is sampled"
+
+    s.run.outcome.end match
+        EInconclusive(limit) -> "a run is inconclusive: " + limit
+        EError(message) -> "a run could not be made: " + message
+        _ -> ""
+
+// How one run after compares with one run before.
+enum Judged
+    // The run after is an outcome the run before allows.
+    JRefines
+    // It is not.
+    JDiffers
+    // The pair proves nothing either way: one of them is inconclusive, say.
+    JUnknown
+
+// How a set of behaviours after compares with a set before.
+enum Inclusion
+    // Every run after is allowed by a run before, and the set after is complete.
+    InProved
+    // Nothing is refuted, but something could not be decided: why.
+    InUnknown(why: string)
+    // Run `run` after is allowed by no run before, and the set before is complete, so it is an outcome
+    // the program before could not have: why, naming the run.
+    InRefuted(run: u32, why: string)
+
+// The set `after` compared with the set `before` by inclusion (D1436): each run after must be allowed,
+// as `refines` judges a pair (a run before, a run after), by some run before. A run after that no run
+// before allows refutes the inclusion only when the set before is complete and no pair was unknown;
+// otherwise the answer is unknown, as it is when the set after is incomplete.
+included(before: Behaviours, after: Behaviours, refines: &Fn(FuncRun, FuncRun) -> Judged) -> Inclusion
+    var unknown = ""
+
+    for k in 0..<after.runs.len()
+        val a = after.runs[k]
+        var found = false
+        var maybe = false
+
+        for b in before.runs
+            refines(b, a) match
+                JRefines ->
+                    found = true
+                    break
+                JUnknown -> maybe = true
+                JDiffers -> ()
+
+        if found then continue
+
+        if !maybe && before.complete()
+            val n = before.runs.len()
+            val none = if n == 1 then "the run before does not give" else s"none of the ${n} runs before gives"
+
+            return InRefuted(u32(k), s"${path_text(after.paths[k])} after gives ${behaviour_text(a)}, which ${none}")
+
+        if unknown == ""
+            unknown = if maybe then s"${path_text(after.paths[k])} after and a run before prove nothing as a pair" else "the set before is incomplete: " + before.unknown
+
+    if unknown != "" then InUnknown(unknown)
+    else if !after.complete() then InUnknown("the set after is incomplete: " + after.unknown)
+    else InProved
+end included
+
+// Whether run `a` after refines run `b` before as `docs/interpreter.md § What a comparison checks` has
+// it, by their outcomes alone: a run before that reaches undefined behaviour allows anything after what
+// it wrote; otherwise the bytes written must be the same and the end the same — the same trap kind, the
+// same exit status, or results each the same value, or anything where the result before is poison. An
+// inconclusive run or one that could not be made proves nothing.
+outcome_refines(b: FuncRun, a: FuncRun) -> Judged
+    val bo = b.outcome
+    val ao = a.outcome
+
+    if unproving(bo.end) || unproving(ao.end) then return JUnknown
+
+    if bo.end is EUndefined(_, _, _) then return if starts(ao.output, bo.output) then JRefines else JDiffers
+
+    if ao.output.len() != bo.output.len() || !starts(ao.output, bo.output) then return JDiffers
+
+    val same_end = bo.end match
+        EReturned(bs) -> ao.end match
+            EReturned(xs) ->
+                var ok = bs.len() == xs.len()
+
+                for k in 0..<bs.len()
+                    if ok && !value_allows(bs[k], xs[k]) then ok = false
+
+                ok
+            _ -> false
+        EExited(c) -> ao.end match
+            EExited(d) -> d == c
+            _ -> false
+        ETrapped(kind, _) -> ao.end match
+            ETrapped(k2, _) -> k2 == kind
+            _ -> false
+        _ -> false
+
+    if same_end then JRefines else JDiffers
+end outcome_refines
+
+// Whether an end proves nothing: a limit reached, or a run that could not be made.
+private unproving(e: End) -> bool = e is EInconclusive(_) || e is EError(_)
+
+// Whether `a` begins with `b`.
+private starts(a: Buf[u8], b: Buf[u8]) -> bool
+    if a.len() < b.len() then return false
+
+    for k in 0..<b.len()
+        if a[k] != b[k] then return false
+
+    true
+
+// Whether result `x` after is allowed by result `b` before: anything by poison, otherwise the same type,
+// bits and provenance.
+private value_allows(b: IVal, x: IVal) -> bool =
+    b.poison || (!x.poison && x.bits == b.bits && x.ptr == b.ptr && x.fp == b.fp && x.prov == b.prov && same(x.w, b.w))

@@ -1,7 +1,7 @@
 module sh.sysl.emit.interp
 
 import sysl.buf.{Buf, buf}
-import sysl.math.min
+import sysl.math.{min, max}
 import sysl.rand.{Rng, rng}
 import sysl.slices.align_up
 import sh.sysl.emit.ir.*
@@ -77,8 +77,21 @@ private struct Machine
     // `observe` operation raises into. A run starts in the default one.
     fround: u32 = 0
     fflags: u32 = 0
-    // The `freeze` operations run on poison so far: each one a choice the run made.
+    // The choice points met so far (`choice.sysl`, D1430): a `freeze` of poison, the bits of an
+    // arithmetic NaN read, a `cmpxchg` comparing a poison side.
     choices: u64 = 0
+    // The alternative to take at each choice point, by its number; a point past the end takes 0, which
+    // is what a run that enumerates nothing takes everywhere.
+    script: Buf[u32] = buf()
+    // The number of alternatives each choice point met had, 1 for a sampled one (at most `MAX_POINTS`).
+    counts: Buf[u32] = buf()
+    // The first sampled choice point met, as a reason names it, or "".
+    sampled: string = ""
+    // The arithmetic NaNs made and not yet read (D1432): each one's possible payloads, and its bits once
+    // a read decided them.
+    nans: Buf[NanSet] = buf()
+    // The operation running, which a choice point names.
+    here: InstId = InstId(0)
 
     // The width of a pointer.
     pb(self) -> u32 = self.mem.ptr_bits
@@ -213,24 +226,168 @@ private struct Machine
         self.finish(self.frames[self.frames.len() - 1], vs)
         None
 
-    // What `freeze` gives for `x`: `x` itself, or for poison zero or a seeded random value. A
-    // pointer chosen so has no provenance.
-    private freeze(*self, x: IVal) -> IVal
-        if !x.poison then return x
+    // -- choices (`choice.sysl`) ----------------------------------------------------------------------
+
+    // Choice point `what` with `count` alternatives, 1 for a sampled point: the alternative the script
+    // gives it, or 0.
+    private choose(*self, count: u32, sampled: bool, what: &Fn() -> string) -> u32
+        val k = self.choices
 
         self.choices += 1
 
-        if x.ptr then return ptr_val(x.bits, if self.opts.freeze_random then self.rng.next_u64() & self.mem.top() else 0, 0)
+        if self.counts.len() < MAX_POINTS then self.counts.push(count)
 
-        if !self.opts.freeze_random then return IVal(x.bits, false, zeros(x.bits), false, 0, x.fp)
+        if sampled && self.sampled == "" then self.sampled = what()
+
+        if k < u64(self.script.len()) && self.script[usize(k)] < count then self.script[usize(k)] else 0
+
+    // The operation running, as a choice point names it: `at 3:5 in @f: freeze`.
+    private here_text(self) -> string = where_text(self.where(self.frames[self.frames.len() - 1], self.here))
+
+    // What `freeze` gives for `x`: `x` itself, or for poison a value chosen (D1431). An integer of at
+    // most `MAX_ENUMERATED` bits is a choice point with every value as an alternative, the first being
+    // zero, or a seeded random value under `freeze_random`, and each next one more by one. A wider integer,
+    // a float or a pointer is sampled: zero, or the seeded random value; a pointer chosen so has no
+    // provenance.
+    private freeze(*self, x: IVal) -> IVal
+        if !x.poison then return x
+
+        val what = () -> s"a freeze of poison ${type_name(x)} ${self.here_text()}"
+
+        if x.ptr
+            val _ = self.choose(1, true, what)
+
+            return ptr_val(x.bits, if self.opts.freeze_random then self.rng.next_u64() & self.mem.top() else 0, 0)
 
         var w: Buf[u64] = buf()
 
         for _ in 0..<nwords(x.bits)
-            w.push(self.rng.next_u64())
+            w.push(if self.opts.freeze_random then self.rng.next_u64() else 0)
 
         mask_top(w, x.bits)
-        IVal(x.bits, false, w, false, 0, x.fp)
+
+        if x.fp || x.bits > MAX_ENUMERATED
+            val _ = self.choose(1, true, what)
+
+            return IVal(x.bits, false, w, false, 0, x.fp)
+
+        val k = self.choose(u32(1) << x.bits, false, what)
+
+        w[0] = (w[0] + u64(k)) & ((u64(1) << u64(x.bits)) - 1)
+        IVal(x.bits, false, w, false, 0, false)
+
+    // Whether `a` and `b` compare equal as `cmpxchg` compares them. A poison side is a frozen value, so
+    // the comparison may go either way, and it is a choice point (D1433): its first alternative takes two
+    // poison sides as equal and one as unequal, as `same_value` does, and its second the other way.
+    private compares(*self, a: IVal, b: IVal) -> bool
+        val eq = same_value(a, b)
+
+        if !a.poison && !b.poison then return eq
+
+        if self.choose(2, false, () -> s"a comparison of a poison side ${self.here_text()}") == 0 then eq else !eq
+
+    // `v`, with the bits of its NaN decided if it is an arithmetic NaN not yet read (D1432).
+    private settled(*self, v: IVal) -> IVal
+        if v.nan == 0 then return v
+
+        float_val(v.bits, of_u64(v.bits, signed_as(v.bits, self.decide((v.nan >> 2) - 1), v.nan & 3)))
+
+    // The bits pending NaN `s` takes: decided already, or chosen now from its sources, each with either
+    // sign, the canonical quiet NaN with no sign first; a source that is another pending NaN is
+    // decided first.
+    private decide(*self, s: u32) -> u64
+        val set = self.nans[usize(s)]
+
+        if set.chosen then return set.bits
+
+        val bits = self.pick_nan(set.n, set.srcs, () -> set.what)
+        var now = self.nans[usize(s)]
+
+        now.chosen = true
+        now.bits = bits
+        self.nans[usize(s)] = now
+        bits
+
+    // An `n`-bit NaN chosen from `srcs`, each with either sign: a choice point named `what`.
+    private pick_nan(*self, n: u32, srcs: Buf[NanSrc], what: &Fn() -> string) -> u64
+        val c = self.choose(u32(srcs.len()) * 2, false, what)
+        val payload = srcs[usize(c / 2)] match
+            NsCanon -> canonical_nan(n)
+            NsBits(b, m) -> nan_as(m, b, n)
+            NsFrom(j, how, m) -> nan_as(m, signed_as(m, self.decide(j), how), n)
+
+        if c % 2 == 0 then payload else payload | sign_bit(n)
+
+    // What float operation `op` over `args` gave as `r`, with its NaN made pending (D1432): `fneg` and
+    // `fabs` of a pending NaN read it through a sign operation; an arithmetic NaN result becomes a new
+    // pending NaN whose sources are the canonical quiet NaN and each NaN operand. Anything else is `r`.
+    private pend(*self, op: Op, args: Buf[IVal], r: Res) -> Res
+        op match
+            OpFBin(_, _) -> ()
+            OpFUn(_, _) -> ()
+            OpFma(_) -> ()
+            OpFExt(_, _) -> ()
+            OpFTrunc(_, _) -> ()
+            _ -> return r
+
+        val v = r match
+            RVals(vs) -> if vs.len() == 1 && vs[0].fp && !vs[0].poison then vs[0] else return r
+            _ -> return r
+
+        if !nan_bits(v.bits, v.w[0]) then return r
+
+        val sign = op match
+            OpFUn(FuNeg, _) -> HOW_NEG
+            OpFUn(FuAbs, _) -> HOW_ABS
+            _ -> HOW_NONE
+
+        if sign != HOW_NONE
+            if args[0].nan == 0 then return r
+
+            return one(IVal(v.bits, false, v.w, false, 0, true, (args[0].nan & ~u32(3)) | then_how(args[0].nan & 3, sign)))
+
+        if self.nans.len() >= MAX_PENDING
+            return one(float_val(v.bits, of_u64(v.bits, self.decide_now(v.bits, args))))
+
+        var srcs: Buf[NanSrc] = buf()
+        var depth: u32 = 0
+
+        srcs.push(NsCanon)
+
+        for a in args
+            if a.poison || !a.fp then continue
+
+            if a.nan != 0
+                val j = (a.nan >> 2) - 1
+                val d = self.nans[usize(j)].depth
+
+                if d < MAX_DEPTH
+                    srcs.push(NsFrom(j, a.nan & 3, a.bits))
+                    depth = max(depth, d + 1)
+                else
+                    add_bits(srcs, a.bits, self.settled(a).w[0], v.bits)
+            else if nan_bits(a.bits, a.w[0])
+                add_bits(srcs, a.bits, a.w[0], v.bits)
+
+        self.nans.push(NanSet(v.bits, srcs, s"the NaN ${self.here_text()}", depth))
+        one(IVal(v.bits, false, v.w, false, 0, true, u32(self.nans.len()) << 2))
+    end pend
+
+    // An arithmetic NaN of `n` bits from operands `args`, chosen at once: what a NaN result is once
+    // `MAX_PENDING` are held, and what an atomic read-modify-write stores.
+    private decide_now(*self, n: u32, args: Buf[IVal]) -> u64
+        var srcs: Buf[NanSrc] = buf()
+
+        srcs.push(NsCanon)
+
+        for a in args
+            if a.poison || !a.fp then continue
+
+            val b = self.settled(a).w[0]
+
+            if nan_bits(a.bits, b) then add_bits(srcs, a.bits, b, n)
+
+        self.pick_nan(n, srcs, () -> s"the NaN ${self.here_text()}")
 
     // How result `r` of operation `i` of `fr` goes on: its values set, or the run's end.
     private settle(self, fr: Frame, i: InstId, r: Res) -> Option[End] = r match
@@ -785,9 +942,17 @@ private struct Machine
         val old = self.load_like(v, p, align) match
             RVals(vs) -> vs[0]
             r -> return r
-        val new = combine(k, old, v) match
+        var new = combine(k, old, v) match
             RVals(vs) -> vs[0]
             r -> return r
+
+        // A NaN the operation makes is stored, so it is read at once (D1432).
+        if new.fp && !new.poison && nan_bits(new.bits, new.w[0]) && k != RwXchg
+            var both: Buf[IVal] = buf()
+
+            both.push(old)
+            both.push(v)
+            new = float_val(new.bits, of_u64(new.bits, self.decide_now(new.bits, both)))
 
         self.mem.store(new, p, align) match
             RVals(_) -> one(old)
@@ -802,7 +967,7 @@ private struct Machine
             RVals(vs) -> vs[0]
             r -> return r
 
-        if !same_value(old, expected) then return two(old, bool_val(false))
+        if !self.compares(old, expected) then return two(old, bool_val(false))
 
         self.mem.store(new, p, align) match
             RVals(_) -> two(old, bool_val(true))
@@ -846,7 +1011,7 @@ private struct Machine
         out.push(lo)
         out.push(hi)
 
-        val equal = same_value(lo, args[1]) && same_value(hi, args[2])
+        val equal = self.compares(lo, args[1]) && self.compares(hi, args[2])
 
         if equal then self.store_pair(args[3], args[4], args[0], align)
 
@@ -960,6 +1125,15 @@ private struct Machine
 
                 return Some(EError(s"`${at.op}` of ${type_text(self.m, fr.f.type_of(ids[k]))} is not interpreted yet; ${at.loc} in @${at.func}"))
 
+        self.here = i
+
+        // A pending NaN is decided where its bits are read, which is anywhere but the operations that
+        // only move it or whose answer does not depend on its payload and sign (D1432); one decided
+        // already is its bits everywhere.
+        for k in 0..<args.len()
+            if args[k].nan != 0 && (self.nans[usize((args[k].nan >> 2) - 1)].chosen || !self.keeps_nans(n.op))
+                args[k] = self.settled(args[k])
+
         n.op match
             OpIf ->
                 if args[0].poison then return Some(EUndefined(3, "its condition is poison", self.where(fr, i)))
@@ -1013,10 +1187,36 @@ private struct Machine
             OpVaCopy -> return self.settle(fr, i, self.va_copy(args[0], args[1]))
             // An ended list holds poison, so reading or copying it again is caught.
             OpVaEnd -> return self.settle(fr, i, self.mem.store(poison_ptr(self.pb()), args[0], 1))
-            op -> return self.settle(fr, i, self.eval(op, args))
+            op -> return self.settle(fr, i, self.pend(op, args, self.eval(op, args)))
 
         None
     end step
+
+    // Whether operation `op` leaves a pending NaN operand pending (D1432): the float operations whose
+    // answer is the same whatever a NaN's payload and sign (a NaN result's is a choice of its own, and
+    // `fneg` and `fabs` read it through a sign operation), `select` and `freeze`, the operations that
+    // pass values to a block or a region, a return to a caller, and a call of a function with a body and
+    // no variadic area. Every other operation reads the bits.
+    private keeps_nans(self, op: Op) -> bool = op match
+        OpFBin(_, _) -> true
+        OpFUn(_, _) -> true
+        OpFma(_) -> true
+        OpFCmp(_, _, _) -> true
+        OpFToI(_, _, _, _) -> true
+        OpFExt(_, _) -> true
+        OpFTrunc(_, _) -> true
+        OpSelect -> true
+        OpFreeze -> true
+        OpBr -> true
+        OpBrIf -> true
+        OpYield -> true
+        OpBreak(_) -> true
+        OpContinue(_) -> true
+        OpLoop -> true
+        OpRet -> self.frames.len() > 1
+        OpCall(g) -> self.m.func_at(g).is_defined() && !self.m.sig_at(self.m.func_at(g).sig).variadic
+        OpTailCall(g) -> self.m.func_at(g).is_defined() && !self.m.sig_at(self.m.func_at(g).sig).variadic
+        _ -> false
 
     // Runs until the program ends or a limit is reached.
     run(*self) -> End
@@ -1312,11 +1512,23 @@ struct FuncRun
     images: Buf[MemImage]
 
 // A run that ended as `e` before the call, with `places` allocated.
-private stopped_run(e: End, places: Buf[Place]) -> FuncRun = FuncRun(Outcome(buf(), e, places), 0, buf())
+private stopped_run(e: End, places: Buf[Place]) -> Scripted = Scripted(FuncRun(Outcome(buf(), e, places), 0, buf()), buf(), false, "")
 
 // Runs function `name` of the verified module `m` with `args` as its parameters, each object an
 // argument names made after the globals, so a global's address is what `run_func` gives it.
-run_func_with(m: &Module, name: string, args: Buf[RunArg], opts: Options) -> FuncRun
+run_func_with(m: &Module, name: string, args: Buf[RunArg], opts: Options) -> FuncRun = run_scripted(m, name, args, opts, buf()).run
+
+// A run as `run_scripted` gives it: the run, the number of alternatives each choice point it met had
+// (1 for a sampled one), whether it met more than `MAX_POINTS` of them, and the first sampled one, or "".
+struct Scripted
+    run: FuncRun
+    counts: Buf[u32]
+    overflow: bool
+    sampled: string
+
+// `run_func_with`, taking alternative `script[k]` at choice point `k`, and 0 past the script's end
+// (`choice.sysl`).
+run_scripted(m: &Module, name: string, args: Buf[RunArg], opts: Options, script: Buf[u32]) -> Scripted
     var found: Option[&Function] = None
 
     for k in 0..<m.funcs.len()
@@ -1351,6 +1563,8 @@ run_func_with(m: &Module, name: string, args: Buf[RunArg], opts: Options) -> Fun
             return stopped_run(EError(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, and the argument is ${text}"), buf())
 
     var mc = Machine(m, opts, buf(), buf(), rng(opts.seed, 0), 0, buf(), new_memory(pb, opts.max_bytes), buf(), buf(), 0)
+
+    mc.script = script
 
     mc.lay_out() match
         Some(e) -> return stopped_run(e, mc.mem.places())
@@ -1414,8 +1628,10 @@ run_func_with(m: &Module, name: string, args: Buf[RunArg], opts: Options) -> Fun
 
             images.push(MemImage(a.name, a.data, a.poisoned, a.frag))
 
-    FuncRun(Outcome(mc.out, e, mc.mem.places(), mc.choices), before, images)
-end run_func_with
+    val run = FuncRun(Outcome(mc.out, e, mc.mem.places(), mc.choices), before, images)
+
+    Scripted(run, mc.counts, mc.choices > u64(MAX_POINTS), mc.sampled)
+end run_scripted
 
 // What `run_func_with` holds for an argument that made no object.
 private val NO_OBJECT: u32 = 0xffffffff
