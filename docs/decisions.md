@@ -8955,3 +8955,140 @@ any template. The case printer adds it, as the assembler's request for the first
 the dialect machinery arrives with the parser.
 **Why:** rung 2 is about the assembler's text. When the 48K gets a MIR level (R9), its MIR text can be
 this, or a dialect of it.
+
+## D1070. A register's parts are listed on its bank; units are the leaves, and access is per unit
+*2026-12-16 · `retro-targets.md` § 9, R2 · implements D993, D162 · shared*
+
+**Question:** how does a description say that Bitty8's D is A:B, and what does shared code derive?
+**Decision:** a bank carries `parts`: for a register made of others, its named sub-registers, each a
+register of the same bank at bits `lo` up of `bits` bits (`with_parts`, `sub_reg`). A register with no
+parts is its own unit; one with parts has the units of its parts, nested, ascending and each once
+(`reg_units`). From these come `regs_alias`, `sub_of` and, for an instance, `instance_access`: the
+units its register operands read and write and the state units its effects name, a clobber counted as
+a write. `depends` is a read-after-write, write-after-read or write-after-write on any unit. The
+checks refuse every malformed list (`backends.md` § Register file) and an allocatable register that
+holds a reserved unit.
+**Alternatives:** *a unit list per register* (LLVM's `RegUnits` as written by TableGen): the
+description repeats what the parts already say and can contradict them. *Sub-register indices as a
+separate table* (LLVM's `SubRegIndex`): a second namespace for what is a name on a part. *D as a
+register of its own*: wrong, writing A changes D.
+**Why:** the parts are the one fact; units, aliasing and dependence are derived from them and cannot
+disagree. A target whose registers have no parts (A64, the 48K) sees exactly what it saw before.
+
+## D1071. A register field may hold the register less a bias
+*2026-12-16 · R2 · extends D1052 to registers · shared*
+
+**Question:** Bitty8's register numbers are A 0, B 1, D 2, X 3, Y 4, and its opcodes hold D, X, Y as
+0–2 and X, Y as 0–1. How is that encoded without per-class numberings?
+**Decision:** a `bind_part` on a register operand takes the same bias as an immediate's: the field
+holds `(r − bias) / scale`. The field-width check now asks, for each register of the class, whether
+`r − bias` is non-negative, on the scale and fits, and names the highest that fails. The decoder adds
+the bias back and does not sign-extend a register. `class_excludes` reads a biased single field, so an
+opcode whose field would name a register outside the class belongs to another form.
+**Alternatives:** *a register number per class* (each class numbering its registers from 0): a
+register would have several numbers, and aliasing by number would break. *Renumber Bitty8 so the
+fields are raw*: two fields disagree (`p` holds D at 0; `q` holds X at 0).
+**Why:** one mechanism for every field, the one AVR's `LDI r16–r31` and `MOVW` pairs also need.
+
+## D1072. An operand of a class of one register is implied
+*2026-12-16 · R2 · shared*
+
+**Question:** `ADD D, #nn`, `MOV SP, X`, `EXT X` name a register no field holds. Must each be a
+fixed operand of a wider class, or not an operand at all?
+**Decision:** an operand whose class has exactly one register needs no field and no hole, and the
+decoder supplies the register (`implied_reg`). Its template may still print it. Bitty8 has classes
+`a`, `b`, `acc16`, `x` and `y` for this.
+**Alternatives:** *`fixed(r)` on a wider class*: the same meaning, with a constraint to check where the
+class already says it. *Leave such registers out of the operands*: then dependences on them are lost,
+which D1070 exists to keep.
+**Why:** it is the honest operand: a value lives in that register and nowhere else.
+
+## D1073. Bitty8's stack pointer is state, not a register
+*2026-12-16 · R2*
+
+**Decision:** SP is the 16-bit state `sp` with no units. PUSH, POP, CALL, RET, RETI, the `[SP+o]`
+modes, `LD SP, #nn`, `ADD SP, #nn` and the two `MOV`s between SP and X read or write it.
+**Alternatives:** *a register in a class of its own*: no instruction names SP among its general
+operands, the allocator must never take it, and its writes are effects of instructions that do not
+mention it.
+**Why:** it is machine state like the flags. The frame item (R7, R11) reaches it through roles.
+
+## D1074. Bitty8's registers are one bank, numbered A, B, D, X, Y
+*2026-12-16 · R2*
+
+**Decision:** one bank `regs` of registers 0–4: A, B, D (made of A at bits 8–15 and B at 0–7), X, Y.
+All five are allocatable and none is reserved; Y is callee-saved (b8cc's ABI, D1003). Classes: `r8`
+{A, B}, `a`, `b`, `acc16` {D}, `x`, `y`, `ptr` {X, Y} and `r16` {D, X, Y}. Convention pairs such as
+X:D are not classes (D993).
+**Alternatives:** *two banks, 8- and 16-bit*: D's parts would cross banks, and nothing is gained.
+**Why:** the numbering keeps every field a biased slice of one list (D1071).
+
+## D1075. Bitty8's forms: one per operation and mode, register variants as fields or as forms
+*2026-12-16 · R2*
+
+**Decision:** 162 forms. An 8-bit operation in a mode is one form whose register is an `r8` operand
+with its one-bit field; the register-to-register forms (`ADD A, B`, `ADD B, A`) are one form per
+destination, the other register implied (D1072). A 16-bit load or store is one form per mode over
+`r16`. Absolute addresses and `JMP`/`CALL` targets are immediates until R8 brings fixups.
+**Alternatives:** *the register in the op enum* for every form: four times the forms, and the
+allocator could not choose A or B.
+**Why:** the allocator chooses what the hardware lets it choose; what the hardware fixes is fixed.
+
+## D1076. Bitty8's pattern is the instruction read little-endian; a label counts from the instruction
+*2026-12-16 · R2 · applies D1050*
+
+**Decision:** a form's pattern is its bytes as one little-endian number, so the opcode is the last
+eight characters and an operand byte or word stands before it. A branch's label is its byte distance
+from the branch, −126 to 129, held as `t − 2`; the printer writes it from the next instruction, as
+`b8as` does (`JNZ -3`).
+**Alternatives:** *a big-endian pattern*: the operand word would be byte-swapped in the pattern.
+*Labels from the next instruction*: every target would count its own way; D1063 counts from the
+instruction.
+**Why:** one convention for labels across targets; the printer owns the dialect.
+
+## D1077. Bitty8's printer formats: `hex2`, `hex4`, `sign`
+*2026-12-16 · R2 · applies D1058*
+
+**Decision:** the target adds three formats: a byte and a word in upper-case hexadecimal of two and
+four digits (`#0x2A`, `[0x0200]`), and a number with its sign always written (`[X+0]`, `[Y-3]`). An
+offset from SP is unsigned and plain (`[SP+200]`).
+**Why:** they are `b8as`'s spelling, and D1058 put target formats in the target.
+
+## D1078. Rung 2 for Bitty8: a table from `b8as`, and a run of every case from `b8emu`
+*2026-12-16 · R2 · applies D1062, D1005*
+
+**Decision:** `b8_cases` makes 916 cases as D1062 does (one encoding per form, so no width). The
+non-member `tools/b8-oracle` assembles each with `b8as`'s library, checks `bitty8`'s `format(decode(…))`
+gives the same text, and writes the table. It also runs each case but `HLT` and `TRAP` one step in
+`b8emu`'s machine from three start states (`b8_start`) over a patterned memory, and writes the
+registers, PC, flags and every byte written: 2742 rows. The tests require the description's
+semantics, evaluated on a small host that composes D from its parts, to leave the same state.
+**Alternatives:** *the table alone*: rung 2 checks bytes and text, not meaning; `verify_sem` checks
+semantics against effects, not against the machine.
+**Why:** the emulator is a second, independent oracle for the semantics, and it is cheap now.
+
+## D1079. Bitty8's `HLT` and `TRAP` are the model's; `EI` and `DI` set `f.i` alone
+*2026-12-16 · R2 · applies D1061*
+
+**Decision:** `HLT` and `TRAP` are `model`: they stop or enter the monitor, which the semantic
+vocabulary does not hold. `TRAP` clobbers `f` and `sp`. `EI` and `DI` set `f.i`; the one-instruction
+interrupt shadow after `EI` is timing, the machine model's.
+**Why:** what the vocabulary cannot state is handed to the model by name, as on the 48K.
+
+## D1080. The pointer-width audit: one bug fixed, the rest recorded
+*2026-12-16 · R2 · applies D1006*
+
+**Decision:** `legal/` takes the pointer width from the module everywhere it sizes one (`p_address`,
+the generic atomic calls); both now have a test at 16 bits. The audit found a bug: a constant split
+into limbs took one 64-bit word per limb, so any limb narrower than 64 bits read past the words; it
+now takes the limb's bits (`limb_bits`). `backend/` checks addresses at `addr_bits`. Left to their
+items: the frame layout's 16-byte record and 8 bytes per saved register (`frame.sysl`, R7); `ld/`'s
+executable path, which is Mach-O's (R8's flat image); `obj/` limits a pointer to 8 bytes, which holds.
+**Why:** D1006 asked for each place to be deliberate.
+
+## D1081. `backends.md` § Small and odd targets corrected
+*2026-12-16 · R2 · carries out D1007*
+
+**Decision:** the four corrections of D1007, and a fifth: Bitty8's pointers X and Y are 16-bit
+registers, not pairs; D alone is a pair.
+**Why:** the page described a machine with no 16-bit registers.
