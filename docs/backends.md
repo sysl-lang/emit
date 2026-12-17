@@ -306,7 +306,8 @@ message naming the form, the key or the register:
 | **round trip**: for every form × every operand boundary (each register of the class, immediate min, max, 0, ±1, each scale edge, each fixup range edge), encode → decode → equal, and print → parse → equal, and alias printing → parse → the same encoding | encoder, decoder, printer and parser agree |
 | **out of range**: one past every immediate range is refused by the encoder and by the parser, each with its message | no wrap-around |
 | **register file**: units cover every register; sub-registers compose; every class is non-empty and has an encoding for each member; allocatable ∩ reserved = ∅; callee-saved ⊆ registers; every operand class has an allocatable register; every `fixed` register is in its operand's class | the allocator's assumptions |
-| **roles**: every required role is filled; copy is defined between every pair of classes a CC or a rule can make meet | allocation and the frame never ask for something absent |
+| **roles**: every filled role has its shape; a target that allocates fills every role the allocator asks for, with a copy between every two classes of one bank and width (D1223, D1224) | allocation and the frame never ask for something absent |
+| **frame**: the stack's alignment is a power of two; a frame record has a frame pointer and a link register; each frame register is in a class and differs from the others; the scratch register is reserved (D1227) | the frame pass's assumptions |
 | **calling convention**: every IR type that can cross a boundary classifies under every CC, for arguments and results, named and variadic; every register a CC assigns is in a class that can hold that type; callee-saved and clobbered partition the allocatable set | the boundary is total |
 | **semantics**: every form has semantics, or is the machine model's with a reason; every step is width-correct and names what its form and target have; each value written once, each label branched to; state agrees with the effects (D937) | the interpreter and the checks reach every form |
 | **dead forms**: every form is reached by a rule, a role, a hook or an alias, or is marked `asm_only` | no description rots unused |
@@ -319,7 +320,7 @@ check, so one mistake is one line. The checks the description's present fields c
 — forms, register file, operands, constraints, syntax holes, encoding completeness and field widths,
 overlap — and the generic encoder (`encode_form`) refuses a value out of range or off its scale. The
 rest arrive with the fields they read: the rule checks with step 5, the round trips with the decoder
-and parser (step 6), semantics with step 4, roles and dead forms with step 8, the CC with step 7. Until
+and parser (step 6), semantics with step 4, roles with step 8 (D1223), dead forms later, the CC with step 7. Until
 step 6 declares aliases and decode priority, every overlap is refused.
 
 **Decided (Claude, 2026-12-16, D898, D903):** with syntax, constraints and every operand kind filled,
@@ -393,6 +394,16 @@ which reads as 0 and ignores writes, as the 48K's r0 and A64's `xzr` do. It must
 target states its address width in `TargetDesc.addr_bits` (1 to 64, default 64), and every address its
 semantics forms is checked against it.
 
+**Decided (Claude, 2026-12-17, D1221, D1222):** a bank also says what a call destroys and how its
+registers are written. `with_clobbered(rs)` states the call-clobbered set, reserved registers included
+(A64's `x16` and `x17`); without it, the set is every allocatable register the callee does not keep.
+`with_names([reg_named(r, name), …])` names the bank's registers, and a class may name its own view of
+them (`ClassDesc.with_names`, one per register: A64's `w0`–`w30`, `s0`–`s31`). A register is written
+by its class's name, then its bank's, then any bank's, then as `r<n>`. The checks refuse a stated
+clobbered register listed twice, also callee-saved or in no class of its bank, an allocatable register
+in neither set, a register named twice or with an empty name, a class naming a different number of
+registers than it holds, and one name for two registers of a bank.
+
 ## Calling conventions
 
 A CC is a list of **rules**, read by one generic classifier in the shared member (D157). A rule's
@@ -428,6 +439,35 @@ operand mapping (D158): `copy(class → class)`, `spill(class)`, `reload(class)`
 The optional `save_state(state)` and `restore_state(state)` (`TargetDesc.state_roles`, D1183) keep a
 flag state across an operation that clobbers it, through one register value. A64 fills neither, and
 `verify_target` checks each one a target fills.
+
+**Decided (Claude, 2026-12-17, D1220, D1223–D1227):** the roles are `TargetDesc.roles`, a `Roles[F, C]`
+(`backend/roles.sysl`), and the frame's facts are `TargetDesc.frame`, a `FrameDesc`. The `Target` trait
+is derived from the description. A target writes `description()` and the `frame` hook; the other 32
+methods are defaults reading the description, and no target overrides one.
+
+| role | data | checked (`backend/verify_roles.sysl`) |
+|---|---|---|
+| copy | `copy_role(dst, src, form)`, a `None` class meaning every class; the first covering both classes answers | one result and one operand, of the role's classes (any class for `None`), neither a list |
+| spill, reload | `slot_role(class, form)`, `None` for every class, a class's own winning; the slot goes into the form's one frame-object operand (`with_operand`) | a spill one operand and no result, a reload the reverse; the value of the role's class; exactly one frame object, which can hold a slot; at most one role a class |
+| jump | `roles.jump` | one label, no values, no state read |
+| calls | `call_role(form, stack)`: the attribute holding the stack-argument bytes, `""` for none | that attribute exists; no form listed twice |
+| calls out, moves the stack pointer | `roles.calls_out`, `roles.moves_sp` | described, listed once |
+| save set, restore set, restore set that returns (D996) | `set_role(form, operands, max)` | names operands, each physical registers, register values, a list or a mask; `max` at least 1, and equal to the count of single registers where there is no list or mask |
+| jump table (D1002) | `JumpTableRole(form, index, bound, entry_bytes, base, inline)`, `base` one of `TbAbsolute`, `TbTable`, `TbJump` | entries of 1, 2, 4 or 8 bytes; no result; the index is a register it reads; the bound, if named, an immediate |
+| state save and restore (D1183) | `TargetDesc.state_roles` | as before, and a save names its class (D1226) |
+
+`FrameDesc` holds the stack's alignment, the red zone, whether every frame carries a record, and the
+frame pointer, link register and scratch register, each optional: a member answers `NOREG` for one
+that is absent (D996, D1227). `TargetDesc.allocates` says the shared allocator runs on the target, which
+then owes a copy between every two classes of one bank and width, a spill and a reload of every class
+with an allocatable register, and a jump (D1224). Forms are described in the op type's order, and a
+member finds a form's description at its place (D1225).
+
+| target | fills |
+|---|---|
+| A64 | copy (`MCopy`, every class), a spill and reload of each class (`str`, `ldr` at a frame object), `b`, the calls with their stack bytes and `casp` (D488), the thread-local access as calling out, `alloca` and its restore as moving the stack pointer, `stp`/`ldp` pairs as the sets; frame 16 bytes, red zone 128, record, `x29`, `x30`, scratch `x16` |
+| Bitty8 | copies `LD A, B`, `LD B, A`, `MOV X, D`, `MOV D, X`; `JR`; `CALL nn`, `CALL X`; `PUSH` and `POP` of one register as the sets; `JMP X` over absolute words as the jump table; a byte-aligned stack and no frame registers; does not allocate yet |
+| 48K | copy `ORI d, s, 0`; `BRA`; `JAL`, `JALR`; `MOVEM` with write-back as the sets (store of up to 15, load of up to 16, a load with pc returning); `CASE`, bounded, inline, relative to the jump; a 4-byte stack, frame pointer `r13`, link register `r14`; does not allocate yet |
 
 What can't be data is a **hook**. This is the whole list. Adding one is a design change with its own
 decision.
@@ -577,6 +617,11 @@ green and adds the description's tests beside them. No step is big-bang.
    `Boundary` results for every signature in the tests (D124, D40).
 8. **Roles and hooks**: `materialize` from `select.sysl`'s constant code, `frame` when the frame pass
    lands, and nothing else unless something needs it.
+   **Done (D1220–D1227)** for the register file and roles: the `Target` trait is derived from the
+   description, which states the register file (units, sub-registers, names, call-clobbered sets), the
+   roles and the frame's facts; a target writes `description()` and `frame`. A64's 967 forms answer as
+   its hand-written members did (`a64/tests_target_derived.sysl`), and every bench and cmit test object
+   is byte-identical. `materialize` stays in A64's selector until a shared pass asks for it.
 
 After step 8, A64 stands at rung 3. Rungs 4–7 follow the allocator, the frame and the Mach-O writer as
 `mir.md` plans them. The remaining hand-written A64 code consists of its rules, `materialize`, the

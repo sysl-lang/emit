@@ -527,7 +527,11 @@ Each of these is a requirement on an existing item, not a new item:
   `Placed` lists for limbs;
 - **step 8 / foundation item 16 (description-first register file and roles):** register units and
   sub-registers (D993), optional link register and frame pointer, the frame roles (D996), the
-  jump-table role (D1002), and the state save and restore roles;
+  jump-table role (D1002), and the state save and restore roles. **Done (2026-12-17, D1220–D1227):**
+  each is data in `TargetDesc` checked by `verify_target`, and Bitty8 and the 48K fill their register
+  names, copies, jump, calls, frame sets, jump table and frame facts (`b8/describe.sysl`,
+  `k48/describe.sysl`). Their spill and reload roles wait for R7's frame, as their stack forms take an
+  offset, not a frame object; until then they do not allocate (D1224);
 - **foundation item 7 (the shared pipeline):** a target supplies its legal table from its own member,
   in the per-family shape of D997;
 - **foundation items 11 and 12 (extraction, costs):** the cost of a form is its size as a function of

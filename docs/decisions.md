@@ -10392,3 +10392,142 @@ so no 16-bit module could run: even an empty `@main` was inconclusive.
 one: `0x1000` at 16 bits.
 **Why:** `null` and small integers still reach nothing, and Bitty8's legalised code can be checked
 against the interpreter at its own pointer width.
+
+## D1220. The `Target` trait is derived from the description: two required members, the rest defaults
+*2026-12-17 · `backends.md` § Roles and the closed set of hooks · `backend/target.sysl` · migration step 8 · closes `foundation.md` C15, C16*
+
+**Question:** D158 says roles are data and a target writes at most nine hooks, but `Target` had 33
+members (the level type and 32 methods), 27 of them required: every register set, copy, spill, reload
+and jump hand-written, and A64's description read its register file back from them (C15, C16).
+**Decision:** a target writes two methods: `description()`, its `TargetDesc`, and `frame`, the hook of
+D158. The other 32 methods (the 31 there were, and `units_of`) are defaults that read the description:
+the register sets from its banks, names from its banks and classes (D1222), fixed and tied registers
+from its constraints, `op_word` and the state operands from its forms, and the roles and frame facts
+from `TargetDesc.roles` and `TargetDesc.frame` (D1223, D1227). The trait now has 35 members, three of
+them required (`L`, `description`, `frame`). No target overrides a default: A64, both test targets of
+the pipeline and the allocator's test targets are each a description and a `frame`. The other eight
+hooks of D158 are not trait members, because no shared pass calls them yet: `materialize` is still
+inside A64's selector, and the rest have nothing to call them. Each joins the trait when its pass does.
+**Alternatives:** *free functions over `TargetDesc` in place of the members*: every shared pass is
+written over `T: Target` and would have to carry the description to every call; the members keep the
+call sites and the specialisation per target. *Hand-written members cross-checked against the
+description*: the facts stated twice, which is LLVM's split between `.td` and `TargetRegisterInfo`.
+*No defaults, everything derived outside the trait*: the same as the first.
+**Why:** a target's facts live in one value that `verify_target` checks, and a member answers from it,
+so the trait and the checks cannot disagree. A64's old members are kept in a test as the oracle: every
+one of its 967 forms, and the filled instances of the variable ones, answers as before
+(`a64/tests_target_derived.sysl`), and every bench and cmit test object is byte-identical.
+**Revisit when:** a pass is slow because a member rebuilds the description: A64 caches its own per
+thread (D900); the test targets build theirs each call.
+
+## D1221. A bank states what a call destroys, or it is every allocatable register a callee does not keep
+*2026-12-17 · `backends.md` § Register file · `backend/desc.sysl` (`BankDesc.clobbered`)*
+
+**Question:** the call-clobbered set was a trait member. As data, is it stated or derived?
+**Decision:** `BankDesc.clobbered` is optional. Absent, a call destroys every allocatable register
+the bank's callee does not keep. Stated (`with_clobbered`), it is exactly that list, reserved
+registers included: A64 states `x0`–`x17`, as `x16` and `x17` are the linker's, reserved, and still
+destroyed. `verify_target` refuses a stated register listed twice, one also callee-saved, one in no
+class of the bank, and an allocatable register in neither set.
+**Alternatives:** *always derived*: wrong for A64, where a reserved register is destroyed. *Always
+stated*: redundant for the usual bank.
+**Why:** D157's check ("callee-saved and clobbered partition the allocatable set") is the stated
+form's checks, and the common bank says nothing.
+
+## D1222. A register's name is its class's, then its bank's, then any bank's, then `r<n>`
+*2026-12-17 · `backends.md` § Register file · `backend/roles.sysl` (`reg_name_of`)*
+
+**Question:** where do the names messages write registers with come from, once `reg_name` is
+derived?
+**Decision:** a bank names its registers (`with_names`, a list of `reg_named(r, name)`) and a class
+may name its view of them (`ClassDesc.names`, one per register: A64's `w3` beside `x3`, its `s3`
+beside `d3`). A register is written by its class's name; failing that, by its class's bank's; failing
+that, by any bank's; failing that, as `r<n>`. `verify_target` refuses a register named twice in a
+bank, an empty name, a class naming a different number of registers than it holds, and one name for
+two registers of a bank, whichever of the bank's or its classes' names give it.
+**Alternatives:** *names in the syntax templates*: they name operands, not registers. *A printer hook*:
+a hook for data.
+**Why:** messages agree with the printer. The text for a register no bank holds changed from A64's
+`w40` to `r40` (`a64/tests_alloc_check.sysl`), which is right: it is no register of A64. The
+32-bit view of 31 and 32 is now written `sp` and `xzr` in messages, as A64's class names stop at `w30`.
+Machine code does not change.
+
+## D1223. Roles are a struct of the description, and a slot role's frame object is filled by reflection
+*2026-12-17 · `backends.md` § Roles and the closed set of hooks · `backend/roles.sysl`, `backend/verify_roles.sysl`*
+
+**Question:** what shape do D158's roles take as data, and how does a spill name its slot?
+**Decision:** `TargetDesc.roles` is a `Roles[F, C]`:
+- `copies`: each a destination and source class and a form; a `None` class means every class, and the
+  form must then write or read a register of any class. The first role covering both classes answers;
+- `spills` and `reloads`: each a class (`None`, every class) and a form with exactly one frame-object
+  operand; a class's own role wins over the one for every class. The allocator's slot is put into that
+  operand by reflection (`with_operand`, which rebuilds the variant, reaching into a parameter's
+  variant by a dotted path);
+- `jump`: one label, no value, no state read;
+- `calls`, each with the attribute holding its stack-argument bytes, if any; `calls_out`; `moves_sp`;
+- `save_set`, `restore_set` and `restore_set_and_return` (D996): a form, the operands holding the
+  registers (physical registers, register values, a list or a mask) and the most it moves;
+- `jump_table` (D1002): the form, its index register, its bound immediate (if any), the entry size
+  (1, 2, 4 or 8), what an entry is relative to (`TbAbsolute`, `TbTable`, `TbJump`) and whether the
+  table follows the jump inline.
+`verify_target` checks each filled role's shape, with the messages listed in `backends.md`.
+A64 fills copies, spills and reloads of each class, the jump, its calls (with `casp`, D488), `calls_out`
+(the thread-local access), `moves_sp`, and `stp`/`ldp` pairs as its sets; Bitty8 and the 48K fill the
+roles their forms have (`retro-targets.md` § 9). No target has a jump table in use yet; A64 has no
+indirect-branch form, so it fills none.
+**Alternatives:** *a role as a function from classes to a form* (the old members): code the checks
+cannot see. *A slot as an immediate offset*: the frame pass gives slots their offsets after
+allocation, so the role must carry the frame object.
+**Why:** the shared passes and the checks read the same data, and a role's defect is found when the
+target is tested, not when a pass first asks.
+
+## D1224. A target that allocates owes every role the allocator asks for; one that does not, none
+*2026-12-17 · `backends.md` § Checks on the description itself · `TargetDesc.allocates`*
+
+**Question:** Bitty8 and the 48K have no spill or reload form taking a frame object (their stack
+forms take an offset from SP or a base register), and do not run the shared allocator yet. Must
+their descriptions fill every role?
+**Decision:** `TargetDesc.allocates` says the shared allocator runs on the target. When it does,
+`verify_target` refuses a class pair of one bank and width with no copy, a class with an allocatable
+register and no spill or no reload, and no jump. When it does not, a filled role is still checked,
+and a missing one is not refused. A64 and the test targets allocate; Bitty8 and the 48K do not, and
+their spill and reload roles arrive with the generalised frame (R7).
+**Alternatives:** *required always*: the retro targets would need placeholder roles that no pass
+reads. *Never required*: a target that allocates would find a missing role at its first spill.
+**Why:** the check matches what the target is used for.
+
+## D1225. Forms are described in the op type's order, and a description is found by its place
+*2026-12-17 · `backends.md` § Checks on the description itself · `backend/verify.sysl`*
+
+**Question:** a derived member answers from a form's description, which a lookup by name would find
+slowly and could find twice.
+**Decision:** `verify_target` refuses a description whose forms are not in the op type's order
+(`form 'X' is described out of order: the description lists the forms in the op type's order`), and
+`desc_of` reads the form's description at its place. `describe_forms` lists them in that order. A
+fixed-register list from the constraints ends at the last fixed register, as a short list leaves the
+rest free: A64's `casp` answers `0 1 2 3`, where its old member listed `0 1 2 3 NOREG`
+(`a64/tests_atomic.sysl`).
+**Why:** a member's lookup is one index, and the check makes it safe.
+
+## D1226. A state's save role names its class
+*2026-12-17 · `backends.md` § Roles · `backend/verify.sysl`*
+
+**Decision:** the save of a state (D1183) must write a register of one class; a save writing a
+register of any class is refused (`… writes a register of any class; a save names its class`).
+**Why:** `save_state` answers the class of the value the allocator gives the save, which a form of
+any class cannot say.
+
+## D1227. The frame's facts are data, and a target may have no frame pointer or link register
+*2026-12-17 · `backends.md` § Roles and the closed set of hooks · `backend/roles.sysl` (`FrameDesc`)*
+
+**Question:** what the frame pass reads of the platform (D164) was seven members. As data, how is
+"none" said (D996)?
+**Decision:** `TargetDesc.frame` is a `FrameDesc`: the stack's alignment, the red zone, whether every
+frame carries a record, and the frame pointer, link register and scratch register, each optional.
+The members answer `NOREG` for one that is absent. `verify_target` refuses an alignment that is not a
+power of two, a record without both a frame pointer and a link register, any of the three in no class
+or two of them the same register, and a scratch register that is not reserved. A frame pointer may be
+allocatable: the 48K's r13 is one only when a function needs it. A64 states 16, 128, a record, `x29`,
+`x30` and `x16`; the 48K 4, `r13` and `r14`; Bitty8 none of them, with a byte-aligned stack.
+**Why:** D996's targets without a link register or frame pointer are said in data, and the checks
+catch a frame register that the allocator could hand out.
