@@ -11377,6 +11377,8 @@ parameters); pointer-holding objects (a pointer read from an argument has no pro
 is undefined, which proves nothing).
 **Why:** the same boundaries class consistency samples, rotated so a sample mixes them, plus the
 memory shapes a pass over slots and calls can get wrong: distinct objects, aliasing ones, a global.
+**Note (2026-12-17, D1540):** a pointer's turn 3 is the first global whose address escapes (and is not
+constant, not `extern`): a global whose address escapes nowhere is no argument any caller can give.
 
 ## D1382. What is compared: the trace, the ending, results and memory, as refinement
 *2026-12-17 · `interpreter.md` § What a comparison checks · `opt/…/validate.sysl` (`compare_runs`, `probe`)*
@@ -12105,3 +12107,32 @@ it.
 rewrite adds no operation, its location is declared deleted.
 **Why:** the value it became has no operation to hold a place; the alternative, fusing into the next
 user, puts a load's line on an unrelated operation.
+
+## D1540. The global a pointer parameter is sampled with is one whose address escapes
+*2026-12-17 · `opt/…/validate.sysl` (`writable_global`, `sample_args`) · supersedes D1381's choice of global*
+
+**Question:** `cmit -O1 --validate cmit/tests/c/state.c` (and `-O2`) was refused: "the pass
+'constant-globals' changed what @machine_reset does: on sample 3, (ptr @state_names), it gave ret before
+and UB 1 … copy.overlap: its destination: @state_names is constant after". `@state_names` is internal,
+only loaded from, and its address escapes nowhere, so `constant-globals` makes it constant (D673);
+sample 3 handed `@machine_reset`'s pointer parameter that same global, and the struct copy through the
+parameter became a write to a constant. Is the pass wrong, or the sample?
+**Decision:** the sample. A global whose address escapes nowhere reaches no parameter: no caller in
+the module passes it and none outside can name it, so a run that hands it to a parameter is a context
+no program can create, and a pass reasoning over the whole module (`constant-globals`; alias analysis
+treating a parameter as unable to reach such a global) is entitled to ignore it. Sample 3 now gives a
+pointer parameter the first global that is defined here, not constant, and whose address escapes
+(`escaped_globals`: exported, its address stored, passed, returned, or held by another global's
+value); with none, a fresh object as before. The A64 output of every compile is unchanged — only
+`--validate`'s inputs moved — and the eight `--validate` compiles of `cmit/tests/c` at `-O1` and `-O2`
+now pass (`driver/…/tests_validate.sysl`).
+**Alternatives:** have `constant-globals` keep a global the validator might pass (a pessimisation
+bought for the checker's sake, and wrong in principle: the pass is right); compute the sample from
+the module after the pass (the reference and the rewritten run must share their arguments); refuse
+only writes the reference did not also make (the reference's write was legal when the global was
+writable, so the outcomes genuinely differ — the input is what is impossible); have cmit mark a
+`static const` object constant itself (worth doing for its own sake, but it would only hide this
+case: a non-`const` static that is never written is made constant by the same pass).
+**Why:** translation validation owes the pass exactly the contexts the program can produce; an
+input outside them refuses correct optimisations, and every whole-module fact a later pass uses
+(escape, constness, alias) would meet the same false refusal.
