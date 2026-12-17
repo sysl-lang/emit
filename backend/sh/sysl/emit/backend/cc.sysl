@@ -1,0 +1,299 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{TypeId, PAttr}
+
+// Calling conventions as data (`docs/backends.md § Calling conventions`, D157, D1009, D1270–D1279). A
+// target describes each convention it calls by — its C convention, `c`, and any its runtime's helpers use
+// (Bitty8's `b8rt16`) — as **pools** of registers and three ordered lists of **rules**: one for the named
+// arguments, one for the variadic ones, one for the results. One classifier (`cc_classify.sysl`) reads
+// them for every target and answers a `Boundary`; `verify_target` checks them (`cc_verify.sysl`).
+//
+// A rule is a condition over a value — its kind, its bytes, its float format, whether it is a homogeneous
+// floating aggregate, its place among the arguments — and an action. The first rule whose condition holds
+// and whose action succeeds places the value; an action that takes registers fails when too few are left,
+// and the next rule is tried.
+
+// The widest value a rule bounds nothing at, and the last place a rule bounds nothing at.
+val NO_BOUND: u64 = ~u64(0)
+val NO_POS: u32 = ~u32(0)
+// An alignment nothing caps.
+val NO_ALIGN: u32 = ~u32(0)
+
+// What a rule matches a value by.
+enum CcKind derives Eq
+    // An integer or a pointer.
+    CkInt
+    // A float, of the formats the rule lists.
+    CkFloat
+    // A vector.
+    CkVec
+    // A struct: a `byval` argument, or the struct an `sret` parameter returns.
+    CkStruct
+
+// The word a message names a kind by.
+kind_word(k: CcKind) -> string = k match
+    CkInt -> "integer"
+    CkFloat -> "float"
+    CkVec -> "vector"
+    CkStruct -> "struct"
+
+// A rule's condition. A value matches when it is of `kind`, a float's width is among `formats` (any, when
+// empty), its bytes are `min_bytes` to `max_bytes`, a struct is a homogeneous floating aggregate of at most
+// `hfa` members where `hfa` is not 0 (AAPCS64's `hfa(4)`), and an argument's place among the arguments is
+// `first` to `last`. A value's bytes are its C size: a narrow C integer's (`i32 sext from i8` has 1), an
+// integer's bits rounded up to 1, 2, 4, 8, 16… bytes, a pointer's the module's, a struct's its layout's.
+struct CcWhen derives Eq
+    kind: CcKind
+    formats: Buf[u32] = buf()
+    min_bytes: u64 = 0
+    max_bytes: u64 = NO_BOUND
+    hfa: u32 = 0
+    first: u32 = 0
+    last: u32 = NO_POS
+
+    // This condition, holding only for values of `lo` to `hi` bytes.
+    bytes(self, lo: u64, hi: u64) -> CcWhen
+        var w = self
+
+        w.min_bytes = lo
+        w.max_bytes = hi
+        w
+
+    // This condition, holding only for values of at most `hi` bytes.
+    up_to(self, hi: u64) -> CcWhen = self.bytes(self.min_bytes, hi)
+
+    // This condition, holding only for a homogeneous floating aggregate of at most `n` members.
+    hfa_of(self, n: u32) -> CcWhen
+        var w = self
+
+        w.hfa = n
+        w
+
+    // This condition, holding only for arguments at places `lo` to `hi`.
+    at(self, lo: u32, hi: u32) -> CcWhen
+        var w = self
+
+        w.first = lo
+        w.last = hi
+        w
+end CcWhen
+
+// An integer or a pointer, of any size.
+any_int() -> CcWhen = CcWhen(CkInt)
+// A float of one of `formats` (their widths), or of any format when it lists none.
+any_float(formats: []const u32 = []) -> CcWhen
+    var fs: Buf[u32] = buf()
+
+    fs.extend(formats)
+    CcWhen(CkFloat, fs)
+
+// A vector of any size.
+any_vec() -> CcWhen = CcWhen(CkVec)
+// A struct of any size.
+any_struct() -> CcWhen = CcWhen(CkStruct)
+
+// How many registers a value takes from a pool: one a **limb**, the pool's class's width (an `i32` on
+// Bitty8 takes two 16-bit registers, a 12-byte struct on A64 two 8-byte ones), or one a member of a
+// homogeneous floating aggregate.
+enum CcCount derives Eq
+    CnLimbs
+    CnMembers
+
+// What a rule does with a value it matches.
+enum CcAction derives Eq
+    // Takes the next registers of pool `pool`, all or none. When too few are left it fails, and, where
+    // `close` says, no later value takes one of the pool (AAPCS64's closing of a bank, C.11 and C.14).
+    CaRegs(pool: string, count: CcCount, close: bool)
+    // Puts the value in the stack-argument area at the next offset aligned to its own alignment held to
+    // `min_align` to `max_align` (a scalar's is its bytes, a struct's its layout's), in a slot of its bytes
+    // rounded up to `round`.
+    CaStack(round: u32, min_align: u32, max_align: u32)
+    // Passes a struct by the address of a copy the caller makes; the address is placed by the same rules.
+    CaIndirect
+    // A result travels through memory whose address the caller passes: in register `reg`, or, `NOREG`, as
+    // the first argument, placed by the argument rules; the callee answers the address in `back`, or does
+    // not (`NOREG`).
+    CaHidden(reg: PReg, back: PReg)
+    // A result is written over the location of argument `arg`: its registers, or its stack slot, which is
+    // made as wide as the results (D998: Bitty8's 64-bit helpers).
+    CaInPlace(arg: u32)
+
+// The next registers of `pool`, a register a limb.
+on_regs(pool: string, close: bool = false) -> CcAction = CaRegs(pool, CnLimbs, close)
+// The next registers of `pool`, a register a member of a homogeneous floating aggregate.
+on_members(pool: string, close: bool = false) -> CcAction = CaRegs(pool, CnMembers, close)
+// The stack, in a slot of the bytes rounded up to `round`, aligned to `min_align` to `max_align`.
+on_stack(round: u32, min_align: u32, max_align: u32 = NO_ALIGN) -> CcAction = CaStack(round, min_align, max_align)
+// By the address of the caller's copy.
+by_copy() -> CcAction = CaIndirect
+// Through memory at an address the caller passes in `reg` (`NOREG`: as the first argument).
+through_hidden(reg: PReg, back: PReg = NOREG) -> CcAction = CaHidden(reg, back)
+// Over argument `arg`'s location.
+in_place(arg: u32) -> CcAction = CaInPlace(arg)
+
+// A condition and its action.
+struct CcRule derives Eq
+    when: CcWhen
+    action: CcAction
+
+cc_rule(when: CcWhen, action: CcAction) -> CcRule = CcRule(when, action)
+
+// Registers handed out in order, each of class `class`, whose width is a limb's.
+struct CcPool[C]
+    name: string
+    class: C
+    regs: Buf[PReg]
+
+cc_pool[C](name: string, class: C, regs: []const PReg) -> CcPool[C]
+    var rs: Buf[PReg] = buf()
+
+    rs.extend(regs)
+    CcPool(name, class, rs)
+
+// What a call under a convention keeps and destroys of bank `bank`, where it differs from the bank's own
+// statement (`BankDesc.callee_saved`, `call_clobbered`).
+struct CcBank
+    bank: string
+    saved: Buf[PReg]
+    clobbered: Buf[PReg]
+
+cc_bank(bank: string, saved: []const PReg, clobbered: []const PReg) -> CcBank
+    var s: Buf[PReg] = buf()
+    var c: Buf[PReg] = buf()
+
+    s.extend(saved)
+    c.extend(clobbered)
+    CcBank(bank, s, c)
+
+// A calling convention: its name, its pools, its rules for named arguments, variadic arguments (none:
+// it takes no variadic arguments) and results; where the variadic area starts (`va_align`, past the named
+// arguments' stack bytes); the alignment the stack bytes are rounded up to; whether its stack arguments
+// lie last first, the first at the highest offset (Bitty8's helpers push their left operand first); the
+// most arguments and results it takes, where it bounds them; and the banks whose saved and destroyed
+// registers it states for itself.
+struct CallConv[C]
+    name: string
+    pools: Buf[CcPool[C]]
+    args: Buf[CcRule]
+    variadic: Buf[CcRule]
+    results: Buf[CcRule]
+    va_align: u32 = 1
+    stack_align: u32 = 1
+    reversed: bool = false
+    max_args: Option[u32] = None
+    max_results: Option[u32] = None
+    banks: Buf[CcBank] = buf()
+end CallConv
+
+// A convention named `name`, with `pools` and the three lists of rules.
+call_conv[C](name: string, pools: []const CcPool[C], args: []const CcRule, variadic: []const CcRule, results: []const CcRule) -> CallConv[C]
+    var ps: Buf[CcPool[C]] = buf()
+    var a: Buf[CcRule] = buf()
+    var v: Buf[CcRule] = buf()
+    var r: Buf[CcRule] = buf()
+
+    ps.extend(pools)
+    a.extend(args)
+    v.extend(variadic)
+    r.extend(results)
+    CallConv(name, ps, a, v, r)
+
+// A value a call passes or returns: its type and its attribute. Its type may be wider than a register:
+// it then travels as limbs, low limb first (D894's `Placed` lists, D1009).
+struct CcValue derives Eq
+    ty: TypeId
+    attr: PAttr
+
+// How one parameter travels.
+enum Pass derives Eq
+    // A value in a register.
+    PsReg(r: PReg)
+    // A value of `bytes` bytes at `off` in the stack-argument area, its low limb at the lowest address.
+    PsStack(off: u32, bytes: u32)
+    // A value of several limbs, a register each, low limb first.
+    PsLimbs(regs: Buf[PReg])
+    // A `byval` struct of `size` bytes in the registers `regs`, a limb each.
+    PsSplit(regs: Buf[PReg], size: u64)
+    // A `byval` struct of `size` bytes copied into the stack-argument area at `off`.
+    PsStackCopy(off: u32, size: u64)
+    // A `byval` struct passed by the address of the caller's copy, in a register or on the stack.
+    PsRefReg(r: PReg)
+    PsRefStack(off: u32)
+    // A `byval` homogeneous floating aggregate: its members, `bytes` bytes each, in the registers `regs`.
+    PsHfa(regs: Buf[PReg], bytes: u32)
+    // The `sret` destination of a struct of `size` bytes, which comes back in the result registers, a
+    // limb each.
+    PsSretRegs(size: u64)
+    // The `sret` destination of a homogeneous floating aggregate of `n` members, `bytes` bytes each, which
+    // comes back in the result registers, a member each.
+    PsSretHfa(n: u32, bytes: u32)
+    // The `sret` destination, an address passed in register `r`, or on the stack at `off`.
+    PsSretPtr(r: PReg)
+    PsSretStack(off: u32)
+
+// Where the results travel that no result register carries.
+enum RetMem derives Eq
+    // Every result is in a result register.
+    RmNone
+    // Through memory whose address the caller passes as `at` (`PsSretPtr` or `PsSretStack`): a result
+    // wider than the result registers.
+    RmHidden(at: Pass)
+    // Over argument `arg`'s location: its registers, which are the result registers, or its stack slot,
+    // the results one after another from its offset.
+    RmInPlace(arg: u32)
+
+// Where a signature's values travel (D124).
+struct Boundary
+    // A `Pass` per parameter, then one per variadic argument.
+    params: Buf[Pass]
+    // The registers the results come back in, a limb each; for an `sret` in registers, the struct's.
+    results: Buf[PReg]
+    // The bytes of stack arguments, rounded up to the convention's `stack_align`.
+    stack: u32
+    // Where the first variadic argument is in the stack-argument area, and where `va.start` points a list.
+    va_at: u32
+    // Where results travel otherwise.
+    ret: RetMem = RmNone
+    // The register the callee answers the address of an `sret` or hidden result in, or `NOREG`.
+    back: PReg = NOREG
+
+// Registers by number, a space between: "0 1 2".
+regs_text(rs: Buf[PReg]) -> string
+    var parts: Buf[string] = buf()
+
+    for r in rs
+        parts.push(s"${r}")
+
+    parts.join(" ")
+
+// How `p` travels, as tests and messages write it.
+pass_text(p: Pass) -> string = p match
+    PsReg(r) -> s"reg ${r}"
+    PsStack(off, bytes) -> s"stack ${off}:${bytes}"
+    PsLimbs(rs) -> s"limbs ${regs_text(rs)}"
+    PsSplit(rs, size) -> s"split ${regs_text(rs)}:${size}"
+    PsStackCopy(off, size) -> s"copy ${off}:${size}"
+    PsRefReg(r) -> s"ref reg ${r}"
+    PsRefStack(off) -> s"ref stack ${off}"
+    PsHfa(rs, bytes) -> s"hfa ${regs_text(rs)}:${bytes}"
+    PsSretRegs(size) -> s"sret regs ${size}"
+    PsSretHfa(n, bytes) -> s"sret hfa ${n}x${bytes}"
+    PsSretPtr(r) -> s"sret ptr ${r}"
+    PsSretStack(off) -> s"sret stack ${off}"
+
+// A boundary, or its refusal, written out: "(reg 0, stack 0:4) -> (0) stack 16 va 0 ret none back 255".
+cc_text(r: Result[Boundary, string]) -> string = r match
+    Err(e) -> "refused: " + e
+    Ok(b) ->
+        var ps: Buf[string] = buf()
+
+        for p in b.params
+            ps.push(pass_text(p))
+
+        val mem = b.ret match
+            RmNone -> "none"
+            RmHidden(at) -> s"hidden ${pass_text(at)}"
+            RmInPlace(k) -> s"over ${k}"
+
+        s"(${ps.join(", ")}) -> (${regs_text(b.results)}) stack ${b.stack} va ${b.va_at} ret ${mem} back ${b.back}"

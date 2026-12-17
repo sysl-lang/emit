@@ -1,0 +1,661 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf}
+import sysl.slices.{align_up, reverse}
+import sh.sysl.emit.ir.{Module, SigId, TypeId, LayoutId, PAttr, PaNone, PaSextFrom, PaZextFrom, PaByval, PaSret, TInt, TPtr, TFloat, TVec,
+    float_bits, LElem, LeType, LeLayout, ShStruct, ShArray, type_text}
+
+// The one classifier of every target's calling conventions (`docs/backends.md § Calling conventions`,
+// D157, D1270–D1279): it reads a convention's rules (`cc.sysl`) and answers where each argument and result
+// of a call travels, a `Boundary`, which a call, an entry and a return are all lowered from.
+//
+// The results are placed first, as they decide whether a hidden address is the first argument; then the
+// named arguments in order, then the variadic ones; then the stack-argument area is laid out, the named
+// arguments first (last first where the convention says), then the variadic area from `va_align`. A
+// refusal names the first argument that nothing places, else the first result.
+
+// The convention of `t` named `name`.
+find_convention[F, C](t: TargetDesc[F, C], name: string) -> Option[CallConv[C]]
+    for c in t.conventions
+        if c.name == name then return Some(c)
+
+    None
+
+// The boundary of signature `s` of `m` under `t`'s convention `name`, at a call passing `extra` variadic
+// arguments after what `s` names (none at an entry or a call of a fixed signature). The arguments `s` lists
+// after its `...` (D420) are variadic too, and come first among them.
+classify_sig[F, C: Eq](t: TargetDesc[F, C], name: string, m: &Module, s: SigId, extra: []const TypeId) -> Result[Boundary, string]
+    val sig = m.sig_at(s)
+    var vs: Buf[CcValue] = buf()
+
+    for k in 0..<sig.params.len()
+        vs.push(CcValue(sig.params[k], sig.attr(k)))
+
+    for e in extra
+        vs.push(CcValue(e, PaNone))
+
+    classify_values(t, name, m, vs.view(), sig.named(), sig.results.view())
+
+// The boundary of a call under `t`'s convention `name` passing `params`, the first `named` of them named
+// and the rest variadic, and returning `results`. A value may be wider than a register: it then travels as
+// limbs (a `PsLimbs` list, or one stack slot holding them, low limb first).
+classify_values[F, C: Eq](t: TargetDesc[F, C], name: string, m: &Module, params: []const CcValue, named: usize,
+        results: []const TypeId) -> Result[Boundary, string]
+    val cc = find_convention(t, name) match
+        Some(c) -> c
+        None -> return Err(s"convention `${name}` is not described")
+
+    cc.max_args match
+        Some(n) -> if params.len > usize(n) then return Err(s"passes ${params.len} arguments, and convention `${name}` takes at most ${n}")
+        None -> ()
+
+    var c = classifier(t, cc, m)
+
+    c.run(params, named, results)
+
+// Whether a struct of layout `l` passed after a `...` under `t`'s convention `name` lies in the variadic
+// area itself, where `va.arg` reads it, and the alignment of its slot there; or, `false`, it is behind an
+// address there. A refusal where nothing places it.
+variadic_struct[F, C: Eq](t: TargetDesc[F, C], name: string, m: &Module, l: LayoutId) -> Result[(bool, u32), string]
+    val b = classify_values(t, name, m, [CcValue(m.ptr(), PaByval(l))], 0, [])?
+
+    b.params[0] match
+        PsStackCopy(_, _) ->
+            var c = classifier(t, find_convention(t, name).unwrap(), m)
+
+            Ok((true, c.slot_align(c.cc.variadic, c.struct_val(l), 0)))
+        _ -> Ok((false, 0))
+
+// Why a struct of layout `l` cannot cross a boundary of `t`'s convention `name`, after `does` (`passes`,
+// `returns`, `reads`): it holds a type no rule of the convention's arguments places; or "".
+unplaced_struct[F, C: Eq](t: TargetDesc[F, C], name: string, m: &Module, l: LayoutId, does: string) -> string =
+    find_convention(t, name) match
+        Some(cc) -> unplaced_why(cc.args, m, l, does)
+        None -> s"${does} `%${m.layout_at(l).name}` by value, and convention `${name}` is not described"
+
+private[backend] classifier[F, C: Eq](t: TargetDesc[F, C], cc: CallConv[C], m: &Module) -> Classifier[F, C] =
+    Classifier(t, cc, m, zeros(cc.pools.len()), zeros(cc.pools.len()), buf(), buf(), None, buf(), "")
+
+private zeros(n: usize) -> Buf[u32]
+    var out: Buf[u32] = buf()
+
+    for _ in 0..<n
+        out.push(0)
+
+    out
+
+// The smallest power of two of at least `n`, which is at least 1.
+private pow2(n: u64) -> u64
+    var p: u64 = 1
+
+    while p < n
+        p = p * 2
+
+    p
+
+private clamp(x: u32, lo: u32, hi: u32) -> u32 = if x < lo then lo else if x > hi then hi else x
+
+// Whether a rule of `rules` places values of kind `k` (and, for a float, of width `bits`), whatever their
+// size and place.
+private places(rules: Buf[CcRule], k: CcKind, bits: u32) -> bool
+    for r in rules
+        if r.when.kind == k && (k != CkFloat || r.when.formats.is_empty() || r.when.formats.contains(bits)) then return true
+
+    false
+
+// What `rules` place, as a refusal lists it: "integers, pointers, `f32` and `f64`"; "" for nothing.
+private placed_text(rules: Buf[CcRule]) -> string
+    var items: Buf[string] = buf()
+    var fs: Buf[u32] = buf()
+    var floats = false
+
+    if places(rules, CkInt, 0)
+        items.push("integers")
+        items.push("pointers")
+
+    for r in rules
+        if r.when.kind == CkFloat
+            if r.when.formats.is_empty() then floats = true
+
+            for f in r.when.formats
+                if !fs.contains(f) then fs.push(f)
+
+    fs.sort_stable()
+
+    if floats then items.push("floats")
+    else
+        for f in fs
+            items.push(s"`f${f}`")
+
+    if places(rules, CkVec, 0) then items.push("vectors")
+
+    if items.len() <= 1 then return if items.is_empty() then "" else items[0]
+
+    var head: Buf[string] = buf()
+
+    for i in 0..<items.len() - 1
+        head.push(items[i])
+
+    s"${head.join(", ")} and ${items[items.len() - 1]}"
+end placed_text
+
+// The scalar elements of a layout, nested structs and arrays opened (AAPCS64 § 5.9.5): the one float width
+// every element so far has, the distinct offsets they start at (a union-shaped layout's overlapping fields
+// count once), whether anything else was met, and the first type `rules` place nothing of. An array is
+// visited `cap` elements deep at most: one more than an aggregate may have members tells it is too long.
+private struct Flat
+    rules: Buf[CcRule]
+    cap: u64
+    base: u32
+    offs: Buf[u64]
+    mixed: bool
+    unplaced: Option[TypeId]
+
+    elem(*self, m: &Module, e: LElem, at: u64) -> unit
+        val t = e match
+            LeType(t) -> t
+            LeLayout(l) -> return self.layout(m, l, at)
+
+        m.type_at(t) match
+            TFloat(f) ->
+                val bits = float_bits(f)
+
+                if !places(self.rules, CkFloat, bits)
+                    if self.unplaced.is_none() then self.unplaced = Some(t)
+                else
+                    if self.base == 0 then self.base = bits else if self.base != bits then self.mixed = true
+
+                    if !self.offs.contains(at) then self.offs.push(at)
+            TVec(_, _) ->
+                if !places(self.rules, CkVec, 0) && self.unplaced.is_none() then self.unplaced = Some(t)
+
+                self.mixed = true
+            _ ->
+                if !places(self.rules, CkInt, 0) && self.unplaced.is_none() then self.unplaced = Some(t)
+
+                self.mixed = true
+    end elem
+
+    layout(*self, m: &Module, l: LayoutId, at: u64) -> unit
+        m.layout_at(l).shape match
+            ShStruct(fs) ->
+                for f in fs
+                    self.elem(m, f.elem, at + f.offset)
+            ShArray(n, e) ->
+                val step = m.elem_size(e)
+
+                for k in 0..<(if n < self.cap then n else self.cap)
+                    self.elem(m, e, at + k * step)
+end Flat
+
+private flat(rules: Buf[CcRule], m: &Module, l: LayoutId, cap: u64) -> Flat
+    var f = Flat(rules, cap, 0, buf(), false, None)
+
+    f.layout(m, l, 0)
+    f
+
+// Why a struct of layout `l` cannot cross, after `does`: it holds a type `rules` place nothing of; or "".
+private[backend] unplaced_why(rules: Buf[CcRule], m: &Module, l: LayoutId, does: string) -> string =
+    flat(rules, m, l, 5).unplaced match
+        Some(t) -> s"${does} `%${m.layout_at(l).name}` by value, and a struct holding `${type_text(m, t)}` is not placed"
+        None -> ""
+
+// Whether layout `l` is a homogeneous floating aggregate of at most `max` members under `rules`: its
+// members' count and the bytes of each. Every scalar element is the one float type, and the members tile
+// the layout with no padding; an empty struct among them is no element (checked against clang:
+// `struct { struct {} e; float a, b; }` travels in `s0`, `s1`).
+private hfa_of(rules: Buf[CcRule], m: &Module, l: LayoutId, max: u32) -> Option[(u32, u32)]
+    val f = flat(rules, m, l, u64(max) + 1)
+
+    if f.mixed || f.unplaced.is_some() || f.base == 0 then return None
+
+    val bytes = f.base / 8
+    val n = f.offs.len()
+
+    if n > usize(max) || u64(n) * u64(bytes) != m.layout_at(l).size then return None
+
+    Some((u32(n), bytes))
+
+// A value as the rules see it: its kind, its C bytes, its own alignment, a float's width, a struct's
+// layout, and its text for a refusal.
+private[backend] struct Val
+    kind: CcKind
+    bytes: u64
+    align: u32
+    format: u32
+    layout: Option[LayoutId]
+    text: string
+
+// A stack argument before the area is laid out: its value's bytes, the bytes its slot takes and the
+// multiple they round to, its alignment, whether it is variadic, and the offset it is given.
+private[backend] struct Item
+    bytes: u64
+    slot: u64
+    round: u32
+    align: u32
+    variadic: bool
+    off: u32
+
+// Where a rule put an argument: registers (a limb or a member each), or stack item `item`; `by_ref`
+// where it is the address of a copy.
+private[backend] struct Got
+    regs: Buf[PReg]
+    members: bool
+    item: i32
+    by_ref: bool
+
+// Where a rule put a result: registers, through a hidden address, or over an argument.
+private[backend] enum RGot
+    RgRegs(regs: Buf[PReg], members: bool)
+    RgHidden(reg: PReg, back: PReg)
+    RgInPlace(arg: u32)
+
+private[backend] struct Classifier[F, C: Eq]
+    t: TargetDesc[F, C]
+    cc: CallConv[C]
+    m: &Module
+    // Registers taken of each pool, by arguments and by results.
+    used: Buf[u32]
+    rused: Buf[u32]
+    items: Buf[Item]
+    results: Buf[PReg]
+    hidden: Option[RGot]
+    // Each result written over an argument, and its bytes.
+    inplace: Buf[(u32, u64)]
+    // The first result nothing places, as a refusal.
+    res_err: string
+
+    // -- values --------------------------------------------------------------------------------------------
+
+    scalar_val(self, t: TypeId, a: PAttr) -> Val
+        val ty = self.m.type_at(t)
+        val kind = ty match
+            TInt(_) -> CkInt
+            TPtr(_) -> CkInt
+            TFloat(_) -> CkFloat
+            TVec(_, _) -> CkVec
+        val format = ty match
+            TFloat(f) -> float_bits(f)
+            _ -> 0
+        val bits: u64 = a match
+            PaSextFrom(n) -> u64(n)
+            PaZextFrom(n) -> u64(n)
+            _ -> if format != 0 then u64(format) else self.m.store_size(t) * 8
+        val bytes = pow2((bits + 7) / 8)
+
+        Val(kind, bytes, u32(bytes), format, None, s"`${type_text(self.m, t)}`")
+
+    struct_val(self, l: LayoutId) -> Val
+        val lay = self.m.layout_at(l)
+
+        Val(CkStruct, lay.size, lay.align, 0, Some(l), s"`%${lay.name}` by value")
+
+    ptr_val(self) -> Val = self.scalar_val(self.m.ptr(), PaNone)
+
+    // -- rules ---------------------------------------------------------------------------------------------
+
+    // Whether `w` holds of `v` at place `pos`; for a struct asked to be an aggregate, its members and their
+    // bytes (`(0, 0)` where it need not be one).
+    holds(self, rules: Buf[CcRule], w: CcWhen, v: Val, pos: u32) -> Option[(u32, u32)]
+        if w.kind != v.kind || v.bytes < w.min_bytes || v.bytes > w.max_bytes || pos < w.first || pos > w.last then return None
+
+        if v.kind == CkFloat && !w.formats.is_empty() && !w.formats.contains(v.format) then return None
+
+        if w.hfa == 0 then return Some((0, 0))
+
+        v.layout match
+            Some(l) -> hfa_of(rules, self.m, l, w.hfa)
+            None -> None
+
+    pool_ix(self, name: string) -> i32
+        for i in 0..<self.cc.pools.len()
+            if self.cc.pools[i].name == name then return i32(i)
+
+        -1
+
+    // The width of a limb in pool `p`: its class's bits.
+    limb_bits(self, p: usize) -> u64
+        for c in self.t.classes
+            if c.class == self.cc.pools[p].class then return u64(c.bits)
+
+        0
+
+    // The next `n` registers of pool `p`, counted among the results' (`res`) or the arguments', all or
+    // none; the pool is closed where too few are left and `close` says.
+    take(*self, res: bool, p: usize, n: u64, close: bool) -> Option[Buf[PReg]]
+        val rs = self.cc.pools[p].regs
+        val used = if res then self.rused[p] else self.used[p]
+
+        if n > u64(rs.len()) - u64(used)
+            if close
+                if res then self.rused[p] = u32(rs.len()) else self.used[p] = u32(rs.len())
+
+            return None
+
+        var out: Buf[PReg] = buf()
+
+        for k in 0..<n
+            out.push(rs[usize(u64(used) + k)])
+
+        if res then self.rused[p] = used + u32(n) else self.used[p] = used + u32(n)
+
+        Some(out)
+    end take
+
+    // The registers action `CaRegs(pool, count, close)` takes for `v`, whose members are `hfa` where it
+    // is an aggregate; or none.
+    regs_for(*self, res: bool, pool: string, count: CcCount, close: bool, v: Val, hfa: (u32, u32)) -> Option[Buf[PReg]]
+        val p = self.pool_ix(pool)
+
+        if p < 0 then return None
+
+        if count == CnMembers
+            if hfa.0 == 0 then return None
+
+            return self.take(res, usize(p), u64(hfa.0), close)
+
+        val bits = self.limb_bits(usize(p))
+
+        if bits == 0 then return None
+
+        self.take(res, usize(p), (v.bytes * 8 + bits - 1) / bits, close)
+
+    // The alignment `rules`' stack rule gives `v` at `pos`: its own, held to the rule's bounds.
+    slot_align(self, rules: Buf[CcRule], v: Val, pos: u32) -> u32
+        for r in rules
+            if self.holds(rules, r.when, v, pos).is_some()
+                r.action match
+                    CaStack(_, lo, hi) -> return clamp(v.align, lo, hi)
+                    _ -> ()
+
+        1
+
+    // Where `rules` put argument `v` at `pos`, or none.
+    place(*self, rules: Buf[CcRule], v: Val, pos: u32, variadic: bool) -> Option[Got]
+        for r in rules
+            val h = self.holds(rules, r.when, v, pos)
+
+            if h.is_none() then continue
+
+            r.action match
+                CaRegs(pool, count, close) ->
+                    val rs = self.regs_for(false, pool, count, close, v, h.unwrap())
+
+                    if rs.is_some() then return Some(Got(rs.unwrap(), count == CnMembers, -1, false))
+                CaStack(round, lo, hi) ->
+                    self.items.push(Item(v.bytes, align_up(v.bytes, u64(round)), round, clamp(v.align, lo, hi), variadic, 0))
+                    return Some(Got(buf(), false, i32(self.items.len()) - 1, false))
+                CaIndirect ->
+                    if v.kind == CkStruct
+                        val g = self.place(rules, self.ptr_val(), pos, variadic)
+
+                        if g.is_none() then return None
+
+                        return Some(Got(g.unwrap().regs, false, g.unwrap().item, true))
+                _ -> ()
+
+        None
+    end place
+
+    // Where the result rules put result `v`, or none.
+    place_result(*self, v: Val) -> Option[RGot]
+        val rules = self.cc.results
+
+        for r in rules
+            val h = self.holds(rules, r.when, v, 0)
+
+            if h.is_none() then continue
+
+            r.action match
+                CaRegs(pool, count, close) ->
+                    val rs = self.regs_for(true, pool, count, close, v, h.unwrap())
+
+                    if rs.is_some() then return Some(RgRegs(rs.unwrap(), count == CnMembers))
+                CaHidden(reg, back) -> return Some(RgHidden(reg, back))
+                CaInPlace(k) -> return Some(RgInPlace(k))
+                _ -> ()
+
+        None
+    end place_result
+
+    // Why nothing places `v`, after `does`: no rule places its kind, or none places it.
+    why_not(self, rules: Buf[CcRule], v: Val, does: string) -> string
+        if places(rules, v.kind, v.format) then return s"${does} ${v.text}, which convention `${self.cc.name}` places nowhere"
+
+        val what = placed_text(rules)
+
+        if what == "" then return s"${does} ${v.text}, and convention `${self.cc.name}` places nothing"
+
+        s"${does} ${v.text}, and only ${what} are placed"
+
+    // -- the signature ---------------------------------------------------------------------------------------
+
+    // The `Pass` of argument `g`, of value `v`, once the stack is laid out.
+    pass_of(self, g: Got, v: Val) -> Result[Pass, string]
+        if g.by_ref
+            if g.item >= 0 then return Ok(PsRefStack(self.items[usize(g.item)].off))
+
+            if g.regs.len() == 1 then return Ok(PsRefReg(g.regs[0]))
+
+            return Err(s"passes ${v.text} by an address in ${g.regs.len()} registers, and one holds an address")
+
+        if g.item >= 0
+            val it = self.items[usize(g.item)]
+
+            return Ok(if v.kind == CkStruct then PsStackCopy(it.off, v.bytes) else PsStack(it.off, u32(v.bytes)))
+
+        if v.kind == CkStruct
+            return Ok(if g.members then PsHfa(g.regs, u32(v.bytes / u64(g.regs.len()))) else PsSplit(g.regs, v.bytes))
+
+        Ok(if g.regs.len() == 1 then PsReg(g.regs[0]) else PsLimbs(g.regs))
+    end pass_of
+
+    // Where an address the caller passes as an argument travels, as an `sret` destination: in a register
+    // or on the stack.
+    ptr_pass(self, g: Got, v: Val) -> Result[Pass, string]
+        if g.item >= 0 then return Ok(PsSretStack(self.items[usize(g.item)].off))
+
+        if g.regs.len() == 1 then return Ok(PsSretPtr(g.regs[0]))
+
+        Err(s"returns ${v.text} through an address in ${g.regs.len()} registers, and one holds an address")
+
+    // The `sret` destination `r` of struct `v`: its pass, its registers among the results.
+    sret_pass(*self, r: RGot, v: Val, ptr: Option[Got]) -> Result[Pass, string]
+        r match
+            RgRegs(rs, members) ->
+                self.results.extend(rs.view())
+
+                if members then return Ok(PsSretHfa(u32(rs.len()), u32(v.bytes / u64(rs.len()))))
+
+                Ok(PsSretRegs(v.bytes))
+            RgHidden(reg, _) -> if reg != NOREG then Ok(PsSretPtr(reg)) else self.ptr_pass(ptr.unwrap(), v)
+            RgInPlace(_) -> Err(s"returns ${v.text} over an argument, and a struct is returned in registers or through memory")
+
+    run(*self, params: []const CcValue, named: usize, results: []const TypeId) -> Result[Boundary, string]
+        val args = self.cc.args
+        var gots: Buf[Option[Got]] = buf()
+        var vals: Buf[Val] = buf()
+        var sret: Option[RGot] = None
+        var sret_ptr: Option[Got] = None
+
+        if params.len > 0 && named > 0
+            params[0].attr match
+                PaSret(l) ->
+                    val why = unplaced_why(self.cc.results, self.m, l, "returns")
+
+                    if why != "" then return Err(why)
+
+                    sret = self.place_result(self.struct_val(l))
+
+                    if sret.is_none() then return Err(self.why_not(self.cc.results, self.struct_val(l), "returns"))
+                _ -> ()
+
+        self.place_results(results)
+
+        // An address the results travel through, passed as the first argument.
+        var hidden_ptr: Option[Got] = None
+
+        if self.hidden_as_arg(self.hidden) then hidden_ptr = self.place(args, self.ptr_val(), 0, false)
+
+        for k in 0..<params.len
+            val p = params[k]
+            val variadic = k >= named
+            val rules = if variadic then self.cc.variadic else args
+
+            if variadic && rules.is_empty() then return Err(s"passes variadic arguments, and convention `${self.cc.name}` takes none")
+
+            val v = p.attr match
+                PaByval(l) ->
+                    val why = unplaced_why(args, self.m, l, "passes")
+
+                    if why != "" then return Err(why)
+
+                    self.struct_val(l)
+                _ -> self.scalar_val(p.ty, p.attr)
+
+            vals.push(v)
+
+            if k == 0 && sret.is_some()
+                if self.hidden_as_arg(sret) then sret_ptr = self.place(args, self.ptr_val(), 0, false)
+
+                gots.push(None)
+            else
+                val g = self.place(rules, v, u32(k), variadic)
+
+                if g.is_none() then return Err(self.why_not(rules, v, "passes"))
+
+                gots.push(g)
+
+        val inplace_err = self.widen_in_place(gots)
+        val (va_at, end_at) = self.lay_out()
+        var ps: Buf[Pass] = buf()
+
+        for k in 0..<params.len
+            if k == 0 && sret.is_some()
+                params[0].attr match
+                    PaSret(l) -> ps.push(self.sret_pass(sret.unwrap(), self.struct_val(l), sret_ptr)?)
+                    _ -> ()
+            else ps.push(self.pass_of(gots[k].unwrap(), vals[k])?)
+
+        if self.res_err != "" then return Err(self.res_err)
+
+        if inplace_err != "" then return Err(inplace_err)
+
+        var mem = RmNone
+        var back = NOREG
+
+        sret match
+            Some(RgHidden(_, b)) -> back = b
+            _ -> ()
+
+        self.hidden match
+            Some(RgHidden(reg, b)) ->
+                back = b
+                mem = RmHidden(if reg != NOREG then PsSretPtr(reg) else self.ptr_pass(hidden_ptr.unwrap(), self.ptr_val())?)
+            _ -> ()
+
+        if !self.inplace.is_empty() then mem = RmInPlace(self.inplace[0].0)
+
+        Ok(Boundary(ps, self.results, align_up(end_at, self.cc.stack_align), va_at, mem, back))
+    end run
+
+    // Whether `r` is a hidden address the caller passes as an argument.
+    hidden_as_arg(self, r: Option[RGot]) -> bool = r match
+        Some(RgHidden(reg, _)) -> reg == NOREG
+        _ -> false
+
+    // The results: each in the result registers, through a hidden address, or over an argument; the first
+    // that nothing places is kept as the refusal, which comes after the arguments'.
+    place_results(*self, results: []const TypeId)
+        self.cc.max_results match
+            Some(n) ->
+                if results.len > usize(n)
+                    self.res_err = s"returns ${results.len} values, and convention `${self.cc.name}` returns at most ${n}"
+                    return
+            None -> ()
+
+        for t in results
+            val v = self.scalar_val(t, PaNone)
+
+            self.place_result(v) match
+                Some(RgRegs(rs, _)) -> self.results.extend(rs.view())
+                Some(RgHidden(reg, b)) ->
+                    if results.len > 1
+                        self.res_err = s"returns ${v.text} through memory beside ${results.len - 1} other results, and an address carries one"
+                        return
+
+                    self.hidden = Some(RgHidden(reg, b))
+                Some(RgInPlace(k)) -> self.inplace.push((k, v.bytes))
+                None ->
+                    self.res_err = self.why_not(self.cc.results, v, "returns")
+                    return
+    end place_results
+
+    // Makes the argument the results are written over hold them: its stack slot as wide as the results,
+    // or its registers, which then carry them, as many as their bytes need. A refusal, or "".
+    widen_in_place(*self, gots: Buf[Option[Got]]) -> string
+        if self.inplace.is_empty() then return ""
+
+        val k = self.inplace[0].0
+        var total: u64 = 0
+
+        for (_, b) in self.inplace
+            total += b
+
+        if usize(k) >= gots.len() || gots[usize(k)].is_none() then return s"returns a value over argument ${k}, and the call passes ${gots.len()} arguments"
+
+        val g = gots[usize(k)].unwrap()
+
+        if g.item >= 0
+            val it = self.items[usize(g.item)]
+            val slot = align_up(total, u64(it.round))
+
+            if slot > it.slot then self.items[usize(g.item)] = Item(it.bytes, slot, it.round, it.align, it.variadic, 0)
+
+            return ""
+
+        if total > u64(g.regs.len()) * self.reg_bytes(g.regs[0])
+            return s"returns ${total} bytes over argument ${k}, and its ${g.regs.len()} registers hold fewer"
+
+        self.results.extend(g.regs.view())
+        ""
+    end widen_in_place
+
+    // The bytes register `r` holds: the class's of the first pool listing it.
+    reg_bytes(self, r: PReg) -> u64
+        for p in 0..<self.cc.pools.len()
+            if self.cc.pools[p].regs.contains(r) then return self.limb_bits(p) / 8
+
+        0
+
+    // Gives each stack item its offset: the named ones in order (last first where the convention says),
+    // then the variadic ones from `va_align`. Answers where the variadic area starts and where it ends.
+    lay_out(*self) -> (u32, u32)
+        var at: u64 = 0
+        var order: Buf[usize] = buf()
+
+        for i in 0..<self.items.len()
+            if !self.items[i].variadic then order.push(i)
+
+        if self.cc.reversed then reverse(order.view_mut())
+
+        for i in order
+            at = self.put(i, at)
+
+        val va_at = align_up(at, u64(self.cc.va_align))
+
+        at = va_at
+
+        for i in 0..<self.items.len()
+            if self.items[i].variadic then at = self.put(i, at)
+
+        (u32(va_at), u32(at))
+    end lay_out
+
+    put(*self, i: usize, at: u64) -> u64
+        val it = self.items[i]
+        val off = align_up(at, u64(it.align))
+
+        self.items[i] = Item(it.bytes, it.slot, it.round, it.align, it.variadic, u32(off))
+        off + it.slot
+end Classifier
