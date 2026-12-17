@@ -12700,3 +12700,43 @@ test* — hides every other program with it. *Skip by a feature* — features de
 target's unfinished work.
 **Why:** LLVM's XFAIL with the two checks it lacks: a stale entry and an entry that names nothing
 are both caught.
+
+## D1610. A commutative operation's operands are in a canonical order of their terms, not by age
+*2026-12-17 · `optimizer.md` § The nodes · `opt/…/canon.sysl`, `graph.sysl` (`key_of`) · supersedes the "by age" half of D346*
+
+**Question:** D346 orders a commutative operation's first two operands "a constant after a value,
+otherwise by age", age being the order the session made the graph values in. When the back session
+landed (D1250), A64 output at `-O1`/`-O2` changed by swaps of commutative operands that came from
+which session made a node first: the code depended on the graph's history, not on the program. What
+order is a function of the program alone?
+**Decision:** each graph value gets a **rank** when it is pushed, from its operands' ranks: a class
+(1 for a constant, 0 otherwise), a height (0 for a leaf or a constant, one more than the highest
+operand for a node), and an ord — a leaf's `ValueId`, a constant's contents hashed, a node's 64-bit
+fingerprint mixed (with `hash_u64` and FNV's prime, the fold `derives Hash` uses) from its operation,
+its type's contents and its operands' ranks in key order. A union ranks as the value it refines; a
+recurrence's leaf (`recur.sysl`) ranks by a mix of the loop parameter's rank. `canon_swaps` compares
+class, then height, then ord, and only where all three tie — one term, or a 64-bit collision — the
+graph value number, so one key still serves both orders. Constants stay second, so immediate forms
+still match. `key_of` is the one place it is applied; a node is written in its key's order.
+**Alternatives:** *A bounded-depth structural comparison at each lookup* — recursion per lookup and a
+cut-off that makes deep terms tie; the memoised rank costs O(1) per value and reads the whole term.
+*A fingerprint alone* — orders a leaf against a node and two leaves at random; height first puts what
+is shallower first, and value numbers order leaves as the program defines them. *LLVM's complexity
+rank* (`InstCombine`'s `getComplexity`: constants, then arguments, then instructions) — it breaks ties
+by the order of the use list, which is history again. *Keep the order as written* — `add %b, %a` and
+`add %a, %b` would be two keys.
+**Why:** the order is now the same for the same term in every session and every build order, so the
+output of the pipeline depends only on its input. The ranks are a by-product of making a value; the
+comparison is three fields.
+
+## D1611. A pinned `trap`-mode twin with its operands the other way round is redundant too
+*2026-12-17 · `optimizer.md` § The nodes · `opt/…/graph.sysl` (`pin_key`)*
+
+**Question:** a `trap`-mode operation is pinned and keyed by its operation and operands as written
+(D348), so `add.trap.s %x, %a` after `add.trap.s %a, %x` stays though it can trap only where the
+first did. Should a pin key take the canonical order?
+**Decision:** yes: `pin_key` builds its key through `key_of`, so a commutative pinned operation has
+one key for both orders. A non-commutative one (`sub.trap.s`) keeps its order.
+**Alternatives:** *Leave pin keys as written* — a missed merge that the pure nodes do not have.
+**Why:** a commutative `trap` mode traps on the same pairs in either order (`desc` says it commutes
+in every mode), so the twin is redundant exactly as an identical one is.

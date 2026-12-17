@@ -114,6 +114,24 @@ A node is an IR operation whose operands are value IDs of the session. Creating 
 in a hash table first, so two identical pure computations are one node: that is global value
 numbering, with no pass.
 
+**Decided (Claude, 2026-12-17, D1610):** a commutative operation's key holds its first two operands
+in one **canonical order**, which is a function of the terms they stand for and never of when the
+session made them. Each graph value gets a rank when it is made, from its operands' ranks, so the
+order costs three comparisons and nothing recurses:
+
+1. a constant goes second (D346), where a target's immediate forms want it;
+2. otherwise the shallower operand goes first: a leaf or a constant has height 0, a node one more
+   than its highest operand;
+3. otherwise by an ord: a leaf's value number in the function (where the program defines it), a
+   constant's contents, a node's 64-bit fingerprint mixed from its operation, its type's contents and
+   its operands' ranks in their canonical order. A union ranks as the value it refines.
+
+Two values of one rank stand for one term (or collide in 64 bits), so either order writes the same
+thing; only then does the graph value number decide, which keeps one key for both orders. The written
+operation keeps the key's order, so `add %b, %a` is written `add %a, %b`, and the same term made by
+two sessions, or in two orders by one, is written alike. A pinned `trap`-mode operation's key takes
+the same order, so a commutative twin with its operands the other way round is redundant too.
+
 When a rule rewrites node `A` to `B`, the session makes a **union node** `U = union(A, B)` and
 records `U` as the value for `A`'s key. Later users of that computation refer to `U` and may be
 given either. Nothing is deleted, so no rewrite can destroy another's pattern: that is the whole
@@ -725,7 +743,8 @@ rebuilt (cause 2, first half).
 after `promote` at `-O1`, ending the checked stage `StRewritten`:**
 
 - the session over pure, one-result operations: hash-consing with one key for both orders of a
-  commutative operation (D346), constants folded through the interpreter's `eval_int` at every width
+  commutative operation (D346, its operands in the canonical order of D1610), constants folded
+  through the interpreter's `eval_int` at every width
   (D340), directed unions made by one constructor, and the counted limits;
 - pinned operations (D348): a load, a `trap`-mode operation or a `freeze` that a dominating twin
   makes redundant takes its value; memory has one partition with a version per straight path, and a
