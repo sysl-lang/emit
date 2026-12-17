@@ -12516,8 +12516,7 @@ location:
 These are declared deleted:
 - an operation that selected no instruction holding its place (a `freeze`, a pointer cast, an `assume`,
   a `select` with a poison side);
-- every operation of a block the walk never reached;
-- an operation set aside for a user that never folded it.
+- every operation of a block the walk never reached.
 
 **Alternatives:** *the place of the operation at the head of each block*: the debugger would then stop
 at the wrong line, and the check would refuse it.
