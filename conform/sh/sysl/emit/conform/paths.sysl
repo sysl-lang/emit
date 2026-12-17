@@ -1,0 +1,122 @@
+module sh.sysl.emit.conform
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{temp_dir, remove_dir_all, write_bytes}
+import sysl.process.{capture, Exited, Signalled, TimedOut}
+import sh.sysl.emit.ir.{Module, verify_text}
+import sh.sysl.emit.opt.{OptLevel, Costs, optimise_for, validation_off}
+import sh.sysl.emit.interp.{run_func, default_options, Outcome, EReturned, EExited, ETrapped, EUndefined, EInconclusive, EError}
+import sh.sysl.emit.backend.{CodegenOptions, OfEmit}
+import sh.sysl.emit.a64.{A64Darwin, address_costs}
+import sh.sysl.emit.ld.{Sdk, find_sdk, link_files}
+import sh.sysl.emit.cmit.{darwin_arm64, darwin_headers}
+
+// The paths every machine has, and A64's (D1554, D1555): the IR interpreter, after the optimiser's
+// function passes at the run's level and the machine's costs, exactly as `cmit --emit-ir` leaves the
+// module; and the native program, compiled by A64 to an EMIT object, linked by EMIT's linker with
+// libSystem, and run on this Mac.
+
+// The run of interpreter outcome `o` as the suite reads it: `main`'s result or `exit`'s status taken
+// modulo 256, as a process's status is.
+ran_of(o: Outcome) -> Ran
+    val e = o.end match
+        EReturned(vs) ->
+            if vs.len() == 0 then Exit(0)
+            else if vs[0].poison then Crashed("main returned poison")
+            else Exit(int(vs[0].w[0] & 0xff))
+        EExited(c) -> Exit(int(c) & 0xff)
+        ETrapped(_, _) -> Trapped(o.text())
+        EUndefined(_, _, _) -> Crashed(o.text())
+        EInconclusive(_) -> Exhausted(o.text())
+        EError(_) -> Broken(o.text())
+
+    Ran(e, o.output_text())
+end ran_of
+
+// The IR interpreter, after the function passes at the machine's costs.
+struct InterpPath
+    costs: Costs
+
+impl RunPath for InterpPath
+    name(self) -> string = "interp"
+
+    run(self, m: &Module, level: OptLevel, budget: Budget) -> Ran
+        val after = (pass: string) ->
+            val v = verify_text(m)
+
+            if v == "" then "" else s"the IR verifier refuses the IR after ${pass}:\n${v}"
+
+        val e = optimise_for(m, level, true, self.costs, after, validation_off())
+
+        if e != "" then return Ran(Broken(s"error: the optimiser refuses it: ${e}"), "")
+
+        var o = default_options()
+
+        o.max_steps = budget.steps
+        ran_of(run_func(m, "main", buf(), o))
+    end run
+end RunPath
+
+// The ending of a native process that stopped with `signal`: a trap for SIGILL and SIGTRAP, which a
+// trap instruction raises (A64's `brk` and `udf`), a crash for any other.
+signal_ending(signal: int) -> Ending = if signal == 4 || signal == 5 then Trapped(s"trap (signal ${signal})") else Crashed(s"crash (signal ${signal})")
+
+// A64 on this Mac: the module compiled to an EMIT object at the run's level, the checkers on, linked by
+// EMIT's linker against the SDK at `sdk` (none: the one `xcrun` names), and run.
+struct A64Native
+    sdk: Option[string]
+
+impl RunPath for A64Native
+    name(self) -> string = "a64"
+
+    run(self, m: &Module, level: OptLevel, budget: Budget) -> Ran
+        val bytes = A64Darwin().object(m, CodegenOptions(true, false, level, OfEmit)) match
+            Ok(b) -> b
+            Err(e) -> return Ran(Broken(s"error: the back end refuses it: ${e}"), "")
+        val sdk = find_sdk(self.sdk) match
+            Ok(s) -> s
+            Err(e) -> return Ran(Broken(s"error: no SDK to link with: ${e}"), "")
+        val dir = temp_dir("emit-conform-") match
+            Ok(d) -> d
+            Err(e) -> return Ran(Broken(s"error: no directory for the program: ${e}"), "")
+        val got = native_run(bytes, dir, sdk, budget)
+
+        remove_dir_all(dir).unwrap()
+        got
+    end run
+end RunPath
+
+// Object `bytes` written in `dir`, linked with libSystem from `sdk`, and run within `budget`.
+private native_run(bytes: Buf[u8], dir: string, sdk: Sdk, budget: Budget) -> Ran
+    write_bytes(dir + "/p.o", bytes.view()) match
+        Ok(_) -> ()
+        Err(e) -> return Ran(Broken(s"error: cannot write the object: ${e}"), "")
+
+    link_files([dir + "/p.o"], ["p.o"], dir + "/p", "main", sdk) match
+        Ok(_) -> ()
+        Err(es) -> return Ran(Broken(s"error: the link fails: ${es.join("; ")}"), "")
+
+    capture(dir + "/p", [], timeout = budget.ms) match
+        Ok(out) ->
+            val e = out.status match
+                Exited(c) -> Exit(c)
+                Signalled(n) -> signal_ending(n)
+                TimedOut -> Exhausted(s"timed out after ${budget.ms} ms")
+
+            Ran(e, out.text)
+        Err(e) -> Ran(Broken(s"error: cannot start the program: ${e}"), "")
+end native_run
+
+// A64 on Darwin as the suite runs it: every feature, cmit's Darwin C, and two paths — the interpreter
+// and the native program.
+a64_machine() -> Machine
+    var paths: Buf[&RunPath] = buf()
+
+    paths.push(InterpPath(address_costs()))
+    paths.push(A64Native(None))
+
+    var features: Buf[string] = buf()
+
+    features.extend(FEATURES)
+    Machine("a64", features, 64, darwin_arm64(), darwin_headers(), address_costs(), paths)
+end a64_machine
