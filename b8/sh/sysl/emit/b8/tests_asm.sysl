@@ -1,0 +1,411 @@
+module sh.sysl.emit.b8
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.{hex_string, hex_decode}
+import sh.sysl.emit.ir.{Level, OpDesc, RkNone, Checker, InstId, BlockId, ValueId, Func, new_func, SigId, LkInternal, NOWHERE, parse_module}
+import sh.sysl.emit.backend.{Target, TargetDesc, PReg, AsmCode, assemble_func, module_code, code_align, reloc_table, use_count, op_word}
+import sh.sysl.emit.obj.{bitty8_target, bitty8_format, k48_link_target, emit_reloc_type, assemble, write_small, read_small, CodeRef, RtName,
+    RtSym}
+import sh.sysl.emit.ld.{link_flat, FlatInput, FiObject, flat_rules_for, parse_memmap, FlatOptions, SpStored}
+
+// The function assembler (`backend/asm.sysl`, D1490–D1499) on Bitty8: functions built in final MIR —
+// selected, allocated and framed — assembled to exact bytes and relocations, written as `.b8o` objects,
+// and linked by EMIT's flat linker beside an object `b8as` made, into the very image `b8as` and `b8ld`
+// make of the same function (`tools/b8-asm-oracle`, `tests_asm_data.sysl`).
+
+// A case the oracle wrote: its name, its function in `b8as`'s dialect, and the image `b8ld` made — its
+// first address, its size and its bytes outside runs of zeros.
+struct AsmCase
+    name: string
+    source: string
+    base: u64
+    size: u64
+    spans: string
+
+// Bitty8's forms as a level of a function's code, for the tests' functions alone.
+struct AsmB8L
+end AsmB8L
+
+impl Level for AsmB8L
+    type Op = BOp
+    type Ty = B8Cls
+    type Rule = B8Cls
+    type Env = u32
+
+    desc(op: BOp) -> OpDesc[B8Cls] = OpDesc(0, false, false, false, RkNone, 0, 0, false, use_count(b8_describe(op)), KR8)
+
+    word(op: BOp) -> string = op_word(b8_describe(op), op)
+
+    ty_text(env: u32, t: B8Cls) -> string = "r"
+
+    refers(c: *Checker[AsmB8L], i: InstId) -> string = ""
+
+    check(c: *Checker[AsmB8L], b: BlockId, i: InstId) = ()
+end Level
+
+@thread_local
+var ASM_B8: Option[TargetDesc[BOp, B8Cls]] = None
+
+struct AsmB8T
+end AsmB8T
+
+impl Target for AsmB8T
+    type L = AsmB8L
+
+    description() -> TargetDesc[BOp, B8Cls]
+        if ASM_B8.is_none() then ASM_B8 = Some(b8_target())
+
+        ASM_B8.unwrap()
+end Target
+
+// -- building functions ------------------------------------------------------------------------------
+
+// A function and the register of each of its values.
+struct Mir
+    f: &Func[AsmB8L]
+    regs: Buf[PReg]
+
+// Function `main`, its entry block's parameters in registers `params`.
+private mir(params: []const PReg = []) -> Mir
+    var tys: Buf[B8Cls] = buf()
+
+    for _ in params
+        tys.push(KR8)
+
+    var m = Mir(new_func[AsmB8L]("main", SigId(0), LkInternal, tys.view()), buf())
+
+    for p in params
+        m.regs.push(p)
+
+    m
+
+// Operation `op` at the end of block `b`, reading `args`, writing a result in each register of `outs`,
+// branching to `to`; its first result, or the entry's first parameter where it writes none.
+private put(m: *Mir, b: BlockId, op: BOp, args: []const ValueId = [], outs: []const PReg = [], to: []const BlockId = []) -> ValueId
+    var tys: Buf[B8Cls] = buf()
+    var ss: Buf[(BlockId, []const ValueId)] = buf()
+
+    for _ in outs
+        tys.push(KR8)
+
+    for b2 in to
+        ss.push((b2, []))
+
+    val i = m.f.inst(b, op, args, tys.view(), ss.view(), 0, "", NOWHERE)
+
+    m.regs.resize(m.f.values.len(), 0)
+
+    for k in 0..<outs.len
+        m.regs[m.f.inst_at(i).result(u32(k)).ix()] = outs[k]
+
+    if outs.len == 0 then ValueId(0) else m.f.inst_at(i).result(0)
+
+// `n` NOPs at the end of `b`.
+private nops(m: *Mir, b: BlockId, n: u32)
+    for _ in 0..<n
+        put(m, b, BNop)
+
+private asm(m: Mir) -> Result[AsmCode, string] = assemble_func[AsmB8T](m.f, m.regs, bitty8_target())
+
+private refs_text(c: AsmCode) -> string
+    var out: Buf[string] = buf()
+
+    for r in c.refs
+        val to = r.to match
+            RtName(n) -> n
+            RtSym(_) -> "?"
+
+        out.push(s"${r.at} ${r.rel.name} ${to} ${r.addend}")
+
+    out.join("; ")
+
+private hex(b: []const u8) -> string = hex_string(b)
+
+// -- linking ---------------------------------------------------------------------------------------------
+
+private unhex(s: string) -> Buf[u8]
+    var b: Buf[u8] = buf()
+
+    b.resize(s.bytes.len / 2, 0)
+    hex_decode(s.bytes, b.view_mut()).unwrap()
+    b
+
+// The bytes of `b` outside runs of 16 or more zeros, as the oracle writes them.
+private spans(b: []const u8) -> string
+    var out: Buf[string] = buf()
+    var i: usize = 0
+
+    loop
+        while i < b.len && b[i] == 0
+            i += 1
+
+        if i >= b.len then break
+
+        var j = i
+        var zeros: usize = 0
+
+        while j < b.len && zeros < 16
+            zeros = if b[j] == 0 then zeros + 1 else 0
+            j += 1
+
+        out.push(s"${i}:${hex_string(b[i..<j - zeros])}")
+        i = j
+
+    out.join(",")
+end spans
+
+// The `.b8o` object of `code` as the only function of the module `text` describes, with its data.
+private object_of(code: AsmCode, text: string) -> Buf[u8]
+    val m = parse_module("emit 1\n" + text, 16).unwrap()
+    var fs: Buf[AsmCode] = buf()
+
+    fs.push(code)
+
+    val link = bitty8_target()
+    val o = assemble(m, module_code(fs, code_align(b8_target())), emit_reloc_type(link, link.pointer)).unwrap()
+
+    write_small(bitty8_format(), o).unwrap()
+
+// `code` linked by EMIT's flat linker, beside `b8as`'s object of what it refers to where `aux` says, under
+// the oracle's map: `base size spans`, or the linker's errors.
+private linked(code: AsmCode, text: string, aux: bool = true) -> string
+    val fmt = bitty8_format()
+    var inputs: Buf[FlatInput] = buf()
+
+    inputs.push(FiObject("main.b8o", read_small(fmt, object_of(code, text).view()).unwrap()))
+
+    if aux then inputs.push(FiObject("aux.b8o", read_small(fmt, unhex(B8_ASM_AUX).view()).unwrap()))
+
+    val r = flat_rules_for(fmt.target.name).unwrap()
+    val mm = parse_memmap(B8_ASM_MAP, u64(1) << 16, r.phys_top).unwrap()
+
+    link_flat(inputs, fmt.target, r, mm, FlatOptions(SpStored, "")) match
+        Ok(l) -> s"${l.base} ${l.image.len()} ${spans(l.image.view())}"
+        Err(es) -> es.join("\n")
+
+private val MAIN = "func @main() export {\n    ret\n}\n"
+
+// The image `b8as` and `b8ld` made of case `name`.
+private oracle(name: string) -> string
+    for c in b8_asm_cases()
+        if c.name == name then return s"${c.base} ${c.size} ${c.spans}"
+
+    panic(s"no case '${name}'")
+
+// -- the description's relocations --------------------------------------------------------------------
+
+// The line `reloc_table` writes for a symbol role whose final form's one encoding holds the address at byte 1.
+private role_line(twin: string, op: string, form: string, kind: string, add: string) -> string =
+    s"${twin}: '${op}' of ${form} (encoding 1) by ${kind} at byte 1, addend ${add}"
+
+@test
+b8asm_each_symbol_role_and_relaxation_has_its_relocation()
+    // An absolute address in a word is ABS16, its bytes LO8 and HI8, a branch's distance REL8 from the
+    // byte after its own (D1133), and a relaxed branch's jump ABS16 against the function.
+    var want: Buf[string] = buf()
+
+    want.push(role_line("BCallS", "nn", "BCall", "abs16", "+ 0"))
+    want.push(role_line("BJmpS", "nn", "BJmp", "abs16", "+ 0"))
+    want.push(role_line("BJrS", "t", "BJr", "rel8", "- 1"))
+
+    for o in ["OLd", "OAdd", "OAdc", "OSbc", "OAnd", "OOr", "OXor", "OCmp"]
+        want.push(role_line(s"BAluImmLoS(${o})", "n", s"BAluImm(${o})", "lo8", "+ 0"))
+        want.push(role_line(s"BAluImmHiS(${o})", "n", s"BAluImm(${o})", "hi8", "+ 0"))
+        want.push(role_line(s"BAluAbsS(${o})", "addr", s"BAluAbs(${o})", "abs16", "+ 0"))
+
+    for (twin, form) in [("BSubAbsS", "BSubAbs"), ("BStAbsS", "BStAbs"), ("BPushAbsS", "BPushAbs"), ("BLdWAbsS", "BLdWAbs")]
+        want.push(role_line(twin, "addr", form, "abs16", "+ 0"))
+
+    want.push(role_line("BLdWImmS", "nn", "BLdWImm", "abs16", "+ 0"))
+    want.push(role_line("BStWAbsS", "addr", "BStWAbs", "abs16", "+ 0"))
+    want.push("relaxation of BJr, step 1: 'nn' of BJmp (encoding 1) by abs16 at byte 1, addend + 0")
+
+    for c in ["CZ", "CNz", "CC", "CNc", "CN", "CNn", "CV", "CNv", "CLt", "CGe", "CGt", "CLe"]
+        want.push(s"relaxation of BJcc(${c}), step 2: 'nn' of BJmp (encoding 1) by abs16 at byte 1, addend + 0")
+
+    assert_eq(reloc_table(bitty8_target(), b8_target()).join("\n"), want.join("\n"))
+    // The 48K's kinds write none of them.
+    assert(reloc_table(k48_link_target(), b8_target()).all((l) -> l.ends_with("no relocation of k48-none writes it")))
+    assert_eq(reloc_table(k48_link_target(), b8_target()).len(), want.len())
+
+// -- the cases -------------------------------------------------------------------------------------------
+
+@test
+b8asm_straight_line_code()
+    var m = mir([1])
+    val e = m.f.entry()
+    val a = put(&m, e, BAluImm(OLd, 5), [], [0])
+
+    put(&m, e, BAluR(OAdd, RA), [a, ValueId(0)], [0])
+    put(&m, e, BRet)
+
+    val c = asm(m).unwrap()
+
+    assert_eq(hex(c.bytes.view()), "010520f4")
+    assert_eq(refs_text(c), "")
+    assert_eq(c.passes, 1)
+    assert_eq(linked(c, MAIN), oracle("straight"))
+
+@test
+b8asm_a_loop_branches_back()
+    var m = mir()
+    val e = m.f.entry()
+    val l = m.f.block(m.f.body(), [], "loop")
+    val x = m.f.block(m.f.body(), [], "exit")
+    val a = put(&m, e, BAluImm(OLd, 10), [], [0])
+
+    put(&m, l, BUnary(UDec), [a], [0])
+    put(&m, l, BJcc(CNz), [], [], [l, x])
+    put(&m, x, BRet)
+
+    val c = asm(m).unwrap()
+
+    // JNZ at 3 back to 2: its field is the distance less 2, -3.
+    assert_eq(hex(c.bytes.view()), "010aa1e2fdf4")
+    assert_eq(linked(c, MAIN), oracle("loop"))
+
+// `JZ far` over `n` NOPs to `RET`.
+private forward(n: u32) -> AsmCode
+    var m = mir()
+    val e = m.f.entry()
+    val p = m.f.block(m.f.body(), [], "pad")
+    val far = m.f.block(m.f.body(), [], "far")
+
+    put(&m, e, BJcc(CZ), [], [], [far, p])
+    nops(&m, p, n)
+    put(&m, far, BRet)
+    asm(m).unwrap()
+
+// `LD A, #1`, then `n` NOPs and `JNZ` back to them, then `RET`.
+private backward(n: u32) -> AsmCode
+    var m = mir()
+    val e = m.f.entry()
+    val l = m.f.block(m.f.body(), [], "back")
+    val x = m.f.block(m.f.body(), [], "exit")
+
+    put(&m, e, BAluImm(OLd, 1), [], [0])
+    nops(&m, l, n)
+    put(&m, l, BJcc(CNz), [], [], [l, x])
+    put(&m, x, BRet)
+    asm(m).unwrap()
+
+@test
+b8asm_a_branch_reaches_129_bytes_on()
+    val c = forward(127)
+
+    assert_eq(c.layout[0], "0 BJcc(CZ)")
+    assert_eq(hex(c.bytes[0..<2]), "e17f")
+    assert_eq(c.passes, 1)
+    assert_eq(linked(c, MAIN), oracle("reach-forward"))
+
+@test
+b8asm_a_branch_past_its_reach_forward_is_relaxed()
+    val c = forward(128)
+
+    // JNZ over the 3-byte JMP to main+133: its field, the distance less 2, is 3.
+    assert_eq(c.layout[0], "0 BJcc(CZ) relaxation 1: BJcc(CNz) BJmp")
+    assert_eq(hex(c.bytes[0..<5]), "e203f00000")
+    assert_eq(refs_text(c), "3 abs16 main 133")
+    assert_eq(c.passes, 2)
+    assert_eq(linked(c, MAIN), oracle("relax-forward"))
+
+@test
+b8asm_a_branch_reaches_126_bytes_back()
+    val c = backward(126)
+
+    assert_eq(c.layout[127], "128 BJcc(CNz)")
+    assert_eq(hex(c.bytes[128..<130]), "e280")
+    assert_eq(linked(c, MAIN), oracle("reach-back"))
+
+@test
+b8asm_a_branch_past_its_reach_back_is_relaxed()
+    val c = backward(127)
+
+    assert_eq(c.layout[128], "129 BJcc(CNz) relaxation 1: BJcc(CZ) BJmp")
+    assert_eq(hex(c.bytes[129..<134]), "e103f00000")
+    assert_eq(refs_text(c), "132 abs16 main 2")
+    assert_eq(linked(c, MAIN), oracle("relax-back"))
+
+@test
+b8asm_a_call_to_an_external_function()
+    var m = mir()
+    val e = m.f.entry()
+
+    put(&m, e, BCallS("puts", 0))
+    put(&m, e, BCallS("puts", 1))
+    put(&m, e, BRet)
+
+    val c = asm(m).unwrap()
+
+    assert_eq(hex(c.bytes.view()), "f10000f10000f4")
+    assert_eq(refs_text(c), "1 abs16 puts 0; 4 abs16 puts 1")
+    assert_eq(linked(c, MAIN), oracle("call"))
+
+@test
+b8asm_references_to_globals()
+    var m = mir([1])
+    val e = m.f.entry()
+    val b = ValueId(0)
+    val a = put(&m, e, BAluAbsS(OLd, "counter", 0), [], [0])
+
+    put(&m, e, BStAbsS("counter", 1), [a])
+    put(&m, e, BSubAbsS("counter", 1), [a], [0])
+    put(&m, e, BAluAbsS(OCmp, "table", -1), [b])
+
+    put(&m, e, BLdWImmS("table", 0), [], [2])
+
+    val x = put(&m, e, BLdWImmS("table", 2), [], [3])
+    val a2 = put(&m, e, BAluImmLoS(OLd, "table", 3), [], [0])
+
+    put(&m, e, BAluImmHiS(OLd, "table", 3), [], [1])
+    put(&m, e, BAluImmLoS(OAdd, "counter", 0), [a2], [0])
+    put(&m, e, BPushAbsS("table", 0))
+    put(&m, e, BLdWAbsS("table", 2), [], [4])
+    put(&m, e, BStWAbsS("table", 0), [x])
+    put(&m, e, BAluImmLoS(OLd, "msg", 0), [], [1])
+    put(&m, e, BJmpS("tail", 0))
+    put(&m, e, BJrS("tail", 0))
+
+    val c = asm(m).unwrap()
+
+    // Every address a relocation writes is zeros: ABS16 a word, LO8 and HI8 a byte, REL8 the branch's byte.
+    assert_eq(hex(c.bytes.view()), "020000" + "120000" + "420000" + "9a0000" + "cc0000" + "cd0000" + "0100" + "0900" + "2100" + "100000" + "c80000" +
+        "d40000" + "0900" + "f00000" + "e000")
+    assert_eq(refs_text(c), "1 abs16 counter 0; 4 abs16 counter 1; 7 abs16 counter 1; 10 abs16 table -1; 13 abs16 table 0; 16 abs16 table 2; " +
+        "19 lo8 table 3; 21 hi8 table 3; 23 lo8 counter 0; 25 abs16 table 0; 28 abs16 table 2; 31 abs16 table 0; 34 lo8 msg 0; " +
+        "36 abs16 tail 0; 39 rel8 tail -1")
+
+    val msg = "layout %s = array 3 x i8 size 3 align 1\nglobal @msg : %s = { 0: \"hi\\00\" }, align 1, constant, export\n"
+
+    assert_eq(linked(c, msg + MAIN), oracle("globals"))
+
+// -- refusals --------------------------------------------------------------------------------------------
+
+@test
+b8asm_an_undefined_symbol_is_refused_by_the_linker()
+    var m = mir()
+
+    put(&m, m.f.entry(), BCallS("puts", 0))
+    assert_eq(linked(asm(m).unwrap(), MAIN, false), "main.b8o: .text+0x0001: undefined symbol 'puts' (abs16)")
+
+@test
+b8asm_a_relocation_kind_the_format_lacks_is_refused()
+    var m = mir()
+
+    put(&m, m.f.entry(), BCallS("puts", 0))
+    assert_eq(assemble_func[AsmB8T](m.f, m.regs, k48_link_target()).unwrap_err(),
+        "@main: 'BCallS' refers to 'puts', and no encoding of 'BCall' has a relocation of k48-none that writes 'nn'")
+
+@test
+b8asm_a_relaxed_branch_whose_jump_the_format_cannot_write_is_refused()
+    var m = mir()
+    val e = m.f.entry()
+    val p = m.f.block(m.f.body(), [], "pad")
+    val far = m.f.block(m.f.body(), [], "far")
+
+    put(&m, e, BJr, [], [], [far])
+    nops(&m, p, 200)
+    put(&m, far, BRet)
+    assert_eq(assemble_func[AsmB8T](m.f, m.regs, k48_link_target()).unwrap_err(),
+        "@main: the relaxation of 'BJr' holds an address in 'nn' of 'BJmp', and no relocation of k48-none writes it")

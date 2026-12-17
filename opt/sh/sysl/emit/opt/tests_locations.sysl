@@ -1,0 +1,570 @@
+module sh.sysl.emit.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// Locations through the optimiser (`docs/ir.md § Source locations`, D1474–D1478): each pass's merging
+// sites fuse, its deletions are declared, and the survival check refuses a pass a test makes lose a
+// place, by its exact message.
+
+private val E = "internal error (a bug in EMIT, not in the program): "
+
+// The hand that, after pass `pass`, takes every place at line `line` out of `@main`'s operations, as a
+// pass that forgot it would.
+private losing(pass: string, line: u32) -> Validation =
+    Validation(true, Some((p: string, g: &Function) -> if p == pass && g.name == "main" then without_line(g, line) else g))
+
+// `g` with every place at line `line` taken out of its operations' locations, the rest of a fused one
+// kept, and no deletion of one declared.
+private without_line(g: &Function, line: u32) -> &Function
+    for i in 0..<g.insts.len()
+        var x = g.insts[i]
+        var kept: Buf[LocId] = buf()
+
+        for p in g.places(x.loc)
+            if g.loc_at(p).line != line then kept.push(p)
+
+        x.loc = g.fuse_all(kept.view())
+        g.insts[i] = x
+
+    var drops: Buf[LocId] = buf()
+
+    for d in g.dropped
+        for p in g.places(d)
+            if g.loc_at(p).line != line then drops.push(p)
+
+    g.dropped = drops
+    g
+
+// Pass `pass` run over `text` with validation `v`: the refusal, or the module printed.
+private through(text: string, pass: string, v: Validation) -> string
+    val m = parsed(text)
+    val pm = manager(m)
+
+    pm.validation = v
+
+    val e = run_pass(pm, pass)
+
+    if e != "" then e else print_module(m)
+
+// The places `@main` of the module printed in `text` declares deleted after pass `pass`, as `#…`.
+private dropped_after(text: string, pass: string) -> string
+    val m = parsed(text)
+    val pm = manager(m)
+
+    pm.validation = validation_on()
+
+    val e = run_pass(pm, pass)
+
+    if e != "" then return e
+
+    val f = subject(m)
+    var out: Buf[string] = buf()
+
+    for d in f.dropped
+        for p in f.places(d)
+            out.push("#" + place_text(m, f, f.loc_at(p)))
+
+    out.join(", ")
+
+// The message the survival check gives for pass `pass` losing `place` of `@main`.
+private lost(pass: string, place: string) -> string =
+    E + s"@main: pass `${pass}` lost the source location ${place}: no operation holds it after the pass, and the pass deleted none there"
+
+// -- the session: hash-consing, rules, folding, dead code ---------------------------------------
+
+private val TWINS = raw"""
+    emit 1
+
+    func @main(%a: i32, %b: i32) -> i32 export {
+        %x = add.wrap %a, %b  #1:1
+        %y = add.wrap %a, %b  #2:2
+        %z = mul.wrap %x, %y  #3:3
+        ret %z  #4:4
+    }
+    """
+
+// Hash-consing merges the second `add` into the first, which keeps both places.
+@test
+locations_hash_consing_fuses_the_twins()
+    assert_eq(through(TWINS, "egraph", validation_on()), raw"""
+        emit 1
+
+        func @main(%a: i32, %b: i32) -> i32 export {
+            %x = add.wrap %a, %b  #{1:1, 2:2}
+            %z = mul.wrap %x, %x  #3:3
+            ret %z  #4:4
+        }
+        """)
+    assert_eq(dropped_after(TWINS, "egraph"), "")
+
+// Both orders of a commutative operation are one key, so they fuse too.
+@test
+locations_hash_consing_fuses_both_orders()
+    val text = raw"""
+        emit 1
+
+        func @main(%a: i32, %b: i32) -> i32 export {
+            %x = add.wrap %a, %b  #1:1
+            %y = add.wrap %b, %a  #2:2
+            %z = mul.wrap %x, %y  #3:3
+            ret %z  #4:4
+        }
+        """
+
+    assert_eq(through(text, "egraph", validation_on()), raw"""
+        emit 1
+
+        func @main(%a: i32, %b: i32) -> i32 export {
+            %x = add.wrap %a, %b  #{1:1, 2:2}
+            %z = mul.wrap %x, %x  #3:3
+            ret %z  #4:4
+        }
+        """)
+
+@test
+locations_a_session_that_forgets_a_merged_place_is_refused()
+    assert_eq(through(TWINS, "egraph", losing("egraph", 2)), lost("egraph", "#2:2"))
+
+// A rule that rewrites into a node the graph already has merges the two classes' places.
+@test
+locations_a_rewrite_into_an_existing_node_fuses()
+    val text = raw"""
+        emit 1
+
+        func @main(%a: i32) -> i32 export {
+            %x = shl.mod %a, i32 3  #1:1
+            %y = mul.wrap %a, i32 8  #2:2
+            %z = mul.wrap %x, %y  #3:3
+            ret %z  #4:4
+        }
+        """
+
+    assert_eq(through(text, "egraph", validation_on()), raw"""
+        emit 1
+
+        func @main(%a: i32) -> i32 export {
+            %x = shl.mod %a, i32 3  #{1:1, 2:2}
+            %z = mul.wrap %x, %x  #3:3
+            ret %z  #4:4
+        }
+        """)
+
+// An operation a rule makes its operand is deleted: no operation computes it.
+@test
+locations_an_operation_rewritten_to_its_operand_is_declared_deleted()
+    val text = "emit 1\n\nfunc @main(%a: i32) -> i32 export {\n    %x = add.wrap %a, i32 0  #1:1\n    ret %x  #2:2\n}\n"
+
+    assert_eq(through(text, "egraph", validation_on()), "emit 1\n\nfunc @main(%a: i32) -> i32 export {\n    ret %a  #2:2\n}\n")
+    assert_eq(dropped_after(text, "egraph"), "#1:1")
+
+@test
+locations_an_operation_folded_to_a_constant_is_declared_deleted()
+    val text = "emit 1\n\nfunc @main(%a: i32) -> i32 export {\n    %x = add.wrap i32 1, i32 2  #1:1\n    %y = mul.wrap %x, %a  #2:2\n    ret %y  #3:3\n}\n"
+
+    assert_eq(through(text, "egraph", validation_on()), "emit 1\n\nfunc @main(%a: i32) -> i32 export {\n    %y = mul.wrap %a, i32 3  #2:2\n    ret %y  #3:3\n}\n")
+    assert_eq(dropped_after(text, "egraph"), "#1:1")
+
+@test
+locations_a_dead_operation_is_declared_deleted()
+    val text = "emit 1\n\nfunc @main(%a: i32, %b: i32) -> i32 export {\n    %x = add.wrap %a, %b  #1:1\n    ret %a  #2:2\n}\n"
+
+    assert_eq(through(text, "egraph", validation_on()), "emit 1\n\nfunc @main(%a: i32, %b: i32) -> i32 export {\n    ret %a  #2:2\n}\n")
+    assert_eq(dropped_after(text, "egraph"), "#1:1")
+
+// A load a dominating load makes redundant is merged into it: the load written keeps both places.
+@test
+locations_a_redundant_load_fuses_into_the_one_kept()
+    val text = raw"""
+        emit 1
+
+        func @main(%p: ptr) -> i32 export {
+            %x = load i32, %p, align 4  #1:1
+            %y = load i32, %p, align 4  #2:2
+            %z = add.wrap %x, %y  #3:3
+            ret %z  #4:4
+        }
+        """
+
+    assert_eq(through(text, "egraph", validation_on()), raw"""
+        emit 1
+
+        func @main(%p: ptr) -> i32 export {
+            %x = load i32, %p, align 4  #{1:1, 2:2}
+            %z = add.wrap %x, %x  #3:3
+            ret %z  #4:4
+        }
+        """)
+    assert_eq(dropped_after(text, "egraph"), "")
+
+// A `trap`-mode operation a dominating twin makes redundant is merged into it: the one written keeps
+// both places.
+@test
+locations_a_redundant_pinned_operation_fuses_into_the_one_kept()
+    val text = raw"""
+        emit 1
+
+        func @main(%a: i32, %b: i32) -> i32 export {
+            %x = add.trap.s %a, %b  #1:1
+            %y = add.trap.s %a, %b  #2:2
+            %z = mul.wrap %x, %y  #3:3
+            ret %z  #4:4
+        }
+        """
+
+    assert_eq(through(text, "egraph", validation_on()), raw"""
+        emit 1
+
+        func @main(%a: i32, %b: i32) -> i32 export {
+            %x = add.trap.s %a, %b  #{1:1, 2:2}
+            %z = mul.wrap %x, %x  #3:3
+            ret %z  #4:4
+        }
+        """)
+    assert_eq(dropped_after(text, "egraph"), "")
+
+// A rule that proves one class equal to another unites them: the node written for the united class
+// holds the places of both, though the source wrote it in only one.
+@test
+locations_a_union_of_two_classes_fuses_their_places()
+    val text = raw"""
+        emit 1
+
+        func @main(%a: i32, %b: i32, %c: i32) -> i32 export {
+            %m = mul.wrap %a, %b  #1:1
+            %u = add.wrap %m, i32 0  #2:2
+            %t = mul.wrap %u, %c  #3:3
+            ret %t  #4:4
+        }
+        """
+
+    assert_eq(through(text, "egraph", validation_on()), raw"""
+        emit 1
+
+        func @main(%a: i32, %b: i32, %c: i32) -> i32 export {
+            %m = mul.wrap %a, %b  #{1:1, 2:2}
+            %t = mul.wrap %m, %c  #3:3
+            ret %t  #4:4
+        }
+        """)
+    assert_eq(dropped_after(text, "egraph"), "")
+
+// A fused location already on an operation is carried and fused again.
+@test
+locations_a_fused_location_is_fused_again()
+    val text = raw"""
+        emit 1
+
+        func @main(%a: i32, %b: i32) -> i32 export {
+            %x = add.wrap %a, %b  #{1:1, 5:5}
+            %y = add.wrap %a, %b  #{2:2, 5:5}
+            %z = mul.wrap %x, %y  #3:3
+            ret %z  #4:4
+        }
+        """
+
+    assert_eq(through(text, "egraph", validation_on()), raw"""
+        emit 1
+
+        func @main(%a: i32, %b: i32) -> i32 export {
+            %x = add.wrap %a, %b  #{1:1, 2:2, 5:5}
+            %z = mul.wrap %x, %x  #3:3
+            ret %z  #4:4
+        }
+        """)
+
+// -- promote ---------------------------------------------------------------------------------------
+
+private val SLOT = raw"""
+    emit 1
+
+    func @main(%a: i32) -> i32 export {
+        slot $x : 4 align 4
+
+        %p = addr $x  #1:1
+        store %a, %p, align 4  #2:2
+        %v = load i32, %p, align 4  #3:3
+        %w = add.wrap %v, i32 1  #4:4
+        ret %w  #5:5
+    }
+    """
+
+// The slot's `addr`, its store and its load write nothing: each is declared deleted.
+@test
+locations_promote_declares_what_it_deletes()
+    assert_eq(through(SLOT, "promote", validation_on()), raw"""
+        emit 1
+
+        func @main(%a: i32) -> i32 export {
+            %w = add.wrap %a, i32 1  #4:4
+            ret %w  #5:5
+        }
+        """)
+    assert_eq(dropped_after(SLOT, "promote"), "#1:1, #2:2, #3:3")
+
+@test
+locations_a_promotion_that_loses_a_place_is_refused()
+    assert_eq(through(SLOT, "promote", losing("promote", 4)), lost("promote", "#4:4"))
+
+// What follows an operation nothing falls out of is dead, and declared so.
+@test
+locations_promote_declares_dead_code_deleted()
+    val text = "emit 1\n\nfunc @main(%a: i32) -> i32 export {\n    slot $x : 4 align 4\n\n    unreachable  #1:1\n}\n"
+
+    assert_eq(through(text, "promote", validation_on()), "emit 1\n\nfunc @main(%a: i32) -> i32 export {\n    unreachable  #1:1\n}\n")
+
+// After an `if` both of whose arms return, the rest of the block is dead, an `if` there with what its
+// arms hold too; promotion writes none of it and declares each place deleted.
+@test
+locations_promote_declares_the_code_after_a_returning_if_deleted()
+    val text = raw"""
+        emit 1
+
+        func @main(%a: i32, %c: i1) -> i32 export {
+            slot $x : 4 align 4
+
+            %p = addr $x  #1:1
+            store %a, %p, align 4  #2:2
+            if %c {
+                ret %a  #3:3
+            } else {
+                ret i32 0  #4:4
+            }  #5:5
+            %v = load i32, %p, align 4  #6:6
+            if %c {
+                %w = add.wrap %v, i32 1  #7:7
+                ret %w  #8:8
+            }  #9:9
+            ret %v  #10:10
+        }
+        """
+
+    assert_eq(through(text, "promote", validation_on()), raw"""
+        emit 1
+
+        func @main(%a: i32, %c: i1) -> i32 export {
+            if %c {
+                ret %a  #3:3
+            } else {
+                ret i32 0  #4:4
+            }  #5:5
+            unreachable  #5:5
+        }
+        """)
+    assert_eq(dropped_after(text, "promote"), "#1:1, #2:2, #6:6, #9:9, #7:7, #8:8, #10:10")
+
+// A block no path reaches is dead; promotion writes none of it and declares its places deleted.
+@test
+locations_promote_declares_an_unreached_block_deleted()
+    val text = raw"""
+        emit 1
+
+        func @main(%a: i32) -> i32 export {
+            slot $x : 4 align 4
+
+            %p = addr $x  #1:1
+            store %a, %p, align 4  #2:2
+            %v = load i32, %p, align 4  #3:3
+            ret %v  #4:4
+        ^dead:
+            %w = add.wrap %a, i32 1  #5:5
+            ret %w  #6:6
+        }
+        """
+
+    assert_eq(through(text, "promote", validation_on()), raw"""
+        emit 1
+
+        func @main(%a: i32) -> i32 export {
+            ret %a  #4:4
+        }
+        """)
+    assert_eq(dropped_after(text, "promote"), "#1:1, #2:2, #3:3, #5:5, #6:6")
+
+// -- rotate ----------------------------------------------------------------------------------------
+
+private val LOOP = raw"""
+    emit 1
+
+    func @main(%n: i32) -> i32 export {
+        %r = loop 'count (%i = i32 0, %s.1 = i32 0) -> i32 {
+            %c = cmp.sge %i, %n  #1:1
+            if %c {
+                break 'count %s.1  #2:2
+            }  #3:3
+            %t = add.wrap %s.1, i32 1  #4:4
+            %j = add.wrap %i, i32 1  #5:5
+            continue 'count %j, %t  #6:6
+        }  #7:7
+        ret %r  #8:8
+    }
+    """
+
+// Rotation copies the test before the loop and to the latch, and keeps every place: the guard's `yield`
+// and the latch's `break` leave in the stead of the top test's `break`, and carry its place fused with
+// their own.
+@test
+locations_rotate_keeps_every_place()
+    assert_eq(through(LOOP, "rotate", validation_on()), raw"""
+        emit 1
+
+        func @main(%n: i32) -> i32 export {
+            %0 = cmp.sge i32 0, %n  #1:1
+            %r = if %0 -> i32 {
+                yield i32 0  #{2:2, 7:7}
+            } else {
+                %1 = loop 'count (%i = i32 0, %s.1 = i32 0) -> i32 {
+                    %c = cmp.sge %i, %n  #1:1
+                    %t = add.wrap %s.1, i32 1  #4:4
+                    %j = add.wrap %i, i32 1  #5:5
+                    %2 = cmp.sge %j, %n  #1:1
+                    if %2 {
+                        break 'count %t  #{2:2, 6:6}
+                    }  #3:3
+                    continue 'count %j, %t  #6:6
+                }  #7:7
+                yield %1  #7:7
+            }  #7:7
+            ret %r  #8:8
+        }
+        """)
+    assert_eq(dropped_after(LOOP, "rotate"), "")
+
+@test
+locations_a_rotation_that_forgets_the_exit_s_place_is_refused()
+    assert_eq(through(LOOP, "rotate", losing("rotate", 2)), lost("rotate", "#2:2"))
+
+@test
+locations_a_rotation_that_loses_a_place_is_refused()
+    assert_eq(through(LOOP, "rotate", losing("rotate", 5)), lost("rotate", "#5:5"))
+
+// -- the back session ------------------------------------------------------------------------------
+
+// A table of 32-bit registers that takes every operation.
+private wide32(m: &Module) -> Legality =
+    Legality((t: TypeId) -> m.type_at(t) match
+            TInt(bits) -> bits == 1 || bits == 32
+            _ -> true,
+        (op: Op, args: Buf[TypeId], amount: Option[u64]) -> true)
+
+@test
+locations_the_back_session_fuses_the_twins()
+    val m = parsed(TWINS)
+
+    assert_eq(optimise_legal(m, O1, true, unit_costs(), wide32(m), (name: string) -> "", validation_on()), "")
+    assert(print_module(m).contains("#{1:1, 2:2}"))
+
+@test
+locations_a_back_session_that_loses_a_place_is_refused()
+    val m = parsed(TWINS)
+
+    assert_eq(optimise_legal(m, O1, true, unit_costs(), wide32(m), (name: string) -> "", losing("back", 3)), lost("back", "#3:3"))
+
+// -- the module phase ------------------------------------------------------------------------------
+
+private val CALL = raw"""
+    emit 1
+
+    func @sub(%a: i32, %b: i32) -> i32 file "s.c" {
+        %d = sub.wrap %a, %b  #{10:1, 11:1}
+        ret %d  #12:1
+    }
+
+    func @main(%a: i32, %b: i32) -> i32 export file "m.c" {
+        %r = call @sub(%a, %b)  #1:1
+        %s = add.wrap %r, i32 1  #2:2
+        ret %s  #3:3
+    }
+    """
+
+// The call's place is kept as the scope's call; the callee's fused location is fused again in the
+// new scope.
+@test
+locations_inlining_keeps_the_call_as_the_scope_and_fuses_the_callee_s_places()
+    val m = parsed(CALL)
+    val r = module_phase(m, O1, unit_costs(), true, rule_table(), validation_on())
+
+    assert_eq(r.refused, "")
+    assert_eq(r.inlined, 1)
+
+    val f = subject(m)
+
+    assert_eq(f.scopes.len(), 1)
+    assert_eq(place_text(m, f, f.loc_at(f.scopes[0].at)), "1:1")
+
+    val text = print_module(m)
+
+    assert(text.contains("inlined 1 = @sub  #1:1"))
+    assert(text.contains("#{\"s.c\":10:1 in 1, \"s.c\":11:1 in 1}"))
+
+@test
+locations_an_inlining_that_loses_a_place_is_refused()
+    val m = parsed(CALL)
+
+    assert_eq(module_phase(m, O1, unit_costs(), true, rule_table(), losing("inline", 2)).refused, lost("inline", "#2:2"))
+
+private val CONST = raw"""
+    emit 1
+
+    global @g : i32 = i32 7, align 4
+
+    func @main(%a: i32) -> i32 export {
+        %v = load i32, @g, align 4  #1:1
+        %w = add.wrap %v, %a  #2:2
+        ret %w  #3:3
+    }
+    """
+
+// A load folded to the global's constant is declared deleted.
+@test
+locations_a_folded_load_is_declared_deleted()
+    val m = parsed(CONST)
+
+    assert_eq(constant_globals_checked(m, validation_on()), (1, 1, ""))
+
+    val f = subject(m)
+
+    assert_eq(f.dropped.len(), 1)
+    assert_eq(place_text(m, f, f.loc_at(f.dropped[0])), "1:1")
+
+@test
+locations_a_fold_that_loses_a_place_is_refused()
+    val m = parsed(CONST)
+
+    assert_eq(constant_globals_checked(m, losing("constant-globals", 2)), (1, 0, lost("constant-globals", "#2:2")))
+
+// Unreached blocks are not copied by the fold, and declared deleted.
+@test
+locations_the_fold_declares_unreached_blocks_deleted()
+    val text = raw"""
+        emit 1
+
+        global @g : i32 = i32 7, align 4
+
+        func @main(%a: i32) -> i32 export {
+            %v = load i32, @g, align 4  #1:1
+            br ^out  #2:2
+        ^dead:
+            %d = add.wrap %a, %a  #3:3
+            br ^out  #4:4
+        ^out:
+            ret %v  #5:5
+        }
+        """
+    val m = parsed(text)
+
+    assert_eq(constant_globals_checked(m, validation_on()), (1, 1, ""))
+
+    val f = subject(m)
+    var out: Buf[string] = buf()
+
+    for d in f.dropped
+        out.push(place_text(m, f, f.loc_at(d)))
+
+    assert_eq(out.join(", "), "3:3, 4:4, 1:1")
+
+// With validation off, nothing is checked: a lost place goes unnoticed.
+@test
+locations_with_validation_off_the_check_does_not_run()
+    assert(!through(TWINS, "egraph", Validation(false, Some((p: string, g: &Function) -> without_line(g, 2)))).starts_with(E))

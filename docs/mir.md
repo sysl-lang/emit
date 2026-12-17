@@ -258,7 +258,12 @@ class of the type it is judged by) on legalisation's engine. A pure operation us
 block waits for its user, which folds it (a comparison into `b.cond`/`csel`, an `addr` or a
 `ptr.add` into an address, a constant into an immediate, an identity into its operand) or asks for its
 value. Selection makes a new `Func[A64]`: IDs are new, the location table is copied, and every
-instruction has its IR operation's location. Poison constants are made as zero, `freeze` is its
+instruction has its IR operation's location. **Decided (Claude, 2026-12-17, D1471):** the copy is
+the whole of the function's source positions — its locations, its pool of fused-location members and
+its inlined scopes — so MIR prints and holds what the IR did (`#{2:5, 7:3 in 1}`), and the object
+writer reads a fused location as the IR does. An instruction that covers several IR operations holds
+their locations fused, and the survival check runs after selection, allocation and the frame pass
+(D1479, `ir.md` § Source locations). Poison constants are made as zero, `freeze` is its
 operand's register, a `poison` mode is the `wrap` instruction. What legal IR may contain that no rule
 covers is refused by name (`@f: popcnt: …`, `tail call`, an `alloca` aligned above the stack's 16
 bytes). Selected MIR runs in an interpreter over its virtual registers, against the

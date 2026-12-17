@@ -942,7 +942,8 @@ twenty scopes is unreadable, and the scopes are body content, made and moved by 
 move the body.
 
 An operation that a pass makes from several others (CSE, GVN, if-conversion, a merged store) gets a
-**fused** location: the set of the merged operations' locations, interned like any other. A debugger
+**fused** location: the set of the merged operations' locations, an entry of the location arena like
+any other. A debugger
 or a profiler may show any of them, and a test can check that none was lost. Fusing a location with
 itself, or with `nowhere`, gives the location unchanged.
 
@@ -950,6 +951,67 @@ A fused location is written `#{12:7, 14:3, "util.h":3:1 in 2}`: its members in t
 location syntax, separated by commas, inside braces. The printer writes them deduplicated and sorted
 by file, line, column and scope; the parser takes any order. A set of one member prints as that
 member.
+
+**Decided (Claude, 2026-12-17, D1470):** a fused location is an entry of the function's location
+arena like any other, whose members are a range of a per-function pool (`Func.fused`). Its members
+are **places** — single locations, never `nowhere`, never fused — at least two, each place once,
+sorted by file, line, column and scope. Fusing flattens (a fused location of fused locations lists
+their places) and is unbounded: a set holds every place that contributed. Fusing makes nothing new
+when the result is one of its operands' sets (fusing with `nowhere`, with itself, with a subset), so
+repeated merging of one class does not grow the arena. Two places are compared as places (file,
+line, column, scope), not by id.
+
+**Decided (Claude, 2026-12-17, D1472):** "sorted by file" is by the file's **name**, not its index in
+the module's table, so printing a module that was read back gives the same text whatever order the
+module met its files in; members of the function's own file print without a name and sort by it. The
+parser refuses an empty set (`a fused location has at least one member`) and a set inside a set (`a
+fused location's members are places, not fused locations`); a member names a declared scope like any
+location.
+
+**Decided (Claude, 2026-12-17, D1473):** the verifier checks every fused location of a function, used
+or not: at least two members (`location 3 is fused from 1 member; a fused location has at least
+two`), all in the pool, none `nowhere`, none missing, none fused, each after the one before (`… does
+not sort after member 0: each place once, by file, line, column and scope`). An operation's scope
+check and an inlined scope's "called from an earlier scope" check read every member. An error about an
+operation at a fused location names its first place.
+
+**The survival check (Decided, Claude, 2026-12-17, D1474, D1475).** In test builds every pass is
+checked to keep the places it was given: each place an operation (or an inlined scope's call) held
+before the pass is held after it, alone or fused, or the pass **declared** deleting the operation
+that held it. A pass declares a deletion with `Func.drop_loc` at the point it deletes: the operation
+was dead (unreachable, or after code nothing falls out of), or it was replaced by a value no operation
+computes — a constant, a block parameter, an operand. Deletion is told from loss by that declaration
+alone: a place gone and undeclared is **lost**, and the pass is refused —
+``@f: pass `egraph` lost the source location #12:7: no operation holds it after the pass, and the pass
+deleted none there``. The declarations are per pass: a function written again starts with none. The
+check runs on the optimiser's validation switch (D1380) — every rewrite the pass manager or the module
+phase writes, legalisation, flattening, selection, allocation and the frame pass — so the suites, the
+bench's compiles and the fuzzer run it, and a plain `cmit` compile does not.
+
+**Decided (Claude, 2026-12-17, D1477):** inlining keeps a call's place as the inlined scope's call
+(`inlined 2 = @c  #7:12`), which the survival check counts as held — MLIR's `callsite(callee at
+caller)` chain, stored once per scope rather than in every location. A fused location of the callee
+is fused again from its places in the new scope.
+
+**Decided (Claude, 2026-12-17, D1476):** in an e-graph session a class's location is the fusion of the
+locations of every operation that became one of its nodes — a hash-cons hit, a union, a redundant load
+or pinned operation found again — and the operation elaboration writes for the class carries it. A
+class nothing writes (folded to a constant, rewritten to an operand) is declared deleted; a skeleton
+operation that reads a class only through a leaf carries the leaf's places with its own. A machine
+node holds the places of every node its form's pattern matched.
+
+**Decided (Claude, 2026-12-17, D1478):** legalisation gives each operation of an expansion the location
+of the operation it expands; it declares deleted an unreached block and an operation it rewrites to no
+operation. Promotion declares deleted the access it replaces by a value and the code after a block's
+end; rotation's guard `yield` and latch `break` leave in the stead of the top test's `break`, and fuse
+its place with their own.
+
+**Decided (Claude, 2026-12-17, D1479):** selection gives each MIR instruction its IR operation's
+location, fused with the location of every operation the instruction folds (an address, an offset,
+a shift amount). A trap block is shared by the checks at one source position — the file, line and
+column of the first place of the check's own location — and its `brk` holds every
+sharing check's location fused. An IR operation selected as no instruction, and a block the walk never
+reaches, are declared deleted.
 
 **Variable locations** (what DWARF and the debugger see for a source variable) are a **side table**,
 not operations. A function has a table of source variables (name, type or layout, scope) and a list
@@ -963,7 +1025,8 @@ and a test checks it.
 
 **Decided (Claude, 2026-12-10, D21):** locations on every operation, and `nowhere` instead of
 absence. **Decided (user, 2026-12-10):** fused locations (`design.md § What EMIT takes from MLIR`).
-**Decided (Claude, 2026-12-10, D22):** the text form of a fused location above. **Decided (Claude,
+**Decided (Claude, 2026-12-10, D22):** the text form of a fused location above; built, with the
+survival check it promised, by D1470–D1480. **Decided (Claude,
 2026-12-10, D23):** variable locations as a side table of bindings, built with DWARF.
 
 ## Storage

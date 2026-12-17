@@ -267,6 +267,10 @@ struct Session
     msib: Buf[u32] = buf()
     mhand: Buf[u64] = buf()
     picks: Buf[Pick] = buf()
+    // Locations (D1476): by graph value, the fused location of every value extraction resolved to it,
+    // which is what writing it carries; by `InstId`, whether elaboration wrote the operation itself.
+    wloc: Buf[LocId] = buf()
+    wrote: Buf[bool] = buf()
 
     // Selection by extraction on a session held as a reference (`select.sysl`): its machine nodes added,
     // how often value `v`'s place runs, and what writing node `v` by hand costs.
@@ -589,7 +593,10 @@ struct Session
 
         // A value of a width the target only moves has the one reader the legaliser gave it, so on legal
         // IR it is never shared: two equal truncations feeding two stores stay two (D1251).
-        if hit != NONE && self.held(ty) then return hit
+        if hit != NONE && self.held(ty)
+            // Hash-consing merges this operation into the value made before: it keeps both places.
+            self.merge_loc(hit, self.loc)
+            return hit
 
         val folded = self.fold(op, args, ty)
 
@@ -648,6 +655,16 @@ struct Session
 
         cur
     end node
+
+    // Graph value `v` stands for an operation at `l` too, which was merged into it (D1476): its location
+    // is fused with `l`.
+    merge_loc(*self, v: u32, l: LocId)
+        if v == NONE || l == NOWHERE then return
+
+        var g = self.vals[usize(v)]
+
+        g.loc = self.f.fuse(g.loc, l)
+        self.vals[usize(v)] = g
 
     // The one constructor of unions: `new` refines `old`, by rule `rule`.
     union(*self, old: u32, new: u32, rule: u32) -> u32
@@ -927,6 +944,7 @@ struct Session
             if !self.x.sound[usize(v)] then return false
 
             self.of[x.result(0).ix()] = v
+            self.merge_loc(v, x.loc)
             self.dropped[i.ix()] = true
             self.x.unfrozen += 1
             self.x.judge(Claim(J_UNFREEZE, P_FACTS, NONE, NONE, v, v, NONE, n, k, u32(i), 0))
@@ -1065,6 +1083,7 @@ struct Session
 
             if self.sees(n, where)
                 self.of[x.result(0).ix()] = value
+                self.merge_loc(value, x.loc)
                 self.dropped[i.ix()] = true
                 self.merged += 1
                 return true
@@ -1098,6 +1117,7 @@ struct Session
 
                 if self.sees(n, where)
                     self.of[x.result(0).ix()] = value
+                    self.merge_loc(value, x.loc)
                     self.dropped[i.ix()] = true
                     self.merged += 1
                     return true
@@ -1483,7 +1503,7 @@ struct Session
         for k in 0..<x.n
             args.push(self.emit(self.res[usize(if k == 0 then x.a else if k == 1 then x.b else x.c)]))
 
-        val j = self.g.inst(self.at, x.op, args.view(), [x.ty], [], 0, "", x.loc)
+        val j = self.g.inst(self.at, x.op, args.view(), [x.ty], [], 0, "", self.wloc[usize(v)])
         val made = self.g.inst_at(j).result(0)
 
         if self.names[usize(v)] != "" then self.g.name_value(made, self.names[usize(v)])
@@ -1628,7 +1648,7 @@ struct Session
         var succs: Buf[(BlockId, []const ValueId)] = buf()
 
         succs.push((BlockId(self.cont[r.ix()]), args.view()))
-        self.g.inst(self.at, OpBr, [], [], succs.view(), 0, "", self.f.inst_at(i).loc)
+        self.g.inst(self.at, OpBr, [], [], succs.view(), 0, "", self.skeleton_loc(i))
 
     // A settled `br.if` or `switch`: a branch to the side it takes.
     private taken(*self, i: InstId)
@@ -1637,7 +1657,7 @@ struct Session
         var succs: Buf[(BlockId, []const ValueId)] = buf()
 
         succs.push((BlockId(self.blocks[s.block.ix()]), sa.view()))
-        self.g.inst(self.at, OpBr, [], [], succs.view(), 0, "", self.f.inst_at(i).loc)
+        self.g.inst(self.at, OpBr, [], [], succs.view(), 0, "", self.skeleton_loc(i))
 
     private inst(*self, i: InstId, k: u32)
         val x = self.f.inst_at(i)
@@ -1690,7 +1710,7 @@ struct Session
         for k in 0..<x.nresults
             ts.push(self.f.type_of(x.result(k)))
 
-        val j = self.g.inst(self.at, op, args.view(), ts.view(), succs.view(), 0, "", x.loc)
+        val j = self.g.inst(self.at, op, args.view(), ts.view(), succs.view(), 0, "", self.skeleton_loc(i))
 
         for k in 0..<x.nresults
             self.bind_leaf(x.result(k), self.g.inst_at(j).result(k))
@@ -1713,7 +1733,7 @@ struct Session
         for k in 0..<x.nresults
             if !self.gone[x.result(k).ix()] then ts.push(self.f.type_of(x.result(k)))
 
-        val j = self.g.inst(at, x.op, args.view(), ts.view(), [], x.nregions, self.f.region_at(x.region(0)).label, x.loc)
+        val j = self.g.inst(at, x.op, args.view(), ts.view(), [], x.nregions, self.f.region_at(x.region(0)).label, self.skeleton_loc(i))
 
         for k in 0..<x.nregions
             self.region(x.region(k), self.g.inst_at(j).region(k))
@@ -1762,9 +1782,81 @@ struct Session
 
             if node.seg == 0 then self.reach[f.block_at(node.block).region.ix()].push(node.block)
 
+        self.written_locs()
+        self.wrote = buf_filled(f.insts.len(), false)
         self.region(f.body(), g.body())
+        self.drop_unwritten()
         g
     end elaborate
+
+    // What each picked value is written at (D1476): the fused location of every value extraction resolved
+    // to it, each value's location being its own fused with its alternatives'. So a node written for a
+    // class carries the place of every operation merged into the class.
+    private written_locs(*self)
+        val n = self.vals.len()
+        var cloc: Buf[LocId] = buf_filled(n, NOWHERE)
+
+        self.wloc = buf_filled(n, NOWHERE)
+
+        for v in 0..<n
+            val x = self.vals[v]
+
+            cloc[v] = if x.kind == K_UNION then self.g.fuse(self.g.fuse(x.loc, cloc[usize(x.a)]), cloc[usize(x.b)]) else x.loc
+
+        // A value made after extraction (the audit's) was resolved to nothing.
+        for v in 0..<self.res.len()
+            val p = self.res[v]
+
+            if p != NONE then self.wloc[usize(p)] = self.g.fuse(self.wloc[usize(p)], cloc[v])
+
+    // Where skeleton operation `i` is written, which it records: its own location, fused with what was
+    // merged into the values it gives (a redundant load, an unfrozen `freeze`, D1476).
+    private skeleton_loc(*self, i: InstId) -> LocId
+        val x = self.f.inst_at(i)
+        var l = x.loc
+
+        for k in 0..<x.nresults
+            val v = self.of[x.result(k).ix()]
+
+            if v != NONE && self.vals[usize(v)].kind == K_LEAF then l = self.g.fuse(l, self.wloc[usize(v)])
+
+        self.wrote[i.ix()] = true
+        l
+
+    // Every operation of the function the graph did not write is declared deleted (D1474), unless a value
+    // it gave was written, as a node or by the skeleton operation defining it, whose location then holds
+    // its place (D1476).
+    private drop_unwritten(*self)
+        for b in self.f.blocks
+            for i in b.insts
+                if self.wrote[i.ix()] then continue
+
+                val x = self.f.inst_at(i)
+                var kept = false
+
+                for k in 0..<x.nresults
+                    if self.value_written(self.of[x.result(k).ix()]) then kept = true
+
+                if !kept then self.g.drop_loc(x.loc)
+
+    // Whether graph value `v` was written: what extraction resolved it to is a node or machine node the
+    // elaboration wrote, or a leaf whose defining operation it wrote.
+    private value_written(self, v: u32) -> bool
+        if v == NONE || usize(v) >= self.res.len() then return false
+
+        val p = self.res[usize(v)]
+
+        if p == NONE then return false
+
+        val x = self.vals[usize(p)]
+
+        if x.kind == K_NODE || x.kind == K_MACH then return self.out[usize(p)] != NONE
+
+        if x.kind != K_LEAF || x.a == NONE then return false
+
+        self.f.value_at(ValueId(x.a)).def match
+            DResult(j, _) -> self.wrote[j.ix()]
+            _ -> false
 
     // What rule `k` is called; the loop phase's unions are by no rule of the table.
     rule_name(self, k: u32) -> string = if k == RULE_REC then "recurrence" else if k == RULE_EXIT then "exit" else if k == RULE_SHARE then "share" else if k == RULE_KNOWN then "known" else self.rules[usize(k)].name

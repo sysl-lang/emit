@@ -160,14 +160,14 @@ will pay for. **Low** means a local inconsistency.
 | C10 | `opt/recur.sysl:47`, `a64/pipeline.sysl:17–20` | `Costs` is two booleans that mirror `select.sysl`'s folding by hand, plus three integers. It is the target's cost guessed at by the mid-end, which is the TTI pattern D259 rejects. **Closed for the booleans (D1298):** `indexed` and `scaled` are read from the description's loads by `address_costs_of`, and selection's own cost is the description's per-form `cost`, priced by extraction (D1293). The three integers (the displacement range and the call figures) stay hand-stated, for item 12 | **medium**, booleans closed |
 | C11 | `a64/rules.sysl:119–125`, `:234`, `:241` | The selector strength-reduces multiplication by one and by a power of two, and skips division checks for known divisors. Both are mid-end rewrites that already exist as proved rules (`mul.wrap %x, C ⇒ shl`) and as D694. A target author writing optimisation is what the design says should not happen. **Closed (D1039):** both left the selector; `-O1` makes the same code (`a64/tests_arith.sysl` `arith_mul_by_a_power_of_two_is_a_shift_at_o1`, `div_by_a_constant_skips_what_cannot_fail_at_o1`) | **medium**, closed |
 | C12 | `a64/select.sysl:282` (`hoist_tls`, D616) | Hoisting a thread-local address to the function entry is a CSE and hoist done in the target selector. The graph would do it if the address were a node | **low** |
-| C13 | `opt/graph.sysl:545` | A merged node keeps the first location; fused locations (a user decision) are not built; the verifier cannot tell a dropped location from a kept one | **medium** |
+| C13 | `opt/graph.sysl:545` | A merged node keeps the first location; fused locations (a user decision) are not built; the verifier cannot tell a dropped location from a kept one **Closed (2026-12-17, D1470–D1480):** every merging site fuses, and the survival check refuses a lost place (item 8) | **medium**, closed |
 | C14 | `legal/table.sysl:128–161` | `aarch64_table()` lives in the shared `legal/` member. D129: shared members name no target **Closed (2026-12-17, D1172):** `aarch64_table()` is `a64/table.sysl`; `legal/`'s tests run on a fixture table that belongs to no target; `driver/tests_layering.sysl` fails if the manifest or a source file of `ir`, `interp`, `opt`, `legal`, `backend` or `obj` names `a64`, `k48` or `b8` | **low**, closed |
 | C15 | `a64/describe.sysl:270–271` | The description reads its register file from the `Target` impl. `backends.md` intends the reverse: the trait derived from the description. The facts are stated once, but in the wrong place **Closed (2026-12-17, D1220–D1222):** A64's description states its banks (sets, call-clobbered registers, names) and classes as data, and the trait reads them; every member answers as the hand-written one did (`a64/tests_target_derived.sysl`) | **low**, closed |
 | C16 | `backend/target.sysl:20–91` | 28 trait members against D158's "roles as data, nine hooks". Copy, spill, reload and jump are code, not role data **Closed (2026-12-17, D1220, D1223–D1227):** copy, spill, reload, jump, the calls, the frame's sets, the jump table and the frame's facts are data in `TargetDesc`, each checked by `verify_target`; a target writes `description()` and `frame`, the other 32 methods derived. Every bench and cmit test object is byte-identical | **low**, closed |
 | C17 | `optimizer.md:5` | "Nothing on this page is built yet." Most of it is built **Closed (2026-12-16, D970):** `optimizer.md` line 5 is now a status line; the section markers say what is built | **low**, closed |
 | C18 | `design.md:21` | "Target descriptions … folded at compile time": struck by D900 **Closed (2026-12-16, D970):** `design.md` says built once per thread at run time (D900) | **low**, closed |
 | C19 | `ir.md:150`, `interpreter.md:161` | "The interpreter detects every item", but item 4 (races) needs threads, which the interpreter does not have (D482, D646) **Closed (2026-12-16, D970):** `ir.md` and `interpreter.md` say the interpreter detects every item but 4 and the reserved promises of 7; races are ranked item 9 | **medium**, closed |
-| C20 | `design.md:25` | "the verifier checks it survives": it checks presence only (C13) **Closed (2026-12-16, D970):** `design.md` says the verifier checks presence only; survival is ranked item 8 | **low**, closed |
+| C20 | `design.md:25` | "the verifier checks it survives": it checks presence only (C13) **Closed (2026-12-16, D970):** `design.md` says the verifier checks presence only; survival is ranked item 8, **built (2026-12-17, D1474, D1475)**, and `design.md` says so | **low**, closed |
 | C21 | `driver/tests_opt.sysl:45` | A skipped test waiting on a `sysl.args` gap (an option whose value is joined to it). A sysl gap, already marked | **low** |
 | C22 | `cmit/tests_lower_support.sysl:224`, `driver/tests_headers.sysl:339`, `:394`, `:451`, `cmit/tests_c99kr.sysl:171` | Tests skipped when the A64 back end refuses a construct. Correctly marked as `TODO: un-ignore`. Listed for completeness | **low** |
 | C23 | ir.md § Functions | `noreturn`, `allocates`, `cold` and `denormals` are specified function attributes that the parser does not read (`ir/parse.sysl:715–726` reads `used`, `inline.*`, `effects`). D269's frequency estimate names `cold` **Closed (2026-12-16, D970):** `noreturn`, `allocates`, `cold` and `denormals` are reserved in `ir.md`, with the parser's refusals | **medium**, closed |
@@ -250,9 +250,19 @@ strengthens the foundation, not by run-time speed.
    supersede D253. It closes C9, and it is the prerequisite of item 11.
 7. **Done (2026-12-17, D1170–D1172).** **Move the pipeline into `backend/` (D973).** Make the stage sequence and checker wiring generic
    over `T: Target`, and move `aarch64_table()` into `a64/`. Mechanical. It closes C8 and C14.
-8. **Fused locations, and a survival check (user decision, D22).** Hash-consing and elaboration fuse
+8. **Done (Claude, 2026-12-17, D1470–D1480).** **Fused locations, and a survival check (user decision, D22).** Hash-consing and elaboration fuse
    the locations of what they merge. A test asserts that every source location before a pass
-   appears after it, alone or fused. It closes C13 and C20.
+   appears after it, alone or fused. It closes C13 and C20. **Built:** a fused location is an arena
+   entry over a sorted, deduplicated, flat set of places (`#{12:7, "u.h":3:1 in 2}`), parsed,
+   printed, verified, and carried into MIR with the scopes. Hash-consing, unions, redundant loads and
+   pinned operations, machine nodes, inlining, rotation and selection's folds fuse; promotion, the
+   module fold, legalisation and selection declare what they delete. The survival check runs on
+   validation's switch after every optimiser rewrite and after legalisation, flattening, selection,
+   allocation and the frame pass. Seeds 0–19,999 at `-O0` and `-O1`, native: 18,761 agree, 408
+   proved, 701 and 130 undecided (sampled, budget), 0 refuted, 0 places lost — the same counts as
+   before; the campaign takes 954 s. The A64 objects of the bench and `cmit/tests/c` at `-O0`–`-O2`
+   are byte-identical; `cmit` over them takes 3.57 s against 3.60 s plain and 14.15 s against
+   13.25 s with `--validate` (the survival check's share of a validated compile, about 7%).
 9. **Interpreter threads and race detection (UB item 4).** Seeded scheduling at `sync` operations,
    vector clocks, and per-byte last-access records. It closes C19.
 10. **Done (Claude, 2026-12-17, D1430–D1439).** **Choice enumeration in the interpreter.** Enumerate every `freeze` of `i1`–`i8`, every

@@ -11377,6 +11377,8 @@ parameters); pointer-holding objects (a pointer read from an argument has no pro
 is undefined, which proves nothing).
 **Why:** the same boundaries class consistency samples, rotated so a sample mixes them, plus the
 memory shapes a pass over slots and calls can get wrong: distinct objects, aliasing ones, a global.
+**Note (2026-12-17, D1540):** a pointer's turn 3 is the first global whose address escapes (and is not
+constant, not `extern`): a global whose address escapes nowhere is no argument any caller can give.
 
 ## D1382. What is compared: the trace, the ending, results and memory, as refinement
 *2026-12-17 · `interpreter.md` § What a comparison checks · `opt/…/validate.sysl` (`compare_runs`, `probe`)*
@@ -11976,6 +11978,327 @@ table is empty and allocation is unchanged.
 and not one value of another operand.
 **Why:** this states what A64 has, and it checks it.
 
+## D1470. A fused location is an arena entry naming a sorted, deduplicated, flat, unbounded set of places
+*2026-12-17 · `ir.md` § Source locations · `ir/…/func.sysl` (`Loc.first`, `Loc.members`, `Func.fused`, `fuse`, `fuse_all`, `places`, `place_before`) · Decided (Claude, 2026-12-17, D1470)*
+
+**Question:** how a fused location (D22, the user's decision) is stored.
+**Decision:** a `Loc` entry of the function's arena with a range (`first`, `members`) into a per-function
+pool `Func.fused` of `LocId`s. Members are places — single, not `nowhere`, not fused — at least two,
+each place once, sorted by (file, line, column, scope). Fusing flattens and is unbounded; a fusion
+whose set equals one operand's returns that operand, so repeated merging into one class does not grow
+the arena.
+**Alternatives:** MLIR's `FusedLoc` (an interned attribute with optional metadata, nestable); a bounded
+set that drops members past N; a separate `LocId` space for sets; a fused location as a tree of pairs.
+**Why:** an arena entry keeps every `LocId` reader unchanged (one 32-bit field per operation), a flat
+sorted set makes equality and the survival check a merge of sorted lists, and nesting carries no
+information a debugger uses. A bound would make the survival check unsound — the dropped member would be
+lost by design. Over the bench at `-O2` the pool stays small (the e-graph's classes rarely merge more
+than a few operations), so no bound is needed to keep it so.
+
+## D1471. MIR carries the IR function's locations, fused pool and inlined scopes whole
+*2026-12-17 · `mir.md` § Selection · `a64/…/select.sysl` (`select_counted`), `a64/…/print.sysl` (`at`) · Decided (Claude, 2026-12-17, D1471)*
+
+**Decision:** selection copies the locations, the fused pool and the scopes, so a MIR location is the
+IR's `LocId` and prints in the same form (`#{2:5, 7:3 in 1}`); the scope was dropped before.
+**Alternatives:** flatten each fused location to its first place at selection (MIR stays simple, the
+debugger sees one line).
+**Why:** the object writer, which will read MIR, needs the whole set for line tables and profiles; and
+the survival check after selection, allocation and the frame pass needs the scopes to compare places.
+
+## D1472. Printing sorts a fused location's members by the file's name
+*2026-12-17 · `ir.md` § Source locations · `ir/…/print.sysl` (`loc_text`, `place_text`) · Decided (Claude, 2026-12-17, D1472)*
+
+**Decision:** in memory members sort by file index; the printer sorts by file name, then line, column
+and scope, the function's own file printing unnamed. The parser takes members in any order and refuses
+`#{}` and a set inside a set.
+**Alternatives:** print in pool order (index order).
+**Why:** a module read back may number its files differently; text sorted by name round-trips exactly.
+
+## D1473. The verifier checks every fused location of a function
+*2026-12-17 · `ir.md` § Source locations · `ir/…/check.sysl` (`fused_locations`) · Decided (Claude, 2026-12-17, D1473)*
+
+**Decision:** each fused entry, used or not: two members or more, in the pool, none `nowhere`, none
+missing or fused, each sorting after the one before. Scope checks read every member; an error at a
+fused location names its first place.
+**Why:** a malformed set would let the survival check pass a lost place, or print text that does not
+parse back; the checks are cheap and the messages name the exact member.
+
+## D1474. A pass tells deletion from loss by declaring it, in a per-pass ledger
+*2026-12-17 · `ir.md` § Source locations · `ir/…/func.sysl` (`Func.dropped`, `drop_loc`), `ir/…/survival.sysl` (`drop_block_locs`, `drop_inst_locs`) · Decided (Claude, 2026-12-17, D1474)*
+
+**Question:** D22's check "every location before a pass appears after it, alone or fused, unless the
+operation was deleted as dead" — how is "deleted" known?
+**Decision:** the pass says so where it deletes: `drop_loc(l)` adds `l`'s places to the function's
+`dropped` list, which starts empty for each pass's output (it is not inherited by a function written
+again). A place gone and not declared is lost.
+**Alternatives:** infer deadness by re-running liveness on the before-function (an operation whose
+results were unused, or a block unreachable) — it cannot see a constant fold or an operand rewrite,
+which delete live code; a tombstone operation left in the body — every pass would have to skip it;
+accepting any loss in a pass marked "may delete" — it hides exactly the bugs the check is for.
+**Why:** only the pass knows why the code went; declaring it at that point costs one call, and a
+declaration that is wrong is visible in review, where an inference that is wrong is not.
+
+## D1475. The survival check runs after every rewrite on validation's switch
+*2026-12-17 · `ir.md` § Source locations · `ir/…/survival.sysl`, `opt/…/validate.sysl` (`validated_write`), `backend/…/pipeline.sysl` (`pipeline_compile`, `pipeline_final`) · Decided (Claude, 2026-12-17, D1475)*
+
+**Decision:** the places an operation in a listed block, or an inlined scope's call, holds before the
+pass are compared with those after; a place neither held nor declared deleted refuses the pass:
+``@f: pass `p` lost the source location #12:7: no operation holds it after the pass, and the pass
+deleted none there`` (all of them, in order, when several). It runs where D1380's validation runs —
+every pass-manager and module-phase rewrite — and in the backend after legalisation, flattening,
+selection, allocation and the frame pass, when the checkers verify and validate. Selection makes no
+MIR function for a declaration, so its check pairs each defined function with its own MIR.
+**Alternatives:** a separate switch; an always-on check.
+**Why:** one switch means the suites, the bench's compiles and the fuzzer run it with no new plumbing,
+and a plain compile pays nothing (the A64 bytes and compile time of a plain `cmit` are unchanged).
+
+## D1476. An e-graph class's location fuses every operation that became one of its nodes
+*2026-12-17 · `ir.md` § Source locations · `opt/…/graph.sysl` (`merge_loc`, `written_locs`, `skeleton_loc`, `drop_unwritten`), `opt/…/select.sysl` (`mach_loc`, `mach_emit`) · Decided (Claude, 2026-12-17, D1476)*
+
+**Decision:** a hash-cons hit, a redundant pinned operation or load, an unfrozen value fuse the new
+operation's location into the node's; at elaboration each class's location (its nodes' and its unions'
+fused) goes to the operation written for its extracted node. A class whose value nothing writes is
+declared deleted; a skeleton operation reading a leaf carries the leaf's places. A machine node (a
+derived rule's form) holds the fused location of every node its pattern matched, so a `madd` holds the
+`add`'s place and the `mul`'s.
+**Alternatives:** the first location wins (before); the extracted node's own location only.
+**Why:** the extracted node is often not the one the source wrote (a `mul` chosen as `shl`); the
+class is what the source wrote, so its places are the honest ones.
+
+## D1477. Inlined-at is the inlined scope's call place, not a chain in every location
+*2026-12-17 · `ir.md` § Source locations · `opt/…/inline.sysl` · Decided (Claude, 2026-12-17, D1477)*
+
+**Decision:** keep D877's scopes: an inlined body's places name a scope, whose `#` is the call's place;
+the survival check counts a scope's call as held. A callee's fused location is fused again in the new
+scope.
+**Alternatives:** MLIR's `CallSiteLoc(callee, caller)` per location.
+**Why:** one entry per inlined call instead of one per location, and nested inlining is a chain of
+scopes already.
+
+## D1478. Legalisation and the structured passes keep each place or declare it deleted
+*2026-12-17 · `ir.md` § Source locations · `legal/…/legalise.sysl` (`region`), `opt/…/promote.sysl`, `opt/…/rotate.sysl` (`exit_loc`), `opt/…/module.sysl` · Decided (Claude, 2026-12-17, D1478)*
+
+**Decision:** every operation of an expansion carries the expanded operation's location (it already
+did); an unreached block and an operation rewritten to no operation are declared deleted. Promotion
+declares the replaced accesses and the code after a block's end; rotation's guard `yield` and latch
+`break`, which leave in place of the top test's `break`, fuse its place with their own; the module
+phase's fold declares folded operations and unreached blocks.
+**Why:** each of these was a loss the check found on the suites or the bench; each is a deletion or a
+move the pass knows it makes.
+
+## D1479. Selection fuses what an instruction covers; trap blocks are shared by source position
+*2026-12-17 · `mir.md` § Selection, `ir.md` § Source locations · `a64/…/select.sysl` (`fold`, `trap_block`, `trap_place`, `select_or_drop`), `a64/…/calls.sysl` · Decided (Claude, 2026-12-17, D1479)*
+
+**Decision:** an instruction holds its IR operation's location fused with each folded operation's (an
+address, an offset, a shift amount, a narrowing `trunc`); a derived form's interior operations arrive
+already fused into its operations' locations by the back session (D1476). A trap block is keyed by
+the file, line and column of the first place of the check's own IR location (no scope), as the single location was before, and its `brk` holds every sharing check's
+location fused. An operation selected as no instruction, a block never reached, and an operation
+that waited for its user and was never read (a `va.end`'s address) are declared deleted. A memory operand folded by allocation into its family's memory form (D1450's `foldOp`) keeps
+the instruction's location.
+**Alternatives:** key trap blocks by the whole (fused) location — more trap blocks, different bytes.
+**Why:** the A64 code is byte-for-byte what it was, and the `brk` still names every check that reaches
+it.
+
+## D1480. A promoted access that writes nothing is declared deleted
+*2026-12-17 · `ir.md` § Source locations · `opt/…/promote.sysl` (`inst`, `write`) · Decided (Claude, 2026-12-17, D1480)*
+
+**Decision:** promotion rewrites a load or store of a promoted slot to a value; when an operation's
+rewrite adds no operation, its location is declared deleted.
+**Why:** the value it became has no operation to hold a place; the alternative, fusing into the next
+user, puts a load's line on an unrelated operation.
+
+## D1490. One function assembler for every description-encoded target
+*2026-12-17 · `backend/asm.sysl`*
+
+**Question:** what turns a final MIR function — selected, allocated and framed — into bytes and
+relocations on Bitty8, the 48K and every later description-encoded target?
+**Decision:** one shared assembler, `assemble_func[T](f, regs, link)`, reading only the description and
+the format's link description (`obj.TargetDesc`). It lays the blocks out in the body's order, each
+block's start a label, and writes each instruction by the codec (`encode_with`). A function's code keeps
+the **greatest common divisor of the target's encoding lengths** as its alignment (Bitty8 1, the 48K 2,
+A64 4), so every instruction stays on its grid. `module_code` places a module's functions one after
+another at that alignment and hands `obj`'s `assemble` a `Code`, which adds the module's data sections
+and the symbol table. A64 keeps its hand-written encoder (`a64/`), whose output does not change.
+**Alternatives:** *an assembler per target*: Bitty8 and the 48K would each own a copy of layout,
+relaxation and relocation code that the description already determines. *Text out, the project's
+assembler in*: it would make EMIT depend on `b8as`/`k48as` at run time and lose the derived checks.
+**Why:** everything an assembler needs is already in the description (encodings, guards, ranges), so
+the code is target-neutral. This is LLVM's `MCAssembler` without the per-target `MCAsmBackend` and
+`MCCodeEmitter`, which the description replaces.
+
+## D1491. Layout grows each instruction from its shortest way and never shrinks it
+*2026-12-17 · `backend/asm.sysl`*
+
+**Question:** how is the layout's fixed point found when an instruction's length depends on where its
+target is?
+**Decision:** each instruction has **ways**: its form's encodings, then the description's relaxations
+of it (D1492), ordered by length, encodings first among equals. Every instruction starts at its first
+way. A pass computes every address from the current ways, then moves each instruction whose way does
+not hold to the next way after it that does. It never moves back. The passes repeat until none moves.
+**Termination:** a pass that does not finish moves at least one instruction one way on, and no
+instruction has more ways than its form's encodings and relaxations, so there are at most Σ(ways − 1)
++ 1 passes. The toy test `asm_growth_is_monotone_where_a_shorter_way_would_hold_again` has a form whose
+short encoding holds only when the branch itself is long (`within(t, 4, 6)` one byte before its target).
+Under "each pass takes the shortest way that holds now", that case flips for ever. Here it settles in
+two passes. An instruction with no way left is refused, and its shortest way gives the reason
+(`'AxNear' at 0: label 't' of 'AxNear': 128 is not within -128 to 127`), with ", and no relaxation of it
+reaches" where it had one.
+**Alternatives:** *start long and shrink*: not optimal, and it oscillates under the same guards.
+*Szymanski's optimal assignment*: optimal only for monotone span functions, and NP-hard once alignment
+or guards like D1000's enter. *Recompute from shortest each pass*: does not terminate (the test above).
+**Why:** monotone growth is what `k48as` does (`isa79/docs/asm-syntax.md` § Choosing the encoding), so
+the images agree. It needs no per-target code, and its termination is a counting argument, not a hope.
+
+## D1492. A relaxation is target data: steps going to the target or past the branch
+*2026-12-17 · `backend/asm_desc.sysl`, `backend/asm_check.sysl`*
+
+**Question:** how does a description say what a branch becomes where no encoding of it reaches — above
+all a conditional branch with no long form?
+**Decision:** `TargetDesc.relaxes` lists `relaxation(form, label, steps)`. Each step is a form, the
+operand holding the address, and where it goes: `RxTarget` (the branch's target) or `RxPast` (the
+instruction after the relaxation). A conditional branch with no long form becomes **its inverse over a
+long jump**: Bitty8's `JZ t` is `JNZ past; JMP t`. The description names the inverse, and the
+assembler holds no rule about conditions. Each step is written with its shortest encoding whose guards
+do not read the address (`step_encoding`), so a relaxation's length is fixed. The checks refuse:
+- a label that is no label;
+- another value or label on the branch;
+- no steps;
+- a step with no address operand, with other value operands, or with no encoding;
+- a step whose every encoding reads the address;
+- no step to the target.
+`relax_proof` runs the branch and the steps from every state of the target's state units and requires
+the same destination ("to the target" or "past") and the same results, states and stores. A wrong
+inverse (`bz` over the jump in place of `bnz`) is refused with the states that tell it apart.
+**Alternatives:** *`relaxes_to` per form* (the earlier spec): one link names a longer form, but it
+cannot say "inverse over a jump", which needs two forms and a second destination. *A hook*: it could
+not be proved.
+**Why:** the sequence is data the proof can check, and the same shape serves every inverted-branch
+machine (6502, Z80, Thumb-1).
+
+## D1493. Symbol twins: a symbol and an addend where a final form has an address
+*2026-12-17 · `backend/asm_desc.sysl`, `b8/ops.sysl`, `k48/ops.sysl`*
+
+**Question:** Bitty8's and the 48K's forms carry only numbers, so how does final MIR say `CALL puts` or
+`LD A, #lo(table+3)`?
+**Decision:** like the frame twins (D1352), a **symbol twin** is a syntax-only form with `@operand sym`
+(a name, a `GlobalId` or a `FuncId`) and `@immediate add`. A `SymRole` in `Roles.symbols` names its
+final form, the operand that holds the address, and the part of it: `.pc_relative()` for a distance,
+and `.part(shift, bits)` for the bits from `shift` up (`bits` of them, 0 for all). The assembler writes
+the twin as its final form with that operand as zeros, and adds a relocation (D1494). The checks refuse:
+- a second role for one twin;
+- a twin that is its own final form, or that has an encoding;
+- a final form with no encoding;
+- a symbol that is no symbol, an addend that is no immediate;
+- an operand that holds no address;
+- a label that is not PC-relative, or that is a part;
+- a part past the address width;
+- other operands that differ from the final form's.
+`sym_proof` runs the twin at several symbol addresses and addends against the final form with the
+operand set to the part the role names, and requires the same end, results, states and stores. In the
+proof a jump to the next instruction counts as going on (D1499). Bitty8 has twelve twin shapes (33
+forms) and the 48K seven (13 forms).
+**Alternatives:** *a symbol operand on every form*: every form would have two shapes, and the frame
+twins already show the pattern. *Symbols resolved before encoding*: impossible for an external
+symbol.
+**Why:** the twin states in semantics what the instruction does with the symbol, and the proof holds
+the role to it. A role that names the wrong byte is refused at `verify_target`, not found at link time.
+
+## D1494. A relocation kind is derived from the bits, not listed
+*2026-12-17 · `backend/asm_reloc.sysl`*
+
+**Question:** how does the assembler know which relocation kind of a format writes an operand?
+**Decision:** by matching bit maps. An encoding sends each bit of the address (through the role's part,
+the field's scale and bias, and the pattern's letters) to an instruction bit. A kind of the format's
+link description (D565) sends each value bit (through its scale and fields) to a bit of the bytes it
+patches. The kind that writes the operand is the first whose map equals the encoding's at some byte,
+with the same formula (absolute or PC-relative). A whole address must keep the kind's scale; a part
+takes it as 0. The **addend** absorbs the field's bias and, for a PC-relative kind, how far into the
+instruction the patched bytes start: Bitty8's `JR` gets REL8 at byte 1 with addend −1 (D1133). An
+encoding no kind fits is **local**: a reference through it is refused (`'AxBrS' refers to 'far', and no
+encoding of 'AxBr' has a relocation of bitty8-none that writes 't'`). `reloc_table(link, t)` lists every
+role and every relaxation's address with the kind it gets, and each target's test asserts the list.
+**Alternatives:** *a hand-written `reloc(format, kind)` table* (D161): it can disagree with the
+encoding, and nothing would check it.
+**Why:** both sides are already data, so the table follows from them. A disagreement cannot exist,
+because there is no second statement to disagree with.
+
+## D1495. A relaxation's absolute jump is relocated against its own function
+*2026-12-17 · `backend/asm.sysl`*
+
+**Question:** Bitty8's long jump (`JMP nn`) is absolute, so a relaxed branch to a label inside the
+function needs an address the assembler does not know. What does it refer to?
+**Decision:** the function's own symbol, plus the label's offset as the addend (`3 abs16 main 133`).
+No local symbols are made.
+**Alternatives:** *a local symbol per label* (as `b8as` writes `main.skip`): more symbols, and the same
+image.
+**Why:** the function's symbol always exists, and the linker gives the same bytes (checked against
+`b8ld`).
+
+## D1496. Bitty8: `JR` relaxes to `JMP`, and each `Jcc` to its inverse over `JMP`
+*2026-12-17 · `b8/describe.sysl`*
+
+**Question:** what does Bitty8 do past −126…129 bytes?
+**Decision:** `JR t` becomes `JMP t`. `Jcc t` becomes `Jcc' +3; JMP t`, where `b8_inverse` pairs Z/NZ,
+C/NC, N/NN, V/NV, LT/GE and GT/LE. All thirteen relaxations are proved (D1492). The 48K's `Bcc`
+reaches ±1 MB through its 32-bit encoding (D1000), so it needs no relaxation.
+**Alternatives:** none worth having. Bitty8 has no long relative branch.
+**Why:** it is what `b8cc` writes by hand.
+
+## D1497. A branch falls through only to the next block
+*2026-12-17 · `backend/asm.sysl`*
+
+**Question:** a conditional branch in MIR has two successors and its form one label. Where does the
+second go?
+**Decision:** a branch whose successors are one more than its form's labels falls through to the last
+successor, which must be the next block in the layout. Otherwise it is refused (`'AxBz' falls through
+to block 2, which does not follow block 0`). Any other count is refused too.
+**Alternatives:** *insert a jump*: that is block placement's job, before the assembler.
+**Why:** the assembler writes what it is given, and a missing jump is a bug upstream.
+
+## D1498. A host-made address has its step's width
+*2026-12-17 · `backend/sem.sysl`*
+
+**Question:** `eval_sem` held every step's value to its width except frame addresses and symbols. Is
+that right?
+**Decision:** no, and it is fixed. `SoFrame`, `SoSlotAt` and `SoSymAt` are masked like every other
+step, so a 16-bit `sym + add` past 0xFFFF wraps (`sem_an_address_the_host_makes_has_the_steps_width`).
+The symbol proof found the bug: `ST [counter−1], A` stored at 0x1040F.
+**Alternatives:** *masking in each host*: every host would have to remember to do it.
+**Why:** a step's value has its width. That is the vocabulary's own rule (D932).
+
+## D1499. In a proof, a jump to the next instruction is going on
+*2026-12-17 · `backend/asm_check.sysl`*
+
+**Question:** a twin of a conditional branch to a symbol must say "jump to `sym` or to the next
+instruction" (`select(z, sym, next)`), while its final form says "branch to `t`, or go on". Are those
+the same?
+**Decision:** yes. The proof reads a jump to the instruction's next address as going on, on both sides.
+**Alternatives:** *a conditional jump step in the vocabulary*: a step that exists only to spell this.
+**Why:** the two mean the same thing, and the proof compares meanings.
+
+## D1500. The 48K: `%pclo` measures from its own instruction
+*2026-12-17 · `k48/describe.sysl`, `k48/semantics.sysl`*
+
+**Question:** `LA rd, sym` is `ADDPC` then `ADDI`, both measuring from the `ADDPC`
+(`isa79/docs/object-format.md`), but a twin's semantics can see only its own pc. What does `ADDI d, s,
+%pclo(sym+a)` mean?
+**Decision:** it adds the low 11 bits of `sym + a − pc`, where pc is its own address. A selector making
+`LA` gives the `ADDI` an addend 4 more than the `ADDPC`'s, exactly as `k48as` writes PCLO11's addend. The
+proof holds the role to that meaning. The test links `ADDPC table+0; ADDI table+4` to `k48as`'s `LA r2,
+table` image byte for byte.
+**Alternatives:** *a paired twin of two instructions*: a form is one instruction.
+**Why:** it is the object format's own convention, stated as semantics.
+
+## D1501. A twin's addend has the format's addend range
+*2026-12-17 · `b8/describe.sysl`, `k48/describe.sysl`*
+
+**Question:** what range does `add` take?
+**Decision:** what the format's relocation can hold: −32768…32767 for `.b8o` (a 16-bit wide field) and
+the signed 32 bits of `.k48o`.
+**Alternatives:** *any i64*: an addend the writer then refuses.
+**Why:** an addend the object cannot carry is refused when the twin is made, not when it is written.
+
 ## D1510. A description-driven target selects through a shared selector, with no hand code of its own
 *2026-12-17 · `backend/select_desc.sysl`, `b8/level.sysl`*
 
@@ -12176,3 +12499,56 @@ selected functions, as A64's selection does.
 **Alternatives:** *always widening to the limb*: the stack slot's store would then need a 16-bit form,
 where the convention placed one byte.
 **Why:** the convention's placement says the width, so the selector reads it from the convention.
+
+## D1522. The shared selector keeps every place as A64's selection does
+*2026-12-17 · `backend/select_desc.sysl`*
+
+**Question:** the survival check (D1475) runs after selection. How does the shared selector keep each
+operation's source place?
+**Decision:** the same way as A64's (D1479). Each instruction gets the location of the IR operation it
+was selected for. An operand selected on demand gets its own location, and the location in use is put
+back afterwards. An operation folded into another's instruction fuses its place into that instruction's
+location:
+- a compare folded into its branch;
+- an address or constant offset folded into a memory form;
+- an operand a rule's pattern covers.
+
+These are declared deleted:
+- an operation that selected no instruction holding its place (a `freeze`, a pointer cast, an `assume`,
+  a `select` with a poison side);
+- every operation of a block the walk never reached;
+- an operation set aside for a user that never folded it.
+
+**Alternatives:** *the place of the operation at the head of each block*: the debugger would then stop
+at the wrong line, and the check would refuse it.
+**Why:** a description-driven target owes the debugger the same places as a hand-written one, and
+sharing the rule means one implementation for every such target.
+
+## D1540. The global a pointer parameter is sampled with is one whose address escapes
+*2026-12-17 · `opt/…/validate.sysl` (`writable_global`, `sample_args`) · supersedes D1381's choice of global*
+
+**Question:** `cmit -O1 --validate cmit/tests/c/state.c` (and `-O2`) was refused: "the pass
+'constant-globals' changed what @machine_reset does: on sample 3, (ptr @state_names), it gave ret before
+and UB 1 … copy.overlap: its destination: @state_names is constant after". `@state_names` is internal,
+only loaded from, and its address escapes nowhere, so `constant-globals` makes it constant (D673);
+sample 3 handed `@machine_reset`'s pointer parameter that same global, and the struct copy through the
+parameter became a write to a constant. Is the pass wrong, or the sample?
+**Decision:** the sample. A global whose address escapes nowhere reaches no parameter: no caller in
+the module passes it and none outside can name it, so a run that hands it to a parameter is a context
+no program can create, and a pass reasoning over the whole module (`constant-globals`; alias analysis
+treating a parameter as unable to reach such a global) is entitled to ignore it. Sample 3 now gives a
+pointer parameter the first global that is defined here, not constant, and whose address escapes
+(`escaped_globals`: exported, its address stored, passed, returned, or held by another global's
+value); with none, a fresh object as before. The A64 output of every compile is unchanged — only
+`--validate`'s inputs moved — and the eight `--validate` compiles of `cmit/tests/c` at `-O1` and `-O2`
+now pass (`driver/…/tests_validate.sysl`).
+**Alternatives:** have `constant-globals` keep a global the validator might pass (a pessimisation
+bought for the checker's sake, and wrong in principle: the pass is right); compute the sample from
+the module after the pass (the reference and the rewritten run must share their arguments); refuse
+only writes the reference did not also make (the reference's write was legal when the global was
+writable, so the outcomes genuinely differ — the input is what is impossible); have cmit mark a
+`static const` object constant itself (worth doing for its own sake, but it would only hide this
+case: a non-`const` static that is never written is made constant by the same pass).
+**Why:** translation validation owes the pass exactly the contexts the program can produce; an
+input outside them refuses correct optimisations, and every whole-module fact a later pass uses
+(escape, constness, alias) would meet the same false refusal.
