@@ -8385,6 +8385,30 @@ two copies drift. That drift is the order-of-checkers problem D195 exists to pre
 **Why:** this is D129 as written. The pipeline was built inside the first target before a second
 existed, and the move costs least now.
 
+## D974. "No high-level IR above the IR" applies inside EMIT; a front end may keep its own
+*2026-12-17 · `design.md` § Design in brief, § What EMIT takes from MLIR; `foundation.md` O2 · Decided (Claude, 2026-12-17, D974)*
+
+**Question:** the design says there is no high-level IR above the IR, and it leaves out MLIR's
+`linalg`, `tensor` and `affine`. A Fortran-class front end (nex, or a Fortran compiler) needs
+whole-array operations, fusion, temporary elimination and named kernels such as `matmul`. Does the
+rule forbid that layer?
+**Decision:** no. The rule is about EMIT: EMIT holds one IR with a closed operation set, and it has no
+dialect above it. A front end may keep its own high-level IR, as Flang keeps HLFIR and FIR, Rust MIR
+and Swift SIL, and lowers it to EMIT's loops. Array fusion, temporary elimination and the choice of a
+library kernel are the front end's, because they depend on its language's rules. Such a layer should
+define its meaning by its lowering into EMIT IR, so that its rewrites can be checked by lowering both
+sides and comparing them in the interpreter. What EMIT owes such a front end is below the array
+level: aliasing facts (O2), dependence analysis over its structured loops, vectorisation, and
+parallel runtime support. O2's model must express Fortran's rule as well as C's `restrict`: a dummy
+argument that is modified may not be reached through any other name during the call.
+**Alternatives:** *Array operations in EMIT's IR*, as `linalg` in MLIR: they would need their own
+interpreter semantics, poison rules and proofs, for a gain only array languages use, and each such
+language's rules about copies and aliasing differ. *Leave the rule's wording as it was*: it reads as
+forbidding a front end's own IR, which no back end can or should forbid.
+**Why:** this is how every serious front end on LLVM already works (Flang's optimisation happens in
+HLFIR), and it keeps EMIT's closed, interpretable, provable core. EMIT's structured loops make the
+dependence analysis that `affine` provides an analysis rather than a dialect.
+
 ## D990. Both descriptions first; the 48K runs first, Bitty8 after the allocator items
 *2026-12-16 · `retro-targets.md` § 9 · revisits D8*
 

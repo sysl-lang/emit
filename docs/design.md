@@ -53,8 +53,10 @@ front end (cmit, later sysl, …)
 - **MIR** ([`mir.md`](mir.md)): the same function with virtual registers, then physical ones; target instructions; stack
   slots; register-class constraints. One representation from selection to encoding, and it
   shares its skeleton with the IR (What EMIT takes from MLIR, below).
-- **No high-level IR above the IR.** Aggregates stay memory layouts; structured control flow is in
-  the IR itself (below), not in a layer of its own.
+- **No high-level IR above the IR, inside EMIT.** Aggregates stay memory layouts; structured
+  control flow is in the IR itself (below), not in a layer of its own. A front end may keep its own
+  high-level IR above EMIT's, as Flang keeps HLFIR, Rust MIR and Swift SIL; array fusion and
+  temporary elimination belong there. **Decided (Claude, 2026-12-17, D974).**
 - **The optimiser** ([`optimizer.md`](optimizer.md)): an acyclic e-graph over the IR's pure
   operations on its effect skeleton, with rules that are proved data and selection done as
   extraction over the same graph (D250, D258).
@@ -147,7 +149,9 @@ out the ones that would cost EMIT its stated semantics or its compile speed.
   generates its operations from TableGen. That costs compile speed. EMIT keeps fixed-size records
   in arenas (Storage, below) and descriptors written in sysl.
 - **High-level dialects** (`linalg`, `tensor`, `affine`). "No high-level IR above the IR" is
-  decided above. Polyhedral loop work, if it comes, is an analysis over the IR's loops.
+  decided above, and it means inside EMIT (D974): a front end that needs array operations keeps
+  them in its own IR and lowers them to EMIT's loops. Polyhedral loop work, if it comes, is an
+  analysis over the IR's loops, which stay structured.
 
 **Decided (user, 2026-12-10):** the seven ideas taken above, with a closed operation set and no
 open dialects.
