@@ -1,7 +1,6 @@
 module sh.sysl.emit.backend
 
 import sysl.buf.{Buf, buf}
-import sh.sysl.emit.ir.{count_of}
 
 // The target description (`docs/backends.md § The target description`, D150, D851–D855): a target's
 // register file and, for each form of its op type, the form's operands, constraints, assembly syntax and
@@ -112,14 +111,18 @@ struct Alias
     when: Buf[When]
     syntax: string
 
-// What fills a field of the encoding: an operand's value, or a constant, which is how a parameter of the
-// form reaches its bits.
+// What fills a field of the encoding: an operand's value, divided by its range's scale; a constant, which
+// is how a parameter of the form reaches its bits; or a part of an operand's value (D1051): its bits from
+// `lo` up, after dividing it by `scale` (0 for the operand's own) and, where `invert` says, complementing
+// it — the 48K's loop counts back as `~(off / 2)`. Parts of one operand in several fields are how a
+// manual's scattered immediates (`{op5[0], x, s}`, A64's `immhi:immlo`) are drawn.
 enum FieldSrc derives Eq
     FsOperand(name: string)
     FsConst(v: u64)
+    FsPart(name: string, lo: u32, scale: i64, invert: bool)
 
 // A field of the pattern, by its letter, and what fills it.
-struct Bind
+struct Bind derives Eq
     letter: string
     src: FieldSrc
 
@@ -129,21 +132,66 @@ bind(letter: string, name: string) -> Bind = Bind(letter, FsOperand(name))
 // Field `letter` holds the constant `v`.
 bind_const(letter: string, v: u64) -> Bind = Bind(letter, FsConst(v))
 
+// Field `letter` holds operand `name`'s value divided by `scale` (0: its own), complemented where
+// `invert` says, from bit `lo` up.
+bind_part(letter: string, name: string, lo: u32, scale: i64 = 0, invert: bool = false) -> Bind = Bind(letter, FsPart(name, lo, scale, invert))
+
+// A condition on an instance's operands under which an encoding may be written (D1000, D1050): two
+// operands hold the same number (a two-address short form's `rd = rs`); an operand holds a number, or
+// does not; an operand's value lies in a narrower range (a short form's small immediate). An operand
+// whose value a guard fixes needs no field.
+enum Guard derives Eq
+    GdSame(a: string, b: string)
+    GdIs(name: string, v: i64)
+    GdNot(name: string, v: i64)
+    GdIn(name: string, r: ImmRange)
+
+same(a: string, b: string) -> Guard = GdSame(a, b)
+equals(name: string, v: i64) -> Guard = GdIs(name, v)
+differs(name: string, v: i64) -> Guard = GdNot(name, v)
+within(name: string, lo: i64, hi: i64, scale: i64 = 1) -> Guard = GdIn(name, ImmRange(lo, hi, scale))
+
+// One way to encode a form (D1000): a pattern of whole bytes (`encoding.sysl`), each field bound, and
+// the guards every one of which must hold for this encoding to be written. A form's encodings are tried
+// shortest first, and among equals in the order given; an encoding with no guard holds always.
+struct Encoding derives Eq
+    pattern: string
+    binds: Buf[Bind]
+    guards: Buf[Guard]
+
+encoding(pattern: string, binds: []const Bind, guards: []const Guard = []) -> Encoding
+    var bs: Buf[Bind] = buf()
+    var gs: Buf[Guard] = buf()
+
+    bs.extend(binds)
+    gs.extend(guards)
+    Encoding(pattern, bs, gs)
+
 // One form's description: its operands in the order an instance gives their values, its constraints,
-// its syntax template (`syntax.sysl`), its encoding — a 32-bit pattern (`encoding.sysl`) with each field
-// bound, or none yet (D898) — its effects on named machine state, its aliases, whether the target
-// checks its operands' classes with its own code (D896), and its semantics (`sem.sysl`, D930), which a
-// form may not have yet while no form of its target has any (D937).
+// its syntax template (`syntax.sysl`), its encodings — none yet (D898), one, or several with guards
+// (D1000) — its effects on named machine state, its aliases, whether the target checks its operands'
+// classes with its own code (D896), and its semantics (`sem.sysl`, D930), which a form may not have yet
+// while no form of its target has any (D937).
 struct Desc[C]
     operands: Buf[OperandDesc[C]]
     constraints: Buf[Constraint]
     syntax: string
-    pattern: string
-    binds: Buf[Bind]
+    encodings: Buf[Encoding]
     effects: Buf[Effect]
     aliases: Buf[Alias]
     own_classes: bool
     sem: Option[Sem] = None
+
+    // This description, encoded `pattern` too where every guard of `guards` holds.
+    encoded(self, pattern: string, binds: []const Bind, guards: []const Guard = []) -> Desc[C]
+        var d = self
+        var es: Buf[Encoding] = buf()
+
+        // A list of its own, so the description it was made from keeps its encodings.
+        es.extend(self.encodings.view())
+        es.push(encoding(pattern, binds, guards))
+        d.encodings = es
+        d
 
     // This description, setting state `s` too.
     sets(self, s: string) -> Desc[C]
@@ -191,15 +239,19 @@ struct Desc[C]
         d
 end Desc
 
+// A description encoded `pattern`, with no guard; with an empty pattern and binds, none yet (D898). A
+// pattern of "" with binds keeps them, so `verify_target` can say a binding has no pattern.
 desc[C](operands: []const OperandDesc[C], syntax: string, pattern: string, binds: []const Bind, constraints: []const Constraint = []) -> Desc[C]
     var os: Buf[OperandDesc[C]] = buf()
-    var bs: Buf[Bind] = buf()
+    var es: Buf[Encoding] = buf()
     var cs: Buf[Constraint] = buf()
 
     os.extend(operands)
-    bs.extend(binds)
     cs.extend(constraints)
-    Desc(os, cs, syntax, pattern, bs, buf(), buf(), false)
+
+    if pattern != "" || binds.len > 0 then es.push(encoding(pattern, binds))
+
+    Desc(os, cs, syntax, es, buf(), buf(), false)
 
 // A description with no encoding yet (D898).
 syntax_desc[C](operands: []const OperandDesc[C], syntax: string, constraints: []const Constraint = []) -> Desc[C] = desc(operands, syntax, "", [], constraints)
@@ -226,12 +278,21 @@ class_desc[C](class: C, name: string, bank: u32, regs: []const PReg, bits: u32 =
     ClassDesc(class, name, bank, rs, bits)
 
 // A bank's registers as the platform uses them (D129): the ones the allocator hands out, the ones it
-// never does, and the allocatable ones a callee keeps.
+// never does, and the allocatable ones a callee keeps; and the register that reads as zero and ignores
+// what is written to it, if the bank has one (the 48K's `r0`, D1054), which must be reserved.
 struct BankDesc
     name: string
     allocatable: Buf[PReg]
     reserved: Buf[PReg]
     callee_saved: Buf[PReg]
+    zero: Option[PReg] = None
+
+    // This bank, with `r` reading as zero.
+    with_zero(self, r: PReg) -> BankDesc
+        var b = self
+
+        b.zero = Some(r)
+        b
 
 bank_desc(name: string, allocatable: []const PReg, reserved: []const PReg, callee_saved: []const PReg) -> BankDesc
     var a: Buf[PReg] = buf()
@@ -243,14 +304,16 @@ bank_desc(name: string, allocatable: []const PReg, reserved: []const PReg, calle
     s.extend(callee_saved)
     BankDesc(name, a, r, s)
 
-// A target's description: its register file, its forms, and the named machine state its forms' effects
-// and semantics read and write (D932).
+// A target's description: its register file, its forms, the named machine state its forms' effects
+// and semantics read and write (D932, D991), and how many bits an address has, which its semantics'
+// loads, stores and addresses are (D1053).
 struct TargetDesc[F, C]
     name: string
     banks: Buf[BankDesc]
     classes: Buf[ClassDesc[C]]
     forms: Buf[FormDesc[F, C]]
     states: Buf[StateDesc] = buf()
+    addr_bits: u32 = 64
 
 // Every form of `F` with what `describe` says of it.
 describe_forms[F, C](describe: &Fn(F) -> Desc[C]) -> Buf[FormDesc[F, C]]
@@ -321,66 +384,3 @@ range_bits(r: ImmRange) -> u32
             n += 1
 
     n
-
-// The instruction form `fd` of target `t` encodes with operand values `vals`, given in the order of
-// `fd.desc.operands` (a register's number, an immediate's value, a label's distance); or why there is
-// none.
-encode_form[F, C: Eq](t: TargetDesc[F, C], fd: FormDesc[F, C], vals: []const i64) -> Result[u32, string]
-    val d = fd.desc
-    val ops = d.operands
-
-    if vals.len != ops.len() then return Err(s"'${fd.form.name}' takes ${count_of(ops.len(), "operand")}, not ${vals.len}")
-
-    for i in 0..<ops.len()
-        val o = ops[i]
-        val v = vals[i]
-
-        o.kind match
-            OkReg(c) ->
-                val k = class_of(t, c)
-
-                if k.is_none() then return Err(s"register '${o.name}' of '${fd.form.name}' is of class '${form_name(c)}', which has no description")
-
-                if v < 0 || v > 255 || !k.unwrap().regs.contains(PReg(v)) then return Err(s"register '${o.name}' of '${fd.form.name}': ${v} is not in class '${k.unwrap().name}'")
-            OkImm(r) ->
-                val bad = range_error(r, v)
-
-                if bad != "" then return Err(s"immediate '${o.name}' of '${fd.form.name}': ${bad}")
-            OkLabel(r) ->
-                val bad = range_error(r, v)
-
-                if bad != "" then return Err(s"label '${o.name}' of '${fd.form.name}': ${bad}")
-            _ -> return Err(s"${kind_word(o.kind)} '${o.name}' of '${fd.form.name}' has no encoding")
-
-    var fields: Buf[Field] = buf()
-
-    for b in d.binds
-        b.src match
-            FsConst(v) -> fields.push(fl(b.letter, v))
-            FsOperand(name) ->
-                for i in 0..<ops.len()
-                    if ops[i].name == name
-                        val v = vals[i]
-
-                        val n = pattern_width(d.pattern, b.letter)
-
-                        ops[i].kind match
-                            OkImm(r) -> fields.push(fl(b.letter, scaled_field(r, v, n)))
-                            OkLabel(r) -> fields.push(fl(b.letter, scaled_field(r, v, n)))
-                            _ -> fields.push(fl(b.letter, u64.wrap(v)))
-
-    encode_pattern(d.pattern, fields.view())
-end encode_form
-
-// `v`, a value of range `r`, as a field of `n` bits holds it: divided by the scale, in two's complement.
-scaled_field(r: ImmRange, v: i64, n: u32) -> u64
-    val q = u64.wrap(v / r.scale)
-
-    if n >= 64 then q else q & ((u64(1) << u64(n)) - 1)
-
-// The value of range `r` a field of `n` bits holding `f` stands for: sign-extended when the range has
-// negative values, then multiplied by the scale.
-field_value(r: ImmRange, f: u64, n: u32) -> i64
-    if r.lo < 0 && n > 0 && n < 64 && ((f >> u64(n - 1)) & 1) != 0 then return (i64.wrap(f) - (i64(1) << i64(n))) * r.scale
-
-    i64.wrap(f) * r.scale
