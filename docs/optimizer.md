@@ -182,8 +182,8 @@ from the list above.
   the target's selection rules are not yet in its graph.
 - **Legality is kept at extraction** (D1251). The target's table reaches the session as a `Legality`,
   two questions the optimiser asks without naming a target: is a type held, and is an operation over
-  these operand types (a shift by this constant amount) one the target does. A refused node, or one
-  over a refused pick, costs more than any legal choice. A width the target only moves keeps the one
+  these operand types (a shift by this constant amount) one the target does. A refused node costs
+  more than any legal choice, and a node over it at least the cost cap. A width the target only moves keeps the one
   shape legalisation gave it: no constant of it, no forwarding of its store, no sharing of it between
   readers, no rewrite of it at all.
 - The loop phase does not run on legal IR (D1252). The audit and the class-consistency samples cover

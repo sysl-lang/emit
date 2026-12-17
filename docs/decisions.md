@@ -10429,8 +10429,8 @@ picked?
 to the session as a `Legality` (the optimiser names no target and imports no legaliser): whether a
 type is held (`type_held`) and whether an operation over given operand types, a shift by a given
 constant amount, is one the target does (`op_legal`, the same answers `legal_errors` gives). A node
-the table refuses, or one over an operand whose pick is refused, costs more than any legal choice, so
-it is never picked while a legal alternative exists. A width the target only moves (an `i8` or `i16`
+the table refuses costs more than any legal choice, and a node over it at least the cost cap, so
+neither is picked while a legal alternative exists. A width the target only moves (an `i8` or `i16`
 on A64) is never folded to a constant, never known to be a constant, never forwarded from a store,
 never shared between two readers, and takes no rewrite at all: its value stays the load read by an
 `ext`, or the `trunc.wrap` read by a store or a `fill`, that legalisation made, one per reader. The
