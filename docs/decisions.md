@@ -9621,8 +9621,12 @@ multiplication by a constant still knows its low zeros where a rule turns it int
 union's facts are what either side says). *Rewrite the product's transfer functions so z3 can prove
 them at 64*: possible (a range from the operands' magnitudes, the low zeros as a sum of counts proved
 as a lemma at the count's width), and left as its own piece of work.
+The gate gives each check five minutes (`FACT_CHECK_LIMIT`, set in the query itself), five times the
+minute the record was measured at: the first workspace gate, run beside other jobs, lost two
+subtraction ranges at 64 bits to the 60 s limit, which the same checks meet when z3 runs alone.
 **Why:** the record states what is known, and the gate proves it again on every run, so the record
-cannot drift above what z3 proves.
+cannot drift above what z3 proves; the headroom keeps the machine's load from failing a proof that
+holds.
 
 ## D1103. A range is checked one bound at a time
 *2026-12-17 · `opt/smt.sysl` `fails` · D1100 · Decided (Claude, 2026-12-17, D1103)*
