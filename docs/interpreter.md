@@ -45,6 +45,10 @@ an outcome the source could have had. Equality is the special case for runs with
   same way: AArch64's NaN (the first NaN operand's, quietened) is one allowed outcome. `fneg`,
   `fabs`, `bitcast`, `select`, loads and stores keep the payload exactly and make no choice.
 
+A run's outcome counts the choices it made (`Outcome.choices`, the `freeze` operations that ran on
+poison). A run with none is deterministic, and equality is owed. A run with some is one sample of
+its set (**Decided (Claude, 2026-12-16, D1019)**).
+
 Two executions of one `freeze` operation choose independently; the uses of one result all see the
 same choice. So a pass may merge two `freeze` operations, or hoist a loop-invariant one out of a loop (the
 iterations then share one choice, which removes outcomes), but may never duplicate one or sink it
@@ -284,6 +288,49 @@ module; `main`'s
 function `run_text` (`interp/`): parse, verify, run the entry with no arguments, give the outcome;
 `run_func` runs any function of a verified module with integer and pointer arguments (a pointer from
 outside has no provenance).
+
+## The fuzzer
+
+`fuzz/` (`emit-fuzz`) is D272 item 6. It generates valid IR from a seed, runs each program wherever
+EMIT can run it, holds every run to this interpreter's, and shrinks a program that disagrees.
+
+- **The generator** (`gen.sysl`) is deterministic per seed. Its programs have no undefined behaviour
+  by construction (D1012). They use:
+  - every integer operation in every mode, at widths drawn from `i1`, `i8`, `i32`, `i64` and a few
+    of `i2`–`i128` per program;
+  - loads and stores through every way a pointer is made, volatile and atomic accesses, `copy`,
+    `fill`, `alloca` with `stack.save` and `stack.restore`;
+  - direct and indirect calls of helper functions, and tail calls when unlimited;
+  - `if`, `loop` and `block` nested to a depth, escapes by `break` and `continue`;
+  - diamonds, switches and loops of plain blocks;
+  - floats observed through their bits with NaN made one (D1015);
+  - `trap` and `unreachable` in arms never taken.
+
+  `Config.only` restricts a program to one family. `Config.limits` leaves out what the AArch64 back
+  end refuses today (D1013).
+- **The oracle** (`oracle.sysl`, D1017–D1020) takes as its reference this interpreter's run of
+  `@fuzz() -> i64`, with `freeze` choosing zero. It compares that reference with the runs below, at
+  `-O0` and `-O1`:
+  - this interpreter at every IR stage, with zero and two random `freeze` seeds;
+  - the MIR interpreter on the selected, allocated and final MIR;
+  - the program linked by EMIT's own linker and run natively.
+
+  A reference that froze poison (`Outcome.choices`, D1019) is one sample of a set, and its program
+  is counted, not compared.
+- **The reducer** (`reduce.sysl`, D1021–D1022) shrinks the program's model while the oracle's key
+  holds. That key is the verdict, the first run that disagreed, and a refusal's or a crash's text. It
+  writes the reduced IR text.
+- **Campaigns** run as marshal jobs of kind `fuzz` (D1023):
+  - `emit-fuzz campaign --seed S --count N [--native] [--unlimited]` runs a campaign.
+  - `emit-fuzz reduce --seed S` shrinks a program.
+  - `emit-fuzz judge FILE` judges a program.
+  - `emit-fuzz mir FILE` prints a program's selected MIR.
+
+  The suite keeps seeds 0–499, and each reduced case as its own test (D1024).
+
+Set inclusion over enumerated choices, `--nan=random`, threads, and observing host calls and
+`volatile` accesses as a trace are not built. Until they are, the fuzzer compares deterministic runs
+only.
 
 ## Deferred, collected
 

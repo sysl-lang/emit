@@ -8567,3 +8567,238 @@ frame pointer, the frame roles, the jump-table role and the state roles. The sha
 and 12) price an encoding's size by its operands and run the catalogue search of D999.
 **Why:** each of these is cheap while the step is being built and costly to retrofit after A64 is
 the only user of the shape.
+
+## D1010. The IR fuzzer is a workspace member, `fuzz`, with a command, `emit-fuzz`
+*2026-12-16 · `interpreter.md` § The fuzzer · closes `foundation.md` C7*
+
+**Question:** where does D272 item 6's fuzzer live?
+**Decision:** in its own member, `fuzz/` (module `sh.sysl.emit.fuzz`), which depends on `ir`,
+`interp`, `opt`, `a64`, `obj` and `ld`, and builds the program `emit-fuzz`.
+**Alternatives:** *Inside `opt/`'s tests.* The oracle runs every stage down to a linked executable,
+and `opt` must not depend on the back end. *Inside `driver/`.* That ties the fuzzer to cmit's C
+front end, which it does not use.
+**Why:** a campaign is a program run through marshal, not a test. The suite keeps only the fixed
+seeds (D1024), so the fuzzer must be runnable without the suite.
+
+## D1011. Generated programs are a model of forms, printed to text and parsed by the IR's own parser
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Question:** should the generator build IR through the builder, or keep a model of its own?
+**Decision:** it keeps a model of its own (`prog.sysl`). A function holds regions, a region holds
+blocks, and a block holds operations. A plain operation is a *form*: its text with holes for operands
+(`{0}`, `{*}`), types (`{T0}`), targets (`{B0}`) and a signature (`{S1}`). The printer writes IR
+text, and the IR's parser and verifier judge it.
+**Alternatives:** *The IR's builder and arenas.* Reducing would then need an editing API: removing an
+operation, retyping a value, turning a branch into a jump. The IR does not have that API, and the
+passes have no other use for it.
+**Why:** each reduction step becomes one edit of the model, whatever the operation is. A new
+operation costs a form string. The parser and verifier check the printer on every program.
+
+## D1012. Programs are free of undefined behaviour by construction, and an invalid one is a generator bug
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Question:** should the generator filter programs or construct them?
+**Decision:** it constructs them.
+- Every value carries a *may be poison* mark. Anything that decides something, and every operand of
+  a `trap` mode, is frozen first. That covers a branch, a `switch`, an `if`, an address, a length, an
+  `assume`, a call's argument and a returned value.
+- An integer made from an address (`ptr.addr`, `ptr.expose`) never enters scope, so no run observes
+  where an object lies.
+- A pointer always points into a live object (a global, a slot, an `alloca`, a pointer parameter) at
+  an offset that keeps the access inside it.
+- A clean object takes only clean stores, and nothing copies from a dirty object into a clean one.
+- A loop counts from 0 to a bound below 8.
+- An `assume` holds by construction.
+- A `trap` or `unreachable` sits only in an arm whose condition never holds.
+
+The oracle judges a program **invalid** when it does not parse or verify, or when its reference run
+is undefined or returns poison. The tests require no invalid program over 300 seeds of both
+configurations and 30 of each family.
+**Alternatives:** *Generate freely and drop what the reference finds undefined* (Csmith's checks moved
+to run time). Most programs would be discarded, and what survived would lean toward the trivially
+defined.
+**Why:** every run then tests the compiler. A rule broken shows up as a test failure, not as a
+falsely accused pass.
+
+## D1013. `Config.limits` keeps out what the AArch64 back end refuses today
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** by default the generator writes no `popcnt`, no integer wider than 64 bits in a
+signature, no `tail call`, no `alloca` aligned above 16 and no `rna` rounding. `--unlimited` writes
+them all. A program the back end refuses is counted as **refused**, with the refusal's text.
+**Why:** a trial without limits had half its programs refused. A refusal is a limit, not a wrong
+answer, and those programs never reach the stages after the refusing one. The limits are named
+in one place, so each goes when the back end grows the feature.
+
+## D1014. A checked or poison-giving operation's operands are narrowed most of the time
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** in 85% of cases, an `add`, `sub`, `mul`, `neg`, `abs` or `trunc` in a `trap` or
+`poison` mode has its operands masked so that it cannot overflow. A division's divisor is ORed with 1
+in 90% of cases, and its dividend masked in 70%. Ten per cent of globals and slots start as poison.
+**Why:** unmasked, about one program in five froze poison somewhere. A frozen choice makes the
+program uncomparable (D1018), so those runs taught nothing. With the masks the rate is about 5%. The
+15% left unmasked still makes traps and poison often enough to test the paths that handle them.
+
+## D1015. A float is observed through its bits, every NaN made one
+*2026-12-16 · `interpreter.md` § The fuzzer · `ir.md` § Floating point, D1*
+
+**Decision:** the float family makes `f32` and `f64` values in several ways: arithmetic, `fma`, the
+signs, `fsqrt`, the minimum and maximum operations, `frem`, `itof`, `fext`, `ftrunc` and `bitcast`.
+Some operations take a static rounding mode (`rtz`, `rup`, `rdn`; `rna` only when unlimited). A
+float reaches the checksum in one of three ways:
+- through `fcmp`;
+- through `ftoi.*.sat`;
+- as its bits, with `select (fcmp.uno x, x), <the quiet NaN>, (bitcast x)`.
+
+`observe` and `dyn` are not generated.
+**Why:** a NaN's sign and payload are unspecified (D1), so only "is a NaN" is observable. The status
+flags and the dynamic mode belong to the environment, which the checksum does not read.
+
+## D1016. Atomics are single-threaded and never `.weak`
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** the atomic family makes every atomic access, read-modify-write, compare-and-exchange
+and fence, each with a valid ordering, at power-of-two widths of 1 to 8 bytes aligned to their size.
+A `cmpxchg` is never `.weak`, and it goes only to a clean object.
+**Why:** a weak exchange may fail spuriously on a machine but never does in the interpreter, so its
+outcome is a choice the run does not count. Comparing poison is a frozen choice too (D483).
+
+## D1017. A program's observable outcome is `@fuzz`'s checksum, or a trap
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** every program has an entry `func @fuzz() -> i64`. It ends by mixing up to eight
+integers still in scope and every global's bytes into an FNV-style checksum, and returns it. Wide
+values go in 64 bits at a time, and dirty globals are frozen first. The outcome is `ret 0x…` or
+`trap (kind)`. For a native run, a wrapping `@main` prints the result as sixteen hexadecimal digits
+through `putchar`. A native trap is `SIGTRAP` and says no kind, so it is held to "some trap".
+**Alternatives:** *A trace of every value through a host function.* That is more precise, but the
+MIR interpreter cannot call the host, and each call would pin values that a pass is free to move.
+**Why:** the checksum reads values and memory, so a wrong value anywhere in scope or in a global is
+seen, and every run, from the interpreter down to native code, can give it.
+
+## D1018. The runs compared, and why a program whose reference chose is not compared
+*2026-12-16 · `interpreter.md` § The fuzzer · D272 items 3 and 6*
+
+**Decision:** the reference is the interpreter's run of the input with `freeze` choosing zero. At
+`-O0` and `-O1` the oracle runs the interpreter on every IR stage the pipeline shows (input,
+promoted, rotated, rewritten, legalised, flattened). Each stage runs with zero and under two
+`--freeze=random` seeds. Then the MIR interpreter runs the selected, allocated and final MIR, and the
+program runs natively. When the reference froze poison (`Outcome.choices` > 0, D1019), its outcome
+is one sample of a set, and the program is counted as **choice** and not compared.
+**Why:** equality is only owed by a deterministic run (`interpreter.md` § What a comparison checks).
+The random seeds still matter: when a pass introduces a dependence on a `freeze` the source did not
+have, the transformed program's runs vary while the reference's do not. Set inclusion needs the
+enumeration the interpreter does not have yet; it would recover the 5%.
+
+## D1019. An interpreter run counts the choices it made
+*2026-12-16 · `interpreter.md` § What a comparison checks · spec change*
+
+**Decision:** `Outcome.choices` counts the `freeze` operations that ran on poison. A run with none is
+deterministic.
+**Why:** without the count, a comparison cannot tell a deterministic run from one sample of a set.
+
+## D1020. Six verdicts
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:**
+- **agree**: every run gave the reference outcome.
+- **disagree**: a run gave another outcome. The verdict names the first such run and what it saw.
+- **refused**: a stage refused the program, a checker or a feature not built.
+- **choice**: D1018.
+- **inconclusive**: the reference ran out of steps. A later run that runs out of steps is skipped.
+- **invalid**: D1012.
+**Why:** a refusal is not a miscompile, and a generator bug is not a compiler bug. Counting them apart
+keeps a campaign's numbers honest.
+
+## D1021. The reducer shrinks the model while the oracle's key holds
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** `reduce(p, keep, budget)` makes the following edits, each kept only when `keep` holds:
+- drops a helper, each call of it becoming constants;
+- drops an operation, each use becoming a constant;
+- turns a `br.if` or `switch` into a `br` to one target, pruning what is no longer reached;
+- turns an operand into a constant;
+- narrows a width everywhere, recasting conversions the new widths no longer allow;
+- drops globals and slots;
+- joins a block that one `br` alone reaches to the block that `br` ends.
+
+The edits repeat until a whole pass keeps nothing or the budget is spent. The predicate holds the
+**key** fixed: the verdict, the run that disagreed, and for a refusal its text with every number
+written `#`, since value and block numbers move as the program shrinks. `emit-fuzz reduce` judges each
+candidate in a child process. A panic then becomes the key `crash: <its message>` and can be reduced
+like any other.
+**Why:** a candidate that is undefined, or no longer verifies, is judged **invalid** and so changes
+the key. A reduction therefore stays valid and free of undefined behaviour without a check of its
+own. The child process is what lets a crash be reduced at all: a sysl panic ends the process.
+
+## D1022. A pointer with uses is never replaced by a constant
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** the reducer drops an operation giving a pointer only when nothing uses the pointer.
+**Why:** the IR has no pointer constant but `null`, and an access through `null` is undefined, so the
+candidate would only be judged invalid. Skipping it saves the run.
+
+## D1023. A campaign runs its seeds in a child that is restarted after a crash
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** `emit-fuzz campaign --seed S --count N [--native] [--unlimited]` starts `emit-fuzz
+judge-seeds` for the seeds left. The child prints one line per seed and flushes it. When the child
+dies, the seed after its last line is recorded as a crash with the panic's line, and a new child
+starts after that seed. The report counts each key and gives, for each finding, its first eight
+seeds and its first full line. A campaign is a marshal job of kind `fuzz`, with the seeds in its
+description.
+**Why:** one panic must not end a campaign of a hundred thousand programs.
+
+## D1024. The suite keeps fixed seeds and every reduced case
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** `fuzz/tests_regress.sysl` holds the following, all of which must agree or make a
+choice:
+- seeds 0–499 through every level and the MIR;
+- seeds 0–39 natively as well;
+- each seed that found a bug, by itself;
+- each reduced program, as its own named test.
+
+Campaigns past those seeds run outside the suite.
+**Why:** the suite stays a few seconds long, and every bug the fuzzer found stays found.
+
+## D1025. A tied result takes its operand's register only from its own part of the file
+*2026-12-16 · `mir.md` § SSA in MIR, and register allocation · bug fix (found by the fuzzer)*
+
+**Decision:** when a result is tied to an operand that dies there, the result reuses the operand's
+register only when that register is in the part of the file the result is allocated from (D130).
+Otherwise the result gets a register of its own part, and the operand is copied into it first, as
+for an operand that does not die.
+**Why:** a constant built by `movz` and tied `movk`s that lived across a call inherited a register the
+call destroys from the first `movk`, which did not live across. Where the call fixed that register
+for an argument, allocation refused ("x1 is fixed by an operation, and a value that outlives it is
+held there"). Otherwise the call overwrote the constant: a silent miscompile at `-O0` (seed 257).
+
+## D1026. A `loop`'s or `continue`'s carried operand reads the constant its use was settled to
+*2026-12-16 · `optimizer.md` § The graph, D697 · bug fix (found by the fuzzer)*
+
+**Decision:** an operand settled to a constant where its operation stands (D697) is written as that
+constant wherever the operation is written. That now includes the operands a `loop` and a `continue`
+carry into the loop's entry parameters.
+**Why:** placement counted the constant's use, but the `loop` wrote the comparison, so the
+comparison was never placed. That was a panic at `-O1` ("graph value 2 is not available where it is
+used", seed 242).
+
+## D1027. The MIR interpreter runs compiler-rt's 128-bit divisions
+*2026-12-16 · `aarch64.md` § Calls out · D95*
+
+**Decision:** `__divti3`, `__udivti3`, `__modti3` and `__umodti3` are host routines of the MIR
+interpreter, computed as compiler-rt computes them. A zero divisor, and the signed MIN / −1, stop the
+run, because compiler-rt leaves both undefined and the legaliser never calls it with either (D95).
+**Why:** before this, every program with an `i128` division stopped at "calls @__divti3, which has no
+body", and the selected, allocated and final MIR of those programs went unchecked.
+
+## D1028. The oracle has a hand for tests, as the pipeline has `tamper`
+*2026-12-16 · `interpreter.md` § The fuzzer*
+
+**Decision:** `Oracle.plant`, when set, sees each run's name and outcome before the comparison and
+may change the outcome. The tests use it to show that a disagreement planted in each of the 32 runs
+is found, and that the judgment names that run.
+**Why:** a run that is never compared looks exactly like a run that always agrees. Planting proves the
+comparison reads every run, without inventing a miscompile for each stage.
