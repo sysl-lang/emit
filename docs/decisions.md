@@ -8894,6 +8894,13 @@ for an operand that does not die.
 call destroys from the first `movk`, which did not live across. Where the call fixed that register
 for an argument, allocation refused ("x1 is fixed by an operation, and a value that outlives it is
 held there"). Otherwise the call overwrote the constant: a silent miscompile at `-O0` (seed 257).
+**The spiller counts the copy too.** A tied operand that outlives its operation (`cmpxchg`'s expected
+value, read again by the comparison after it) is copied into the result's register while every operand
+still holds its own, so that point wants one register of the result's part more than the operands. The
+spiller (D31) now evicts for it before the operands that die there leave W; the target names its tied
+operands to the spiller through `tied_use`. Without it a function whose pressure filled the file at a
+`casalb` refused at `-O0` ("no register of its part of the file is free", seed 30299 of the 100,000-seed
+campaign).
 
 ## D1026. A `loop`'s or `continue`'s carried operand reads the constant its use was settled to
 *2026-12-16 · `optimizer.md` § The graph, D697 · bug fix (found by the fuzzer)*
