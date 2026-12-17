@@ -1,0 +1,477 @@
+module sh.sysl.emit.fuzz
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{str_builder}
+
+// The reducer (D1021–D1022): a program shrunk while a predicate holds — in practice "the oracle still
+// gives the same key" (`judgment_key`), which a program that stops parsing, verifying or being free of
+// undefined behaviour cannot give, since its verdict then is `invalid`. It works on the generator's
+// model, not on text, and tries, until none of them is kept:
+//
+// 1. dropping a helper function, each call of it replaced by constants for its results;
+// 2. dropping an operation, each use of its results replaced by a constant (a `br.if` or a `switch`
+//    is instead made a `br` to one of its targets, and the blocks no longer reached go);
+// 3. making an operand a constant;
+// 4. narrowing a width everywhere it is used (`i100` to `i64`, `i32` to `i8`, …);
+// 5. dropping a global or a slot nothing names.
+//
+// Each step is kept only when the predicate holds of the result, so whatever the predicate demands is
+// kept by construction. A budget bounds the predicate's calls.
+
+// Where an operation is: its block's operations, its index there, and its function.
+struct At
+    insts: Buf[Inst]
+    k: usize
+    func: usize
+
+private walk_region(r: Region, fi: usize, out: Buf[At])
+    for b in r.blocks
+        for k in 0..<b.insts.len()
+            out.push(At(b.insts, k, fi))
+
+            for sub in b.insts[k].regions
+                walk_region(sub, fi, out)
+
+// Every operation of `p`, in a fixed order: functions in order, each region's blocks in order, each
+// operation before the regions it holds.
+ats(p: Prog) -> Buf[At]
+    var out: Buf[At] = buf()
+
+    for fi in 0..<p.funcs.len()
+        walk_region(p.funcs[fi].body, fi, out)
+
+    out
+
+// A constant standing for a value of type `t`, or `None` for a pointer, which has no constant the
+// program may access through.
+zero_of(t: Ty) -> Option[Arg] = t match
+    TPtr -> None
+    _ -> Some(AConst(t, 0))
+
+private map_arg(a: Arg, id: u32, with: Arg) -> Arg = a match
+    AVal(v) -> if v.id == id then with else a
+    _ -> a
+
+private map_args(xs: Buf[Arg], id: u32, with: Arg)
+    for k in 0..<xs.len()
+        xs[k] = map_arg(xs[k], id, with)
+
+// Every use of value `id` in function `f` made `with`.
+replace_uses(f: Func, id: u32, with: Arg)
+    var all: Buf[At] = buf()
+
+    walk_region(f.body, 0, all)
+
+    for at in all
+        val i = at.insts[at.k]
+
+        map_args(i.args, id, with)
+
+        for t in i.targets
+            map_args(t.args, id, with)
+
+// Whether operation `i` ends its block.
+is_terminator(i: Inst) -> bool
+    if i.kind != KOp then return false
+
+    val f = i.form
+
+    f.starts_with("br ") || f.starts_with("br.if ") || f.starts_with("switch ") || f.starts_with("ret") || f.starts_with("yield") ||
+        f.starts_with("break") || f.starts_with("continue") || f.starts_with("tail call ") || f == "trap" || f == "unreachable"
+
+// Whether operand `a` is value `id`.
+private names(a: Arg, id: u32) -> bool = a match
+    AVal(v) -> v.id == id
+    _ -> false
+
+// Whether value `id` of function `f` is used.
+has_uses(f: Func, id: u32) -> bool
+    var all: Buf[At] = buf()
+
+    walk_region(f.body, 0, all)
+
+    for at in all
+        val i = at.insts[at.k]
+
+        for a in i.args
+            if names(a, id) then return true
+
+        for t in i.targets
+            for a in t.args
+                if names(a, id) then return true
+
+    false
+
+// Operation `at` removed, each use of its results made a constant; false when a result is a used
+// pointer, which has no constant to stand for it.
+private drop_inst(p: Prog, at: At) -> bool
+    val i = at.insts[at.k]
+
+    for r in i.results
+        if r.ty == TPtr && has_uses(p.funcs[at.func], r.id) then return false
+
+    for r in i.results
+        zero_of(r.ty) match
+            Some(z) -> replace_uses(p.funcs[at.func], r.id, z)
+            None -> ()
+
+    at.insts.remove(at.k)
+    true
+
+// The blocks of each region of `f` that no jump reaches from the entry removed.
+prune(f: Func)
+    prune_region(f.body)
+
+private prune_region(r: Region)
+    var reached: Buf[u32] = buf()
+    var work: Buf[u32] = buf()
+
+    reached.push(r.blocks[0].id)
+    work.push(r.blocks[0].id)
+
+    while !work.is_empty()
+        val id = work.pop().unwrap()
+
+        for b in r.blocks
+            if b.id == id
+                for i in b.insts
+                    for t in i.targets
+                        if !reached.contains(t.block)
+                            reached.push(t.block)
+                            work.push(t.block)
+
+    var k: usize = 0
+
+    while k < r.blocks.len()
+        if reached.contains(r.blocks[k].id)
+            k += 1
+        else
+            val _ = r.blocks.remove(k)
+
+    for b in r.blocks
+        for i in b.insts
+            for sub in i.regions
+                prune_region(sub)
+end prune_region
+
+// The type `t` with every integer of `from` bits made `to` bits.
+private narrow_ty(t: Ty, from: u32, to: u32) -> Ty = if t == TInt(from) then TInt(to) else t
+
+private narrow_vals(vs: Buf[Val], from: u32, to: u32)
+    for k in 0..<vs.len()
+        vs[k] = Val(vs[k].id, narrow_ty(vs[k].ty, from, to))
+
+private narrow_arg(a: Arg, from: u32, to: u32) -> Arg = a match
+    AVal(v) -> AVal(Val(v.id, narrow_ty(v.ty, from, to)))
+    AConst(t, x) -> if t == TInt(from) then int_const(to, x) else a
+    ASym(_) -> a
+
+private narrow_args(xs: Buf[Arg], from: u32, to: u32)
+    for k in 0..<xs.len()
+        xs[k] = narrow_arg(xs[k], from, to)
+
+private narrow_region(r: Region, from: u32, to: u32)
+    narrow_vals(r.params, from, to)
+
+    for b in r.blocks
+        narrow_vals(b.params, from, to)
+
+        for i in b.insts
+            narrow_vals(i.results, from, to)
+            narrow_args(i.args, from, to)
+
+            for k in 0..<i.types.len()
+                i.types[k] = narrow_ty(i.types[k], from, to)
+
+            for t in i.targets
+                narrow_args(t.args, from, to)
+
+            for sub in i.regions
+                narrow_region(sub, from, to)
+
+// Every integer of `from` bits in `p` made `to` bits.
+narrow(p: Prog, from: u32, to: u32)
+    for k in 0..<p.globals.len()
+        val g = p.globals[k]
+
+        g.ty match
+            Some(t) ->
+                if t == TInt(from)
+                    val sz = (to + 7) / 8
+
+                    p.globals[k] = Global(g.name, Some(TInt(to)), g.init & low_mask(to), sz, pow2_at_least(sz, 16), g.words)
+            None -> ()
+
+    for f in p.funcs
+        narrow_vals(f.params, from, to)
+
+        for k in 0..<f.results.len()
+            f.results[k] = narrow_ty(f.results[k], from, to)
+
+        narrow_region(f.body, from, to)
+end narrow
+
+// Every integer width `p` uses.
+widths_of(p: Prog) -> Buf[u32]
+    var ws: Buf[u32] = buf()
+    val add = (t: Ty) ->
+        val n = int_bits(t)
+
+        if n > 0 && !ws.contains(n) then ws.push(n)
+
+    for at in ats(p)
+        val i = at.insts[at.k]
+
+        for r in i.results
+            add(r.ty)
+
+        for a in i.args
+            add(arg_ty(a))
+
+    ws
+
+// The state of a reduction: the program so far, the predicate, and the calls of it left.
+struct Reducer
+    prog: Prog
+    keep: &Fn(Prog) -> bool
+    budget: u32
+    tried: u32 = 0
+    kept: u32 = 0
+
+    // `cand` made the program when the predicate holds of it.
+    try_it(*self, cand: Prog) -> bool
+        if self.tried >= self.budget then return false
+
+        self.tried += 1
+
+        if !self.keep(cand) then return false
+
+        self.prog = cand
+        self.kept += 1
+        true
+
+    // Step 1: each helper dropped, last first.
+    drop_funcs(*self) -> bool
+        var changed = false
+        var j = self.prog.funcs.len()
+
+        while j > 1
+            j -= 1
+
+            val cand = self.prog.clone()
+            val name = cand.funcs[j].name
+            var ok = true
+
+            for at in ats(cand)
+                val i = at.insts[at.k]
+
+                if i.form.starts_with(s"tail call @${name}(")
+                    var zs: Buf[Arg] = buf()
+
+                    for t in cand.funcs[at.func].results
+                        zero_of(t) match
+                            Some(z) -> zs.push(z)
+                            None -> ok = false
+
+                    at.insts[at.k] = op(buf(), "ret {*}", buf(), zs)
+
+            // A dropped call moves the later operations of its block down, so the walk starts again
+            // after each one.
+            var again = true
+
+            while again && ok
+                again = false
+
+                for at in ats(cand)
+                    if at.insts[at.k].form.starts_with(s"call @${name}(")
+                        if !drop_inst(cand, at) then ok = false
+
+                        again = true
+                        break
+
+            if !ok then continue
+
+            cand.funcs.remove(j)
+
+            if self.try_it(cand) then changed = true
+
+        changed
+    end drop_funcs
+
+    // Step 2: each operation dropped, or a branch made a jump.
+    drop_insts(*self) -> bool
+        var changed = false
+        var n: usize = 0
+
+        while n < ats(self.prog).len()
+            val cand = self.prog.clone()
+            val at = ats(cand)[n]
+            val i = at.insts[at.k]
+
+            if is_terminator(i)
+                var done = false
+
+                if i.form.starts_with("br.if ") || i.form.starts_with("switch ")
+                    for t in 0..<i.targets.len()
+                        val c = self.prog.clone()
+                        val a = ats(c)[n]
+                        val tg = a.insts[a.k].targets[t]
+
+                        a.insts[a.k] = Inst(KOp, buf(), "br {B0}", buf(), buf(), one_target(tg), buf(), "")
+                        prune(c.funcs[a.func])
+
+                        if self.try_it(c)
+                            done = true
+                            break
+
+                if done then changed = true else n += 1
+
+                continue
+
+            if drop_inst(cand, at) && self.try_it(cand)
+                changed = true
+            else
+                n += 1
+
+        changed
+    end drop_insts
+
+    // Step 3: each operand that is a value made the constant 0.
+    constants(*self) -> bool
+        var changed = false
+        val count = ats(self.prog).len()
+
+        for n in 0..<count
+            if n >= ats(self.prog).len() then break
+
+            val nargs = ats(self.prog)[n].insts[ats(self.prog)[n].k].args.len()
+
+            for a in 0..<nargs
+                val cand = self.prog.clone()
+                val at = ats(cand)[n]
+                val args = at.insts[at.k].args
+
+                args[a] match
+                    AVal(v) ->
+                        zero_of(v.ty) match
+                            Some(z) ->
+                                args[a] = z
+
+                                if self.try_it(cand) then changed = true
+                            None -> ()
+                    _ -> ()
+
+        changed
+    end constants
+
+    // Step 4: each width narrowed, to each narrower of 1, 8, 16, 32 and 64 bits, narrowest first.
+    widths(*self) -> bool
+        var changed = false
+
+        for w in widths_of(self.prog)
+            for to in [1u32, 8, 16, 32, 64]
+                if to >= w then break
+
+                val cand = self.prog.clone()
+
+                narrow(cand, w, to)
+
+                if self.try_it(cand)
+                    changed = true
+                    break
+
+        changed
+
+    // Step 5: each global and each slot dropped.
+    unused(*self) -> bool
+        var changed = false
+        var k = self.prog.globals.len()
+
+        while k > 0
+            k -= 1
+
+            val cand = self.prog.clone()
+
+            cand.globals.remove(k)
+
+            if self.try_it(cand) then changed = true
+
+        for fi in 0..<self.prog.funcs.len()
+            var s = self.prog.funcs[fi].slots.len()
+
+            while s > 0
+                s -= 1
+
+                val cand = self.prog.clone()
+
+                cand.funcs[fi].slots.remove(s)
+
+                if self.try_it(cand) then changed = true
+
+        changed
+    end unused
+end Reducer
+
+// Program `p` shrunk while `keep` holds, with at most `budget` calls of it; `keep` must hold of `p`.
+// The program, and how many calls were made and how many of them kept a step.
+reduce(p: Prog, keep: &Fn(Prog) -> bool, budget: u32) -> Reducer
+    var r = Reducer(p.clone(), keep, budget)
+
+    loop
+        var changed = r.drop_funcs()
+
+        if r.drop_insts() then changed = true
+
+        if r.constants() then changed = true
+
+        if r.widths() then changed = true
+
+        if r.unused() then changed = true
+
+        if !changed || r.tried >= r.budget then break
+
+    r
+
+// The key of judgment `j` that a reduction holds fixed: the verdict and the run that disagreed, and
+// for a refusal what was said, each number in it made `#`, since value and block numbers move as the
+// program shrinks.
+judgment_key(j: Judgment) -> string
+    val first = j.first
+    val stage = first.bytes
+    var cut = stage.len
+
+    for k in 0..<stage.len
+        if stage[k] == u8(':')
+            cut = k
+            break
+
+    val head = from_bytes(stage[0..<cut])
+
+    j.verdict match
+        VDisagree -> s"disagree: ${head}"
+        VRefused -> "refused: " + without_numbers(first)
+        _ -> verdict_name(j.verdict)
+
+// `s` with each run of digits made `#`.
+without_numbers(s: string) -> string
+    var b = str_builder()
+    var digit = false
+
+    for c in s.bytes
+        if c >= u8('0') && c <= u8('9')
+            if !digit then b.push("#")
+
+            digit = true
+        else
+            digit = false
+            b.push_char(char(c))
+
+    b.finish()
+
+private from_bytes(b: []const u8) -> string
+    var s = str_builder()
+
+    for c in b
+        s.push_char(char(c))
+
+    s.finish()
