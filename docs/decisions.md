@@ -13806,3 +13806,155 @@ read. *Refuse wide integers at every signature still* — `__int128` and `_BitIn
 cross a call to or from clang's code at all.
 **Why:** each refusal says why, and the one silent misplacement found (the direct call) is now
 refused by name.
+
+## D2120. `-O`'s level stands only in its own word, and a bare `-O` keeps cmit's refusal
+*2026-12-18 · `cmit.md` § The `cmit` command; `driver/…/cli.sysl` (`parse_args`)*
+
+**Question:** sysl 0.21.0's `sysl.args` can say an option's value must be joined to it
+(`.joined_value()`), and refuses a bare use with `DetachedValue` in its own words ("-O requires its
+value attached, as in -O<level>"). Until now `-O 1 t.c` read `1` as the level. What does cmit do with
+`-O` now, and in whose words is a bare `-O` refused?
+**Decision:** `-O` is `short_option('O', …).joined_value()`: `-O1`, `-cO2` give a level, and `-O` never
+takes the next word, so `-O 1 t.c` is refused rather than read as `-O1`. A bare `-O`, wherever it
+stands, is refused as before: "unknown optimisation level '-O'; the levels are -O0, -O1 and -O2".
+Every other `DetachedValue` (`-std`, `-march`, a bare `-W` or `-f`) is the library's own message.
+**Alternatives:** *gcc's reading, a bare `-O` meaning `-O1` (`.joined_value_or("1")`)* — cmit's levels
+are not gcc's (there is no `-O3` or `-Os`), so letting a bare `-O` pick one silently says less than
+refusing it with the list. *The library's words for `-O` too* — they say how to write a level but not
+which levels exist, and the list is what the user needs.
+**Why:** a value read from the next word turned `cc -O t.c`'s file into a level, which is the mistake
+gcc's own syntax avoids. The refusal keeps the one wording `-O3` and `-Os` already have.
+
+## D2121. `-std=`: joined only, one dash only, C90 refused by name, and a `gnu` form is its year's edition
+*2026-12-18 · `c23.md` § 3.1; `cmit/…/target.sysl` (`std_of`, `STD_VALUES`) · supersedes D52's refusal of `gnu*`*
+
+**Question:** with `dash_option` released, how does the driver read `-std`? What do `-std c17`,
+`--std=c17`, `-std=c89` and `-std=gnu17` mean?
+**Decision:**
+- `-std` is `dash_option("std", "edition", …).joined_value()`: `-std=c17` only. `-std c17` is refused in
+  the library's words ("-std requires its value attached, as in -std=<edition>"), as gcc and clang
+  take no detached edition. `--std` is not declared, so `--std=c17` is an unknown option.
+- The last `-std=` given counts. The edition reaches the unit through `with_std` on the target
+  (`c_target`), so `__STDC_VERSION__`, the keywords and every `at_least` rule follow it.
+- `c89`, `c90`, `gnu89`, `gnu90`, `iso9899:1990` and `iso9899:199409` are refused naming why:
+  "'-std=c89' names C90, which cmit does not compile; its editions are C99, C11, C17 and C23".
+- Any other unknown value gets § 3.1's words, "invalid value '<v>' in '-std=<v>'; cmit takes
+  <STD_VALUES>".
+- `gnu99`, `gnu11`, `gnu17`, `gnu18`, `gnu23` and `gnu2x` name the edition of their year.
+**Alternatives:** *Keep refusing `gnu*` (D52)* — D52's own revisit trigger is a real build passing
+one, and Makefiles do; and the refusal claimed a difference cmit does not have. cmit reads every
+edition in the platform's GNU/clang dialect already (D760–D789): GNU attributes and builtins and
+`__asm` labels are honoured, and `__STRICT_ANSI__` is never defined, which is exactly what a `gnu`
+form asks for in the headers. The one thing a `gnu` form adds that cmit lacks is GNU's bare keyword
+spellings (`typeof` and `asm` before C23), and a program using them is refused by name where it
+uses them, not silently miscompiled. *Accept `--std` as gcc does* — one spelling per option keeps
+the help and the refusals single; nothing passes `--std` that does not also pass `-std`.
+*Read `c89` as C99* — a C90 program can mean something else in C99 (`//` comments, implicit `int`).
+**Why:** an option either does what it says or is refused saying why, and `gnu17` does say what
+cmit does.
+**Revisit when:** cmit grows a strict mode, at which point `-std=cNN` would define `__STRICT_ANSI__`
+as clang's does and the two spellings would differ.
+
+## D2122. `-fsyntax-only` is a product of its own: checked, not lowered, nothing written
+*2026-12-18 · `cmit.md` § The `cmit` command*
+
+**Question:** what does `-fsyntax-only` do in cmit, and how does it combine with `-c`, `-o` and link
+inputs?
+**Decision:** it is a fifth product choice beside `-c`, `-S`, `-E` and `--emit-ir` (`Stop.Syntax`),
+declared with `dash_flag` so the whole word wins over the `-f` family. Each C input is preprocessed and
+checked; its diagnostics are printed; nothing is lowered and nothing is written. Another product flag
+with it is refused as two outputs are; `-o` is refused ("'-o' names a file, and '-fsyntax-only'
+writes none"); a link input is refused as with every product that links nothing.
+**Alternatives:** *Lower too* — lowering's refusals ("cmit cannot lower … yet") are the back end's
+gaps, not the program's syntax or semantics; clang's `-fsyntax-only` stops after semantic analysis
+too. *Ignore `-o`, as gcc does* — a run that silently writes nothing where `-o` named a file is the
+quieter mistake.
+**Why:** the checker is exactly what the flag asks for, and every combination says what happens.
+
+## D2123. `-isystem` is searched after every `-I` and before cmit's headers; `-nostdinc` drops both standard places
+*2026-12-18 · `cmit.md` § Headers*
+
+**Question:** where do `-isystem` directories go in the search, and what does `-nostdinc` remove?
+**Decision:** the search is every `-I` directory in order, every `-isystem` directory in order, then
+`<cmit>` (cmit's own headers), then the sysroot's (`include_dirs`), as clang orders them. `-nostdinc`
+leaves only the first two. `-isystem` takes its directory as the next word or after `=`; the
+`-isystem<dir>` joined form is read as letters and refused as unknown. cmit gives a system header no
+other treatment (no warning is silenced in it), since its warnings are not suppressible anywhere.
+**Alternatives:** *Treat `-isystem` as `-I`* — a header in it would then come before a later `-I`
+directory, unlike every other compiler.
+**Why:** the order is the one build systems expect, and the joined `-isystem<dir>` form needs a
+`sysl.args` reading (a dash word whose value follows with no `=`) that it does not have; it is
+refused, not guessed.
+
+## D2124. `-Werror` and `-Wno-error` are honoured; other warning names and `-pedantic` change nothing; `-Werror=<name>` and `-Wl,`/`-Wa,`/`-Wp,` are refused
+*2026-12-18 · `cmit.md` § The `cmit` command*
+
+**Question:** which of gcc's warning options does cmit honour, which does it accept with no effect,
+and which does it refuse?
+**Decision:**
+- `-W` is a `prefix_option` family, and `-Wl,`, `-Wa,` and `-Wp,` are three families beside it, so
+  the longest prefix reads them and each is refused naming why: "'-Wl,…' passes options to the
+  linker, which cmit does not do", "'-Wa,…' passes options to an assembler, and cmit has none",
+  "'-Wp,…' passes options to the preprocessor, which cmit does not do".
+- `-Werror` is honoured: a warning fails its unit as an error does (no product, status 1), and it is
+  printed as `error:`. `-Wno-error` undoes it; the last counts. It covers `-E`'s preprocessor
+  warnings, `-fsyntax-only` and every compile.
+- `-Werror=<name>` and `-Wno-error=<name>` are refused: "'-Werror=format' names a warning, and cmit's
+  warnings have no names; -Werror makes every warning an error".
+- Every other `-W<name>` and `-Wno-<name>` (`-Wall`, `-Wextra`, `-Wpedantic`, `-Wno-unused`, …) and
+  `-pedantic` are accepted and change nothing. A bare `-W` is refused in the library's words.
+**Alternatives:** *Refuse unknown warning names* — the names are clang's and gcc's, hundreds of them,
+and every one only asks for a diagnostic. *Implement `-Werror=<name>`* — cmit's warnings carry no
+names to select by.
+**Why:** a warning option never changes the program cmit makes, only what it says, and cmit's set of
+warnings is fixed and always on: accepting `-Wall` changes nothing and claims nothing false. `-Werror`
+does change the outcome, so it is honoured; an option whose effect cannot be given is refused.
+
+## D2125. The `-f` family: `freestanding`, `hosted`, `wrapv`, `no-wrapv` and `check` honoured; four that ask for what cmit already does accepted; the rest refused
+*2026-12-18 · `cmit.md` § The `cmit` command, § Arithmetic*
+
+**Question:** which `-f` features does cmit take?
+**Decision:**
+- Honoured: `-ffreestanding` (`__STDC_HOSTED__` 0, `main` an ordinary function, through
+  `freestanding`), `-fhosted` (undoes it), `-fwrapv`, `-fno-wrapv`, and cmit's own `-fcheck`, which reach
+  lowering's `LowerOptions`. The last of each pair counts.
+- Accepted with no effect: `-fno-builtin` and `-fno-builtin-<name>` (cmit treats no library function
+  as a builtin), `-fno-strict-aliasing` and `-fstrict-aliasing` (cmit emits no alias classes, D47; the
+  second is a permission it does not use), and `-ffp-contract=off|on|fast|fast-honor-pragmas` (cmit
+  contracts nothing, `cmit.md` § Floating point; `off` is what it does and the rest are permissions).
+- `-ffp-contract=` with another value: "invalid value '<v>' in '-ffp-contract=<v>'; cmit takes off,
+  on, fast and fast-honor-pragmas". Any other `-f` word is an unknown option (`-fPIC`, `-fcommon`,
+  `-fbuiltin`, a value after `=` on a feature that takes none), and so is a bare `-f`'s refusal in the
+  library's words.
+**Alternatives:** *Accept every `-f` word* — `-fPIC` or `-fcommon` would then claim a code model
+or a linkage cmit has not been checked to give.
+**Why:** each accepted name is either done or already true of every program cmit makes; a name whose
+truth has not been established is refused rather than assumed.
+
+## D2126. `-march=` is taken only where it names the machine cmit already makes code for
+*2026-12-18 · `aarch64.md` (the M1 baseline, D39)*
+
+**Question:** what does cmit do with `-march=`?
+**Decision:** `-march` is joined only (`-march=<arch>`), checked once the target is chosen. On
+aarch64-darwin, `-march=native` is accepted: cmit's code is for the Apple M1's features, which every
+Mac that runs it has, so "this machine's features" asks for nothing cmit does not give. Every other
+name is refused: "'-march=armv8-a' names a machine cmit does not make code for: its aarch64-darwin
+code is for the Apple M1's features, and the one -march it takes is native". On another target
+every `-march` is refused: "'-march=native': cmit makes code for one bitty8 machine and takes no
+-march for it".
+**Alternatives:** *Accept `armv8.5-a` and later* — FP16, which the M1 baseline uses, is optional in
+every Armv8 version, so no `armv8.x-a` name promises the instructions cmit emits. *Accept every name
+and ignore it* — `-march=armv8-a` asks for code a Cortex-A53 runs, which cmit's LSE atomics are not.
+**Why:** an architecture flag is a promise about which instructions appear, and cmit keeps only the
+one it can.
+
+## D2127. `-x c` reads every later input as C; `-x none` reads by name again
+*2026-12-18 · `cmit.md` § The `cmit` command*
+
+**Question:** what does `-x` do in cmit?
+**Decision:** `-x c` (or `-xc`) makes every input after it a C source whatever its name, `.o` and
+`.a` included, as gcc's does; `-x none` restores reading by name. Any other language is refused:
+"'-x c++' names a language cmit does not compile; it takes -x c and -x none".
+**Alternatives:** *Accept and ignore `-x c`* — `-x c t.h` would then refuse `t.h` as not C, which is
+exactly what the flag says not to do.
+**Why:** cmit compiles one language, so `-x` either names it or is refused.
