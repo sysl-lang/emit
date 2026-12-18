@@ -263,6 +263,13 @@ or with legalisation's, each `i128` two `i64` limbs least significant first, `(i
 minimum and −1, is undefined behaviour (item 7, `@__udivti3's divisor is zero`, `@__divti3
 overflows: MIN / -1`), since compiler-rt leaves both undefined.
 
+**Provided (D1783):** compiler-rt's conversions between `i128` and the float formats, `__floattidf`,
+`__floatuntidf`, `__floattisf`, `__floatuntisf`, `__fixdfti`, `__fixunsdfti`, `__fixsfti` and
+`__fixunssfti`, taken with C's signature (`(i128) -> f64`, `(f32) -> i128`) or with the `i128` as its two
+marked limbs. A conversion from the integer rounds to nearest with ties to even and raises no flag;
+one from a float the integer does not hold (a NaN, an infinity, a value past either end) is undefined
+behaviour (item 7, `@__fixdfti's operand is outside the integer's range`), as C leaves it.
+
 **Provided (D600):** the C library's `fmod`/`fmodf`, `sqrt`/`sqrtf`, `fabs`/`fabsf` and `fma`/`fmaf`,
 each the IR's operation (`frem`, `fsqrt`, `fabs`, `fma`) in `dyn observe`: it rounds in the mode in
 force and raises its flags there, as libSystem's do (Annex F). `fma` rounds once.

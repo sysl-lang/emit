@@ -13807,6 +13807,123 @@ cross a call to or from clang's code at all.
 **Why:** each refusal says why, and the one silent misplacement found (the direct call) is now
 refused by name.
 
+## D1780. The lowering takes every `_BitInt` width the checker allows; `BITINT_MAXWIDTH` is the one limit
+*2026-12-18 · `c23.md` § 3.2, § 5 part 7; `cmit/…/lower.sysl` (`value_type`) · supersedes D1740's refusal*
+
+**Question:** with A64 placing 65–128 bits at a call (D1761), what does cmit's lowering still refuse?
+**Decision:** nothing by width. `value_type` makes `iN` for every `_BitInt(N)`; the checker already
+refuses N past the target's `BITINT_MAXWIDTH` in clang's words (D1627), so on Darwin nothing past 128
+reaches the lowering, and A64's own refusal past 128 (D1762) stands behind it. "cmit cannot lower a
+'_BitInt' wider than 64 bits yet" is gone. Measured with Apple clang (`-std=c23`, arm64): `sizeof` and
+`_Alignof` of `_BitInt(65)`, `(100)`, `(127)` and `(128)`, signed or not, are 16 and 16; `struct { char
+c; _BitInt(65) w; }` is 32 bytes with `w` at 16; `struct { char c; unsigned _BitInt(128) w; char d; }`
+is 48 with `d` at 32; a struct of `T v; unsigned char; T bf : N − 1; T full : N` is 48 bytes at 65
+and 100 bits and 64 at 127 and 128, as a bit-field may not straddle a 16-byte unit. cmit's layout
+agreed with each before any change.
+**Alternatives:** *Keep a cmit limit of its own at 128* — it would say what the checker already says,
+in other words, and a target with a wider ABI would have two numbers to raise.
+**Why:** one limit, the platform's, in one place.
+
+## D1781. A constant past 64 bits is lowered whole, from the checker's value
+*2026-12-18 · `c23.md` § 3.2; `cmit/…/lower_expr.sysl` (`big_of`, `wide_const`, `int_const`),
+`lower_init.sysl` (`wide_static`, `wide_value`), `lower_stmt.sysl` (`switch_stmt`)*
+
+**Question:** the lowering read a constant as its low 64 bits (`value_of`), enough while every type was
+64 bits or narrower. Where does a wider one need its whole value?
+**Decision:** wherever a constant becomes IR: an operand (`int_const`), a static's initializer, from an
+integer constant wrapped to the type or a floating one converted as a constant converts (D1702), a
+bit-field's static bytes, and a `case` label. Each is a `CInt` of the value's words, least significant
+first and cut to the width (`wide_const`), built from the checker's `BigInt` (D1700); a static's is the
+container's, so a negative value is extended by its sign (D1741). A `switch` on a wide selector writes
+its labels as such constants, since the builder's `switch` takes `i64`s; two labels that differ only
+above bit 63 stay distinct, and a duplicate is reported by its whole value
+(`the case value 340282366920938463463374607431768211455 is already in this 'switch'`). Everything of 64
+bits or fewer keeps the `i64` path.
+**Alternatives:** *Widen `value_of` to `BigInt` everywhere* — every narrow use (array sizes, offsets,
+alignments) would convert back, and those already refuse what does not fit 64 bits (D1629). *A
+`switch` builder taking wide values in `ir`* — one caller, which can make the operands itself.
+**Why:** the value already exists whole in the checker; only the few places that turn it into IR need
+to read more than 64 bits of it.
+
+## D1782. A volatile access of exactly two limbs, aligned to its size, is the relaxed `.pair` access
+*2026-12-18 · `mir.md` § Legalisation; `legal/…/convert.sysl` (`volatile_pair`) · refines D101*
+
+**Question:** a `volatile _BitInt(100)` is an `i128` in memory (D1741), and D101 refuses a volatile
+access the table moves in more than one piece: "a volatile i128 takes 2 accesses on aarch64". Apple
+clang moves a volatile `__int128` with one `ldp` or `stp`. What does EMIT do?
+**Decision:** where the type is exactly two limbs, the access is aligned to its whole size, and the
+table's lock-free atomics reach that far (A64: 16 bytes, D71), a volatile `load` or `store` becomes
+`load.atomic.pair.volatile relaxed` or `store.atomic.pair.volatile relaxed`, which A64 selects as one
+`ldp`/`stp` (D485), single-copy atomic under LSE2. Any other volatile access needing several pieces is
+refused as before, `i128` below 16-byte alignment included.
+**Alternatives:** *Refuse volatile wide `_BitInt`* — clang compiles it, and C has no reason to refuse.
+*Split it* — D101's reason stands: a volatile access is one access. *A `.pair` form of plain loads in
+the IR* — the atomic one already says "two halves as one access", and relaxed adds no fence.
+**Why:** the pair form is exactly the one-access guarantee volatile needs, it already exists and is
+selected, and it matches the platform compiler's code.
+
+## D1783. `itof` and `ftoi` at 65 to 128 bits call compiler-rt's routines, named in the table
+*2026-12-18 · `mir.md` § Legalisation; `interpreter.md` § Calls out of the module;
+`legal/…/float.sysl` (`wide_itof`, `wide_ftoi`), `table.sysl` (`wide_convs`, `wide_conv`),
+`soft.sysl` (`wide_int_convs`); `a64/…/table.sysl`; `interp/…/machine.sysl`, `float.sysl`*
+
+**Question:** a conversion between a float and an integer wider than a register was refused ("a runtime
+routine (`__fixdfti` and its kin), which is not called yet"). How is it done?
+**Decision:** the table lists conversion routines between its float formats and integers wider than a
+register (`wide_convs`, built by `wide_int_convs`: `__fixsfti`, `__fixunssfti`, `__floattisf`,
+`__floatuntisf` and the `df` four at 128 bits, C convention); A64's names compiler-rt's, which libSystem
+supplies. `itof` from an `iN` calls the narrowest routine at least N wide of its sign and format, on the
+limbs extended by the conversion's sign and frozen, each 128-bit integer two marked limbs (D1760).
+`ftoi` hands the routine only a value the integer holds — the operand where it truncates into range,
+compared in the float format against −2^(N−1) and 2^(N−1) (or −1 and 2^N unsigned), else zero — and the
+mode decides the rest as at a register's width: `sat` the nearest end and 0 for a NaN, `trap` a trap
+raised by the same operation on a NaN at a register's width, `poison` poison; under `nnan`/`ninf` a NaN
+or an infinity is poison, not a trap. The routines round to nearest and raise no flag, so an `itof` in
+another rounding mode, and either in an environment that observes its flags, is refused by name, as is
+an integer wider than every routine. The interpreter hosts the eight under their C signatures and their
+limb signatures; an operand the integer does not hold is undefined behaviour there (item 7), as C and
+compiler-rt leave it, so a legaliser that let one through is caught.
+**Alternatives:** *Rows of `FmIToF`/`FmFToI` with routines* — a row's routine computes the operation
+itself (`fam_routine_callable` says the conversions' contracts are not stated); a conversion routine's
+contract is C's conversion, as the software-float `ConvRoutine` already states. *Expand in the IR* (an
+integer-to-float by shifts and a rounding step) — larger code than the call for a rare operation, and
+one more algorithm to get right where the platform's routine is the oracle. *Trust compiler-rt's
+saturation* — it is not part of the routine's contract.
+**Why:** the platform's own routines, called only where their contract holds, with each mode's
+out-of-range meaning made explicit around the call, as D95 does for division.
+
+## D1784. A `_BitInt` wider than 64 bits after `...`, and `va_arg` of one, are refused by cmit
+*2026-12-18 · `c23.md` § 3.2; `cmit/…/lower_expr.sysl` (`call`, `va_arg`)*
+
+**Question:** D1762 refuses a wide integer after `...` at A64's boundary, and `va.arg` of one in
+legalisation. A C program that passes a `_BitInt(100)` to `printf` would meet those refusals at code
+generation, in IR words, and the interpreter would run it. What does cmit do?
+**Decision:** refuse it where it stands, once: "cmit cannot lower a '_BitInt' wider than 64 bits after
+'...' yet" at the argument, and "cmit cannot lower 'va_arg' of a '_BitInt' wider than 64 bits yet" at
+the `va_arg`. 64 bits and fewer, and a wide argument to a named parameter of a variadic function, are
+untouched.
+**Alternatives:** *Pass it in a 16-byte slot as clang does* (D1762 measured `[sp, #16]`) — the reading
+side is missing, and both halves are one piece of work (D1762). *Leave it to the back end* — the
+diagnostic would name IR and no C line.
+**Why:** a refusal belongs where the program says the thing that cannot be done.
+
+## D1785. Wide division, MIN / −1 and shifts keep narrow `_BitInt`'s rules
+*2026-12-18 · `c23.md` § 3.2*
+
+**Question:** what do division by zero, MIN / −1, MIN % −1, a shift count at or past N or negative, and
+signed overflow give at 65–128 bits?
+**Decision:** what they give for `int` and narrow `_BitInt`: poison, and a trap under `-fcheck`
+(`div.s.trap`'s "division by zero" and "division overflow", the shift check's trap, `add.trap.s` and its
+kin). Below the IR nothing new was needed: D95's checks before `__divti3` raise each trap with its kind
+and place. Measured with Apple clang: `_BitInt(100)` MIN / −1 gives MIN and MIN % −1 gives 0, a zero
+divisor gives 0 (or the dividend for `%`), `u << 100` at 100 bits gives 0, `u >> -1` gives 0, with no
+trap at any level; UBSan reports every one ("division of … by -1 cannot be represented in type
+'_BitInt(100)'", "division by zero", "left shift of 7 by 100 places cannot be represented", "shift
+exponent -1 is negative").
+**Alternatives:** *Match clang's values* — they are artefacts of `__divti3` and `lsl` on a defined
+program's undefined step; promising them would forbid the optimiser what C allows.
+**Why:** one rule for every integer type; the only difference from clang is on programs UBSan rejects.
+
 ## D2100. yalibc's runner reaches cmit through a toolchain file kept in EMIT, at `realprog/yalibc/`
 *2026-12-18 · `yalibc-run.md` · `realprog/yalibc/README.md`*
 

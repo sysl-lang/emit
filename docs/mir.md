@@ -161,10 +161,14 @@ untouched, with its environment, but these:
   holds, is refused by name, and `legal_errors` refuses a static directed mode left behind
   (**Decided (Claude, 2026-12-12, D547)**).
 
-Selection therefore converts only between a float register and a 32- or 64-bit one. `ftoi` to and
-`itof` from an integer wider than a register are runtime routines (`__fixdfti`, `__floattidf` and
-their kin) and are refused by name until they are called. **Decided (Claude, 2026-12-12, D360,
-D361).** Its rules:
+Selection therefore converts only between a float register and a 32- or 64-bit one. **Decided
+(Claude, 2026-12-12, D360, D361).** `ftoi` to and `itof` from an integer wider than a register call
+the table's conversion routines (`wide_convs`: compiler-rt's `__fixdfti`, `__floattidf` and their kin
+on A64), `ftoi` handing the routine only an operand in range and making the mode's out-of-range value
+around the call; an integer wider than every routine, a rounding mode other than nearest for `itof`,
+and an observed environment are refused by name (**Decided (Claude, 2026-12-18, D1783)**). A volatile
+access of exactly two limbs aligned to its size is the relaxed `.pair` access, one `ldp`/`stp` on A64
+(**Decided (Claude, 2026-12-18, D1782)**). Its rules:
 
 - **The table is data** (`LegalTable`): register widths (the widest is the limb), the widths one
   access moves, whether `i1` is a condition, the conventions the target names, and a **row per
