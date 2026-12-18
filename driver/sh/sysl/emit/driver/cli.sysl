@@ -1,11 +1,11 @@
 module sh.sysl.emit.driver
 
 import sysl.buf.{Buf, buf}
-import sysl.args.{options, parse, short_flag, long_flag, short_option, long_option, Opt, Ready, Given, Operand,
-                  MissingValue, UnexpectedValue, UnknownOption, BadValue}
+import sysl.args.{options, parse, short_flag, long_flag, short_option, long_option, dash_flag, dash_option, prefix_option, Opt,
+                  Ready, Given, Operand, MissingValue, UnexpectedValue, UnknownOption, BadValue, DetachedValue}
 import sysl.fs.{exists, is_dir, read_bytes, write_bytes, write_text, temp_dir, remove_dir_all}
 import sysl.text.{from_utf8_lossy, str_builder}
-import sh.sysl.parsing.{Report, SourceSet}
+import sh.sysl.parsing.{Report, SourceSet, Severity}
 import sh.sysl.emit.ir.{Module, print_module, verify_text}
 import sh.sysl.emit.backend.{Backend, CodegenOptions, ObjFormat, OfSystem, OfEmit}
 import sh.sysl.emit.ld.{find_sdk, link_files, link_flat_files, SpDefault}
@@ -15,7 +15,7 @@ import sh.sysl.emit.b8.{B8Backend, b8_costs}
 import sysl.env
 import sh.sysl.emit.cmit.{FileReader, MemoryFiles, Target, Kind, Token, LowerOptions, Lowered, darwin_arm64, darwin_headers,
                           include_dir, preprocess, check_file, lower, Libc, libsystem, find_sysroot, hosted_dirs, HostedReader, bitty8, bitty8_libc,
-                          BITTY8_START}
+                          BITTY8_START, CStd, std_of, with_std, freestanding, STD_VALUES}
 
 // `cmit`, the command-line C compiler (D186–D190): C source in, a native executable, an object, or one
 // of the texts the stages between make, out. `bin/cmit.sysl` is this module's `cmit_main` and nothing
@@ -24,13 +24,15 @@ import sh.sysl.emit.cmit.{FileReader, MemoryFiles, Target, Kind, Token, LowerOpt
 val cmit_version = "0.1.0"
 
 // What a run makes: an executable, or each input's object, final machine code, preprocessed tokens or
-// IR. Every product but the executable is made one per input.
+// IR, or only each input's diagnostics (`-fsyntax-only`). Every product but the executable is made one
+// per input.
 enum Stop
     Link
     Object
     Machine
     Tokens
     Ir
+    Syntax
 end Stop
 
 // One input, in the place the command line gave it.
@@ -70,6 +72,23 @@ struct Options
     // D1380): off in a normal compile, since it runs every function through the interpreter, and never
     // without `verify`.
     validate: bool = false
+    // The edition `-std=` names, the last one given; none for the target's own (D52, D1620, D2121).
+    std: Option[CStd] = None
+    // Whether the unit is hosted: `-ffreestanding` clears it and `-fhosted` sets it, the last one given
+    // counting (D2125).
+    hosted: bool = true
+    // `-fwrapv` (`-fno-wrapv` undoes it) and `-fcheck`, as lowering reads them (`cmit.md` § Arithmetic).
+    wrapv: bool = false
+    check: bool = false
+    // `-nostdinc`: only the command line's own directories are searched, neither cmit's headers nor the
+    // C library's (D2123).
+    nostdinc: bool = false
+    // The `-isystem` directories, searched after every `-I` one and before cmit's own headers (D2123).
+    system_dirs: Buf[string] = buf()
+    // `-Werror`: a warning fails the run as an error does (D2124).
+    werror: bool = false
+    // What `-march=` names, checked against the target once it is chosen (D2126).
+    march: Option[string] = None
 end Options
 
 // A target the driver can compile for, with what cmit reads for it (D129 (3), D186).
@@ -114,13 +133,30 @@ val help_text = raw"""
       --emit-ir           the EMIT IR of each C input, unreferenced internal code removed, and after
                           the optimiser at -O1 and above
       -o <file>           the output's name (a.out for a link); text goes to standard output without it
+      -fsyntax-only       only check each C input, printing its diagnostics
 
     optimisation (the last one given counts):
       -O0                 none: every local in memory (the default)
       -O1, -O2            locals that can be are kept in registers
 
+    language:
+      -std=<edition>      the edition of C: c99, c11, c17 (the default), c23, an alias (c18, c2x,
+                          iso9899:<year>) or a gnu form (gnu17 reads as c17)
+      -x c                read the inputs after it as C whatever their names; -x none undoes it
+      -ffreestanding      a freestanding unit: __STDC_HOSTED__ is 0 (-fhosted undoes it)
+      -fwrapv             signed arithmetic wraps (-fno-wrapv undoes it)
+      -fcheck             every arithmetic undefined behaviour traps where the C has it
+      -march=native       code for this machine (the only -march cmit takes)
+
+    warnings:
+      -Werror             make every warning an error (-Wno-error undoes it)
+      -W<name>, -Wno-<name>, -pedantic
+                          accepted, and change nothing: cmit's warnings are always on
+
     preprocessing:
       -I <dir>            search <dir> for #include files, before cmit's own headers
+      -isystem <dir>      search <dir> after every -I directory, before cmit's own headers
+      -nostdinc           search only the -I and -isystem directories
       --sysroot <dir>     the C library's headers and libraries are under <dir> (else $SDKROOT, else
                           the macOS SDK xcrun names)
       -D <name>[=<value>] define a macro (to 1 when no value is given)
@@ -169,12 +205,14 @@ private stop_of(a: string) -> Option[Stop] = a match
     "-S" -> Some(Machine)
     "-E" -> Some(Tokens)
     "--emit-ir" -> Some(Ir)
+    "-fsyntax-only" -> Some(Syntax)
     _ -> None
 
 // What each flag that takes an operand names it, for the refusal when the operand is missing.
 private operand_of(flag: string) -> string = flag match
     "-o" -> "a file name"
     "-I" -> "a directory"
+    "-isystem" -> "a directory"
     "-D" -> "a macro name"
     "-U" -> "a macro name"
     "-L" -> "a directory"
@@ -182,38 +220,133 @@ private operand_of(flag: string) -> string = flag match
     "--ld" -> "a linker"
     "--sysroot" -> "a directory"
     "-l" -> "a library name"
+    "-x" -> "a language"
     _ -> "a target name"
 
-// An option as the command line spells it: `-o`, or `--target` where it has no letter.
+// An option as the command line spells it: `-o`; `--target` where it has no letter; `-std` for a
+// single-dash word; `-W` for a family.
 private spelled(o: Opt) -> string = o.short match
     Some(c) -> "-" + string(c)
-    None -> "--" + o.long.unwrap()
+    None -> o.long match
+        Some(l) -> "--" + l
+        None -> "-" + o.dash.unwrap_or(o.prefix.unwrap_or(""))
+
+// Whether `word` is read whole, as one of `table`'s single-dash words or families, rather than as a
+// run of letters.
+private read_whole(word: string, table: []const Opt) -> bool
+    for o in table
+        if o.dash.is_some() && (word == "-" + o.dash.unwrap() || word.starts_with("-" + o.dash.unwrap() + "=")) then return true
+
+        if o.prefix.is_some() && word.starts_with("-" + o.prefix.unwrap()) then return true
+
+    false
+end read_whole
 
 private unknown_option(word: string) -> string = s"unknown option '${word}'; 'cmit --help' lists the options"
 
 private bad_level(word: string) -> string = s"unknown optimisation level '${word}'; the levels are -O0, -O1 and -O2"
 
 // The word of `args` that held the option `opt` the scanner reports, as the user wrote it: `--emit-ir=1`
-// for `--emit-ir`, `-gx` for `-g`.
-private word_of(args: []const string, opt: string) -> string
+// for `--emit-ir`, `-gx` for `-g`, `-pedantic=1` for `-pedantic`. A word `table` reads whole
+// (`-pedantic`) never held a letter.
+private word_of(args: []const string, opt: string, table: []const Opt) -> string
+    val letter = opt.len == 2
+
     for a in args
         if a == opt || (opt.starts_with("--") && a.starts_with(opt + "=")) then return a
 
-        if !opt.starts_with("--") && !a.starts_with("--") && a.starts_with(opt) then return a
+        if !opt.starts_with("--") && !a.starts_with("--") && a.starts_with(opt) && !(letter && read_whole(a, table)) then return a
 
     opt
 end word_of
 
+// The word of `args` that gave the option `opt`, which takes none, a value after `=`: the first such word,
+// even where `opt` stands bare before it.
+private valued_word(args: []const string, opt: string, table: []const Opt) -> string
+    for a in args
+        if a.starts_with(opt + "=") then return a
+
+    word_of(args, opt, table)
+end valued_word
+
+// The editions C had before C99, which cmit does not compile (D2121).
+private val c90_names = ["c89", "c90", "gnu89", "gnu90", "iso9899:1990", "iso9899:199409"]
+
+// What `-std=<v>` makes of `o`, or why it is refused (`c23.md` § 3.1, D2121).
+private read_std(o: *Options, v: string) -> Result[(), string]
+    std_of(v) match
+        Some(s) -> o.std = Some(s)
+        None ->
+            if c90_names.contains(v) then
+                return Err(s"'-std=${v}' names C90, which cmit does not compile; its editions are C99, C11, C17 and C23")
+
+            return Err(s"invalid value '${v}' in '-std=${v}'; cmit takes ${STD_VALUES}")
+
+    Ok(())
+end read_std
+
+// What `-W<v>` makes of `o`, or why it is refused (D2124). `-Werror` and `-Wno-error` are honoured; a
+// warning named for `-Werror=` cannot be, since cmit's warnings have no names; every other name asks for
+// a warning cmit gives or does not give whatever is asked, so it changes nothing.
+private read_warning(o: *Options, v: string) -> Result[(), string]
+    if v == "error" then
+        o.werror = true
+    else if v == "no-error" then
+        o.werror = false
+    else if v.starts_with("error=") || v.starts_with("no-error=") then
+        return Err(s"'-W${v}' names a warning, and cmit's warnings have no names; -Werror makes every warning an error")
+
+    Ok(())
+end read_warning
+
+// The values `-ffp-contract=` takes. cmit contracts nothing whichever is given: each is a permission,
+// and `off` is what cmit already does (`cmit.md` § Floating point, D2125).
+private val fp_contract_values = ["off", "on", "fast", "fast-honor-pragmas"]
+
+// What `-f<v>` makes of `o`, or why it is refused (D2125).
+private read_feature(o: *Options, v: string) -> Result[(), string]
+    v match
+        "freestanding" -> o.hosted = false
+        "hosted" -> o.hosted = true
+        "wrapv" -> o.wrapv = true
+        "no-wrapv" -> o.wrapv = false
+        "check" -> o.check = true
+        // cmit treats no library function as a builtin, and emits no alias classes (D47): these ask for
+        // what it already does.
+        "no-builtin" | "no-strict-aliasing" | "strict-aliasing" -> ()
+        _ ->
+            if v.starts_with("no-builtin-") then return Ok(())
+
+            if v.starts_with("fp-contract=") then
+                val c = from_utf8_lossy(v.bytes[12..<v.bytes.len])
+
+                if !fp_contract_values.contains(c) then
+                    return Err(s"invalid value '${c}' in '-ffp-contract=${c}'; cmit takes off, on, fast and fast-honor-pragmas")
+
+                return Ok(())
+
+            return Err(unknown_option("-f" + v))
+
+    Ok(())
+end read_feature
+
 // The command line `args` (the program's name not among them) read, or the refusal's message.
 parse_args(args: []const string) -> Result[Options, string]
     // `--help`, `--version` and `-h` are declared so that the scanner leaves their meaning to this
-    // function; `-V` is left undeclared and is as unknown as any other letter.
-    val spec = options("cmit", [short_flag('c', ""), short_flag('S', ""), short_flag('E', ""),
+    // function; `-V` is left undeclared and is as unknown as any other letter. `-O`'s level and
+    // `-std`'s and `-march`'s values stand only in their own word (D2120); `-Wl,`, `-Wa,` and `-Wp,` are
+    // families of their own beside `-W`, so that they are refused rather than read as warnings (D2124).
+    var table = [short_flag('c', ""), short_flag('S', ""), short_flag('E', ""),
         long_flag("emit-ir", ""), short_option('o', "file", ""), short_option('I', "dir", ""),
         short_option('D', "macro", ""), short_option('U', "macro", ""), short_option('L', "dir", ""),
-        short_option('l', "name", ""), short_option('O', "level", ""), long_option("target", "name", ""),
+        short_option('l', "name", ""), short_option('O', "level", "").joined_value(), long_option("target", "name", ""),
         long_flag("no-verify", ""), long_flag("validate", ""), long_flag("help", ""), long_flag("version", ""), short_flag('h', ""),
-        long_option("obj", "format", ""), long_option("ld", "linker", ""), long_option("sysroot", "dir", "")])
+        long_option("obj", "format", ""), long_option("ld", "linker", ""), long_option("sysroot", "dir", ""),
+        dash_option("std", "edition", "").joined_value(), dash_flag("fsyntax-only", ""), dash_flag("nostdinc", ""),
+        dash_option("isystem", "dir", ""), short_option('x', "language", ""), dash_flag("pedantic", ""),
+        dash_option("march", "arch", "").joined_value(), prefix_option("W", "warning", ""), prefix_option("Wl,", "options", ""),
+        prefix_option("Wa,", "options", ""), prefix_option("Wp,", "options", ""), prefix_option("f", "feature", "")]
+    val spec = options("cmit", table)
     var argv: Buf[string] = buf()
 
     argv.push("cmit")
@@ -223,18 +356,22 @@ parse_args(args: []const string) -> Result[Options, string]
         Ok(Ready(p)) -> p
         Ok(_) -> return Err("internal error: the scanner answered help or version for an option the driver declares")
         Err(e) -> return Err(e match
-            MissingValue(w) -> if w == "-O" then bad_level("-O") else s"'${w}' needs ${operand_of(w)}"
-            UnexpectedValue(w) -> unknown_option(word_of(args, w))
-            UnknownOption(w) -> unknown_option(word_of(args, w))
-            BadValue(_, _, _) -> e.message())
+            MissingValue(w) -> s"'${w}' needs ${operand_of(w)}"
+            UnexpectedValue(w) -> unknown_option(valued_word(args, w, table))
+            UnknownOption(w) -> unknown_option(word_of(args, w, table))
+            BadValue(_, _, _) -> e.message()
+            // A bare `-O` is refused in the levels' words, which say what it needs (D2120).
+            DetachedValue(w, _) -> if w == "-O" then bad_level("-O") else e.message())
 
     var o = Options(Link, "", None, buf(), buf(), "", None, true, false, false, O0)
     var defines = str_builder()
+    // Whether `-x c` stands before the operand: every input is then C, whatever its name (D2127).
+    var as_c = false
 
     for it in p.items
         it match
             Operand(a) ->
-                if a.ends_with(".c") then
+                if as_c || a.ends_with(".c") then
                     o.items.push(CSource(a))
                 else if a.ends_with(".o") || a.ends_with(".a") then
                     // A file whose name starts with '-' (only possible after `--`) is handed to the
@@ -296,6 +433,21 @@ parse_args(args: []const string) -> Result[Options, string]
                                         defines.push(s"#define ${from_utf8_lossy(value.bytes[0..<n])} ${from_utf8_lossy(value.bytes[n + 1..<value.bytes.len])}\n")
                                     None -> defines.push(s"#define ${value} 1\n")
                             "-U" -> defines.push(s"#undef ${value}\n")
+                            "-std" -> read_std(&o, value)?
+                            "-W" -> read_warning(&o, value)?
+                            "-Wl," -> return Err(s"'-Wl,${value}' passes options to the linker, which cmit does not do")
+                            "-Wa," -> return Err(s"'-Wa,${value}' passes options to an assembler, and cmit has none")
+                            "-Wp," -> return Err(s"'-Wp,${value}' passes options to the preprocessor, which cmit does not do")
+                            "-f" -> read_feature(&o, value)?
+                            "-pedantic" -> ()
+                            "-nostdinc" -> o.nostdinc = true
+                            "-isystem" -> o.system_dirs.push(value)
+                            "-march" -> o.march = Some(value)
+                            "-x" ->
+                                value match
+                                    "c" -> as_c = true
+                                    "none" -> as_c = false
+                                    _ -> return Err(s"'-x ${value}' names a language cmit does not compile; it takes -x c and -x none")
                             "-L" -> o.items.push(Linked("-L" + value))
                             _ -> o.items.push(Linked("-l" + value))
 
@@ -374,6 +526,13 @@ cmit_main(args: []const string) -> int
             if !found then return fail(s"no target '${want}'; the targets are: ${target_names(targets)}")
         None -> ()
 
+    if o.march.is_some() then
+        march_problem(o.march.unwrap(), targets[chosen]) match
+            Some(e) -> return fail(e)
+            None -> ()
+
+    if o.stop == Syntax && o.out.is_some() then return fail("'-o' names a file, and '-fsyntax-only' writes none")
+
     var sources = 0
     var inputs = 0
 
@@ -399,6 +558,51 @@ cmit_main(args: []const string) -> int
     run(o, targets[chosen])
 end cmit_main
 
+// Why `-march=<m>` cannot be honoured on target `t`, or none where it can (D2126). cmit makes code for one
+// machine per target: on aarch64-darwin the Apple M1's features (`aarch64.md`, D39), which every Mac
+// running that code has, so `native` asks for nothing it does not give; any other name asks for a machine
+// of its own.
+march_problem(m: string, t: Registered) -> Option[string]
+    val name = t.backend.id().name()
+
+    if name != "aarch64-darwin" then return Some(s"'-march=${m}': cmit makes code for one ${name} machine and takes no -march for it")
+
+    if m == "native" then None else
+        Some(s"'-march=${m}' names a machine cmit does not make code for: its aarch64-darwin code is for the Apple M1's features, and the one -march it takes is native")
+end march_problem
+
+// The C target `c` as command line `o` reads it: in the edition `-std=` names, and freestanding under
+// `-ffreestanding` (D2121, D2125).
+c_target(o: Options, c: Target) -> Target
+    val r = o.std match
+        Some(s) -> with_std(c, s)
+        None -> c
+
+    if o.hosted then r else freestanding(r)
+end c_target
+
+// Where command line `o`'s units look for `#include` files: every `-I` directory, every `-isystem` one,
+// then cmit's own headers and library `libc`'s under sysroot `root`, or only the first two under
+// `-nostdinc` (D2123).
+include_dirs(o: Options, libc: Libc, root: string) -> Buf[string]
+    var user = o.dirs.copy()
+
+    user.extend(o.system_dirs.view())
+
+    if o.nostdinc then user else hosted_dirs(user, libc, root)
+end include_dirs
+
+// Whether report `r` fails the unit: an error, or under `-Werror` a warning (D2124).
+fails(r: Report, o: Options) -> bool
+    if r.has_errors() then return true
+
+    if o.werror
+        for i in 0..<r.len()
+            if r.at(i).severity == Severity.Warning then return true
+
+    false
+end fails
+
 // `cmit: error: <message>` on standard error; the status a refusal exits with.
 private fail(message: string) -> int
     eprints(s"cmit: error: ${message}\n")
@@ -410,7 +614,8 @@ private unreadable(path: string) -> string = if is_dir(path) then s"'${path}' is
 
 
 // Each diagnostic of `r` as `file:line:col: severity: message`, one a line, at the place `#line` presumes.
-diagnostic_lines(r: Report, set: SourceSet) -> string
+// Under `werror` a warning is told as the error it now is (D2124).
+diagnostic_lines(r: Report, set: SourceSet, werror: bool = false) -> string
     var b = str_builder()
 
     for i in 0..<r.len()
@@ -418,8 +623,9 @@ diagnostic_lines(r: Report, set: SourceSet) -> string
         val at = set.presumed(d.span.start) match
             Some(p) -> s"${p.name}:${p.line}:${p.col}"
             None -> "cmit"
+        val severity = if werror && d.severity == Severity.Warning then Severity.Error else d.severity
 
-        b.push(s"${at}: ${d.severity}: ${d.message}\n")
+        b.push(s"${at}: ${severity}: ${d.message}\n")
 
     b.finish()
 end diagnostic_lines
@@ -464,7 +670,8 @@ private run(o: Options, t: Registered) -> int
     val root = find_sysroot(t.libc, o.sysroot, env.get("SDKROOT")) match
         Ok(s) -> s.dir
         Err(e) -> return fail(e)
-    val dirs = hosted_dirs(o.dirs, t.libc, root)
+    val dirs = include_dirs(o, t.libc, root)
+    val c = c_target(o, t.c)
 
     var dir = ""
 
@@ -489,19 +696,30 @@ private run(o: Options, t: Registered) -> int
                 n += 1
 
                 if o.stop == Tokens then
-                    val pre = preprocess(&r, p, dirs, o.defines, t.c)
+                    val pre = preprocess(&r, p, dirs, o.defines, c)
 
-                    eprints(diagnostic_lines(pre.report, pre.sources.set))
+                    eprints(diagnostic_lines(pre.report, pre.sources.set, o.werror))
 
-                    if pre.report.has_errors() then failed = true else if !emit_text(o, token_text(pre.tokens)) then return 1
+                    if fails(pre.report, o) then failed = true else if !emit_text(o, token_text(pre.tokens)) then return 1
 
                     continue
 
-                val l = lower(check_file(&r, p, dirs, o.defines, t.c), LowerOptions())
+                // `-fsyntax-only` checks the unit as the checker reads it, and lowers nothing (D2122).
+                if o.stop == Syntax then
+                    val k = check_file(&r, p, dirs, o.defines, c)
+                    val report = k.report()
 
-                eprints(diagnostic_lines(l.report, l.checked.parsed.sources.set))
+                    eprints(diagnostic_lines(report, k.parsed.sources.set, o.werror))
 
-                if !l.ok() then
+                    if fails(report, o) then failed = true
+
+                    continue
+
+                val l = lower(check_file(&r, p, dirs, o.defines, c), LowerOptions(check = o.check, wrapv = o.wrapv))
+
+                eprints(diagnostic_lines(l.report, l.checked.parsed.sources.set, o.werror))
+
+                if fails(l.report, o) then
                     failed = true
                     continue
 

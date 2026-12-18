@@ -59,7 +59,9 @@ changed in yalibc.
 ## Missing driver flags
 
 The gcc-style option kinds these need (`dash_flag`, `dash_option`, `prefix_option`) arrived in sysl
-0.21.0's `sysl.args`; adding them to the driver is a job of its own. The toolchain expresses the
+0.21.0's `sysl.args`. After this run, dev took `-std=`, `-fsyntax-only`, `-isystem`, `-nostdinc`,
+`-W…`, the `-f` family, `-march=` and `-x c` into the driver (D2120–D2127); the toolchain here was
+written before them and does not use them yet. The toolchain expresses the
 first group another way (D2100); the second has no stand-in.
 
 | flag | what the toolchain does instead |

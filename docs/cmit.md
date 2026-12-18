@@ -26,8 +26,20 @@ arm64` (D37, D185). **Decided (Claude, 2026-12-11, D186–D190).**
 | `-S` | each C input's final machine code as **MIR text** (`mir 1 aarch64 final`), not assembler source (D188) |
 | `-E` | each C input's preprocessed tokens: a line break where a source line began, a space where there was white space, no line markers |
 | `--emit-ir` | each C input's EMIT IR; at `-O1` and above after the optimiser, run at the target's costs as the compile runs it (D956) |
+| `-fsyntax-only` | each C input preprocessed and checked, its diagnostics printed, nothing lowered or written; refused with `-o` (D2122) |
 | `-o <file>` | the output's name; `-S`, `-E` and `--emit-ir` print to standard output without it |
+| `-O0`, `-O1`, `-O2` | the optimisation level, the last counting; the level only in `-O`'s own word, so a bare `-O` (even before `1`) is refused (D271, D2120) |
+| `-std=<edition>` | the edition: `c99`, `c11`, `c17`/`c18`, `c23`/`c2x`, `iso9899:<year>`, and each `gnu` form as its year's edition; joined only, the last counting; `c89`/`c90` refused by name (D2121) |
+| `-x c`, `-x none` | every later input read as C whatever its name, or by name again; any other language refused (D2127) |
+| `-ffreestanding`, `-fhosted` | a freestanding or hosted unit (`__STDC_HOSTED__`), the last counting (D2125) |
+| `-fwrapv`, `-fno-wrapv`, `-fcheck` | signed arithmetic wraps; arithmetic undefined behaviour traps (§ Arithmetic, D2125) |
+| `-fno-builtin[-<name>]`, `-f[no-]strict-aliasing`, `-ffp-contract=off\|on\|fast\|fast-honor-pragmas` | accepted, no effect: each asks for what cmit already does (D2125); every other `-f` word is refused |
+| `-Werror`, `-Wno-error` | a warning fails its unit and is printed as `error:`, the last counting (D2124) |
+| `-W<name>`, `-Wno-<name>`, `-pedantic` | accepted, no effect: cmit's warnings are a fixed set, always on; `-Werror=<name>`, `-Wl,`, `-Wa,`, `-Wp,` refused (D2124) |
+| `-march=native` | the one `-march` taken, on aarch64-darwin; every other name refused (D2126) |
 | `-I <dir>` | search `<dir>` for `#include`, in order, before cmit's own headers |
+| `-isystem <dir>` | searched after every `-I`, before cmit's own headers (D2123) |
+| `-nostdinc` | search only the `-I` and `-isystem` directories (D2123) |
 | `--sysroot <dir>` | the C library's headers and libraries are under `<dir>`; else `$SDKROOT`, else the SDK `xcrun` names (D778) |
 | `-D <name>[=<value>]`, `-U <name>` | define (to 1 when no value is given) or undefine, in order |
 | `-L <dir>`, `-l <name>` | passed to the linker in place |
