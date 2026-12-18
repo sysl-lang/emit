@@ -207,9 +207,11 @@ D361).** Its rules:
   spare bits unspecified the same way. **Decided (Claude, 2026-12-10, D97).**
 - **Calls and returns** pass a promoted value zero-extended and an expanded one with its top limb
   zero-extended; a receiver assumes neither until the IR's `zext`/`sext` marks say so. **Decided
-  (Claude, 2026-12-10, D98).** Signatures keep their attributes: `byval`/`sret` stay, a limb has
-  none, a promoted `i8 sext` becomes `i32 sext from i8`, and a `sext` value crosses sign-extended.
-  **Decided (Claude, 2026-12-10, D125).**
+  (Claude, 2026-12-10, D98).** Signatures keep their attributes: `byval`/`sret` stay, a promoted
+  `i8 sext` becomes `i32 sext from i8`, and a `sext` value crosses sign-extended. **Decided
+  (Claude, 2026-12-10, D125).** A limb says which limb of which integer it is (`i64 limb 0 of
+  i100`), and an expanded value's `sext`/`zext` is not kept. **Decided (Claude, 2026-12-18,
+  D1760).**
 - **Division** at a width its row gives a routine (65 to 128 bits on AArch64) calls it with each
   operand as limbs, after the
   zero divisor and MIN / −1 are checked and the operands frozen, so the routine never sees what it

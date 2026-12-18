@@ -13731,3 +13731,78 @@ the mark promises a receiver it may rely on the bits, which clang's callers do n
 bits.
 **Why:** the bits are written defined either way; the one rule at EMIT's boundary is the simpler one,
 and the spec's sentence described a distinction that buys nothing.
+
+## D1760. A legal signature says which limbs make one integer: `i64 limb 0 of i100`
+*2026-12-18 · `ir.md` § Calls, `mir.md` § Legalisation · amends D125*
+
+**Question:** legalisation turns an `i100` parameter into two `i64`s with no attribute (D125), and
+after that nothing tells them from two `long`s. Darwin places the two cases differently (a wide
+integer takes two registers or goes on the stack whole, 16-aligned; two `long`s go one by one), so the
+target needs to know. Where does that fact live?
+**Decision:** in the legal signature, as an attribute on each limb: `PaLimb(k, bits)`, printed `i64 limb
+0 of i100`, `i64 limb 1 of i100`. Legalisation writes it on every limb of an expanded integer (D97),
+the parser reads it, and the verifier checks it: only an integer is a limb, of an integer wider than
+itself, `k` below its count of limbs, and the limbs of one value stand together, in order and
+complete. A target's classifier groups a run back into the one integer and places it as its
+convention places that integer; A64 does (D1761). A target that does not group places the limbs one
+by one, as before. An expanded value's `sext`/`zext` is not kept, since its top limb crosses
+zero-extended (D98).
+**Alternatives:** *Keep the original signature beside the legal one* — an indirect call's is replaced
+(D125's reason), and two originals (`i128` and `i64, i64`) map to one legal signature, which is the
+ambiguity itself. *Mark only the first limb* — the verifier could then not tell a limb from a stray
+`i64` after it. *Classify before legalisation and carry the boundary through* — every pass between
+would have to keep it. *LLVM's way: an `i128` split by the selector's calling-convention lowering, the
+"consecutive register" flag set on the pieces* — the same information as this, but in the selection
+DAG only, invisible in the IR a test can write and read.
+**Why:** D125 already made the legal signature the place where C facts the target needs survive
+legalisation; this is one more such fact, and as text it can be written in a test, printed, and
+checked.
+
+## D1761. Darwin's convention places an integer of 65 to 128 bits in two GPRs or 16 bytes of stack
+*2026-12-18 · `aarch64.md` § The calling convention; `a64/…/abi.sysl` · implements D1658, corrects D124*
+
+**Question:** how exactly does Apple clang pass and return `__int128`, `_BitInt(65)` and
+`_BitInt(100)`, and what does each side write and trust above the width?
+**Decision:** measured with `clang -std=c23 -O2 -S` on this machine, the three alike:
+- the next two of `x0`–`x7`, low limb first, with no even-register rule (`f(long, __int128)` reads
+  `x1`/`x2`; `g7(0, 1, 2, 3, 4, 5, w, 9)` passes `w` in `x6`/`x7`);
+- where only `x7` is left, the whole value goes on the stack, 16 bytes at 16-byte alignment, and
+  `x7` stays empty: `at7_next(a0…a6, __int128 w, long after)` reads `w` from `[sp]` and `after` from
+  `[sp, #16]`; the bank is closed, as for a struct (D422);
+- on the stack past an `int` at `[sp]` it starts at `[sp, #16]` (`stk_align100` reads the high limb
+  at `[sp, #24]`), and a `char` after it is packed at 32;
+- a result comes back in `x0`/`x1`;
+- above the width, clang's callee trusts nothing (`hi100s` is `sbfx x0, x1, #0, #36`, `hi100u` an
+  `and`, `use100s` re-extends a result), and its caller writes what its arithmetic left
+  (`call100u` passes the full `umulh`, bits 100–127 included). EMIT's receiver extends from the width
+  before any use (D96), and its sender writes zero above it (D98).
+The A64 description gets `any_int().up_to(16)` on `x` with the bank closed, and on the stack;
+`classify` groups D1760's limbs into the integer, classifies, and gives each limb its own `Pass`
+again (a register each, or the stack slot's two 8-byte halves). Results are placed the same way.
+**Alternatives:** *AAPCS64's even pair* — D124's text, which the measurement refutes (D1658). *Leave
+`x7` for a later integer* — clang's objects would then disagree on every argument after it.
+**Why:** the platform's compiler is the oracle (D1658). Shown by IR and C objects linked and run both
+ways (`driver/…/tests_wide_abi.sysl`), with garbage above the width supplied by clang.
+
+## D1762. At a `cc c` boundary A64 refuses an integer over 128 bits, and one over 64 through `...`
+*2026-12-18 · `aarch64.md` § The calling convention; `a64/…/select.sysl` (`boundary_widths`) · replaces
+D124's refusal*
+
+**Question:** with 65–128 bits placed, what does the boundary still refuse, and in which words?
+**Decision:**
+- An integer wider than 128 bits, passed or returned, at a definition, a declaration or a
+  `call.indirect`: "…, and Darwin's convention places no integer wider than 128 bits". Apple's ABI
+  names none (clang refuses `_BitInt(129)`), and AAPCS64's by-reference rule for them is not Darwin's
+  to follow.
+- An integer of 65 to 128 bits after a `...`: a `call.indirect`'s keeps its exact old words ("its
+  signature passes i128, and an integer wider than 64 bits is not placed by the convention yet"),
+  and a direct call, which was not checked at all and would have passed the limbs in two 8-byte
+  slots, says "call @vf: it passes i65 after the `...`, …" in the same words. Measured, clang puts
+  `vf(2, 5, w)`'s `w` in a 16-byte slot at `[sp, #16]`, which is describable, but `va.arg` cannot read
+  a wide value yet (legalisation's refusal), and a direct call's extras reach the classifier as bare
+  `i64`s, so the two are built together or not at all.
+**Alternatives:** *Place the variadic case now* — half a feature: EMIT could pass what it cannot
+read. *Refuse wide integers at every signature still* — `__int128` and `_BitInt(65…128)` could not
+cross a call to or from clang's code at all.
+**Why:** each refusal says why, and the one silent misplacement found (the direct call) is now
+refused by name.

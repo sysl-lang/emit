@@ -793,9 +793,9 @@ A64.
   C (a 16-bit `int` on Bitty8): nothing in the runner changes. Such a path selects through the shared
   description-driven selector (`backend/select_desc.sysl`, D1510).
 - **Known failures** (D1557) are a machine's listed gaps, still run: a failure is counted apart, and a
-  run that conforms, or an entry naming no program or path, fails the suite. A64 has two: `popcnt`
-  (selection does not use the SIMD registers) and `wide_args` (the convention does not place an
-  integer wider than 64 bits).
+  run that conforms, or an entry naming no program or path, fails the suite. A64 has one: `popcnt`
+  (selection does not use the SIMD registers). `wide_args`, once the second, runs since the
+  convention places integers of 65 to 128 bits (D1761).
 
 ## Migrating the A64 member
 

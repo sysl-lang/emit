@@ -174,8 +174,16 @@ entry's are `arg` instructions and loads from `$in`. A `byval` struct of 16 byte
 an eightbyte to a register, never past its end, and stored back into a slot of the callee's; a larger
 one is copied by the caller to a slot of its own. An `sret` struct of 16 bytes or fewer is built in a
 slot of the callee's and comes back in `x0`/`x1`. A narrow argument's stack size is the C width its
-legal signature records (`i32 sext from i8`). A `cc c` integer wider than 64 bits (an even register
-pair on Darwin) is refused until it is placed. **Decided (Claude, 2026-12-10, D124).**
+legal signature records (`i32 sext from i8`). **Decided (Claude, 2026-12-10, D124).**
+
+A `cc c` integer of 65 to 128 bits takes the next two of `x0`–`x7`, low limb first, with **no
+even-register rule**; where two are not left it goes on the stack whole, 16 bytes at 16-byte
+alignment, and no later integer takes a register; a result comes back in `x0`/`x1`. D124 said "an
+even register pair on Darwin", which Apple clang does not do (D1658). Legalisation marks each limb
+(`i64 limb 0 of i100`, D1760) and `classify` places them as the one integer. The sender writes zero
+above the width and the receiver assumes nothing there (D98); clang's caller may leave garbage, and
+its callee re-extends. An integer wider than 128 bits, or one wider than 64 after a `...`, is
+refused by name. **Decided (Claude, 2026-12-18, D1761, D1762).**
 
 **As built, structs holding floats** (D421, D422): the classifier flattens a `byval` or `sret`
 layout — nested layouts and arrays opened, fields at one offset counted once, an empty layout no
