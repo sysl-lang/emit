@@ -13360,3 +13360,80 @@ oracle.
 wording, not cmit's. *A commercial suite* — none is available.
 **Why:** evidence is written per clause, in EMIT's tree, under EMIT's licence, with oracles
 independent of cmit.
+
+## D1660. C23's keyword spellings are read as their C11 spellings
+*2026-12-17 · `c23.md` § 3.1 · refines D1622*
+
+**Question:** C23 makes `bool`, `alignas`, `alignof`, `static_assert` and `thread_local` keywords
+and keeps `_Bool`, `_Alignas`, `_Alignof`, `_Static_assert` and `_Thread_local` as alternate
+spellings of them (§6.4.1p2). Where does the parser learn that the two are one keyword?
+**Decision:** at the token, as GNU's alternate spellings already are (D769). Under C23 `convert`
+makes each new spelling a keyword token whose text is the C11 spelling (`c23_keyword`), so the parser
+and the checker have one keyword to know. `true` and `false` keep their own text. A diagnostic names
+the C11 spelling (`'_Thread_local' is only allowed on variable declarations` for a `thread_local`
+parameter).
+**Alternatives:** *Teach every parser site both spellings* — some forty sites, each a chance to miss
+one. *Make the C23 spelling canonical* — every diagnostic of every edition would change for a
+C17 program that wrote `_Bool`.
+**Why:** the standard says the spellings are one keyword, and one place in the front end says so too.
+The cost, a C11 spelling in a message about a C23 spelling, is a wording matter that a spelling
+carried on the token can settle later without touching the parser.
+
+## D1661. `()` under C23 is refused with cmit's prototype wording, not clang's
+*2026-12-17 · `c23.md` § 3.1 · amends D1623's wording*
+
+**Question:** D1623 gave a call with arguments to a `()` function under C23 clang's text, "too many
+arguments to function call, expected 0, have N". cmit already has a text for a call that does not
+match a prototype.
+**Decision:** under C23 `()` makes exactly the type `(void)` makes, so the call gets exactly what a
+`(void)` function's call gets: "the function 'f' takes 0 arguments, not N". The test holds the two
+equal.
+**Alternatives:** *clang's text for `()` alone* — a second message for the same type, which would
+need the parser to remember how an empty list was spelled.
+**Why:** one type, one diagnostic.
+
+## D1662. C23's keyword list grows with the part that gives each keyword its meaning
+*2026-12-17 · `c23.md` § 3.1 · refines D1622*
+
+**Question:** D1622 lists `nullptr`, `constexpr`, `typeof` and `typeof_unqual` among C23's keywords.
+Part 1 gives them no meaning. Are they keywords under C23 from part 1 on?
+**Decision:** no. `c23_keywords` holds the seven part 1 implements (`bool`, `true`, `false`,
+`alignas`, `alignof`, `static_assert`, `thread_local`), and each later part adds its keyword with its
+meaning. Until then each is an identifier in every edition.
+**Alternatives:** *All of them now* — `int typeof;` would be refused under C23 with "expected a name
+to declare", a message that says nothing about why.
+**Why:** a keyword without a meaning only makes worse errors. By the time the default flips (D1620)
+the list is whole.
+
+## D1663. `_BitInt` is refused in every edition until it is built, and read as `int` after
+*2026-12-17 · `c23.md` § 3.1 · refines D1622*
+
+**Question:** `_BitInt` is a keyword in every edition (D1622), refused before C23 with a message
+naming C23. Under C23, before the part that builds it, what does it do?
+**Decision:** under C23 it is refused with "'_BitInt' is not supported"; before C23 with "'_BitInt'
+is a C23 type; compile with -std=c23". Either way the parser takes `_BitInt` and its parenthesised
+width and reads the specifier as `int`, so the rest of the declaration parses.
+**Alternatives:** *Let it fall through as an unknown keyword* — "expected a type, found '_BitInt'"
+under C23, which blames the program for valid C.
+**Why:** a refusal names what is missing. The `_BitInt` part replaces the C23 branch.
+
+## D1664. `true` and `false` are an expression of their own, `BoolLit`
+*2026-12-17 · `c23.md` § 3.1*
+
+**Question:** how does the tree hold C23's `true` and `false`?
+**Decision:** a new `ExprKind.BoolLit(value)`, which the checker types as a `bool` constant 1 or 0
+(§6.4.4.6p3) and the printer prints as written. In `#if` the two are 1 and 0 under C23 and
+identifiers, so 0, before it (§6.10.2p13).
+**Alternatives:** *A cast `(_Bool)1` built by the parser* — the printer would print a cast the
+program never wrote, and a diagnostic would quote it.
+**Why:** the tree says what the program said. The cost is one arm in each of five matches.
+
+## D1665. A false `static_assert` without a message says only that it failed
+*2026-12-17 · `c23.md` § 3.1*
+
+**Question:** what does a false one-argument `static_assert` say?
+**Decision:** "static assertion failed", with no colon. With a message it stays "static assertion
+failed: <message>", an empty message keeping its colon.
+**Alternatives:** *Quote the expression, as clang's "due to requirement" does* — cmit's printer
+re-spells expressions, so the quote would not be the program's text.
+**Why:** the message is the program's; without one there is nothing to add.
