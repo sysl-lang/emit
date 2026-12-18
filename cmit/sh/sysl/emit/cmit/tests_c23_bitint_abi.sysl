@@ -1,0 +1,397 @@
+module sh.sysl.emit.cmit
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Exited}
+import sh.sysl.emit.ir as ir
+import sh.sysl.emit.driver.{write_object_at, link}
+import sh.sysl.emit.opt.{OptLevel, O0, O1, module_phase}
+
+// `_BitInt` up to 64 bits against the platform's compiler (`docs/c23.md` § 3.2, D1626, D1628, D1742):
+// units compiled by cmit as C23 and by Apple clang (`-std=c23 -O2`, where clang's callee relies on what
+// its convention promises), linked by the system's linker and run. Below 32 bits a `_BitInt` travels as
+// an `int`, extended to 32 bits by its sender and in a 4-byte stack slot (D1742); from 32 to 64
+// bits it travels in one register whose bits above its width are unspecified, so a receiver re-extends,
+// and cmit's sender writes them zero (D98). In memory it is its container, which a reader never trusts
+// and cmit writes extended by its sign.
+
+private val c23 = with_std(darwin_arm64(), CStd.C23)
+
+// Unit `name` compiled into `dir` as `name.o`, by cmit at `level` or by clang: "" or what went wrong.
+private object_of(dir: string, name: string, text: string, by_cmit: bool, level: OptLevel) -> string
+    if by_cmit
+        val l = lowered_unit(text, LowerOptions(), c23, false)
+
+        if !l.ok() then return s"cmit ${name}: ${l.diagnostics()}"
+
+        module_phase(l.m, level)
+        return write_object_at(l.m, dir + "/" + name + ".o", level) match
+            Ok(_) -> ""
+            Err(e) -> s"cmit ${name}: ${e}"
+
+    write_text(dir + "/" + name + ".c", text).unwrap()
+    capture("clang", ["-std=c23", "-arch", "arm64", "-O2", "-w", "-c", dir + "/" + name + ".c", "-o", dir + "/" + name + ".o"],
+        stderr = true, timeout = 60000) match
+        Ok(out) -> out.status match
+            Exited(0) -> ""
+            _ -> "clang " + name + ": " + out.text + out.err.unwrap_or("")
+        Err(e) -> s"clang ${name}: ${e}"
+end object_of
+
+// The units, each `(name, text, by_cmit)`, compiled (cmit's at `level`), linked and run: `exit N`, then
+// what the program printed; or the step that failed.
+private built(units: []const (string, string, bool), level: OptLevel) -> string
+    val dir = temp_dir("cmit-bitint-").unwrap()
+    var got = ""
+    var objects: Buf[string] = buf()
+
+    for (name, text, by_cmit) in units
+        if got == "" then got = object_of(dir, name, text, by_cmit, level)
+
+        objects.push(dir + "/" + name + ".o")
+
+    if got == ""
+        got = link(objects.view(), dir + "/p") match
+            Ok(_) -> program_ran(dir + "/p")
+            Err(e) -> s"link: ${e}"
+
+    remove_dir_all(dir).unwrap()
+    got
+end built
+
+// -- calls both ways ----------------------------------------------------------------------------------
+
+// One program in two units, `e` and `c`, that define the same functions under their own prefix (`X`)
+// and call the other's (`Y`): results at 1, 2, 7, 8, 16, 32, 37, 63 and 64 bits, signed and unsigned;
+// eight `long`s and then six `_BitInt`s on the stack; `_BitInt`s through `...`; a `_BitInt` between
+// floating arguments; and a struct of `_BitInt` members and bit-fields filled by one unit and read by the
+// other. `e` drives `c`'s functions and then `c` drives `e`'s.
+private val SHARED = raw"""
+    int putchar(int);
+    static void put_ul(unsigned long v) { if (v >= 10) put_ul(v / 10); putchar('0' + v % 10); }
+    static void pl(long v) { if (v < 0) { putchar('-'); put_ul(0ul - (unsigned long)v); } else put_ul((unsigned long)v); putchar(' '); }
+    static void pu(unsigned long v) { put_ul(v); putchar(' '); }
+    static void nl(void) { putchar('\n'); }
+    typedef __builtin_va_list va_list;
+    struct B { _BitInt(37) a; unsigned _BitInt(7) b; _BitInt(17) c : 9; unsigned _BitInt(37) d : 30; _BitInt(63) e; char tag; };
+    #define DECLS(F) \
+        _BitInt(2) F(neg2)(_BitInt(2) x); \
+        unsigned _BitInt(1) F(not1)(unsigned _BitInt(1) x); \
+        _BitInt(7) F(mul7)(_BitInt(7) x, _BitInt(7) y); \
+        unsigned _BitInt(7) F(add7u)(unsigned _BitInt(7) x, unsigned _BitInt(7) y); \
+        _BitInt(8) F(sub8)(_BitInt(8) x, _BitInt(8) y); \
+        unsigned _BitInt(16) F(mul16u)(unsigned _BitInt(16) x, unsigned _BitInt(16) y); \
+        _BitInt(32) F(div32)(_BitInt(32) x, _BitInt(32) y); \
+        _BitInt(37) F(sub37)(_BitInt(37) x, _BitInt(37) y); \
+        unsigned _BitInt(37) F(add37u)(unsigned _BitInt(37) x, unsigned _BitInt(37) y); \
+        _BitInt(63) F(shr63)(_BitInt(63) x, int n); \
+        unsigned _BitInt(63) F(mul63u)(unsigned _BitInt(63) x, unsigned _BitInt(63) y); \
+        _BitInt(64) F(neg64)(_BitInt(64) x); \
+        unsigned _BitInt(64) F(not64u)(unsigned _BitInt(64) x); \
+        long F(stack)(long a0, long a1, long a2, long a3, long a4, long a5, long a6, long a7, \
+            _BitInt(17) s, _BitInt(7) t, _BitInt(37) u, unsigned _BitInt(2) v, _BitInt(63) w, unsigned _BitInt(9) q); \
+        long F(va)(int n, ...); \
+        void F(fill)(struct B *b); \
+        long F(read)(const struct B *b); \
+        long F(mixed)(int i, _BitInt(37) a, double d, unsigned _BitInt(7) b, float f, _BitInt(63) c); \
+        void F(drive)(void);
+    DECLS(X)
+    DECLS(Y)
+    _BitInt(2) X(neg2)(_BitInt(2) x) { return -x; }
+    unsigned _BitInt(1) X(not1)(unsigned _BitInt(1) x) { return ~x; }
+    _BitInt(7) X(mul7)(_BitInt(7) x, _BitInt(7) y) { return x * y; }
+    unsigned _BitInt(7) X(add7u)(unsigned _BitInt(7) x, unsigned _BitInt(7) y) { return x + y; }
+    _BitInt(8) X(sub8)(_BitInt(8) x, _BitInt(8) y) { return x - y; }
+    unsigned _BitInt(16) X(mul16u)(unsigned _BitInt(16) x, unsigned _BitInt(16) y) { return x * y; }
+    _BitInt(32) X(div32)(_BitInt(32) x, _BitInt(32) y) { return x / y; }
+    _BitInt(37) X(sub37)(_BitInt(37) x, _BitInt(37) y) { return x - y; }
+    unsigned _BitInt(37) X(add37u)(unsigned _BitInt(37) x, unsigned _BitInt(37) y) { return x + y; }
+    _BitInt(63) X(shr63)(_BitInt(63) x, int n) { return x >> n; }
+    unsigned _BitInt(63) X(mul63u)(unsigned _BitInt(63) x, unsigned _BitInt(63) y) { return x * y; }
+    _BitInt(64) X(neg64)(_BitInt(64) x) { return -x; }
+    unsigned _BitInt(64) X(not64u)(unsigned _BitInt(64) x) { return ~x; }
+    long X(stack)(long a0, long a1, long a2, long a3, long a4, long a5, long a6, long a7,
+        _BitInt(17) s, _BitInt(7) t, _BitInt(37) u, unsigned _BitInt(2) v, _BitInt(63) w, unsigned _BitInt(9) q) {
+        pl(a0); pl(a7); pl(s); pl(t); pl(u); pu(v); pl(w); pu(q);
+        return a0 + a7 + s + t + u + v + q;
+    }
+    long X(va)(int n, ...) {
+        va_list ap;
+        __builtin_va_start(ap, n);
+        pl(__builtin_va_arg(ap, _BitInt(37)));
+        pu(__builtin_va_arg(ap, unsigned _BitInt(7)));
+        pl(__builtin_va_arg(ap, _BitInt(63)));
+        pl(__builtin_va_arg(ap, _BitInt(2)));
+        pu(__builtin_va_arg(ap, unsigned _BitInt(64)));
+        pl(__builtin_va_arg(ap, int));
+        __builtin_va_end(ap);
+        return n;
+    }
+    void X(fill)(struct B *b) { b->a = -5000000000; b->b = 100; b->c = -200; b->d = 1000000000; b->e = -4000000000000000000; b->tag = 'Z'; }
+    long X(read)(const struct B *b) { pl(b->a); pu(b->b); pl(b->c); pu(b->d); pl(b->e); pl(b->tag); return b->c + b->tag; }
+    long X(mixed)(int i, _BitInt(37) a, double d, unsigned _BitInt(7) b, float f, _BitInt(63) c) {
+        pl(i); pl(a); pl((long)(d * 2)); pu(b); pl((long)(f * 2)); pl(c);
+        return i;
+    }
+    void X(drive)(void) {
+        pl(Y(neg2)(1)); pu(Y(not1)(0)); pu(Y(not1)(1)); pl(Y(mul7)(-7, 9)); pu(Y(add7u)(100, 50)); pl(Y(sub8)(-100, 27));
+        pu(Y(mul16u)(300, 300)); pl(Y(div32)(-2000000000, 7)); pl(Y(sub37)(-60000000000, 5000000000));
+        pu(Y(add37u)(100000000000, 50000000000)); pl(Y(shr63)(-4000000000000000000, 3)); pu(Y(mul63u)(3000000000000000000, 5));
+        pl(Y(neg64)(-9000000000000000000)); pu(Y(not64u)(0x0123456789ABCDEF));
+        nl();
+        pl(Y(stack)(1, 2, 3, 4, 5, 6, 7, 8, -60000, -50, -5000000000, 3, -4611686018427387904, 300));
+        nl();
+        pl(Y(va)(5, (_BitInt(37))-60000000000, (unsigned _BitInt(7))120, (_BitInt(63))-3000000000000000000, (_BitInt(2))-2,
+            (unsigned _BitInt(64))18000000000000000000u, -77));
+        nl();
+        pl(Y(mixed)(-3, -60000000000, 2.5, 127, -1.5f, 4000000000000000000));
+        nl();
+        struct B b, c;
+        Y(fill)(&b); pl(X(read)(&b)); nl();
+        X(fill)(&c); pl(Y(read)(&c)); nl();
+    }
+    """ + "\n"
+
+private val UNIT_E = "#define X(n) e_##n\n#define Y(n) c_##n\n" + SHARED + "int main(void) { e_drive(); c_drive(); return 0; }\n"
+
+private val UNIT_C = "#define X(n) c_##n\n#define Y(n) e_##n\n" + SHARED
+
+// What each drive prints; clang's build of both units printed it twice, at `-O0` under UBSan with every
+// check fatal and at `-O2`.
+private val DRIVE = "-1 1 0 -63 22 -127 24464 -285714285 -65000000000 12561046528 -500000000000000000 5776627963145224192 " +
+    "9000000000000000000 18364758544493064720 \n1 8 -60000 -50 -5000000000 3 -4611686018427387904 300 -5000059738 \n" +
+    "-60000000000 120 -3000000000000000000 -2 18000000000000000000 -77 5 \n-3 -60000000000 5 127 -3 4000000000000000000 -3 \n" +
+    "-5000000000 100 -200 1000000000 -4000000000000000000 90 -110 \n-5000000000 100 -200 1000000000 -4000000000000000000 90 -110 \n"
+
+private val BOTH_DRIVES = "exit 0\n" + DRIVE + DRIVE
+
+// The platform's own answer: both units by clang.
+@test
+bitint_abi_clang_prints_the_expected_output()
+    assert_eq(built([("e", UNIT_E, false), ("c", UNIT_C, false)], O0), BOTH_DRIVES)
+
+// cmit's unit `e` against clang's `c`: every `_BitInt` cmit passes, through registers, the stack and
+// `...`, is read by clang's code, and every one clang returns or passes is read by cmit's.
+@test
+bitint_abi_cmit_and_clang_agree_both_ways()
+    for level in [O0, O1]
+        assert_eq(built([("e", UNIT_E, true), ("c", UNIT_C, false)], level), BOTH_DRIVES)
+        assert_eq(built([("e", UNIT_E, false), ("c", UNIT_C, true)], level), BOTH_DRIVES)
+
+// cmit on both sides.
+@test
+bitint_abi_cmit_agrees_with_itself()
+    for level in [O0, O1]
+        assert_eq(built([("e", UNIT_E, true), ("c", UNIT_C, true)], level), BOTH_DRIVES)
+
+// -- bits above the width that clang leaves undefined ------------------------------------------------
+
+// clang's unit hands cmit's `_BitInt`s whose bits above the width are garbage: in a register as an
+// argument (37, 63 and 33 bits) and on the stack, as a result, and in memory (37, 7 and 17 bits). The
+// clang side names them as `unsigned long` patterns and prints the pattern first, so the garbage shows:
+// `11936128631467671547` is 0xA5A5A5BFFFFFFFFB, a 37-bit -5 under 27 garbage bits. cmit's callee reads
+// only the width. Below 32 bits a register argument is extended by its sender (D1742), so it has none.
+private val GARBAGE_CLANG = raw"""
+    int putchar(int);
+    static void put_ul(unsigned long v) { if (v >= 10) put_ul(v / 10); putchar('0' + v % 10); }
+    static void pl(long v) { if (v < 0) { putchar('-'); put_ul(0ul - (unsigned long)v); } else put_ul((unsigned long)v); putchar(' '); }
+    static void pu(unsigned long v) { put_ul(v); putchar(' '); }
+    long e_take37(unsigned long raw);
+    unsigned long e_take37u(unsigned long raw);
+    long e_take63(unsigned long raw);
+    long e_take33(unsigned long raw);
+    long e_stacked(long a0, long a1, long a2, long a3, long a4, long a5, long a6, long a7, unsigned long raw37, unsigned long raw63);
+    long e_load37(const unsigned long *p);
+    long e_load7u(const unsigned char *p);
+    long e_load17(const unsigned *p);
+    unsigned long g_ret37(void) { return 0xFEDCBA9876543210ul; }
+    unsigned long g_ret63(void) { return 0x8000000000000009ul; }
+    void g_drive(void) {
+        unsigned long r37 = 0xA5A5A5A000000000ul | 0x1FFFFFFFFBul, r63 = 0x8000000000000007ul, r63n = 0x7FFFFFFFFFFFFFF9ul,
+            r33 = 0x5555555500000001ul;
+        pu(r37); pl(e_take37(r37)); pu(e_take37u(r37)); pu(r63); pl(e_take63(r63)); pu(r63n); pl(e_take63(r63n)); pu(r33); pl(e_take33(r33));
+        putchar('\n');
+        pl(e_stacked(1, 2, 3, 4, 5, 6, 7, 8, r37, r63n));
+        putchar('\n');
+        unsigned long m37 = 0x123456E000000005ul;
+        unsigned char m7 = 0xC3;
+        unsigned m17 = 0xABCDFFFEu;
+        pu(m37); pl(e_load37(&m37)); pu(m7); pl(e_load7u(&m7)); pu(m17); pl(e_load17(&m17));
+        putchar('\n');
+    }
+    """ + "\n"
+
+private val GARBAGE_EMIT = raw"""
+    int putchar(int);
+    static void put_ul(unsigned long v) { if (v >= 10) put_ul(v / 10); putchar('0' + v % 10); }
+    static void pl(long v) { if (v < 0) { putchar('-'); put_ul(0ul - (unsigned long)v); } else put_ul((unsigned long)v); putchar(' '); }
+    long e_take37(_BitInt(37) x) { return x; }
+    unsigned long e_take37u(unsigned _BitInt(37) x) { return x; }
+    long e_take63(_BitInt(63) x) { return x; }
+    long e_take33(_BitInt(33) x) { return (long)x * 2; }
+    long e_stacked(long a0, long a1, long a2, long a3, long a4, long a5, long a6, long a7, _BitInt(37) s, _BitInt(63) t) { return a0 + a7 + s + t; }
+    long e_load37(const _BitInt(37) *p) { return *p; }
+    long e_load7u(const unsigned _BitInt(7) *p) { return *p; }
+    long e_load17(const _BitInt(17) *p) { return *p; }
+    _BitInt(37) g_ret37(void);
+    _BitInt(63) g_ret63(void);
+    void g_drive(void);
+    int main(void) {
+        pl(g_ret37()); pl(g_ret63()); pl(g_ret37() == -32374509040wb); pl(g_ret63() + 1);
+        putchar('\n');
+        g_drive();
+        return 0;
+    }
+    """ + "\n"
+
+// clang's own build of both, at `-O0` under UBSan and at `-O2`, which agreed.
+private val GARBAGE_READ = "exit 0\n-32374509040 9 1 10 \n" +
+    "11936128631467671547 -5 137438953467 9223372036854775815 7 9223372036854775801 -7 6148914689804861441 -8589934590 \n-3 \n" +
+    "1311768911544320005 5 195 67 2882404350 -2 \n"
+
+@test
+bitint_garbage_above_the_width_is_clangs_and_shows()
+    assert_eq(built([("e", GARBAGE_EMIT, false), ("c", GARBAGE_CLANG, false)], O0), GARBAGE_READ)
+
+@test
+bitint_callee_never_trusts_the_bits_above_the_width()
+    for level in [O0, O1]
+        assert_eq(built([("e", GARBAGE_EMIT, true), ("c", GARBAGE_CLANG, false)], level), GARBAGE_READ)
+
+// -- the bits cmit writes ---------------------------------------------------------------------------
+
+// What cmit writes above the width, as clang's unit reads the pattern: a register argument or result
+// of 33–64 bits zero above it (D98: `-5` at 37 bits is 0x1FFFFFFFFB = 137438953467), one below 32 bits
+// extended to 32 by its sign (D1742), and a stored value its container extended by its sign (D1741:
+// `-5` at 37 bits is all ones above). clang writes the register sign-extended (18446744073709551611);
+// both are defined, and neither receiver relies on them.
+private val RAW_CLANG = raw"""
+    int putchar(int);
+    static void put_ul(unsigned long v) { if (v >= 10) put_ul(v / 10); putchar('0' + v % 10); }
+    static void pu(unsigned long v) { put_ul(v); putchar(' '); }
+    unsigned long r_raw37(unsigned long x) { return x; }
+    unsigned long r_raw37u(unsigned long x) { return x; }
+    unsigned long r_raw63(unsigned long x) { return x; }
+    unsigned r_raw7(unsigned x) { return x; }
+    unsigned r_raw7u(unsigned x) { return x; }
+    unsigned r_raw17(unsigned x) { return x; }
+    unsigned long r_stack(long a0, long a1, long a2, long a3, long a4, long a5, long a6, long a7, unsigned long x) { return x; }
+    unsigned long r_mem64(const unsigned long *p) { return *p; }
+    unsigned long r_mem8(const unsigned char *p) { return *p; }
+    unsigned long r_mem32(const unsigned *p) { return *p; }
+    unsigned long e_ret37(void);
+    unsigned long e_ret63(void);
+    void r_drive(void) { pu(e_ret37()); pu(e_ret63()); putchar('\n'); }
+    """ + "\n"
+
+private val RAW_EMIT = raw"""
+    int putchar(int);
+    static void put_ul(unsigned long v) { if (v >= 10) put_ul(v / 10); putchar('0' + v % 10); }
+    static void pu(unsigned long v) { put_ul(v); putchar(' '); }
+    unsigned long r_raw37(_BitInt(37) x);
+    unsigned long r_raw37u(unsigned _BitInt(37) x);
+    unsigned long r_raw63(_BitInt(63) x);
+    unsigned r_raw7(_BitInt(7) x);
+    unsigned r_raw7u(unsigned _BitInt(7) x);
+    unsigned r_raw17(_BitInt(17) x);
+    unsigned long r_stack(long a0, long a1, long a2, long a3, long a4, long a5, long a6, long a7, _BitInt(37) x);
+    unsigned long r_mem64(const _BitInt(37) *p);
+    unsigned long r_mem8(const _BitInt(7) *p);
+    unsigned long r_mem32(const _BitInt(17) *p);
+    _BitInt(37) e_ret37(void) { volatile _BitInt(37) v = -5; return v; }
+    _BitInt(63) e_ret63(void) { volatile _BitInt(63) v = -7; return v; }
+    void r_drive(void);
+    int main(void) {
+        volatile _BitInt(37) a = -5;
+        volatile unsigned _BitInt(37) b = 5;
+        volatile _BitInt(63) c = -7;
+        volatile _BitInt(7) d = -3;
+        volatile unsigned _BitInt(7) e = 100;
+        volatile _BitInt(17) f = -2;
+        pu(r_raw37(a)); pu(r_raw37u(b)); pu(r_raw63(c)); pu(r_raw7(d)); pu(r_raw7u(e)); pu(r_raw17(f)); pu(r_stack(0, 0, 0, 0, 0, 0, 0, 0, a));
+        putchar('\n');
+        _BitInt(37) m = a;
+        _BitInt(7) n = d;
+        unsigned _BitInt(7) o = e;
+        _BitInt(17) q = f;
+        pu(r_mem64(&m)); pu(r_mem8(&n)); pu(r_mem8((const _BitInt(7) *)&o)); pu(r_mem32(&q));
+        m = a + 1; n = d - 1; q = f * 3;
+        pu(r_mem64(&m)); pu(r_mem8(&n)); pu(r_mem32(&q));
+        putchar('\n');
+        r_drive();
+        return 0;
+    }
+    """ + "\n"
+
+@test
+bitint_cmit_writes_the_bits_above_the_width_defined()
+    for level in [O0, O1]
+        assert_eq(built([("e", RAW_EMIT, true), ("c", RAW_CLANG, false)], level),
+            "exit 0\n137438953467 5 9223372036854775801 4294967293 100 4294967294 137438953467 \n" +
+            "18446744073709551611 253 100 4294967294 18446744073709551612 252 4294967290 \n137438953467 9223372036854775801 \n")
+    // clang writes the register sign-extended where cmit writes it zero above the width.
+    assert_eq(built([("e", RAW_EMIT, false), ("c", RAW_CLANG, false)], O0),
+        "exit 0\n18446744073709551611 5 18446744073709551609 4294967293 100 4294967294 18446744073709551611 \n" +
+        "18446744073709551611 253 100 4294967294 18446744073709551612 252 4294967290 \n18446744073709551611 18446744073709551609 \n")
+
+// -- the stack slot of a narrow `_BitInt` -------------------------------------------------------------
+
+// On the stack Apple clang gives a `_BitInt` narrower than `int` a 4-byte slot, as the `int` it travels
+// as, where a `signed char` and a `char` are packed at one byte (D170, D1742): after eight `long`s,
+// `_BitInt(7)`, `_BitInt(7)`, `unsigned _BitInt(9)`, `signed char`, `_BitInt(17)` and `char` sit at 0, 4,
+// 8, 12, 16 and 20. Each unit calls the other's function with the same arguments.
+private val PACK = raw"""
+    int putchar(int);
+    static void put_ul(unsigned long v) { if (v >= 10) put_ul(v / 10); putchar('0' + v % 10); }
+    static void pl(long v) { if (v < 0) { putchar('-'); put_ul(0ul - (unsigned long)v); } else put_ul((unsigned long)v); putchar(' '); }
+    #define PACKED(F) long F(long a0, long a1, long a2, long a3, long a4, long a5, long a6, long a7, _BitInt(7) a, _BitInt(7) b, \
+        unsigned _BitInt(9) c, signed char d, _BitInt(17) e, char g)
+    PACKED(X);
+    PACKED(Y);
+    PACKED(X) { pl(a7); pl(a); pl(b); pl(c); pl(d); pl(e); pl(g); return (long)a + b + c + d + e + g; }
+    void Z(void) { pl(Y(1, 2, 3, 4, 5, 6, 7, 8, -3, -64, 300, -7, -65536, 11)); putchar('\n'); }
+    """ + "\n"
+
+private val PACK_E = "#define X e_pack\n#define Y c_pack\n#define Z e_drive\n" + PACK +
+    "void c_drive(void);\nint main(void) { e_drive(); c_drive(); return 0; }\n"
+
+private val PACK_C = "#define X c_pack\n#define Y e_pack\n#define Z c_drive\n" + PACK
+
+private val PACK_PRINTS = "exit 0\n8 -3 -64 300 -7 -65536 11 -65299 \n8 -3 -64 300 -7 -65536 11 -65299 \n"
+
+@test
+bitint_narrow_stack_arguments_take_four_bytes()
+    assert_eq(built([("e", PACK_E, false), ("c", PACK_C, false)], O0), PACK_PRINTS)
+
+    for level in [O0, O1]
+        assert_eq(built([("e", PACK_E, true), ("c", PACK_C, false)], level), PACK_PRINTS)
+        assert_eq(built([("e", PACK_E, false), ("c", PACK_C, true)], level), PACK_PRINTS)
+        assert_eq(built([("e", PACK_E, true), ("c", PACK_C, true)], level), PACK_PRINTS)
+
+// -- the signature ----------------------------------------------------------------------------------
+
+// A `_BitInt` narrower than `int` crosses as an unmarked `i32`, as a parameter and as a result; from 32
+// bits it is its own `iN`, unmarked (D1742).
+@test
+bitint_signature_is_int_below_32_bits()
+    val l = lowered_unit("_BitInt(7) f(_BitInt(2) a, unsigned _BitInt(1) b, unsigned _BitInt(31) c, _BitInt(32) d, _BitInt(37) e, " +
+        "unsigned _BitInt(64) g);\nint h(_BitInt(2) a, unsigned _BitInt(1) b) { return (int)f(a, b, 1, 1, 1, 1); }\n", LowerOptions(), c23, false)
+
+    assert(l.ok())
+    var decl = ""
+
+    for line in ir.print_module(l.m).split("\n")
+        if line.contains("@f(") && !line.contains("call") then decl = line
+
+    assert_eq(decl, "decl @f(i32, i32, i32, i32, i37, i64) -> i32")
+    // `h`'s own narrow parameters arrive as `i32` and are wrapped to their widths; at the call they are
+    // extended by their sign, and the result is wrapped back.
+    val text = ir.print_module(l.m)
+
+    assert(text.contains("func @h(%a: i32, %b: i32) -> i32"))
+    assert(text.contains("trunc.wrap i2, %a"))
+    assert(text.contains("trunc.wrap i1, %b"))
+    assert(text.contains("ext.s i32, %"))
+    assert(text.contains("ext.u i32, %"))
+    assert(text.contains("trunc.wrap i7, %"))

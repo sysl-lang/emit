@@ -13641,3 +13641,70 @@ is a fact of a program, not of a machine. *Compile every program as C23* — the
 showing that the C17 default still works.
 **Why:** one field on a value the runner already passes is the whole interface, and the driver's `-std`
 will set the same field.
+
+## D1740. The lowering takes `_BitInt` up to 64 bits, and refuses a wider one by its width
+*2026-12-18 · `c23.md` § 3.2, § 5 part 5 · amends D1707*
+
+**Question:** part 5 generates code for `_BitInt(N)` with N ≤ 64. What does a wider one meet until
+parts 6 and 7?
+**Decision:** `value_type` keeps its place as the one refusal site (D1707), and refuses only N > 64:
+"cmit cannot lower a '_BitInt' wider than 64 bits yet", once for each place, signed and unsigned.
+Every narrower width lowers to its own `iN`.
+**Alternatives:** *Keep D1707's "a '_BitInt' value"* — it would no longer say what is missing. *Lower
+65–128 in the interpreter only* — a program would run in one path and be refused in the other.
+**Why:** the message names the missing piece, so the part that removes it knows its first line.
+
+## D1741. In memory a `_BitInt` is its container, written extended by its sign and read wrapped
+*2026-12-18 · `c23.md` § 3.2 · implements D1628*
+
+**Question:** an `i37` load or store touches 5 bytes (`ir.md`'s store size). What does cmit load and
+store for a `_BitInt(N)` whose object is 1, 2, 4 or 8 bytes?
+**Decision:** the object's IR type in memory is the integer of its size (`mem_type`), as a `_Bool` is
+an `i8`: an `unsigned _BitInt(7)` is an `i8`, a `_BitInt(37)` an `i64`. A store extends the value to
+it by the type's sign (`to_container`), so every byte of the object is defined; a load wraps the
+container to N (`from_container`) and trusts nothing above, as Apple clang leaves those bits as they
+fall (its store of `unsigned _BitInt(7)` writes the byte unmasked, § 0). Globals' initial values are
+the container's, extended the same way; `__builtin_*_overflow`'s result store goes through the same
+step.
+**Alternatives:** *Store the `iN` itself* — a 37-bit store would leave three bytes of the object
+unwritten, so a `memcpy` or a clang reader would see stale bytes. *Zero-extend every store* — a
+signed value's container would then not read back as its own value through a wider type, which a
+debugger and a `memcmp` show.
+**Why:** the object's size is the C type's, so the access is the C type's; extension by the sign is
+what clang writes for the types that matter (`_BitInt(100)`'s top limb, § 0).
+
+## D1742. A `_BitInt` narrower than `int` crosses a call as an `int`
+*2026-12-18 · `c23.md` § 3.2 · supersedes part of D1628*
+
+**Question:** D1628 said a `_BitInt` argument carries no `sext`/`zext` mark, because clang's caller
+leaves the bits above N unspecified (`pass37`). Is that true at every width?
+**Decision:** no; it holds from 32 bits up. Apple clang lowers a `_BitInt(N)` with N < 32 as a promoted
+integer: `i7 noundef zeroext`, `i17 signext` in its IR, extended to 32 bits by the caller and relied on
+by the callee at `-O2` (measured: a garbage-topped `unsigned _BitInt(7)` read as 4294967173). On the
+stack it takes a 4-byte slot where a `char` takes one byte: after eight `long`s, `_BitInt(7)`,
+`_BitInt(7)`, `unsigned _BitInt(9)`, `signed char`, `_BitInt(17)` and `char` sit at 0, 4, 8, 12, 16
+and 20. So cmit passes such a value as an unmarked `i32` extended by its sign (`to_wire`), and wraps
+what arrives back to N (`from_wire`), as a parameter, an argument and a result. 32 to 64 bits stay
+D1628's: the `iN` itself, unmarked.
+**Alternatives:** *Mark the `iN` `sext`/`zext`, as a `char`* — the register agrees, but EMIT's
+convention packs a marked `i7` at one byte on the stack (D170), which disagrees with clang from the
+second stack argument on (found by `bitint_abi_cmit_and_clang_agree_both_ways`: clang's callee read
+`206` for -50 and `3896604675` for 3). *A new IR attribute for a 4-byte slot* — it would teach EMIT a
+fact of one front end's mapping of one C type, which an `i32` already says.
+**Why:** an `int` is exactly what clang passes, in the register and on the stack, and the IR already
+has the type for it; trusting nothing on arrival costs one `trunc`.
+
+## D1743. A 33- to 64-bit `_BitInt` is written zero above its width at a call, not sign-extended
+*2026-12-18 · `c23.md` § 3.2 · refines D1628*
+
+**Question:** § 3.2 said an argument is "sign- or zero-extended to the container". EMIT's boundary
+zero-extends every unmarked narrow value (D98). Which holds for a `_BitInt(37)` argument or result?
+**Decision:** D98's. cmit passes the unmarked `iN`, and the A64 boundary writes zero above N, whatever
+the sign: a 37-bit -5 is 0x1FFFFFFFFB in `x0`. That is defined, which is what D1628 asked for, and no
+receiver, clang's or EMIT's, reads it. Memory is D1741's, extended by the sign.
+**Alternatives:** *Sign-extend in cmit by passing the container type* — the signature would stop being
+`iN` (D1625), and every receiver would pay a `trunc` for bits it re-extends anyway. *Mark it `sext`* —
+the mark promises a receiver it may rely on the bits, which clang's callers do not honour above 32
+bits.
+**Why:** the bits are written defined either way; the one rule at EMIT's boundary is the simpler one,
+and the spec's sentence described a distinction that buys nothing.
