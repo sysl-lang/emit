@@ -3,6 +3,7 @@ module sh.sysl.emit.cmit
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.math.max
+import sysl.math.bigint.{BigInt, from_int, from_u64, to_u64}
 import sysl.slices.{align_up, contains}
 import sh.sysl.parsing.{Report, ScopedKinds, Span, error, report, scoped_kinds, warning}
 
@@ -100,7 +101,7 @@ struct TagRef
 // and the identifiers of variably modified type in scope at it (`Checker.vm_scope`).
 struct SwitchCtx
     ty: CType
-    values: Buf[i64]
+    values: Buf[BigInt]
     has_default: bool
     vms: Buf[usize]
 
@@ -110,7 +111,7 @@ struct SwitchCtx
 struct Typed
     span: Span
     ty: CType
-    value: Option[i64]
+    value: Option[BigInt]
     sym: Option[usize]
     fval: Option[real]
     // The imaginary part, when it is an arithmetic constant of a complex type; `fval` is then the
@@ -370,6 +371,7 @@ impl Checker
             // lvalue keeps its qualifiers, as GCC's `__typeof__` gives it (D769).
             TypeofType(tn) -> self.type_name(*tn)
             TypeofExpr(e) -> self.expr(e).ty
+            BitIntOf(unsigned, width, at) -> self.bitint_type(unsigned, width, at)
             NoType -> t_error()
 
         if s.is_restrict && !is_ptr(base) && !is_error(base) then
@@ -380,10 +382,33 @@ impl Checker
         add_quals(base, Quals(s.is_const, s.is_volatile, s.is_restrict && is_ptr(base), s.is_atomic))
     end specs_type
 
+    // The bit-precise type `_BitInt(width)`, or `unsigned _BitInt(width)`, written at `at` (C23
+    // §6.7.3.1p2): the width an integer constant expression of at least 2 bits for a signed type and 1
+    // for an unsigned one, and at most `BITINT_MAXWIDTH` (D1627). Each refusal is clang's text.
+    private bitint_type(*self, unsigned: bool, width: Expr, at: Span) -> CType
+        val n = self.big_constant(width, "the width of a '_BitInt'") match
+            Some((n, _)) -> n
+            None -> return t_error()
+
+        val sign = if unsigned then "unsigned" else "signed"
+        val least = if unsigned then 1 else 2
+        val most = self.tables.target.bitint_max
+
+        if n < from_int(least) then
+            self.err(at, s"${sign} _BitInt must have a bit size of at least ${least}")
+            return t_error()
+
+        if n > from_u64(most) then
+            self.err(at, s"${sign} _BitInt of bit sizes greater than ${most} not supported")
+            return t_error()
+
+        t_int_of(BitInt(u32(to_u64(n).unwrap()), !unsigned))
+    end bitint_type
+
     // Whether `_Atomic`, written at `at`, cannot make `t` atomic, after clang's diagnostic: an array or
     // a function type (§6.7.3p3 for the qualifier, §6.7.2.4p3 for the specifier), an incomplete type
-    // (which clang refuses, an atomic type's layout being its size's, D56), and for the specifier
-    // `_Atomic(T)` an atomic or qualified `T` (§6.7.2.4p3).
+    // (which clang refuses, an atomic type's layout being its size's, D56), a bit-precise type, and for
+    // the specifier `_Atomic(T)` an atomic or qualified `T` (§6.7.2.4p3).
     private atomic_refused(*self, t: CType, at: Span, specifier: bool) -> bool
         if is_error(t) then return true
 
@@ -395,6 +420,9 @@ impl Checker
             // GNU's empty struct or union holds no value to read or write atomically; clang makes it a
             // byte (D812).
             elif self.tables.is_empty_record(t) then "empty"
+            // A bit-precise type has no atomic form on Darwin: clang refuses every width, so no layout
+            // or lock-free answer is the platform's to match (D1701).
+            elif is_bitint(t) then "integer"
             else ""
 
         if why == "" then return false
@@ -764,10 +792,10 @@ impl Checker
 
         // C99 §6.7.2.1p4 leaves every bit-field type past `_Bool`, `int` and `unsigned int` to the
         // implementation; this one takes every integer type as wide as `long` or narrower: on Darwin
-        // all of them, as clang does.
+        // all of them, as clang does. A bit-precise type of any width may be one (C23 §6.7.3.2p5).
         val most = self.tables.target.bits(Long)
 
-        if self.tables.target.bits(self.tables.int_kind(dd.ty)) > most then
+        if !is_bitint(dd.ty) && self.tables.target.bits(self.tables.int_kind(dd.ty)) > most then
             self.err(dd.span, s"${what} has the type '${self.show(dd.ty)}', and a bit-field's type is at most ${most} bits wide")
             return None
 
@@ -933,11 +961,14 @@ impl Checker
     end fixed_enum_type
 
     // The integer kind the underlying type `under` names, its qualifiers set aside as C23 sets them
-    // (§6.7.2.2p5); `int` after a diagnostic. It may not be an enum, nor anything but an integer type.
+    // (§6.7.2.2p5); `int` after a diagnostic. It may not be an enum or a bit-precise type, nor anything
+    // but an integer type.
     private underlying_type(*self, under: TypeName) -> IntKind
         val t = self.type_name(under)
 
         t.kind match
+            // Nor a bit-precise type (C23 §6.7.3.3p5).
+            TInt(BitInt(_, _)) -> self.err(under.span, s"an enum's underlying type may not be a bit-precise type, as '${self.show(unqual(t))}' is")
             TInt(k) -> return k
             TError -> return IInt
             TEnum(_) -> self.err(under.span, s"an enum's underlying type may not be an enum, as '${self.show(unqual(t))}' is")
@@ -1058,7 +1089,7 @@ impl Checker
                         // A size that is not an integer constant expression makes a variable-length
                         // array (§6.7.5.2p4), but an arithmetic constant greater than zero is taken as
                         // its value, as clang folds it (`folded`: warned of at file scope).
-                        val folded = v.arith && v.value.is_some() && v.value.unwrap() > 0
+                        val folded = v.arith && v.value.is_some() && v.value.unwrap() > from_int(0)
 
                         if folded then out.folded = true
 
@@ -1070,16 +1101,16 @@ impl Checker
                             Some(n) ->
                                 // A header may write GNU's zero-length array, as the SDK's
                                 // `struct netfs_status` ends in one; the unit's own file may not (D787).
-                                if n < 0 || n == 0 && !self.in_header(e.span) then
+                                if n < from_int(0) || n.is_zero() && !self.in_header(e.span) then
                                     self.err(e.span, s"the size of an array must be greater than zero, not ${n}")
                                     return self.derive(inner, t_error(), is_param, out)
 
                                 // Divided, not multiplied: a count times a 64-bit size can overflow.
-                                if u64(n) > self.object_limit() / max(self.tables.size_of(t).unwrap_or(1), 1) then
+                                if n > from_u64(self.object_limit() / max(self.tables.size_of(t).unwrap_or(1), 1)) then
                                     self.err(e.span, s"the array is too large for the ${self.address_bits()}-bit address space")
                                     return self.derive(inner, t_error(), is_param, out)
 
-                                len = Some(u64(n))
+                                len = Some(to_u64(n).unwrap())
                     None -> ()
 
                 val arr = CType(TArray(t, len, vla), no_quals())

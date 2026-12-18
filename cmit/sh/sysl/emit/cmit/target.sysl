@@ -1,5 +1,6 @@
 module sh.sysl.emit.cmit
 
+import sysl.math.bigint.{BigInt, from_int, shl, test_bit}
 import sysl.slices.align_up
 import sysl.text.{StrBuilder, str_builder}
 import sysl.time.{Date, civil_from_days}
@@ -93,6 +94,10 @@ struct Target derives Eq
     // arm64, through LSE and LSE2; 0 on Bitty8, whose every alignment is 1, so no atomic type is
     // padded there and every atomic access is a call (D502).
     atomic_max: u64 = 0
+    // The widest bit-precise integer type, in bits: `BITINT_MAXWIDTH` (C23 §5.2.4.2.1). It is an ABI
+    // fact, so the target sets it (D1627): 128 on Darwin arm64, Apple clang's `__BITINT_MAXWIDTH__`;
+    // `ULLONG_WIDTH` on Bitty8, the standard's least.
+    bitint_max: u64 = 64
 end Target
 
 // The rules a target's records are laid out by.
@@ -187,7 +192,8 @@ default_target() -> Target = darwin_arm64()
 // Darwin on arm64 (`docs/c17.md` § 1 and § 3.1), as `clang -target arm64-apple-macos` has it.
 // Alignments up to 2²⁸ are honoured (D79).
 darwin_arm64() -> Target = Target(true, 2, 4, 8, 8, 8, 2, 4, 8, 8, 8, ULong, Long, 8, 4, 8, 8, 4, 8, 8,
-    wchar_type = IInt, wint_type = IInt, platform = Platform.DarwinArm64, max_align = 8, align_limit = u64(1) << 28, atomic_max = 16)
+    wchar_type = IInt, wint_type = IInt, platform = Platform.DarwinArm64, max_align = 8, align_limit = u64(1) << 28, atomic_max = 16,
+    bitint_max = 128)
 
 // Bitty8's ABI (`docs/abi.md`).
 bitty8() -> Target = Target(false, 2, 2, 4, 8, 2, 1, 1, 1, 1, 1, UInt, IInt, 2, 4, 8, 8, 1, 1, 1,
@@ -260,6 +266,8 @@ private darwin_problem(t: Target) -> Option[string]
 
     if t.small_math then return Some("the small math tier is Bitty8's")
 
+    if t.bitint_max != d.bitint_max then return Some(s"BITINT_MAXWIDTH is ${t.bitint_max}, and Darwin arm64's is ${d.bitint_max}")
+
     None
 end darwin_problem
 
@@ -304,6 +312,8 @@ private bitty8_problem(t: Target) -> Option[string]
         return Some(s"char32_t cannot be '${int_name(t.char32_type)}': it must be an unsigned integer type 32 bits wide")
 
     if t.arg_slot != 2 then return Some(s"an argument slot of ${t.arg_slot} bytes is not supported: arguments are pushed in words")
+
+    if t.bitint_max != 64 then return Some(s"BITINT_MAXWIDTH of ${t.bitint_max} is not supported: Bitty8's widest integer routines are 64 bits")
 
     None
 end bitty8_problem
@@ -356,11 +366,22 @@ unsigned_of(k: IntKind) -> IntKind = k match
     IInt -> UInt
     Long -> ULong
     LLong -> ULLong
+    BitInt(n, _) -> BitInt(n, false)
     _ -> k
 
+// The rank of the integer kind `k` against another of a different kind, for the usual arithmetic
+// conversions when one of them is bit-precise (C23 §6.3.1.1p1): by width, and at one width a standard
+// type above a bit-precise one. Two standard kinds never meet here; `Target.common` orders those by
+// C's own list, `long long` above `long` at one width.
+private rank_key(t: Target, k: IntKind) -> u64 = t.bits(k) * 2 + (if is_bitint_kind(k) then 0 else 1)
+
 impl Target
-    // The width of `k` in bits; `_Bool` stores in a byte and holds one bit of value.
-    bits(self, k: IntKind) -> u64 = if k == Bool then 1 else self.size(k) * 8
+    // The width of `k` in bits; `_Bool` stores in a byte and holds one bit of value, and a bit-precise
+    // type holds exactly its width.
+    bits(self, k: IntKind) -> u64 = k match
+        Bool -> 1
+        BitInt(n, _) -> u64(n)
+        _ -> self.size(k) * 8
 
     // `n` bytes rounded up to whole argument slots.
     slot_bytes(self, n: i64) -> i64
@@ -390,8 +411,10 @@ impl Target
         Double -> self.double_align
         LDouble -> self.long_double_align
 
-    // The alignment of `k` in bytes: the character types and `_Bool` are aligned to 1.
+    // The alignment of `k` in bytes: the character types and `_Bool` are aligned to 1, a bit-precise
+    // type on Darwin to its size up to 16 bytes, as clang measures (D1626), and on Bitty8 to 1.
     align(self, k: IntKind) -> u64 = k match
+        BitInt(_, _) -> if self.platform != Platform.DarwinArm64 then 1 elif self.size(k) > 16 then 16 else self.size(k)
         Short -> self.short_align
         UShort -> self.short_align
         IInt -> self.int_align
@@ -415,8 +438,19 @@ impl Target
         Bitty8 -> self.umax(self.size_type)
         DarwinArm64 -> (u64(1) << 61) - 1
 
-    // The size of `k` in bytes.
+    // The size of `k` in bytes. A bit-precise type on Darwin takes the smallest of 1, 2, 4, 8 and 16
+    // bytes that holds it, and past 128 bits whole 16-byte chunks, AAPCS64's rule for the wider ones
+    // (D1626); on Bitty8 the fewest bytes that hold it.
     size(self, k: IntKind) -> u64 = k match
+        BitInt(w, _) ->
+            val n = u64(w)
+
+            if self.platform != Platform.DarwinArm64 then (n + 7) / 8
+            elif n <= 8 then 1
+            elif n <= 16 then 2
+            elif n <= 32 then 4
+            elif n <= 64 then 8
+            else (n + 127) / 128 * 16
         Short -> self.short_size
         UShort -> self.short_size
         IInt -> self.int_size
@@ -428,8 +462,10 @@ impl Target
         _ -> 1
 
     // Whether `k` is signed: plain `char` as the target has it.
-    signed(self, k: IntKind) -> bool =
-        k == SChar || k == Short || k == IInt || k == Long || k == LLong || (k == Char && self.char_signed)
+    signed(self, k: IntKind) -> bool = k match
+        BitInt(_, signed) -> signed
+        Char -> self.char_signed
+        _ -> k == SChar || k == Short || k == IInt || k == Long || k == LLong
 
     // `v` converted to `k`: kept modulo 2^bits and read back signed or unsigned, so `int` arithmetic
     // wraps at its width; a conversion to `_Bool` is a test against zero. **A 64-bit value is its own
@@ -448,6 +484,25 @@ impl Target
         if self.signed(k) && low >= i64(u64(1) << (bits - 1)) then low - i64(u64(1) << bits) else low
     end wrap
 
+    // `v` converted to `k` as a constant's value is (§6.3.1.3, D1629): kept modulo 2^bits and read
+    // back signed or unsigned, at any width — a bit-precise type's past 64 bits too — and to `_Bool` a
+    // test against zero. The result is the integer itself, in `k`'s range: an `unsigned long long`'s
+    // largest value is 2⁶⁴ − 1 here, where `wrap` reads it as the pattern -1.
+    wrap_value(self, k: IntKind, v: BigInt) -> BigInt
+        if k == Bool then return from_int(if v.is_zero() then 0 else 1)
+
+        val bits = usize(self.bits(k))
+        val span = shl(from_int(1), bits)
+        val low = v & (span - from_int(1))
+
+        if self.signed(k) && test_bit(low, bits - 1) then low - span else low
+    end wrap_value
+
+    // The largest and the smallest value of `k`, at any width.
+    max_value(self, k: IntKind) -> BigInt = shl(from_int(1), usize(self.bits(k)) - (if self.signed(k) then 1 else 0)) - from_int(1)
+
+    min_value(self, k: IntKind) -> BigInt = if self.signed(k) then -shl(from_int(1), usize(self.bits(k)) - 1) else from_int(0)
+
     // The largest and the smallest value of `k`; the largest of `unsigned long long` is the pattern of
     // all ones, -1 (`umax` reads it as unsigned).
     max(self, k: IntKind) -> i64 = i64.wrap(self.umax(k))
@@ -463,17 +518,32 @@ impl Target
     end umax
 
     // The integer promotion of `k` (§6.3.1.1p2): a type of lower rank than `int` becomes `int` when
-    // `int` holds all its values and `unsigned int` when not; the rest stay as they are.
+    // `int` holds all its values and `unsigned int` when not; the rest stay as they are. A bit-precise
+    // type is not promoted at any width (C23 §6.3.1.1p2).
     promote(self, k: IntKind) -> IntKind
-        if k == IInt || k == UInt || k == Long || k == ULong || k == LLong || k == ULLong then return k
+        if k == IInt || k == UInt || k == Long || k == ULong || k == LLong || k == ULLong || is_bitint_kind(k) then return k
 
         if self.signed(k) || self.bits(k) < self.bits(IInt) then IInt else UInt
 
     // The type two promoted operands are converted to (§6.3.1.8): an `unsigned long long` on either
     // side wins; then a `long long`, unless the other is an unsigned type as wide; then an `unsigned
     // long`; then a `long`, unless the other is an `unsigned int` that `long` cannot hold all of; then
-    // an `unsigned int`.
+    // an `unsigned int`. Where either is bit-precise, the rules of §6.3.1.8p1 are taken as written
+    // over C23's ranks (`rank_key`): of two with the same signedness the higher rank wins; an unsigned
+    // one of rank at least the signed one's wins; a signed one that holds all the unsigned one's values
+    // wins; else the unsigned type of the signed one's rank.
     common(self, a: IntKind, b: IntKind) -> IntKind
+        if is_bitint_kind(a) || is_bitint_kind(b) then
+            if a == b then return a
+
+            if self.signed(a) == self.signed(b) then return if rank_key(self, a) > rank_key(self, b) then a else b
+
+            val (u, s) = if self.signed(a) then (b, a) else (a, b)
+
+            if rank_key(self, u) >= rank_key(self, s) then return u
+
+            return if self.bits(s) > self.bits(u) then s else unsigned_of(s)
+
         if a == ULLong || b == ULLong then return ULLong
 
         if a == LLong || b == LLong then
@@ -551,6 +621,15 @@ impl Target
         b.push(s"#define __PTRDIFF_MAX__ ${self.max(self.ptrdiff_type)}${self.suffix(self.ptrdiff_type)}\n")
         b.push(s"#define __SIZE_TYPE__ ${int_name(self.size_type)}\n")
         b.push(s"#define __PTRDIFF_TYPE__ ${int_name(self.ptrdiff_type)}\n")
+        // The widths `<limits.h>`'s C23 `*_WIDTH` macros are made of, in every edition as clang
+        // defines them; `__BITINT_MAXWIDTH__` only where `_BitInt` is a type, under C23.
+        b.push("#define __BOOL_WIDTH__ 1\n")
+        b.push(s"#define __SHRT_WIDTH__ ${self.bits(Short)}\n")
+        b.push(s"#define __INT_WIDTH__ ${self.bits(IInt)}\n")
+        b.push(s"#define __LONG_WIDTH__ ${self.bits(Long)}\n")
+        b.push(s"#define __LLONG_WIDTH__ ${self.bits(LLong)}\n")
+
+        if self.std.at_least(CStd.C23) then b.push(s"#define __BITINT_MAXWIDTH__ ${self.bitint_max}\n")
         b.push(s"#define __CHAR16_TYPE__ ${int_name(self.char16_type)}\n")
         b.push(s"#define __CHAR32_TYPE__ ${int_name(self.char32_type)}\n")
         self.char_type_macros(&b, "WCHAR", "WCHAR_T", self.wchar_type)

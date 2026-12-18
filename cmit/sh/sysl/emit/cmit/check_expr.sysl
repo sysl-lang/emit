@@ -1,6 +1,7 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
+import sysl.math.bigint.{BigInt, bit_length, div_rem, from_int, from_u64, shl, shr, to_u64}
 import sysl.text.from_utf8_lossy
 import sh.sysl.parsing.Span
 
@@ -19,8 +20,10 @@ import sh.sysl.parsing.Span
 struct EInfo
     ty: CType
     lvalue: bool = false
-    // Its value, when it is an integer constant expression.
-    value: Option[i64] = None
+    // Its value, when it is an integer constant expression: the integer itself, in its type's range at
+    // any width (D1629), so an `unsigned long long`'s largest is 2⁶⁴ − 1 and a `_BitInt(128)`'s
+    // smallest is -2¹²⁷.
+    value: Option[BigInt] = None
     // An lvalue designating an object of static storage duration, or a function.
     stat: bool = false
     // An address constant: `&x` of such an object, an array of one, a function, a string literal.
@@ -120,11 +123,15 @@ is_float_comparison_builtin(name: string) -> bool =
 // them, so their values promote by the bit-field's width.
 private bit_read(ty: CType, bits: Option[u64]) -> EInfo = EInfo(ty, bits = bits)
 
-private int_value(ty: CType, v: i64) -> EInfo = EInfo(ty, value = Some(v), is_null = v == 0)
+// The value of the constant `v` as the 64-bit pattern a standard type's folding and the lowering work
+// in: an `unsigned long long` past `LLONG_MAX` reads as negative (`Target.wrap`). A bit-precise one's
+// past 64 bits keeps its low 64.
+low64(v: BigInt) -> i64 = i64.wrap(low_u64(v))
 
-// An integer constant that is an integer constant expression unless `arith`.
-private int_result(ty: CType, v: i64, arith: bool) -> EInfo =
-    if arith then EInfo(ty, value = Some(v), arith = true) else int_value(ty, v)
+// `low64` of a value, when there is one.
+small(v: Option[BigInt]) -> Option[i64] = v match
+    Some(n) -> Some(low64(n))
+    None -> None
 
 private float_value(ty: CType, v: real) -> EInfo = EInfo(ty, fval = Some(v))
 
@@ -143,7 +150,7 @@ private truth(v: EInfo) -> Option[bool]
         None -> ()
 
     v.value match
-        Some(n) -> Some(n != 0)
+        Some(n) -> Some(!n.is_zero())
         None -> None
 end truth
 
@@ -218,6 +225,26 @@ impl Checker
     // qualifiers, an array a pointer to its first element, a function a pointer to it.
     rvalue(*self, e: Expr) -> EInfo = self.convert(self.expr(e))
 
+    // A constant of the integer type `ty` whose value is `v`, read back in `ty`'s range: a 64-bit
+    // pattern as `wrap` gives one, or any value at all (`Target.wrap_value`).
+    private int_value(self, ty: CType, v: i64) -> EInfo = self.big_value(ty, from_int(v))
+
+    private big_value(self, ty: CType, v: BigInt) -> EInfo
+        val n = if is_integer(ty) then self.tables.target.wrap_value(self.tables.int_kind(ty), v) else v
+
+        EInfo(ty, value = Some(n), is_null = n.is_zero())
+    end big_value
+
+    // An integer constant that is an integer constant expression unless `arith`.
+    private int_result(self, ty: CType, v: BigInt, arith: bool) -> EInfo
+        val r = self.big_value(ty, v)
+
+        if arith then EInfo(ty, value = r.value, arith = true) else r
+    end int_result
+
+    // The `int` 1 or 0 a comparison or a logical operator gives.
+    private flag(self, b: bool, arith: bool) -> EInfo = self.int_result(t_int(), from_int(if b then 1 else 0), arith)
+
     convert(self, v: EInfo) -> EInfo = v.ty.kind match
         TArray(of, _, _) -> EInfo(ptr_to(of), addr = v.stat)
         TFunc(_, _, _, _) -> EInfo(ptr_to(v.ty), addr = true, sym = v.sym)
@@ -225,7 +252,9 @@ impl Checker
             ival = v.ival)
 
     // The value of the integer constant expression `e`, or `None` after a diagnostic naming it as
-    // `what`.
+    // `what`. An array's size, a case label, an enumerator, a bit-field's width and an alignment are
+    // read through it, so the value must fit 64 bits (D1629): `long long`'s range, or `unsigned long
+    // long`'s for an unsigned type.
     constant(*self, e: Expr, what: string) -> Option[i64] = self.typed_constant(e, what) match
         Some(c) -> Some(c.0)
         None -> None
@@ -233,6 +262,22 @@ impl Checker
     // The same with its type, which tells an `unsigned long long` past `LLONG_MAX` from a negative
     // value (`Target.wrap`).
     typed_constant(*self, e: Expr, what: string) -> Option[(i64, CType)]
+        val (n, ty) = self.big_constant(e, what) match
+            Some(c) -> c
+            None -> return None
+
+        val fits = if self.tables.target.signed(self.tables.int_kind(ty)) then n.to_long().is_some() else to_u64(n).is_some()
+
+        if !fits then
+            self.err(e.span, s"${what} (${n}) does not fit in 64 bits")
+            return None
+
+        Some((low64(n), ty))
+    end typed_constant
+
+    // The value of the integer constant expression `e` at any width, with its type, or `None` after a
+    // diagnostic naming it as `what`.
+    big_constant(*self, e: Expr, what: string) -> Option[(BigInt, CType)]
         val v = self.rvalue(e)
 
         if is_error(v.ty) then return None
@@ -246,7 +291,7 @@ impl Checker
             return None
 
         Some((v.value.unwrap(), v.ty))
-    end typed_constant
+    end big_constant
 
     // The type an operand computes in: its promotion, a bit-field's by its width
     // (`TypeTables.bit_field_promote`).
@@ -267,7 +312,7 @@ impl Checker
             None -> ()
 
         v.value match
-            Some(n) -> Some(float_of_int(self.tables.target, self.tables.int_kind(v.ty), n, single))
+            Some(n) -> Some(float_of_value(n, single))
             None -> None
     end as_float
 
@@ -313,17 +358,17 @@ impl Checker
         // (§6.4.4.5p4).
         CharLit(text, value) ->
             if text.starts_with("u8") then
-                int_value(t_int_of(UChar), i64.wrap(value))
+                self.int_value(t_int_of(UChar), i64.wrap(value))
             elif text.starts_with("L") then
-                int_value(t_int_of(self.tables.target.wchar_type), i64.wrap(value))
+                self.int_value(t_int_of(self.tables.target.wchar_type), i64.wrap(value))
             elif text.starts_with("u") then
-                int_value(t_int_of(self.tables.target.char16_type), i64.wrap(value))
+                self.int_value(t_int_of(self.tables.target.char16_type), i64.wrap(value))
             elif text.starts_with("U") then
-                int_value(t_int_of(self.tables.target.char32_type), i64.wrap(value))
+                self.int_value(t_int_of(self.tables.target.char32_type), i64.wrap(value))
             else
-                int_value(t_int(), self.tables.target.wrap(IInt, i64.wrap(value)))
+                self.int_value(t_int(), i64.wrap(value))
         // C23's `true` and `false`: the `bool` constants 1 and 0 (§6.4.4.6p3).
-        BoolLit(value) -> int_value(t_int_of(IntKind.Bool), if value then 1 else 0)
+        BoolLit(value) -> self.int_value(t_int_of(IntKind.Bool), if value then 1 else 0)
         // An array of `char`, of `wchar_t` for a wide one, of `char16_t` for a `u` one and of `char32_t`
         // for a `U` one, and from C23 on of `unsigned char` for a `u8` one, its terminator counted
         // (§6.4.5p5, C11 §6.4.5p6, C23 §6.4.5p6).
@@ -344,7 +389,7 @@ impl Checker
         SizeofType(tn) -> self.size_of_value(einfo(self.type_name_of(tn, e)), e.span)
         // Never evaluated, so a variable-length array's sizes are not (C11 §6.5.3.4p3).
         AlignofType(tn) -> self.alignment_of(self.type_name(tn), "_Alignof", e.span) match
-            Some(n) -> int_value(t_int_of(self.tables.target.size_type), i64(n))
+            Some(n) -> self.int_value(t_int_of(self.tables.target.size_type), i64(n))
             None -> bad()
         Offsetof(tn, path) -> self.offset_of(tn, path, e.span)
         VaArg(ap, tn) -> self.va_arg(ap, tn, e.span)
@@ -520,7 +565,7 @@ impl Checker
             // its address is the running thread's copy's.
             Object -> EInfo(s.ty, lvalue = true, stat = s.is_static && !s.is_thread, sym = Some(i))
             Function -> EInfo(s.ty, stat = true, sym = Some(i))
-            EnumConst -> int_value(s.ty, s.value)
+            EnumConst -> self.int_value(s.ty, s.value)
             Typedef ->
                 self.err(at, s"'${name}' is a type, not a value")
                 bad()
@@ -529,11 +574,15 @@ impl Checker
     // An integer constant's type (§6.4.4.1p5) at the target's widths: the first of its list that holds
     // the value. Unsuffixed, a decimal one is `int`, `long` or `long long`, and an octal or hexadecimal
     // one may also be the unsigned type after each; `u` keeps the unsigned types, `l` starts at `long`
-    // and `ll` at `long long`. A value past 64 bits never gets here (`parse_int`), so the one constant
-    // with no type is a decimal one without `u` past `LLONG_MAX`, which C gives no unsigned step.
-    private int_literal(*self, text: string, value: u64, at: Span) -> EInfo
+    // and `ll` at `long long`. A value past 64 bits gets here only with `wb` (`parse_int`), so the one
+    // constant with no standard type is a decimal one without `u` past `LLONG_MAX`, which C gives no
+    // unsigned step. C23's `wb` gives `_BitInt(N)` with the least N of at least 2 that holds the
+    // value, and `uwb` `unsigned _BitInt(N)` with the least N of at least 1, whatever the base
+    // (§6.4.4.2p6, D1630); one wider than `BITINT_MAXWIDTH` names the width it needs.
+    private int_literal(*self, text: string, value: BigInt, at: Span) -> EInfo
         var unsigned = false
         var longs = 0
+        var bitprecise = false
         var n = text.len
 
         while n > 0
@@ -543,22 +592,37 @@ impl Checker
                 unsigned = true
             elif c == u8('l') || c == u8('L') then
                 longs += 1
+            elif (c == u8('b') || c == u8('B')) && n > 1 && (text.bytes[n - 2] | 0x20) == u8('w') then
+                bitprecise = true
+                n -= 1
             else
                 break
 
             n -= 1
 
+        val target = self.tables.target
+
+        if bitprecise then
+            val length = u64(bit_length(value))
+            val width = if unsigned then (if length < 1 then 1 else length) else length + 1
+            val least = if width < 2 && !unsigned then 2 else width
+
+            if least > target.bitint_max then
+                self.err(at, s"the integer constant '${text}' needs a '_BitInt' of ${least} bits, and BITINT_MAXWIDTH is ${target.bitint_max}")
+                return bad()
+
+            return self.big_value(t_int_of(BitInt(u32(least), !unsigned)), value)
+
         val decimal = text.len == 1 || text.bytes[0] != u8('0')
         val signed_ok = !unsigned
         val unsigned_ok = unsigned || !decimal
-        val target = self.tables.target
         val steps = [IInt, Long, LLong]
 
         for i in usize(if longs > 2 then 2 else longs)..<steps.len
             val k = steps[i]
 
-            if signed_ok && value <= target.umax(k) then return int_value(t_int_of(k), i64.wrap(value))
-            if unsigned_ok && value <= target.umax(unsigned_of(k)) then return int_value(t_int_of(unsigned_of(k)), i64.wrap(value))
+            if signed_ok && value <= from_u64(target.umax(k)) then return self.big_value(t_int_of(k), value)
+            if unsigned_ok && value <= from_u64(target.umax(unsigned_of(k))) then return self.big_value(t_int_of(unsigned_of(k)), value)
 
         self.err(at, s"the integer constant '${text}' does not fit 'long long', and a decimal constant without 'u' has no unsigned type")
         bad()
@@ -619,7 +683,7 @@ impl Checker
                 return bad()
 
             return truth(v) match
-                Some(x) -> int_result(t_int(), if x then 0 else 1, v.arith || v.fval.is_some())
+                Some(x) -> self.int_result(t_int(), from_int(if x then 0 else 1), v.arith || v.fval.is_some())
                 None -> einfo(t_int())
 
         // `-` and `+` keep a floating operand's type; `-` flips its sign, a NaN's too, and each
@@ -638,10 +702,11 @@ impl Checker
             return bad()
 
         val t = self.promoted(v)
-        val k = self.tables.int_kind(t)
 
+        // The result is wrapped to `t` (`int_result`): `~` of an unsigned value is its complement in
+        // `t`'s width, and `-` of the most negative value is itself.
         v.value match
-            Some(n) -> int_result(t, self.tables.target.wrap(k, if op == "-" then 0 -% n elif op == "~" then ~n else n), v.arith)
+            Some(n) -> self.int_result(t, if op == "-" then -n elif op == "~" then ~n else n, v.arith)
             None -> einfo(t)
     end unary_of
 
@@ -701,7 +766,7 @@ impl Checker
             val arith = a.arith || b.arith || a.fval.is_some() || b.fval.is_some()
 
             return (truth(a), truth(b)) match
-                (Some(x), Some(y)) -> int_result(t_int(), if (if op == "&&" then x && y else x || y) then 1 else 0, arith)
+                (Some(x), Some(y)) -> self.flag(if op == "&&" then x && y else x || y, arith)
                 _ -> einfo(t_int())
 
         val both_int = is_integer(a.ty) && is_integer(b.ty)
@@ -762,11 +827,11 @@ impl Checker
                         return bad()
 
                     return (self.as_complex(a, k), self.as_complex(b, k)) match
-                        (Some(x), Some(y)) -> int_result(t_int(), if (x.re == y.re && x.im == y.im) == (op == "==") then 1 else 0, true)
+                        (Some(x), Some(y)) -> self.flag((x.re == y.re && x.im == y.im) == (op == "=="), true)
                         _ -> einfo(t_int())
 
                 return (self.as_float(a, k), self.as_float(b, k)) match
-                    (Some(x), Some(y)) -> int_result(t_int(), if compare_float(op, x, y) then 1 else 0, true)
+                    (Some(x), Some(y)) -> self.flag(compare_float(op, x, y), true)
                     _ -> einfo(t_int())
 
             return self.compare_pointers(op, a, b, at)
@@ -783,21 +848,22 @@ impl Checker
 
             val c = b.value.unwrap()
 
-            val target = self.tables.target
+            // A count past the width is no constant (§6.5.7p3). The value shifted is the left operand
+            // in `t`, so a signed one shifts right arithmetically and an unsigned one logically; a left
+            // shift keeps the bits `t` holds (`int_result`).
+            if c < from_int(0) || c >= from_u64(self.tables.target.bits(k)) then return einfo(t)
 
-            if c < 0 || c >= i64(target.bits(k)) then return einfo(t)
+            val x = self.tables.target.wrap_value(k, a.value.unwrap())
+            val n = usize(to_u64(c).unwrap())
 
-            val x = target.wrap(k, a.value.unwrap())
-            val r = if op == "<<" then i64.wrap(u64.wrap(x) << u64(c)) elif target.signed(k) then x >> c else i64.wrap(u64.wrap(x) >> u64(c))
-
-            return int_result(t, target.wrap(k, r), arith)
+            return self.int_result(t, if op == "<<" then shl(x, n) else shr(x, n), arith)
 
         val t = self.common_of(a, b)
 
         if a.value.is_none() || b.value.is_none() then return einfo(t)
 
         fold(self.tables.target, op, self.tables.int_kind(t), a.value.unwrap(), b.value.unwrap()) match
-            Some(n) -> int_result(t, n, arith)
+            Some(n) -> self.int_result(t, n, arith)
             None -> einfo(t)
     end binary
 
@@ -815,21 +881,18 @@ impl Checker
     private fold_compare(self, op: string, k: IntKind, a: EInfo, b: EInfo) -> EInfo
         if a.value.is_none() || b.value.is_none() then return einfo(t_int())
 
-        val x = self.tables.target.wrap(k, a.value.unwrap())
-        val y = self.tables.target.wrap(k, b.value.unwrap())
-        // An `unsigned long long` past `LLONG_MAX` is a negative pattern: ordered as unsigned, the top
-        // bit flipped on both sides orders it as signed.
-        val flip = if self.tables.target.signed(k) then 0 else i64_min
-        val (p, q) = (x ^ flip, y ^ flip)
+        // Both converted to `k`, each is the integer it reads as there, so the order is the integers'.
+        val x = self.tables.target.wrap_value(k, a.value.unwrap())
+        val y = self.tables.target.wrap_value(k, b.value.unwrap())
         val r = op match
-            "<" -> p < q
-            ">" -> p > q
-            "<=" -> p <= q
-            ">=" -> p >= q
+            "<" -> x < y
+            ">" -> x > y
+            "<=" -> x <= y
+            ">=" -> x >= y
             "==" -> x == y
             _ -> x != y
 
-        int_result(t_int(), if r then 1 else 0, a.arith || b.arith)
+        self.flag(r, a.arith || b.arith)
     end fold_compare
 
     // A comparison with a pointer on either side (§6.5.8p2, §6.5.9p2).
@@ -956,12 +1019,11 @@ impl Checker
 
         if is_integer(y.ty) && is_integer(n.ty) then
             val t = self.common_of(y, n)
-            val k = self.tables.int_kind(t)
 
             if truth(c).is_some() && y.value.is_some() && n.value.is_some() then
                 val v = if truth(c).unwrap() then y.value.unwrap() else n.value.unwrap()
 
-                return int_result(t, self.tables.target.wrap(k, v), c.arith || c.fval.is_some() || y.arith || n.arith)
+                return self.int_result(t, v, c.arith || c.fval.is_some() || y.arith || n.arith)
 
             return einfo(t)
 
@@ -1026,7 +1088,7 @@ impl Checker
         if is_integer(t) then
             val k = self.tables.int_kind(t)
 
-            if is_integer(v.ty) && v.value.is_some() then return int_result(t, self.tables.target.wrap(k, v.value.unwrap()), v.arith)
+            if is_integer(v.ty) && v.value.is_some() then return self.int_result(t, v.value.unwrap(), v.arith)
 
             // A floating constant converted at once is an integer constant expression (§6.6p6); any
             // other floating constant converted makes an arithmetic constant.
@@ -1037,9 +1099,9 @@ impl Checker
             // (§6.3.1.2p1).
             v.fval match
                 Some(f) ->
-                    if k == Bool then return int_result(t, if truth(v).unwrap() then 1 else 0, !immediate)
+                    if k == Bool then return self.int_result(t, from_int(if truth(v).unwrap() then 1 else 0), !immediate)
 
-                    return int_result(t, int_of_float(self.tables.target, k, if is_imaginary(v.ty) then 0.0 else f), !immediate)
+                    return self.int_result(t, value_of_float(self.tables.target, k, if is_imaginary(v.ty) then 0.0 else f), !immediate)
                 None -> ()
 
             return einfo(t)
@@ -1070,7 +1132,7 @@ impl Checker
         if is_vla(v.ty) && self.tables.is_complete(v.ty) then return einfo(t_int_of(self.tables.target.size_type))
 
         self.tables.size_of(v.ty) match
-            Some(n) -> int_value(t_int_of(self.tables.target.size_type), i64(n))
+            Some(n) -> self.int_value(t_int_of(self.tables.target.size_type), i64(n))
             None ->
                 self.err(at, s"'sizeof' of the incomplete type '${self.show(v.ty)}'")
                 bad()
@@ -1143,7 +1205,7 @@ impl Checker
 
         val size_type = self.tables.target.size_type
 
-        int_value(t_int_of(size_type), self.tables.target.wrap(size_type, offset))
+        self.int_value(t_int_of(size_type), offset)
     end offset_of
 
     // -- `stdarg.h` (C99 §7.15) ---------------------------------------------------------------------
@@ -1392,7 +1454,7 @@ impl Checker
                         Ok(n) ->
                             val bits: u64 = if self.tables.target.single(k) then 22 else 51
 
-                            n.value & ((u64(1) << bits) - 1) == 0
+                            (n.value & from_u64((u64(1) << bits) - 1)).is_zero()
                         Err(_) -> false
                 _ -> false
 
@@ -1422,7 +1484,7 @@ impl Checker
             // its format is one.
             val lit = args[0].kind is StrLit(_, _)
 
-            return int_value(t_int(), if v.value.is_some() || v.fval.is_some() || lit then 1 else 0)
+            return self.int_value(t_int(), if v.value.is_some() || v.fval.is_some() || lit then 1 else 0)
 
         val (param, ret) = plain_types(name)
         var vs: Buf[EInfo] = buf()
@@ -1448,10 +1510,10 @@ impl Checker
 
         vs[0].value match
             Some(x) ->
-                val wrapped = u64.wrap(self.tables.target.wrap(k, x))
+                val wrapped = low_u64(self.tables.target.wrap_value(k, x))
                 val folded = if name == "__builtin_expect" then wrapped else byte_swapped(wrapped, bytes)
 
-                int_value(ret, self.tables.target.wrap(k, i64.wrap(folded)))
+                self.int_value(ret, i64.wrap(folded))
             None -> einfo(ret)
     end plain_call
 
@@ -1953,36 +2015,30 @@ private array_int_kind(t: CType) -> Option[IntKind] = t.kind match
 
 private counted_args(n: usize) -> string = if n == 1 then "1 argument" else s"${n} arguments"
 
-// The most negative `i64`: `LLONG_MIN`, and the top bit alone.
-private val i64_min: i64 = -0x7FFF_FFFF_FFFF_FFFF - 1
-
-// `a op b` folded in the integer type `k` of `target`, both operands and the result wrapped to it;
-// `None` for a division by zero, which is not a constant, and for `LLONG_MIN / -1`, whose quotient
-// overflows. The arithmetic wraps at 64 bits, and an unsigned type divides as `u64`, which is what
-// sets an `unsigned long long` past `LLONG_MAX` apart (`Target.wrap`).
-private fold(target: Target, op: string, k: IntKind, a: i64, b: i64) -> Option[i64]
-    val x = target.wrap(k, a)
-    val y = target.wrap(k, b)
+// `a op b` folded in the integer type `k` of `target`, both operands converted to it and the result
+// wrapped to it (D1629): one folder for every integer type at every width, over `sysl.math.bigint`.
+// Each operand is the integer it reads as in `k`, so the arithmetic is the integers' and the wrap
+// alone gives `k`'s modulus: `/` and `%` truncate toward zero (§6.5.5p6) and an unsigned type's
+// operands are never negative. `None` for a division by zero, which is not a constant, and for the
+// most negative value of a signed type divided by -1, whose quotient overflows (§6.5.5p6).
+private fold(target: Target, op: string, k: IntKind, a: BigInt, b: BigInt) -> Option[BigInt]
+    val x = target.wrap_value(k, a)
+    val y = target.wrap_value(k, b)
     val divides = op == "/" || op == "%"
 
-    if divides && y == 0 then return None
+    if divides && y.is_zero() then return None
 
-    if divides && target.signed(k) && x == i64_min && y == -1 then return None
-
-    if divides && !target.signed(k) then
-        val (ux, uy) = (u64.wrap(x), u64.wrap(y))
-
-        return Some(target.wrap(k, i64.wrap(if op == "/" then ux / uy else ux % uy)))
+    if divides && target.signed(k) && x == target.min_value(k) && y == from_int(-1) then return None
 
     val r = op match
-        "*" -> x *% y
-        "/" -> x / y
-        "%" -> x % y
-        "+" -> x +% y
-        "-" -> x -% y
+        "*" -> x * y
+        "/" -> div_rem(x, y).0
+        "%" -> div_rem(x, y).1
+        "+" -> x + y
+        "-" -> x - y
         "&" -> x & y
         "|" -> x | y
         _ -> x ^ y
 
-    Some(target.wrap(k, r))
+    Some(target.wrap_value(k, r))
 end fold

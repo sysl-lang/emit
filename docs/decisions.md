@@ -13517,3 +13517,108 @@ stays `Narrow`, so nothing before C23 changes.
 **Alternatives:** *A flag beside `Narrow`* — every site that tells encodings apart would need to ask
 two things; an enum case makes a `match` that forgets it fail to compile.
 **Why:** an encoding is what decides the element type, so the type difference lives there.
+
+## D1700. A constant's value is the integer itself, a `BigInt`, from the spelling to the folder
+*2026-12-18 · `c23.md` § 3.2 · implements D1629*
+
+**Question:** D1629 moves the folder onto `sysl.math.bigint`. What does a constant's value look like
+on its way there, and what do the places that need 64 bits get?
+**Decision:** `IntConst.value`, `IntLit`'s value, `EInfo.value` and `Typed.value` are a `BigInt`
+holding the integer itself, in its type's range: `ULLONG_MAX` is 2⁶⁴ − 1, not the pattern -1. The
+parser's token keeps the low 64 bits, so the parser reads the spelling again for `IntLit`
+(`int_constant_value`). `Target.wrap_value` converts at any width, and `fold` is one function over it
+for every integer type. An array's size, an enumerator, a bit-field's width and an alignment go
+through `constant`/`typed_constant`, which refuse a value outside `long long`'s range (an unsigned
+type: `unsigned long long`'s) with "<what> (<value>) does not fit in 64 bits". A `case` label and a
+`_BitInt` width read the whole value (`big_constant`), so a `switch` on `unsigned _BitInt(100)` takes
+a label past 64 bits. The lowering reads a value's 64-bit pattern (`low64`), as before.
+**Alternatives:** *Keep `i64` and add a wide value beside it* — two representations, two folders at
+the boundary, which D1629 rejects. *Carry the `BigInt` in the token* — every token would pay for a
+field only integer constants use.
+**Why:** the integer itself makes every comparison and every division correct without asking
+whether a negative pattern is an unsigned value, which is where the old folder's special cases lived.
+
+## D1701. `_Atomic` on a bit-precise type is refused
+*2026-12-18 · `c23.md` § 3.2*
+
+**Question:** C23 allows `_Atomic _BitInt(N)`. Does cmit?
+**Decision:** no: "_Atomic cannot be applied to integer type '_BitInt(32)'", clang's text, for the
+qualifier and the specifier at every width.
+**Alternatives:** *Accept it, padded as D56 pads other atomics* — Apple clang refuses every width, so
+there is no platform layout or lock-free answer to match, and an object shared with clang code could
+not be declared on both sides.
+**Why:** an atomic's layout is an ABI fact (D56), and the platform has none for this type yet.
+
+## D1702. Floating constants convert to a bit-precise type saturated; the other way rounds once
+*2026-12-18 · `c23.md` § 3.2*
+
+**Question:** how does the folder convert between a floating value and a `_BitInt` of up to 128 bits?
+**Decision:** a floating value converts toward zero, saturated at the type's range, a NaN to 0, as
+cmit's conversions to the standard types saturate (`int_of_float`). A bit-precise value converts to
+`float` or `double` rounded once, to nearest and ties to even: past 64 bits the top 64 bits are kept
+with every lower set bit folded into the last of them (a sticky bit), converted, and scaled back by
+`scalbln`. Both formats hold fewer than 63 bits, so the sticky bit decides exactly what the whole
+value would.
+**Alternatives:** *`to_real` and then `f32`* — rounding twice misrounds a `float` near a tie. *Wrap
+an out-of-range floating value as the integer conversions wrap* — the behaviour is undefined, and
+saturation is what the generated code for the standard types already does.
+**Why:** one rounding is the hardware's rule, so the folded value is the one the program would compute.
+
+## D1703. The most negative value divided by -1 is no constant at any width
+*2026-12-18 · `c23.md` § 3.2 · behaviour change*
+
+**Question:** the old folder refused `LLONG_MIN / -1`, because the host would trap, but folded
+`INT_MIN / -1` to `INT_MIN`. What does the one folder do?
+**Decision:** for every signed type, `/` and `%` of its most negative value by -1 are not constants
+(§6.5.5p6: the quotient is not representable), so `_Static_assert((-2147483647 - 1) / -1)` is refused.
+**Alternatives:** *Wrap as `+` and `*` wrap* — the old `int` behaviour; but a rule that depended on
+the host's word size is not one worth keeping.
+**Why:** one rule at every width, and it is clang's: neither is an integer constant expression there.
+
+## D1704. `signed` and `unsigned` stand on either side of `_BitInt`; widths below the least say so
+*2026-12-18 · `c23.md` § 3.2*
+
+**Question:** which words may stand beside `_BitInt`, and what does a bad width say?
+**Decision:** `signed` or `unsigned`, once, before or after it; a type word before it makes "'long
+_BitInt' is not a type", cmit's wording for a bad combination, and one after it "'long' after another
+type specifier", as after a struct. A second `_BitInt` is "'_BitInt' after another type specifier".
+The widths take clang's three texts; a negative width says "must have a bit size of at least 2" (or 1)
+where clang reads it as huge and says "greater than 128". A non-constant width says "the width of a
+'_BitInt' must be an integer constant expression".
+**Alternatives:** *clang's "'long _BitInt' is invalid"* — cmit already says "is not a type" for every
+other bad combination.
+**Why:** the message names the rule the program broke: a negative width is too small, not too large.
+
+## D1705. The `*_WIDTH` macros: the predefined ones always, `<limits.h>`'s and `__BITINT_MAXWIDTH__` under C23
+*2026-12-18 · `c23.md` § 2.7 row 53*
+
+**Question:** which width macros does cmit define, and in which editions?
+**Decision:** `__BOOL_WIDTH__`, `__SHRT_WIDTH__`, `__INT_WIDTH__`, `__LONG_WIDTH__` and
+`__LLONG_WIDTH__` are predefined in every edition, as clang predefines them (reserved names).
+`__BITINT_MAXWIDTH__` is predefined under C23 only, where `_BitInt` is a type. `<limits.h>` defines
+`BOOL_WIDTH` through `ULLONG_WIDTH` and `BITINT_MAXWIDTH` under C23 only, undefining any the SDK set.
+**Alternatives:** *`__BITINT_MAXWIDTH__` in every edition, as clang* — it would advertise a type cmit
+refuses before C23. *The `<limits.h>` names in every edition* — C17 leaves them to the program.
+**Why:** a macro says what the edition has.
+
+## D1706. A bit-precise constant in `#if` is `intmax_t` or `uintmax_t`
+*2026-12-18 · `c23.md` § 3.2*
+
+**Question:** what is `1wb` in `#if`?
+**Decision:** as every integer constant there (§6.10.2p4), `intmax_t` for `wb` and `uintmax_t` for
+`uwb`; one past 64 bits is "too large for any integer type", as clang says. Before C23 it is refused
+by name (D1680).
+**Alternatives:** *Refuse it in `#if`* — clang takes it, and the standard does not except it.
+**Why:** `#if` has one signed and one unsigned type, and a `_BitInt` is neither wider than both.
+
+## D1707. A `_BitInt` value that reaches the lowering is refused where its IR type is made
+*2026-12-18 · `c23.md` § 3.2, § 5 part 3*
+
+**Question:** the checker takes `_BitInt` programs before the code generation for them exists. Where
+does the lowering stop?
+**Decision:** at `value_type`, the one place a C type becomes an IR type: "cmit cannot lower a
+'_BitInt' value yet", once for each place. A program whose `_BitInt` stays inside constants (a
+folded expression, a `sizeof`) lowers.
+**Alternatives:** *Refuse in the checker under a flag* — the checker's answers are the part's
+deliverable and are tested on their own.
+**Why:** one refusal site cannot miss a path, and its removal is the code generation part's first line.
