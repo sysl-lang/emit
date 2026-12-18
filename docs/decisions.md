@@ -13622,3 +13622,22 @@ folded expression, a `sizeof`) lowers.
 **Alternatives:** *Refuse in the checker under a flag* — the checker's answers are the part's
 deliverable and are tested on their own.
 **Why:** one refusal site cannot miss a path, and its removal is the code generation part's first line.
+
+## D1720. The runner sets the edition on cmit's `Target`, and the `c23` need is the sixth feature
+*2026-12-18 · `conform/`, `c23.md` § 4, § 5 part 4 · amends D1552 and D1659*
+
+**Question:** how does the conformance runner make a program read as C23, when the driver has no `-std`
+yet, and what does a machine say about it?
+**Decision:** the runner calls cmit's API, and `Target` carries the edition (`std: CStd`). `target_of`
+copies the machine's target and sets `std = CStd.C23` for a program whose `// needs:` line names `c23`;
+every other program is read as the machine's edition. `FEATURES` gains `c23` as its sixth word, so the
+reader refuses a misspelt need with the list of six, and a machine without it skips the program. A64
+declares it. The first rung is `c23_keywords.c`, `c23_void_parens.c` and `c23_literals.c`, whose
+expectations were recorded from Apple clang 21.0.0 at `-std=c23`, -O0 under UBSan (every check fatal)
+and -O2, which agreed.
+**Alternatives:** *Build a `-std=c23` argument and parse it* — the runner would parse a command line it
+made itself, and would wait on a driver option that is not released. *A field of `Machine`* — the edition
+is a fact of a program, not of a machine. *Compile every program as C23* — the suite would stop
+showing that the C17 default still works.
+**Why:** one field on a value the runner already passes is the whole interface, and the driver's `-std`
+will set the same field.
