@@ -13806,3 +13806,78 @@ read. *Refuse wide integers at every signature still* — `__int128` and `_BitIn
 cross a call to or from clang's code at all.
 **Why:** each refusal says why, and the one silent misplacement found (the direct call) is now
 refused by name.
+
+## D2100. yalibc's runner reaches cmit through a toolchain file kept in EMIT, at `realprog/yalibc/`
+*2026-12-18 · `yalibc-run.md` · `realprog/yalibc/README.md`*
+
+**Question:** yalibc's test runner names every compiler word in a toolchain file. Where does cmit's
+file live, and what does it do where cmit lacks a flag clang's file uses?
+**Decision:** in EMIT, at `realprog/yalibc/` — a port lives with its consumer, and `realprog/` is
+where each real program cmit is held to gets a directory. Two small scripts sit beside it:
+`yalibc-cmit` gives cmit an empty sysroot (no SDK header behind the `-I` directories) and sends a
+`.S` member to clang's assembler; `yalibc-cmit-program` compiles a program with cmit and links it with
+the system's linker. Each missing flag is expressed another way where cmit's behaviour already is
+the flag's (`-std=c17`, `-fno-builtin`, `-ffp-contract=off`), or its check is left out and named
+(`-dM` becomes `true`, as cmit predefines none of the three macros the runner reads; no preset and
+no `va_list` check, which need `-fsyntax-only` and other targets).
+**Alternatives:** *Keep the file in yalibc* — yalibc is a test input here and is never edited.
+*Wait for the driver's gcc-style options* (sysl 0.21.0) — nothing would run until then, and most of
+the run needs none of them. *Link through cmit* — its link cannot pass `-e` or `-map`, nor take a
+`.dylib`.
+**Why:** every member and every program is compiled by cmit; only what cmit has no tool for (archive,
+symbol list, assembler, linker, the host's services) is the system's, as in clang's own file.
+
+## D2101. A member cmit refuses may fall back to clang, opt-in and logged
+*2026-12-18 · `realprog/yalibc/README.md`*
+
+**Question:** one refused member fails yalibc's library build, so the runner runs no program at all.
+How is the rest of the library and its thousand programs tested before every refusal is lifted?
+**Decision:** with `YALIBC_CMIT_FALLBACK=<file>`, `yalibc-cmit` compiles a member cmit refuses with
+clang (clang's own flags) and appends the member and cmit's first error to `<file>`. A test program
+never falls back. Both runs are reported: the strict run's summary is cmit's honest standing, the
+fallback run's is what the other members and programs say about cmit's code.
+**Alternatives:** *Strict only* — 0 programs, and the two miscompiles found here (D2102, D2103)
+would have stayed hidden behind three refusals. *Drop refused members from the archive* — the
+programs needing them would fail to link, a cause that is not cmit's code.
+**Why:** a refusal is a known, named gap; a miscompile is what a real program exists to find, and the
+fallback lets the program find it while the gaps are still open.
+
+## D2102. A store to a narrower union member freezes the union's bytes past it
+*2026-12-18 · `cmit/lower_expr.sysl` `settle_tail` · `types.sysl` `union_tail`*
+
+**Question:** `union { float f; unsigned long u; } v; v.f = x; v.u` read poison whole at `-O1`:
+the IR's never-written bytes are poison and an integer load touching one is poison entirely
+(`ir.md` § Poison, D13). C says the bytes past the stored member take *unspecified* values
+(§6.2.6.1p7), so the read is defined: the float's bits and some value above them. Found through
+yalibc's printf, scanf and math tests (57 programs).
+**Decision:** after a store to a union member narrower than its union, cmit loads the union's bytes
+past the member, **freezes** them and stores them back, in pieces of 8, 4, 2 and 1 bytes. A byte
+written before keeps its value (so `u.l = …; u.c = 0;` changes only the low byte, as GCC and clang
+leave it); a byte never written becomes one fixed value. The union is the innermost one holding the
+member along anonymous members; a bit-field member's tail starts after the bytes holding it. A
+volatile union is left alone: the extra accesses would be ones the program did not make. SROA folds
+the pieces away when the union lives in registers.
+**Alternatives:** *Zero the tail (`fill`)* — conforming, one operation whatever the size, but it
+overwrites bytes another member wrote, which C allows and programs do not expect. *Change the IR so
+a load of a partly poison integer is poison bitwise* (LLVM's `undef`, or its proposed `byte` type) —
+the right long-term question for the IR, outside this item; it would also cover an object's own
+never-written bytes, which C leaves indeterminate and this does not touch. *Freeze at the load* —
+the load cannot know which bytes were stored.
+**Why:** it is the smallest change that gives C's union semantics exactly on top of the IR's
+per-byte poison, in the front end where the language's rule lives. **Known limit:** a store through
+a named union member of a union (`o.in.c`) settles the inner union's tail alone; the outer union's
+wider member read next is still poison (an ignored test records it).
+
+## D2103. A compound assignment reads its object after evaluating its right operand
+*2026-12-18 · `cmit/lower_expr.sysl` `assign`*
+
+**Question:** cmit lowered `E1 op= E2` as load E1, evaluate E2, operate, store. When E2 calls a
+function that changes E1, the call's change was lost: yalibc's printf counts the float formatter's
+characters as `s->count |= hook(...)`, the hook adding to `s->count`, and every `%f` counted 0.
+**Decision:** E1's address first, then E2, then E1's load, the operation and the store. §6.5.16.2p3
+makes the compound assignment's read-modify-write *one evaluation* with respect to an indeterminately
+sequenced call; the store must follow the call (it needs E2's value), so the read must too.
+**Alternatives:** *Keep the order and call it unspecified* — that is simple assignment's latitude
+(`n = n + f()`), not compound assignment's. *Read E1 twice* — wasteful and still wrong for volatile.
+**Why:** it is what the standard says, it is what GCC and clang do, and it costs nothing: the load
+moves, nothing is added.
