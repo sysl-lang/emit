@@ -13438,6 +13438,29 @@ failed: <message>", an empty message keeping its colon.
 re-spells expressions, so the quote would not be the program's text.
 **Why:** the message is the program's; without one there is nothing to add.
 
+## D1666. GCC's torture tests are not used; the LLVM test-suite's single-file programs take their place
+*2026-12-18 · `c23.md` § 4 · supersedes the last two points of D1659 (LLVM test-suite, GCC torture)*
+
+**Question:** D1659 left GCC's torture tests (GPL) open for the user. Their job is many small
+executed programs, each aimed at one corner of code generation. What does that job?
+**Decision:** the user declined the torture tests and asked for another good suite. The LLVM
+test-suite's `SingleSource` programs (`UnitTests`, `Regression/C`) do it. They run **out of tree**
+like c-testsuite: a job clones the suite into scratch, compiles each C program with cmit and compares
+its output with the program's own `.reference_output`. It is never vendored.
+- Only directories under Apache-2.0 WITH LLVM-exception are on the run list. Each directory's licence
+  is read before it is added.
+- `SingleSource/Regression/C/gcc-c-torture` is excluded by name: it is the GPL torture suite copied
+  in, and running it would be adopting what the user declined.
+- C++, Objective-C and target-specific programs are skipped. A program needing a feature cmit lacks
+  is listed as known, with the missing feature, as the corpus does.
+**Alternatives:** *GCC torture* — declined by the user. *c-testsuite alone* — about 220 programs,
+mostly front-end shapes; too few aimed at code generation. *chibicc's or cproc's tests* — small,
+self-checking, but written for those compilers' own growth, and a subset of what the LLVM programs
+cover. *A commercial suite (Plum Hall, Perennial)* — not available.
+**Why:** it is the largest permissively licensed set of executed C programs with recorded outputs,
+written over two decades against real miscompiles. Run out of tree it brings nothing into EMIT's ISC
+tree, and its oracle is its own reference output, not cmit.
+
 ## D1680. Before C23 the new literals are refused by name where C17's reading is already an error
 *2026-12-18 · `c23.md` § 2.4, § 3.2, § 3.11 · refines D1630 and D1640*
 
