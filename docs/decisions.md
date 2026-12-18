@@ -13924,6 +13924,78 @@ exponent -1 is negative").
 program's undefined step; promising them would forbid the optimiser what C allows.
 **Why:** one rule for every integer type; the only difference from clang is on programs UBSan rejects.
 
+## D1800. `nullptr` is its own literal node, a null pointer constant of type `nullptr_t`
+*2026-12-18 · `c23.md` § 3.5 · builds D1631*
+
+**Question:** how does `nullptr` enter the parser and checker, and what does the checker know of it?
+**Decision:** `nullptr` is a C23 keyword (an identifier before C23, D1622) and parses to its own node,
+`NullptrLit`, as `true` and `false` parse to `BoolLit`. The checker gives it `TNullptr` with
+`is_null` set, so every rule that already takes a null pointer constant (assignment, argument,
+return, `?:` against a pointer, `==` against a pointer, a static initializer) takes it without a case
+of its own. A `nullptr_t` *object* is a scalar of the same type but no constant: `is_null` is what
+makes a value a constant, and an lvalue's is false. `truth` answers false for a constant of the type,
+so `!nullptr`, `nullptr && x`, `nullptr ? a : b` and `static_assert(!nullptr)` fold; `(_Bool)nullptr`
+does not, as clang's does not (a cast to an integer type of a non-integer is no constant).
+**Alternatives:** *A typedef of `void *` with the keyword spelling `((void *)0)`* — `_Generic` could not
+tell them apart (D1631). *A new `EInfo` field for "is nullptr"* — `is_null` plus the type already says it.
+**Why:** one concept, a null constant, carries the type's behaviour; the type carries what only it does.
+
+## D1801. What converts to and from `nullptr_t`, and the text of each refusal
+*2026-12-18 · `c23.md` § 3.5*
+
+**Question:** which conversions of `nullptr_t` does cmit accept, and what does it say about the rest?
+**Decision:** § 3.5's list, measured against Apple clang `-std=c23`:
+- *To `nullptr_t`:* itself and a null pointer constant (`0`, `0L`, `'\0'`, `1 - 1`, `(void *)0`) by
+  assignment, initialization, argument, return and cast; nothing else. `(const void *)0` is not a null
+  pointer constant (§6.3.2.3p3), so `(nullptr_t)(const void *)0` is refused, as clang refuses it.
+- *From `nullptr_t`:* every pointer type and `bool` by assignment, a cast to a pointer, `bool` or
+  `void`; nothing arithmetic (clang: "cannot cast an object of type 'nullptr_t' to 'int'", also `float`
+  and `_Complex`).
+- Refusals read `cannot cast 'int *' to 'nullptr_t'` and `cannot cast 'nullptr_t' to 'int'` for casts;
+  assignment, initialization, argument and return keep their `incompatible types in …` text.
+- Operators: `+ - * / % << >> & | ^` and the unary `- + ~ *` and `++ --`, and `+=`-style assignment,
+  refuse through the existing "needs integers" / "needs an arithmetic type" / "needs a pointer" texts,
+  naming `nullptr_t`; `<`, `>`, `<=`, `>=` refuse "between 'nullptr_t' and …". `==` and `!=` take it
+  against a pointer, a `nullptr_t` or a null pointer constant, and fold to 1 and 0 for two constants.
+- `switch (nullptr)`, an array of `nullptr` elements and a subscript by it are refused as any non-integer.
+**Alternatives:** *Let `(int)nullptr` through as 0* — §6.3.2.4 lists no such conversion, and clang
+refuses it. *Fold `nullptr == (void *)0`* — a pointer operand makes it no integer constant expression,
+as clang has it.
+**Why:** the standard's list, with the compiler the corpus is held to as the oracle.
+
+## D1802. `?:` with `nullptr_t`: two give `nullptr_t`, a pointer gives its type, an integer 0 gives nothing
+*2026-12-18 · `c23.md` § 3.5*
+
+**Question:** what type has `c ? nullptr : x`?
+**Decision:** §6.5.15p3: both operands `nullptr_t` give `nullptr_t` (a constant when both are); a pointer
+with a null pointer constant or a `nullptr_t` gives the pointer's type, `void *` for `nullptr : (void *)0`;
+`nullptr_t` with the integer null constant `0` is refused with the existing "the branches of '?:' have
+incompatible types 'nullptr_t' and 'int'", as clang does ("non-pointer operand type 'int' incompatible
+with nullptr") although `==` accepts that pair.
+**Alternatives:** *Treat `0` as a null pointer constant here too* — the standard's list has `nullptr_t`
+only against another `nullptr_t` or a pointer, and clang refuses the pair.
+**Why:** match the standard's cases exactly; the asymmetry with `==` is the standard's.
+
+## D1803. `nullptr_t` is a `ptr` in the IR; every conversion to it is null; `<stddef.h>` names it
+*2026-12-18 · `c23.md` § 3.5 · `<stddef.h>`*
+
+**Question:** how is the type lowered and passed, and what does `<stddef.h>` add?
+**Decision:** `value_type` and `mem_type` of `TNullptr` are `ptr`; `nullptr` is `null`; a conversion
+*to* `nullptr_t` is the null constant whatever the source value (it keeps a pointer-typed or
+`nullptr_t` operand's own value only for its side effects), and a conversion from it to `bool`
+compares against null like a pointer. A call or a definition at a `cc c` boundary therefore passes and
+returns it as a pointer in a general register, a `nullptr_t` in `...` takes a pointer's 8-byte slot
+holding null, and `va_arg(ap, nullptr_t)` reads that slot (all measured against clang, both
+directions). Static objects initialized with `nullptr`, alone or cast or chosen by `_Generic`, are
+`ptr null` (a `bool` one is 0). `<stddef.h>` under C23 gains `typedef __typeof__(nullptr) nullptr_t;`
+(`typeof` is part 9), `#define unreachable() __builtin_unreachable()` and
+`#define __STDC_VERSION_STDDEF_H__ 202311L` (§7.21, the value C23 gives every `__STDC_VERSION_*_H__`;
+the installed clang does not define it yet). Before C23 none of the three exists.
+**Alternatives:** *A zero-size `nullptr_t` in `...`* — the type has a pointer's representation and
+clang's slot is 8 bytes. *Reading the value of a `nullptr_t` parameter* — every value is null, so
+nothing is read.
+**Why:** it is the cheapest representation that is also the ABI clang's objects expect.
+
 ## D2100. yalibc's runner reaches cmit through a toolchain file kept in EMIT, at `realprog/yalibc/`
 *2026-12-18 · `yalibc-run.md` · `realprog/yalibc/README.md`*
 

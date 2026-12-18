@@ -145,6 +145,9 @@ private complex_value(ty: CType, c: Cx) -> EInfo = ty.kind match
 // What a constant operand says about its truth: a floating one is true unless it is zero (a NaN is
 // true), a complex one unless both its parts are; `None` when it is not a constant.
 private truth(v: EInfo) -> Option[bool]
+    // `nullptr` and a null constant converted to `nullptr_t` are false.
+    if is_nullptr(v.ty) && v.is_null then return Some(false)
+
     v.fval match
         Some(x) -> return Some(x != 0.0 || v.ival.unwrap_or(0.0) != 0.0)
         None -> ()
@@ -369,6 +372,8 @@ impl Checker
                 self.int_value(t_int(), i64.wrap(value))
         // C23's `true` and `false`: the `bool` constants 1 and 0 (§6.4.4.6p3).
         BoolLit(value) -> self.int_value(t_int_of(IntKind.Bool), if value then 1 else 0)
+        // C23's `nullptr`: a null pointer constant of the type `nullptr_t` (§6.4.4.6).
+        NullptrLit -> EInfo(t_nullptr(), is_null = true)
         // An array of `char`, of `wchar_t` for a wide one, of `char16_t` for a `u` one and of `char32_t`
         // for a `U` one, and from C23 on of `unsigned char` for a `u8` one, its terminator counted
         // (§6.4.5p5, C11 §6.4.5p6, C23 §6.4.5p6).
@@ -740,7 +745,7 @@ impl Checker
             self.err(at, s"'${op}' on a pointer to the incomplete type '${self.show(pointee(v.ty))}'")
             return bad()
 
-        if !is_scalar(v.ty) then
+        if !is_scalar(v.ty) || is_nullptr(v.ty) then
             self.err(at, s"'${op}' needs an integer or a pointer, not '${self.show(v.ty)}'")
             return bad()
 
@@ -917,7 +922,15 @@ impl Checker
             self.err(at, s"'${op}' between pointers to incompatible types '${self.show(a.ty)}' and '${self.show(b.ty)}'")
             return bad()
 
-        if equality && ((is_ptr(a.ty) && b.is_null) || (is_ptr(b.ty) && a.is_null)) then return einfo(t_int())
+        if equality && ((is_ptr(a.ty) && (b.is_null || is_nullptr(b.ty))) || (is_ptr(b.ty) && (a.is_null || is_nullptr(a.ty)))) then
+            return einfo(t_int())
+
+        // §6.5.9p2: `nullptr_t` against `nullptr_t` or a null pointer constant. Every value of the type
+        // is null, so two constants compare equal.
+        if equality && (is_nullptr(a.ty) || is_nullptr(b.ty)) && (is_nullptr(a.ty) || a.is_null) && (is_nullptr(b.ty) || b.is_null) then
+            if a.is_null && b.is_null then return self.flag(op == "==", false)
+
+            return einfo(t_int())
 
         self.err(at, s"'${op}' between '${self.show(a.ty)}' and '${self.show(b.ty)}'")
         bad()
@@ -964,12 +977,15 @@ impl Checker
 
         if is_arithmetic(t) && is_arithmetic(v.ty) then return ""
 
-        if t.kind is TInt(Bool) && is_ptr(v.ty) then return ""
+        if t.kind is TInt(Bool) && is_ptr_like(v.ty) then return ""
+
+        // §6.3.2.4: `nullptr_t` takes itself and a null pointer constant, and gives a pointer its null.
+        if is_nullptr(t) && (is_nullptr(v.ty) || v.is_null) then return ""
 
         if is_record(t) && self.tables.compatible_unqual(t, v.ty) then return ""
 
         if is_ptr(t) then
-            if v.is_null then return ""
+            if v.is_null || is_nullptr(v.ty) then return ""
 
             if is_ptr(v.ty) then
                 val lp = pointee(t)
@@ -1039,9 +1055,14 @@ impl Checker
 
         if is_record(y.ty) && self.tables.compatible_unqual(y.ty, n.ty) then return einfo(y.ty)
 
-        if is_ptr(y.ty) && n.is_null then return einfo(y.ty)
+        // §6.5.15p3: two `nullptr_t` operands give `nullptr_t`; a pointer and a null pointer constant or
+        // a `nullptr_t` give the pointer's type. A `nullptr_t` against an integer null constant is not
+        // among the cases.
+        if is_nullptr(y.ty) && is_nullptr(n.ty) then return EInfo(t_nullptr(), is_null = y.is_null && n.is_null)
 
-        if is_ptr(n.ty) && y.is_null then return einfo(n.ty)
+        if is_ptr(y.ty) && (n.is_null || is_nullptr(n.ty)) then return einfo(y.ty)
+
+        if is_ptr(n.ty) && (y.is_null || is_nullptr(y.ty)) then return einfo(n.ty)
 
         if is_ptr(y.ty) && is_ptr(n.ty) then
             val py = pointee(y.ty)
@@ -1075,6 +1096,19 @@ impl Checker
             return bad()
 
         val t = unqual(to)
+
+        // §6.3.2.4: only `nullptr_t` itself and a null pointer constant convert to `nullptr_t`; it
+        // converts to a pointer type and to `bool`, and to nothing arithmetic else.
+        if is_nullptr(t) then
+            if !is_nullptr(v.ty) && !v.is_null then
+                self.err(at, s"cannot cast '${self.show(v.ty)}' to 'nullptr_t'")
+                return bad()
+
+            return EInfo(t, is_null = v.is_null)
+
+        if is_nullptr(v.ty) && !is_ptr(t) && !(t.kind is TInt(Bool)) then
+            self.err(at, s"cannot cast 'nullptr_t' to '${self.show(to)}'")
+            return bad()
 
         // C99 §6.5.4p4: no conversion between a pointer and a floating type.
         if is_ptr(t) && is_fp(v.ty) then
@@ -1113,7 +1147,8 @@ impl Checker
 
         val is_null = v.is_null && is_void(pointee(t)) && !pointee(t).q.any()
 
-        EInfo(t, addr = v.addr || (is_integer(v.ty) && v.value.is_some() && !v.arith), is_null = is_null)
+        // A null constant of type `nullptr_t` is as much an address constant as the integer 0 is.
+        EInfo(t, addr = v.addr || (is_integer(v.ty) && v.value.is_some() && !v.arith) || (is_nullptr(v.ty) && v.is_null), is_null = is_null)
     end cast_of
 
     private size_of_value(*self, v: EInfo, at: Span) -> EInfo
