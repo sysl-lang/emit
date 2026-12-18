@@ -1,0 +1,131 @@
+module sh.sysl.emit.b8run
+
+import sysl.buf.{Buf, buf}
+import sysl.env
+import sysl.fs.{exists, is_dir, read_bytes, write_bytes, temp_dir, remove_dir_all, make_dir_all, rename_no_replace, current_dir, cache_dir}
+import sysl.io.{bytes_reader, bytes_writer}
+import sysl.process.{capture, Exited}
+import sysl.text.{from_utf8_lossy}
+import sh.sysl.emit.ir.{Module}
+import sh.sysl.emit.opt.{OptLevel}
+import sh.sysl.emit.backend.{Checks}
+import sh.sysl.emit.b8.{B8T, b8_object}
+import sh.sysl.emit.ld.{link_flat_files, SpDefault}
+import sh.sysl.bitty8.emu.{Options, run_image}
+
+// A Bitty8 program run (D1579): a module compiled by EMIT to a `.b8o`, linked by EMIT's flat linker after
+// a Bitty8 sysroot's start file and before its C library and runtime, and the image run on `b8emu`, its
+// system calls hosted by the emulator. The sysroot is `$B8_SYSROOT`, or one built once by the `bitty8`
+// checkout's own `b8cc --make-sysroot` into the user's cache and kept there.
+
+// How a run on `b8emu` ended: the program's exit status, or the emulator's word for why it stopped.
+enum EmuEnd
+    EeExit(code: int)
+    EeTrap(text: string)
+    EeFault(text: string)
+    EeSteps(text: string)
+    EeBroken(text: string)
+
+// What a run did: how it ended, and what the program wrote to its standard output.
+struct EmuRun
+    end: EmuEnd
+    out: string
+
+// The `bitty8` checkout: `$BITTY8_DIR`, else the one beside the directory `sysl-lang` is in, found from
+// where the run is (the workspace or one of its members).
+bitty8_dir() -> Result[string, string]
+    if env.get("BITTY8_DIR") is Some(d) then return Ok(d)
+
+    val here = current_dir() match
+        Ok(d) -> d
+        Err(e) -> return Err(s"cannot read the current directory: ${e}")
+
+    for up in ["/../../bitty8", "/../../../bitty8"]
+        if is_dir(here + up + "/emu") then return Ok(here + up)
+
+    Err(s"no bitty8 checkout beside '${here}': set BITTY8_DIR to one")
+
+// The directory of a Bitty8 sysroot, built where there is none yet.
+b8_sysroot() -> Result[string, string]
+    if env.get("B8_SYSROOT") is Some(d) then return Ok(d)
+
+    val cache = cache_dir() match
+        Some(d) -> d + "/emit/b8-sysroot"
+        None -> return Err("no cache directory for the Bitty8 sysroot: set B8_SYSROOT to one")
+
+    if exists(cache + "/crt0.b8o") then return Ok(cache)
+
+    val b8cc = bitty8_dir()? + "/cc/b8cc"
+
+    if !exists(b8cc) then return Err(s"'${b8cc}' is not built: build it with 'sysl build' in that checkout's 'cc', or set B8_SYSROOT")
+
+    // Built beside the cache and moved there whole, so a run that finds it finds all of it.
+    val tmp = temp_dir("emit-b8-sysroot-") match
+        Ok(d) -> d
+        Err(e) -> return Err(s"no directory to build the sysroot in: ${e}")
+
+    capture(b8cc, ["--make-sysroot", tmp + "/s"], timeout = 600000) match
+        Ok(out) -> if out.status != Exited(0) then return Err(s"b8cc --make-sysroot fails: ${out.text}")
+        Err(e) -> return Err(s"cannot start '${b8cc}': ${e}")
+
+    make_dir_all(cache + "/..").unwrap_or(())
+
+    // Another run may have built it first; either one is the same sysroot.
+    rename_no_replace(tmp + "/s", cache).unwrap_or(())
+    remove_dir_all(tmp).unwrap_or(())
+
+    if exists(cache + "/crt0.b8o") then Ok(cache) else Err(s"the sysroot built in '${cache}' has no crt0.b8o")
+end b8_sysroot
+
+// Object `object` linked against the sysroot at `root` into a flat image, in directory `dir`; the image's
+// bytes.
+link_image(object: Buf[u8], root: string, dir: string) -> Result[Buf[u8], string]
+    write_bytes(dir + "/p.b8o", object.view()) match
+        Ok(_) -> ()
+        Err(e) -> return Err(s"cannot write the object: ${e}")
+
+    var paths: Buf[string] = buf()
+
+    for f in [root + "/crt0.b8o", dir + "/p.b8o", root + "/libc.b8a", root + "/libb8host.b8a", root + "/libb8rt.b8a"]
+        paths.push(f)
+
+    link_flat_files(paths.view(), dir + "/p.bin", None, SpDefault, "") match
+        Ok(_) -> ()
+        Err(es) -> return Err(s"the link fails: ${es.join("; ")}")
+
+    read_bytes(dir + "/p.bin") match
+        Ok(b) -> Ok(b)
+        Err(e) -> Err(s"cannot read the image: ${e}")
+
+// Image `image` run on `b8emu` for at most `steps` steps (0 for no limit), reading nothing.
+run_on_emu(image: Buf[u8], steps: u64) -> EmuRun
+    var out = bytes_writer()
+    var err = bytes_writer()
+    var input = bytes_reader([])
+    val status = run_image(image.view(), Options("p.bin", None, false, steps, None, None), &out, &err, &input)
+    val said = from_utf8_lossy(err.view()).trim()
+    val end = if said == "" then EeExit(status)
+        else if said.contains("step limit") then EeSteps(said)
+        else if said.contains("aborted") then EeTrap(said)
+        else EeFault(said)
+
+    EmuRun(end, from_utf8_lossy(out.view()))
+
+// Module `m` compiled at `level`, every checker on, linked and run on `b8emu` for at most `steps` steps.
+run_module(m: &Module, level: OptLevel, steps: u64) -> EmuRun
+    val object = b8_object(m, Checks[B8T](true, None, level, false)) match
+        Ok(b) -> b
+        Err(e) -> return EmuRun(EeBroken(s"error: the back end refuses it: ${e}"), "")
+    val root = b8_sysroot() match
+        Ok(r) -> r
+        Err(e) -> return EmuRun(EeBroken(s"error: no sysroot: ${e}"), "")
+    val dir = temp_dir("emit-b8run-") match
+        Ok(d) -> d
+        Err(e) -> return EmuRun(EeBroken(s"error: no directory for the program: ${e}"), "")
+    val got = link_image(object, root, dir) match
+        Ok(image) -> run_on_emu(image, steps)
+        Err(e) -> EmuRun(EeBroken(s"error: ${e}"), "")
+
+    remove_dir_all(dir).unwrap_or(())
+    got
+end run_module
