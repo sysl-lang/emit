@@ -33,8 +33,7 @@ p_ftoi(c: *Legaliser, i: InstId) -> string
         _ -> (false, FiPoison, c.arg_ty(i, 0), fp_default())
     val h = c.hold(to)
 
-    if h is HExpand(_)
-        return c.refuse(i, s"converts to ${type_text(c.m, to)}, and a conversion to an integer wider than a register is a runtime routine (`__fixdfti` and its kin), which is not called yet")
+    if h is HExpand(_) then return wide_ftoi(c, i, signed, mode, to, env)
 
     val m = c.bits(to)
     val r = c.reg_of(h)
@@ -101,8 +100,7 @@ p_itof(c: *Legaliser, i: InstId) -> string
     val t = c.arg_ty(i, 0)
     val x = c.one(c.src.arg(i, 0))
     val v = c.hold(t) match
-        HExpand(_) ->
-            return c.refuse(i, s"converts from ${type_text(c.m, t)}, and a conversion from an integer wider than a register is a runtime routine (`__floattidf` and its kin), which is not called yet")
+        HExpand(_) -> return wide_itof(c, i, signed, to, env)
         HPromote(r) -> c.ext_low(x, c.bits(t), r, signed)
         _ -> c.widen(signed, x, c.t.regs[0])
     var res: Buf[ValueId] = buf()
@@ -111,6 +109,118 @@ p_itof(c: *Legaliser, i: InstId) -> string
     c.bind_result(i, 0, res)
     ""
 end p_itof
+
+// The width of float type `t`.
+private fbits_of(c: *Legaliser, t: TypeId) -> u32 = c.m.type_at(t) match
+    TFloat(f) -> float_bits(f)
+    _ -> 64
+
+// The word of the float of `fb` bits whose value is 2^`e`, negated when `minus`; an infinity past the
+// format's range.
+private pow2_word(fb: u32, e: u32, minus: bool) -> u64
+    val (bias, top, frac): (u32, u32, u32) = if fb == 32 then (127, 255, 23) else (1023, 2047, 52)
+    val ex = u64(if e + bias >= top then top else e + bias)
+
+    (ex << u64(frac)) | (if minus then u64(1) << u64(fb - 1) else 0)
+
+// `itof` from an integer wider than a register: a call of the table's narrowest routine at least as
+// wide (`__floattidf` and its kin, D1783) on the integer's limbs, extended to the routine's width by
+// the conversion's sign and frozen, since a call must not be handed poison. The routine rounds to
+// nearest with ties to even and raises no flag, so a conversion in another rounding mode, or one that
+// observes the environment, is refused, as is one no routine is wide enough for.
+private wide_itof(c: *Legaliser, i: InstId, signed: bool, to: TypeId, env: FpEnv) -> string
+    val t = c.arg_ty(i, 0)
+    val n = c.bits(t)
+    val rt = c.t.wide_conv(int_ty(n, signed), float_ty(fbits_of(c, to))) match
+        Some(r) -> r
+        None -> return c.refuse(i, s"converts from ${type_text(c.m, t)}, and ${c.t.name} has no runtime routine that converts from an integer that wide")
+
+    if env.observe || env.round != RnNearestEven
+        return c.refuse(i, s"converts from ${type_text(c.m, t)} by `@${rt.name}`, which rounds to nearest and raises no flag, in an environment that ${if env.observe then "observes the flags" else "rounds otherwise"}")
+
+    val w = rt.from.bits
+    val xs = c.extend_to(c.canon(c.arg(i, 0), n, c.hold(t), signed), w / c.t.limb(), signed)
+    var rs: Buf[TypeId] = buf()
+
+    rs.push(to)
+
+    val got = c.call_routine(rt.name, c.pieces(w), c.frozen(xs), rs, w) match
+        Ok(vs) -> vs
+        Err(e) -> return c.refuse(i, e)
+
+    c.bind_result(i, 0, got)
+    ""
+end wide_itof
+
+// `ftoi` to an integer wider than a register: a call of the table's narrowest routine at least as wide
+// (`__fixdfti` and its kin, D1783), whose result's low limbs are the value. The routine is handed only
+// a value the integer holds — the operand where it truncates into the integer's range, else zero —
+// since out of range it gives what it likes; the mode then says what such a value gives, as it does at
+// a register's width: the nearest end of the range and zero for a NaN (`sat`), a trap raised by the
+// same operation on a NaN at a register's width (`trap`), or poison. The routine raises no flag, so a
+// conversion that observes the environment is refused, as is one no routine is wide enough for.
+private wide_ftoi(c: *Legaliser, i: InstId, signed: bool, mode: FtoiMode, to: TypeId, env: FpEnv) -> string
+    val n = c.bits(to)
+    val ft = c.arg_ty(i, 0)
+    val fb = fbits_of(c, ft)
+    val rt = c.t.wide_conv(float_ty(fb), int_ty(n, signed)) match
+        Some(r) -> r
+        None -> return c.refuse(i, s"converts to ${type_text(c.m, to)}, and ${c.t.name} has no runtime routine that converts to an integer that wide")
+
+    if env.observe then return c.refuse(i, s"converts to ${type_text(c.m, to)} by `@${rt.name}`, which raises no flag, in an environment that observes the flags")
+
+    val l = c.t.limb()
+    val k = (n + l - 1) / l
+    val x = c.b.freeze(c.one(c.src.arg(i, 0)))
+    // In range exactly from −2^(n−1) (signed) or above −1 (unsigned), up to but not reaching 2^(n−1) or
+    // 2^n; a NaN compares false and is out of range.
+    val lo = if signed then c.float_const(ft, pow2_word(fb, n - 1, true)) else c.float_const(ft, if fb == 32 then 0xbf800000 else 0xbff0000000000000)
+    val hi = c.float_const(ft, pow2_word(fb, if signed then n - 1 else n, false))
+    val above = c.b.fcmp(if signed then FpOge else FpOgt, fp_default(), x, lo)
+    val inside = c.and(above, c.b.fcmp(FpOlt, fp_default(), x, hi))
+    val safe = c.b.select(inside, x, c.float_const(ft, 0))
+    var ps: Buf[TypeId] = buf()
+    var args: Buf[ValueId] = buf()
+
+    ps.push(ft)
+    args.push(safe)
+
+    val got = c.call_routine(rt.name, ps, args, c.pieces(rt.to.bits), rt.to.bits) match
+        Ok(vs) -> vs
+        Err(e) -> return c.refuse(i, e)
+    var out: Buf[ValueId] = buf()
+
+    mode match
+        FiPoison ->
+            for j in 0..<usize(k)
+                out.push(c.b.select(inside, got[j], c.poison(l)))
+        FiTrap ->
+            // Under `nnan` or `ninf` a NaN or an infinity is poison in the original, not a trap.
+            var bad = c.b.bit(BwXor, inside, c.b.int(1, -1))
+
+            if env.flags & (FP_NNAN | FP_NINF) != 0
+                bad = c.and(bad, c.b.fcmp(FpOlt, fp_default(), c.b.fun(FuAbs, fp_default(), x), c.float_const(ft, pow2_word(fb, 1024, false))))
+
+            c.b.ftoi(signed, FiTrap, c.ty(l), fp_default(), c.b.select(bad, c.float_const(ft, nan_word(fb)), c.float_const(ft, 0)))
+
+            for j in 0..<usize(k)
+                out.push(got[j])
+        FiSat ->
+            val nan = c.b.fcmp(FpUno, fp_default(), x, x)
+            val up = c.b.fcmp(FpOgt, fp_default(), x, c.float_const(ft, 0))
+            val least = if signed then c.min_limbs(n, k) else c.zeros(k)
+
+            for j in 0..<usize(k)
+                val most = if signed then c.b.bit(BwXor, least[j], c.int(l, -1))
+                    elif (u64(j) + 1) * u64(l) <= u64(n) then c.int(l, -1)
+                    else c.word(l, (u64(1) << u64(n - u32(j) * l)) - 1)
+                val edge = c.b.select(nan, c.int(l, 0), c.b.select(up, most, least[j]))
+
+                out.push(c.b.select(inside, got[j], edge))
+
+    c.bind_result(i, 0, out)
+    ""
+end wide_ftoi
 
 // A float operation whose row has no instruction at its format: a call of the row's routine of that
 // format (`frem` is the C library's `fmod`, `fmodf` for `f32`, the truncated remainder exactly,
