@@ -13437,3 +13437,83 @@ failed: <message>", an empty message keeping its colon.
 **Alternatives:** *Quote the expression, as clang's "due to requirement" does* — cmit's printer
 re-spells expressions, so the quote would not be the program's text.
 **Why:** the message is the program's; without one there is nothing to add.
+
+## D1680. Before C23 the new literals are refused by name where C17's reading is already an error
+*2026-12-18 · `c23.md` § 2.4, § 3.2, § 3.11 · refines D1630 and D1640*
+
+**Question:** D1630 keeps `0b101` refused and `1'000` lexed as C17 lexes it, and D1640 gives C17 no
+`u8'c'`. Is each refused with C17's own message, or with one naming C23?
+**Decision:** with one naming C23, in part 1's shape (D1663: "'_BitInt' is a C23 type; compile with
+-std=c23"), but only where the C17 reading of the source is itself an error, so no valid C17 program
+changes:
+- a spelling that is a good C23 binary constant: "a binary constant is C23; compile with -std=c23";
+  a `0b` spelling C23 refuses too (`0b2`, 65 ones) keeps C17's "invalid suffix";
+- a number written against a character constant (`1'0'0`, the pieces dropped after the first
+  number) or against an unterminated one (`1'000;`): "a digit separator is C23; compile with
+  -std=c23", once;
+- the name `u8` written against a character constant, where `u8` is no macro: "a 'u8' character
+  constant is C23; compile with -std=c23", the constant then read as C17's `int`;
+- a `u8` string literal is valid C17 and stays an array of `char`, silently.
+"Written against" is the source spans touching, so `1 '0'` and `u8 'a'` keep C17's parse errors and
+`#define u8 (unsigned char)` keeps `u8'a'` valid C17.
+**Alternatives:** *clang's extension with a warning* — D1630 already refused it: cmit has no GNU
+dialect in a unit's own file. *C17's messages alone* — "missing terminating ' character" for `1'000`
+blames a quote the programmer never meant as one.
+**Why:** an error that names the edition says how to fix it, and only programs that were already
+wrong see a different message.
+
+## D1681. A digit separator belongs to the pp-number; the constant checks where it stands
+*2026-12-18 · `c23.md` § 2.4 · extends D1630*
+
+**Question:** where are separators recognised and checked, and does the tree keep them?
+**Decision:** under C23 the lexer continues a pp-number over `'` followed by a digit or an identifier
+character (§6.4.8), so `0x'1` and `1'u` are one pp-number each, as the standard's grammar has them. The
+constant (`separator_problem`) then refuses a separator that does not stand between two digits of one
+sequence, with clang's "digit separator cannot appear at start/end of digit sequence"; the digits are
+hexadecimal after `0x` up to a `p`, binary after `0b`, and decimal elsewhere, so `0x1p1'f` is refused
+(the `f` is a suffix) and `0'7` is octal 7. The spelling is kept as written in the token and the tree,
+so the printer prints `1'000`; the readers of a value (`parse_int`, `float_constant`) read it with the
+separators taken out.
+**Alternatives:** *Strip the separators in `convert`* — one place, but the printer and every message
+would show a spelling the program never had (the D1664 rule: the tree says what the program said).
+*Refuse a misplaced separator in the lexer* — the standard makes `0x'1` a pp-number, so `#` must
+spell it whole.
+**Why:** the standard's split between pp-number and constant, kept; and the value readers are two.
+
+## D1682. A binary constant is never floating, and its errors are octal's and hex's
+*2026-12-18 · `c23.md` § 2.4*
+
+**Question:** what are `0b`, `0b2`, `0b1.0` and `0b1e1`?
+**Decision:** `0b` (no digit) is "'0b' has no digits after its '0b'", as `0x` is; a decimal digit
+past 1 is "invalid digit '2' in the binary constant '0b2'", as octal's 8 is; and `is_float_spelling`
+answers no for a `0b` spelling, so `.` and `e` are an integer's bad suffix ("invalid suffix '.0' …").
+**Alternatives:** *Let `0b1e1` be a bad floating constant* — C has no binary floating constant, and
+"'0b1e1' is not a valid floating constant" points at a form that does not exist.
+**Why:** each message names what the program wrote and what it should be.
+
+## D1683. A `u8` character constant is one UTF-8 code unit, unsigned in `#if` too
+*2026-12-18 · `c23.md` § 3.11 · extends D1640*
+
+**Question:** what is `u8'c'`'s value, which spellings are refused, and is it signed in `#if`?
+**Decision:** its value is its one byte, 0 to 255, of type `unsigned char`. A character that is
+several UTF-8 units (`u8'é'`, `u8'é'`) is refused with clang's "character too large for
+enclosing character literal type", two characters with clang's "Unicode character literals may not
+contain multiple characters", and an escape past a byte as a plain constant's escape is. In `#if` it
+is unsigned (§6.10.2p4: an unsigned type acts as `uintmax_t`), so `-u8'a' < 0` is false, as
+`char16_t`'s `u'a'` already is.
+**Alternatives:** *Signed in `#if`, as `int` after promotion* — `#if` does not promote; the standard
+reads the type, and `unsigned char` is unsigned.
+**Why:** the standard's type, and clang's messages where the condition is the same.
+
+## D1684. A C23 `u8` string is a `StrEnc` of its own, `Utf8`
+*2026-12-18 · `c23.md` § 3.11 · extends D1640*
+
+**Question:** C23 gives `u8"…"` `unsigned char` elements and C17 `char`, with the same bytes. How does
+the tree carry the difference?
+**Decision:** a fifth `StrEnc`, `Utf8`, which `convert` gives a joined `u8` literal under C23 only.
+It is stored as `Narrow` is (unit 1), its element is `unsigned char`, any character array takes it
+as it takes a plain string, and the printer writes it back with its `u8`. Under C17 a `u8` literal
+stays `Narrow`, so nothing before C23 changes.
+**Alternatives:** *A flag beside `Narrow`* — every site that tells encodings apart would need to ask
+two things; an enum case makes a `match` that forgets it fail to compile.
+**Why:** an encoding is what decides the element type, so the type difference lives there.
