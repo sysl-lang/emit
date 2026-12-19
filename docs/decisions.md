@@ -14282,3 +14282,131 @@ specifier, asks for inference; with a type specifier it is refused "cannot combi
 nothing changes. A function definition with an inferred return type is refused.
 **Alternatives:** *Keep "at most one storage class"* — C23 §6.7.1 allows the combination.
 **Why:** it is the standard's and clang's behaviour.
+
+## D1840. `constexpr` is a flag on the specifiers beside the storage class, not a storage class
+*2026-12-18 · `c23.md` § 3.3 · extends D1632*
+
+**Question:** how does the parser hold `constexpr`, which stands alone or beside `auto`, `register` and `static`?
+**Decision:** `Specs.is_constexpr` and `constexpr_span`; `Specs.storage` keeps the other class. `constexpr` is a
+keyword under C23 and an identifier before it. It is refused, at the `constexpr` token whichever came first,
+beside `typedef` ("typedef cannot be constexpr"), `extern` and `_Thread_local` ("cannot combine with previous
+'…' declaration specifier"); in a parameter ("function parameter cannot be constexpr"); in a member or a
+type name ("type name does not allow constexpr specifier to be specified"); on a function, a prototype
+and an empty declaration ("'constexpr' can only be used in variable declarations"). Written twice it is accepted.
+**Alternatives:** *A fifth storage-class string `"constexpr"`* — it would leave nowhere for `static constexpr`.
+**Why:** the combinations are independent facts, and clang's words and places follow from keeping them so.
+
+## D1841. A `constexpr` initializer's scalars are folded as the subobject they initialize
+*2026-12-18 · `c23.md` § 3.3*
+
+**Question:** where is the member-by-member folding done, given brace elision and designators?
+**Decision:** inside the checker's one initializer walk (`fill`, `element`, `designate`), which keeps the byte
+offset of the subobject it is at; `scalar_init_of` hands each scalar, with the subobject's declared type, to
+`cx_scalar`. An expression inside the initializer (a compound literal's own braces) is checked with the folding
+suspended.
+**Alternatives:** *A second walk over the initializer to build a tree* — it would repeat brace elision and
+designators, and the two would disagree.
+**Why:** the walk already decides which subobject each item initializes; folding at that place cannot be wrong
+about it.
+
+## D1842. Only a `constexpr` object a use needs in memory is made
+*2026-12-18 · `c23.md` § 3.3 · extends D1632*
+
+**Question:** when does a `constexpr` object become a global or a slot?
+**Decision:** the checker marks the symbol `materialise` where a use needs the object: its address is taken, an
+unfolded part of it is read (`convert` of an `EInfo` that is part of one and was not folded: the whole struct
+copied, an array decayed, a bit-field, a union's other member, an element at a variable index), or its initializer
+was another expression. The lowering skips a `constexpr` declaration not so marked, at file scope, in a block
+and `static` in a block, so an unused or value-only object is not in the IR. A marked one is made once, by the
+ordinary declaration code.
+**Alternatives:** *Make every one, as clang makes a block's* — the point of `constexpr` is that a value use costs
+nothing. *Make it where the first address is taken* — in a block that point may not dominate the later uses.
+**Why:** the checker sees every use before the lowering starts, so the decision is exact and costs no second pass.
+
+## D1843. A file-scope `constexpr` object has internal linkage
+*2026-12-18 · `c23.md` § 3.3*
+
+**Question:** what linkage has `constexpr int x = 1;` at file scope?
+**Decision:** internal, as `static` gives, and an internal constant global when it is made. clang does the same
+(`@g2 = internal constant i32 6`, none for an unused one); `extern constexpr` is refused (D1840).
+**Alternatives:** *External, as an unqualified file-scope object has* — two units each with one would clash at link.
+**Why:** it matches clang and a header's `constexpr` constants must be definable in every unit.
+
+## D1844. Exact representability, and where it differs from clang
+*2026-12-18 · `c23.md` § 3.3 · extends D1632*
+
+**Question:** what does "exactly representable" (§6.7.2p5) mean for each kind of target and source?
+**Decision:** an integer source must lie in the integer target's range (`_Bool` 0 or 1, `_BitInt` at its width, an
+enum in its compatible type); an integer into a floating type must survive the round trip; a floating source must
+convert to the target's format raising nothing (`float_converts_exactly`: `0.1` to `float`, `1e300`, `1e-46`
+refused; `0.5`, `-0.0`, infinities and NaNs accepted); a floating or complex source into an integer or `_Bool`
+target is refused whatever its value ("constexpr initializer for type 'const int' is of type 'double'", clang's
+reading); a pointer takes only a null pointer constant ("constexpr pointer initializer is not null", at the
+declarator); **a complex target has each part held to its format, which clang does not check** (it accepts
+`constexpr _Complex float c = 0.1;`) — the standard says each value must be exact. The words are clang's,
+with a floating value written `%e`. Differences: an array type is written `int [2]` and `float _Complex`
+(cmit's `show`), `_Bool` for clang's `bool`, and a source's `const` is kept only where the expression
+was written with it.
+**Alternatives:** *Copy clang's complex omission* — it is a gap in clang, not a rule.
+**Why:** one constraint, checked the same at every width and kind.
+
+## D1845. A member and a constant-index element of a `constexpr` object are constant expressions
+*2026-12-18 · `c23.md` § 3.3*
+
+**Question:** C23 names only some of these constant expressions; clang folds the rest as an extension with a
+`-Wgnu-folding-constant` warning under `-pedantic`. What does cmit do?
+**Decision:** they are constant expressions of their kind (an array size, a case label, a bit-field width, an
+enumerator, a `_Static_assert` operand, a static initializer), with no warning, as § 3.3 says. An index out of
+range or not constant makes the element no constant ("must be initialized by a constant expression" when it
+initializes a `constexpr`).
+**Alternatives:** *Warn as clang does* — cmit prints no `-pedantic` warnings for this.
+**Why:** the extension is accepted by clang under its default; the value is known.
+
+## D1846. A `constexpr` pointer or `nullptr_t` object folds to the null pointer
+*2026-12-18 · `c23.md` § 3.3*
+
+**Question:** an integer constant is a `value`; what is a null pointer's?
+**Decision:** `Typed.nullp` carries a null pointer constant of a pointer or `nullptr_t` type from the checker to the
+lowering, which reads a name, member or element so marked as `ptr null`. A `constexpr` pointer object is a null
+pointer constant.
+**Alternatives:** *Load it from the object* — a static initializer could not hold it, and the object would always be made.
+**Why:** a null pointer's one value needs no memory.
+
+## D1847. A union's other member and a bit-field are read from the object
+*2026-12-18 · `c23.md` § 3.3*
+
+**Question:** what folds when a leaf was written as one type and read as another?
+**Decision:** a leaf is kept with the type it was folded as, and a read folds only where the read type is the same;
+otherwise the object is made and the load is from memory. A bit-field's leaf is kept `opaque` and a read of a
+bit-field member is never folded, so a union's member that overlays it is read from memory too.
+**Alternatives:** *Reinterpret the bits* — it would repeat the target's layout rules in the checker.
+**Why:** memory has the answer, at the cost of one global where this happens.
+
+## D1848. An aggregate initialized by another expression is copied, or left unfolded
+*2026-12-18 · `c23.md` § 3.3*
+
+**Question:** `constexpr struct S t = s;` and `constexpr struct S t = (struct S){…};`?
+**Decision:** from another `constexpr` object the leaves are copied; from anything else (a compound literal) the
+object is accepted as clang accepts it, nothing is folded, and it is made. A file-scope object so initialized is
+refused by the lowering's own existing limit ("cmit cannot lower a struct initialized from an expression in a
+static initializer yet"), as it is for any object; a block-scope one works.
+**Alternatives:** *Refuse it as no constant* — clang accepts both.
+**Why:** accept what clang accepts, fold only what is known.
+
+## D1849. A string folds to one leaf for each character
+*2026-12-18 · `c23.md` § 3.3*
+
+**Question:** how does `constexpr char s[] = "abc";` fold?
+**Decision:** each character of the literal is a leaf at its offset, wrapped to the element type; the terminator and
+the rest of a longer array are zero. Narrow, UTF-8 and wide strings alike.
+**Alternatives:** *Leave a string unfolded* — `s[1]` is a constant in clang.
+**Why:** the bytes are in the literal.
+
+## D1850. `{}` initializes any object under C23
+*2026-12-18 · `c23.md` row 24*
+
+**Question:** `constexpr struct S s = {};` is the way to zero a `constexpr` object, and cmit refused `{}` (P11).
+**Decision:** under C23 an empty initializer list is accepted for any object the list may initialize; before C23
+the refusal and its words stay. Row 24 stays partial: a variable-length array's initializer is refused whatever it holds.
+**Alternatives:** *Accept it only for `constexpr`* — a rule about one declaration's storage class has no place in §6.7.11.
+**Why:** it is the standard's rule and the part needs it; the lowering already zero-fills what the list leaves out.
