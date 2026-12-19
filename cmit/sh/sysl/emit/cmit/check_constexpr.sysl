@@ -1,0 +1,382 @@
+module sh.sysl.emit.cmit
+
+import sysl.container.{Map, map}
+import sysl.math.bigint.{BigInt, from_int, from_real, from_u64, shl}
+import sh.sysl.parsing.Span
+
+// C23's `constexpr` objects (§6.7.2, `docs/c23.md` § 3.3, D1632). **The initializer is folded by the
+// folders the rest of the checker uses** — integers at any width, floats by `check_float.sysl`'s
+// rounding, complexes by their two parts — and an aggregate member by member: each scalar the
+// initializer gives, converted to the subobject it initializes, is kept as a `CLeaf` under its byte
+// offset in the object. The object keeps those leaves, and **a name of it, a member of it and an element
+// of it at a constant index is the leaf's value**, a constant expression of its kind: it may size an
+// array, label a case or initialize a static. A subobject the initializer did not name is zero, as
+// static storage's are.
+//
+// An object only a fold reads is never in memory: each use that needs the object itself — its address, a
+// copy of it whole, a member no fold gave — marks it `materialise`, and the generator makes the objects
+// so marked and no other.
+
+// One scalar of a `constexpr` object's initializer, converted to the type of the subobject it
+// initializes: its value, its floating value (and imaginary part), or null for a pointer. A bit-field's is
+// `opaque`, which no fold reads.
+struct CLeaf
+    ty: CType
+    value: Option[BigInt] = None
+    fval: Option[real] = None
+    ival: Option[real] = None
+    nullp: bool = false
+    opaque: bool = false
+end CLeaf
+
+// Whether the integer `n` is a value of the floating format `single` says (binary32 when it is, else
+// binary64) exactly.
+int_exact_in_float(n: BigInt, single: bool) -> bool = from_real(float_of_value(n, single)) match
+    Some(m) -> m == n
+    None -> false
+
+impl Checker
+    // -- the object -------------------------------------------------------------------------------
+
+    // A type a `constexpr` object may not have (§6.7.2p5): variably modified, or `volatile`, `_Atomic` or
+    // `restrict` itself, in an element, or in a member. Answers the type that is at fault: the object's
+    // own, an array whose elements are, or the member's.
+    cx_type_problem(self, t: CType) -> Option[CType]
+        if is_vm(t) || t.q.is_volatile || t.q.is_atomic || t.q.is_restrict then return Some(t)
+
+        t.kind match
+            TArray(of, _, _) ->
+                if of.q.is_volatile || of.q.is_atomic || of.q.is_restrict then return Some(t)
+
+                self.cx_type_problem(of)
+            TRecord(id) ->
+                val rec = self.tables.records[id]
+
+                for m in rec.members
+                    if m.ty.q.is_volatile || m.ty.q.is_atomic || m.ty.q.is_restrict then return Some(m.ty)
+
+                    self.cx_type_problem(m.ty) match
+                        Some(p) -> return Some(p)
+                        None -> ()
+
+                None
+            _ -> None
+    end cx_type_problem
+
+    // Starts folding the initializer of the `constexpr` object `name`, whose declarator is at `at`.
+    cx_begin(*self, name: string, at: Span)
+        self.cx = true
+        self.cx_name = name
+        self.cx_at = at
+        self.cx_off = 0
+        self.cx_bits = false
+        self.cx_src = None
+        self.cx_failed = false
+        self.cx_opaque = false
+        self.cx_leaves = map()
+    end cx_begin
+
+    // Ends it: the object `idx` keeps what was folded, unless an initializer is missing or was refused.
+    // One only a copy of another's initializer or a compound literal gave is in memory, since nothing
+    // folded its parts.
+    cx_end(*self, idx: usize, has_init: bool)
+        self.cx = false
+
+        if idx >= self.syms.len() then return
+
+        if !has_init then
+            self.cx_not_constant()
+            return
+
+        if self.cx_failed then return
+
+        if self.cx_opaque then
+            self.syms[idx].materialise = true
+            return
+
+        self.syms[idx].leaves = Some(self.cx_leaves)
+    end cx_end
+
+    // `constexpr` objects have no `extern` and no definition without a constant initializer (§6.7.2p4).
+    cx_not_constant(*self)
+        self.cx_refuse(self.cx_at, s"constexpr variable '${self.cx_name}' must be initialized by a constant expression")
+
+    cx_refuse(*self, at: Span, message: string)
+        self.err(at, message)
+        self.cx_failed = true
+
+    // `e` checked with no `constexpr` initializer being folded: an expression inside an initializer, a
+    // compound literal's own initializer among them, is not part of it.
+    sub_expr(*self, e: Expr) -> EInfo
+        val saved = self.cx
+
+        self.cx = false
+
+        val r = self.expr(e)
+
+        self.cx = saved
+        r
+    end sub_expr
+
+    // -- the initializer --------------------------------------------------------------------------
+
+    // Enters the subobject `off` bytes into the current one, whose bit-field-ness is `bits`; answers what
+    // `cx_leave` puts back.
+    cx_enter(*self, off: u64, bits: bool) -> (u64, bool)
+        val saved = (self.cx_off, self.cx_bits)
+
+        self.cx_off += off
+        self.cx_bits = bits
+        saved
+    end cx_enter
+
+    cx_leave(*self, saved: (u64, bool))
+        self.cx_off = saved.0
+        self.cx_bits = saved.1
+
+    // The initializer `v`, written `e`, of the scalar subobject of type `ty` (qualified as the object
+    // made it): refused where it is no constant, or not exactly a value of that type (§6.7.2p5–p7), and
+    // otherwise kept as the subobject's value. clang's words.
+    cx_scalar(*self, ty: CType, v: EInfo, e: Expr)
+        if is_error(v.ty) then
+            self.cx_failed = true
+            return
+
+        val t = unqual(ty)
+        val src = self.cx_src.unwrap_or(v.ty)
+        var leaf = CLeaf(t, opaque = self.cx_bits)
+
+        if is_ptr(t) || is_nullptr(t) then
+            // A pointer holds the null pointer and nothing else.
+            if !v.is_null then
+                self.cx_refuse(self.cx_at, "constexpr pointer initializer is not null")
+                return
+
+            leaf.nullp = true
+        elif is_integer(t) then
+            if is_fp(v.ty) then
+                self.cx_refuse(e.span, s"constexpr initializer for type '${self.show(ty)}' is of type '${self.show(src)}'")
+                return
+
+            // A null pointer is the integer 0 (`constexpr bool b = nullptr;`).
+            var n = from_int(0)
+
+            if v.value.is_some() then
+                n = v.value.unwrap()
+            elif !((is_ptr(v.ty) || is_nullptr(v.ty)) && v.is_null) then
+                self.cx_not_constant()
+                return
+
+            val k = self.tables.int_kind(t)
+            val fits = if k == IntKind.Bool then n.is_zero() || n == from_int(1) else self.tables.target.wrap_value(k, n) == n
+
+            if !fits then
+                self.cx_refuse(e.span, s"constexpr initializer evaluates to ${n} which is not exactly representable in type '${self.show(ty)}'")
+                return
+
+            leaf.value = Some(n)
+        elif is_fp(t) then
+            val single = self.tables.target.single(float_kind(t))
+            val (re, im) = self.cx_parts(v, single) match
+                Some(p) -> p
+                None ->
+                    self.cx_not_constant()
+                    return
+
+            val bad = self.cx_inexact(v, re, im, single)
+
+            if bad != "" then
+                self.cx_refuse(e.span, s"constexpr initializer evaluates to ${bad} which is not exactly representable in type '${self.show(ty)}'")
+                return
+
+            leaf.fval = Some(if is_imaginary(t) then im.1 else re.1)
+
+            if is_complex(t) then leaf.ival = Some(im.1)
+        else
+            return
+
+        self.cx_leaves.put(self.cx_off, leaf)
+    end cx_scalar
+
+    // The two parts of the arithmetic constant `v` as the format `single` has them, each beside the value
+    // it was before the conversion; `None` where `v` is no arithmetic constant a floating type takes: a
+    // pointer, or no constant at all.
+    private cx_parts(self, v: EInfo, single: bool) -> Option[((real, real), (real, real))]
+        if is_integer(v.ty) then
+            return v.value match
+                Some(n) -> Some(((0.0, float_of_value(n, single)), (0.0, 0.0)))
+                None -> None
+
+        if !is_fp(v.ty) then return None
+
+        val from = self.tables.target.single(float_kind(v.ty))
+
+        if is_complex(v.ty) then
+            return (v.fval, v.ival) match
+                (Some(x), Some(y)) -> Some(((x, convert_float_value(from, single, x)), (y, convert_float_value(from, single, y))))
+                _ -> None
+
+        if is_imaginary(v.ty) then
+            return v.fval match
+                Some(y) -> Some(((0.0, 0.0), (y, convert_float_value(from, single, y))))
+                None -> None
+
+        v.fval match
+            Some(x) -> Some(((x, convert_float_value(from, single, x)), (0.0, 0.0)))
+            None -> None
+    end cx_parts
+
+    // The text of the part of `v` that the floating format `single` holds inexactly, as clang writes a
+    // floating value (`%e`) or an integer's digits; `""` where each part is held exactly.
+    private cx_inexact(self, v: EInfo, re: (real, real), im: (real, real), single: bool) -> string
+        if is_integer(v.ty) then
+            val n = v.value.unwrap()
+
+            return if int_exact_in_float(n, single) then "" else s"${n}"
+
+        val from = self.tables.target.single(float_kind(v.ty))
+
+        if !float_converts_exactly(from, single, re.0) then return f"${re.0}%e"
+
+        if !float_converts_exactly(from, single, im.0) then return f"${im.0}%e"
+
+        ""
+    end cx_inexact
+
+    // The aggregate `ty` initialized by the expression `raw`, an object of the same type: a `constexpr`
+    // object's leaves are copied; any other leaves the parts unfolded.
+    cx_record(*self, raw: EInfo, ty: CType)
+        val i = raw.cobj match
+            Some(i) -> i
+            None ->
+                self.cx_opaque = true
+                return
+        val leaves = self.syms[i].leaves match
+            Some(l) -> l
+            None ->
+                self.cx_opaque = true
+                return
+
+        for b in 0..<self.tables.size_of(ty).unwrap_or(0)
+            leaves.get(raw.coff + b) match
+                Some(l) -> self.cx_leaves.put(self.cx_off + b, l)
+                None -> ()
+    end cx_record
+
+    // The characters of the string literal `e` initializing the array `ty`: one leaf for each.
+    cx_string(*self, ty: CType, e: Expr)
+        val of = ty.kind match
+            TArray(of, _, _) -> unqual(of)
+            _ -> return
+        val kind = self.tables.int_kind(of)
+
+        e.kind match
+            StrLit(bytes, enc) ->
+                val size = unit_size(enc)
+
+                for k in 0..<(bytes.len() / size)
+                    var n = from_int(0)
+
+                    for j in 0..<size
+                        n = n + shl(from_int(i64(bytes[k * size + j])), 8 * j)
+
+                    self.cx_leaves.put(self.cx_off + u64(k * size), CLeaf(of, value = Some(self.tables.target.wrap_value(kind, n))))
+            _ -> ()
+    end cx_string
+
+    // -- the uses ---------------------------------------------------------------------------------
+
+    // `r`, the object `i` named, which is a part of itself at offset 0 once folded.
+    constexpr_name(*self, i: usize, r: EInfo) -> EInfo
+        val s = self.syms[i]
+
+        if !s.is_constexpr || s.leaves.is_none() then return r
+
+        var out = r
+
+        out.cobj = Some(i)
+        self.cx_read(out)
+    end constexpr_name
+
+    // The element of the `constexpr` array `raw` at the constant index `at`, `None` for any other
+    // subscript.
+    constexpr_element(*self, raw: EInfo, at: EInfo) -> Option[EInfo]
+        val i = raw.cobj match
+            Some(i) -> i
+            None -> return None
+
+        if is_error(raw.ty) || is_error(at.ty) || !is_integer(at.ty) || at.arith then return None
+
+        val (of, len) = raw.ty.kind match
+            TArray(of, Some(len), None) -> (of, len)
+            _ -> return None
+        val n = at.value match
+            Some(n) -> n
+            None -> return None
+
+        if n.sign() < 0 || n >= from_u64(len) then return None
+
+        val size = self.tables.size_of(of).unwrap_or(0)
+        val r = EInfo(of, lvalue = true, stat = raw.stat, cobj = Some(i), coff = raw.coff + low_u64(n) * size)
+
+        Some(self.cx_read(r))
+    end constexpr_element
+
+    // The member `m` of the `constexpr` object `b`, `r` as it stands.
+    constexpr_member(*self, b: EInfo, m: Member, r: EInfo) -> EInfo
+        val i = b.cobj match
+            Some(i) -> i
+            None -> return r
+        var out = r
+
+        out.cobj = Some(i)
+        out.coff = b.coff + m.offset
+
+        if m.width.is_some() then return out
+
+        self.cx_read(out)
+    end constexpr_member
+
+    // `r`, a part of a `constexpr` object, with the value the object's initializer gave it when it is a
+    // scalar and nothing says otherwise: a bit-field, or a union's other member than the one set.
+    private cx_read(*self, r: EInfo) -> EInfo
+        val t = unqual(r.ty)
+
+        if r.bits.is_some() || !is_scalar(t) then return r
+
+        val leaves = self.syms[r.cobj.unwrap()].leaves.unwrap()
+        var out = r
+
+        out.cfold = true
+
+        leaves.get(r.coff) match
+            Some(l) ->
+                if l.opaque || !self.tables.same_type(unqual(l.ty), t) then
+                    out.cfold = false
+                    return out
+
+                out.value = l.value
+                out.fval = l.fval
+                out.ival = l.ival
+                out.is_null = l.nullp || (l.value.is_some() && l.value.unwrap().is_zero())
+            None ->
+                if is_integer(t) then
+                    out.value = Some(from_int(0))
+                    out.is_null = true
+                elif is_floating(t) || is_imaginary(t) then
+                    out.fval = Some(0.0)
+                elif is_complex(t) then
+                    out.fval = Some(0.0)
+                    out.ival = Some(0.0)
+                else
+                    out.is_null = true
+
+        out
+    end cx_read
+
+    // The object `v` is a part of is read from memory: it is materialised.
+    needs_memory(*self, v: EInfo)
+        v.cobj match
+            Some(i) -> self.syms[i].materialise = true
+            None -> ()
+end Checker

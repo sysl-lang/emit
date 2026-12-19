@@ -74,6 +74,14 @@ struct Sym
     // An object with static storage duration: the section its `section` attribute names (D834),
     // `segment,section` or `segment,section,cstring_literals`; `""` for none.
     section: string = ""
+    // An object declared `constexpr` (C23 §6.7.2, D1632): its value is a constant expression.
+    is_constexpr: bool = false
+    // A `constexpr` object: the value of each scalar its initializer gave, by byte offset in the object
+    // (`CLeaf`); none when the initializer was refused or is a value no fold reads (a compound literal).
+    leaves: Option[Map[u64, CLeaf]] = None
+    // A `constexpr` object some use needs in memory: its address is taken, it is copied whole, or a
+    // member or element is read that no fold gave. Only such an object is materialised.
+    materialise: bool = false
 
     // The name of the symbol the generator makes for it.
     link_name(self) -> string = if self.label != "" then self.label else self.name
@@ -117,6 +125,9 @@ struct Typed
     // The imaginary part, when it is an arithmetic constant of a complex type; `fval` is then the
     // real part. An imaginary type's constant has its one value in `fval`.
     ival: Option[real] = None
+    // A null pointer constant of a pointer type or `nullptr_t`, which the generator reads as the null
+    // pointer: what a `constexpr` pointer object is.
+    nullp: bool = false
 
 // The parameters of the function a declarator declares, for its body: each with the symbol it was
 // declared as in the prototype's scope, and whether its declarator holds a `[*]`.
@@ -215,6 +226,19 @@ struct Checker
     // number of symbols there were then: a use of the name that resolves to none declared since, or to
     // no symbol, is the variable itself (§6.7.10p4).
     auto_pending: Option[(string, usize)] = None
+    // The `constexpr` initializer being folded (`check_constexpr.sysl`): whether one is, the object's
+    // name and where its declarator is, the byte offset in the object of the subobject being
+    // initialized, whether that is a bit-field, the type the initializer expression was written with,
+    // whether a refusal was made, and the scalars folded so far by their byte offset.
+    cx: bool = false
+    cx_name: string = ""
+    cx_at: Span = Span(0, 0)
+    cx_off: u64 = 0
+    cx_bits: bool = false
+    cx_src: Option[CType] = None
+    cx_failed: bool = false
+    cx_opaque: bool = false
+    cx_leaves: Map[u64, CLeaf] = map()
 end Checker
 
 new_checker(target: Target) -> Checker =
@@ -1238,6 +1262,10 @@ impl Checker
 
         if d.items.is_empty() then self.declares_no_declarator(d.specs)
 
+        // `constexpr` makes objects only (§6.7.2p1); clang's text, at the specifier.
+        if d.specs.is_constexpr && d.items.is_empty() then
+            self.err(d.specs.constexpr_span, "'constexpr' can only be used in variable declarations")
+
         val spec_asks = self.attributes(d.specs.attrs)
 
         if d.items.is_empty() then self.ignored(spec_asks, false, false, false, false)
@@ -1340,6 +1368,9 @@ impl Checker
                 self.ignored(asks, false, false, true, true, true, true)
                 self.no_function_section(asks)
 
+                if d.specs.is_constexpr then
+                    self.err(d.specs.constexpr_span, "'constexpr' can only be used in variable declarations")
+
                 var specs = d.specs
 
                 specs.storage = self.internal_storage(asks, dd.name, storage, file_scope, true)
@@ -1357,8 +1388,10 @@ impl Checker
 
                 self.ignored(asks, true, false, false, false, lasting, true)
 
-                val idx = self.object_decl(dd, self.internal_storage(asks, dd.name, storage, file_scope, false), file_scope, item.init,
-                    d.specs.storage_span, first_size(item.decl).unwrap_or(dd.span), thread, pre)
+                // A file-scope `constexpr` object has internal linkage (D1843).
+                val kept = self.internal_storage(asks, dd.name, storage, file_scope, false)
+                val idx = self.object_decl(dd, if d.specs.is_constexpr && file_scope && kept == "" then "static" else kept, file_scope, item.init,
+                    d.specs.storage_span, first_size(item.decl).unwrap_or(dd.span), thread, pre, d.specs.is_constexpr)
 
                 if lasting && idx < self.syms.len() then self.set_section(self.syms[idx], asks)
 
@@ -1739,11 +1772,21 @@ impl Checker
     // An object declared with the storage class `storage`, written at `storage_span`; a variable-length
     // array's first size is at `size_at`. Answers its symbol.
     private object_decl(*self, dd: Declared, storage: string, file_scope: bool, init: Option[Init], storage_span: Span,
-            size_at: Span, thread: bool, pre: Option[EInfo]) -> usize
+            size_at: Span, thread: bool, pre: Option[EInfo], constexpr_: bool) -> usize
         val linkage = self.linkage_of(dd.name, storage, file_scope, false)
         val is_static = file_scope || storage == "static" || storage == "extern"
         val s: &Sym = Sym(dd.name, SymKind.Object, dd.ty, 0, dd.span, linkage, init.is_some(), is_static, storage == "register",
             is_thread = thread)
+        var folding = false
+
+        // A `constexpr` object is `const` (§6.7.2p1), and its type a constant may have (§6.7.2p5).
+        if constexpr_ then
+            s.is_constexpr = true
+            s.ty = add_quals(dd.ty, Quals(true, false, false, false))
+
+            self.cx_type_problem(s.ty) match
+                Some(t) -> self.err(dd.span, s"constexpr variable cannot have type '${self.show(t)}'")
+                None -> folding = true
 
         // An inline definition, so far, holding a modifiable object of static storage duration
         // (§6.7.4p3): clang's warning, at the `static`.
@@ -1768,11 +1811,13 @@ impl Checker
             Some(n) -> self.declared.put(n, idx)
             None -> ()
 
+        if folding then self.cx_begin(dd.name, dd.span)
+
         init match
             Some(i) ->
                 // A variable-length array has no initializer (§6.7.8p3); clang's text and place.
                 if is_vla(s.ty) then
-                    self.err(size_at, "variable-sized object may not be initialized")
+                    if !constexpr_ then self.err(size_at, "variable-sized object may not be initialized")
                 elif pre.is_some() then
                     // An `auto` object's initializer was checked to give it its type, once.
                     i.kind match
@@ -1783,6 +1828,8 @@ impl Checker
 
                     if idx < self.syms.len() then self.syms[idx].ty = t
             None -> ()
+
+        if folding then self.cx_end(idx, init.is_some())
 
         val final = self.syms[idx].ty
 
@@ -2001,6 +2048,8 @@ impl Checker
             self.err(f.specs.aligns[0].span, "'_Alignas' attribute only applies to variables and fields")
 
         if f.specs.thread_local then self.err(f.specs.thread_span, "'_Thread_local' is only allowed on variable declarations")
+
+        if f.specs.is_constexpr then self.err(f.specs.constexpr_span, "'constexpr' can only be used in variable declarations")
 
         val dd = self.declarator(f.decl, base, false)
 

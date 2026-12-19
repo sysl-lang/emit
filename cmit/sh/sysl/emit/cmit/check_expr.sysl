@@ -45,6 +45,12 @@ struct EInfo
     // The imaginary part, when it is an arithmetic constant of a complex type, whose real part is
     // `fval`. A constant of an imaginary type has its one value in `fval`.
     ival: Option[real] = None
+    // The `constexpr` object this is the whole or a part of, the byte offset of the part in it, and
+    // whether the part's value was read from the object's folded initializer: one that was needs no
+    // memory (`check_constexpr.sysl`).
+    cobj: Option[usize] = None
+    coff: u64 = 0
+    cfold: bool = false
 end EInfo
 
 einfo(ty: CType) -> EInfo = EInfo(ty)
@@ -212,7 +218,7 @@ impl Checker
     // `r`, the value of `e`, recorded against the node.
     private record(*self, e: Expr, r: EInfo) -> EInfo
         self.nodes.put(e.kind, self.typed.len())
-        self.typed.push(Typed(e.span, r.ty, r.value, r.sym, r.fval, r.ival))
+        self.typed.push(Typed(e.span, r.ty, r.value, r.sym, r.fval, r.ival, r.is_null && (is_ptr(r.ty) || is_nullptr(r.ty))))
         r
     end record
 
@@ -248,11 +254,16 @@ impl Checker
     // The `int` 1 or 0 a comparison or a logical operator gives.
     private flag(self, b: bool, arith: bool) -> EInfo = self.int_result(t_int(), from_int(if b then 1 else 0), arith)
 
-    convert(self, v: EInfo) -> EInfo = v.ty.kind match
-        TArray(of, _, _) -> EInfo(ptr_to(of), addr = v.stat)
-        TFunc(_, _, _, _) -> EInfo(ptr_to(v.ty), addr = true, sym = v.sym)
-        _ -> EInfo(unqual(v.ty), value = v.value, addr = v.addr, bits = v.bits, sym = v.sym, is_null = v.is_null, fval = v.fval, arith = v.arith,
-            ival = v.ival)
+    convert(*self, v: EInfo) -> EInfo
+        // A `constexpr` object whose value a fold did not give is read from memory.
+        if !v.cfold then self.needs_memory(v)
+
+        v.ty.kind match
+            TArray(of, _, _) -> EInfo(ptr_to(of), addr = v.stat)
+            TFunc(_, _, _, _) -> EInfo(ptr_to(v.ty), addr = true, sym = v.sym)
+            _ -> EInfo(unqual(v.ty), value = v.value, addr = v.addr, bits = v.bits, sym = v.sym, is_null = v.is_null, fval = v.fval, arith = v.arith,
+                ival = v.ival)
+    end convert
 
     // The value of the integer constant expression `e`, or `None` after a diagnostic naming it as
     // `what`. An array's size, a case label, an enumerator, a bit-field's width and an alignment are
@@ -584,7 +595,7 @@ impl Checker
         s.kind match
             // An object of thread storage has no address constant (§6.6p9 names static storage only):
             // its address is the running thread's copy's.
-            Object -> EInfo(s.ty, lvalue = true, stat = s.is_static && !s.is_thread, sym = Some(i))
+            Object -> self.constexpr_name(i, EInfo(s.ty, lvalue = true, stat = s.is_static && !s.is_thread, sym = Some(i)))
             Function -> EInfo(s.ty, stat = true, sym = Some(i))
             EnumConst -> self.int_value(s.ty, s.value)
             Typedef ->
@@ -673,6 +684,9 @@ impl Checker
                         self.err(at, s"'&' cannot take the address of the register variable '${self.syms[i].name}'")
                         return bad()
                 None -> ()
+
+            // The address of a `constexpr` object, or of a part of one, is the object's own.
+            self.needs_memory(v)
 
             return EInfo(ptr_to(v.ty), addr = v.stat)
 
@@ -1662,8 +1676,16 @@ impl Checker
     end call
 
     private index(*self, base: Expr, index: Expr, at: Span) -> EInfo
-        val a = self.rvalue(base)
+        val raw = self.expr(base)
         val b = self.rvalue(index)
+
+        // An element of a `constexpr` array at a constant index is a part of the object, and its folded
+        // value is the element's.
+        self.constexpr_element(raw, b) match
+            Some(r) -> return r
+            None -> ()
+
+        val a = self.convert(raw)
 
         if is_error(a.ty) || is_error(b.ty) then return bad()
 
@@ -1712,8 +1734,10 @@ impl Checker
         self.tables.find_member(id, name) match
             Some(m) ->
                 val stat = if arrow then b.addr else b.stat
+                val r = EInfo(add_quals(m.ty, rt.q), lvalue = arrow || b.lvalue, stat = stat, bits = m.width)
 
-                return EInfo(add_quals(m.ty, rt.q), lvalue = arrow || b.lvalue, stat = stat, bits = m.width)
+                // A member of a `constexpr` object is a part of it, and a scalar one is the folded value.
+                return if arrow then r else self.constexpr_member(b, m, r)
             None -> ()
 
         self.err(at, s"'${self.show(rt)}' has no member '${name}'")
@@ -1750,7 +1774,7 @@ impl Checker
                 // `{}`, which C17 has not: GNU's empty struct or union takes it, its only initializer
                 // (D812); anything else needs an item.
                 if items.is_empty() then
-                    if !self.tables.is_empty_record(ty) then self.err(init.span, "an initializer list needs at least one item")
+                    if !self.tables.is_empty_record(ty) && !self.tables.target.std.at_least(CStd.C23) then self.err(init.span, "an initializer list needs at least one item")
 
                     return ty
 
@@ -1841,6 +1865,9 @@ impl Checker
     // may be left out when the array is exactly as long as the characters.
     private string_init(*self, ty: CType, e: Expr) -> CType
         val _ = self.expr(e)
+
+        if self.cx then self.cx_string(ty, e)
+
         val n = e.kind match
             StrLit(bytes, enc) -> u64(bytes.len() / unit_size(enc))
             _ -> 0
@@ -1854,13 +1881,25 @@ impl Checker
             _ -> ty
     end string_init
 
-    private scalar_init(*self, ty: CType, e: Expr, is_static: bool) = self.scalar_init_of(ty, self.rvalue(e), e, is_static)
+    private scalar_init(*self, ty: CType, e: Expr, is_static: bool)
+        val raw = self.sub_expr(e)
+
+        self.cx_src = Some(raw.ty)
+        self.scalar_init_of(ty, self.convert(raw), e, is_static)
+        self.cx_src = None
+
+        // An aggregate the expression is a whole object of, in a `constexpr` object's initializer.
+        if self.cx && is_record(ty) && self.tables.compatible_unqual(ty, raw.ty) then self.cx_record(raw, ty)
+    end scalar_init
 
     // The same for the value `v` of `e`, already checked and converted.
     scalar_init_of(*self, ty: CType, v: EInfo, e: Expr, is_static: bool)
         if !self.assignable(ty, v, "initialization", e.span) then return
 
-        if is_static && !is_error(v.ty) && v.value.is_none() && v.fval.is_none() && !v.addr && !v.is_null then
+        // In a `constexpr` object's initializer each scalar is folded as the subobject's value.
+        if self.cx && is_scalar(unqual(ty)) then self.cx_scalar(ty, v, e)
+
+        if is_static && !self.cx && !is_error(v.ty) && v.value.is_none() && v.fval.is_none() && !v.addr && !v.is_null then
             self.err(e.span, "the initializer of an object with static storage must be a constant")
 
     // The subobjects of the aggregate `ty` from `items`, starting at `*i`: a braced list when `top`,
@@ -1891,7 +1930,10 @@ impl Checker
                             Some(n) -> if idx >= n then return most
                             None -> ()
 
+                        val at = self.cx_enter(idx * self.tables.size_of(of).unwrap_or(0), false)
+
                         self.element(of, items, i, leading, is_static)
+                        self.cx_leave(at)
                         leading = false
 
                     idx += 1
@@ -1917,7 +1959,10 @@ impl Checker
 
                     if k >= rec.members.len() || (rec.is_union && k > 0) then return 0
 
+                    val at = self.cx_enter(rec.members[k].offset, rec.members[k].width.is_some())
+
                     self.element(rec.members[k].ty, items, i, leading, is_static)
+                    self.cx_leave(at)
                     leading = false
                     k += 1
 
@@ -1950,11 +1995,14 @@ impl Checker
                     return
 
                 if is_record(ty) then
-                    val v = self.rvalue(e)
+                    val raw = self.sub_expr(e)
+                    val v = self.convert(raw)
 
                     if is_error(v.ty) || self.tables.compatible_unqual(ty, v.ty) then
                         if is_static && !is_error(v.ty) then
                             self.err(e.span, "the initializer of an object with static storage must be a constant")
+
+                        if self.cx && !is_error(v.ty) then self.cx_record(raw, ty)
 
                         *i += 1
                         return
@@ -2020,7 +2068,10 @@ impl Checker
                     self.err(e.span, s"the designator [${n}] is outside '${self.show(ty)}'")
                     return 0
 
+                val at = self.cx_enter(u64(n) * self.tables.size_of(of).unwrap_or(0), false)
                 val _ = self.designate(of, items, i, k + 1, true, is_static)
+
+                self.cx_leave(at)
 
                 if nested then
                     val _ = self.fill(ty, items, i, false, u64(n) + 1, false, is_static)
@@ -2039,7 +2090,10 @@ impl Checker
                     val direct = rec.members[m].name == name
 
                     if direct || self.tables.leads_to(rec.members[m], name) then
+                        val at = self.cx_enter(rec.members[m].offset, rec.members[m].width.is_some())
                         val _ = self.designate(rec.members[m].ty, items, i, if direct then k + 1 else k, true, is_static)
+
+                        self.cx_leave(at)
 
                         if nested then
                             val _ = self.fill(ty, items, i, false, u64(m) + 1, false, is_static)
