@@ -14410,3 +14410,62 @@ the rest of a longer array are zero. Narrow, UTF-8 and wide strings alike.
 the refusal and its words stay. Row 24 stays partial: a variable-length array's initializer is refused whatever it holds.
 **Alternatives:** *Accept it only for `constexpr`* — a rule about one declaration's storage class has no place in §6.7.11.
 **Why:** it is the standard's rule and the part needs it; the lowering already zero-fills what the list leaves out.
+
+## D1860. `[[ ]]` is read where the preprocessing tokens become C tokens, as the one token a GNU `__attribute__` list is
+*2026-12-19 · `c23.md` § 3.6, row 29 · refines D1635*
+
+**Question:** where do two `[` in a row become an attribute-specifier, given that D1635 says "the parser"?
+**Decision:** `convert` (`ctoken.sysl`) reads them, as it already reads `__attribute__((…))`, into one `Attr` token
+holding the attributes (`Attr.std_syntax`, `prefix`, `parens`, `slot`). Still no `[[` token: no expression,
+declarator or initializer begins with `[`, so two `[` in a row can only open an attribute, and `a[b[0]]` (`[b`, `[0`)
+is untouched; digraphs count. The closing `]]` is found by bracket depth, so a `]]` in a string or a nested
+subscript of an argument does not end it. The parser then places the token where §6.7.13.2 allows one and gives it
+a slot (`Entity`, `Type`, `Statement`): after a declarator's name it is the entity's, after a type specifier, a
+pointer's `*`, an array or function declarator, or a tag's `}` it is a type's, at a statement it is the statement's.
+The checker refuses a standard attribute in a slot it does not fit, with clang's words. The edition test is in
+`convert` too (`-std` before C23 and the token outside the unit's own file is refused; headers read it in every edition).
+**Alternatives:** *A parser-side recogniser at each of the positions* — it needs the preprocessing tokens again for
+each argument list and a second copy of the GNU path's argument splitting; the parser's Attr handling is by token.
+**Why:** one representation for both spellings means `gnu::x` is `__attribute__((x))` with no second table, and the
+parser's existing attribute positions are reused. The condition D1635 wanted (a subscript never breaks) holds.
+
+## D1861. The standard attributes are checked for shape and recorded; their effects are part 11b's
+*2026-12-19 · `c23.md` § 3.6, row 30*
+
+**Question:** what does the syntax part do with `deprecated`, `nodiscard`, `maybe_unused`, `fallthrough`,
+`noreturn`, `unsequenced` and `reproducible`?
+**Decision:** each is argument-checked with clang's wording: `deprecated`/`nodiscard` take no argument or one string
+literal (adjacent narrow literals join); `deprecated()` is "parentheses must be omitted…"; more than one is "takes no
+more than 1 argument"; the others "attribute 'x' cannot have an argument list". `noreturn` and `_Noreturn` set the
+same fact as the `_Noreturn` specifier (the spelling `[[_Noreturn]]` also draws clang's deprecation warning); a
+misplaced `[[noreturn]]` is an error where GNU's is a warning, as clang has it. The rest are recorded in
+`AttrAsks.std` (`StdAsks`: place and message of each) and have no effect. Unprefixed names that are not standard
+(`[[aligned(8)]]`) are unknown; `gnu::`/`clang::` go through `attr_use`; any other prefix warns "unknown attribute
+'p::x' ignored".
+**Alternatives:** *Also refuse `unsequenced`/`reproducible` on non-function declarations now* — the standard makes it
+undefined, not a constraint, and Apple clang 21 does not know the attributes to compare with.
+**Why:** the shapes are constraints, so they are refused where written; the effects are a separate piece of work.
+
+## D1862. `__has_c_attribute` takes `prefix::name`
+*2026-12-19 · `c23.md` § 3.6, row 31 · applies D1637*
+
+**Question:** how is the query's name spelled and answered?
+**Decision:** a name is `name` or `prefix::name` (two adjacent colons; the lexer has no `::`), in a condition, in a
+macro body and anywhere else the preprocessor answers a query. Table M.1's date (`202311L`) for the eight standard
+names and their `__x__` spellings; `gnu::` and `clang::` names answer 1 where `has_attribute` does; everything else
+0. The answer carries the `L` clang prints. `query_value` carries the number; `query_answer` stays a Boolean.
+**Alternatives:** *Answer a prefixed name with the unprefixed table* — `[[gnu::aligned]]` and `[[aligned]]` differ.
+**Why:** D1637's table, and D764's rule that the answer is what cmit reads.
+
+## D1863. Where cmit's `[[ ]]` differs from clang's
+*2026-12-19 · `c23.md` § 3.6*
+
+**Decision:** (1) before C23 the syntax is an error ("attribute syntax '[[ ]]' is a C23 feature"); clang accepts it as
+an extension with a warning (D1635). (2) `gnu::packed` and other GNU names after a tag's `}` still apply, as
+`__attribute__` does; clang refuses them there. (3) a statement attribute other than `fallthrough` is refused with
+clang's text; the diagnostic's column is the attribute name, clang's the same for these, but for an argument-list
+error clang points at the `(` and cmit at the name. (4) `__has_c_attribute` answers the standard's date for
+`nodiscard`, `fallthrough`, `maybe_unused`, `noreturn`, and 202311 for `unsequenced`/`reproducible` where Apple clang 21
+gives older dates or 0 (D1637). (5) A malformed list is cmit's own wording ("expected an attribute name, found 'x'",
+"expected ']]' to close the attribute specifier"); clang says "expected ']'"/"expected identifier".
+**Why:** recorded so the corpus and tests state which differences are deliberate.

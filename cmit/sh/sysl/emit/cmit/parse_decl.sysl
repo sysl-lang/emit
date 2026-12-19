@@ -33,29 +33,51 @@ end is_type_keyword
 private is_other_specifier(t: CTok) -> bool =
     is_storage(t) || t.is("constexpr") || t.is("inline") || t.is("_Noreturn") || t.is("_Alignas") || t.is("_Thread_local") || t.kind == CKind.Attr
 
-// The attributes of the attribute lists at the cursor, taken (D766).
-take_attrs(p: *Parser) -> Buf[Attr]
+// The attributes of the attribute lists at the cursor, taken (D766). A `[[ ]]` one is marked as written
+// on what `slot` says (D1860).
+take_attrs(p: *Parser, slot: AttrSlot = AttrSlot.Entity) -> Buf[Attr]
     var out: Buf[Attr] = buf()
 
     while p.peek().kind == CKind.Attr
         for a in p.peek().attrs
-            out.push(with_value(p, a))
+            val v = with_value(p, a)
+
+            out.push(if a.std_syntax && slot != AttrSlot.Entity then with_slot(v, slot) else v)
 
         p.bump()
 
     out
 end take_attrs
 
+// `a` marked as written on `slot`.
+private with_slot(a: Attr, slot: AttrSlot) -> Attr =
+    Attr(a.name, a.span, a.args, a.value, a.text, a.prefix, a.std_syntax, slot, a.parens)
+
+// `attrs` marked as written on `slot` where they are `[[ ]]` ones.
+private slotted(attrs: Buf[Attr], slot: AttrSlot) -> Buf[Attr]
+    var out: Buf[Attr] = buf()
+
+    for a in attrs
+        out.push(if a.std_syntax then with_slot(a, slot) else a)
+
+    out
+end slotted
+
 // `a` with its argument read as a constant expression where the attribute needs one, `aligned(n)`'s
 // (D768): its tokens made C tokens and parsed against the names in scope here.
 private with_value(p: *Parser, a: Attr) -> Attr
     // `section`'s argument is a string literal, adjacent ones joined (D834); anything else is left
     // for the checker to refuse.
+    // An unprefixed `[[ ]]` attribute is a standard one, which reads nothing here: `[[aligned(8)]]` is
+    // unknown (D1860).
+    if a.std_syntax && a.prefix == "" then return a
+
     if attr_name(a.name) == "section" && a.args.len() == 1 && !a.args[0].is_empty()
         val toks = convert(a.args[0], &p.report)
 
         if toks.len() == 2 && toks[0].kind == CKind.Str && toks[0].enc == StrEnc.Narrow
-            return Attr(a.name, a.span, a.args, text = Some(from_utf8_lossy(toks[0].bytes.view())))
+            return Attr(a.name, a.span, a.args, text = Some(from_utf8_lossy(toks[0].bytes.view())), prefix = a.prefix,
+                std_syntax = a.std_syntax, parens = a.parens)
 
         return a
 
@@ -68,7 +90,7 @@ private with_value(p: *Parser, a: Attr) -> Attr
     if !sub.at_end() then sub.fail(sub.here(), s"expected ')' after the argument of '${a.name}', found ${sub.peek().shown()}")
 
     p.report = sub.report
-    Attr(a.name, a.span, a.args, Some(e))
+    Attr(a.name, a.span, a.args, Some(e), prefix = a.prefix, std_syntax = a.std_syntax, parens = a.parens)
 end with_value
 
 // How many attribute lists begin at the cursor.
@@ -220,7 +242,8 @@ parse_specs(p: *Parser, storage: bool, what: string) -> Specs
         val t = p.peek()
 
         if t.kind == CKind.Attr then
-            attrs.extend(take_attrs(p).view())
+            // After a type specifier a `[[ ]]` attribute appertains to the type (§6.7.13.2p4).
+            attrs.extend(take_attrs(p, if base.is_some() || !words.is_empty() then AttrSlot.Type else AttrSlot.Entity).view())
         elif is_nullability(t) then
             p.bump()
         elif t.is("__typeof__") || t.is("typeof") || t.is("typeof_unqual") then
@@ -569,7 +592,7 @@ private parse_record(p: *Parser) -> (BaseType, Buf[Attr])
     p.expect("}", s"to close the ${kw.text}")
 
     // Those right after the `}` are the record's, as GCC has them.
-    attrs.extend(take_attrs(p).view())
+    attrs.extend(take_attrs(p, AttrSlot.Type).view())
     (Record(is_union, tag, Some(members)), attrs)
 end parse_record
 
@@ -653,7 +676,7 @@ private parse_enum(p: *Parser) -> (BaseType, Buf[Attr])
     if items.is_empty() then p.fail(kw.span, "an enum needs at least one enumerator")
 
     p.expect("}", "to close the enum")
-    attrs.extend(take_attrs(p).view())
+    attrs.extend(take_attrs(p, AttrSlot.Type).view())
     (EnumType(tag, Some(items), under), attrs)
 end parse_enum
 
@@ -676,7 +699,7 @@ private parse_quals(p: *Parser) -> Quals
         elif p.peek().kind == CKind.Attr then
             // A pointer's attributes appertain to its type, and none cmit honours does: each is
             // checked as the declaration's are, with nothing to apply (`Unit.loose_attrs`).
-            p.loose_attrs.extend(p.peek().attrs.view())
+            p.loose_attrs.extend(slotted(p.peek().attrs, AttrSlot.Type).view())
             p.bump()
         else
             return q
@@ -709,8 +732,16 @@ parse_declarator(p: *Parser, naming: Naming) -> Decl
     elif naming == Naming.Named then
         p.fail(t.span, s"expected a name to declare, found ${t.shown()}")
 
+    // Whether a suffix or a parenthesised declarator has been read: a `[[ ]]` attribute after one
+    // appertains to the type, and after the identifier to the entity (§6.7.13.2p4).
+    var suffixed = !(t.kind == CKind.Ident && naming != Naming.Abstract)
+
     loop
-        if p.accept("[") then
+        if p.peek().kind == CKind.Attr && p.peek().text == "[[" then
+            base = with_attrs(base, take_attrs(p, if suffixed then AttrSlot.Type else AttrSlot.Entity))
+        elif p.accept("[") then
+            suffixed = true
+
             val open = p.previous()
             var is_static = p.accept("static")
             val q = parse_quals(p)
@@ -729,6 +760,7 @@ parse_declarator(p: *Parser, naming: Naming) -> Decl
             p.expect("]", "to close the array declarator")
             base = decl(p.since(m), DArray(base, q, is_static, size, star))
         elif p.is("(") then
+            suffixed = true
             p.bump()
 
             val (params, variadic, prototype) = parse_params(p)
