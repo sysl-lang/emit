@@ -2,6 +2,7 @@ module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
 import sysl.slices.contains
+import sh.sysl.parsing.Span
 
 // Statements (C99 §6.8): conditions, `break` and `continue` inside what they leave, `case` and
 // `default` inside a `switch` and its case values distinct, `return` against the function's type,
@@ -28,7 +29,9 @@ impl Checker
             ExprStmt(value) -> value match
                 Some(e) ->
                     val _ = self.expr(e)
-                None -> ()
+
+                    self.discarded(e)
+                None -> self.fallthrough_stmt(s)
             If(test, yes, no) ->
                 self.condition(test, "if")
                 self.statement(yes)
@@ -47,6 +50,7 @@ impl Checker
                         self.err(value.span, s"the value of 'switch' has the type '${self.show(v.ty)}', which is not an integer type")
 
                 self.switches.push(SwitchCtx(t, buf(), false, self.vm_snapshot()))
+                self.fallthrough_scan(body, false)
                 self.statement(body)
 
                 val _ = self.switches.pop()
@@ -70,6 +74,8 @@ impl Checker
                     NoInit -> ()
                     InitExpr(e) ->
                         val _ = self.expr(e)
+
+                        self.discarded(e)
                     InitDecl(d) -> self.declaration(d, false)
 
                 self.head_of_loop(true)
@@ -81,6 +87,8 @@ impl Checker
                 step match
                     Some(e) ->
                         val _ = self.expr(e)
+
+                        self.discarded(e)
                     None -> ()
 
                 self.head_of_loop(false)
@@ -337,7 +345,162 @@ impl Checker
                 None -> false
             None -> false
         _ -> false
+
+    // -- the standard attributes' effects on statements (§6.7.13) --------------------------------------
+
+    // `s`, a `[[fallthrough]];`, reached where it stands (§6.7.13.6): outside every `switch` it is an
+    // error, and inside one it must directly precede a label of it, which `fallthrough_scan` has
+    // recorded. Clang's texts: the first at the attribute's name, the second at the statement.
+    private fallthrough_stmt(*self, s: Stmt)
+        s.fall match
+            Some(at) ->
+                if self.switches.is_empty() then
+                    self.err(at, "fallthrough annotation is outside switch statement")
+                elif self.fall_ok.get(s.span.start).is_none() then
+                    self.err(s.span, "fallthrough annotation does not directly precede switch label")
+            None -> ()
+
+    // The `[[fallthrough]];` statements of `s`, a part of the body of a `switch`, that directly precede
+    // a `case` or `default` label of that `switch`, recorded in `fall_ok`. `then_label` says a label
+    // of it follows `s` with nothing between: what follows a compound statement's last statement is
+    // what follows the compound statement, an `if` leaves its branches to what follows it, and a loop
+    // body is followed by the loop. Empty statements and empty blocks between are no statement, and a
+    // nested `switch` is scanned when it is reached.
+    private fallthrough_scan(*self, s: Stmt, then_label: bool)
+        s.kind match
+            Compound(items) ->
+                for i in 0..<items.len()
+                    items[i] match
+                        BStmt(x) -> self.fallthrough_scan(x, label_ahead(items, i + 1).unwrap_or(then_label))
+                        BDecl(_) -> ()
+            ExprStmt(None) -> if s.fall.is_some() && then_label then self.fall_ok.put(s.span.start, true)
+            If(_, yes, no) ->
+                self.fallthrough_scan(yes, then_label)
+
+                no match
+                    Some(n) -> self.fallthrough_scan(n, then_label)
+                    None -> ()
+            Labeled(_, body) -> self.fallthrough_scan(body, then_label)
+            Case(_, body) -> self.fallthrough_scan(body, then_label)
+            Default(body) -> self.fallthrough_scan(body, then_label)
+            While(_, body) -> self.fallthrough_scan(body, false)
+            DoWhile(body, _) -> self.fallthrough_scan(body, false)
+            For(_, _, _, body) -> self.fallthrough_scan(body, false)
+            _ -> ()
+
+    // The expression `e`, checked, has its value discarded (§6.7.13.5): a statement's, a `for`'s first
+    // or third clause, or the left operand of a comma (which `chained` reports as it checks the comma).
+    // A call in it of a `nodiscard` function or of one returning a `nodiscard` type draws clang's
+    // warning, which a cast to `void` silences. The value of a comma is its right operand's.
+    discarded(*self, e: Expr)
+        val warning = e.kind match
+            Binary(",", _, r) -> self.discard_warning(r)
+            _ -> self.discard_warning(e)
+
+        warning match
+            Some((at, text)) -> self.warn(at, text)
+            None -> ()
+
+    // What discarding the value of `e` draws, and where. A cast to another type than `void` is warned
+    // of at the cast, and a conditional only when both its arms are, at the second.
+    private discard_warning(self, e0: Expr) -> Option[(Span, string)]
+        val e = self.selected(e0)
+
+        e.kind match
+            Call(callee, _) ->
+                val named = self.callee_sym(callee)
+
+                named match
+                    Some(k) ->
+                        self.syms[k].nodiscard match
+                            Some(why) -> return Some((e.span, discard_text("function declared with 'nodiscard' attribute", why)))
+                            None -> ()
+                    None -> ()
+
+                val ty = self.checked_type(e) match
+                    Some(t) -> t
+                    None -> return None
+
+                // A function that says nothing takes the rule of the type it returns (§6.7.13.5).
+                val rule: Option[(string, string)] = ty.kind match
+                    TRecord(id) ->
+                        val rec = self.tables.records[id]
+
+                        rec.nodiscard match
+                            Some(why) -> Some((rec.tag, why))
+                            None -> None
+                    TEnum(id) ->
+                        val en = self.tables.enums[id]
+
+                        en.nodiscard match
+                            Some(why) -> Some((en.tag, why))
+                            None -> None
+                    _ -> None
+
+                rule match
+                    Some((tag, why)) -> Some((e.span, discard_text(s"type '${tag}' declared with 'nodiscard' attribute", why)))
+                    None -> None
+            Cast(_, x) ->
+                val ty = self.checked_type(e) match
+                    Some(t) -> t
+                    None -> return None
+
+                if is_void(ty) then return None
+
+                self.discard_warning(x) match
+                    Some((_, text)) -> Some((e.span, text))
+                    None -> None
+            Cond(_, yes, no) ->
+                if self.discard_warning(yes).is_some() then self.discard_warning(no) else None
+            Binary(",", _, r) -> self.discard_warning(r)
+            _ -> None
+    end discard_warning
+
+    // The symbol the callee `e` of a call names: `f` itself, or through `*` and `&`, as in `(*f)()`.
+    private callee_sym(self, e: Expr) -> Option[usize]
+        val x = self.selected(e)
+
+        x.kind match
+            Unary("*", y) -> self.callee_sym(y)
+            Unary("&", y) -> self.callee_sym(y)
+            Name(_) -> self.nodes.get(x.kind) match
+                Some(i) -> self.typed[i].sym
+                None -> None
+            _ -> None
+
+    // The type the checked expression `e` was given.
+    private checked_type(self, e: Expr) -> Option[CType] = self.nodes.get(e.kind) match
+        Some(i) -> Some(self.typed[i].ty)
+        None -> None
 end Checker
+
+// Whether a `case` or `default` label is the first thing among `items[from..]` that is a statement, a
+// declaration or a block with anything in it: `None` when nothing is, and what follows is what follows
+// the block holding them.
+private label_ahead(items: Buf[BlockItem], from: usize) -> Option[bool]
+    var k = from
+
+    while k < items.len()
+        items[k] match
+            BDecl(_) -> return Some(false)
+            BStmt(x) ->
+                x.kind match
+                    ExprStmt(None) -> if x.fall.is_some() then return Some(false)
+                    Compound(inner) -> label_ahead(inner, 0) match
+                        Some(b) -> return Some(b)
+                        None -> ()
+                    Case(_, _) -> return Some(true)
+                    Default(_) -> return Some(true)
+                    _ -> return Some(false)
+
+        k += 1
+
+    None
+end label_ahead
+
+// Clang's text for a discarded result: `what` followed by `: why` for a message.
+private discard_text(what: string, why: string) -> string =
+    if why == "" then s"ignoring return value of ${what}" else s"ignoring return value of ${what}: ${why}"
 
 // Whether `s` holds a `break` (or, when `cont`, a `continue`) that leaves the loop or `switch` `s` is
 // the body of: not one of a loop inside it, nor a `break` of a `switch` inside it.

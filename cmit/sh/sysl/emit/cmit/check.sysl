@@ -67,6 +67,11 @@ struct Sym
     // asks for less than its type's — `_Alignas(0)` — as its type's; 0 when none specified one. The
     // object is aligned to this or to its type's, whichever is stricter.
     align: u64 = 0
+    // `[[deprecated]]` and `[[nodiscard]]` on some declaration of it (§6.7.13.3, §6.7.13.5), each with
+    // its message, empty for none; absent when no declaration has it. The latest one written gives the
+    // message.
+    deprecated: Option[string] = None
+    nodiscard: Option[string] = None
 
     // The name its symbol has in an object, the target's prefix aside: an assembler label's (D770), or
     // `""` where no declaration gave one and the symbol is `name`.
@@ -239,6 +244,12 @@ struct Checker
     cx_failed: bool = false
     cx_opaque: bool = false
     cx_leaves: Map[u64, CLeaf] = map()
+    // How many deprecated entities the declaration or body being checked is inside: a use of a
+    // deprecated entity in one is not warned of (§6.7.13.3, as clang has it).
+    dep_depth: usize = 0
+    // The `[[fallthrough]];` statements, by where they start, that directly precede a label of the
+    // `switch` they are in (`fallthrough_scan`); one that is not here is refused where it is reached.
+    fall_ok: Map[usize, bool] = map()
 end Checker
 
 new_checker(target: Target) -> Checker =
@@ -370,18 +381,31 @@ impl Checker
         val base = s.base match
             Builtin(words) -> self.builtin(words, s.span)
             TypedefName(name) -> self.names.lookup(name) match
-                Some(i) -> if self.syms[i].kind == SymKind.Typedef then self.syms[i].ty else t_error()
+                Some(i) ->
+                    if self.syms[i].kind == SymKind.Typedef then
+                        self.use_deprecated(s.name_span, name, self.syms[i].deprecated)
+                        self.syms[i].ty
+                    else
+                        t_error()
                 None -> t_error()
             Record(is_union, tag, members) ->
                 val h = self.attributes(s.record_attrs)
+                // The members of a deprecated record use deprecated entities unwarned.
+                val dep: usize = if h.std.deprecated_at.is_some() then 1 else 0
+
+                self.dep_depth += dep
+
                 val t = self.record_type(is_union, tag, members, s.span, alone, RecordRules(s.pack, h.packed, h.aligned))
+
+                self.dep_depth -= dep
+                self.tag_attributes(t, h, s.name_span, alone)
 
                 // A union's definition takes `transparent_union` (D814).
                 if is_union && members.is_some() && h.transparent_at.is_some() then
                     self.make_transparent(t, h.transparent_at.unwrap())
-                    self.ignored(h.without_transparent(), true, true, false, false)
+                    self.ignored(h.without_transparent(), true, true, false, false, nodiscard_ok = true)
                 else
-                    self.ignored(h, true, true, false, false)
+                    self.ignored(h, true, true, false, false, nodiscard_ok = true)
 
                 t
             EnumType(tag, items, under) ->
@@ -392,11 +416,19 @@ impl Checker
                     Some(at) -> self.err(at, "the 'packed' attribute is not supported on an enumeration: its size would be its values'")
                     None -> ()
 
-                self.ignored(h, false, true, true, true)
+                self.ignored(h, false, true, true, true, nodiscard_ok = true)
 
-                under match
+                val dep: usize = if h.std.deprecated_at.is_some() then 1 else 0
+
+                self.dep_depth += dep
+
+                val et = under match
                     Some(tn) -> self.fixed_enum_type(tag, items, *tn, s.span, alone)
                     None -> self.enum_type(tag, items, s.span, alone)
+
+                self.dep_depth -= dep
+                self.tag_attributes(et, h, s.name_span, alone)
+                et
             AtomicOf(tn, at) ->
                 val t = self.type_name(*tn)
 
@@ -765,7 +797,7 @@ impl Checker
                     if need > size then size = need
 
                     // A zero-width bit-field is no member, in a union as in a struct.
-                    if width != Some(u64(0)) then members.push(Member(dd.name, dd.ty, 0, width, 0, dd.span))
+                    if width != Some(u64(0)) then members.push(Member(dd.name, dd.ty, 0, width, 0, dd.span, own.std.deprecation()))
 
                     continue
 
@@ -787,11 +819,11 @@ impl Checker
                         else
                             if !packed && bits / unit != (bits + w - 1) / unit then bits = align_up(bits, unit)
 
-                            members.push(Member(dd.name, dd.ty, bits / 8, width, bits, dd.span))
+                            members.push(Member(dd.name, dd.ty, bits / 8, width, bits, dd.span, own.std.deprecation()))
                             bits += w
                     None ->
                         bits = align_up(bits, ma * 8)
-                        members.push(Member(dd.name, dd.ty, bits / 8, None, bits, dd.span))
+                        members.push(Member(dd.name, dd.ty, bits / 8, None, bits, dd.span, own.std.deprecation()))
                         bits += sz * 8
 
                         if flexible then rec.flexible = true
@@ -942,6 +974,7 @@ impl Checker
 
                     val s: &Sym = Sym(es[i].name, SymKind.EnumConst, ty, next, es[i].span, Linkage.NoLinkage, true, false, false)
 
+                    s.deprecated = self.enumerator_deprecation(es[i].attrs)
                     self.declare_ordinary(s)
                     next += 1
 
@@ -1059,6 +1092,7 @@ impl Checker
 
             val s: &Sym = Sym(es[i].name, SymKind.EnumConst, ctype(TEnum(id)), i64.wrap(next), es[i].span, Linkage.NoLinkage, true, false, false)
 
+            s.deprecated = self.enumerator_deprecation(es[i].attrs)
             self.declare_ordinary(s)
             next += 1
     end fixed_enumerators
@@ -1231,7 +1265,17 @@ impl Checker
         // ordinary object (§6.7.1, §6.7.10).
         val inferred = d.specs.base is AutoType
         val storage = if inferred && file_scope && d.specs.storage == "auto" then "" else d.specs.storage
+        // A use of a deprecated entity inside a deprecated one is not warned of: the specifiers belong to
+        // the declaration's first declarator, so its `deprecated` holds for them (§6.7.13.3).
+        val dep_spec = writes_deprecated(d.specs.attrs)
+        val dep_first: usize = if dep_spec || (!d.items.is_empty() && writes_deprecated(decl_attrs(d.items[0].decl))) then 1 else 0
+
+        self.dep_depth += dep_first
+
         val base = self.specs_type(d.specs, d.items.is_empty())
+
+        self.dep_depth -= dep_first
+
         var deduced: Option[(CType, string)] = None
 
         if file_scope && (storage == "auto" || storage == "register") then
@@ -1274,6 +1318,10 @@ impl Checker
             val item = d.items[i]
             var item_base = base
             var pre: Option[EInfo] = None
+            // What this declarator's types and initializer are inside: a declaration that is deprecated.
+            val item_dep: usize = if dep_spec || writes_deprecated(decl_attrs(item.decl)) then 1 else 0
+
+            self.dep_depth += item_dep
 
             if inferred then
                 self.infer_auto(d, item) match
@@ -1284,12 +1332,15 @@ impl Checker
                             Some(first) ->
                                 if !self.tables.same_type(first.0, t) then
                                     self.err(d.specs.span, s"'auto' deduced as '${self.show(first.0)}' in declaration of '${first.1}' and deduced as '${self.show(t)}' in declaration of '${decl_name(item.decl)}'")
+                                    self.dep_depth -= item_dep
                                     continue
                             None -> deduced = Some((t, decl_name(item.decl)))
 
                         item_base = add_quals(t, base.q)
                         pre = Some(v)
-                    None -> continue
+                    None ->
+                        self.dep_depth -= item_dep
+                        continue
 
             val (read, lo, hi) = self.declarator_dims(item.decl, item_base, false)
             var dd = read
@@ -1350,14 +1401,21 @@ impl Checker
 
                 if defines_union && asks.transparent_at.is_some() then
                     self.make_transparent(dd.ty, asks.transparent_at.unwrap())
-                    self.ignored(asks.without_transparent(), true, false, false, false)
+                    self.ignored(asks.without_transparent(), true, false, false, false, nodiscard_ok = true)
                 else
-                    self.ignored(asks, true, false, false, false)
+                    self.ignored(asks, true, false, false, false, nodiscard_ok = true)
+
+                // `nodiscard` on a typedef does nothing, as clang says.
+                asks.std.nodiscard_at match
+                    Some(at) -> self.warn(at, "'[[nodiscard]]' attribute ignored when applied to a typedef; consider using '__attribute__((warn_unused_result))' or '[[clang::warn_unused_result]]' instead")
+                    None -> ()
 
                 self.no_label(item.decl, "a typedef")
 
                 val s: &Sym = Sym(dd.name, SymKind.Typedef, dd.ty, 0, dd.span, Linkage.NoLinkage, true, false, false)
                 val idx = self.declare_ordinary(s)
+
+                if idx < self.syms.len() then self.syms[idx].deprecated = merged(self.syms[idx].deprecated, asks.std.deprecation())
 
                 dd.node match
                     Some(n) -> self.declared.put(n, idx)
@@ -1365,7 +1423,7 @@ impl Checker
 
                 declared = Some(idx)
             elif is_func(dd.ty) then
-                self.ignored(asks, false, false, true, true, true, true)
+                self.ignored(asks, false, false, true, true, true, true, nodiscard_ok = true)
                 self.no_function_section(asks)
 
                 if d.specs.is_constexpr then
@@ -1377,6 +1435,8 @@ impl Checker
 
                 val idx = self.func_decl(dd, specs, file_scope, false, asks)
 
+                if idx < self.syms.len() then self.apply_std(idx, asks)
+
                 self.set_label(idx, item.decl)
 
                 item.init match
@@ -1386,7 +1446,7 @@ impl Checker
                 // A `section` names where an object of static storage duration lives (D834).
                 val lasting = file_scope || storage == "static" || storage == "extern"
 
-                self.ignored(asks, true, false, false, false, lasting, true)
+                self.ignored(asks, true, false, false, false, lasting, true, nodiscard_ok = is_func_ptr(dd.ty))
 
                 // A file-scope `constexpr` object has internal linkage (D1843).
                 val kept = self.internal_storage(asks, dd.name, storage, file_scope, false)
@@ -1396,6 +1456,7 @@ impl Checker
                 if lasting && idx < self.syms.len() then self.set_section(self.syms[idx], asks)
 
                 if idx < self.syms.len() then
+                    self.apply_std(idx, asks)
                     self.align_redeclared(self.syms[idx], req, self.specified_alignment(req, dd.ty))
                     self.align_on_definition(self.syms[idx], dd.span, aligned, item.init.is_some() || storage != "extern")
 
@@ -1421,6 +1482,8 @@ impl Checker
                         self.vm_scope.push(self.vm_count)
                         self.vm_count += 1
                 None -> ()
+
+            self.dep_depth -= item_dep
     end declaration
 
     // The type C23's `auto` takes from the initializer of `item` (§6.7.10): the initializer's own after
@@ -2039,6 +2102,15 @@ impl Checker
     // -- function definitions ---------------------------------------------------------------------
 
     func_def(*self, f: FuncDef)
+        // A deprecated function's parameter types and body use deprecated entities unwarned (§6.7.13.3).
+        val dep: usize = if writes_deprecated(f.specs.attrs) || writes_deprecated(decl_attrs(f.decl)) then 1 else 0
+
+        self.dep_depth += dep
+        self.func_def_inside(f)
+        self.dep_depth -= dep
+    end func_def
+
+    private func_def_inside(*self, f: FuncDef)
         val base = self.specs_type(f.specs, false)
 
         // A function has no initializer to infer its return type from.
@@ -2062,7 +2134,7 @@ impl Checker
 
         val asks = self.attributes(f.specs.attrs).with(self.attributes(decl_attrs(f.decl)))
 
-        self.ignored(asks, false, false, true, true, true, true)
+        self.ignored(asks, false, false, true, true, true, true, nodiscard_ok = true)
         self.no_function_section(asks)
 
         var specs = f.specs
@@ -2071,6 +2143,12 @@ impl Checker
 
         val defined = self.func_decl(dd, specs, true, true, asks)
 
+        if defined < self.syms.len() then self.apply_std(defined, asks)
+
+        // A function an earlier declaration deprecated is deprecated here too: its body is inside it.
+        val inherited: usize = if self.dep_depth == 0 && defined < self.syms.len() && self.syms[defined].deprecated.is_some() then 1 else 0
+
+        self.dep_depth += inherited
         self.set_label(defined, f.decl)
         self.func = Some(defined)
         self.names.open()
@@ -2153,9 +2231,10 @@ impl Checker
 
         self.va_last = None
         self.func = None
+        self.dep_depth -= inherited
         self.tags.close()
         self.names.close()
-    end func_def
+    end func_def_inside
 end Checker
 
 // The parameters of an old-style definition's type `t`, `defined` saying it is a definition's: they

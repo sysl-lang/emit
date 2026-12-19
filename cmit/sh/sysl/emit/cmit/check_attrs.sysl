@@ -67,6 +67,14 @@ struct StdAsks
     // GNU's warning.
     noreturn_std: bool = false
 
+    // What the entity is deprecated with, when `deprecated` was written: its message, empty for none.
+    deprecation(self) -> Option[string] =
+        if self.deprecated_at.is_some() then Some(self.deprecated_message.unwrap_or("")) else None
+
+    // What discarding its result draws, when `nodiscard` was written: its message, empty for none.
+    discard_rule(self) -> Option[string] =
+        if self.nodiscard_at.is_some() then Some(self.nodiscard_message.unwrap_or("")) else None
+
     // Both lists' together, the later one's message and place where both have one.
     with(self, o: StdAsks) -> StdAsks = StdAsks(latest(self.deprecated_at, o.deprecated_at),
         if o.deprecated_at.is_some() then o.deprecated_message else self.deprecated_message, latest(self.nodiscard_at, o.nodiscard_at),
@@ -128,6 +136,30 @@ end narrow_string
 // `b` where it is a place, else `a`.
 private latest(a: Option[Span], b: Option[Span]) -> Option[Span] = if b.is_some() then b else a
 
+// Clang's warning for a `nodiscard` written on something it does not apply to, a variable that is no
+// function pointer, a member, an enumerator, a parameter or a label.
+val NODISCARD_MISPLACED = "'nodiscard' attribute only applies to Objective-C methods, enums, structs, unions, classes, functions, function pointers, and typedefs"
+
+// Whether `attrs` hold a `deprecated` that applies to the entity they are written on (§6.7.13.3):
+// the standard attribute, `gnu::` or `clang::`'s, or GNU's. One after a declarator's parameters
+// appertains to the function's type, which is refused, and applies to nothing.
+writes_deprecated(attrs: Buf[Attr]) -> bool
+    for a in attrs
+        if attr_name(a.name) == "deprecated" && a.slot == AttrSlot.Entity &&
+                (a.prefix == "" || attr_name(a.prefix) == "gnu" || attr_name(a.prefix) == "clang") then
+            return true
+
+    false
+end writes_deprecated
+
+// What an entity has of `deprecated` or `nodiscard` once a declaration of it asked for `asked`: the
+// latest message written, and what an earlier declaration said where this one says nothing.
+merged(was: Option[string], asked: Option[string]) -> Option[string] = if asked.is_some() then asked else was
+
+// The text of a deprecation, `'f' is deprecated` with `: why` for a message.
+deprecated_text(name: string, why: string) -> string =
+    if why == "" then s"'${name}' is deprecated" else s"'${name}' is deprecated: ${why}"
+
 impl Checker
     // Each attribute of `attrs` checked, and what the honoured ones ask.
     attributes(*self, attrs: Buf[Attr]) -> AttrAsks
@@ -167,6 +199,31 @@ impl Checker
                                             h.section = s
                                             h.section_at = Some(a.span)
                                         Err(why) -> self.err(a.span, why)
+                    elif name == "deprecated" then
+                        // GNU's form takes a message and a replacement, each a string literal; the
+                        // replacement is not shown.
+                        var ok = true
+
+                        if a.args.len() > 2 then
+                            self.err(a.span, "'deprecated' attribute takes no more than 2 arguments")
+                            ok = false
+                        else
+                            for k in 0..<a.args.len()
+                                if ok && narrow_string(a.args[k]).is_none() then
+                                    self.err(if a.args[k].is_empty() then a.span else a.args[k][0].span,
+                                        "expected string literal as argument of 'deprecated' attribute")
+                                    ok = false
+
+                        if ok then
+                            h.std.deprecated_at = Some(a.span)
+                            h.std.deprecated_message = if a.args.is_empty() then None else narrow_string(a.args[0])
+                    elif name == "fallthrough" then
+                        if a.slot == AttrSlot.Entity then
+                            self.err(a.span, "'fallthrough' attribute cannot be applied to a declaration")
+                        elif !a.args.is_empty() then
+                            self.err(a.span, s"'${shown}' attribute takes no arguments")
+                        else
+                            h.std.fallthrough_at = Some(a.span)
                     elif !a.args.is_empty() then
                         self.err(a.span, s"'${name}' attribute takes no arguments")
                     elif name == "packed" then
@@ -256,6 +313,11 @@ impl Checker
             self.err(a.span, s"'${name}' attribute cannot be applied to types")
             return true
 
+        // `fallthrough` appertains to a statement, and a label or a declaration is none (§6.7.13.6).
+        if a.slot == AttrSlot.Entity && name == "fallthrough" then
+            self.err(a.span, "'fallthrough' attribute cannot be applied to a declaration")
+            return true
+
         if name == "deprecated" then
             h.std.deprecated_at = Some(a.span)
             h.std.deprecated_message = message
@@ -289,12 +351,81 @@ impl Checker
 
         self.ignored(h, false, false, false, false)
 
+    // The attributes `attrs` written on an enumerator, checked: what it is deprecated with, when it is.
+    enumerator_deprecation(*self, attrs: Buf[Attr]) -> Option[string]
+        val h = self.attributes(attrs)
+
+        self.ignored(h, false, false, false, false)
+        h.std.deprecation()
+
+    // A use of `name` written at `at`, where `why` says it is deprecated (§6.7.13.3): clang's warning,
+    // unless the use is inside a deprecated entity or in a header, where clang is silent.
+    use_deprecated(*self, at: Span, name: string, why: Option[string])
+        why match
+            Some(w) -> if self.dep_depth == 0 && !self.in_header(at) then self.warn(at, deprecated_text(name, w))
+            None -> ()
+
+    // The struct, union or enum type `t` its specifiers named, with `asks` the attributes written on it
+    // (§6.7.13.3, §6.7.13.5): put on the tag, and a declaration with declarators (not `alone`) is a
+    // use of it, at `at`, the tag's name. A definition's own declarators count, as clang has it.
+    tag_attributes(*self, t: CType, asks: AttrAsks, at: Span, alone: bool)
+        t.kind match
+            TRecord(id) ->
+                val rec = self.tables.records[id]
+
+                rec.deprecated = merged(rec.deprecated, asks.std.deprecation())
+                rec.nodiscard = merged(rec.nodiscard, asks.std.discard_rule())
+
+                if !alone then self.use_deprecated(at, rec.tag, rec.deprecated)
+            TEnum(id) ->
+                val en = self.tables.enums[id]
+
+                en.deprecated = merged(en.deprecated, asks.std.deprecation())
+                en.nodiscard = merged(en.nodiscard, asks.std.discard_rule())
+
+                if !alone then self.use_deprecated(at, en.tag, en.deprecated)
+            _ -> ()
+
+    // The standard attributes `asks` carries (§6.7.13.3, §6.7.13.5), put on the function or object
+    // the symbol `idx` is. A `nodiscard` on a function, or on a pointer to one, needs a result to
+    // discard: one with none draws clang's warning and is dropped; one on a function pointer is
+    // clang's own warning, and holds all the same, as clang has it.
+    apply_std(*self, idx: usize, asks: AttrAsks)
+        val s = self.syms[idx]
+
+        s.deprecated = merged(s.deprecated, asks.std.deprecation())
+
+        asks.std.nodiscard_at match
+            None -> ()
+            Some(at) ->
+                val fty: Option[CType] = s.ty.kind match
+                    TFunc(_, _, _, _) -> Some(s.ty)
+                    TPtr(to) -> if is_func(to) then Some(to) else None
+                    _ -> None
+
+                fty match
+                    Some(ft) ->
+                        if is_void(returns(ft)) then
+                            self.warn(at, "attribute 'nodiscard' cannot be applied to functions without return value")
+                        else
+                            if s.kind == SymKind.Object then self.warn(at, "'nodiscard' attribute only applies to functions, classes, or enumerations")
+
+                            s.nodiscard = merged(s.nodiscard, asks.std.discard_rule())
+                    None -> ()
+
     // Clang's warning for each honoured attribute `h` holds that does not apply where it was written:
     // `aligned` unless `aligned_ok`, and so on.
     // A `section` where it cannot apply is an error, as clang has it, and `internal_linkage` clang's
     // warning; a declaration that takes them says so with `section_ok` and `internal_ok`.
     ignored(*self, h: AttrAsks, aligned_ok: bool, packed_ok: bool, noreturn_ok: bool, gnu_inline_ok: bool, section_ok: bool = false,
-            internal_ok: bool = false)
+            internal_ok: bool = false, nodiscard_ok: bool = false)
+        // `nodiscard` appertains to a function, a function pointer, an enum, a struct or a union
+        // (§6.7.13.5); elsewhere it is clang's warning and does nothing.
+        if !nodiscard_ok then
+            h.std.nodiscard_at match
+                Some(at) -> self.warn(at, NODISCARD_MISPLACED)
+                None -> ()
+
         if !section_ok then
             h.section_at match
                 Some(at) -> self.err(at, "'section' attribute only applies to functions, global variables, Objective-C methods, and Objective-C properties")

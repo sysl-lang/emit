@@ -14469,3 +14469,115 @@ error clang points at the `(` and cmit at the name. (4) `__has_c_attribute` answ
 gives older dates or 0 (D1637). (5) A malformed list is cmit's own wording ("expected an attribute name, found 'x'",
 "expected ']]' to close the attribute specifier"); clang says "expected ']'"/"expected identifier".
 **Why:** recorded so the corpus and tests state which differences are deliberate.
+
+## D1870. `deprecated` warns at every use, in `[[ ]]` and GNU spellings alike
+*2026-12-19 · `c23.md` § 3.6, row 30 · applies D1636, supersedes D767 for `deprecated`*
+
+**Question:** what does a use of a deprecated entity draw, and where is it silent?
+**Decision:** `[[deprecated]]` and `[[deprecated("why")]]`, `gnu::deprecated`, and GNU's `__attribute__((deprecated))`
+(with up to two string arguments, the second being a replacement clang does not show) are one thing, kept on the
+entity: a function, object, typedef, struct, union or enum tag, enumerator or member. Every use draws clang's warning
+at the use, `'f' is deprecated` with `: why` when the message is not empty (`deprecated("")` has none). A use is a name
+in an expression (calls, `&f`, `sizeof`, `_Generic`, `typeof` included), a typedef name or a tag in a declaration with
+declarators (a definition's own declarators too: `struct [[deprecated]] A {…} av;` warns of `A`), a member read by `.`
+or `->`, and a member initialized by designator or by position. A redeclaration may add `deprecated`; later ones keep
+it; the latest one written gives the message, and one written with none removes an earlier message, as clang does. A
+declaration that is deprecated, its first declarator's `deprecated` included for the specifiers they share, is
+silent for the uses in its types, its initializer and its body, and so is the body of a function an earlier
+declaration deprecated, and the members of a deprecated tag. Nothing is said for a use in a header, where clang is
+silent (the SDK's `sprintf` and friends warn in the unit's own file only). A tag declared alone (`struct S;`), a
+definition without declarators and a redeclaration are no use; `__builtin_offsetof` is none either, as in clang.
+`attr_use` moves `deprecated` from Ignored to Honoured, which `__has_attribute` answers 1 to as before. D767's row
+for `deprecated` is superseded; its other rows stand (`warn_unused_result`, `unused`, `availability`).
+**Alternatives:** *Warn in headers* — clang does not, and an SDK inline function using a deprecated one would draw
+a warning no program can fix. *A typedef declared with a deprecated tag definition is itself deprecated* (clang does
+that for `typedef struct [[deprecated]] B {…} Bt;`) — it is an accident of clang's attribute handling, not what §6.7.13.3
+says, and it would warn of every use of the typedef. *Warn at the declaration of a deprecated entity's redeclaration* —
+clang does not.
+**Why:** §6.7.13.3 asks for "a diagnostic message encouraging the programmer to avoid using it"; clang's rules are
+the ones programs already meet, so matching them is the right choice, and the one place cmit differs is the accident.
+
+## D1871. `nodiscard` warns of a discarded result; the placement warnings are clang's
+*2026-12-19 · `c23.md` § 3.6, row 30 · applies D1636*
+
+**Question:** when is a result discarded, and what silences or extends the warning?
+**Decision:** `nodiscard` and `nodiscard("why")` are kept on a function, on a function pointer object, and on a
+struct, union or enum tag. A call whose value is discarded draws `ignoring return value of function declared with
+'nodiscard' attribute` (`: why` appended): at an expression statement, the first and third clause of a `for`, and the
+left operand of a comma anywhere (the right operand of a comma statement is the statement's value). Parentheses
+are transparent; a cast to a type other than `void` warns at the cast; a cast to `void` silences it; a conditional
+warns only when both arms would, at the second. A function that says nothing takes its return type's rule: a
+`nodiscard` tag draws `ignoring return value of type 'R' declared with 'nodiscard' attribute`, naming the tag
+without `struct`, also through a typedef; the function's own attribute wins. A call through `*f`, `&f`, a generic
+selection's choice or a function pointer that was declared with the attribute warns; a plain pointer assigned from a
+`nodiscard` function does not (the attribute is on the entity, not the type). Where it does not apply, clang's
+warnings: a variable, member, enumerator, parameter or label draws `'nodiscard' attribute only applies to Objective-C
+methods, enums, structs, unions, classes, functions, function pointers, and typedefs`; a function pointer object
+`only applies to functions, classes, or enumerations` and keeps it; a typedef `'[[nodiscard]]' attribute ignored when
+applied to a typedef; consider using '__attribute__((warn_unused_result))' or '[[clang::warn_unused_result]]'
+instead`; a function or pointer returning void `attribute 'nodiscard' cannot be applied to functions without return
+value`, and drops it. GNU's `warn_unused_result` stays Ignored (D767): it has a text of its own and is no part of
+this piece.
+**Alternatives:** *Warn at the call's `)`* — clang warns at the callee's start, so do the tests. *Make `warn_unused_result`
+honoured too* — the SDK marks `reallocf` and a dozen calls with it, so programs that ignore them would start
+drawing warnings; that is a change of its own with its own corpus.
+**Why:** §6.7.13.5 recommends the diagnostic; clang's contexts and wording are the ones to match.
+
+## D1872. `fallthrough` is placed by the structure of the `switch`
+*2026-12-19 · `c23.md` § 3.6, row 30 · applies D1636*
+
+**Question:** what does "directly precedes a label of the same `switch`" mean in a syntax tree?
+**Decision:** the parser keeps `[[fallthrough]];` (and GNU's `__attribute__((fallthrough));`, and `gnu::`/`clang::`) as an
+empty statement carrying the attribute's place (`Stmt.fall`). Entering a `switch` the checker scans its body with
+"a label follows" as a fact passed down: a statement followed, past empty statements and empty blocks, by a `case` or
+`default`; a compound statement's last statement takes what follows the compound; both branches of an `if` take what
+follows it; a `case`/`default`/named label takes what follows its statement; a loop's body is followed by the loop, so
+nothing; a nested `switch` is scanned when it is reached, and its end is followed by nothing. A fallthrough statement
+the scan did not mark draws `fallthrough annotation does not directly precede switch label` where it stands; outside
+every `switch` it is `fallthrough annotation is outside switch statement`, at the attribute's name. The attribute before
+a statement that is not empty is `'fallthrough' attribute only applies to empty statements`, before a `case` or
+`default` `'fallthrough' attribute is only allowed on empty statements`, and on a label, or on a declaration, `cannot be
+applied to a declaration`; GNU's with arguments is `takes no arguments`. GNU's `fallthrough` moves to Honoured. cmit
+makes no implicit-fall-through warnings (`c23.md` § 3.6).
+**Alternatives:** *A control-flow graph pass like clang's* — it would answer for unreachable code and `goto`, but cmit's
+checker builds none, and the structural rule agrees on every placement a program writes. *Check it in the parser* —
+the `switch` is known to the checker, not the parser.
+**Why:** the structural rule is exact for reachable code, and clang's own diagnostic names what it means: the
+statement just before a label.
+
+## D1873. `unsequenced` and `reproducible` take no part in cmit's types
+*2026-12-19 · `c23.md` § 3.6, row 30 · applies D1636*
+
+**Question:** how do the two attributes enter type compatibility (§6.7.13.8.1)?
+**Decision:** they are accepted wherever they were, recorded in `AttrAsks.std`, and **change no compatibility
+decision and no code**. Two declarations of a function that differ in them, a pointer to an attributed function type
+assigned to or from one without, a typedef of a function type with the attribute declared both ways, and a parameter
+of a pointer to an attributed function type redeclared without: all agree, silently. A definition is not checked
+against them, and they are not refused on what is no function (D1861). EMIT's IR for a function and its calls is the
+same with and without them (tested). Apple clang 21 knows neither attribute ("unknown attribute 'unsequenced'
+ignored"), so there is no clang behaviour to match. GCC 16, the one compiler here that implements them, accepts every
+one of those combinations with no diagnostic even under `-Wall -Wextra -pedantic`, and that is what is matched. cmit's
+types (`TFunc`) carry no attribute, which is the other half of the reason: adding a field would make each type
+comparison pay for a property nothing consults, and D1636 forbids acting on it.
+**Alternatives:** *Make them part of the function type, so a mismatch is `conflicting types`* — it refuses programs the
+one implementation of them accepts, and a header written for GCC 15 or later would stop compiling. *Warn where a pointer
+to a plain function is assigned to a pointer to an attributed type* — the promise that the function is effect-free is
+the programmer's, and a warning would be a guess about it.
+**Why:** the attributes are promises, not facts the checker can establish, so the checker gives them no weight.
+
+## D1874. Where cmit's attribute effects differ from clang's
+*2026-12-19 · `c23.md` § 3.6*
+
+**Decision:** (1) `struct [[deprecated]] S7 *p;` (an attribute where a tag is only used) is an error in clang
+("an attribute list cannot appear here"); cmit reads it (D1860) and warns of the use. (2) `typedef struct [[deprecated]]
+B {…} Bt;` does not make `Bt` deprecated (D1870). (3) A `nodiscard` on a function pointer member is the member
+warning and does nothing; clang keeps it for calls through the member. A call through a member function pointer is
+never discarded-warned. (4) A statement expression's last statement is its value, so `({ f(); });` does not warn where
+clang does; and `(*nfp)();` warns at the `*`, clang at the `(`, since cmit drops the parentheses. (5) A
+fallthrough statement after `break`, `goto` or `return` in the same block, with something other than a label after it,
+draws the error; clang's control-flow pass sees the code as unreachable and is silent. (6) `[[clang::fallthrough]]` is
+read like `gnu::fallthrough` (D1872); Apple clang's C mode calls it unknown. (7) Clang gives a deprecated
+enumerator in a `case` label its own flag (`-Wdeprecated-declarations-switch-case`); the text is the same and cmit has
+one warning for it. (8) The notes clang prints under a warning
+(`note: 'f' has been explicitly marked deprecated here`) are not made.
+**Why:** recorded so the tests and the corpus state which differences are deliberate.
