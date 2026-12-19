@@ -205,6 +205,16 @@ struct Checker
     anonymous: bool = false
     // The offsets of the unit's own file (`Sources.main_range`); everything else is a header.
     main_range: (usize, usize) = (0, 0)
+    // The type name of each `typeof ( type-name )` whose type is variably modified, with that type and
+    // the range of `TypeTables.dims` it made; and the expression of each `typeof ( expression )` of
+    // such a type, by the node's identity. The generator evaluates them where the declaration or the
+    // expression holding the `typeof` is reached.
+    typeof_types: Map[&TypeName, (CType, usize, usize)] = map()
+    typeof_exprs: Map[&ExprKind, bool] = map()
+    // The name of the variable whose `auto` type its initializer is being checked to give, and the
+    // number of symbols there were then: a use of the name that resolves to none declared since, or to
+    // no symbol, is the variable itself (§6.7.10p4).
+    auto_pending: Option[(string, usize)] = None
 end Checker
 
 new_checker(target: Target) -> Checker =
@@ -369,8 +379,26 @@ impl Checker
                 if self.atomic_refused(t, at, true) then t_error() else atomic_of(t)
             // The type named, or the expression's own, unconverted: an array stays an array and an
             // lvalue keeps its qualifiers, as GCC's `__typeof__` gives it (D769).
-            TypeofType(tn) -> self.type_name(*tn)
-            TypeofExpr(e) -> self.expr(e).ty
+            // A variably modified operand is evaluated where the declaration holding it is reached
+            // (§6.7.3.6p4): its sizes, or its expression, are recorded for the generator.
+            TypeofType(tn, unqual) ->
+                val lo = self.tables.dims.len()
+                val t = self.type_name(*tn)
+
+                if is_vm(t) then self.typeof_types.put(tn, (t, lo, self.tables.dims.len()))
+
+                if unqual then unqual_deep(t) else t
+            TypeofExpr(e, unqual) ->
+                val v = self.expr(e)
+
+                if v.bits.is_some() && v.lvalue then
+                    self.err(e.span, s"invalid application of '${if unqual then "typeof_unqual" else "typeof"}' to bit-field")
+                    return t_error()
+
+                if is_vm(v.ty) then self.typeof_exprs.put(e.kind, true)
+
+                if unqual then unqual_deep(v.ty) else v.ty
+            AutoType -> t_error()
             BitIntOf(unsigned, width, at) -> self.bitint_type(unsigned, width, at)
             NoType -> t_error()
 
@@ -1175,8 +1203,12 @@ impl Checker
                 return
             None -> ()
 
-        val storage = d.specs.storage
+        // C23's `auto` with an inferred type is no storage class at file scope, where it makes an
+        // ordinary object (§6.7.1, §6.7.10).
+        val inferred = d.specs.base is AutoType
+        val storage = if inferred && file_scope && d.specs.storage == "auto" then "" else d.specs.storage
         val base = self.specs_type(d.specs, d.items.is_empty())
+        var deduced: Option[(CType, string)] = None
 
         if file_scope && (storage == "auto" || storage == "register") then
             self.err(d.specs.span, s"'${storage}' is not allowed at file scope")
@@ -1212,7 +1244,26 @@ impl Checker
 
         for i in 0..<d.items.len()
             val item = d.items[i]
-            val (read, lo, hi) = self.declarator_dims(item.decl, base, false)
+            var item_base = base
+            var pre: Option[EInfo] = None
+
+            if inferred then
+                self.infer_auto(d, item) match
+                    Some(r) ->
+                        val (t, v) = r
+
+                        deduced match
+                            Some(first) ->
+                                if !self.tables.same_type(first.0, t) then
+                                    self.err(d.specs.span, s"'auto' deduced as '${self.show(first.0)}' in declaration of '${first.1}' and deduced as '${self.show(t)}' in declaration of '${decl_name(item.decl)}'")
+                                    continue
+                            None -> deduced = Some((t, decl_name(item.decl)))
+
+                        item_base = add_quals(t, base.q)
+                        pre = Some(v)
+                    None -> continue
+
+            val (read, lo, hi) = self.declarator_dims(item.decl, item_base, false)
             var dd = read
             val asks = spec_asks.with(self.attributes(decl_attrs(item.decl)))
 
@@ -1307,7 +1358,7 @@ impl Checker
                 self.ignored(asks, true, false, false, false, lasting, true)
 
                 val idx = self.object_decl(dd, self.internal_storage(asks, dd.name, storage, file_scope, false), file_scope, item.init,
-                    d.specs.storage_span, first_size(item.decl).unwrap_or(dd.span), thread)
+                    d.specs.storage_span, first_size(item.decl).unwrap_or(dd.span), thread, pre)
 
                 if lasting && idx < self.syms.len() then self.set_section(self.syms[idx], asks)
 
@@ -1338,6 +1389,78 @@ impl Checker
                         self.vm_count += 1
                 None -> ()
     end declaration
+
+    // The type C23's `auto` takes from the initializer of `item` (§6.7.10): the initializer's own after
+    // lvalue conversion, array-to-pointer and function-to-pointer conversion, qualifiers removed; for
+    // a declarator of pointers, `auto *p = &x`, what the pointers point to. Answers it with the
+    // initializer's checked value, or `None` after a refusal. Each refusal takes clang's text.
+    private infer_auto(*self, d: Declaration, item: InitDeclarator) -> Option[(CType, EInfo)]
+        var depth = 0
+        var inner = item.decl
+
+        loop
+            inner.kind match
+                DPointer(_, next) ->
+                    depth += 1
+                    inner = next
+                _ -> break
+
+        val name = decl_name(item.decl)
+
+        inner.kind match
+            DArray(_, _, _, _, _) ->
+                self.err(d.specs.span, "'auto' not allowed in array declaration")
+                return None
+            DFunc(_, _, _, _) ->
+                self.err(d.specs.span, "'auto' not allowed in function return type")
+                return None
+            _ -> ()
+
+        val init = item.init match
+            Some(i) -> i
+            None ->
+                self.err(item.decl.span, s"declaration of variable '${name}' with deduced type 'auto' requires an initializer")
+                return None
+
+        val e = init.kind match
+            IExpr(e) -> e
+            IList(_) ->
+                self.err(init.span, "cannot use 'auto' with array in C")
+                return None
+
+        self.auto_pending = Some((name, self.syms.len()))
+
+        val raw = self.expr(e)
+
+        self.auto_pending = None
+
+        if is_error(raw.ty) then return None
+
+        if raw.bits.is_some() && raw.lvalue then
+            self.err(e.span, "cannot pass bit-field as __auto_type initializer in C")
+            return None
+
+        val v = self.convert(raw)
+        var t = v.ty
+
+        for _ in 0..<depth
+            t.kind match
+                TPtr(to) -> t = to
+                _ ->
+                    var stars = ""
+
+                    for _ in 0..<depth
+                        stars += "*"
+
+                    self.err(inner.span, s"variable '${name}' with type 'auto ${stars}' has incompatible initializer of type '${self.show(v.ty)}'")
+                    return None
+
+        if is_void(t) && depth == 0 then
+            self.err(item.decl.span, "variable has incomplete type 'void'")
+            return None
+
+        Some((t, v))
+    end infer_auto
 
     // `_Static_assert` (C11 §6.7.10): its expression an integer constant expression, and the
     // declaration an error when it is 0, which quotes the message (p2) as clang words it; C23's
@@ -1616,7 +1739,7 @@ impl Checker
     // An object declared with the storage class `storage`, written at `storage_span`; a variable-length
     // array's first size is at `size_at`. Answers its symbol.
     private object_decl(*self, dd: Declared, storage: string, file_scope: bool, init: Option[Init], storage_span: Span,
-            size_at: Span, thread: bool) -> usize
+            size_at: Span, thread: bool, pre: Option[EInfo]) -> usize
         val linkage = self.linkage_of(dd.name, storage, file_scope, false)
         val is_static = file_scope || storage == "static" || storage == "extern"
         val s: &Sym = Sym(dd.name, SymKind.Object, dd.ty, 0, dd.span, linkage, init.is_some(), is_static, storage == "register",
@@ -1650,6 +1773,11 @@ impl Checker
                 // A variable-length array has no initializer (§6.7.8p3); clang's text and place.
                 if is_vla(s.ty) then
                     self.err(size_at, "variable-sized object may not be initialized")
+                elif pre.is_some() then
+                    // An `auto` object's initializer was checked to give it its type, once.
+                    i.kind match
+                        IExpr(e) -> self.scalar_init_of(s.ty, pre.unwrap(), e, is_static)
+                        IList(_) -> ()
                 else
                     val t = self.initializer(s.ty, i, is_static)
 
@@ -1865,6 +1993,9 @@ impl Checker
 
     func_def(*self, f: FuncDef)
         val base = self.specs_type(f.specs, false)
+
+        // A function has no initializer to infer its return type from.
+        if f.specs.base is AutoType then self.err(f.specs.span, "'auto' not allowed in function return type")
 
         if self.alignment_requested(f.specs).is_some() then
             self.err(f.specs.aligns[0].span, "'_Alignas' attribute only applies to variables and fields")

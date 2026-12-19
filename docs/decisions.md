@@ -14222,3 +14222,63 @@ one it can.
 **Alternatives:** *Accept and ignore `-x c`* — `-x c t.h` would then refuse `t.h` as not C, which is
 exactly what the flag says not to do.
 **Why:** cmit compiles one language, so `-x` either names it or is refused.
+
+## D1820. `typeof` and `typeof_unqual` keep their spelling in the token; `__typeof_unqual__` is the GNU form
+*2026-12-18 · `c23.md` § 3.4 · extends D769, D1633*
+
+**Question:** how do the C23 keywords enter the token stream beside `__typeof__`?
+**Decision:** under C23 `typeof` and `typeof_unqual` are keywords whose token text is the spelling
+written, so a refusal says "expected '(' after 'typeof'" as clang does; before C23 they are
+identifiers. `__typeof_unqual__` and `__typeof_unqual` read as `typeof_unqual` in every edition, as
+`__typeof__` does. The node is D769's with `unqual: bool`; `typeof_unqual` drops every qualifier,
+`_Atomic` and an array's element qualifiers included (`unqual_deep`).
+**Alternatives:** *Normalise `typeof` to `__typeof__`* — the messages would name a keyword the program
+did not write.
+**Why:** it costs two names in the keyword list and keeps the diagnostics in the program's words.
+
+## D1821. A bit-field under `typeof` is refused with clang's text
+*2026-12-18 · `c23.md` § 3.4*
+
+**Question:** what does `typeof(s.bit)` say?
+**Decision:** "invalid application of 'typeof' to bit-field" (or `'typeof_unqual'`), at the operand,
+clang's words; the draft's "'typeof' applied to a bit-field" is replaced. Clang puts the place at the
+opening parenthesis, cmit at the operand's first token.
+**Alternatives:** *Keep the draft's words* — the brief for every C23 refusal is clang's text.
+**Why:** matching clang costs nothing here.
+
+## D1822. Variably modified `typeof` operands run where the declaration is reached; `auto` follows clang's accepts
+*2026-12-18 · `c23.md` § 3.4 · supersedes D1634 in part*
+
+**Question:** how is a variably modified operand evaluated exactly once, and which `auto` shapes are accepted?
+**Decision:** (1) the checker records, per `typeof ( type-name )` with a variably modified type, the
+type and the range of size slots it made, and per `typeof ( expression )` of such a type the
+expression; the generator evaluates them once where a block-scope declaration, a cast or a `sizeof`
+holding the specifiers is reached, before the declarators' own sizes. (2) `auto` is read as clang
+`-std=c23` reads it and not as D1634's one-plain-declarator draft: a parenthesised name or a chain of
+pointers (`auto *p = &x`) is accepted, several declarators are each deduced and must agree, and the
+refusals are clang's (§ 3.4). The initializer is checked once, to deduce the type, and its value is
+handed on (`scalar_init_of`). Atomic is dropped from the deduced type, which clang does not do.
+**Alternatives:** *Refuse derived and multiple declarators as D1634 did* — it would refuse programs
+clang takes, with no safety gain. *Check the initializer twice* — it would report every error twice.
+**Why:** a front end for architecture research should accept what the reference compiler accepts.
+
+## D1823. A name in its own `auto` initializer is refused by name, not by symbol
+*2026-12-18 · `c23.md` § 3.4*
+
+**Question:** how is "the initializer names the object being declared" found when the object has no type yet?
+**Decision:** while the initializer is checked the checker holds the name and the symbol count; a use
+of that name resolving to no symbol, or to one older than the count, is refused. A declaration of the
+same name made inside the initializer (a statement expression) is a newer symbol and is allowed.
+**Alternatives:** *Declare the object with an error type first* — it would hide other errors in the initializer.
+**Why:** it is clang's rule, including an outer `x` that the new `x` shadows.
+
+## D1824. `auto` beside other storage classes asks for inference; at file scope it declares an ordinary object
+*2026-12-18 · `c23.md` § 3.4*
+
+**Question:** what do `static auto x = 1;` and a file-scope `auto x = 1;` mean?
+**Decision:** under C23 `auto` beside `static`, `register` or `extern`, in either order, with no type
+specifier, asks for inference; with a type specifier it is refused "cannot combine with previous
+'static' declaration specifier". At file scope an inferring `auto` is no storage class. Under C17
+nothing changes. A function definition with an inferred return type is refused.
+**Alternatives:** *Keep "at most one storage class"* — C23 §6.7.1 allows the combination.
+**Why:** it is the standard's and clang's behaviour.
