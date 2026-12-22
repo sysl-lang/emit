@@ -98,8 +98,13 @@ against clang's output.
   `va.*` operations are selected directly (D220): `va.start` stores `$in` plus the parameters'
   stack-argument bytes rounded up to 8; `va.arg T` loads the pointer, loads `T` from it and stores it
   8 bytes on; `va.copy` copies the pointer; `va.end` is nothing. Legalisation leaves no `va.arg`
-  wider than 8 bytes, so no slot needs aligning beyond 8; a wider one (`__int128`, aligned to 16) is
-  refused until a `va.arg` is split into limbs.
+  wider than 8 bytes, so no selected slot needs aligning beyond 8.
+- **An integer of 65 to 128 bits after the `...`** takes a 16-byte slot at 16-byte alignment, low
+  half first (**Darwin**; checked). Legalisation splits its `va.arg`: the list is rounded up to 16,
+  then two `va.arg i64` read it. **Decided (Claude, 2026-12-22, D2111).** A call passing one lists
+  every argument after the `...` that its signature does not, so the limbs say which integer they
+  make; a direct `call @f` so listed is made through `@f`'s address. **Decided (Claude, 2026-12-22,
+  D2112).**
 - **A struct after the `...`** — an argument the call's signature lists there as `byval %L`
   (`ir.md § Calls`, D420) — is on the stack like every variadic argument, and no register carries any
   of it (**Darwin**; each line checked against clang):
@@ -182,8 +187,10 @@ alignment, and no later integer takes a register; a result comes back in `x0`/`x
 even register pair on Darwin", which Apple clang does not do (D1658). Legalisation marks each limb
 (`i64 limb 0 of i100`, D1760) and `classify` places them as the one integer. The sender writes zero
 above the width and the receiver assumes nothing there (D98); clang's caller may leave garbage, and
-its callee re-extends. An integer wider than 128 bits, or one wider than 64 after a `...`, is
-refused by name. **Decided (Claude, 2026-12-18, D1761, D1762).**
+its callee re-extends. After a `...` it lies in the variadic area as above. An integer wider than
+128 bits is refused by name, passed, returned or read by `va.arg`: AAPCS64 would pass it by address,
+but Apple's compiler has no such type, so there is nothing to agree with. **Decided (Claude,
+2026-12-18, D1761, D1762; 2026-12-22, D2110).**
 
 **As built, structs holding floats** (D421, D422): the classifier flattens a `byval` or `sret`
 layout — nested layouts and arrays opened, fields at one offset counted once, an empty layout no
