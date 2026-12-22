@@ -25,6 +25,7 @@ arm64` (D37, D185). **Decided (Claude, 2026-12-11, D186–D190).**
 | `-c` | an object per C input: `<name>.o` in the current directory, or `-o` with one input |
 | `-S` | each C input's final machine code as **MIR text** (`mir 1 aarch64 final`), not assembler source (D188) |
 | `-E` | each C input's preprocessed tokens: a line break where a source line began, a space where there was white space, no line markers |
+| `-E -dM` | instead, each C input's macros at its end, one `#define` line each as clang writes it, sorted by name; `-dM` without `-E` does nothing (D2130) |
 | `--emit-ir` | each C input's EMIT IR; at `-O1` and above after the optimiser, run at the target's costs as the compile runs it (D956) |
 | `-fsyntax-only` | each C input preprocessed and checked, its diagnostics printed, nothing lowered or written; refused with `-o` (D2122) |
 | `-o <file>` | the output's name; `-S`, `-E` and `--emit-ir` print to standard output without it |
@@ -35,7 +36,13 @@ arm64` (D37, D185). **Decided (Claude, 2026-12-11, D186–D190).**
 | `-fwrapv`, `-fno-wrapv`, `-fcheck` | signed arithmetic wraps; arithmetic undefined behaviour traps (§ Arithmetic, D2125) |
 | `-fno-builtin[-<name>]`, `-f[no-]strict-aliasing`, `-ffp-contract=off\|on\|fast\|fast-honor-pragmas` | accepted, no effect: each asks for what cmit already does (D2125); every other `-f` word is refused |
 | `-Werror`, `-Wno-error` | a warning fails its unit and is printed as `error:`, the last counting (D2124) |
-| `-W<name>`, `-Wno-<name>`, `-pedantic` | accepted, no effect: cmit's warnings are a fixed set, always on; `-Werror=<name>`, `-Wl,`, `-Wa,`, `-Wp,` refused (D2124) |
+| `-W<name>`, `-Wno-<name>`, `-pedantic` | accepted, no effect: cmit's warnings are a fixed set, always on; `-Werror=<name>`, `-Wa,`, `-Wp,` refused (D2124) |
+| `-pedantic-errors` | the warnings clang counts as extensions are errors (D2132) |
+| `-w` | no warning printed or fatal, `-Werror` and `-pedantic-errors` included (D2133) |
+| `-ansi` | `-std=c89`, refused as it is (D2134) |
+| `-fPIC`, `-fpic`, `-fPIE`, `-fpie`, `-fno-` forms | accepted, no effect on Darwin, whose code is always position independent; refused on Bitty8 (D2135) |
+| `-Wl,<a>,…` | to the linker; EMIT's takes `-e <symbol>`, `-dead_strip`, `-dead_strip_dylibs`, `-no_warn_duplicate_libraries` (D2131) |
+| `-dynamiclib`, `-shared` | a dynamic library, by the system's linker (D2136) |
 | `-march=native` | the one `-march` taken, on aarch64-darwin; every other name refused (D2126) |
 | `-I <dir>` | search `<dir>` for `#include`, in order, before cmit's own headers |
 | `-isystem <dir>` | searched after every `-I`, before cmit's own headers (D2123) |
@@ -47,10 +54,11 @@ arm64` (D37, D185). **Decided (Claude, 2026-12-11, D186–D190).**
 | `--no-verify` | skip the checks EMIT runs on its own work after each stage (D194, D195); the same bytes for a program that passes them |
 | `--version`, `--help` | print and exit 0 |
 
-An operand may be joined to its flag (`-oout`, `-DN=1`, `-Iinc`). Two of `-c`, `-S`, `-E`,
+A `.dylib` input is linked in its place by the system's linker; a `.s` or `.S` one, and `-x assembler`,
+are refused, cmit having no assembler (D2134, D2136). An operand may be joined to its flag (`-oout`, `-DN=1`, `-Iinc`). Two of `-c`, `-S`, `-E`,
 `--emit-ir` together, `-o` twice, `-o` with several inputs and a per-input product, a link input with
 a product that links nothing, an unknown option, a missing operand, a missing file, a directory and an
-input that is not `.c`, `.o` or `.a` are each refused as `cmit: error: <why>` (D189). A compile
+input that is not `.c`, `.o`, `.a` or `.dylib` are each refused as `cmit: error: <why>` (D189). A compile
 diagnostic is one line, `file:line:col: error: message`. The exit status is 0, 1 for a refusal or a
 compile error, or the linker's own status, its messages passed through. A checker's refusal is
 `file: error: internal error (a bug in EMIT, not in the program): the <checker> refuses <stage's
@@ -87,7 +95,7 @@ with what cmit does, not what clang does (D760):
 
 | construct | what cmit does |
 |---|---|
-| predefined macros | `__APPLE__`, `__MACH__`, `__aarch64__`, `__arm64__`, `__LP64__`, `__GNUC__` 4.2.1, `__APPLE_CC__` 6000, the deployment target 11.0; never `__clang__`, `__BLOCKS__` or `__STRICT_ANSI__` (D761, D762, D784) |
+| predefined macros | `__APPLE__`, `__MACH__`, `__aarch64__`, `__arm64__`, `__LP64__`, `__GNUC__` 4.2.1, `__APPLE_CC__` 6000, the deployment target 11.0, `__PIC__` and `__pic__` 2 (D2135); never `__clang__`, `__BLOCKS__` or `__STRICT_ANSI__` (D761, D762, D784) |
 | `__has_feature`, `__has_extension`, `__has_attribute`, `__has_builtin`, `__has_c_attribute` | answered truthfully, in `#if` and anywhere else (D764) |
 | `#warning`, `defined` made by a macro, `#include_next`, `__has_include`, `#import` | as GCC and clang (D763, D789) |
 | `_Pragma(macro(…))` | the operand expanded first (D788); `#pragma clang …` dropped |

@@ -14607,3 +14607,80 @@ C23 (§6.10.5p4). Where cmit differs from clang 21: clang checks what follows as
 identifier"), refuses a third argument, and warns that the second is not the last named parameter; §7.16.1.4 says
 it is neither expanded nor evaluated, so cmit takes anything there silently. An array parameter's outermost size
 is now evaluated on entry to a definition, as clang does (`int a[n++]`); cmit used to drop it.
+
+## D2130. `-E -dM` writes the macros as clang does, sorted by name
+*2026-12-22 · `cmit.md` § The `cmit` command*
+
+**Decision:** with `-E`, `-dM` replaces each input's tokens by its macros at the end of preprocessing: one
+`#define NAME body` or `#define NAME(a,b) body` line each (no space between parameters, `...` for a variadic
+list, a trailing space after an empty body), in the byte order of the names. `__DATE__` and `__TIME__`, built
+in in clang, are left out. A unit that fails writes nothing, as cmit's `-E` does. Without `-E`, `-dM` changes
+nothing. `-dD` and `-dI` stay unknown.
+**Where cmit differs from clang 21:** the set is cmit's own predefined macros (D761); clang prints the macros
+of a unit with errors.
+**Alternatives:** *definition order* — clang sorts, and a diff against clang's output needs the same order.
+
+## D2131. `-Wl,` words go to the linker; EMIT's linker takes `-e` and three words that change nothing
+*2026-12-22 · `cmit.md` § The `cmit` command; supersedes D2124 for `-Wl,`*
+
+**Decision:** a `-Wl,` word is a link input in its place. The system's linker gets it as written. EMIT's linker
+splits the words of every `-Wl,` in order, drops empty ones, and takes `-e <symbol>` (the last counts; the
+symbol written with its `_`, since a C name is one in Mach-O), `-dead_strip`, `-dead_strip_dylibs` and
+`-no_warn_duplicate_libraries`, which ask for nothing a program can tell; every other word is refused by name.
+A bare `-Wl,` is refused in the library's words, like a bare `-W`, though clang takes it. A flat (Bitty8) link
+takes none, and a product that links nothing refuses it as it does `-l` (D189).
+**Where cmit differs from clang:** clang warns "'linker' input unused" for `-Wl,` with `-c`; cmit refuses,
+as for every link input. EMIT's `-dead_strip` removes nothing.
+**Alternatives:** *ignore unknown words* — an `-rpath` or export list silently dropped makes a program that
+fails when run.
+
+## D2132. `-pedantic-errors` makes errors of the warnings cmit gives that clang counts as extensions
+*2026-12-22 · `cmit.md` § The `cmit` command*
+
+**Decision:** these, probed against `clang -pedantic-errors`, are errors under it: "declaration does not declare
+anything", "typedef requires a name", "variable length array folded to constant array as an extension", a
+`static` used in an external inline function, a K&R parameter's promoted type incompatible with a prototype, no
+argument for a macro's `...` before C23, the `#pragma STDC` warnings, and `#warning` before C23, which keeps its
+warning and adds "#warning is a C23 extension". Every other warning stays a warning, `-Wno-error` changes
+nothing about these, and the extensions cmit accepts with no warning stay accepted, as under `-pedantic`
+(D2124). The flag is the target's (`Target.pedantic_errors`), so the preprocessor and checker raise the error
+themselves.
+**Alternatives:** *refuse `-pedantic-errors`* — builds pass it, and the listed diagnostics are honest answers.
+*Make every warning an error* — that is `-Werror`, and would fail code clang takes.
+**Where cmit differs from clang:** clang rejects further GNU extensions under it, and `-Wno-pedantic` takes
+some back.
+
+## D2133. `-w` silences every warning, over `-Werror` and `-pedantic-errors`
+*2026-12-22 · `cmit.md` § The `cmit` command*
+
+**Decision:** under `-w` no warning is printed or fails a unit, `-Werror` has nothing to raise, and no pedantic
+error is made, in either order, as clang does. Errors are unchanged. Both linkers' warnings are silenced too
+(the system's is passed `-w`).
+
+## D2134. `-ansi` is refused as C90; assembly is refused by name and by `-x`
+*2026-12-22 · `cmit.md` § The `cmit` command*
+
+**Decision:** `-ansi` means `-std=c89`, which cmit does not compile (D2121), so it is refused in those words even
+where a later `-std=` would override it, as a `-std=c89` is. A `.s` or `.S` input, `-x assembler` and
+`-x assembler-with-cpp` are refused: cmit has no assembler. `-x c` still reads any name as C.
+**Alternatives:** *pass assembly to clang* — the unit would be assembled by another compiler with its own
+predefined macros and headers, which cmit's command line does not describe.
+
+## D2135. The position-independence flags are accepted on Darwin, and `__PIC__` is 2
+*2026-12-22 · `cmit.md` § The `cmit` command*
+
+**Decision:** `-fPIC`, `-fpic`, `-fPIE`, `-fpie` and their `-fno-` forms are accepted on aarch64-darwin and
+change nothing: its code is always position independent, `-fno-pic` included, as clang's is. `__PIC__` and
+`__pic__` are predefined as 2, as clang defines them. On a target that makes no position-independent code
+(Bitty8) the four positive forms are refused unless a later `-fno-` takes them back.
+
+## D2136. `-dynamiclib` and `-shared` make a library with the system's linker; `.dylib` inputs are linked
+*2026-12-22 · `cmit.md` § The `cmit` command*
+
+**Decision:** `-dynamiclib`, and `-shared` as its synonym, pass `-dynamiclib` to the system's linker, which
+links cmit's objects into a library (`a.out` unless `-o`). A `.dylib` input is linked in its place. EMIT's linker
+makes executables linking only libSystem, so it refuses both, as a flat link does; a product that links nothing
+refuses `-dynamiclib`.
+**Alternatives:** *a dylib writer in EMIT's linker* — a linker feature of its own (exports, install names,
+binding between images), not a driver flag.
+**Where cmit differs from clang:** clang warns an unused `-dynamiclib` with `-c`; cmit refuses it.

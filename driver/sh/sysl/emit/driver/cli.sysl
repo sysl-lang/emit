@@ -15,7 +15,7 @@ import sh.sysl.emit.b8.{B8Backend, b8_costs}
 import sysl.env
 import sh.sysl.emit.cmit.{FileReader, MemoryFiles, Target, Kind, Token, LowerOptions, Lowered, darwin_arm64, darwin_headers,
                           include_dir, preprocess, check_file, lower, Libc, libsystem, find_sysroot, hosted_dirs, HostedReader, bitty8, bitty8_libc,
-                          BITTY8_START, CStd, std_of, with_std, freestanding, STD_VALUES}
+                          BITTY8_START, CStd, std_of, with_std, freestanding, STD_VALUES, pedantic_errors, macro_definitions}
 
 // `cmit`, the command-line C compiler (D186–D190): C source in, a native executable, an object, or one
 // of the texts the stages between make, out. `bin/cmit.sysl` is this module's `cmit_main` and nothing
@@ -89,6 +89,17 @@ struct Options
     werror: bool = false
     // What `-march=` names, checked against the target once it is chosen (D2126).
     march: Option[string] = None
+    // `-dM`: with `-E`, the macros defined at the end of each input instead of its tokens (D2130).
+    dump_macros: bool = false
+    // `-w`: no warning is printed or fails the run (D2133).
+    no_warnings: bool = false
+    // `-pedantic-errors`: the diagnostics that are pedantic ones are errors (D2132).
+    pedantic_errors: bool = false
+    // `-dynamiclib` or `-shared`, as given: the link makes a dynamic library (D2136).
+    dylib: Option[string] = None
+    // The last flag asking for position-independent code, checked against the target once it is
+    // chosen; a `-fno-` form after it takes it back (D2135).
+    pic: Option[string] = None
 end Options
 
 // A target the driver can compile for, with what cmit reads for it (D129 (3), D186).
@@ -125,11 +136,13 @@ val help_text = raw"""
     inputs:
       <file>.c            C source, compiled
       <file>.o, <file>.a  an object or archive, linked as given
+      <file>.dylib        a dynamic library, linked as given
 
     what to make (one of them; a link when none is given):
       -c                  an object for each C input (<name>.o, or -o)
       -S                  EMIT's final machine code (MIR text) for each C input
       -E                  the preprocessed tokens of each C input
+      -E -dM              the macros defined at the end of each C input instead
       --emit-ir           the EMIT IR of each C input, unreferenced internal code removed, and after
                           the optimiser at -O1 and above
       -o <file>           the output's name (a.out for a link); text goes to standard output without it
@@ -142,14 +155,19 @@ val help_text = raw"""
     language:
       -std=<edition>      the edition of C: c99, c11, c17 (the default), c23, an alias (c18, c2x,
                           iso9899:<year>) or a gnu form (gnu17 reads as c17)
+      -ansi               -std=c89, and refused as it is
       -x c                read the inputs after it as C whatever their names; -x none undoes it
       -ffreestanding      a freestanding unit: __STDC_HOSTED__ is 0 (-fhosted undoes it)
       -fwrapv             signed arithmetic wraps (-fno-wrapv undoes it)
       -fcheck             every arithmetic undefined behaviour traps where the C has it
       -march=native       code for this machine (the only -march cmit takes)
+      -fPIC, -fpic, -fPIE, -fpie and their -fno- forms
+                          accepted: aarch64-darwin code is always position independent
 
     warnings:
       -Werror             make every warning an error (-Wno-error undoes it)
+      -pedantic-errors    make the warnings of extensions errors
+      -w                  give no warnings at all
       -W<name>, -Wno-<name>, -pedantic
                           accepted, and change nothing: cmit's warnings are always on
 
@@ -165,6 +183,10 @@ val help_text = raw"""
     linking:
       -L <dir>            search <dir> for -l libraries
       -l <name>           link the library <name>
+      -Wl,<a>,<b>...      pass a, b... to the linker (EMIT's takes -e <symbol>, -dead_strip,
+                          -dead_strip_dylibs and -no_warn_duplicate_libraries)
+      -dynamiclib, -shared
+                          make a dynamic library (with the system's linker)
       --obj=<format>      the objects' format: macho (the system's, the default) or emit (EMIT's own)
       --ld=<linker>       the linker: system (through clang, the default) or emit (EMIT's own, which
                           links EMIT objects with libSystem; it implies --obj=emit)
@@ -311,6 +333,8 @@ private read_feature(o: *Options, v: string) -> Result[(), string]
         "wrapv" -> o.wrapv = true
         "no-wrapv" -> o.wrapv = false
         "check" -> o.check = true
+        "PIC" | "pic" | "PIE" | "pie" -> o.pic = Some("-f" + v)
+        "no-PIC" | "no-pic" | "no-PIE" | "no-pie" -> o.pic = None
         // cmit treats no library function as a builtin, and emits no alias classes (D47): these ask for
         // what it already does.
         "no-builtin" | "no-strict-aliasing" | "strict-aliasing" -> ()
@@ -345,7 +369,9 @@ parse_args(args: []const string) -> Result[Options, string]
         dash_option("std", "edition", "").joined_value(), dash_flag("fsyntax-only", ""), dash_flag("nostdinc", ""),
         dash_option("isystem", "dir", ""), short_option('x', "language", ""), dash_flag("pedantic", ""),
         dash_option("march", "arch", "").joined_value(), prefix_option("W", "warning", ""), prefix_option("Wl,", "options", ""),
-        prefix_option("Wa,", "options", ""), prefix_option("Wp,", "options", ""), prefix_option("f", "feature", "")]
+        prefix_option("Wa,", "options", ""), prefix_option("Wp,", "options", ""), prefix_option("f", "feature", ""),
+        dash_flag("dM", ""), short_flag('w', ""), dash_flag("pedantic-errors", ""), dash_flag("ansi", ""),
+        dash_flag("dynamiclib", ""), dash_flag("shared", "")]
     val spec = options("cmit", table)
     var argv: Buf[string] = buf()
 
@@ -373,12 +399,14 @@ parse_args(args: []const string) -> Result[Options, string]
             Operand(a) ->
                 if as_c || a.ends_with(".c") then
                     o.items.push(CSource(a))
-                else if a.ends_with(".o") || a.ends_with(".a") then
+                else if a.ends_with(".o") || a.ends_with(".a") || a.ends_with(".dylib") then
                     // A file whose name starts with '-' (only possible after `--`) is handed to the
                     // linker as a path, not as one of its flags.
                     o.items.push(Linked(if a.starts_with("-") then "./" + a else a))
+                else if a.ends_with(".s") || a.ends_with(".S") then
+                    return Err(s"'${a}' is assembly, and cmit has no assembler")
                 else
-                    return Err(s"'${a}' is neither C source (.c) nor something to link (.o, .a)")
+                    return Err(s"'${a}' is neither C source (.c) nor something to link (.o, .a, .dylib)")
             Given(g, v) ->
                 val k = spelled(g)
                 val value = v.unwrap_or("")
@@ -435,7 +463,12 @@ parse_args(args: []const string) -> Result[Options, string]
                             "-U" -> defines.push(s"#undef ${value}\n")
                             "-std" -> read_std(&o, value)?
                             "-W" -> read_warning(&o, value)?
-                            "-Wl," -> return Err(s"'-Wl,${value}' passes options to the linker, which cmit does not do")
+                            "-Wl," -> o.items.push(Linked("-Wl," + value))
+                            "-dM" -> o.dump_macros = true
+                            "-w" -> o.no_warnings = true
+                            "-pedantic-errors" -> o.pedantic_errors = true
+                            "-ansi" -> return Err("'-ansi' names C90, which cmit does not compile; its editions are C99, C11, C17 and C23")
+                            "-dynamiclib" | "-shared" -> o.dylib = Some(k)
                             "-Wa," -> return Err(s"'-Wa,${value}' passes options to an assembler, and cmit has none")
                             "-Wp," -> return Err(s"'-Wp,${value}' passes options to the preprocessor, which cmit does not do")
                             "-f" -> read_feature(&o, value)?
@@ -447,7 +480,8 @@ parse_args(args: []const string) -> Result[Options, string]
                                 value match
                                     "c" -> as_c = true
                                     "none" -> as_c = false
-                                    _ -> return Err(s"'-x ${value}' names a language cmit does not compile; it takes -x c and -x none")
+                                    "assembler" | "assembler-with-cpp" -> return Err(s"'-x ${value}' names assembly, and cmit has no assembler")
+                                    _ ->return Err(s"'-x ${value}' names a language cmit does not compile; it takes -x c and -x none")
                             "-L" -> o.items.push(Linked("-L" + value))
                             _ -> o.items.push(Linked("-l" + value))
 
@@ -531,6 +565,14 @@ cmit_main(args: []const string) -> int
             Some(e) -> return fail(e)
             None -> ()
 
+    if o.pic.is_some() && targets[chosen].backend.id().name() != "aarch64-darwin" then
+        return fail(s"'${o.pic.unwrap()}' asks for position-independent code, and cmit makes none for ${targets[chosen].backend.id().name()}")
+
+    if o.dylib.is_some() then
+        dylib_problem(o, targets[chosen]) match
+            Some(e) -> return fail(e)
+            None -> ()
+
     if o.stop == Syntax && o.out.is_some() then return fail("'-o' names a file, and '-fsyntax-only' writes none")
 
     var sources = 0
@@ -550,6 +592,12 @@ cmit_main(args: []const string) -> int
                 if o.stop != Link then
                     return fail(s"'${a}' is for the link, and '${o.stop_flag}' links nothing")
 
+                if targets[chosen].flat && a.starts_with("-Wl,") then
+                    return fail(s"'${a}' passes options to the linker, and a ${targets[chosen].backend.id().name()} link takes none")
+
+                if targets[chosen].flat && a.ends_with(".dylib") then
+                    return fail(s"'${a}' is a dynamic library, and a ${targets[chosen].backend.id().name()} link makes a flat image")
+
     if inputs == 0 then return fail("no input files")
 
     if o.stop != Link && sources > 1 && o.out.is_some() then
@@ -557,6 +605,18 @@ cmit_main(args: []const string) -> int
 
     run(o, targets[chosen])
 end cmit_main
+
+// Why the dynamic library command line `o` asks for cannot be made on target `t`, or none where it can
+// (D2136). Only the system's linker makes one.
+dylib_problem(o: Options, t: Registered) -> Option[string]
+    val flag = o.dylib.unwrap()
+
+    if o.stop != Link then return Some(s"'${flag}' is for the link, and '${o.stop_flag}' links nothing")
+
+    if t.flat then return Some(s"'${flag}': a ${t.backend.id().name()} link makes a flat image, not a library")
+
+    if o.emit_ld then Some(s"'${flag}': EMIT's linker makes executables only; link a library with the system's linker") else None
+end dylib_problem
 
 // Why `-march=<m>` cannot be honoured on target `t`, or none where it can (D2126). cmit makes code for one
 // machine per target: on aarch64-darwin the Apple M1's features (`aarch64.md`, D39), which every Mac
@@ -578,7 +638,10 @@ c_target(o: Options, c: Target) -> Target
         Some(s) -> with_std(c, s)
         None -> c
 
-    if o.hosted then r else freestanding(r)
+    val h = if o.hosted then r else freestanding(r)
+
+    // `-w` silences a pedantic error too, as clang does (D2133).
+    if o.pedantic_errors && !o.no_warnings then pedantic_errors(h) else h
 end c_target
 
 // Where command line `o`'s units look for `#include` files: every `-I` directory, every `-isystem` one,
@@ -596,7 +659,7 @@ end include_dirs
 fails(r: Report, o: Options) -> bool
     if r.has_errors() then return true
 
-    if o.werror
+    if o.werror && !o.no_warnings
         for i in 0..<r.len()
             if r.at(i).severity == Severity.Warning then return true
 
@@ -615,11 +678,14 @@ private unreadable(path: string) -> string = if is_dir(path) then s"'${path}' is
 
 // Each diagnostic of `r` as `file:line:col: severity: message`, one a line, at the place `#line` presumes.
 // Under `werror` a warning is told as the error it now is (D2124).
-diagnostic_lines(r: Report, set: SourceSet, werror: bool = false) -> string
+diagnostic_lines(r: Report, set: SourceSet, werror: bool = false, no_warnings: bool = false) -> string
     var b = str_builder()
 
     for i in 0..<r.len()
         val d = r.at(i)
+
+        if no_warnings && d.severity == Severity.Warning then continue
+
         val at = set.presumed(d.span.start) match
             Some(p) -> s"${p.name}:${p.line}:${p.col}"
             None -> "cmit"
@@ -698,9 +764,12 @@ private run(o: Options, t: Registered) -> int
                 if o.stop == Tokens then
                     val pre = preprocess(&r, p, dirs, o.defines, c)
 
-                    eprints(diagnostic_lines(pre.report, pre.sources.set, o.werror))
+                    eprints(diagnostic_lines(pre.report, pre.sources.set, o.werror, o.no_warnings))
 
-                    if fails(pre.report, o) then failed = true else if !emit_text(o, token_text(pre.tokens)) then return 1
+                    if fails(pre.report, o) then
+                        failed = true
+                    else if !emit_text(o, if o.dump_macros then macro_definitions(pre) else token_text(pre.tokens)) then
+                        return 1
 
                     continue
 
@@ -709,7 +778,7 @@ private run(o: Options, t: Registered) -> int
                     val k = check_file(&r, p, dirs, o.defines, c)
                     val report = k.report()
 
-                    eprints(diagnostic_lines(report, k.parsed.sources.set, o.werror))
+                    eprints(diagnostic_lines(report, k.parsed.sources.set, o.werror, o.no_warnings))
 
                     if fails(report, o) then failed = true
 
@@ -717,7 +786,7 @@ private run(o: Options, t: Registered) -> int
 
                 val l = lower(check_file(&r, p, dirs, o.defines, c), LowerOptions(check = o.check, wrapv = o.wrapv))
 
-                eprints(diagnostic_lines(l.report, l.checked.parsed.sources.set, o.werror))
+                eprints(diagnostic_lines(l.report, l.checked.parsed.sources.set, o.werror, o.no_warnings))
 
                 if fails(l.report, o) then
                     failed = true
@@ -775,10 +844,15 @@ private run(o: Options, t: Registered) -> int
         if t.flat
             code = flat_link(link_items, o.out.unwrap_or("a.out"), root, t.libc)
         else if o.emit_ld
-            code = emit_link(link_items, shown, o.out.unwrap_or("a.out"), root)
+            code = emit_link(link_items, shown, o.out.unwrap_or("a.out"), root, o.no_warnings)
         else
             // The library's own link arguments come after everything the command line gave.
             link_items.extend(t.libc.link_args.view())
+
+            if o.dylib.is_some() then link_items.push("-dynamiclib")
+
+            // clang hands `-w` to its linker, silencing its warnings too.
+            if o.no_warnings then link_items.push("-w")
 
             run_linker(link_items.view(), o.out.unwrap_or("a.out"), root) match
                 Ok(l) -> eprints(l.said)
@@ -801,6 +875,7 @@ private flat_link(items: Buf[string], exe: string, root: string, libc: Libc) -> 
     paths.push(root + BITTY8_START)
 
     for a in items
+        // `-Wl,` is refused before anything is compiled.
         if !a.starts_with("-l") && !a.starts_with("-L") then paths.push(a)
 
     for l in libc.link_args
@@ -815,17 +890,53 @@ private flat_link(items: Buf[string], exe: string, root: string, libc: Libc) -> 
             1
 end flat_link
 
+// The entry symbol, as C spells it, that the `-Wl,` words `words` leave EMIT's linker (D2131): `main`,
+// or the last `-e`'s. `-dead_strip`, `-dead_strip_dylibs` and `-no_warn_duplicate_libraries` ask for
+// nothing a program can tell; every other word is refused.
+emit_entry(words: Buf[string]) -> Result[string, string]
+    var entry = "main"
+    var i: usize = 0
+
+    while i < words.len()
+        val w = words[i]
+
+        if w == "-e" then
+            if i + 1 == words.len() then return Err("'-Wl,-e' needs a symbol")
+
+            val symbol = words[i + 1]
+
+            if !symbol.starts_with("_") then
+                return Err(s"'-Wl,-e,${symbol}': EMIT's linker enters at a C symbol, written with its '_' (-e,_${symbol})")
+
+            entry = symbol[1..<symbol.bytes.len]
+            i += 2
+            continue
+
+        if w != "-dead_strip" && w != "-dead_strip_dylibs" && w != "-no_warn_duplicate_libraries" then
+            return Err(s"'-Wl,${w}': EMIT's linker takes only -e <symbol>, -dead_strip, -dead_strip_dylibs and -no_warn_duplicate_libraries")
+
+        i += 1
+
+    Ok(entry)
+end emit_entry
+
 // `items` linked into `exe` by EMIT's linker (D572), each object called by its name in `shown`: the
 // status, after any errors on standard error. libSystem is linked whatever is named, so `-lc`, `-lm` and
 // `-lSystem` name nothing more and `-L` nowhere to look; anything else for the link is refused.
-private emit_link(items: Buf[string], shown: Buf[string], exe: string, root: string) -> int
+private emit_link(items: Buf[string], shown: Buf[string], exe: string, root: string, no_warnings: bool) -> int
     var paths: Buf[string] = buf()
     var names: Buf[string] = buf()
+    var passed: Buf[string] = buf()
 
     for k in 0..<items.len()
         val a = items[k]
 
-        if a.starts_with("-l")
+        if a.starts_with("-Wl,")
+            for word in a[4..<a.bytes.len].split(",")
+                if word != "" then passed.push(word)
+        else if a.ends_with(".dylib")
+            return fail(s"'${a}': EMIT's linker links only libSystem")
+        else if a.starts_with("-l")
             val lib = a[2..<a.bytes.len]
 
             if lib != "c" && lib != "m" && lib != "System" then return fail(s"'${a}': EMIT's linker links only libSystem (-lc, -lm, -lSystem)")
@@ -837,14 +948,18 @@ private emit_link(items: Buf[string], shown: Buf[string], exe: string, root: str
             paths.push(a)
             names.push(shown[k])
 
+    val entry = emit_entry(passed) match
+        Ok(e) -> e
+        Err(e) -> return fail(e)
+
     val sdk = find_sdk(Some(root)) match
         Ok(s) -> s
         Err(e) -> return fail(e)
 
-    link_files(paths.view(), names.view(), exe, "main", sdk) match
+    link_files(paths.view(), names.view(), exe, entry, sdk) match
         Ok(ws) ->
             for w in ws
-                eprints(s"cmit: warning: ${w}\n")
+                if !no_warnings then eprints(s"cmit: warning: ${w}\n")
 
             0
         Err(es) ->
