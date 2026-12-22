@@ -14607,3 +14607,67 @@ C23 (§6.10.5p4). Where cmit differs from clang 21: clang checks what follows as
 identifier"), refuses a third argument, and warns that the second is not the last named parameter; §7.16.1.4 says
 it is neither expanded nor evaluated, so cmit takes anything there silently. An array parameter's outermost size
 is now evaluated on entry to a definition, as clang does (`int a[n++]`); cmit used to drop it.
+
+## D1920. A unit's own file reads a fixed underlying type under C23, with clang's refusals
+*2026-12-22 · `c23.md` § 3.9 (D810, D1642)*
+
+**Question:** which types may `enum e : T` name under C23, and what does each refusal say?
+**Decision:** every integer type cmit has, `bool` and `char` among them, qualifiers and `_Atomic` set aside;
+not a bit-precise type (`'_BitInt(5)' is an invalid underlying type`), not an enum, not a non-integer
+(`non-integral type 'float' is an invalid underlying type`). An enumerator outside `T` is refused, `enumerator
+value is not representable in the underlying type 'T'` when written and with the value when counted.
+Redeclarations get clang's `enumeration redeclared with different underlying type 'long' (was 'int')`,
+`enumeration previously declared with fixed underlying type` and `... with nonfixed underlying type`. Before C23
+a header keeps D810's texts. **Where cmit differs from clang 21:** `enum e : unsigned { A = -1 }` is refused,
+as §6.7.3.3p5 has it, where clang wraps it silently; `enum e : int x;` stays refused (the form declares the enum
+only alone), where clang takes it; `(enum b)2` is 1 (D811).
+**Alternatives:** *clang's leniency* — each is a silent change of value or a form C23 forbids.
+**Why:** it is the standard, in clang's words where clang has them.
+
+## D1921. An enum without a fixed type takes C23's types for wide enumerators
+*2026-12-22 · `c23.md` § 3.9 (D787, D1642)*
+
+**Question:** what types do enumerators past `int` have, during the list and after it?
+**Decision:** clang 21's reading of §6.7.3.3p12–p15. While the list is read: a written value `int` holds gives
+an `int`, another its expression's type; one not written has the previous one's type, or, where that cannot hold
+it, the next wider type of the same signedness (`long`/`unsigned long`, then `long long`). After it: all `int`
+where `int` holds every value (the enum compatible with `unsigned int`, or `int` with a negative one);
+otherwise every enumerator has the enum's type, compatible with the first of `unsigned int`, `unsigned long`,
+`unsigned long long` that holds them, `long` or `long long` with a negative one. **Where cmit differs:** a value
+counted past the largest type (`incremented enumerator value N is not representable in the largest integer
+type`) and a negative value beside one past `LLONG_MAX` (`enumeration values exceed range of largest integer`)
+are errors, where clang warns and changes the value. Before C23 D787 stands.
+**Alternatives:** *clang's wrap* — a silent wrong value.
+**Why:** it is the standard, and the types match clang's at every boundary.
+
+## D1922. A second definition in one scope is compared with the first, and the tag keeps the first
+*2026-12-22 · `c23.md` § 3.9 · settles D1648*
+
+**Question:** what is compared, and what does a mismatch say?
+**Decision:** the second definition is read on its own and compared member by member: names, order, types with
+qualifiers, bit-field widths, requested alignment, and the size, alignment and offsets they make. Untagged
+member types compare by their members. Enumerators compare by name and value in any order, with the named
+underlying type. A mismatch is clang 21's `type 'struct s' has incompatible definitions` (not "redefinition",
+which D1648 expected) with one note of the first difference; the tag keeps the first definition. A definition of
+a tag inside its own definition is `nested redefinition of 's'` in every edition: cmit used to take
+`struct s { struct s { int a; } m; };` and lay out a struct containing itself. A union's members must keep their
+order, as clang has it, though §6.2.7 does not ask it: which member `{ 1 }` initializes depends on it.
+**Where cmit differs from clang 21:** attributes that change no layout (`deprecated`, `maybe_unused`) may
+differ, where clang calls the types incompatible; zero-width bit-fields count only by the layout they make;
+members naming differently tagged incomplete types (`struct p *`/`struct r *`) differ, where clang accepts them.
+**Alternatives:** *compare layouts alone* — accepts renamed members. *Clang's attribute rule* — its own
+diagnostic calls it a current limitation.
+**Why:** §6.2.7p1 member by member.
+
+## D1923. Definitions of one tag in different scopes are compatible types under C23
+*2026-12-22 · `c23.md` § 3.9 (D1648)*
+
+**Question:** what may an inner scope's `struct s` do with the outer one's?
+**Decision:** where both have the same tag, are complete and compare equal by D1922, they are compatible:
+pointers convert, values assign, initialize and pass, `_Generic` matches. Untagged types stay distinct.
+Records that point to themselves are taken to agree while their members are compared. An incomplete inner tag,
+a struct against a union, and enums naming different underlying types stay incompatible, as clang has them.
+**Where cmit differs from clang 21:** `c ? in : outer` between two such structs is accepted (clang:
+"incompatible operand types", though it accepts the assignment).
+**Alternatives:** *same scope only* — refuses what §6.2.7 allows and clang takes.
+**Why:** it is the point of the improved tag compatibility.

@@ -105,6 +105,14 @@ struct Requested
     // The last specifier accepted, where clang reports what the alignment as a whole breaks.
     at: Option[Span]
 
+// The alignment a member's declaration asked for, by `_Alignas` or `aligned`, 0 for none.
+private asked_of(req: Option[Requested], own: AttrAsks) -> u64 = req match
+    Some(r) -> max(r.align, own.aligned)
+    None -> own.aligned
+
+// An integer kind as C23 spells it: `bool`, not `_Bool`.
+private kind_word(k: IntKind) -> string = if k == Bool then "bool" else int_name(k)
+
 // What a tag names: an index into the records, or into the enums.
 struct TagRef
     is_enum: bool
@@ -568,9 +576,17 @@ impl Checker
                                 self.err(at, s"'${tag}' is already declared in this scope as another kind of tag")
                                 return t_error()
 
-                            if self.tables.records[was.id].complete then
-                                self.err(at, s"redefinition of '${kw} ${tag}'")
+                            if self.tables.records[was.id].defining then
+                                self.err(at, s"nested redefinition of '${tag}'")
                                 return t_error()
+
+                            if self.tables.records[was.id].complete then
+                                if !self.tables.target.std.at_least(CStd.C23) then
+                                    self.err(at, s"redefinition of '${kw} ${tag}'")
+                                    return t_error()
+
+                                self.redefine_record(was.id, ms, at, rules)
+                                return ctype(TRecord(was.id))
 
                             self.define_members(was.id, ms, at, rules)
                             return ctype(TRecord(was.id))
@@ -609,6 +625,27 @@ impl Checker
 
     private records_len(self) -> usize = self.tables.records.len()
 
+    // C23's second definition of the record `was` in its own scope (§6.7.3.4p4): read as a record of
+    // its own, then compared with the first, which stays the tag's type.
+    private redefine_record(*self, was: usize, ms: Buf[MemberDecl], at: Span, rules: RecordRules)
+        val old = self.tables.records[was]
+        val id = self.records_len()
+
+        self.tables.records.push(Record(old.is_union, old.tag, false, false, buf(), 0, at))
+        old.defining = true
+        self.define_members(id, ms, at, rules)
+        old.defining = false
+
+        val differs = self.tables.record_difference(was, id, buf())
+
+        differs match
+            Some(note) ->
+                val kw = if old.is_union then "union" else "struct"
+
+                self.report.add(error(at, s"type '${kw} ${old.tag}' has incompatible definitions").with_note(note))
+            None -> ()
+    end redefine_record
+
     // The members `ms` of the record `id`, laid out by the target's rules (`Platform`).
     //
     // An anonymous structure or union (§6.7.2.1p13, C11) is a member with no name whose members are
@@ -638,6 +675,7 @@ impl Checker
         var too_large = false
 
         self.anonymous = false
+        rec.defining = true
 
         for i in 0..<ms.len()
             val md = ms[i]
@@ -700,7 +738,7 @@ impl Checker
                 if rec.is_union then
                     if inner.size > size then size = inner.size
 
-                    members.push(Member("", base, 0, None, 0, md.span))
+                    members.push(Member("", base, 0, None, 0, md.span, asked = asked_of(req, md_asks)))
                     continue
 
                 if !bitty8 && (bits / 8 > limit || inner.size > limit - bits / 8) then
@@ -708,7 +746,7 @@ impl Checker
                     break
 
                 bits = align_up(bits, ma * 8)
-                members.push(Member("", base, bits / 8, None, bits, md.span))
+                members.push(Member("", base, bits / 8, None, bits, md.span, asked = asked_of(req, md_asks)))
                 bits += inner.size * 8
 
                 if inner.flexible then
@@ -804,7 +842,7 @@ impl Checker
                     if need > size then size = need
 
                     // A zero-width bit-field is no member, in a union as in a struct.
-                    if width != Some(u64(0)) then members.push(Member(dd.name, dd.ty, 0, width, 0, dd.span, own.std.deprecation()))
+                    if width != Some(u64(0)) then members.push(Member(dd.name, dd.ty, 0, width, 0, dd.span, own.std.deprecation(), asked_of(req, own)))
 
                     continue
 
@@ -826,11 +864,11 @@ impl Checker
                         else
                             if !packed && bits / unit != (bits + w - 1) / unit then bits = align_up(bits, unit)
 
-                            members.push(Member(dd.name, dd.ty, bits / 8, width, bits, dd.span, own.std.deprecation()))
+                            members.push(Member(dd.name, dd.ty, bits / 8, width, bits, dd.span, own.std.deprecation(), asked_of(req, own)))
                             bits += w
                     None ->
                         bits = align_up(bits, ma * 8)
-                        members.push(Member(dd.name, dd.ty, bits / 8, None, bits, dd.span, own.std.deprecation()))
+                        members.push(Member(dd.name, dd.ty, bits / 8, None, bits, dd.span, own.std.deprecation(), asked_of(req, own)))
                         bits += sz * 8
 
                         if flexible then rec.flexible = true
@@ -841,6 +879,7 @@ impl Checker
         rec.members = members
         rec.align = align
         rec.complete = true
+        rec.defining = false
 
         if too_large then
             self.err(at, s"the record is too large for the ${self.address_bits()}-bit address space")
@@ -915,6 +954,8 @@ impl Checker
     // -- enums ------------------------------------------------------------------------------------
 
     private enum_type(*self, tag: string, items: Option[Buf[Enumerator]], at: Span, alone: bool) -> CType
+        val c23 = self.tables.target.std.at_least(CStd.C23)
+
         items match
             None ->
                 self.tags.lookup(tag) match
@@ -922,6 +963,10 @@ impl Checker
                         if !was.is_enum then
                             self.err(at, s"'${tag}' is a tag of another kind, not an enum")
                             return t_error()
+
+                        // `enum e;` declares nothing new where `e`'s underlying type was named.
+                        if c23 && alone && self.tables.enums[was.id].fixed.is_some() then
+                            self.err(at, "enumeration previously declared with fixed underlying type")
 
                         ctype(TEnum(was.id))
                     None ->
@@ -937,75 +982,223 @@ impl Checker
 
                             if !was.is_enum then
                                 self.err(at, s"'${tag}' is already declared in this scope as another kind of tag")
-                            elif self.tables.enums[was.id].fixed.is_some() && !self.tables.enums[was.id].defined then
-                                val k = self.tables.enums[was.id].fixed.unwrap()
+                                return t_error()
 
-                                self.err(at, s"'enum ${tag}' was declared with the underlying type '${int_name(k)}', so its definition must name it too")
-                            else
+                            val info = self.tables.enums[was.id]
+
+                            if info.defining then
+                                self.err(at, s"nested redefinition of '${tag}'")
+                            elif info.fixed.is_some() && !info.defined then
+                                if c23 then self.err(at, "enumeration previously declared with fixed underlying type")
+                                else self.err(at, s"'enum ${tag}' was declared with the underlying type '${int_name(info.fixed.unwrap())}', so its definition must name it too")
+                            elif !c23 then
                                 self.err(at, s"redefinition of 'enum ${tag}'")
+                            elif info.fixed.is_some() then
+                                self.err(at, "enumeration previously declared with fixed underlying type")
+                            else
+                                self.redefine_enum(was.id, es, at)
+                                return ctype(TEnum(was.id))
 
                             return t_error()
                         None -> ()
 
-                val info: &EnumInfo = EnumInfo(tag, false, false, at)
-
-                self.tables.enums.push(info)
-
-                var next: i64 = 0
-                // The first enumerator past `int`'s range that a header may write (D787).
-                var wide: Option[Span] = None
-
-                for i in 0..<es.len()
-                    es[i].value match
-                        Some(e) ->
-                            self.constant(e, s"the value of enumerator '${es[i].name}'") match
-                                Some(v) -> next = v
-                                None -> ()
-                        None -> ()
-
-                    var ty = t_int()
-
-                    if next < self.tables.target.min(IInt) || next > self.tables.target.max(IInt) then
-                        // A header may give an enumerator a value only `unsigned int` holds, as clang lets
-                        // a system header (the SDK's `IPC_OTYPE_UNKNOWN = ~0u`): the enumerator is an
-                        // `unsigned int`, and so is the enum's compatible type (D787).
-                        if self.in_header(es[i].span) && next > 0 && next <= self.tables.target.max(UInt) then
-                            ty = t_uint()
-
-                            if wide.is_none() then wide = Some(es[i].span)
-                        else
-                            self.err(es[i].span, s"the value of enumerator '${es[i].name}' (${next}) does not fit 'int'")
-                            next = 0
-
-                    if next < 0 then info.signed = true
-
-                    val s: &Sym = Sym(es[i].name, SymKind.EnumConst, ty, next, es[i].span, Linkage.NoLinkage, true, false, false)
-
-                    s.deprecated = self.enumerator_deprecation(es[i].attrs)
-                    self.declare_ordinary(s)
-                    next += 1
-
-                if info.signed then
-                    wide match
-                        Some(w) -> self.err(w, "an enum's values need both a negative 'int' and an 'unsigned int' beyond 'int': no type holds them all")
-                        None -> ()
-
-                info.complete = true
-                info.defined = true
+                self.define_enum(tag, es, at)
                 ctype(TEnum(id))
     end enum_type
 
+    // A new enum, its underlying type chosen from the values `es` gives it.
+    private define_enum(*self, tag: string, es: Buf[Enumerator], at: Span)
+        val id = self.tables.enums.len()
+        val info: &EnumInfo = EnumInfo(tag, false, false, at)
+
+        self.tables.enums.push(info)
+        info.defining = true
+
+        if self.tables.target.std.at_least(CStd.C23) then self.wide_enumerators(id, es) else self.int_enumerators(id, es)
+
+        info.defining = false
+        info.complete = true
+        info.defined = true
+    end define_enum
+
+    // C23's second definition of the enum `was` in its own scope (§6.7.3.4p4): read as an enum of its
+    // own, its enumerators in a scope of their own, then compared with the first, which stays the
+    // tag's type.
+    private redefine_enum(*self, was: usize, es: Buf[Enumerator], at: Span)
+        val old = self.tables.enums[was]
+        val id = self.tables.enums.len()
+
+        self.names.open()
+        old.defining = true
+
+        old.fixed match
+            Some(k) ->
+                self.tables.enums.push(EnumInfo(old.tag, true, old.signed, at, Some(k)))
+                self.fixed_enumerators(id, es)
+            None -> self.define_enum(old.tag, es, at)
+
+        old.defining = false
+        self.names.close()
+
+        self.tables.enum_difference(was, id) match
+            Some(note) -> self.report.add(error(at, s"type 'enum ${old.tag}' has incompatible definitions").with_note(note))
+            None -> ()
+    end redefine_enum
+
+    // The enumerators of the enum `id` before C23: each an `int`, but that a header may give one only
+    // `unsigned int` holds (D787).
+    private int_enumerators(*self, id: usize, es: Buf[Enumerator])
+        val info = self.tables.enums[id]
+        var next: i64 = 0
+        // The first enumerator past `int`'s range that a header may write (D787).
+        var wide: Option[Span] = None
+
+        for i in 0..<es.len()
+            es[i].value match
+                Some(e) ->
+                    self.constant(e, s"the value of enumerator '${es[i].name}'") match
+                        Some(v) -> next = v
+                        None -> ()
+                None -> ()
+
+            var ty = t_int()
+
+            if next < self.tables.target.min(IInt) || next > self.tables.target.max(IInt) then
+                // A header may give an enumerator a value only `unsigned int` holds, as clang lets
+                // a system header (the SDK's `IPC_OTYPE_UNKNOWN = ~0u`): the enumerator is an
+                // `unsigned int`, and so is the enum's compatible type (D787).
+                if self.in_header(es[i].span) && next > 0 && next <= self.tables.target.max(UInt) then
+                    ty = t_uint()
+
+                    if wide.is_none() then wide = Some(es[i].span)
+                else
+                    self.err(es[i].span, s"the value of enumerator '${es[i].name}' (${next}) does not fit 'int'")
+                    next = 0
+
+            if next < 0 then info.signed = true
+
+            self.declare_enumerator(es[i], ty, next)
+            next += 1
+
+        if info.signed then
+            wide match
+                Some(w) -> self.err(w, "an enum's values need both a negative 'int' and an 'unsigned int' beyond 'int': no type holds them all")
+                None -> ()
+    end int_enumerators
+
+    // The enumerators of the enum `id` without a fixed underlying type, as C23 types them
+    // (§6.7.3.3p12-p15). While the list is read, one whose value `int` holds where it is written is an
+    // `int`, another has its expression's type, and one not written has the type of the one before, or
+    // the next wider type of the same signedness that holds it. Afterwards every one is an `int` where
+    // `int` holds them all, and otherwise has the enum's type, whose compatible type is the first of
+    // `unsigned int`, `unsigned long`, `unsigned long long` — `long`, `long long` with a negative
+    // value among them — that holds them all.
+    private wide_enumerators(*self, id: usize, es: Buf[Enumerator])
+        val info = self.tables.enums[id]
+        var next: i128 = 0
+        var lo: i128 = 0
+        var hi: i128 = 0
+        var prev = t_int()
+        var syms: Buf[&Sym] = buf()
+
+        for i in 0..<es.len()
+            var ty = prev
+
+            es[i].value match
+                Some(e) ->
+                    self.typed_constant(e, s"the value of enumerator '${es[i].name}'") match
+                        Some((v, vt)) ->
+                            next = self.value_of(v, vt)
+                            ty = if self.holds(IInt, next) then t_int() else unqual(vt)
+                        None -> ()
+                None ->
+                    if i > 0 && !self.holds(self.tables.int_kind(prev), next) then
+                        self.wider_kind(self.tables.int_kind(prev), next) match
+                            Some(k) -> ty = t_int_of(k)
+                            None ->
+                                self.err(es[i].span, s"incremented enumerator value ${next} is not representable in the largest integer type")
+                                next = 0
+                                ty = t_int()
+
+            if next < lo then lo = next
+
+            if next > hi then hi = next
+
+            syms.push(self.declare_enumerator(es[i], ty, i64.wrap(next)))
+            info.consts.push(EnumValue(es[i].name, i64.wrap(next)))
+            prev = ty
+            next += 1
+
+        info.signed = lo < 0
+
+        // Where `int` holds every value, each enumerator was typed `int` as it was read.
+        if !self.holds(IInt, lo) || !self.holds(IInt, hi) then
+            var kind = UInt
+
+            if lo < 0 then
+                kind = if self.holds(Long, lo) && self.holds(Long, hi) then Long else LLong
+
+                if !self.holds(kind, lo) || !self.holds(kind, hi) then
+                    self.err(info.span, "enumeration values exceed range of largest integer")
+            elif !self.holds(UInt, hi) then
+                kind = if self.holds(ULong, hi) then ULong else ULLong
+
+            info.wide = Some(kind)
+            info.signed = self.tables.target.signed(kind)
+
+            for i in 0..<syms.len()
+                syms[i].ty = ctype(TEnum(id))
+    end wide_enumerators
+
+    // Declares the enumerator `en` with its type and value, and returns its symbol.
+    private declare_enumerator(*self, en: Enumerator, ty: CType, value: i64) -> &Sym
+        val s: &Sym = Sym(en.name, SymKind.EnumConst, ty, value, en.span, Linkage.NoLinkage, true, false, false)
+
+        s.deprecated = self.enumerator_deprecation(en.attrs)
+        self.declare_ordinary(s)
+        s
+    end declare_enumerator
+
+    // The value whose bits `v` are, of the integer type `ty`.
+    private value_of(self, v: i64, ty: CType) -> i128 =
+        if v < 0 && !self.tables.target.signed(self.tables.int_kind(ty)) then i128(v) + (i128(1) << 64) else i128(v)
+
+    // Whether the kind `k` holds `v`.
+    private holds(self, k: IntKind, v: i128) -> bool
+        val target = self.tables.target
+
+        if !target.signed(k) then return v >= 0 && v <= i128(target.umax(k))
+
+        v >= i128(target.min(k)) && v <= i128(target.max(k))
+    end holds
+
+    // The wider type an enumerator not written takes when the type of the one before cannot hold its
+    // value (§6.7.3.3p12), of the same signedness.
+    private wider_kind(self, prev: IntKind, v: i128) -> Option[IntKind]
+        val signed = self.tables.target.signed(prev)
+        val first = if signed then Long else ULong
+        val second = if signed then LLong else ULLong
+
+        if self.holds(first, v) then return Some(first)
+
+        if self.holds(second, v) then return Some(second)
+
+        None
+    end wider_kind
+
     // `enum tag : under`, with its enumerators `items` when it is a definition: C23's enum with a fixed
-    // underlying type (§6.7.2.2, D810), read in a header only. It is complete from its first
+    // underlying type (§6.7.3.3, D810), before C23 read in a header only. It is complete from its first
     // declaration; `enum tag : under;` alone declares it, every declaration names the same type, and
     // each enumerator's value must be one that type holds. The enumerators have the enum's own type.
     private fixed_enum_type(*self, tag: string, items: Option[Buf[Enumerator]], under: TypeName, at: Span, alone: bool) -> CType
-        if !self.in_header(under.span) then
+        val c23 = self.tables.target.std.at_least(CStd.C23)
+
+        if !c23 && !self.in_header(under.span) then
             self.err(under.span, "an enum with a fixed underlying type is C23, which cmit reads only in a header")
 
         val k = self.underlying_type(under)
 
-        // C23 §6.7.2.2p6: with no enumerators, the form is a declaration of its own.
+        // C23 §6.7.3.3p6: with no enumerators, the form is a declaration of its own.
         if items.is_none() && !alone then
             self.err(at, s"'enum ${tag} : ${int_name(k)}' declares the enum only alone, as 'enum ${tag} : ${int_name(k)};': elsewhere write 'enum ${tag}'")
 
@@ -1020,22 +1213,33 @@ impl Checker
 
                     val info = self.tables.enums[was.id]
 
+                    if info.defining then
+                        self.err(at, s"nested redefinition of '${tag}'")
+                        return t_error()
+
                     info.fixed match
                         Some(j) ->
                             if j != k then
-                                self.err(at, s"'enum ${tag}' is declared again with the underlying type '${int_name(k)}', not its '${int_name(j)}'")
+                                if c23 then self.err(at, s"enumeration redeclared with different underlying type '${kind_word(k)}' (was '${kind_word(j)}')")
+                                else self.err(at, s"'enum ${tag}' is declared again with the underlying type '${int_name(k)}', not its '${int_name(j)}'")
+
                                 return t_error()
                         None ->
-                            self.err(at, s"'enum ${tag}' was defined with no underlying type, so none may be named for it now")
+                            if c23 then self.err(at, "enumeration previously declared with nonfixed underlying type")
+                            else self.err(at, s"'enum ${tag}' was defined with no underlying type, so none may be named for it now")
+
                             return t_error()
 
                     items match
                         Some(es) ->
                             if info.defined then
-                                self.err(at, s"redefinition of 'enum ${tag}'")
-                                return t_error()
+                                if !c23 then
+                                    self.err(at, s"redefinition of 'enum ${tag}'")
+                                    return t_error()
 
-                            self.fixed_enumerators(was.id, es)
+                                self.redefine_enum(was.id, es, at)
+                            else
+                                self.fixed_enumerators(was.id, es)
                         None -> ()
 
                     return ctype(TEnum(was.id))
@@ -1057,14 +1261,19 @@ impl Checker
     // but an integer type.
     private underlying_type(*self, under: TypeName) -> IntKind
         val t = self.type_name(under)
+        val c23 = self.tables.target.std.at_least(CStd.C23)
 
         t.kind match
             // Nor a bit-precise type (C23 §6.7.3.3p5).
-            TInt(BitInt(_, _)) -> self.err(under.span, s"an enum's underlying type may not be a bit-precise type, as '${self.show(unqual(t))}' is")
+            TInt(BitInt(_, _)) ->
+                if c23 then self.err(under.span, s"'${self.show(unqual(t))}' is an invalid underlying type")
+                else self.err(under.span, s"an enum's underlying type may not be a bit-precise type, as '${self.show(unqual(t))}' is")
             TInt(k) -> return k
             TError -> return IInt
             TEnum(_) -> self.err(under.span, s"an enum's underlying type may not be an enum, as '${self.show(unqual(t))}' is")
-            _ -> self.err(under.span, s"an enum's underlying type must be an integer type, not '${self.show(t)}'")
+            _ ->
+                if c23 then self.err(under.span, s"non-integral type '${self.show(unqual(t))}' is an invalid underlying type")
+                else self.err(under.span, s"an enum's underlying type must be an integer type, not '${self.show(t)}'")
 
         IInt
     end underlying_type
@@ -1078,30 +1287,35 @@ impl Checker
         val target = self.tables.target
         val hi = i128(target.umax(k))
         val lo = if target.signed(k) then -hi - 1 else i128(0)
+        val c23 = target.std.at_least(CStd.C23)
         var next: i128 = 0
 
         info.defined = true
+        info.defining = true
 
         for i in 0..<es.len()
             es[i].value match
                 Some(e) ->
                     self.typed_constant(e, s"the value of enumerator '${es[i].name}'") match
-                        Some((v, ty)) ->
-                            val unsigned64 = v < 0 && !target.signed(self.tables.int_kind(ty))
-
-                            next = if unsigned64 then i128(v) + (i128(1) << 64) else i128(v)
+                        Some((v, ty)) -> next = self.value_of(v, ty)
                         None -> next = lo
                 None -> ()
 
             if next < lo || next > hi then
-                self.err(es[i].span, s"the value of enumerator '${es[i].name}' (${next}) does not fit the enum's underlying type '${int_name(k)}'")
+                if !c23 then
+                    self.err(es[i].span, s"the value of enumerator '${es[i].name}' (${next}) does not fit the enum's underlying type '${int_name(k)}'")
+                elif es[i].value.is_some() then
+                    self.err(es[i].span, s"enumerator value is not representable in the underlying type '${kind_word(k)}'")
+                else
+                    self.err(es[i].span, s"enumerator value ${next} is not representable in the underlying type '${kind_word(k)}'")
+
                 next = lo
 
-            val s: &Sym = Sym(es[i].name, SymKind.EnumConst, ctype(TEnum(id)), i64.wrap(next), es[i].span, Linkage.NoLinkage, true, false, false)
-
-            s.deprecated = self.enumerator_deprecation(es[i].attrs)
-            self.declare_ordinary(s)
+            self.declare_enumerator(es[i], ctype(TEnum(id)), i64.wrap(next))
+            info.consts.push(EnumValue(es[i].name, i64.wrap(next)))
             next += 1
+
+        info.defining = false
     end fixed_enumerators
 
     // -- declarators ------------------------------------------------------------------------------
