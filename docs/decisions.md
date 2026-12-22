@@ -14581,3 +14581,29 @@ enumerator in a `case` label its own flag (`-Wdeprecated-declarations-switch-cas
 one warning for it. (8) The notes clang prints under a warning
 (`note: 'f' has been explicitly marked deprecated here`) are not made.
 **Why:** recorded so the tests and the corpus state which differences are deliberate.
+
+## D1880. An array of a qualified type is so qualified, in every edition
+*2026-12-22 · `c23.md` § 3.9*
+
+**Question:** §6.7.4.1p10 (C23) makes an array type with qualified elements itself qualified, so
+`const int (*p)[3] = &a;` is valid and `typeof_unqual` of a `const int[3]` is `int[3]`. Is it C23 only?
+**Decision:** the pointer rules hold in **every edition**: where two pointed-to types are compared (assignment,
+initialization, arguments, `==`, `<`, `-`, `?:`), an array's element qualifiers count as its own. Adding them is
+silent, dropping them "discards qualifiers" (`void *v = &ca;` among them, which cmit used to take without a word).
+`_Generic` and compatibility of the pointers themselves are unchanged, so `int (*)[3]` and `const int (*)[3]` stay
+two types. `_Atomic` elements stay a different array type. `typeof_unqual` already stripped the elements'.
+**Alternatives:** the C23 rule only under C23, refusing `const int (*p)[3] = &a;` before it, as the standard reads.
+**Why:** clang 21 reads it this way under `-std=c17` as under `-std=c23`, `-pedantic` among them, and the C17
+refusal protected nothing: no object can be written through the more qualified pointer.
+Where cmit differs: clang warns "pointer type mismatch" for `c ? p : &a` with `p` a `const int (*)[3]` and `a` a
+non-const array (and gives `void *`), though not for `c ? &a : &ca`; cmit gives `const int (*)[3]` to both.
+
+## D1881. What follows the list in C23's `va_start` is not looked at
+*2026-12-22 · `c23.md` § 3.9 (D1647)*
+
+**Decision:** `<stdarg.h>`'s C23 `va_start(ap, ...)` expands to `__builtin_va_start(ap, 0)`, and the builtin
+takes one or two arguments without reading the second. A macro's `...` given no argument draws no warning under
+C23 (§6.10.5p4). Where cmit differs from clang 21: clang checks what follows as an expression ("use of undeclared
+identifier"), refuses a third argument, and warns that the second is not the last named parameter; §7.16.1.4 says
+it is neither expanded nor evaluated, so cmit takes anything there silently. An array parameter's outermost size
+is now evaluated on entry to a definition, as clang does (`int a[n++]`); cmit used to drop it.
