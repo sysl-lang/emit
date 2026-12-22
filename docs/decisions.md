@@ -14607,3 +14607,37 @@ C23 (§6.10.5p4). Where cmit differs from clang 21: clang checks what follows as
 identifier"), refuses a third argument, and warns that the second is not the last named parameter; §7.16.1.4 says
 it is neither expanded nor evaluated, so cmit takes anything there silently. An array parameter's outermost size
 is now evaluated on entry to a definition, as clang does (`int a[n++]`); cmit used to drop it.
+
+## D1940. `#elifdef` and `#elifndef` are read in every edition
+*2026-12-22 · `c23.md` § 3.8; supersedes that half of D1639*
+
+**Question:** C17 has neither directive, and ignores an unknown directive in a skipped group. Are they C23 only?
+**Decision:** read in every edition, with no warning.
+**Alternatives:** C23 only (D1639): under `-std=c17`, `#if 0` / `#elifdef YES` / `x` / `#endif` would give
+nothing, as a strict C17 reading has it.
+**Why:** Apple clang 21 reads them under `-std=c17` (warning only with `-pedantic`), so a header written
+against clang that uses them must mean the same to cmit. The C17 program whose meaning differs is one that
+writes a directive C17 does not have inside a skipped group and relies on its being ignored.
+
+## D1941. An empty parameter at the edge of a `__VA_OPT__` operand takes no outer `##`
+*2026-12-22 · `c23.md` § 3.8*
+
+**Question:** with `#define P(X, ...) a ## __VA_OPT__(X b)`, what is `P(, 1)`?
+**Decision:** `ab`. The operand is substituted as a replacement list of its own (§6.10.5.1p7), in which `X`
+is beside no `##`, so it gives nothing and the operand is `b`; the outer `##` then pastes `a` and `b`. The
+same holds at the right edge, `__VA_OPT__(b X) ## c` giving `bc`.
+**Alternatives:** clang 21's `a b` and `b c`, which come of its substituting the operand in the same pass as the
+body, so the outer `##` is consumed by the empty `X`.
+**Why:** the standard's text, and `a ## b` not pasting is a surprise no program can want.
+
+## D1942. Misuse of `__VA_OPT__` is an error, in clang's words
+*2026-12-22 · `c23.md` § 3.8*
+
+**Question:** clang warns, and goes on, where `__VA_OPT__` is outside a variadic macro. What does cmit do?
+**Decision:** an error, "__VA_OPT__ can only appear in the expansion of a variadic macro": in the body of a
+macro without `...`, as a macro's or a parameter's name, after `#undef`, and in the text. `#undef __VA_ARGS__`
+is now refused too, with its own message. `#ifdef __VA_OPT__` answers that it is not defined, silently.
+**Alternatives:** clang's warning.
+**Why:** §6.10.5p5 is a constraint, and `__VA_ARGS__` is already refused. Where cmit differs from clang's text:
+for an operand left unclosed after a keyword cmit says "missing ')' after identifier" where clang names the
+keyword, and the note "to match this '('" carries its place in its words.
