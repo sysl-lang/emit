@@ -1,0 +1,766 @@
+module sh.sysl.emit.cmit
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{str_builder, from_utf8_lossy}
+import sh.sysl.emit.ir as ir
+import sh.sysl.emit.interp as interp
+import sh.sysl.emit.opt.{O0, O1, optimise, module_phase}
+
+// The freestanding headers of C23 (`docs/c23.md` § 3.13, § 3.14 and § 3.16, part 17): `<stdbit.h>`
+// and `<stdckdint.h>` over their builtins, `<stdint.h>`'s width macros, `<float.h>`'s additions and
+// signaling NaNs, `<uchar.h>`'s `char8_t`, `ATOMIC_VAR_INIT`'s removal and each header's version
+// macro. Refusals of `<stdckdint.h>` are Apple clang 21's words; clang has no `<stdbit.h>`.
+
+private val f23 = with_std(darwin_arm64(), CStd.C23)
+private val f17 = with_std(darwin_arm64(), CStd.C17)
+
+// `text` beside cmit's headers as C23 draws exactly the diagnostics `want`.
+private bad(text: string, want: string) = assert_eq(hdr_diags(CStd.C23, text), want)
+
+private fine(text: string) = assert_eq(hdr_diags(CStd.C23, text), "")
+
+private fine17(text: string) = assert_eq(hdr_diags(CStd.C17, text), "")
+
+// `text`, a whole program with `#include <…>` lines, runs as C23 printing `out`: in the interpreter,
+// at `-O1` in it and compiled for the machine.
+private runs(text: string, out: string) = assert_eq(ran_with(text, LowerOptions(), f23, headers = true), s"${out}ret i32 0")
+
+// `text` compiled for the machine only, at `-O0` and `-O1`, printing `out`: for a program that calls
+// libSystem.
+private runs_natively(text: string, out: string)
+    for level in [O0, O1]
+        val l = lowered_unit(text, LowerOptions(), f23, true)
+
+        assert_eq(l.diagnostics(), "")
+        assert_eq(native_ran_at(l.m, level), s"exit 0\n${out}")
+end runs_natively
+
+// -- <stdbit.h> -----------------------------------------------------------------------------------
+
+private bit_c_type(t: string) -> string = t match
+    "uc" -> "unsigned char"
+    "us" -> "unsigned short"
+    "ui" -> "unsigned int"
+    "ul" -> "unsigned long"
+    "ull" -> "unsigned long long"
+    "b8" -> "unsigned _BitInt(8)"
+    "b16" -> "unsigned _BitInt(16)"
+    "b32" -> "unsigned _BitInt(32)"
+    _ -> "unsigned _BitInt(64)"
+
+private bit_width_of(t: string) -> u32 = t match
+    "uc" | "b8" -> u32(8)
+    "us" | "b16" -> u32(16)
+    "ui" | "b32" -> u32(32)
+    _ -> u32(64)
+
+// Whether `t` has typed functions, as the five standard types do.
+private typed(t: string) -> bool = !t.starts_with("b")
+
+// 0, 1, the type's largest, and each power of two with its neighbours, as `w`-bit values.
+private bit_values(w: u32) -> Buf[u64]
+    val max = if w == 64 then ~u64(0) else (u64(1) << w) - 1
+    var out: Buf[u64] = buf()
+
+    out.push(u64(0))
+    out.push(max)
+    out.push(max - 1)
+
+    for i in 0..<w
+        val p = u64(1) << i
+
+        out.push(p)
+        out.push(p - 1)
+        out.push((p + 1) & max)
+
+    out
+end bit_values
+
+// What each family answers, worked out one bit at a time in C, the check's own definition of them.
+private val BIT_REFERENCE = raw"""
+    int putchar(int);
+    static int bit(unsigned long long v, int i) { return (int)((v >> i) & 1); }
+    static unsigned long long ref(int f, unsigned long long v, int w) {
+        unsigned long long all = w == 64 ? ~0ull : (1ull << w) - 1;
+        unsigned long long inv = ~v & all;
+        int i, lz = 0, lo = 0, tz = 0, to = 0, ones = 0;
+        for (i = w - 1; i >= 0 && !bit(v, i); i--) lz++;
+        for (i = w - 1; i >= 0 && bit(v, i); i--) lo++;
+        for (i = 0; i < w && !bit(v, i); i++) tz++;
+        for (i = 0; i < w && bit(v, i); i++) to++;
+        for (i = 0; i < w; i++) ones += bit(v, i);
+        switch (f) {
+        case 0: return lz;
+        case 1: return lo;
+        case 2: return tz;
+        case 3: return to;
+        case 4: return inv == 0 ? 0 : lo + 1;
+        case 5: return v == 0 ? 0 : lz + 1;
+        case 6: return inv == 0 ? 0 : to + 1;
+        case 7: return v == 0 ? 0 : tz + 1;
+        case 8: return w - ones;
+        case 9: return ones;
+        case 10: return ones == 1;
+        case 11: return w - lz;
+        case 12: return v == 0 ? 0 : 1ull << (w - 1 - lz);
+        }
+        if (v <= 1) return 1;
+        for (i = 0; i < w; i++) if ((1ull << i) >= v) return 1ull << i;
+        return 0;
+    }
+    static void put(int v) { if (v >= 10) put(v / 10); putchar('0' + v % 10); }
+    """
+
+// A program checking every family at type `t` over every value: the type-generic macro, the typed
+// function and the constant folded into a static table, against the reference.
+private bit_program(t: string, popcnt: bool) -> string
+    val ct = bit_c_type(t)
+    val w = bit_width_of(t)
+    val vals = bit_values(w)
+    var b = str_builder()
+
+    b.push("#include <stdbit.h>\n")
+    b.push(BIT_REFERENCE)
+    b.push(s"static ${ct} const vals[] = {")
+
+    for i in 0..<vals.len() do b.push(s" (${ct})${vals[i]}ULL,")
+
+    b.push("};\n")
+
+    val families = stdbit_families()
+
+    for k in 0..<families.len
+        if counts_bits(families[k]) != popcnt then continue
+
+        b.push(s"static unsigned long long const folded_${families[k]}[] = {")
+
+        for i in 0..<vals.len() do b.push(s" stdc_${families[k]}((${ct})${vals[i]}ULL),")
+
+        b.push("};\n")
+
+    b.push("int main(void) {\n  int fails = 0, n = 0;\n")
+    b.push(s"  for (int i = 0; i < ${vals.len()}; i++) {\n    volatile ${ct} x = vals[i];\n")
+
+    for k in 0..<families.len
+        val f = families[k]
+
+        if counts_bits(f) != popcnt then continue
+
+        b.push(s"    { unsigned long long r = ref(${k}, (unsigned long long)x, ${w});\n")
+        b.push(s"      if (stdc_${f}(x) != r) fails++;\n      if (folded_${f}[i] != r) fails++;\n")
+
+        if typed(t) then b.push(s"      if (stdc_${f}_${t}(x) != r) fails++;\n")
+
+        b.push("      n++; }\n")
+
+    b.push("  }\n  put(fails); putchar(' '); put(n); putchar('\\n');\n  return 0;\n}\n")
+    b.finish()
+end bit_program
+
+// The families lowered to `popcnt`, which EMIT's AArch64 back end does not select yet.
+private counts_bits(f: string) -> bool = f == "count_zeros" || f == "count_ones" || f == "has_single_bit"
+
+// The other eleven families run everywhere; the three that count bits run in the interpreter and at
+// `-O1` in it.
+private bit_type_runs(t: string)
+    val n = bit_values(bit_width_of(t)).len()
+
+    runs(bit_program(t, false), s"0 ${n * 11}\n")
+    interpreted(bit_program(t, true), s"0 ${n * 3}\n")
+end bit_type_runs
+
+// `text` lowered and run in the interpreter, and at `-O1` in it, printing `out`.
+private interpreted(text: string, out: string)
+    for level in [O0, O1]
+        val l = lowered_unit(text, LowerOptions(), f23, true)
+
+        assert_eq(l.diagnostics(), "")
+
+        if level == O1
+            module_phase(l.m, level)
+            assert_eq(optimise(l.m, level, (name: string) -> ir.verify_text(l.m)), "")
+
+        val o = interp.run_func(l.m, "main", buf(), interp.default_options())
+
+        assert_eq(from_utf8_lossy(o.output.view()) + o.text(), s"${out}ret i32 0")
+end interpreted
+
+// TODO: un-ignore when EMIT's AArch64 selection lowers `popcnt` through the SIMD `cnt`.
+@test(ignore: "EMIT's AArch64 back end does not select popcnt yet")
+the_popcnt_families_run_compiled_for_the_machine()
+    for t in ["uc", "us", "ui", "ul", "ull", "b8", "b16", "b32", "b64"]
+        runs(bit_program(t, true), s"0 ${bit_values(bit_width_of(t)).len() * 3}\n")
+
+@test
+every_stdbit_family_answers_for_unsigned_char() = bit_type_runs("uc")
+
+@test
+every_stdbit_family_answers_for_unsigned_short() = bit_type_runs("us")
+
+@test
+every_stdbit_family_answers_for_unsigned_int() = bit_type_runs("ui")
+
+@test
+every_stdbit_family_answers_for_unsigned_long() = bit_type_runs("ul")
+
+@test
+every_stdbit_family_answers_for_unsigned_long_long() = bit_type_runs("ull")
+
+@test
+every_stdbit_family_answers_for_unsigned_bitint_8() = bit_type_runs("b8")
+
+@test
+every_stdbit_family_answers_for_unsigned_bitint_16() = bit_type_runs("b16")
+
+@test
+every_stdbit_family_answers_for_unsigned_bitint_32() = bit_type_runs("b32")
+
+@test
+every_stdbit_family_answers_for_unsigned_bitint_64() = bit_type_runs("b64")
+
+// `bit_ceil` of a value whose power of two does not fit its type is 0, at run time and folded.
+@test
+bit_ceil_past_the_type_is_zero()
+    runs("#include <stdbit.h>\nint putchar(int);\nstatic_assert(stdc_bit_ceil((unsigned char)129) == 0);\nstatic_assert(stdc_bit_ceil((unsigned char)128) == 128);\n" +
+        "static_assert(stdc_bit_ceil(0x80000001u) == 0);\nstatic_assert(stdc_bit_ceil(0x8000000000000001ULL) == 0);\n" +
+        "int main(void) { volatile unsigned char c = 129; volatile unsigned u = 0x80000001u; volatile unsigned long long v = 0x8000000000000001ULL;\n" +
+        "putchar(stdc_bit_ceil(c) == 0 ? 'y' : 'n'); putchar(stdc_bit_ceil(u) == 0 ? 'y' : 'n'); putchar(stdc_bit_ceil(v) == 0 ? 'y' : 'n'); putchar('\\n'); return 0; }\n", "yyy\n")
+
+// Each count is an `unsigned int`, `has_single_bit` a `bool`, and `bit_floor` and `bit_ceil` of the
+// operand's type, for the generic form and the typed functions.
+@test
+stdbit_results_have_the_standard_types()
+    var b = str_builder()
+
+    b.push("#include <stdbit.h>\n#define T(e, R) static_assert(_Generic((e), R: 1, default: 0))\n")
+
+    for t in ["uc", "us", "ui", "ul", "ull"]
+        val ct = bit_c_type(t)
+
+        for f in stdbit_families()
+            val want = if f == "bit_floor" || f == "bit_ceil" then ct elif f == "has_single_bit" then "bool" else "unsigned int"
+
+            b.push(s"T(stdc_${f}((${ct})1), ${want});\nT(stdc_${f}_${t}(1), ${want});\n")
+
+    fine(b.finish())
+end stdbit_results_have_the_standard_types
+
+// A typed function is a function, whose address a program may take; the builtin's result folds to a
+// constant expression, an array size or a `case` label.
+@test
+stdbit_typed_names_are_functions_and_constants_are_constant()
+    fine("#include <stdbit.h>\nunsigned int (*p)(unsigned int) = &stdc_leading_zeros_ui;\nbool (*q)(unsigned char) = stdc_has_single_bit_uc;\n" +
+        "char a[stdc_count_ones(7u)];\nstatic_assert(sizeof a == 3);\nint f(int n) { switch (n) { case stdc_bit_width(255u): return 1; } return 0; }\n")
+
+    runs("#include <stdbit.h>\nint putchar(int);\nint main(void) { unsigned int (*volatile p)(unsigned int) = &stdc_trailing_zeros_ui; putchar('0' + p(8)); putchar('\\n'); return 0; }\n",
+        "3\n")
+end stdbit_typed_names_are_functions_and_constants_are_constant
+
+// The operand is evaluated once.
+@test
+a_stdbit_operand_is_evaluated_once()
+    runs("#include <stdbit.h>\nint putchar(int);\nstatic unsigned n;\nstatic unsigned next(void) { n++; return 6; }\n" +
+        "int main(void) { putchar('0' + stdc_bit_width(next())); putchar('0' + stdc_bit_ceil(next())); putchar('0' + n); putchar('\\n'); return 0; }\n", "382\n")
+
+@test
+stdbit_refuses_every_type_but_an_unsigned_one()
+    for (type_, shown) in [("int", "int"), ("long", "long"), ("char", "char"), ("signed char", "signed char"), ("bool", "_Bool"),
+            ("double", "double"), ("_BitInt(16)", "_BitInt(16)"), ("unsigned _BitInt(17)", "unsigned _BitInt(17)"),
+            ("unsigned _BitInt(7)", "unsigned _BitInt(7)"), ("unsigned _BitInt(128)", "unsigned _BitInt(128)"), ("int *", "int *"),
+            ("enum e", "enum e")]
+        bad(s"#include <stdbit.h>\nenum e { E };\nvoid f(${type_} x) { stdc_leading_zeros(x); }\n",
+            s"t.c:3:${33 + type_.len}: 'stdc_leading_zeros' operand must be an unsigned integer type other than bool ('${shown}' invalid)\n")
+end stdbit_refuses_every_type_but_an_unsigned_one
+
+@test
+every_stdbit_refusal_names_its_family()
+    for f in stdbit_families()
+        bad(s"#include <stdbit.h>\nvoid g(int x) { stdc_${f}(x); }\n",
+            s"t.c:2:${23 + f.len}: 'stdc_${f}' operand must be an unsigned integer type other than bool ('int' invalid)\n")
+
+@test
+a_stdbit_builtin_takes_one_argument()
+    bad("void f(void) { __builtin_stdc_bit_width(); }\n", "t.c:1:16: too few arguments to function call, expected 1, have 0\n")
+    bad("void f(void) { __builtin_stdc_bit_width(1u, 2u); }\n", "t.c:1:16: too many arguments to function call, expected 1, have 2\n")
+    bad("void f(void) { __builtin_stdc_bit_width(missing); }\n", "t.c:1:41: 'missing' is not declared\n")
+
+@test
+has_builtin_knows_the_stdbit_and_ckd_builtins()
+    for f in stdbit_families()
+        fine(s"#if !__has_builtin(__builtin_stdc_${f})\n#error no\n#endif\n")
+
+    for name in ["__builtin_ckd_add", "__builtin_ckd_sub", "__builtin_ckd_mul", "__builtin_nans", "__builtin_nansf", "__builtin_nansl"]
+        fine(s"#if !__has_builtin(${name})\n#error no\n#endif\n")
+
+    assert_eq(stdc_family("__builtin_stdc_"), None)
+    assert_eq(stdc_family("__builtin_stdc_nothing"), None)
+    assert_eq(ckd_op("__builtin_ckd_div"), None)
+end has_builtin_knows_the_stdbit_and_ckd_builtins
+
+@test
+stdbit_defines_its_version_and_the_endian_macros()
+    val text = "#include <stdbit.h>\nstatic_assert(__STDC_VERSION_STDBIT_H__ == 202311L);\nstatic_assert(__STDC_ENDIAN_LITTLE__ == 1234 && __STDC_ENDIAN_BIG__ == 4321);\n" +
+        "static_assert(__STDC_ENDIAN_NATIVE__ == __STDC_ENDIAN_LITTLE__ && __STDC_ENDIAN_NATIVE__ == __BYTE_ORDER__);\n"
+
+    fine(text)
+    fine17("#include <stdbit.h>\n_Static_assert(__STDC_VERSION_STDBIT_H__ == 202311L && stdc_bit_width(5u) == 3, \"\");\n")
+end stdbit_defines_its_version_and_the_endian_macros
+
+// -- <stdckdint.h> --------------------------------------------------------------------------------
+
+private val int_types = ["signed char", "unsigned char", "short", "unsigned short", "int", "unsigned int", "long",
+    "unsigned long", "long long", "unsigned long long"]
+
+private int_values(t: string) -> []string = t match
+    "signed char" -> ["0", "1", "-1", "2", "127", "-128"]
+    "unsigned char" -> ["0", "1", "2", "255", "127", "128"]
+    "short" -> ["0", "1", "-1", "2", "32767", "-32768"]
+    "unsigned short" -> ["0", "1", "2", "65535", "32767", "32768"]
+    "int" -> ["0", "1", "-1", "2", "2147483647", "(-2147483647 - 1)"]
+    "unsigned int" -> ["0", "1", "2", "4294967295U", "2147483647U", "2147483648U"]
+    "long" | "long long" -> ["0", "1", "-1", "2", "9223372036854775807LL", "(-9223372036854775807LL - 1)"]
+    _ -> ["0", "1", "2", "18446744073709551615ULL", "9223372036854775807ULL", "9223372036854775808ULL"]
+
+private is_unsigned_c(t: string) -> bool = t.starts_with("unsigned")
+
+// What `ckd_<op>` must do, in 128-bit arithmetic: a product of two unsigned values alone needs the
+// unsigned type. `r` is the stored result and `o` the returned flag, read against `bits` and `sg` of
+// the result's type.
+private val CKD_JUDGE = raw"""
+    #include <stdckdint.h>
+    int putchar(int);
+    typedef _BitInt(128) W;
+    typedef unsigned _BitInt(128) U;
+    static int fails, checks;
+    static void put(int v) { if (v >= 10) put(v / 10); putchar('0' + v % 10); }
+    static void judge(int op, int uu, W a, W b, W got, int o, int bits, int sg) {
+        U mask = ((U)1 << bits) - 1;
+        U w;
+        int over;
+        if (uu && op == 2) {
+            w = (U)a * (U)b;
+            over = w > (sg ? mask >> 1 : mask);
+        } else {
+            W m = op == 0 ? a + b : op == 1 ? a - b : a * b;
+            W hi = sg ? (W)(mask >> 1) : (W)mask;
+            W lo = sg ? -hi - 1 : 0;
+            over = m < lo || m > hi;
+            w = (U)m;
+        }
+        U low = w & mask;
+        W want = sg && (low >> (bits - 1)) != 0 ? (W)low - ((W)1 << bits) : (W)low;
+        checks++;
+        if (o != over || got != want) fails++;
+    }
+    """
+
+// Every pairing of operand types in `types`, both signs, with every result type in it, over extreme
+// values: one function each, so a failure is in one.
+private ckd_program(op: int, name: string, types: []const string) -> string
+    var b = str_builder()
+
+    b.push(CKD_JUDGE)
+
+    for i in 0..<types.len
+        b.push(s"static const ${types[i]} v${i}[] = {")
+
+        for v in int_values(types[i]) do b.push(s" ${v},")
+
+        b.push("};\n")
+
+    var calls = str_builder()
+
+    for i in 0..<types.len
+        for j in 0..<types.len
+            for k in 0..<types.len
+                val a = types[i]
+                val bt = types[j]
+                val r = types[k]
+                val uu = if is_unsigned_c(a) && is_unsigned_c(bt) then 1 else 0
+                val sg = if is_unsigned_c(r) then 0 else 1
+
+                b.push(s"static void f${i}_${j}_${k}(void) { for (int x = 0; x < 6; x++) for (int y = 0; y < 6; y++) { volatile ${a} a = v${i}[x]; volatile ${bt} b = v${j}[y]; ${r} r;\n")
+                b.push(s"  int o = ckd_${name}(&r, a, b); judge(${op}, ${uu}, a, b, r, o, sizeof(r) * 8, ${sg}); } }\n")
+                calls.push(s"  f${i}_${j}_${k}();\n")
+
+    b.push("int main(void) {\n")
+    b.push(calls.finish())
+    b.push("  put(fails); putchar(' '); put(checks); putchar('\\n');\n  return 0;\n}\n")
+    b.finish()
+end ckd_program
+
+// All ten types: a thousand pairings, compiled for the machine.
+private ckd_every_pairing(op: int, name: string)
+    val l = lowered_unit(ckd_program(op, name, int_types), LowerOptions(), f23, true)
+
+    assert_eq(l.diagnostics(), "")
+    assert_eq(native_ran_at(l.m, O0), "exit 0\n0 36000\n")
+end ckd_every_pairing
+
+// Four types, both signs, at both ends of the widths: the interpreter, `-O1` in it and the machine
+// agree.
+private val few_types = ["signed char", "unsigned int", "long", "unsigned long long"]
+
+@test
+ckd_add_agrees_with_exact_arithmetic_for_every_pairing() = ckd_every_pairing(0, "add")
+
+@test
+ckd_sub_agrees_with_exact_arithmetic_for_every_pairing() = ckd_every_pairing(1, "sub")
+
+@test
+ckd_mul_agrees_with_exact_arithmetic_for_every_pairing() = ckd_every_pairing(2, "mul")
+
+@test
+ckd_add_agrees_in_the_interpreter_and_optimised() = runs(ckd_program(0, "add", few_types), "0 2304\n")
+
+@test
+ckd_sub_agrees_in_the_interpreter_and_optimised() = runs(ckd_program(1, "sub", few_types), "0 2304\n")
+
+@test
+ckd_mul_agrees_in_the_interpreter_and_optimised() = runs(ckd_program(2, "mul", few_types), "0 2304\n")
+
+// Constant operands are folded by the optimiser and give the same answers; the returned flag is a
+// `bool`, the arguments are evaluated once, and a `volatile` result is stored.
+@test
+ckd_calls_of_constants_and_of_side_effects()
+    runs("#include <stdckdint.h>\n#include <limits.h>\nint putchar(int);\nstatic int n;\nstatic int next(void) { return ++n; }\n" +
+        "static_assert(_Generic(ckd_add((int *)0, 1, 2), bool: 1, default: 0));\n" +
+        "int main(void) { int r; volatile int v;\n" +
+        "putchar(ckd_add(&r, INT_MAX, 1) ? 'y' : 'n'); putchar(r == INT_MIN ? 'y' : 'n');\n" +
+        "putchar(ckd_sub(&r, 7, 9) ? 'y' : 'n'); putchar(r == -2 ? 'y' : 'n');\n" +
+        "putchar(ckd_mul(&v, 65536, 65536) ? 'y' : 'n'); putchar(v == 0 ? 'y' : 'n');\n" +
+        "putchar(ckd_add(&r, next(), next()) ? 'y' : 'n'); putchar(r == 3 && n == 2 ? 'y' : 'n');\n" +
+        "int *p = &r; int calls = 0; (void)ckd_add((calls++, p), 1, 1); putchar(calls == 1 && r == 2 ? 'y' : 'n');\n" +
+        "putchar('\\n'); return 0; }\n", "yynyyynyy\n")
+
+// The operand may be an `_Atomic` object, whose value is read; C17 has the header too, as clang's.
+@test
+ckd_reads_an_atomic_operand_and_is_there_in_c17()
+    fine("#include <stdckdint.h>\nstatic_assert(__STDC_VERSION_STDCKDINT_H__ == 202311L);\nvoid f(void) { _Atomic int a = 1; const int c = 2; volatile short s = 3; int r; ckd_add(&r, a, c); ckd_mul(&r, s, s); }\n")
+    fine17("#include <stdckdint.h>\n_Static_assert(__STDC_VERSION_STDCKDINT_H__ == 202311L, \"\");\nvoid f(void) { int r; _Bool b = ckd_add(&r, 1, 2); (void)b; }\n")
+
+private val CKD_PRELUDE = "#include <stdckdint.h>\nenum e { E };\n\nstruct s { int x; };\n"
+
+// `call` on line 5, after `decls`, is refused at column `col`.
+private ckd_refused(decls: string, call: string, col: int, want: string) =
+    bad(CKD_PRELUDE + s"void g(${decls}) { ${call}; }\n", s"t.c:5:${col}: ${want}\n")
+
+private operand_refusal(shown: string) -> string =
+    s"operand argument to checked integer operation must be an integer type other than plain 'char', 'bool', bit-precise, or an enumeration ('${shown}' invalid)"
+
+private result_refusal(shown: string) -> string =
+    s"result argument to checked integer operation must be a pointer to a non-const integer type other than plain 'char', 'bool', bit-precise, or an enumeration ('${shown}' invalid)"
+
+@test
+ckd_refuses_every_other_operand()
+    for (type_, shown) in [("char", "char"), ("bool", "_Bool"), ("enum e", "enum e"), ("_BitInt(8)", "_BitInt(8)"),
+            ("unsigned _BitInt(40)", "unsigned _BitInt(40)"), ("double", "double"), ("float", "float"), ("struct s", "struct s"),
+            ("int *", "int *")]
+        val head = s"void g(int *r, ${type_} x) { "
+
+        // As the first operand, and as the second.
+        bad(CKD_PRELUDE + head + "ckd_add(r, x, 2); }\n", s"t.c:5:${head.len + 12}: ${operand_refusal(shown)}\n")
+        bad(CKD_PRELUDE + head + "ckd_sub(r, 2, x); }\n", s"t.c:5:${head.len + 15}: ${operand_refusal(shown)}\n")
+end ckd_refuses_every_other_operand
+
+@test
+ckd_refuses_every_other_result()
+    for (type_, shown) in [("char *", "char *"), ("bool *", "_Bool *"), ("enum e *", "enum e *"), ("_BitInt(8) *", "_BitInt(8) *"),
+            ("const int *", "const int *"), ("_Atomic int *", "_Atomic(int) *"), ("float *", "float *"), ("struct s *", "struct s *"),
+            ("int **", "int **"), ("void *", "void *"), ("int", "int")]
+        val head = s"void g(${type_} r) { "
+
+        bad(CKD_PRELUDE + head + "ckd_mul(r, 1, 2); }\n", s"t.c:5:${head.len + 9}: ${result_refusal(shown)}\n")
+end ckd_refuses_every_other_result
+
+// Only the first refusal is given: the operands before the result, the left before the right.
+@test
+ckd_reports_the_first_refusal_only()
+    // Line 5 is `void g(<decls>) { ckd_add(r, a, b); }`: `a` is at column 23 past the decls, `b` three on.
+    ckd_refused("char *r, bool a, double b", "ckd_add(r, a, b)", 48, operand_refusal("_Bool"))
+    ckd_refused("char *r, int a, double b", "ckd_add(r, a, b)", 50, operand_refusal("double"))
+
+@test
+a_ckd_builtin_takes_three_arguments()
+    bad("void f(int *r) { __builtin_ckd_add(r, 1); }\n", "t.c:1:18: too few arguments to function call, expected 3, have 2\n")
+    bad("void f(int *r) { __builtin_ckd_sub(r, 1, 2, 3); }\n", "t.c:1:18: too many arguments to function call, expected 3, have 4\n")
+    bad("void f(int *r) { __builtin_ckd_mul(r, missing, 2); }\n", "t.c:1:39: 'missing' is not declared\n")
+
+// `__builtin_add_overflow` keeps clang's rules, which take `_BitInt` and plain `char`.
+@test
+add_overflow_still_takes_bitint_and_char()
+    fine("void f(void) { _BitInt(8) r; char c = 1; (void)__builtin_add_overflow(c, 2, &r); }\n")
+
+// -- <stdint.h> -----------------------------------------------------------------------------------
+
+private val width_types: []string = ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"]
+
+@test
+stdint_width_macros_are_the_types_widths()
+    var b = str_builder()
+
+    b.push("#include <stdint.h>\n#include <stddef.h>\n#include <signal.h>\n#include <wchar.h>\n")
+    b.push("#define W(m, T) static_assert(m == sizeof(T) * 8)\n")
+
+    for n in ["8", "16", "32", "64"]
+        for sign in ["", "U"]
+            val t = if sign == "" then "int" else "uint"
+
+            b.push(s"W(${sign}INT${n}_WIDTH, ${t}${n}_t);\nW(${sign}INT_LEAST${n}_WIDTH, ${t}_least${n}_t);\nW(${sign}INT_FAST${n}_WIDTH, ${t}_fast${n}_t);\n")
+
+    b.push("W(INTPTR_WIDTH, intptr_t);\nW(UINTPTR_WIDTH, uintptr_t);\nW(INTMAX_WIDTH, intmax_t);\nW(UINTMAX_WIDTH, uintmax_t);\n")
+    b.push("W(PTRDIFF_WIDTH, ptrdiff_t);\nW(SIZE_WIDTH, size_t);\nW(SIG_ATOMIC_WIDTH, sig_atomic_t);\nW(WCHAR_WIDTH, wchar_t);\nW(WINT_WIDTH, wint_t);\n")
+    b.push("static_assert(__STDC_VERSION_STDINT_H__ == 202311L);\n#if UINT64_WIDTH != 64\n#error no\n#endif\n")
+    fine(b.finish())
+end stdint_width_macros_are_the_types_widths
+
+private val WIDTH_NAMES = ["INT8_WIDTH", "UINT8_WIDTH", "INT16_WIDTH", "UINT16_WIDTH", "INT32_WIDTH", "UINT32_WIDTH", "INT64_WIDTH",
+    "UINT64_WIDTH", "INT_LEAST8_WIDTH", "UINT_LEAST8_WIDTH", "INT_LEAST16_WIDTH", "UINT_LEAST16_WIDTH", "INT_LEAST32_WIDTH",
+    "UINT_LEAST32_WIDTH", "INT_LEAST64_WIDTH", "UINT_LEAST64_WIDTH", "INT_FAST8_WIDTH", "UINT_FAST8_WIDTH", "INT_FAST16_WIDTH",
+    "UINT_FAST16_WIDTH", "INT_FAST32_WIDTH", "UINT_FAST32_WIDTH", "INT_FAST64_WIDTH", "UINT_FAST64_WIDTH", "INTPTR_WIDTH",
+    "UINTPTR_WIDTH", "INTMAX_WIDTH", "UINTMAX_WIDTH", "PTRDIFF_WIDTH", "SIZE_WIDTH", "SIG_ATOMIC_WIDTH", "WCHAR_WIDTH", "WINT_WIDTH",
+    "__STDC_VERSION_STDINT_H__"]
+
+// Each name in `names` is undefined after `#include <header>` as C17, so a program may define it.
+private absent_in_c17(header: string, names: []const string)
+    var b = str_builder()
+
+    b.push(s"#include <${header}>\n")
+
+    for n in names do b.push(s"#ifdef ${n}\n#error ${n}\n#endif\n")
+
+    fine17(b.finish())
+end absent_in_c17
+
+@test
+stdint_has_no_width_macros_in_c17() = absent_in_c17("stdint.h", WIDTH_NAMES)
+
+// -- <float.h> ------------------------------------------------------------------------------------
+
+private val FLOAT_NAMES = ["FLT_NORM_MAX", "DBL_NORM_MAX", "LDBL_NORM_MAX", "FLT_IS_IEC_60559", "DBL_IS_IEC_60559",
+    "LDBL_IS_IEC_60559", "FLT_SNAN", "DBL_SNAN", "LDBL_SNAN", "INFINITY", "NAN", "__STDC_VERSION_FLOAT_H__"]
+
+@test
+float_h_has_no_c23_macros_in_c17() = absent_in_c17("float.h", FLOAT_NAMES)
+
+@test
+float_h_defines_the_c23_macros()
+    fine("#include <float.h>\nstatic_assert(__STDC_VERSION_FLOAT_H__ == 202311L);\n" +
+        "static_assert(_Generic(FLT_NORM_MAX, float: 1, default: 0) && _Generic(DBL_NORM_MAX, double: 1, default: 0) && _Generic(LDBL_NORM_MAX, long double: 1, default: 0));\n" +
+        "static_assert(FLT_IS_IEC_60559 == 1 && DBL_IS_IEC_60559 == 1 && LDBL_IS_IEC_60559 == 1);\n#if FLT_IS_IEC_60559 != 1\n#error no\n#endif\n" +
+        "static_assert(_Generic(FLT_SNAN, float: 1, default: 0) && _Generic(DBL_SNAN, double: 1, default: 0) && _Generic(LDBL_SNAN, long double: 1, default: 0));\n" +
+        "static_assert(_Generic(INFINITY, float: 1, default: 0) && _Generic(NAN, float: 1, default: 0));\n")
+
+    runs("#include <float.h>\nint putchar(int);\nstatic float a = FLT_NORM_MAX, i = INFINITY, n = NAN;\nint main(void) {\n" +
+        "putchar(a == FLT_MAX ? 'y' : 'n'); putchar(DBL_NORM_MAX == DBL_MAX ? 'y' : 'n'); putchar(LDBL_NORM_MAX == LDBL_MAX ? 'y' : 'n');\n" +
+        "putchar(i > FLT_MAX ? 'y' : 'n'); putchar(n != n ? 'y' : 'n'); putchar('\\n'); return 0; }\n", "yyyyy\n")
+
+// The bits of each signaling NaN, at file scope, negated, and in an automatic object: the quiet bit
+// clear, the payload the one bit below it, as clang writes them; converted to a wider type it is
+// quieted.
+private val SNAN_PROGRAM = raw"""
+    #include <float.h>
+    int putchar(int);
+    static void hex(unsigned long long v) { if (v >= 16) hex(v / 16); putchar("0123456789abcdef"[v % 16]); }
+    static float f = FLT_SNAN, nf = -FLT_SNAN, pf = +FLT_SNAN;
+    static double d = DBL_SNAN, nd = -DBL_SNAN;
+    static long double ld = LDBL_SNAN;
+    static unsigned fbits(float x) { union { float f; unsigned u; } v = { x }; return v.u; }
+    static unsigned long long dbits(double x) { union { double f; unsigned long long u; } v = { x }; return v.u; }
+    static void line(unsigned long long v) { hex(v); putchar('\n'); }
+    int main(void) {
+        union { float f; unsigned u; } a = { FLT_SNAN };
+        union { double f; unsigned long long u; } b = { DBL_SNAN };
+        line(*(unsigned *)&f); line(*(unsigned *)&nf); line(*(unsigned *)&pf);
+        line(*(unsigned long long *)&d); line(*(unsigned long long *)&nd); line(*(unsigned long long *)&ld);
+        line(a.u); line(b.u);
+        return 0;
+    }
+    """
+
+@test
+signaling_nans_keep_their_bits()
+    runs(SNAN_PROGRAM, "7fa00000\nffa00000\n7fa00000\n7ff4000000000000\nfff4000000000000\n7ff4000000000000\n7fa00000\n7ff4000000000000\n")
+
+// `float_bits` of a signaling NaN keeps it signaling in binary32 and leaves every other value as the
+// host's conversion does.
+@test
+float_bits_keeps_a_signaling_nan()
+    assert_eq(float_bits(true, real.from_bits(SIGNALING_NAN)), u64(0x7FA0_0000))
+    assert_eq(float_bits(true, real.from_bits(0xFFF4_0000_0000_0000)), u64(0xFFA0_0000))
+    assert_eq(float_bits(false, real.from_bits(SIGNALING_NAN)), SIGNALING_NAN)
+    assert_eq(float_bits(true, real.from_bits(CANONICAL_NAN)), u64(0x7FC0_0000))
+    assert_eq(float_bits(true, 1.0), u64(0x3F80_0000))
+    assert(is_signaling(real.from_bits(SIGNALING_NAN)))
+    assert(!is_signaling(real.from_bits(CANONICAL_NAN)))
+    assert(!is_signaling(1.0))
+end float_bits_keeps_a_signaling_nan
+
+@test
+a_signaling_nan_builtin_takes_only_the_empty_payload()
+    fine("float a = __builtin_nansf(\"\"), b = __builtin_nansf(\"0\"); double c = __builtin_nans(\"\"); long double d = __builtin_nansl(\"\");\n")
+    bad("float a = __builtin_nansf(\"1\");\n", "t.c:1:27: '__builtin_nansf' takes the empty string or a payload of 0 here: cmit makes only the signaling NaN of an empty payload\n")
+    bad("float a = __builtin_nans(\"x\");\n", "t.c:1:26: '__builtin_nans' takes the empty string or a payload of 0 here: cmit makes only the signaling NaN of an empty payload\n")
+    bad("float a = __builtin_nansl();\n", "t.c:1:11: too few arguments to function call, expected 1, have 0\n")
+    bad("float a = __builtin_nanf(\"1\");\n", "t.c:1:26: '__builtin_nanf' takes the empty string or a payload of 0 here: cmit makes only the canonical quiet NaN\n")
+
+// `<float.h>` and `<math.h>` in either order give the same `INFINITY` and `NAN`, under each edition,
+// with no redefinition refused.
+@test
+float_h_and_math_h_agree_in_either_order()
+    for order in ["#include <float.h>\n#include <math.h>\n", "#include <math.h>\n#include <float.h>\n",
+            "#include <float.h>\n#include <math.h>\n#include <float.h>\n"]
+        val text = order + "static float a = INFINITY, b = NAN;\n_Static_assert(_Generic(INFINITY, float: 1, default: 0) && _Generic(NAN, float: 1, default: 0), \"\");\n"
+
+        fine(text)
+        fine17(text)
+        runs(order + "int putchar(int);\nstatic float i = INFINITY, n = NAN;\nint main(void) { putchar(i > FLT_MAX ? 'y' : 'n'); putchar(n != n ? 'y' : 'n'); putchar('\\n'); return 0; }\n",
+            "yy\n")
+end float_h_and_math_h_agree_in_either_order
+
+// -- <stdatomic.h> --------------------------------------------------------------------------------
+
+@test
+atomic_var_init_is_gone_under_c23()
+    fine("#include <stdatomic.h>\n#ifdef ATOMIC_VAR_INIT\n#error no\n#endif\nstatic_assert(__STDC_VERSION_STDATOMIC_H__ == 202311L);\n")
+    fine17("#include <stdatomic.h>\natomic_int a = ATOMIC_VAR_INIT(3);\n#ifdef __STDC_VERSION_STDATOMIC_H__\n#error no\n#endif\n")
+
+@test
+atomic_char8_t_is_c23()
+    fine("#include <stdatomic.h>\n#include <uchar.h>\nstatic_assert(ATOMIC_CHAR8_T_LOCK_FREE == 2);\natomic_char8_t a;\nstatic_assert(sizeof(a) == 1 && _Generic((typeof_unqual(a))0, unsigned char: 1, default: 0));\n")
+    absent_in_c17("stdatomic.h", ["ATOMIC_CHAR8_T_LOCK_FREE", "__CHAR8_TYPE__", "__CLANG_ATOMIC_CHAR8_T_LOCK_FREE",
+        "__GCC_ATOMIC_CHAR8_T_LOCK_FREE"])
+    fine17("#include <stdatomic.h>\ntypedef int atomic_char8_t;\n")
+    fine("static_assert(__CLANG_ATOMIC_CHAR8_T_LOCK_FREE == 2 && __GCC_ATOMIC_CHAR8_T_LOCK_FREE == 2);\n__CHAR8_TYPE__ c;\nstatic_assert(_Generic(c, unsigned char: 1, default: 0));\n")
+end atomic_char8_t_is_c23
+
+// -- the version macros ---------------------------------------------------------------------------
+
+@test
+each_changed_header_states_its_version_under_c23_only()
+    for (header, name) in [("limits.h", "__STDC_VERSION_LIMITS_H__"), ("stdarg.h", "__STDC_VERSION_STDARG_H__"),
+            ("stddef.h", "__STDC_VERSION_STDDEF_H__"), ("stdint.h", "__STDC_VERSION_STDINT_H__"),
+            ("float.h", "__STDC_VERSION_FLOAT_H__"), ("stdatomic.h", "__STDC_VERSION_STDATOMIC_H__"),
+            ("uchar.h", "__STDC_VERSION_UCHAR_H__")]
+        fine(s"#include <${header}>\nstatic_assert(${name} == 202311L);\n")
+        absent_in_c17(header, [name])
+end each_changed_header_states_its_version_under_c23_only
+
+// The keyword headers C23 empties state no version.
+@test
+the_keyword_headers_state_no_version()
+    fine("#include <stdbool.h>\n#include <stdalign.h>\n#include <stdnoreturn.h>\n#include <iso646.h>\n" +
+        "#if defined(__STDC_VERSION_STDBOOL_H__) || defined(__STDC_VERSION_STDALIGN_H__) || defined(__STDC_VERSION_STDNORETURN_H__)\n#error no\n#endif\n")
+
+// -- <uchar.h> ------------------------------------------------------------------------------------
+
+@test
+uchar_h_has_no_char8_t_in_c17()
+    fine17("#include <uchar.h>\ntypedef int char8_t;\nint mbrtoc8, c8rtomb;\n")
+
+// `mbrtoc8` gives each unit of a code point of one to four bytes, `(size_t)-3` after the first, and
+// `c8rtomb` gathers them back, 0 until the point is whole. Needs a UTF-8 locale.
+private val UTF8_ROUND = raw"""
+    #include <uchar.h>
+    #include <locale.h>
+    #include <stdio.h>
+    #include <string.h>
+    static void in(const char *s) {
+        mbstate_t st = {0};
+        char8_t c = 0;
+        size_t n = strlen(s) + 1, r = mbrtoc8(&c, s, n, &st);
+        printf("%zd:%02x", r, c);
+        while ((r = mbrtoc8(&c, s, n, &st)) == (size_t)-3) printf(" -3:%02x", c);
+        printf("\n");
+    }
+    static void out(const char *units, int k) {
+        mbstate_t st = {0};
+        char buf[8] = {0};
+        for (int i = 0; i < k; i++) {
+            size_t r = c8rtomb(buf, (char8_t)units[i], &st);
+            printf("%zd ", r);
+        }
+        for (int i = 0; buf[i]; i++) printf("%02x", (unsigned char)buf[i]);
+        printf("\n");
+    }
+    int main(void) {
+        setlocale(LC_CTYPE, "en_US.UTF-8");
+        in("A"); in("\u00e9"); in("\u20ac"); in("\U0001F600");
+        out("A", 1); out("\u00e9", 2); out("\u20ac", 3); out("\U0001F600", 4);
+        char8_t c = 9;
+        mbstate_t st = {0};
+        printf("%zd %d\n", mbrtoc8(&c, "", 1, &st), c);
+        printf("%zd %zd\n", mbrtoc8(nullptr, "\u20ac", 3, &st), mbrtoc8(nullptr, "x", 1, &st));
+        printf("%zd %zd\n", mbrtoc8(nullptr, "x", 1, &st), mbrtoc8(&c, nullptr, 0, &st));
+        return 0;
+    }
+    """
+
+@test
+mbrtoc8_and_c8rtomb_convert_utf8_unit_by_unit()
+    runs_natively(UTF8_ROUND, "1:41\n2:c3 -3:a9\n3:e2 -3:82 -3:ac\n4:f0 -3:9f -3:98 -3:80\n" +
+        "1 41\n0 2 c3a9\n0 0 3 e282ac\n0 0 0 4 f09f9880\n0 0\n3 -3\n-3 0\n")
+
+// An ill-formed sequence draws `EILSEQ` at the unit that cannot follow, and the state is then clean;
+// a null `s` resets it; the two converters' states, and `mbrtoc16`'s, do not disturb each other.
+private val UTF8_BAD = raw"""
+    #include <uchar.h>
+    #include <locale.h>
+    #include <stdio.h>
+    #include <errno.h>
+    static void feed(const unsigned char *u, int k) {
+        mbstate_t st = {0};
+        char buf[8];
+        for (int i = 0; i < k; i++) {
+            errno = 0;
+            size_t r = c8rtomb(buf, u[i], &st);
+            printf("%zd%s ", r, r == (size_t)-1 && errno == EILSEQ ? "E" : "");
+        }
+        printf("| %zd\n", c8rtomb(buf, 'z', &st));
+    }
+    int main(void) {
+        setlocale(LC_CTYPE, "en_US.UTF-8");
+        feed((const unsigned char[]){0x80}, 1);
+        feed((const unsigned char[]){0xC0}, 1);
+        feed((const unsigned char[]){0xC1}, 1);
+        feed((const unsigned char[]){0xF5}, 1);
+        feed((const unsigned char[]){0xFF}, 1);
+        feed((const unsigned char[]){0xE0, 0x9F}, 2);
+        feed((const unsigned char[]){0xED, 0xA0}, 2);
+        feed((const unsigned char[]){0xF0, 0x8F}, 2);
+        feed((const unsigned char[]){0xF4, 0x90}, 2);
+        feed((const unsigned char[]){0xC3, 0x41}, 2);
+        feed((const unsigned char[]){0xE2, 0x82, 0xC3}, 3);
+        feed((const unsigned char[]){0xC2, 0x80}, 2);
+        feed((const unsigned char[]){0xDF, 0xBF}, 2);
+        feed((const unsigned char[]){0xE0, 0xA0, 0x80}, 3);
+        feed((const unsigned char[]){0xED, 0x9F, 0xBF}, 3);
+        feed((const unsigned char[]){0xF0, 0x90, 0x80, 0x80}, 4);
+        feed((const unsigned char[]){0xF4, 0x8F, 0xBF, 0xBF}, 4);
+        mbstate_t st = {0};
+        char buf[8];
+        size_t a = c8rtomb(buf, 0xE2, &st), b = c8rtomb(nullptr, 0x82, &st), c = c8rtomb(buf, 'q', &st);
+        printf("%zd %zd %zd\n", a, b, c);
+        mbstate_t both = {0};
+        char8_t x = 0;
+        char16_t y = 0;
+        mbrtoc8(&x, "\U0001F600", 4, &both);
+        c8rtomb(buf, 0xE2, &both);
+        c16rtomb(buf, 0xD83D, &both);
+        size_t r = mbrtoc8(&x, "", 1, &both);
+        printf("%zd %02x", r, x);
+        r = c8rtomb(buf, 0x82, &both);
+        printf(" %zd", r);
+        r = c8rtomb(buf, 0xAC, &both);
+        printf(" %zd", r);
+        r = c16rtomb(buf, 0xDE00, &both);
+        printf(" %zd\n", r);
+        return 0;
+    }
+    """
+
+@test
+c8rtomb_refuses_ill_formed_utf8()
+    runs_natively(UTF8_BAD, "-1E | 1\n-1E | 1\n-1E | 1\n-1E | 1\n-1E | 1\n0 -1E | 1\n0 -1E | 1\n0 -1E | 1\n0 -1E | 1\n0 -1E | 1\n0 0 -1E | 1\n" +
+        "0 2 | 1\n0 2 | 1\n0 0 3 | 1\n0 0 3 | 1\n0 0 0 4 | 1\n0 0 0 4 | 1\n0 1 1\n-3 9f 0 3 4\n")

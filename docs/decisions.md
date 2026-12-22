@@ -14607,3 +14607,76 @@ C23 (§6.10.5p4). Where cmit differs from clang 21: clang checks what follows as
 identifier"), refuses a third argument, and warns that the second is not the last named parameter; §7.16.1.4 says
 it is neither expanded nor evaluated, so cmit takes anything there silently. An array parameter's outermost size
 is now evaluated on entry to a definition, as clang does (`int a[n++]`); cmit used to drop it.
+
+## D1980. `ckd_*` refusals are clang's words, one a call
+*2026-12-22 · `c23.md` § 3.13 (D1655)*
+
+**Question:** what does a refused `ckd_add` say, and how many things?
+**Decision:** clang 21's two messages: "operand argument to checked integer operation must be an integer type
+other than plain 'char', 'bool', bit-precise, or an enumeration ('T' invalid)" and "result argument to checked
+integer operation must be a pointer to a non-const integer type other than plain 'char', 'bool', bit-precise,
+or an enumeration ('T' invalid)". The first refusal is the only one: the operands before the result. An
+`_Atomic` result is refused, as clang refuses it. `bool` prints as `_Bool`, cmit's spelling of the type.
+**Alternatives:** *The design page's own wording* ("'ckd_add' operand has type 'char', which <stdckdint.h>
+does not take") — one more dialect for a program's build output to carry.
+**Why:** clang's words are what people search for. The design page is changed to match.
+
+## D1981. The `<stdbit.h>` and `<stdckdint.h>` headers read the same in every edition
+*2026-12-22 · `c23.md` § 3.14, § 3.16*
+
+**Question:** do the two headers, which C23 adds, work under `-std=c17`?
+**Decision:** yes, with their version macros, as clang 21's `<stdckdint.h>` does. `<stdbit.h>`, which clang
+lacks, follows it. `has_single_bit` answers `bool` (§7.18.12), where the design page said every count is
+`unsigned int`. A refused operand names its type: "'stdc_bit_width' operand must be an unsigned integer type
+other than bool ('int' invalid)".
+**Alternatives:** *Define nothing under C17* — a program that includes them has asked for them, and no C17
+name can clash, since the header's names are its own.
+
+## D1982. `popcnt` stays `popcnt`; the AArch64 gap is left for the back end
+*2026-12-22 · `c23.md` § 3.14 (D1654)*
+
+**Question:** `count_zeros`, `count_ones` and `has_single_bit` of a variable lower to `popcnt`, which
+AArch64 selection refuses (it counts bits only in its SIMD registers).
+**Decision:** cmit emits `popcnt`. The three families run in the interpreter and fold at compile time, and
+a program that counts the bits of a variable is refused by the back end with its own message until EMIT's
+selection lowers it. Their native test is `ignore`d.
+**Alternatives:** *Expand the count in cmit as shifts and masks* — the IR has the operation, every other
+target may have the instruction, and the front end would hide the back end's gap.
+
+## D1983. `<float.h>`'s signaling NaNs are `__builtin_nans` and its kin
+*2026-12-22 · `c23.md` § 3.16 (D1653)*
+
+**Question:** how are `FLT_SNAN`, `DBL_SNAN` and `LDBL_SNAN` written?
+**Decision:** as `__builtin_nansf("")`, `__builtin_nans("")` and `__builtin_nansl("")`, new in cmit under
+clang's names. Their payload is the one bit below the quiet bit (`0x7fa00000`, `0x7ff4000000000000`, clang's).
+A conversion to binary32 on the host would quiet one, so the constant's bits are made without it. Negation
+keeps it signaling; a conversion to another format quiets it, as the machine does. Clang 21 defines no
+`*_SNAN`, but C23 §5.2.5.3.3p28 requires them of a type that has signaling NaNs, which binary32 and binary64 do.
+**Alternatives:** *A union in the header* — not a constant expression, which the standard requires.
+
+## D1984. `<float.h>`'s `INFINITY` and `NAN` give way to `<math.h>`'s
+*2026-12-22 · `c23.md` § 3.16*
+
+**Question:** C23 puts `INFINITY` and `NAN` in `<float.h>`, and the SDK's `<math.h>` defines them too, in
+other words.
+**Decision:** `<float.h>` defines each only where it is not defined, and cmit's `<math.h>` undefines
+`<float.h>`'s before reading the SDK's, so the two include in either order with one definition and no
+redefinition.
+
+## D1985. `<uchar.h>`'s UTF-8 pair keeps its state in the `mbstate_t`'s last sixteen bytes
+*2026-12-22 · `c23.md` § 3.11 (D779)*
+
+**Question:** where do `mbrtoc8`'s waiting units and `c8rtomb`'s half-gathered code point live?
+**Decision:** beside `mbrtoc16`'s kept surrogate, in the last sixteen bytes of the `mbstate_t`, which no
+conversion state Darwin keeps reaches. Each is given one unit a call; `c8rtomb` refuses an overlong form, a
+surrogate or a value past U+10FFFF with `EILSEQ` at the unit that cannot follow, and the state is then clean.
+
+## D1986. `<stdatomic.h>` under C23, and the other headers' version macros
+*2026-12-22 · `c23.md` § 3.16 (D1653)*
+
+**Decision:** under C23 `ATOMIC_VAR_INIT` is undefined, and `<stdatomic.h>` adds `atomic_char8_t` and
+`ATOMIC_CHAR8_T_LOCK_FREE` over clang's predefines `__CHAR8_TYPE__`, `__CLANG_ATOMIC_CHAR8_T_LOCK_FREE` and
+`__GCC_ATOMIC_CHAR8_T_LOCK_FREE`, which cmit now states under C23 alone. `<limits.h>`, `<stdarg.h>`,
+`<stdatomic.h>`, `<stdint.h>`, `<float.h>` and `<uchar.h>` state `__STDC_VERSION_*_H__` as 202311L under C23
+only. `<stdint.h>`'s width macros are C23's alone, as `<limits.h>`'s are (D1705). Under C17 clang marks
+`ATOMIC_VAR_INIT` deprecated and warns at each use; cmit does not.

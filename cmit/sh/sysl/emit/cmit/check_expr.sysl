@@ -96,12 +96,17 @@ fenv_builtin(name: string) -> Option[usize] = name match
 // clang's builtins that are a floating value, `<math.h>`'s `HUGE_VAL`, `INFINITY` and `NAN` (D553): the
 // type and the value. A value is no operation, so where `FENV_ACCESS` is on it raises nothing, where
 // the quotients the macros once were raised divide-by-zero and invalid. A NaN builtin takes the empty
-// string, the payload of the canonical quiet NaN.
+// string, the payload of the canonical quiet NaN; `__builtin_nans` and its kin, `<float.h>`'s
+// `*_SNAN`, give the signaling NaN of the same empty string.
 float_value_builtin(name: string) -> Option[(FloatKind, real)]
     val inf = real.from_bits(0x7FF0_0000_0000_0000)
     val nan = real.from_bits(CANONICAL_NAN)
+    val snan = real.from_bits(SIGNALING_NAN)
 
     name match
+        "__builtin_nans" -> Some((Double, snan))
+        "__builtin_nansf" -> Some((Float, snan))
+        "__builtin_nansl" -> Some((LDouble, snan))
         "__builtin_huge_val" -> Some((Double, inf))
         "__builtin_huge_valf" -> Some((Float, inf))
         "__builtin_huge_vall" -> Some((LDouble, inf))
@@ -1425,6 +1430,79 @@ impl Checker
         if ok then einfo(t_int_of(Bool)) else bad()
     end overflow_builtin
 
+    // `__builtin_ckd_add(r, a, b)`, and `sub` and `mul`, which `<stdckdint.h>` is written over: as
+    // `__builtin_add_overflow` with the constraints of §7.20.1p3, in clang's words. The operands
+    // and `*r` are integers of a standard type other than `bool` and plain `char`, not bit-precise
+    // and not an enumeration, and `*r` is not `const` or `_Atomic`. The first refusal is the only one.
+    private ckd_builtin(*self, args: Buf[Expr], at: Span) -> EInfo
+        var vs: Buf[EInfo] = buf()
+
+        for i in 0..<args.len()
+            vs.push(self.rvalue(args[i]))
+
+        if args.len() != 3
+            self.err(at, s"too ${if args.len() < 3 then "few" else "many"} arguments to function call, expected 3, have ${args.len()}")
+            return bad()
+
+        for i in 0..<3
+            if is_error(vs[i].ty) then return bad()
+
+        for i in 1..<3
+            if !self.takes_ckd(vs[i].ty)
+                self.err(args[i].span, s"operand argument to checked integer operation must be an integer type other than plain 'char', 'bool', bit-precise, or an enumeration ('${self.show(vs[i].ty)}' invalid)")
+                return bad()
+
+        val r = vs[0].ty
+
+        if !(is_ptr(r) && self.takes_ckd(pointee(r)) && !pointee(r).q.is_const && !pointee(r).q.is_atomic)
+            self.err(args[0].span, s"result argument to checked integer operation must be a pointer to a non-const integer type other than plain 'char', 'bool', bit-precise, or an enumeration ('${self.show(r)}' invalid)")
+            return bad()
+
+        einfo(t_int_of(Bool))
+    end ckd_builtin
+
+    // Whether `t` is an integer type `<stdckdint.h>` takes.
+    private takes_ckd(self, t: CType) -> bool = t.kind match
+        TInt(k) -> is_ckd_kind(k)
+        _ -> false
+
+    // `__builtin_stdc_<f>(x)`, the type-generic form of a `<stdbit.h>` family (§7.18): `x` an
+    // unsigned integer type other than `bool`, or an `unsigned _BitInt` of a standard type's width.
+    // `bit_floor` and `bit_ceil` answer in its type, `has_single_bit` a `bool`, the rest an
+    // `unsigned int`. A constant operand folds, so the call is a constant expression.
+    private stdc_builtin(*self, f: string, args: Buf[Expr], at: Span) -> EInfo
+        var vs: Buf[EInfo] = buf()
+
+        for i in 0..<args.len()
+            vs.push(self.rvalue(args[i]))
+
+        if args.len() != 1
+            self.err(at, s"too ${if args.len() < 1 then "few" else "many"} arguments to function call, expected 1, have ${args.len()}")
+            return bad()
+
+        val t = vs[0].ty
+
+        if is_error(t) then return bad()
+
+        val kind = t.kind match
+            TInt(k) -> if is_stdbit_kind(k) then Some(k) else None
+            _ -> None
+
+        if kind.is_none()
+            self.err(args[0].span, s"'stdc_${f}' operand must be an unsigned integer type other than bool ('${self.show(t)}' invalid)")
+            return bad()
+
+        val k = kind.unwrap()
+        val ret = if f == "bit_floor" || f == "bit_ceil" then unqual(t) elif f == "has_single_bit" then t_int_of(Bool) else t_uint()
+
+        vs[0].value match
+            Some(x) ->
+                val w = u32(self.tables.target.bits(k))
+
+                self.int_value(ret, i64.wrap(stdc_fold(f, low_u64(self.tables.target.wrap_value(k, x)), w)))
+            None -> einfo(ret)
+    end stdc_builtin
+
     // `__builtin_isnan(x)` and its kin, called by name as clang has them, which `<math.h>`'s
     // classification macros are made of (C17 §7.12.3): the last argument a value of a floating type,
     // examined in that type and evaluated once; `__builtin_fpclassify` takes before it the five `int`
@@ -1552,7 +1630,9 @@ impl Checker
                 _ -> false
 
             if !canonical
-                self.err(args[0].span, s"'${name}' takes the empty string or a payload of 0 here: cmit makes only the canonical quiet NaN")
+                val made = if is_signaling(v) then "signaling NaN of an empty payload" else "canonical quiet NaN"
+
+                self.err(args[0].span, s"'${name}' takes the empty string or a payload of 0 here: cmit makes only the ${made}")
                 return bad()
 
         float_value(t_float_of(k), v)
@@ -1617,6 +1697,12 @@ impl Checker
                     return self.va_builtin(n, args, at)
 
                 if is_overflow_builtin(n) then return self.overflow_builtin(n, args, at)
+
+                if ckd_op(n).is_some() then return self.ckd_builtin(args, at)
+
+                stdc_family(n) match
+                    Some(f) -> return self.stdc_builtin(f, args, at)
+                    None -> ()
 
                 if is_float_builtin(n) then return self.float_builtin(n, args, at)
 
