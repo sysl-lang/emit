@@ -14607,3 +14607,25 @@ C23 (§6.10.5p4). Where cmit differs from clang 21: clang checks what follows as
 identifier"), refuses a third argument, and warns that the second is not the last named parameter; §7.16.1.4 says
 it is neither expanded nor evaluated, so cmit takes anything there silently. An array parameter's outermost size
 is now evaluated on entry to a definition, as clang does (`int a[n++]`); cmit used to drop it.
+
+## D2100. A64 counts bits with `cnt` and `addv`, at the operand's own view
+*2026-12-22 · `aarch64.md` § Data layout*
+
+**Question:** AArch64's scalar registers have no population count (before CSSC). How is `popcnt` selected?
+**Decision:** `fmov` into a SIMD register, `cnt v.8b`, `addv b`, `fmov` back, as clang does without CSSC. MIR
+has `MCnt` and `MAddv`, each over the view (`Fz`) its operand is in: `s` up to 32 bits (`fmov s, w` leaves the
+other four bytes zero, so they count nothing) and `d` at 64. Narrower and wider widths are legalisation's: a
+zero extension to 32 or 64 bits, and the sum of the 64-bit limbs' counts.
+**Alternatives:** the shift-and-mask expansion in integer registers (about a dozen instructions against four);
+CSSC's scalar `cnt` (ARMv8.9, which the M-series cores Darwin's baseline covers do not have); `uaddlv`, the
+same result for eight byte counts that cannot exceed 64; for 128 bits, both limbs in one register and
+`cnt v.16b`, as clang does, which needs a 128-bit register class and a rule that sees the value before it is
+split. `cnt v.16b` waits for vectors.
+**Why:** it is the shortest sequence on the baseline, and each step is an ordinary MIR form the allocator,
+the proofs and the encoder already understand.
+
+## D2101. The fuzzer writes `popcnt` under the back end's limits
+*2026-12-22 · `interpreter.md` § The fuzzer · supersedes D1013's `popcnt` clause*
+
+**Decision:** `Config.limits` no longer keeps `popcnt` out: selection compiles it (D2100).
+**Why:** D1013 names each limit so that it goes when the back end grows the feature.
