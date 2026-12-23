@@ -179,7 +179,7 @@ D2425, D2426)**):
   built from its bits by shifts), and the operand itself out of range (invalid, as no limb holds it).
   Every other step works on the bits and raises nothing.
 
-It needs a signed limb wider than the significand by two bits and a register of the float's width, which
+It needs a register of the float's width, whose limb then has room under the significand, which
 holds for `f32` and `f64` on a 64-bit limb and `f32` on a 32-bit one. Any other conversion in such an
 environment is refused by the name of the routine it would call, and one with no routine for having
 none. A volatile

@@ -16585,8 +16585,8 @@ one `fmul` by 2^(64 − shift) scales. There is one rounding: a rounding boundar
 the limb, so an integer strictly between two limbs' values and the odd limb that stands for it lie on
 one side of every boundary, whatever the mode and the sign. The product is exact except
 from `u128` to `f32` when the limb rounded up to 2^64, where 2^128 overflows as the whole conversion
-does, with the same flags. The selects are branch-free. Conditions: the integer is at most two limbs, a register has the float's width, and
-the limb is wider than the fraction by more than three bits.
+does, with the same flags. The selects are branch-free. Conditions: the integer is at most two limbs, and a register has the float's width. The
+limb is then as wide as the float, and the float's sign and exponent fields are the room under the significand.
 **Alternatives:** *Convert the halves and add* — it rounds twice, unless the low half is made sticky, and the high
 half's 64 bits do not fit the significand, so it takes three parts. *A routine in `builtins`* — it holds C for
 targets that link EMIT's own library, and a macOS program links none; the routine would also be compiled by cmit
