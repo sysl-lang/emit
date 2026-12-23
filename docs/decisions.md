@@ -16337,3 +16337,51 @@ be read as those of other checks. `answers` prints the count of checks and the m
 **Alternatives:** *Read `(get-info :all-statistics)`* — it gives the same count among some forty other
 figures to be skipped. *Put a name in each query with `(echo …)`* — every writer of a query would have
 to carry it, and the caller already knows the names by position.
+
+## D2300. `#pragma push_macro` and `pop_macro` are clang's
+*2026-12-23 · `cmit.md` § What cmit does*
+
+**Question:** cmit dropped both pragmas, so a program relying on them compiled to another program.
+
+**Decision:** as Apple clang 21, under every `-std`. `push_macro("X")` saves `X`'s definition, or that it has
+none; `pop_macro("X")` restores the last one saved for `X`, undefining `X` when that was none, and each name's
+saves nest apart from every other's. A pop with nothing saved changes nothing and warns
+(`pragma pop_macro could not pop 'X', no matching push_macro`). The name is the string's contents as written,
+whatever they are; a name that is no macro (`__LINE__`, `defined`) pushes and pops to no effect. The words after
+`push_macro` are macro-expanded, so `push_macro(NAME_STRING)` works; anything but a `(`, an unprefixed string and
+a `)` is refused (`pragma push_macro requires a parenthesized string`), and words past the `)` are ignored.
+Neither pragma reaches `-E`'s output, and `-dM` shows what is defined at the end.
+
+**Alternatives:** warning at words past the `)`, or refusing a name that is no identifier. Headers written for
+MSVC and clang are what use these pragmas, and both are silent.
+
+## D2301. A pushed definition may be replaced without the redefinition error
+*2026-12-23 · `cmit.md` § What cmit does*
+
+**Decision:** as clang. The definition `push_macro` saves is marked, and a `#define` with another body may then
+replace it, before the pop and after it. A definition made after the push is not marked, nor is one made by
+repeating the saved body. cmit's redefinition is otherwise an error, so without this the usual
+`push_macro`, `#define`, `pop_macro` over a live macro would be refused.
+
+## D2302. `_Pragma` in a macro argument waits for the substitution
+*2026-12-23 · `cmit.md` § What cmit does*
+
+**Decision:** while a macro's argument is expanded ahead of its substitution, `_Pragma` is left as written. It
+acts when the replacement is rescanned: once for each place the parameter is put, in order with the macros
+around it, and not at all when the parameter is unused or only stringized. This is what clang does, and a pragma
+that changes what a later word expands to has no other coherent reading.
+
+## D2303. The saved definitions are one list
+*2026-12-23 · `cmit.md` § What cmit does*
+
+**Decision:** one `Buf` of (name, definition or none), searched from its end at a pop, rather than a stack per
+name. A unit pushes a handful of macros at most, and the list needs no second structure to keep in step.
+
+## D2304. `_Pragma` reads every pragma a directive does
+*2026-12-23 · `cmit.md` § What cmit does*
+
+**Question:** `_Pragma` acted only on `STDC`, so `_Pragma("pack(1)")` was dropped and a struct was laid out
+unpacked without a word, and `_Pragma("once")` did nothing.
+
+**Decision:** the string is destringized, lexed, and handed to the same function a `#pragma` line is, its
+diagnostics at the operator. A pragma added for the directive therefore exists for the operator too.
