@@ -38,6 +38,13 @@ git -C llvm-test-suite sparse-checkout set SingleSource/UnitTests SingleSource/R
 git clone --depth 1 https://github.com/csmith-project/csmith.git
 ```
 
+The lists are for c-testsuite at 5c72756, the LLVM test-suite at 3459fcc and csmith 2.4.0 at
+b3dc5b0. A csmith list names seeds, which another csmith version or other options turn into other
+programs.
+
+A whole csmith run of 1000 seeds takes over half an hour and starts again from the first seed when
+marshal preempts it: run it as four jobs of 250 seeds (`--seeds 1-250` and so on, `--deadline 40m`).
+
 csmith is built with cmake (`cmake -S csmith -B csmith-build`, `cmake --build csmith-build`); its
 programs include headers from `csmith/runtime` and `csmith-build/runtime`.
 
