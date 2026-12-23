@@ -314,7 +314,10 @@ strengthens the foundation, not by run-time speed.
     4.9 % fewer instructions (`interp` 18 %, `sort` 9 %, `vec3` 4 %); the corpus goes from 83,028 bytes
     to 82,448. Compiling retires 1.1 % more. Run time against `clang -O2` is 1.75 from 1.78, `interp`
     2.1 to 1.6. `queens`, `vec3` and `swap` stay about 3: what is left there is the shape of calls and
-    structs copied through memory, not the choice of instructions.
+    structs copied through memory, not the choice of instructions. **Then (2026-12-23, D2430–D2434)** the two
+    selections `queens` still missed: `0 - x` is `neg`, its operand shifted where a shift feeds it, and a
+    product by 2ᵏ±1, 1−2ᵏ or −2ᵏ is offered as a shift and one operation at the description's prices.
+    `crc32` retires 6.8 % fewer instructions, `collatz` 3.5 %, `queens` 2.2 %, `swap` 1.8 %, and no program grows.
 13. **Design `noalias` (O2), then build it with its interpreter check.** Decide the model, then add
     the attribute, the UB item, the interpreter tags and alias rule 5.
 14. **Done (Claude, 2026-12-17, D1380–D1387).** **Validate the destructive passes.** In test builds, run each function before and after

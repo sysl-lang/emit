@@ -16615,6 +16615,14 @@ every width: it now takes `x << ctz P` as `x·P` for any term `P` over constants
 **Not offered:** −(2ᵏ+1), and products of two shifted operations (`x * 45`): on A64 the first is two
 instructions either way, and the second is a tie at best until a multiply's cost says otherwise. The
 description states a cost of 1 for `mul` as for all; stating its latency is a decision for all of its forms at once.
+**Not solved:** the mid session folds `(x * 100) * 3` to `x * 300`, one product for one, and keeps only that, so where `x * 100`
+is needed too the back session cannot see that `* 3` of it was one instruction. And legalisation widens an
+`i16` constant with zeros, so `x * -4` at 16 bits is `* 65532` when these rules look. Neither is worse than before.
+**Measured, D2430–D2433:** of the fifteen bench programs at `-O1`, `crc32` retires 6.8 % fewer instructions,
+`collatz` 3.5 %, `queens` 2.2 % and `swap` 1.8 %, the others the same within 0.2 % of noise; those four are 4 to 8
+bytes smaller, and none grows. At `-O0`, `crc32` 3.6 % and `queens` 1.5 %. No corpus program takes more code at any level.
+Compiling the bench at `-O1` retires 0.9 % less, 39 more rules included: the test of the root operation
+pays for them. Of eleven kernels, `clang -O2` is shorter in two: `-(a * b)` (`mneg`) and a 128-bit negation (`negs`, `ngc`).
 **Alternatives:** *Keep the mode where it survives* (2ᵏ+1) — a fact nobody reads, and a solver-only proof.
 
 ## D2433. `neg` takes a shifted operand, as a form of A64's description
