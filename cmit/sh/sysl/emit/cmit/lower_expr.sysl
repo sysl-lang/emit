@@ -1,7 +1,7 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
-import sysl.math.bigint.{BigInt, shr}
+import sysl.math.bigint.{BigInt, from_int, shl, shr}
 import sh.sysl.parsing.Span
 import sh.sysl.emit.ir as ir
 
@@ -39,6 +39,26 @@ private is_shift(op: string) -> bool = op == "<<" || op == ">>" || op == "<<=" |
 
 // The operator a compound assignment applies: `+` for `+=`.
 private base_op(op: string) -> string = op[0..<op.len - 1]
+
+// The alignment a bit-field's bytes are accessed at: its record may stand anywhere a packed one puts it,
+// so 1, but for a volatile unit of 16 bytes, which is one access only when aligned to its size (D1782).
+private unit_align(x: LV, bf: BitField) -> u32 = if x.ty.q.is_volatile && bf.unit == 16 then 16 else 1
+
+// The accesses of 8, 4, 2 and 1 bytes that move `n` bytes in the fewest, from the lowest: the offset and
+// size of each.
+private pieces_of(n: u64) -> Buf[(u64, u64)]
+    var ps: Buf[(u64, u64)] = buf()
+    var off: u64 = 0
+
+    while off < n
+        val left = n - off
+        val size: u64 = if left >= 8 then 8 elif left >= 4 then 4 elif left >= 2 then 2 else 1
+
+        ps.push((off, size))
+        off += size
+
+    ps
+end pieces_of
 
 impl Lowerer
     // -- what the checker gave --------------------------------------------------------------------
@@ -586,10 +606,12 @@ impl Lowerer
 
         if !is_bitint(t) || self.b.type_of(v) == mt then v else self.resize(v, self.signed(t), self.m.int_bits(mt))
 
-    // The bit-field `x`'s bits as an integer of its width: only the bytes holding it are read.
+    // The bit-field `x`'s bits as an integer of its width: only the bytes holding it are read, or, of a
+    // volatile one, its access unit, in one access.
     load_bits(*self, x: LV, bf: BitField) -> ir.ValueId
         val n = u32(bf.bytes * 8)
-        val unit = self.b.load(self.m.int(n), x.addr, 1, x.ty.q.is_volatile)
+        val unit = if x.ty.q.is_volatile && bf.unit == 0 then self.load_pieces(x, bf)
+            else self.b.load(self.m.int(n), x.addr, unit_align(x, bf), x.ty.q.is_volatile)
         val down = if bf.shift > 0 then self.b.shift(ir.ShShrU, ir.AmPoison, unit, self.b.int(n, i64(bf.shift))) else unit
 
         if u64(n) == bf.width then down else self.b.trunc(ir.TrWrap, self.m.int(u32(bf.width)), down)
@@ -642,26 +664,88 @@ impl Lowerer
     // The alignment `x` is accessed at: its own where a packed record lowered it, else its type's.
     lv_align(self, x: LV) -> u32 = if x.align > 0 then u32(x.align) else self.align_of(x.ty)
 
-    // Writes the bits `w`, of the field's width, into the bytes holding bit-field `x`: those bytes are
-    // loaded and **frozen** before the new bits are masked in, so a fresh struct's other fields stay
-    // defined (D13).
+    // Writes the bits `w`, of the field's width, into the bytes holding bit-field `x`. Only its first and
+    // last byte may hold another member's bits: each that does is loaded and **frozen** by itself, so a
+    // byte of the field nobody has written yet does not turn a neighbour's to poison (D13, D2312), and
+    // the new bits are masked in. A volatile one is written as `store_volatile_bits` has it.
     store_bits(*self, x: LV, bf: BitField, w: ir.ValueId)
         val n = u32(bf.bytes * 8)
         val nt = self.m.int(n)
         val wide = if u64(n) == bf.width then w else self.b.ext(false, nt, w)
-        val placed = if bf.shift > 0 then self.b.shift(ir.ShShl, ir.AmPoison, wide, self.b.int(n, i64(bf.shift))) else wide
+        var placed = if bf.shift > 0 then self.b.shift(ir.ShShl, ir.AmPoison, wide, self.b.int(n, i64(bf.shift))) else wide
 
-        if u64(n) == bf.width
-            self.b.store(placed, x.addr, 1, x.ty.q.is_volatile)
+        if x.ty.q.is_volatile
+            self.store_volatile_bits(x, bf, placed)
             return
 
-        val ones = if bf.width >= 64 then ~u64(0) else (u64(1) << bf.width) - 1
-        val keep = ~(ones << bf.shift)
-        val old = self.b.freeze(self.b.load(nt, x.addr, 1, x.ty.q.is_volatile))
-        val kept = self.b.bit(ir.BwAnd, old, self.b.int(n, i64.wrap(keep)))
+        val spare = u64(n) - bf.shift - bf.width
 
-        self.b.store(self.b.bit(ir.BwOr, kept, placed), x.addr, 1, x.ty.q.is_volatile)
+        if bf.shift > 0 || (bf.bytes == 1 && spare > 0)
+            val here = if bf.bytes == 1 then bf.width else 8 - bf.shift
+            val kept = self.spared(x.addr, self.m.int(8), 1, false, bf.shift, here)
+
+            placed = self.b.bit(ir.BwOr, if n == 8 then kept else self.b.ext(false, nt, kept), placed)
+
+        if bf.bytes > 1 && spare > 0
+            val kept = self.spared(self.offset(x.addr, bf.bytes - 1), self.m.int(8), 1, false, 0, 8 - spare)
+
+            placed = self.b.bit(ir.BwOr, self.b.shift(ir.ShShl, ir.AmPoison, self.b.ext(false, nt, kept), self.b.int(n, i64(n) - 8)), placed)
+
+        self.b.store(placed, x.addr, 1, false)
     end store_bits
+
+    // Stores `placed`, the new bits at their place among the `bf.bytes` bytes at `x`, to a volatile
+    // bit-field: its access unit read once and written once, or written alone where the field is the
+    // whole of it, which leaves nothing to keep (D2311). A field no one access holds is written piece by
+    // piece (`pieces_of`), each piece so.
+    store_volatile_bits(*self, x: LV, bf: BitField, placed: ir.ValueId)
+        if bf.unit != 0
+            self.store_piece(x.addr, placed, unit_align(x, bf), bf.shift, bf.width)
+            return
+
+        val n = u32(bf.bytes * 8)
+        val end = bf.shift + bf.width
+
+        for (off, bytes) in pieces_of(bf.bytes)
+            val bit = off * 8
+            val down = if off == 0 then placed else self.b.shift(ir.ShShrU, ir.AmPoison, placed, self.b.int(n, i64(bit)))
+            val part = self.b.trunc(ir.TrWrap, self.m.int(u32(bytes * 8)), down)
+            val from = if bf.shift > bit then bf.shift - bit else 0
+            val to = if end < bit + bytes * 8 then end - bit else bytes * 8
+
+            self.store_piece(self.offset(x.addr, off), part, 1, from, to - from)
+    end store_volatile_bits
+
+    // One volatile store of the integer `v` to `p`, whose bits `[at, at + width)` are the new ones; where
+    // there are others they are read first, in one access too, and kept.
+    store_piece(*self, p: ir.ValueId, v: ir.ValueId, align: u32, at: u64, width: u64)
+        val ty = self.b.type_of(v)
+        val whole = width == u64(self.m.int_bits(ty))
+
+        self.b.store(if whole then v else self.b.bit(ir.BwOr, self.spared(p, ty, align, true, at, width), v), p, align, true)
+
+    // The integer of type `ty` at `p`, loaded and frozen, with its bits `[at, at + width)` cleared.
+    spared(*self, p: ir.ValueId, ty: ir.TypeId, align: u32, volatile: bool, at: u64, width: u64) -> ir.ValueId
+        val old = self.b.freeze(self.b.load(ty, p, align, volatile))
+        val field = shl(shl(from_int(1), usize(width)) - from_int(1), usize(at))
+        val all = shl(from_int(1), usize(self.m.int_bits(ty))) - from_int(1)
+
+        self.b.bit(ir.BwAnd, old, self.b.constant(self.wide_const(ty, all - field)))
+
+    // The bytes holding the volatile bit-field `x`, which no one access moves without reaching another
+    // memory location, as one integer: a volatile load of each piece (`pieces_of`), joined.
+    load_pieces(*self, x: LV, bf: BitField) -> ir.ValueId
+        val n = u32(bf.bytes * 8)
+        val nt = self.m.int(n)
+        var all = NO_VALUE
+
+        for (off, bytes) in pieces_of(bf.bytes)
+            val v = self.b.ext(false, nt, self.b.load(self.m.int(u32(bytes * 8)), self.offset(x.addr, off), 1, true))
+
+            all = if off == 0 then v else self.b.bit(ir.BwOr, all, self.b.shift(ir.ShShl, ir.AmPoison, v, self.b.int(n, i64(off * 8))))
+
+        all
+    end load_pieces
 
     // -- lvalues --------------------------------------------------------------------------------
 
@@ -756,13 +840,12 @@ impl Lowerer
         val ty = qualified(self.type_of(e), rt.q)
 
         mb.width match
-            Some(w) ->
+            Some(_) ->
                 val first = mb.bit / 8
-                val shift = mb.bit % 8
+                val (rid, own) = self.tables.holder(id, name).unwrap()
+                val bf = self.bit_field(rid, own)
 
-                val bytes = (shift + w + 7) / 8
-
-                LV(self.offset(bv.v, first), ty, Some(BitField(bytes, shift, w)), 0, self.tables.union_tail(id, name, first + bytes))
+                self.bit_lv(bv.v, first, ty, bf, self.tables.union_tail(id, name, first + bf.bytes))
             None ->
                 // A member of a packed record, or one `#pragma pack` capped, may sit below its type's
                 // alignment: it is accessed at what its record's alignment and its offset promise (D768).
@@ -776,6 +859,23 @@ impl Lowerer
 
                 LV(self.offset(bv.v, mb.offset), ty, None, under, tail)
     end member
+
+    // The bit-field `m`, a direct member of record `id`: the bytes holding it and its access unit.
+    bit_field(self, id: usize, m: Member) -> BitField
+        val w = m.width.unwrap()
+        val shift = m.bit % 8
+        val u = self.tables.volatile_unit(id, m)
+
+        BitField((shift + w + 7) / 8, shift, w, u.bytes, m.bit / 8 - u.first)
+
+    // The bit-field `bf` of type `ty` whose first byte is `first` bytes into the object at `base`. A
+    // volatile one is where its access unit starts, its bytes and shift the unit's, where it has one
+    // (D2310).
+    bit_lv(*self, base: ir.ValueId, first: u64, ty: CType, bf: BitField, tail: u64) -> LV
+        if !ty.q.is_volatile || bf.unit == 0 then return LV(self.offset(base, first), ty, Some(bf), 0, tail)
+
+        LV(self.offset(base, first - bf.before), ty, Some(BitField(bf.unit, bf.shift + bf.before * 8, bf.width, bf.unit)), 0, tail)
+    end bit_lv
 
     // `p` moved `n` bytes on inside its object.
     offset(*self, p: ir.ValueId, n: u64) -> ir.ValueId =
@@ -1341,7 +1441,8 @@ impl Lowerer
 
     // `++x`, `--x`, `x++` or `x--` (`prefix` saying which): the new value, or the old. A bit-field
     // narrower than `int` counts in its own width (`add.wrap i13`): its promotion cannot overflow, and
-    // converting back keeps the low bits, so that is exactly C's result.
+    // converting back keeps the low bits, so that is exactly C's result. A `_Bool` one does not: the
+    // conversion back is a test against zero, so `++` always leaves 1.
     incdec(*self, op: string, xe: Expr, prefix: bool, e: Expr) -> V
         val where = if prefix then e.span.start else self.op_at(xe.span.end, op, e.span.start)
         val x = self.lv(xe)
@@ -1353,7 +1454,7 @@ impl Lowerer
 
         x.bf match
             Some(bf) ->
-                if bf.width < self.t.int_size * 8
+                if bf.width < self.t.int_size * 8 && !self.tables.is_bool(t)
                     val raw = self.load_bits(x, bf)
                     val w = u32(bf.width)
                     val one = self.b.int(w, 1)
@@ -1363,7 +1464,7 @@ impl Lowerer
 
                     val pt = self.tables.bit_field_promote(t, bf.width)
 
-                    return V(self.resize(if prefix then next else raw, self.signed(t), self.bits_of(pt)), pt)
+                    return V(self.field_widen(if prefix then next else raw, self.signed(t), self.bits_of(pt)), pt)
             None -> ()
 
         val old = self.load_value(x, e.span)

@@ -15117,3 +15117,90 @@ surrogate or a value past U+10FFFF with `EILSEQ` at the unit that cannot follow,
 `<stdatomic.h>`, `<stdint.h>`, `<float.h>` and `<uchar.h>` state `__STDC_VERSION_*_H__` as 202311L under C23
 only. `<stdint.h>`'s width macros are C23's alone, as `<limits.h>`'s are (D1705). Under C17 clang marks
 `ATOMIC_VAR_INIT` deprecated and warns at each use; cmit does not.
+
+## D2310. A volatile bit-field is accessed through its container, and never past its memory location
+*2026-12-23 · `cmit.md` § Volatile bit-fields; `cmit/…/types.sysl` `volatile_unit`, `lower_expr.sysl` · refines D105*
+
+**Question:** `struct { volatile signed f : 24; char c; }` was refused at every level: D105 loads the
+field's three bytes as an `i24`, and "a volatile i24 takes 2 accesses on aarch64, and a volatile access
+must be one access" (D101). Every csmith failure in seeds 1–1000, 206 of them, was this. Which bytes does
+a volatile bit-field's access move, and in how many accesses?
+**Decision:** cmit chooses the bytes, and the IR's rule stays as it is. The access unit is the field's
+**container** (the naturally aligned object of its declared type, AAPCS64 § Volatile bit-fields) where that
+lies within the field's memory location; else the smallest 1, 2, 4 or 8 bytes holding the field that do,
+aligned where they can be; else none, and the bytes move in the fewest pieces of 8, 4, 2 and 1 from the
+lowest, each its own volatile operation. The memory location is C11's (§3.14): the adjacent bit-fields, up
+to an ordinary member or a zero-width bit-field between two others, and the padding around them; a union's
+is the union. A unit is accessed at alignment 1, as D105's bytes are, since a packed record may put its
+record anywhere; a 16-byte container (`_BitInt(65)` to `_BitInt(128)`) states 16 and is D1782's `ldp`/`stp`.
+**Against Apple clang 21:** the same accesses for the 24 bits beside a `char` (`ldrh`+`ldrb`), a packed
+24-bit field, and every field with a neighbour that forces pieces. **Different:** clang uses the unit its
+optimiser likes for plain bit-fields: one byte for a 3-bit `unsigned` alone in a struct, eight bytes for
+either of two 32-bit fields side by side, reading and writing back a register the program never named.
+cmit moves four in both cases, which is what AAPCS64 asks.
+**Alternatives:** *Relax the IR rule for a bit-field* — "one access" would then depend on who wrote the
+operation, and no pass or reader could rely on it. The front end can say "two accesses" by writing two.
+*Read the whole four bytes and write three* — the read would touch `c`, which may itself be volatile or be
+written by another thread, and is poison in the IR when `c` was never written. *Write the four bytes* — a
+write to another memory location, a race C11 forbids a compiler to introduce. *Keep refusing it* — a valid
+program that clang takes; how many accesses a volatile access is, C leaves to the implementation
+(§6.7.3p7). *Match clang's units* — they follow its cost model and have changed between releases; a device
+register is as wide as it was declared.
+**Races:** bit-fields of one memory location are one object to C's memory model, so writing a neighbour
+back is no new race. A write is a read and a write, not atomic, as AAPCS64 says.
+**Why:** a volatile bit-field is how C describes a device register, whose width matters; the container rule
+makes that width what the declaration says, whatever the field's own width or neighbours are.
+
+## D2311. A volatile bit-field that fills its unit is written without a read
+*2026-12-23 · `cmit.md` § Volatile bit-fields; `cmit/…/lower_expr.sysl` `store_piece`*
+
+**Question:** AAPCS64 has every write of a volatile bit-field read its container first, "even if the entire
+contents of the container will be replaced". Does cmit?
+**Decision:** no: a field that is the whole of its unit, or a piece the field fills, is only stored. Every
+other write reads once and writes once.
+**Alternatives:** *The ABI's letter* — clang does it only under `-faapcs-bitfield-load`, off by default.
+**Why:** the read serves to keep the neighbours' bits, and here there are none. C's abstract machine makes
+one access for `r.f = v`, and a read of a device register can have an effect of its own.
+
+## D2312. A bit-field store loads only the bytes it shares, each frozen by itself
+*2026-12-23 · `cmit.md` § Types; `cmit/…/lower_expr.sysl` `store_bits`, `spared` · refines D13, D105*
+
+**Question:** D105 loads all the field's bytes as one integer before masking. An integer load touching one
+byte nobody wrote is poison whole (D13), and the freeze then picks a value for every byte: after
+`struct { unsigned a : 4, b : 8; } x; x.a = 3;`, the store `x.b = 9` lost `a` in the IR. Found by reading
+the rule while writing D2310.
+**Decision:** only the first and last byte can hold a neighbour's bits. Each that does is loaded as an `i8`,
+frozen and masked; the bytes are then stored in one store. The mask is built at full width, so a field wider
+than 64 bits keeps its neighbours too: the old 64-bit mask cleared them (`_BitInt(100) a : 90` beside
+`unsigned b : 6`, a wrong answer at every level).
+**Alternatives:** *A load that freezes each byte by itself* (D2313) — the better form, one load whatever the
+width, but a change to the IR.
+**Why:** it is exact on the IR as it stands, and a byte wholly the field's is no longer read at all.
+
+## D2313. Proposed: a `load.volatile` freezes each byte nobody wrote
+*2026-12-23 · `ir.md` § Poison and freeze · not built: it reaches past cmit*
+
+**Question:** a volatile access must be one, so D2312's byte loads are not open to it. A container holding a
+byte never written loads as poison whole: `struct { unsigned a : 8, b : 8; } x; x.a = 3;` and then
+`((volatile struct s *)&x)->a` is poison in the IR, where C says 3. Machine code gives 3, since no pass folds
+a volatile load; the interpreter does not.
+**Proposal:** a `load.volatile` never gives poison: each byte nobody wrote reads as some fixed value, its
+other bytes as they are. A volatile object is read from outside the program, so the compiler has no ground to
+call a byte unwritten. **Cost:** a sentence in `ir.md`, a flag from `OpLoad` to the interpreter's byte load
+with a `freeze` choice per poison byte, and one interpreter test that expects `poison` today. No pass in
+`opt/` changes: each already leaves a volatile load alone. A plain `load.freeze` of the same meaning would
+replace D2312's bytes and D2102's pieces with one load each, at the cost of a new operation in every member.
+**Until then:** cmit freezes the unit whole, and an ignored test (`vbf_a_container_partly_written_keeps_what_was`)
+records the difference. It needs a byte of the container that neither an initializer nor a volatile store
+has written.
+
+## D2314. `++` on a one-bit field: a `_Bool` goes through `int`, and a signed bit's value is -1 or 0
+*2026-12-23 · `cmit.md` § Arithmetic; `cmit/…/lower_expr.sysl` `incdec` · refines D106*
+
+**Question:** D106 counts `++` on a field narrower than `int` in the field's own width. For a one-bit `_Bool`
+holding 1 that wrapped to 0, and the value of `++` on `signed f : 1` read as 1 where the field holds -1.
+Both were wrong answers at every level.
+**Decision:** a `_Bool` bit-field takes the ordinary path, promoted to `int` and converted back by a test
+against zero, so `++` always leaves 1. Any other field still counts in its width, and its value widens by
+its sign at one bit too.
+**Why:** D106's argument is that conversion back keeps the low bits, which holds for every type but `_Bool`.

@@ -169,7 +169,32 @@ data layout cannot disagree. Bitty8's 16-bit-`int` target stays available, for E
 | `float`, `double`, `long double` | `f32`, `f64`, `f64` (Darwin) |
 | any pointer | `ptr` |
 | a struct, union or array | a `layout`, used in memory and in signatures only |
-| a bit-field | an integer of its own width (`unsigned v : 13` is an `i13`), read from just the bytes holding it — a load of `i(8n)` at its first byte, a shift, a `trunc.wrap` — and promoted; a store loads those bytes, **freezes** them, masks in the new bits and stores them, so a fresh struct's other fields do not turn the stored one to poison (`ir.md § Poison and freeze`). Its layout names each byte a bit-field holds as an `i8` (D105) |
+| a bit-field | an integer of its own width (`unsigned v : 13` is an `i13`), read from just the bytes holding it — a load of `i(8n)` at its first byte, a shift, a `trunc.wrap` — and promoted; a store loads the first and the last of those bytes where a neighbour has bits there, **freezes** each by itself, masks in the new bits and stores all the bytes, so a byte nobody has written does not turn a neighbour's to poison (`ir.md § Poison and freeze`, D2312). Its layout names each byte a bit-field holds as an `i8` (D105) |
+| a `volatile` bit-field | the same integer, through its **access unit** (§ Volatile bit-fields) |
+
+### Volatile bit-fields
+
+A volatile access is one access of a stated width (`ir.md § Memory`), so which bytes a volatile
+bit-field's access moves is the front end's choice. **Decided (Claude, 2026-12-23, D2310):** its access
+unit is the first of these that exists:
+
+1. **Its container**: the object of the field's declared type, aligned to its size, that holds the
+   field, as AAPCS64 has it. `volatile unsigned f : 3` alone in a struct is a 4-byte access, and
+   `volatile unsigned char f : 3` a 1-byte one.
+2. **The smallest 1, 2, 4 or 8 bytes** holding the field, aligned to their size where such bytes do:
+   for a container that is not free, a packed record, or a target whose types are aligned to 1.
+3. **None**, and the field takes several accesses: its bytes in the fewest pieces of 8, 4, 2 and 1
+   from the lowest, each its own `load.volatile` or `store.volatile`.
+
+A unit stays inside the field's **memory location** (C11 §3.14): the bit-fields beside it, up to an
+ordinary member or a zero-width bit-field between two others, and the padding around them. So a
+24-bit field with a `char` after it is the third case, a half and a byte: a 4-byte store would write
+the `char`, a race with a thread writing it. In a union the location is the whole union.
+
+A read loads the unit once. A write loads it once, freezes it, masks in the new bits and stores it once;
+a field that is the whole of its unit (or a piece the field fills) is stored without being read
+(**D2311**). An assignment's value is not read back, and `++` and a compound assignment are two reads and
+a write, as AAPCS64 and clang have them. The read and the write are not one atomic step.
 
 ## Storage of locals
 
@@ -201,7 +226,8 @@ amount inside the width and a constant index inside the bound need no check (D11
 The arithmetic of a type narrower than `int` happens in `int` after promotion, so it cannot
 overflow, and converting back wraps (implementation-defined, and wrapping on every target EMIT has).
 `++` and `--` on a bit-field narrower than `int` count in the field's own width (`add.wrap i13`),
-which is exactly C's result. `__builtin_add_overflow`, `sub` and `mul` compute in the narrowest
+which is exactly C's result; a `_Bool` one goes through `int`, as its conversion back is a test
+against zero (D2314). `__builtin_add_overflow`, `sub` and `mul` compute in the narrowest
 integer holding every value of their three types, as clang does — signed if any is, one bit wider
 for an unsigned type beside a signed one — so `long long` and `unsigned long long` meet in `i65`:
 `add.flag.s`, the result wrapped to `*r`'s type, and the answer true when either the flag or the

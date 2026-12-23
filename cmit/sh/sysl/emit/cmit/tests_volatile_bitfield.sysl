@@ -1,0 +1,477 @@
+module sh.sysl.emit.cmit
+@tests
+
+import sysl.container.{Map, map}
+import sysl.fs.{temp_dir, remove_dir_all}
+import sysl.process.capture
+import sysl.text.{parse_int_base, replace_all, str_builder}
+import sh.sysl.emit.ir.print_module
+import sh.sysl.emit.driver.write_object_at
+import sh.sysl.emit.opt.{OptLevel, O1, O2, module_phase}
+
+// Volatile bit-fields (`docs/cmit.md` § Types, D2310–D2314): which bytes an access moves and in how many
+// machine accesses, read back from the object code, and what the fields then hold. Beside them, the
+// bit-field stores and `++` D2312 and D2314 put right, volatile or not.
+
+private val c23 = with_std(darwin_arm64(), CStd.C23)
+
+// -- the accesses in the machine code -------------------------------------------------------------
+
+// The loads and stores of each function of `text` compiled at `level`, as the system's `objdump` reads
+// them: `r: ldr w; w: ldr w, str w`. Each is its mnemonic, its register's class where the mnemonic does
+// not say its size, and the offset where there is one (`ldrb+2`), an `add` before it counted in. Stack
+// accesses are left out.
+private accesses_of(text: string, target: Target, level: OptLevel) -> string
+    val l = lowered_unit(text, LowerOptions(), target, false)
+
+    if !l.ok() then return l.diagnostics()
+
+    val dir = temp_dir("cmit-vbf-").unwrap()
+
+    module_phase(l.m, level)
+
+    val out = write_object_at(l.m, dir + "/t.o", level) match
+        Ok(_) -> capture("objdump", ["-d", "--no-show-raw-insn", dir + "/t.o"], stderr = true, timeout = 60000).unwrap().text
+        Err(e) -> s"compile: ${e}"
+
+    remove_dir_all(dir).unwrap()
+
+    if out.starts_with("compile: ") then return out
+
+    var b = str_builder()
+    var first = true
+    // The offset an `add` gave each register it set.
+    var moved: Map[string, int] = map()
+
+    for line in out.split("\n")
+        if line.contains("<_") && line.ends_with(">:")
+            val name = line[line.index_of("<_").unwrap() + 2..<line.len - 2]
+
+            if b.len > 0 then b.push("; ")
+
+            b.push(name + ":")
+            first = true
+            moved = map()
+            continue
+
+        val cells = line.split("\t")
+
+        if cells.len < 3 then continue
+
+        val regs = cells[2]
+        val parts = regs.split(", ")
+
+        if cells[1] == "add" && parts.len == 3 && parts[0].starts_with("x") && parts[2].starts_with("#0x") then moved.put(parts[0], parse_int_base(parts[2][3..], 16).unwrap())
+
+        if !(cells[1].starts_with("ld") || cells[1].starts_with("st")) || regs.contains("[sp") then continue
+
+        val sized = cells[1].ends_with("b") || cells[1].ends_with("h")
+        val place = regs[regs.index_of("[").unwrap() + 1..<regs.index_of("]").unwrap()].split(", ")
+
+        b.push((if first then " " else ", ") + replace_all(replace_all(cells[1], "ldur", "ldr"), "stur", "str") + (if sized then "" else " " + regs[0..<1]))
+        first = false
+
+        val by = moved.get(place[0]).unwrap_or(0) + (if place.len > 1 then parse_int_base(place[1][3..], 16).unwrap() else 0)
+
+        if by != 0 then b.push(s"+${by}")
+
+    b.to_string()
+end accesses_of
+
+// What reading and writing the member `f` of the type `T` that `decl` declares takes, at `-O1`; `-O2`
+// must take the same.
+private moves(decl: string, target: Target = c23) -> string
+    val text = decl + "\nlong r(T *p) { return p->f; }\nvoid w(T *p, int v) { p->f = v; }\n"
+    val got = accesses_of(text, target, O1)
+
+    assert_eq(accesses_of(text, target, O2), got)
+    got
+end moves
+
+// The program that found it, at both editions: 24 bits beside a `char`. The four-byte container holds
+// `c`, another memory location, so no one access will do and it takes two, as clang's code does.
+@test
+vbf_a_field_beside_an_ordinary_member_never_touches_it()
+    for t in [darwin_arm64(), c23]
+        assert_eq(moves("typedef struct { volatile signed f : 24; char c; } T;", t), "r: ldrh, ldrb+2; w: strh, strb+2")
+        assert_eq(ran_with("struct s { volatile signed f : 24; char c; } g = { 5, 1 };\nint main(void) { return g.f * 10 + g.c; }\n", LowerOptions(), t), "ret i32 51")
+
+// A field alone in its container: one access of the declared type's width, whatever the field's. A write
+// reads first, but for a field that is the whole container.
+@test
+vbf_a_field_is_accessed_through_its_container()
+    for n in 1..64
+        if n <= 8 then assert_eq(moves(s"typedef struct { volatile unsigned char f : ${n}; } T;"), if n == 8 then "r: ldrb; w: strb" else "r: ldrb; w: ldrb, strb")
+        if n <= 16 then assert_eq(moves(s"typedef struct { volatile short f : ${n}; } T;"), if n == 16 then "r: ldrh; w: strh" else "r: ldrh; w: ldrh, strh")
+        if n <= 32 then assert_eq(moves(s"typedef struct { volatile int f : ${n}; } T;"), if n == 32 then "r: ldr w; w: str w" else "r: ldr w; w: ldr w, str w")
+
+        assert_eq(moves(s"typedef struct { volatile unsigned long f : ${n}; } T;"), if n == 64 then "r: ldr x; w: str x" else "r: ldr x; w: ldr x, str x")
+end vbf_a_field_is_accessed_through_its_container
+
+// Every width beside an ordinary member at the next byte: the field's own bytes where one access moves
+// them, else the fewest that do, and the member never.
+@test
+vbf_every_width_beside_a_char()
+    for n in 1..64
+        val whole = n % 8 == 0
+        val want = (n + 7) / 8 match
+            1 -> if whole then "r: ldrb; w: strb" else "r: ldrb; w: ldrb, strb"
+            2 -> if whole then "r: ldrh; w: strh" else "r: ldrh; w: ldrh, strh"
+            3 -> if whole then "r: ldrh, ldrb+2; w: strh, strb+2" else "r: ldrh, ldrb+2; w: strh, ldrb+2, strb+2"
+            4 -> if whole then "r: ldr w; w: str w" else "r: ldr w; w: ldr w, str w"
+            5 -> if whole then "r: ldr w, ldrb+4; w: str w, strb+4" else "r: ldr w, ldrb+4; w: str w, ldrb+4, strb+4"
+            6 -> if whole then "r: ldr w, ldrh+4; w: str w, strh+4" else "r: ldr w, ldrh+4; w: str w, ldrh+4, strh+4"
+            7 -> if whole then "r: ldr w, ldrh+4, ldrb+6; w: str w, strh+4, strb+6" else "r: ldr w, ldrh+4, ldrb+6; w: str w, strh+4, ldrb+6, strb+6"
+            _ -> if whole then "r: ldr x; w: str x" else "r: ldr x; w: ldr x, str x"
+
+        assert_eq(moves(s"typedef struct { volatile unsigned long f : ${n}; char c; } T;"), want)
+end vbf_every_width_beside_a_char
+
+// An ordinary member before the field, and one on each side.
+@test
+vbf_a_field_after_an_ordinary_member()
+    assert_eq(moves("typedef struct { char c; volatile unsigned f : 24; } T;"), "r: ldrh+1, ldrb+3; w: strh+1, strb+3")
+    assert_eq(moves("typedef struct { char c; volatile unsigned f : 16; char d; } T;"), "r: ldrh+1; w: strh+1")
+    assert_eq(moves("typedef struct { char c; volatile unsigned f : 9; char d; } T;"), "r: ldrh+1; w: ldrh+1, strh+1")
+    assert_eq(moves("typedef struct { short c; volatile unsigned f : 5; } T;"), "r: ldrb+2; w: ldrb+2, strb+2")
+    // The next container is free of it.
+    assert_eq(moves("typedef struct { int c; volatile unsigned f : 5; } T;"), "r: ldr w+4; w: ldr w+4, str w+4")
+    assert_eq(moves("typedef struct { volatile unsigned f : 5; int c; } T;"), "r: ldr w; w: ldr w, str w")
+    // A flexible array member's elements are ordinary objects too.
+    assert_eq(moves("typedef struct { volatile unsigned f : 24; char d[]; } T;"), "r: ldrh, ldrb+2; w: strh, strb+2")
+end vbf_a_field_after_an_ordinary_member
+
+// Bit-fields sharing a container are one memory location: each access moves the container, of each
+// field's own type, whichever field it is of. A neighbour of another container is not touched.
+@test
+vbf_fields_sharing_a_container()
+    assert_eq(moves("typedef struct { volatile signed f : 24; volatile unsigned g : 8; } T;"), "r: ldr w; w: ldr w, str w")
+    assert_eq(moves("typedef struct { volatile signed g : 24; volatile unsigned f : 8; } T;"), "r: ldr w; w: ldr w, str w")
+    assert_eq(moves("typedef struct { volatile unsigned g : 32, f : 32; volatile unsigned h : 5; } T;"), "r: ldr w+4; w: str w+4")
+    assert_eq(moves("typedef struct { volatile unsigned g : 32, h : 32; volatile unsigned f : 5; } T;"), "r: ldr w+8; w: ldr w+8, str w+8")
+    // AAPCS64's own example: a `char` field in an `int`'s container is accessed as a `char`.
+    assert_eq(moves("typedef struct { volatile int a : 8; volatile char f : 2; } T;"), "r: ldrb+1; w: ldrb+1, strb+1")
+    assert_eq(moves("typedef struct { volatile int f : 8; volatile char b : 2; } T;"), "r: ldr w; w: ldr w, str w")
+end vbf_fields_sharing_a_container
+
+// A zero-width bit-field between two others parts them (C11 §3.14p2): neither's access reaches the
+// other. One at a container's edge, first or last parts nothing.
+@test
+vbf_a_zero_width_field_parts_its_neighbours()
+    assert_eq(moves("typedef struct { volatile unsigned f : 24; char : 0; volatile unsigned b : 8; } T;"), "r: ldrh, ldrb+2; w: strh, strb+2")
+    assert_eq(moves("typedef struct { volatile unsigned a : 24; char : 0; volatile unsigned f : 8; } T;"), "r: ldrb+3; w: strb+3")
+    assert_eq(moves("typedef struct { volatile unsigned a : 5; char : 0; volatile unsigned f : 8; } T;"), "r: ldrb+1; w: strb+1")
+    assert_eq(moves("typedef struct { volatile unsigned f : 8; unsigned : 0; volatile unsigned b : 24; } T;"), "r: ldr w; w: ldr w, str w")
+    assert_eq(moves("typedef struct { volatile unsigned a : 8; unsigned : 0; volatile unsigned f : 24; } T;"), "r: ldr w+4; w: ldr w+4, str w+4")
+    assert_eq(moves("typedef struct { volatile unsigned f : 24; char : 0; } T;"), "r: ldr w; w: ldr w, str w")
+    assert_eq(moves("typedef struct { char : 0; volatile unsigned f : 24; } T;"), "r: ldr w; w: ldr w, str w")
+    // An unnamed field with a width parts nothing, and is padding to write over with itself.
+    assert_eq(moves("typedef struct { volatile unsigned f : 8; unsigned : 8; volatile unsigned b : 16; } T;"), "r: ldr w; w: ldr w, str w")
+end vbf_a_zero_width_field_parts_its_neighbours
+
+// A packed record has no aligned containers: the smallest bytes one access moves within the fields'
+// memory location, else several accesses.
+@test
+vbf_packed_and_straddling_fields()
+    val pk = "typedef struct __attribute__((packed)) "
+
+    assert_eq(moves(pk + "{ volatile unsigned f : 24; } T;"), "r: ldrh, ldrb+2; w: strh, strb+2")
+    assert_eq(moves(pk + "{ volatile unsigned f : 24; volatile unsigned g : 8; } T;"), "r: ldr w; w: ldr w, str w")
+    assert_eq(moves(pk + "{ volatile unsigned a : 4, f : 32, c : 28; } T;"), "r: ldr x; w: ldr x, str x")
+    assert_eq(moves(pk + "{ volatile unsigned a : 4, f : 8, c : 4; } T;"), "r: ldrh; w: ldrh, strh")
+    assert_eq(moves(pk + "{ volatile unsigned a : 8, f : 24; char c; } T;"), "r: ldr w; w: ldr w, str w")
+    // Bytes 1 to 4 of 5: the unit cannot start at 0, and is not aligned.
+    assert_eq(moves(pk + "{ volatile unsigned a : 8, f : 32; } T;"), "r: ldr w+1; w: str w+1")
+    // Bytes 2 to 4 of 5: one access ending where the record does.
+    assert_eq(moves(pk + "{ volatile unsigned a : 16, f : 24; } T;"), "r: ldr w+1; w: ldr w+1, str w+1")
+    // Nine bytes hold it: both ends share a byte with a neighbour.
+    assert_eq(moves(pk + "{ volatile unsigned a : 4; volatile unsigned long f : 64; volatile unsigned b : 4; } T;"),
+        "r: ldr x, ldrb+8; w: ldr x, str x, ldrb+8, strb+8")
+    assert_eq(moves("#pragma pack(2)\ntypedef struct { volatile unsigned f : 24; } T;"), "r: ldr w; w: ldr w, str w")
+end vbf_packed_and_straddling_fields
+
+// A union's members overlap, so its bit-field's container is its own bytes; past the union's end there
+// are none. An anonymous member's neighbours are those of the record directly holding it.
+@test
+vbf_unions_and_anonymous_members()
+    assert_eq(moves("typedef union { volatile unsigned f : 24; char c; } T;"), "r: ldr w; w: ldr w, str w")
+    assert_eq(moves("typedef union { volatile unsigned f : 3; long c; } T;"), "r: ldr w; w: ldr w, str w")
+    assert_eq(moves("typedef union __attribute__((packed)) { volatile unsigned f : 24; char c; } T;"), "r: ldrh, ldrb+2; w: strh, strb+2")
+    assert_eq(moves("typedef struct { int k; union { struct { volatile unsigned f : 24; char c; }; int i; }; } T;"), "r: ldrh+4, ldrb+6; w: strh+4, strb+6")
+    assert_eq(moves("typedef struct { int k; union { volatile unsigned f : 24; char c; }; } T;"), "r: ldr w+4; w: ldr w+4, str w+4")
+end vbf_unions_and_anonymous_members
+
+// `volatile` on the member, on the object and through a pointer are one thing.
+@test
+vbf_volatile_from_the_struct_or_the_pointer()
+    val s = "struct s { unsigned a : 8, f : 9; };\n"
+
+    assert_eq(moves(s + "typedef volatile struct s T;"), "r: ldr w; w: ldr w, str w")
+    assert_eq(accesses_of(s + "int r(struct s *p) { return ((volatile struct s *)p)->f; }\nvolatile struct s g;\nvoid w(void) { struct s *q = (struct s *)&g; ((volatile struct s *)q)->f = 1; }\n", c23, O1),
+        "r: ldr w; w: ldr w, str w")
+    assert_eq(accesses_of("typedef struct { volatile struct { unsigned a : 8, f : 9; }; } T;\nint r(T *p) { return p->f; }\n", c23, O1), "r: ldr w")
+    // Not volatile, only the field's own bytes, as ever (D105).
+    assert_eq(accesses_of(s + "int r(struct s *p) { return p->f; }\n", c23, O1), "r: ldrh+1")
+end vbf_volatile_from_the_struct_or_the_pointer
+
+// `_Bool`, enumerated and bit-precise fields: each type's container.
+@test
+vbf_bool_enum_and_bitint_containers()
+    assert_eq(moves("typedef struct { volatile _Bool a : 1, f : 1; } T;"), "r: ldrb; w: ldrb, strb")
+    assert_eq(moves("enum e { A, B, C }; typedef struct { volatile enum e f : 2; } T;"), "r: ldr w; w: ldr w, str w")
+    assert_eq(moves("enum e : unsigned short { A, B, C }; typedef struct { volatile enum e f : 2; } T;"), "r: ldrh; w: ldrh, strh")
+    assert_eq(moves("typedef struct { volatile _BitInt(7) f : 5; } T;"), "r: ldrb; w: ldrb, strb")
+    assert_eq(moves("typedef struct { volatile _BitInt(20) f : 17; } T;"), "r: ldr w; w: ldr w, str w")
+    // Sixteen bytes aligned to sixteen are one `ldp` or `stp` (D1782).
+    assert_eq(moves("typedef struct { volatile _BitInt(100) f : 90; } T;"), "r: ldp x; w: ldp x, stp x")
+    assert_eq(moves("typedef struct { volatile _BitInt(100) f : 70; char c; } T;"), "r: ldr x, ldrb+8; w: str x, ldrb+8, strb+8")
+    // The bytes of a sixteen-byte field at no such alignment.
+    assert_eq(moves("typedef struct __attribute__((packed)) { volatile _BitInt(128) f : 128; } T;"), "r: ldr x, ldr x+8; w: str x, str x+8")
+end vbf_bool_enum_and_bitint_containers
+
+// How often each operator reads and writes: `=` writes and does not read its value back, a compound
+// assignment and `++` read twice and write once (AAPCS64 says so of an increment), and a read whose
+// value goes unused stays.
+@test
+vbf_each_operator_makes_its_own_accesses()
+    val s = "struct s { volatile unsigned f : 24, g : 8; };\n"
+    val one = (body: string) -> accesses_of(s + body, c23, O1)
+
+    assert_eq(one("int a(struct s *p, int v) { return p->f = v; }\n"), "a: ldr w, str w")
+    assert_eq(one("void a(struct s *p) { p->f++; }\n"), "a: ldr w, ldr w, str w")
+    assert_eq(one("int a(struct s *p) { return --p->f; }\n"), "a: ldr w, ldr w, str w")
+    assert_eq(one("void a(struct s *p, int v) { p->f += v; }\n"), "a: ldr w, ldr w, str w")
+    assert_eq(one("void a(struct s *p) { p->f; }\n"), "a: ldr w")
+    assert_eq(one("int a(struct s *p) { return p->f + p->f + p->g; }\n"), "a: ldr w, ldr w, ldr w")
+    assert_eq(one("void a(struct s *p) { p->f = 1; p->g = 2; }\n"), "a: ldr w, str w, ldr w, str w")
+end vbf_each_operator_makes_its_own_accesses
+
+// The IR says the same before the machine does: each access is one volatile operation, the bits kept
+// frozen, at alignment 1 as a packed record may put the unit anywhere.
+@test
+vbf_the_ir_of_a_unit_and_of_pieces()
+    assert_eq(lowered("struct s { volatile unsigned a : 8, f : 9; } g;\nvoid w(void) { g.f = 1; }\n"), raw"""
+        emit 1
+
+        layout %struct.s = struct { i8 @0, i8 @1, i8 @2 } size 4 align 4
+
+        global @g : %struct.s = {}, align 4, export
+
+        func @w() export file "t.c" {
+            %0 = trunc.wrap i9, i32 1  #2:20
+            %1 = ext.u i32, %0  #2:20
+            %2 = shl.poison %1, i32 8  #2:20
+            %3 = load.volatile i32, @g, align 1  #2:20
+            %4 = freeze %3  #2:20
+            %5 = and %4, i32 -130817  #2:20
+            %6 = or %5, %2  #2:20
+            store.volatile %6, @g, align 1  #2:20
+            %7 = ext.u i32, %0  #2:20
+            ret  #2:25
+        }
+        """)
+    assert_eq(lowered("struct s { volatile unsigned f : 20; char c; } g;\nunsigned r(void) { return g.f; }\nvoid w(void) { g.f = 1; }\n"), raw"""
+        emit 1
+
+        layout %struct.s = struct { i8 @0, i8 @1, i8 @2, i8 @3 } size 4 align 4
+
+        global @g : %struct.s = {}, align 4, export
+
+        func @r() -> i32 export file "t.c" {
+            %0 = load.volatile i16, @g, align 1  #2:27
+            %1 = ext.u i24, %0  #2:27
+            %2 = ptr.add.inbounds @g, i64 2  #2:27
+            %3 = load.volatile i8, %2, align 1  #2:27
+            %4 = ext.u i24, %3  #2:27
+            %5 = shl.poison %4, i24 16  #2:27
+            %6 = or %1, %5  #2:27
+            %7 = trunc.wrap i20, %6  #2:27
+            %8 = ext.u i32, %7  #2:27
+            ret %8  #2:20
+        }
+
+        func @w() export file "t.c" {
+            %0 = trunc.wrap i20, i32 1  #3:20
+            %1 = ext.u i24, %0  #3:20
+            %2 = trunc.wrap i16, %1  #3:20
+            store.volatile %2, @g, align 1  #3:20
+            %3 = shr.u.poison %1, i24 16  #3:20
+            %4 = trunc.wrap i8, %3  #3:20
+            %5 = ptr.add.inbounds @g, i64 2  #3:20
+            %6 = load.volatile i8, %5, align 1  #3:20
+            %7 = freeze %6  #3:20
+            %8 = and %7, i8 -16  #3:20
+            %9 = or %8, %4  #3:20
+            store.volatile %9, %5, align 1  #3:20
+            %10 = ext.u i32, %0  #3:20
+            ret  #3:25
+        }
+        """)
+end vbf_the_ir_of_a_unit_and_of_pieces
+
+// -- what the fields hold ---------------------------------------------------------------------------
+
+// A program that, for each width from 1 to 64, declares `decl` (its `@` the width, its `%` the
+// signedness) as `s`, a field `f` among neighbours `n` and `z`, and answers the first width at which
+// writing `f` loses its value or a neighbour's; 0 for none. The signedness alternates with the width,
+// the odd widths signed where `odd` is, so two layouts of opposite `odd` have every width both ways.
+private widths_hold(decl: string, odd: bool) -> string
+    var b = str_builder()
+
+    for n in 1..64
+        val signed = (n % 2 == 1) == odd
+        val mask = s"(~0ul >> ${64 - n})"
+        val declared = replace_all(replace_all(decl, "@", n.to_string()), "%", if signed then "signed" else "unsigned")
+
+        b.push(s"static int h${n}(void) {\n      ${declared} s = {0}; s.n = 5; s.z = 9;\n")
+        b.push(s"      s.f = 0x5a5a5a5a5a5a5a5aul; if (((unsigned long)s.f & ${mask}) != (0x5a5a5a5a5a5a5a5aul & ${mask}) || s.n != 5 || s.z != 9) return ${n};\n")
+        b.push(s"      s.f = ~0ul; if (${if signed then "s.f != -1" else s"s.f != ${mask}"} || s.n != 5 || s.z != 9) return ${n};\n")
+        b.push(s"      s.f++; if (s.f != 0 || s.n != 5 || s.z != 9) return ${n};\n")
+        b.push(s"      s.f -= 1; if (((unsigned long)s.f & ${mask}) != ${mask} || s.n != 5 || s.z != 9) return ${n};\n")
+        b.push(s"      s.n = 2; s.z = 0; if (((unsigned long)s.f & ${mask}) != ${mask} || s.n != 2 || s.z != 0) return ${n};\n      return 0;\n}\n")
+
+    b.push("int main(void) {\n    int r;\n")
+
+    for n in 1..64
+        b.push(s"    if ((r = h${n}())) return r;\n")
+
+    b.push("    return 0;\n}\n")
+    ran_with(b.to_string(), LowerOptions(), c23)
+end widths_hold
+
+@test
+vbf_every_width_keeps_its_neighbours()
+    // Between two ordinary members.
+    assert_eq(widths_hold("struct { unsigned char n; volatile % long f : @; unsigned char z; }", false), "ret i32 0")
+    assert_eq(widths_hold("struct __attribute__((packed)) { volatile unsigned n : 3; volatile % long f : @; unsigned char z; }", true), "ret i32 0")
+    // Among bit-fields only.
+    assert_eq(widths_hold("struct { volatile unsigned long n : 4; volatile % long f : @; volatile unsigned long z : 5; }", false), "ret i32 0")
+    assert_eq(widths_hold("struct __attribute__((packed)) { volatile unsigned n : 3; volatile % long f : @; volatile unsigned z : 5; }", true), "ret i32 0")
+    // Between two zero-width separators.
+    assert_eq(widths_hold("struct { volatile unsigned n : 5; char : 0; volatile % long f : @; char : 0; volatile unsigned z : 7; }", false), "ret i32 0")
+end vbf_every_width_keeps_its_neighbours
+
+// The same with nothing volatile (D2312).
+@test
+vbf_every_plain_width_keeps_its_neighbours()
+    assert_eq(widths_hold("struct { unsigned long n : 4; % long f : @; unsigned long z : 5; }", false), "ret i32 0")
+    assert_eq(widths_hold("struct __attribute__((packed)) { unsigned n : 3; % long f : @; unsigned z : 5; }", true), "ret i32 0")
+
+// Every other type a field may have, volatile: values, the neighbours, and `++` on each.
+@test
+vbf_bool_enum_and_bitint_values()
+    assert_eq(ran_with(raw"""
+        enum e { A, B, C, D };
+        enum n : signed char { M = -2, Z = 0 };
+        struct s { volatile _Bool a : 1, b : 1; volatile enum e e : 2; volatile enum n n : 3; char c; volatile _BitInt(20) i : 17; volatile unsigned _BitInt(9) u : 9; };
+        int main(void) {
+            struct s s = { 1, 0, D, M, 77, -65536, 511 };
+            if (s.a != 1 || s.b != 0 || s.e != D || s.n != M || s.c != 77 || s.i != -65536 || s.u != 511) return 1;
+            s.b = 4; s.a = 0; s.e = B; s.n = Z; s.i = 65535; s.u = 256;
+            if (s.a != 0 || s.b != 1 || s.e != B || s.n != Z || s.c != 77 || s.i != 65535 || s.u != 256) return 2;
+            s.b++; s.a--; s.e++; s.n--; s.u++;
+            if (s.a != 1 || s.b != 1 || s.e != C || s.n != -1 || s.c != 77 || s.u != 257) return 3;
+            return 0;
+        }
+        """, LowerOptions(), c23), "ret i32 0")
+end vbf_bool_enum_and_bitint_values
+
+// Fields wider than 64 bits, whose masks are too, in one access, in pieces, and not volatile.
+@test
+vbf_wide_bitint_fields_keep_their_neighbours()
+    for v in ["volatile ", ""]
+        for decl in ["struct { V unsigned _BitInt(100) f : 90; V unsigned z : 6; }", "struct { V unsigned _BitInt(100) f : 90; unsigned char z; }",
+            "struct __attribute__((packed)) { V unsigned n : 5; V unsigned _BitInt(100) f : 90; V unsigned z : 6; }",
+            "struct __attribute__((packed)) { V unsigned n : 5; V unsigned _BitInt(128) f : 128; V unsigned z : 6; }"]
+            assert_eq(decl + ": " + ran_with("int main(void) {\n    " + replace_all(decl, "V ", v) + " s = {0};\n" + raw"""
+                s.z = 41;
+                s.f = 0;
+                if (s.z != 41 || s.f != 0) return 1;
+                s.f = (unsigned _BitInt(100))0x5a5a5a5a5a5a5a5auwb << 24;
+                if (s.z != 41 || s.f != (unsigned _BitInt(100))0x5a5a5a5a5a5a5a5auwb << 24) return 2;
+                s.z = 0;
+                if (s.z != 0 || s.f >> 24 != 0x5a5a5a5a5a5a5a5auwb) return 3;
+                return 0;
+            }
+            """, LowerOptions(), c23), decl + ": ret i32 0")
+end vbf_wide_bitint_fields_keep_their_neighbours
+
+// Static and automatic initializers, designated and nested, a union's and a compound literal's; a copy
+// of the whole struct.
+@test
+vbf_initializers_of_volatile_fields()
+    assert_eq(ran(raw"""
+        struct s { volatile signed f : 24; char c; volatile unsigned a : 5, b : 27; };
+        struct t { char k; struct s s[2]; };
+        union u { volatile unsigned f : 24; int i; };
+        struct s g = { -5, 1, 31, 99 };
+        struct t h = { 1, { [1] = { .b = 7, .f = 8 } } };
+        union u v = { 0x123456 };
+        int main(void) {
+            struct s l = { -5, 1, 31, 99 };
+            struct t m = { 1, { [1] = { .b = 7, .f = 8 } } };
+            union u w = { 0x123456 };
+            struct s c = l;
+            if (g.f != -5 || g.c != 1 || g.a != 31 || g.b != 99) return 1;
+            if (l.f != -5 || l.c != 1 || l.a != 31 || l.b != 99) return 2;
+            if (c.f != -5 || c.c != 1 || c.a != 31 || c.b != 99) return 3;
+            if (h.s[1].b != 7 || h.s[1].f != 8 || h.s[1].a != 0 || h.s[0].f != 0 || h.k != 1) return 4;
+            if (m.s[1].b != 7 || m.s[1].f != 8 || m.s[1].a != 0 || m.s[0].f != 0 || m.k != 1) return 5;
+            if (v.f != 0x123456 || w.f != 0x123456) return 6;
+            if (((struct s){ .a = 3, .f = -1 }).f != -1) return 7;
+            return 0;
+        }
+        """), "ret i32 0")
+end vbf_initializers_of_volatile_fields
+
+// A record a packed one puts at an odd address: the unit's alignment promises nothing.
+@test
+vbf_a_record_at_an_odd_address()
+    assert_eq(ran(raw"""
+        struct s { volatile unsigned a : 7, f : 24; };
+        struct __attribute__((packed)) o { char c; struct s in; char d; };
+        int main(void) {
+            struct o o = { 3, { 0, 0 }, 4 };
+            o.in.f = 0xabcdef;
+            o.in.a = 100;
+            return !(o.c == 3 && o.d == 4 && o.in.f == 0xabcdef && o.in.a == 100);
+        }
+        """), "ret i32 0")
+
+// Bitty8's types are aligned to 1, so none has a container: the smallest bytes that hold the field.
+@test
+vbf_bitty8_takes_the_smallest_unit()
+    val text = "struct s { volatile unsigned long a : 4, f : 20, b : 8; char c; } g;\nvoid w(void) { g.f = 1; }\nunsigned r(void) { return g.a; }\n"
+    val l = lowered_unit(text, LowerOptions(), bitty8(), false)
+
+    assert(l.ok(), l.diagnostics())
+
+    val got = print_module(l.m)
+
+    assert(got.contains("load.volatile i32, @g, align 1"), got)
+    assert(got.contains("load.volatile i8, @g, align 1"), got)
+
+// -- stores into bytes nobody wrote (D2312, D2313) -------------------------------------------------
+
+// A store to a field straddling two bytes, one of them never written, keeps the neighbour in the other.
+@test
+vbf_a_straddling_store_keeps_a_neighbour_in_a_fresh_struct()
+    assert_eq(ran("struct s { unsigned a : 4, b : 8, c : 4; };\nint main(void) { struct s x; x.a = 3; x.b = 9; return x.a; }\n"), "ret i32 3")
+    assert_eq(ran("struct s { unsigned a : 4, b : 8, c : 4; };\nint main(void) { struct s x; x.c = 3; x.b = 9; return x.c; }\n"), "ret i32 3")
+    assert_eq(ran("struct s { unsigned a : 4, b : 24, c : 4; };\nint main(void) { struct s x; x.a = 3; x.c = 5; x.b = 9; return x.a * 10 + x.c; }\n"), "ret i32 35")
+
+// A volatile container holding a byte nobody wrote reads as poison whole in the IR, so what a plain store
+// put in another byte of it is lost to a volatile read (D2313).
+// TODO: un-ignore when a `load.volatile` freezes each byte nobody wrote by itself
+@test(ignore: "a volatile load of a container with a byte never written is poison whole")
+vbf_a_container_partly_written_keeps_what_was()
+    assert_eq(ran("struct s { unsigned a : 8, b : 8; };\nint main(void) { struct s x; x.a = 3; return ((volatile struct s *)&x)->a; }\n"), "ret i32 3")
+
+// -- `++` on one-bit fields (D2314) ----------------------------------------------------------------
+
+// A signed bit is -1 or 0, and `_Bool`'s conversion is a test against zero: `++` leaves 1 and `--` flips.
+@test
+vbf_increments_of_one_bit_fields()
+    for v in ["", "volatile "]
+        assert_eq(ran(s"struct s { ${v}signed f : 1; };\nint main(void) { struct s x = { 0 }; int a = ++x.f, b = x.f++, c = x.f--, d = --x.f; return (a == -1) + (b == -1) * 2 + (c == 0) * 4 + (d == 0) * 8; }\n"), "ret i32 15")
+        assert_eq(ran(s"struct s { ${v}_Bool f : 1; };\nint main(void) { struct s x = { 0 }; int a = ++x.f, b = x.f++, c = x.f--, d = x.f, e = --x.f; return a + b * 2 + c * 4 + d * 8 + e * 16; }\n"), "ret i32 23")
