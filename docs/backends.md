@@ -607,7 +607,7 @@ member finds a form's description at its place (D1225).
 | target | fills |
 |---|---|
 | A64 | copy (`MCopy`, every class), a spill and reload of each class (`str`, `ldr` at a frame object), `b`, the calls with their stack bytes and `casp` (D488), the thread-local access as calling out, `alloca` and its restore as moving the stack pointer, `stp`/`ldp` pairs as the sets; frame 16 bytes, red zone 128, record, `x29`, `x30`, scratch `x16` |
-| Bitty8 | copies `LD A, B`, `LD B, A`, `MOV X, D`, `MOV D, X`; `JR`; `CALL nn`, `CALL X`; `PUSH` and `POP` of one register as the sets; `JMP X` over absolute words as the jump table; a byte-aligned stack and no frame registers; `RET`, `ADD SP, #nn` wrapping, the twins of `ST`, `LD` (byte and word) and `LEA` with their `[SP+o]` and `[X±o]` forms, a spill and reload of every class (D1360, D1361); does not allocate yet |
+| Bitty8 | copies `LD A, B`, `LD B, A`, `MOV X, D`, `MOV D, X`; `JR`; `CALL nn`, `CALL X`; `PUSH` and `POP` of one register as the sets; `JMP X` over absolute words as the jump table; a byte-aligned stack and no frame registers; `RET`, `ADD SP, #nn` wrapping, the twins of `ST`, `LD` (byte and word) and `LEA` with their `[SP+o]` and `[X±o]` forms, a spill and reload of every class (D1360, D1361); allocates by units with the local allocator (D1571), no copy between classes owed (D1573) |
 | 48K | copy `ORI d, s, 0`; `BRA`; `JAL`, `JALR`; `MOVEM` with write-back as the sets (store of up to 15, load of up to 16, a load with pc returning); `CASE`, bounded, inline, relative to the jump; a 4-byte stack, frame pointer `r13`, link register `r14`, stack pointer `r15`; `JALR r0, [r14]`, `ADDI r15`, `LINK`/`UNLK`, the twins of every load and store width and of `ADDI d, r15`, `SW`/`LW` as every class's spill and reload (D1360, D1361); does not allocate yet |
 
 What can't be data is a **hook**. This is the whole list. Adding one is a design change with its own
@@ -754,6 +754,11 @@ conformance suite reports the highest rung a target has reached (D163).
 Rungs 1–3 need neither hardware nor an emulator, so a target can be correct in selection before
 anything is run.
 
+Bitty8 allocates and frames (D1571–D1577): every function passes the allocated and final checks,
+and `b8/tests_alloc.sysl` pins its allocated code. Its allocated MIR does not yet run in the
+interpreter, and rungs 6 and 7 wait on its runner (D1580). Its rung is therefore 3 as this table
+counts.
+
 ## The conformance suite
 
 **Built (2026-12-17, D1550–D1557):** the workspace member `conform/`. `sysl test conform` runs it on
@@ -788,9 +793,9 @@ A64.
   C (a 16-bit `int` on Bitty8): nothing in the runner changes. Such a path selects through the shared
   description-driven selector (`backend/select_desc.sysl`, D1510).
 - **Known failures** (D1557) are a machine's listed gaps, still run: a failure is counted apart, and a
-  run that conforms, or an entry naming no program or path, fails the suite. A64 has two: `popcnt`
-  (selection does not use the SIMD registers) and `wide_args` (the convention does not place an
-  integer wider than 64 bits).
+  run that conforms, or an entry naming no program or path, fails the suite. A64 has none: `popcnt`
+  runs since selection counts in the SIMD registers (D2140), and `wide_args` since the convention
+  places integers of 65 to 128 bits (D1761).
 
 ## Migrating the A64 member
 

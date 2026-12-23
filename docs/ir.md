@@ -742,7 +742,11 @@ sig %s = (i32, ptr, byval %pair, ...) -> sret %pair  cc c
   A register-width integer that carries a narrower C one says so: `i32 sext from i8`, `i32 zext from
   i16` — what legalisation makes of a promoted `i8 sext`, so the target keeps the C width (a stack
   argument's size) and the extension. The width must be below the type's. **Decided (Claude,
-  2026-12-10, D125).** A `byval` parameter is the callee's own copy: its writes never reach the
+  2026-12-10, D125).** Each limb of an integer legalisation expanded says which it is, `i64 limb 0
+  of i100`, `i64 limb 1 of i100`, so a target places the limbs as the one integer they make: only
+  an integer is a limb, of an integer wider than itself, its index below its count of limbs, and
+  the limbs of one value stand together, in order and complete. **Decided (Claude, 2026-12-18,
+  D1760).** A `byval` parameter is the callee's own copy: its writes never reach the
   caller's struct, and the copy dies with the callee; the interpreter makes it. **Decided (Claude,
   2026-12-10, D127).**
 
@@ -890,7 +894,7 @@ global @zero : %pair = {}, align 8
   unwinding (Control flow, D20) and `protect(strong | all)` with stack protectors
   (`aarch64.md § The frame`, D43).
 - **Parameter and result attributes** (built): `sext`, `zext` (and `sext from iN`, `zext from iN`),
-  `byval %L` and `sret %L`.
+  `limb K of iN`, `byval %L` and `sret %L`.
 
 ### Reserved promises and attributes
 

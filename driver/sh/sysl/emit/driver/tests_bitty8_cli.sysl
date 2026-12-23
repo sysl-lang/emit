@@ -1,0 +1,124 @@
+module sh.sysl.emit.driver
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.encoding.{hex_string}
+import sysl.fs.{exists, make_dir_all, read_bytes, read_text, remove_dir_all, write_bytes}
+import sh.sysl.emit.ir.{parse_module}
+import sh.sysl.emit.backend.{checked}
+import sh.sysl.emit.b8.{B8T, b8_object}
+import sh.sysl.emit.obj.{bitty8_format, small_archive_of, write_small_archive, ArMember}
+
+// `cmit --target bitty8` (D1578): C compiled by EMIT for Bitty8 and linked by EMIT's flat linker into an
+// image, the sysroot's start file first and its libraries after the objects. The sysroot here is one of
+// EMIT's own making, so the driver's tests need nothing of the `bitty8` checkout: a start file that calls
+// `main` and stays, and a library that defines `seven`.
+
+private val START = "emit 1\ndecl @main() -> i16\nfunc @_start() export {\n    %r = call @main()\n    br ^stay\n^stay:\n    br ^stay\n}\n"
+private val SEVEN = "emit 1\nfunc @seven() -> i16 export {\n    ret i16 7\n}\n"
+
+// The `.b8o` of IR `text`.
+private b8o(text: string) -> Buf[u8] = b8_object(parse_module(text, 16).unwrap(), checked[B8T]()).unwrap()
+
+// A sysroot under `d`/`name`: `include`, `crt0.b8o`, and the three libraries, the C library holding `seven`.
+private fake_sysroot(d: string, name: string) -> string
+    val root = d + "/" + name
+
+    make_dir_all(root + "/include").unwrap()
+    write_bytes(root + "/crt0.b8o", b8o(START).view()).unwrap()
+
+    library(root + "/libc.b8a", [("seven.b8o", SEVEN)])
+    library(root + "/libb8host.b8a", [])
+    library(root + "/libb8rt.b8a", [])
+    root
+end fake_sysroot
+
+// The archive at `path` of each `(name, IR)` of `members`, compiled.
+private library(path: string, members: []const (string, string))
+    val f = bitty8_format()
+    var ms: Buf[ArMember] = buf()
+
+    for (n, text) in members
+        ms.push(ArMember(n, b8o(text)))
+
+    write_bytes(path, write_small_archive(f, small_archive_of(f, ms).unwrap()).unwrap().view()).unwrap()
+
+private val PROG = "int seven(void);\nint main(void) { return seven() + 1; }\n"
+
+@test
+bitty8_cli_links_an_image_against_the_sysroot()
+    val d = dir_with([("t.c", PROG)])
+    val root = fake_sysroot(d, "sr")
+    val r = cmit_in(d, ["--target", "bitty8", "--sysroot", root, "t.c", "-o", "prog.bin"])
+
+    assert_eq(r.err, "")
+    assert_eq(r.code, 0)
+    assert(exists(d + "/prog.bin"))
+    // The map places the start file first, the program next and the library member it pulled in last.
+    val map = read_text(d + "/prog.map").unwrap()
+
+    assert(map.contains("section .text 0x0000 size 0x0014 in ram stored 0x0000\n"), map)
+    assert(map.contains("  0x0000 size 0x0007 " + root + "/crt0.b8o(.text)\n"), map)
+    assert(map.contains(" size 0x0009 ") && map.contains("/t.o(.text)\n"), map)
+    assert(map.contains("  0x0010 size 0x0004 " + root + "/libc.b8a(seven.b8o)(.text)\n"), map)
+    assert(map.contains("pulled " + root + "/libc.b8a(seven.b8o) for seven, used by "), map)
+    // The image is the whole memory, from 0.
+    assert_eq(read_bytes(d + "/prog.bin").unwrap().len, 0x10000)
+    remove_dir_all(d).unwrap()
+
+@test
+bitty8_cli_needs_its_sysroot_named()
+    val d = dir_with([("t.c", PROG)])
+    val r = cmit_in(d, ["--target", "bitty8", "t.c"])
+
+    assert_eq(r.err, "cmit: error: the bitty8 C library is found only by --sysroot: give the directory of its sysroot\n")
+    assert_eq(r.code, 1)
+    remove_dir_all(d).unwrap()
+
+@test
+bitty8_cli_a_sysroot_with_no_headers_is_refused()
+    val d = dir_with([("t.c", PROG)])
+
+    make_dir_all(d + "/empty").unwrap()
+
+    val r = cmit_in(d, ["--target", "bitty8", "--sysroot", d + "/empty", "t.c"])
+
+    assert_eq(r.err, "cmit: error: the sysroot 'D/empty' from --sysroot has no 'include': it holds no headers of the bitty8 C library\n")
+    assert_eq(r.code, 1)
+    remove_dir_all(d).unwrap()
+
+@test
+bitty8_cli_a_missing_library_is_the_links_error()
+    val d = dir_with([("t.c", PROG)])
+    val root = fake_sysroot(d, "sr")
+
+    remove_file_or_fail(root + "/libb8rt.b8a")
+
+    val r = cmit_in(d, ["--target", "bitty8", "--sysroot", root, "t.c", "-o", "prog.bin"])
+
+    assert_eq(r.err, "cmit: error: cannot read 'D/sr/libb8rt.b8a': no such file or directory\n")
+    assert_eq(r.code, 1)
+    remove_dir_all(d).unwrap()
+
+private remove_file_or_fail(p: string) = sysl.fs.remove_file(p).unwrap()
+
+@test
+bitty8_cli_shows_its_final_machine_code()
+    val d = dir_with([("t.c", "int main(void) { return 42; }\n")])
+    val root = fake_sysroot(d, "sr")
+    val r = cmit_in(d, ["--target", "bitty8", "--sysroot", root, "-S", "t.c"])
+
+    assert_eq(r.err, "")
+    assert_eq(r.out, "func @main {\n    D = LD D, #0x002A\n    RET\n}\n")
+    remove_dir_all(d).unwrap()
+
+@test
+bitty8_cli_writes_a_b8o_object()
+    val d = dir_with([("t.c", PROG)])
+    val root = fake_sysroot(d, "sr")
+    val r = cmit_in(d, ["--target", "bitty8", "--sysroot", root, "-c", "t.c"])
+
+    assert_eq(r.code, 0)
+    // A `.b8o` opens with Bitty8's object magic.
+    assert_eq(hex_string(read_bytes(d + "/t.o").unwrap()[0..<4]), hex_string(b8o(SEVEN).view()[0..<4]))
+    remove_dir_all(d).unwrap()

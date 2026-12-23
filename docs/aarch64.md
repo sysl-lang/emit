@@ -98,8 +98,13 @@ against clang's output.
   `va.*` operations are selected directly (D220): `va.start` stores `$in` plus the parameters'
   stack-argument bytes rounded up to 8; `va.arg T` loads the pointer, loads `T` from it and stores it
   8 bytes on; `va.copy` copies the pointer; `va.end` is nothing. Legalisation leaves no `va.arg`
-  wider than 8 bytes, so no slot needs aligning beyond 8; a wider one (`__int128`, aligned to 16) is
-  refused until a `va.arg` is split into limbs.
+  wider than 8 bytes, so no selected slot needs aligning beyond 8.
+- **An integer of 65 to 128 bits after the `...`** takes a 16-byte slot at 16-byte alignment, low
+  half first (**Darwin**; checked). Legalisation splits its `va.arg`: the list is rounded up to 16,
+  then two `va.arg i64` read it. **Decided (Claude, 2026-12-22, D2111).** A call passing one lists
+  every argument after the `...` that its signature does not, so the limbs say which integer they
+  make; a direct `call @f` so listed is made through `@f`'s address. **Decided (Claude, 2026-12-22,
+  D2112).**
 - **A struct after the `...`** — an argument the call's signature lists there as `byval %L`
   (`ir.md § Calls`, D420) — is on the stack like every variadic argument, and no register carries any
   of it (**Darwin**; each line checked against clang):
@@ -174,8 +179,18 @@ entry's are `arg` instructions and loads from `$in`. A `byval` struct of 16 byte
 an eightbyte to a register, never past its end, and stored back into a slot of the callee's; a larger
 one is copied by the caller to a slot of its own. An `sret` struct of 16 bytes or fewer is built in a
 slot of the callee's and comes back in `x0`/`x1`. A narrow argument's stack size is the C width its
-legal signature records (`i32 sext from i8`). A `cc c` integer wider than 64 bits (an even register
-pair on Darwin) is refused until it is placed. **Decided (Claude, 2026-12-10, D124).**
+legal signature records (`i32 sext from i8`). **Decided (Claude, 2026-12-10, D124).**
+
+A `cc c` integer of 65 to 128 bits takes the next two of `x0`–`x7`, low limb first, with **no
+even-register rule**; where two are not left it goes on the stack whole, 16 bytes at 16-byte
+alignment, and no later integer takes a register; a result comes back in `x0`/`x1`. D124 said "an
+even register pair on Darwin", which Apple clang does not do (D1658). Legalisation marks each limb
+(`i64 limb 0 of i100`, D1760) and `classify` places them as the one integer. The sender writes zero
+above the width and the receiver assumes nothing there (D98); clang's caller may leave garbage, and
+its callee re-extends. After a `...` it lies in the variadic area as above. An integer wider than
+128 bits is refused by name, passed, returned or read by `va.arg`: AAPCS64 would pass it by address,
+but Apple's compiler has no such type, so there is nothing to agree with. **Decided (Claude,
+2026-12-18, D1761, D1762; 2026-12-22, D2110).**
 
 **As built, structs holding floats** (D421, D422): the classifier flattens a `byval` or `sret`
 layout — nested layouts and arrays opened, fields at one offset counted once, an empty layout no
@@ -255,7 +270,10 @@ zero, 4 division overflow, 5 a float conversion out of range, and a trap block i
 A two-sign (`su`) check catches both conditions with `cset` and `orr` and branches with `cbnz`; the
 signed division check is `cmn b, 1` and `negs a` (which overflows exactly at the minimum), caught and
 `and`ed; a constant divisor skips the checks it cannot fail. 32-bit `mul.trap.u` tests the `umull`
-product's high half with `tst`. `popcnt` is refused until selection uses the SIMD registers (`cnt`).
+product's high half with `tst`. `popcnt` is counted in a SIMD register: `fmov`, `cnt v.8b`,
+`addv b` and `fmov` back, through the `s` view up to 32 bits and the `d` view at 64; a wider value is
+the sum of its 64-bit limbs' counts, which legalisation writes. **Decided (Claude, 2026-12-22,
+D2140):** this sequence.
 `copy` and `fill` of a constant length up to 64 bytes are inline, every load before every store;
 longer or unknown lengths call `memcpy`, `memmove` or `memset`. **Decided (Claude, 2026-12-10,
 D123):** the checked sequences and trap blocks. **Decided (Claude, 2026-12-10, D126):** `copy` and

@@ -93,7 +93,7 @@ target's **legality table**:
 | a vector wider than a register | **split** into halves until legal |
 | a vector of an illegal element type | **scalarise** |
 | a float type with no hardware (`f32` and `f64` on Bitty8 and the 48K) | **soften**: the integer of its bits, and a call into the runtime per operation (below) |
-| an operation with no instruction (`popcnt` on scalar AArch64, `frem`) | **expand** into other operations, or **call** the runtime |
+| an operation with no instruction (`popcnt` on Bitty8, `frem`) | **expand** into other operations, or **call** the runtime |
 | an atomic wider than the target's lock-free width | **call** the runtime |
 
 Legalisation keeps every operation's effects and location. Because it produces IR, the verifier and
@@ -161,10 +161,14 @@ untouched, with its environment, but these:
   holds, is refused by name, and `legal_errors` refuses a static directed mode left behind
   (**Decided (Claude, 2026-12-12, D547)**).
 
-Selection therefore converts only between a float register and a 32- or 64-bit one. `ftoi` to and
-`itof` from an integer wider than a register are runtime routines (`__fixdfti`, `__floattidf` and
-their kin) and are refused by name until they are called. **Decided (Claude, 2026-12-12, D360,
-D361).** Its rules:
+Selection therefore converts only between a float register and a 32- or 64-bit one. **Decided
+(Claude, 2026-12-12, D360, D361).** `ftoi` to and `itof` from an integer wider than a register call
+the table's conversion routines (`wide_convs`: compiler-rt's `__fixdfti`, `__floattidf` and their kin
+on A64), `ftoi` handing the routine only an operand in range and making the mode's out-of-range value
+around the call; an integer wider than every routine, a rounding mode other than nearest for `itof`,
+and an observed environment are refused by name (**Decided (Claude, 2026-12-18, D1783)**). A volatile
+access of exactly two limbs aligned to its size is the relaxed `.pair` access, one `ldp`/`stp` on A64
+(**Decided (Claude, 2026-12-18, D1782)**). Its rules:
 
 - **The table is data** (`LegalTable`): register widths (the widest is the limb), the widths one
   access moves, whether `i1` is a condition, the conventions the target names, and a **row per
@@ -207,9 +211,11 @@ D361).** Its rules:
   spare bits unspecified the same way. **Decided (Claude, 2026-12-10, D97).**
 - **Calls and returns** pass a promoted value zero-extended and an expanded one with its top limb
   zero-extended; a receiver assumes neither until the IR's `zext`/`sext` marks say so. **Decided
-  (Claude, 2026-12-10, D98).** Signatures keep their attributes: `byval`/`sret` stay, a limb has
-  none, a promoted `i8 sext` becomes `i32 sext from i8`, and a `sext` value crosses sign-extended.
-  **Decided (Claude, 2026-12-10, D125).**
+  (Claude, 2026-12-10, D98).** Signatures keep their attributes: `byval`/`sret` stay, a promoted
+  `i8 sext` becomes `i32 sext from i8`, and a `sext` value crosses sign-extended. **Decided
+  (Claude, 2026-12-10, D125).** A limb says which limb of which integer it is (`i64 limb 0 of
+  i100`), and an expanded value's `sext`/`zext` is not kept. **Decided (Claude, 2026-12-18,
+  D1760).**
 - **Division** at a width its row gives a routine (65 to 128 bits on AArch64) calls it with each
   operand as limbs, after the
   zero divisor and MIN / −1 are checked and the operands frozen, so the routine never sees what it
@@ -265,7 +271,7 @@ writer reads a fused location as the IR does. An instruction that covers several
 their locations fused, and the survival check runs after selection, allocation and the frame pass
 (D1479, `ir.md` § Source locations). Poison constants are made as zero, `freeze` is its
 operand's register, a `poison` mode is the `wrap` instruction. What legal IR may contain that no rule
-covers is refused by name (`@f: popcnt: …`, `tail call`, an `alloca` aligned above the stack's 16
+covers is refused by name (`@f: frem: …`, `tail call`, an `alloca` aligned above the stack's 16
 bytes). Selected MIR runs in an interpreter over its virtual registers, against the
 IR's interpreter, on edge values. **Decided (Claude, 2026-12-10, D120):** one rule per key, folding at
 the user, BURS covering and proved rules deferred until two rules compete for one tree; this

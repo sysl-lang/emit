@@ -1,6 +1,7 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
+import sysl.math.bigint.BigInt
 import sh.sysl.parsing.Span
 
 // The C syntax tree.
@@ -23,11 +24,16 @@ end Expr
 
 enum ExprKind
     Name(name: string)
-    // An integer constant: its spelling (suffix included) and its value.
-    IntLit(text: string, value: u64)
+    // An integer constant: its spelling (suffix included) and its value, at any width (a `wb` one may
+    // pass 64 bits).
+    IntLit(text: string, value: BigInt)
     FloatLit(text: string)
     // A character constant: its spelling and its value.
     CharLit(text: string, value: u64)
+    // C23's `true` or `false` (§6.4.4.6), a constant of type `bool`.
+    BoolLit(value: bool)
+    // C23's `nullptr` (§6.4.4.6): the null pointer constant of type `nullptr_t`.
+    NullptrLit
     // A string literal, adjacent literals joined: its bytes, without the terminating NUL. How its
     // elements are stored is `enc`: an `L` one (an array of `wchar_t`) and a `u` one (`char16_t`) hold
     // 16-bit code units, a `U` one (`char32_t`) 32-bit ones, each low byte first.
@@ -93,9 +99,15 @@ enum BaseType
     // The atomic type specifier `_Atomic ( type-name )` (C11 §6.7.2.4); `span` is the keyword's.
     AtomicOf(ty: &TypeName, span: Span)
     // GNU's `__typeof__ ( type-name )` and `__typeof__ ( expression )`, C23's `typeof` (D769): the
-    // type named, or the expression's type, which is not evaluated.
-    TypeofType(ty: &TypeName)
-    TypeofExpr(value: Expr)
+    // type named, or the expression's type, which is evaluated only when that type is variably
+    // modified (§6.7.3.6p4). `unqual` is `typeof_unqual`, which drops every qualifier.
+    TypeofType(ty: &TypeName, unqual: bool)
+    TypeofExpr(value: Expr, unqual: bool)
+    // C23's `auto` with no type specifier (§6.7.10): the type each declarator's initializer gives it.
+    AutoType
+    // C23's bit-precise integer type `_BitInt ( width )` (§6.7.3.1), `unsigned` when that is written
+    // beside it; `span` is the keyword's.
+    BitIntOf(unsigned: bool, width: Expr, span: Span)
     // No type specifier was written, which C99 does not allow; already reported.
     NoType
 end BaseType
@@ -135,6 +147,13 @@ struct Specs
     // where a struct or union was named, 0 for none (D768).
     record_attrs: Buf[Attr] = buf()
     pack: u64 = 0
+    // C23's `constexpr` (§6.7.2), a storage-class specifier that stands alone or beside `auto`,
+    // `register` or `static` (`storage` keeps that one), and where it was written.
+    is_constexpr: bool = false
+    constexpr_span: Span = Span(0, 0)
+    // The typedef name, or the tag of the struct, union or enum, the specifiers name: where a use of a
+    // deprecated one is reported (§6.7.13.3).
+    name_span: Span = Span(0, 0)
 end Specs
 
 // One attribute of a GNU `__attribute__((…))` list (D766): its name as written, where it was written,
@@ -149,7 +168,34 @@ struct Attr
     value: Option[Expr] = None
     // The argument of `section("…")` (D834) when it is one narrow string literal, adjacent ones joined.
     text: Option[string] = None
+    // The prefix of a `[[prefix::name]]` attribute as written (`gnu`, `__gnu__`), empty for none and for
+    // every GNU `__attribute__` (D1860).
+    prefix: string = ""
+    // Whether it was written in `[[ ]]` (C23 §6.7.13.2) and not in `__attribute__((…))`. An unprefixed
+    // one is then one of the standard attributes or unknown: the GNU names are `gnu::`'s.
+    std_syntax: bool = false
+    // What the attribute was written on, which decides which standard attributes may appear (D1860).
+    slot: AttrSlot = AttrSlot.Entity
+    // Whether the name was followed by parentheses, `deprecated()` having them with no argument.
+    parens: bool = false
 end Attr
+
+// Whether `a` is the `fallthrough` attribute: `[[fallthrough]]`, `[[gnu::fallthrough]]` and
+// `[[clang::fallthrough]]`, or GNU's `__attribute__((fallthrough))`.
+is_fallthrough(a: Attr) -> bool =
+    attr_name(a.name) == "fallthrough" && (a.prefix == "" || attr_name(a.prefix) == "gnu" || attr_name(a.prefix) == "clang")
+
+// Where a `[[ ]]` attribute-specifier was written, as far as which standard attributes it admits.
+enum AttrSlot
+    // On a declaration, a declarator's name, a member, a parameter, an enumerator, a tag or a label:
+    // what the attribute appertains to is an entity.
+    Entity
+    // After a type specifier, a pointer's `*`, or a function or array declarator: it appertains to a
+    // type (§6.7.13.2p4).
+    Type
+    // At the start of a statement that is not a declaration: it appertains to the statement.
+    Statement
+end AttrSlot
 
 // `_Alignas(type)` or `_Alignas(constant-expression)`.
 struct AlignSpec
@@ -244,6 +290,8 @@ struct Enumerator
     span: Span
     name: string
     value: Option[Expr]
+    // The attributes written between its name and its value (§6.7.13.2).
+    attrs: Buf[Attr] = buf()
 end Enumerator
 
 struct Init
@@ -255,6 +303,9 @@ enum InitKind
     IExpr(value: Expr)
     // `{ … }`, each item possibly designated.
     IList(items: Buf[InitItem])
+    // `{ … }` holding only the bytes `#embed` read. The checker keeps it for an array of a character
+    // type they fit, and writes it out as an `IList` of constants for any other object (D1961).
+    IEmbed(data: Buf[u8])
 end InitKind
 
 // One item of a brace-enclosed initializer.
@@ -265,7 +316,8 @@ end InitItem
 
 // `.name` or `[index]`, before the `=` of a designated initializer.
 enum Designator
-    Field(name: string)
+    // `.name`, with where the name was written.
+    Field(name: string, at: Span)
     At(index: Expr)
 end Designator
 
@@ -289,6 +341,9 @@ end Declaration
 struct Stmt
     span: Span
     kind: &StmtKind
+    // For the statement `[[fallthrough]];` (or GNU's `__attribute__((fallthrough));`): where the
+    // attribute's name was written (§6.7.13.6). Its kind is the empty statement.
+    fall: Option[Span] = None
 end Stmt
 
 enum StmtKind

@@ -1,6 +1,7 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
+import sysl.math.bigint.{BigInt, add_long, bit_length, from_int, from_u64, mul_long, to_u64}
 import sysl.text.{chars_of, from_utf8_lossy, str_builder}
 
 // The values of C's constants (C99 §6.4.4, §6.4.5), read from their spellings.
@@ -12,24 +13,41 @@ import sysl.text.{chars_of, from_utf8_lossy, str_builder}
 
 // An integer constant: its value, and what its suffix says.
 struct IntConst
-    value: u64
+    // The value, at any width: past 64 bits only a bit-precise one (`wb`) gets here, which the
+    // checker measures against `BITINT_MAXWIDTH` (D1629).
+    value: BigInt
     // `u` or `U` was written.
     unsigned: bool
     // How many `l`s: 0, 1 (`l`) or 2 (`ll`).
     longs: int
     // The suffix as written.
     suffix: string
-    // The base it was written in: 8, 10 or 16.
+    // The base it was written in: 2, 8, 10 or 16.
     base: int
+    // C23's `wb` or `WB` was written (§6.4.4.2): its type is bit-precise.
+    bitprecise: bool = false
 end IntConst
 
-private val u64_max: u64 = 0xFFFF_FFFF_FFFF_FFFF
+// The low 64 bits of `v`, as an unsigned value: a constant's bits where only 64 are kept.
+low_u64(v: BigInt) -> u64 = to_u64(v & from_u64(0xFFFF_FFFF_FFFF_FFFF)).unwrap()
+
+// The value of the integer constant `text` as the edition `std` reads it, or 0 where it is not one
+// (and the lexer has said why).
+int_constant_value(text: string, std: CStd) -> BigInt = parse_int(text, std) match
+    Ok(c) -> c.value
+    Err(_) -> from_int(0)
+
+// Whether `b` begins with the prefix `0x` (`letter` `x`) or `0X`.
+private has_prefix(b: []const u8, letter: u8) -> bool = b.len > 1 && b[0] == u8('0') && (b[1] | 0x20) == letter
 
 // Whether pp-number `text` is a floating constant rather than an integer one: it has a `.`, a
-// decimal exponent, or a hexadecimal one.
+// decimal exponent, or a hexadecimal one. A binary spelling (`0b…`) never is: C23 has no binary
+// floating constant, so its `.` or `e` is a bad digit or suffix of an integer.
 is_float_spelling(text: string) -> bool
     val b = text.bytes
-    val hex = b.len > 1 && b[0] == u8('0') && (b[1] == u8('x') || b[1] == u8('X'))
+    val hex = has_prefix(b, u8('x'))
+
+    if has_prefix(b, u8('b')) then return false
 
     for i in 0..<b.len
         val c = b[i]
@@ -41,42 +59,91 @@ is_float_spelling(text: string) -> bool
     false
 end is_float_spelling
 
-// The digit value of `c` in `base` (8, 10 or 16), or `None`.
+// The digit value of `c` in `base` (2, 8, 10 or 16), or `None`.
 private digit(c: u8, base: int) -> Option[u64] = c.digit_value(base).map((d) -> u64(d))
 
-// An integer constant from its spelling, or the message saying why it is not one.
-parse_int(text: string) -> Result[IntConst, string]
+// Why the digit separators in pp-number `text` are misplaced, or `None` where each stands between two
+// digits of one digit sequence (C23 §6.4.4.2p1, §6.4.4.3p1): clang's two messages. The digits are
+// hexadecimal after `0x` up to a binary exponent's `p`, binary after `0b`, and decimal elsewhere, so
+// `0x'1`, `1'u`, `1'.5`, `1'e5` and `0x1p1'f` are refused and `0'7`, `1'0.0'1` and `1e1'0` are not.
+separator_problem(text: string) -> Option[string]
     val b = text.bytes
+    val hex = has_prefix(b, u8('x'))
+    var base = if hex then 16 elif has_prefix(b, u8('b')) then 2 else 10
+
+    for i in 0..<b.len
+        if hex && (b[i] | 0x20) == u8('p') then base = 10
+
+        if b[i] != u8('\'') then continue
+
+        if i == 0 || digit(b[i - 1], base).is_none() then return Some("digit separator cannot appear at start of digit sequence")
+
+        if i + 1 >= b.len || digit(b[i + 1], base).is_none() then return Some("digit separator cannot appear at end of digit sequence")
+
+    None
+end separator_problem
+
+// `text` without its digit separators.
+without_separators(text: string) -> string
+    if !text.contains("'") then return text
+
+    var out: Buf[u8] = buf()
+
+    for c in text.bytes
+        if c != u8('\'') then out.push(c)
+
+    from_utf8_lossy(out.view())
+end without_separators
+
+// An integer constant from its spelling, read as the edition `std`, or the message saying why it is
+// not one. C23 adds binary constants (`0b101`) and digit separators (`1'000`, §6.4.4.2); before it a
+// spelling that is a good binary constant is refused as one, naming the edition that has it.
+parse_int(text: string, std: CStd) -> Result[IntConst, string]
+    val c23 = std.at_least(CStd.C23)
+
+    if c23 then
+        separator_problem(text) match
+            Some(m) -> return Err(m)
+            None -> ()
+
+    val b = if c23 then without_separators(text).bytes else text.bytes
     var i = 0
     var base = 10
 
-    if b.len > 1 && b[0] == u8('0') && (b[1] == u8('x') || b[1] == u8('X')) then
+    if has_prefix(b, u8('x')) then
         base = 16
         i = 2
 
         if b.len == 2 || digit(b[2], 16).is_none() then return Err(s"'${text}' has no digits after its '0x'")
+    elif has_prefix(b, u8('b')) then
+        if !c23 then
+            return if parse_int(text, CStd.C23).is_ok() then Err("a binary constant is C23; compile with -std=c23") else Err(s"invalid suffix '${from_utf8_lossy(b[1..<b.len])}' on the integer constant '${text}'")
+
+        base = 2
+        i = 2
+
+        if b.len == 2 || digit(b[2], 10).is_none() then return Err(s"'${text}' has no digits after its '0b'")
     elif b[0] == u8('0') then
         base = 8
 
-    var v: u64 = 0
-    var over = false
+    var v = from_int(0)
 
     while i < b.len
-        val d = digit(b[i], if base == 8 then 10 else base) match
+        val d = digit(b[i], if base == 8 || base == 2 then 10 else base) match
             None -> break
             Some(d) -> d
 
         if base == 8 && d >= 8 then return Err(s"invalid digit '${from_utf8_lossy(b[i..<i + 1])}' in the octal constant '${text}'")
 
-        if v > (u64_max - d) / u64(base) then over = true
+        if base == 2 && d >= 2 then return Err(s"invalid digit '${from_utf8_lossy(b[i..<i + 1])}' in the binary constant '${text}'")
 
-        if !over then v = v * u64(base) + d
-
+        v = add_long(mul_long(v, long(base)), long(d))
         i += 1
 
     val suffix = from_utf8_lossy(b[i..<b.len])
     var unsigned = false
     var longs = 0
+    var bitprecise = false
 
     suffix match
         "" -> ()
@@ -89,11 +156,19 @@ parse_int(text: string) -> Result[IntConst, string]
         "ull" | "uLL" | "Ull" | "ULL" | "llu" | "llU" | "LLu" | "LLU" ->
             unsigned = true
             longs = 2
+        "wb" | "WB" -> bitprecise = true
+        "uwb" | "uWB" | "Uwb" | "UWB" | "wbu" | "wbU" | "WBu" | "WBU" ->
+            unsigned = true
+            bitprecise = true
         _ -> return Err(s"invalid suffix '${suffix}' on the integer constant '${text}'")
 
-    if over then return Err(s"the integer constant '${text}' is too large for any integer type")
+    // Before C23 `wb` is no suffix, so the spelling is already an error there; it is refused naming
+    // the edition that has it (D1680).
+    if bitprecise && !c23 then return Err("a bit-precise integer constant is C23; compile with -std=c23")
 
-    Ok(IntConst(v, unsigned, longs, suffix, base))
+    if !bitprecise && bit_length(v) > 64 then return Err(s"the integer constant '${text}' is too large for any integer type")
+
+    Ok(IntConst(v, unsigned, longs, suffix, base, bitprecise))
 end parse_int
 
 // Whether `text`, already known to be a floating spelling, is a well-formed floating constant.
@@ -142,6 +217,19 @@ float_ok(text: string) -> bool
 
     i == b.len
 end float_ok
+
+// Why `text`, already known to be a floating spelling, is not a floating constant of the edition `std`,
+// or `None`: a misplaced digit separator (C23 only, `separator_problem`), or a spelling `float_ok`
+// refuses once the separators are gone.
+float_problem(text: string, std: CStd) -> Option[string]
+    if std.at_least(CStd.C23) then
+        separator_problem(text) match
+            Some(m) -> return Some(m)
+            None -> ()
+
+    if float_ok(if std.at_least(CStd.C23) then without_separators(text) else text) then None
+    else Some(s"'${text}' is not a valid floating constant")
+end float_problem
 
 // The prefix of the character constant or string literal spelled `text`, quotes included: `""` for
 // none, or `L`, `u`, `U` or `u8`.
@@ -332,6 +420,22 @@ unicode_char(values: Buf[u32], limit: u32) -> Result[u64, string] =
     elif values[0] > limit then Err("character too large for enclosing character literal type")
     else Ok(u64(values[0]))
 
+// The value of the C23 `u8` character constant spelled `text`, whose bytes, escapes applied, are
+// `bytes` (`decode_quoted`), or why it has none: it is one character whose UTF-8 is one code unit
+// (§6.4.4.5p4), so `u8'a'` and `u8'\xff'` are and `u8'é'` and `u8'é'`, two units each, are not.
+// clang's messages.
+utf8_char(text: string, bytes: Buf[u8]) -> Result[u64, string]
+    if bytes.is_empty() then return Err("a character constant cannot be empty")
+
+    val chars = decode_units(text, 0xFF) match
+        Ok(vs) -> vs.len()
+        Err((m, _)) -> return Err(m)
+
+    if chars > 1 then Err("Unicode character literals may not contain multiple characters")
+    elif bytes.len() > 1 then Err("character too large for enclosing character literal type")
+    else Ok(u64(bytes[0]))
+end utf8_char
+
 // `values` (`decode_wide`) as a wide string's 16-bit code units, low byte first (`docs/abi.md`): a
 // value past 0xFFFF, a character outside the Basic Multilingual Plane, as its UTF-16 surrogate pair,
 // as clang writes it where `wchar_t` is 16 bits.
@@ -372,7 +476,7 @@ end utf32_bytes
 // character and a lone surrogate as U+FFFD, and a `U` one's 32-bit code points, one that is a
 // surrogate or past U+10FFFF as U+FFFD.
 literal_text(bytes: []const u8, enc: StrEnc) -> string
-    if enc == StrEnc.Narrow then return from_utf8_lossy(bytes)
+    if enc == StrEnc.Narrow || enc == StrEnc.Utf8 then return from_utf8_lossy(bytes)
 
     var out: Buf[u8] = buf()
 

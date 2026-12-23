@@ -2,6 +2,7 @@ module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
+import sysl.math.bigint.to_u64
 import sysl.path.{normalize, parent, join as path_join}
 import sysl.text.{from_utf8_lossy, str_builder}
 import sh.sysl.parsing.{Report, Span, error, full_report, is_digit, warning}
@@ -22,7 +23,10 @@ import sh.sysl.parsing.{Report, Span, error, full_report, is_digit, warning}
 //
 // **A variadic macro's `...` is one more parameter**, named `__VA_ARGS__`, whose argument gathers the
 // rest of the call, commas and all; `#` and `##` treat it as any other (§6.10.3.1, §6.10.3.5's
-// example 7). **`#line` changes no token**: it records where the lines after it are presumed to be
+// example 7). **`__VA_OPT__(content)`** (C23 §6.10.5.1) is in a variadic macro's body one more
+// parameter, whose argument is the content substituted as a replacement list where the variable
+// arguments expand to something, and a placemarker otherwise. It, `#elifdef` and `#elifndef` are read
+// in every edition. **`#line` changes no token**: it records where the lines after it are presumed to be
 // (`SourceSet.mark`, `renumber`), which `__LINE__`, `__FILE__` and a rendered diagnostic answer from.
 //
 // What is refused, each with a diagnostic: an unknown directive, and an include nested deeper than
@@ -72,6 +76,8 @@ struct Preprocessed
     sources: Sources
     report: Report
     target: Target
+    // The macros defined at the end of the unit, by name.
+    macros: Map[string, Macro]
 end Preprocessed
 
 // The preprocessor's state over one translation unit.
@@ -103,6 +109,22 @@ struct Pp
 
     fail(*self, at: Span, message: string)
         self.report.add(error(at, message))
+
+    // The macro name or parameter `t` of a directive, which C23 wants in Normalization Form C.
+    nfc_name(*self, t: Token)
+        if !self.target.std.at_least(CStd.C23) then return
+
+        c23_nfc_problem(t.text) match
+            Some(why) -> self.fail(t.span, why)
+            None -> ()
+
+    // A warning of an extension: an error under `-pedantic-errors` (D2132).
+    pedwarn(*self, at: Span, message: string)
+        self.report.add(if self.target.pedantic_errors then error(at, message) else warning(at, message))
+
+    // Before C23, that `what`, which C23 added, is an extension.
+    c23_extension(*self, at: Span, what: string)
+        if !self.target.std.at_least(CStd.C23) then self.pedwarn(at, s"${what} is a C23 extension")
 end Pp
 
 // The tokens of the file `path`, read through `reader`, preprocessed. `dirs` are the directories a
@@ -117,7 +139,7 @@ end Pp
 // is where it was.
 preprocess(reader: *FileReader, path: string, dirs: Buf[string], predefined: string = "",
         target: Target = default_target()) -> Preprocessed
-    var p = Pp(sources(), full_report(), reader, dirs, map(), buf(), buf(), buf(), buf(), target, map())
+    var p = Pp(sources(!target.std.at_least(CStd.C23)), full_report(), reader, dirs, map(), buf(), buf(), buf(), buf(), target, map())
     val command_line = if predefined != "" then Some(p.sources.add(command_line_file, predefined)) else None
     val main = reader.read(path) match
         Some(text) -> Some(p.sources.add(path, text))
@@ -137,7 +159,7 @@ preprocess(reader: *FileReader, path: string, dirs: Buf[string], predefined: str
         Some(fi) -> p.run_file(fi)
         None -> p.fail(Span(0, 0), s"cannot read '${path}'")
 
-    Preprocessed(p.out, p.sources, p.report, target)
+    Preprocessed(p.out, p.sources, p.report, target, p.macros)
 end preprocess
 
 // The same over `text`, which is the file `name` and includes nothing a reader would have to find.
@@ -177,6 +199,7 @@ impl Pp
             else
                 if self.active() then
                     if t.is_ident(va_args) then self.fail(t.span, va_args_misplaced)
+                    if t.is_ident(va_opt) then self.fail(t.span, va_opt_misplaced)
 
                     run.push(t)
 
@@ -203,9 +226,14 @@ impl Pp
 
             if t.kind == Kind.Unterminated then
                 val q = if t.text.contains("\"") then "\"" else "'"
+                // Before C23, `1'000;` is the number `1` and an unterminated constant: the digit
+                // separator it means is refused as one.
+                val separator = q == "'" && i > 0 && done[i - 1].kind == Kind.Number && done[i - 1].span.end == t.span.start && !self.target.std.at_least(CStd.C23)
 
-                self.fail(t.span, s"missing terminating ${q} character")
+                self.fail(t.span, if separator then "a digit separator is C23; compile with -std=c23" else s"missing terminating ${q} character")
             else
+                if t.is_ident("__has_embed") then self.fail(t.span, "'__has_embed' must be used within a preprocessing directive")
+
                 self.out.push(t)
     end emit
 
@@ -218,7 +246,7 @@ impl Pp
 
         word match
             "if" | "ifdef" | "ifndef" -> self.open_cond(word, name, line)
-            "elif" -> self.elif_(name, line)
+            "elif" | "elifdef" | "elifndef" -> self.elif_(word, name, line)
             "else" ->
                 self.extra(name, line, 1)
                 self.else_(name)
@@ -238,9 +266,14 @@ impl Pp
                     "include" -> self.include(name, line, fi, false)
                     "include_next" -> self.include(name, line, fi, true)
                     "import" -> self.include(name, line, fi, false, once_only = true)
+                    "embed" -> self.embed(name, line, fi)
                     "error" -> self.fail(name.span, s"#error${join_spelling(line, 1)}")
                     // C23's, and every compiler's before it: `#error`'s words as a warning (D763).
-                    "warning" -> self.report.add(warning(name.span, s"#warning${join_spelling(line, 1)}"))
+                    "warning" ->
+                        self.report.add(warning(name.span, s"#warning${join_spelling(line, 1)}"))
+
+                        if self.target.pedantic_errors && !self.target.std.at_least(CStd.C23) then
+                            self.fail(name.span, "#warning is a C23 extension")
                     "pragma" ->
                         if line.len() >= 2 && line[1].is_ident("once") then
                             self.once.push(normalize(self.sources.name(fi)))
@@ -320,8 +353,8 @@ impl Pp
 
         value match
             Some(v) ->
-                val n = parse_int(v.text) match
-                    Ok(x) -> x.value
+                val n = parse_int(v.text, self.target.std) match
+                    Ok(x) -> to_u64(x.value).unwrap_or(0)
                     Err(_) -> 0
 
                 if n != 1 && n != 2 && n != 4 && n != 8 && n != 16 then
@@ -346,14 +379,14 @@ impl Pp
         val at = (k: usize) -> if k < spans.len() then spans[k] else after
 
         if words.is_empty() || !(words[0] == "FENV_ACCESS" || words[0] == "FP_CONTRACT" || words[0] == "CX_LIMITED_RANGE")
-            self.report.add(warning(at(0), "unknown pragma in STDC namespace"))
+            self.pedwarn(at(0), "unknown pragma in STDC namespace")
             return None
 
         if words.len() < 2 || !(words[1] == "ON" || words[1] == "OFF" || words[1] == "DEFAULT")
-            self.report.add(warning(at(1), "expected 'ON' or 'OFF' or 'DEFAULT' in pragma"))
+            self.pedwarn(at(1), "expected 'ON' or 'OFF' or 'DEFAULT' in pragma")
             return None
 
-        if words.len() > 2 then self.report.add(warning(at(2), "expected end of directive in pragma"))
+        if words.len() > 2 then self.pedwarn(at(2), "expected end of directive in pragma")
 
         Some(Token(Kind.Ident, s"${PRAGMA_MARK}${words[0]} ${words[1]}", at(0), true, true, ""))
     end stdc_pragma
@@ -432,31 +465,44 @@ impl Pp
         var keep = false
 
         if outer then
-            if word == "if" then
-                keep = self.eval_if(name, line)
-            elif line.len() < 2 || line[1].kind != Kind.Ident then
-                self.fail(if line.len() < 2 then name.span else line[1].span, s"'#${word}' needs a macro name")
-            else
-                self.extra(name, line, 2)
-                keep = self.macros.has(line[1].text) || is_builtin(line[1].text)
-
-                if word == "ifndef" then keep = !keep
+            keep = if word == "if" then self.eval_if(name, line) else self.defined_group(word, name, line)
 
         self.conds.push(Cond(name.span, keep, outer, keep, false))
     end open_cond
 
-    elif_(*self, name: Token, line: Buf[Token])
+    // Whether the group after `#ifdef`, `#ifndef`, `#elifdef` or `#elifndef` (`word`) is kept, its
+    // condition being one macro name. A missing name is refused and the group skipped.
+    defined_group(*self, word: string, name: Token, line: Buf[Token]) -> bool
+        if line.len() < 2 || line[1].kind != Kind.Ident then
+            self.fail(if line.len() < 2 then name.span else line[1].span, s"'#${word}' needs a macro name")
+            return false
+
+        self.extra(name, line, 2)
+        self.nfc_name(line[1])
+
+        val defined = self.macros.has(line[1].text) || is_builtin(line[1].text)
+
+        if word.ends_with("ndef") then !defined else defined
+    end defined_group
+
+    // `#elif`, `#elifdef` or `#elifndef` (`word`). The condition is read only where no group of the
+    // chain has been kept yet.
+    elif_(*self, word: string, name: Token, line: Buf[Token])
+        // Said wherever the directive stands, in a skipped group too, as clang says it.
+        if word != "elif" then self.c23_extension(name.span, s"use of a '#${word}' directive")
+
         if self.conds.is_empty() then
-            self.fail(name.span, "'#elif' without an '#if'")
+            self.fail(name.span, s"'#${word}' without an '#if'")
             return
 
         val c = self.conds.pop().unwrap()
 
-        if c.seen_else then self.fail(name.span, "'#elif' after '#else'")
+        if c.seen_else then self.fail(name.span, s"'#${word}' after '#else'")
 
         var keep = false
 
-        if c.outer && !c.taken && !c.seen_else then keep = self.eval_if(name, line)
+        if c.outer && !c.taken && !c.seen_else then
+            keep = if word == "elif" then self.eval_if(name, line) else self.defined_group(word, name, line)
 
         self.conds.push(Cond(c.span, keep, c.outer, c.taken || keep, c.seen_else))
     end elif_
@@ -491,6 +537,12 @@ impl Pp
         if id.text == va_args then
             self.fail(id.span, va_args_misplaced)
             return
+
+        if id.text == va_opt then
+            self.fail(id.span, va_opt_misplaced)
+            return
+
+        self.nfc_name(id)
 
         var params: Buf[string] = buf()
         var function_like = false
@@ -530,10 +582,16 @@ impl Pp
                         self.fail(t.span, va_args_misplaced)
                         return
 
+                    if t.text == va_opt then
+                        self.fail(t.span, va_opt_misplaced)
+                        return
+
                     for k in 0..<params.len()
                         if params[k] == t.text then
                             self.fail(t.span, s"duplicate macro parameter '${t.text}'")
                             return
+
+                    self.nfc_name(t)
 
                     params.push(t.text)
                     i += 1
@@ -575,7 +633,8 @@ impl Pp
     end define
 
     // Whether a macro body breaks none of the rules a `#define` is held to, each break reported.
-    // `__VA_ARGS__` may appear only in the body of a variadic macro (C99 §6.10.3p5).
+    // `__VA_ARGS__` and `__VA_OPT__` may appear only in the body of a variadic macro (C99 §6.10.3p5,
+    // C23 §6.10.5p5).
     body_ok(*self, id: Token, function_like: bool, params: Buf[string], variadic: bool, body: Buf[Token]) -> bool
         for k in 0..<body.len()
             val t = body[k]
@@ -588,12 +647,73 @@ impl Pp
                 self.fail(t.span, "'##' cannot be at either end of a macro body")
                 return false
 
-            if function_like && is_hash(t) && (k + 1 >= body.len() || param_index(params, body[k + 1]).is_none()) then
+            if function_like && is_hash(t) && (k + 1 >= body.len() || (param_index(params, body[k + 1]).is_none() && !(variadic && body[k + 1].is_ident(va_opt)))) then
                 self.fail(t.span, "'#' is not followed by a macro parameter")
                 return false
 
+            if t.is_ident(va_opt) then
+                if !variadic then
+                    self.fail(t.span, va_opt_misplaced)
+                    return false
+
+                if !self.va_opt_ok(body, k) then return false
+
         true
     end body_ok
+
+    // Whether the `__VA_OPT__` at `body[at]` is followed by a parenthesized operand holding no other
+    // `__VA_OPT__` and no `##` at either end (C23 §6.10.5.1p2-p3), each break reported as clang
+    // words it.
+    va_opt_ok(*self, body: Buf[Token], at: usize) -> bool
+        if at + 1 >= body.len() || !body[at + 1].is_punct("(") then
+            val past = body[at].span.end
+
+            self.fail(if at + 1 < body.len() then body[at + 1].span else Span(past, past), "missing '(' following __VA_OPT__")
+            return false
+
+        // The parentheses not yet closed, the operand's own first.
+        var open: Buf[usize] = buf()
+
+        open.push(at + 1)
+
+        var k = at + 2
+
+        while k < body.len()
+            val t = body[k]
+
+            if t.is_ident(va_opt) then
+                self.fail(t.span, "__VA_OPT__ cannot be nested within its own replacement tokens")
+                return false
+
+            if t.is_punct("(") then
+                open.push(k)
+            elif t.is_punct(")") then
+                open.pop()
+
+                if open.is_empty() then break
+
+            k += 1
+
+        if !open.is_empty() then
+            val last = body[body.len() - 1]
+            val past = last.span.end
+            val unmatched = self.sources.where(body[open[open.len() - 1]].span.start)
+            // The last token read, which is `__VA_OPT__` itself where nothing follows its `(`.
+            val after = if body.len() == at + 2 then "identifier" else token_kind(last)
+
+            self.report.add(error(Span(past, past), s"missing ')' after ${after}").with_note(s"to match this '(' at ${unmatched}"))
+            return false
+
+        if at + 2 < k && is_paste(body[at + 2]) then
+            self.fail(body[at + 2].span, "'##' cannot appear at start of __VA_OPT__ argument")
+            return false
+
+        if at + 2 < k && is_paste(body[k - 1]) then
+            self.fail(body[k - 1].span, "'##' cannot appear at end of __VA_OPT__ argument")
+            return false
+
+        true
+    end va_opt_ok
 
     undef(*self, name: Token, line: Buf[Token])
         if line.len() < 2 || line[1].kind != Kind.Ident then
@@ -604,7 +724,12 @@ impl Pp
             self.fail(line[1].span, s"'${line[1].text}' cannot be undefined")
             return
 
+        if line[1].text == va_args || line[1].text == va_opt then
+            self.fail(line[1].span, if line[1].text == va_args then va_args_misplaced else va_opt_misplaced)
+            return
+
         self.extra(name, line, 2)
+        self.nfc_name(line[1])
         self.macros.remove(line[1].text)
     end undef
 
@@ -612,7 +737,7 @@ impl Pp
     // undefine: only `<built-in>` and the command line's `-D` and `-U` may. From C11 on these include
     // the conditional-feature macros (C11 §6.10.8p2), defined or not.
     reserved(self, name: string) -> bool
-        val standard = is_standard_macro(name) || (self.target.std != CStd.C99 && is_feature_macro(name))
+        val standard = is_standard_macro(name) || (self.target.std.at_least(CStd.C11) && is_feature_macro(name))
 
         if !standard || self.stack.is_empty() then return false
 
@@ -830,10 +955,27 @@ impl Pp
                     top(stack, 2).is_punct(")") then
                 stack.pop()
 
-                val yes = query_answer(t.text, stack.pop().unwrap().text)
+                val value = query_value(t.text, stack.pop().unwrap().text)
 
                 stack.pop()
-                out.push(Token(Kind.Number, if yes then "1" else "0", t.span, t.bol, t.space, t.hide))
+                out.push(Token(Kind.Number, query_number(value), t.span, t.bol, t.space, t.hide))
+                continue
+
+            // `__has_c_attribute(prefix::name)`: the name is two colons and an identifier longer.
+            if is_query(t.text) && stack.len() >= 6 && top(stack, 0).is_punct("(") && top(stack, 1).kind == Kind.Ident &&
+                    top(stack, 2).is_punct(":") && top(stack, 3).is_punct(":") && top(stack, 4).kind == Kind.Ident &&
+                    top(stack, 5).is_punct(")") then
+                stack.pop()
+
+                val prefix = stack.pop().unwrap().text
+
+                stack.pop()
+                stack.pop()
+
+                val value = query_value(t.text, prefix + "::" + stack.pop().unwrap().text)
+
+                stack.pop()
+                out.push(Token(Kind.Number, query_number(value), t.span, t.bol, t.space, t.hide))
                 continue
 
             // `_Pragma` whose operand is not yet a string literal: the operand expanded first, as GCC
@@ -954,12 +1096,12 @@ impl Pp
             // C99 wants an argument for the `...` as well (§6.10.3p4); with none, as clang takes
             // it, `__VA_ARGS__` is empty and the call is warned of — in the unit's own file: a header's
             // call is the platform's (the SDK's `XPC_ATTRIBUTE(x)`), and clang warns of none there
-            // (D786).
+            // (D786). C23 lets it be left out (§6.10.5p4), and nothing is warned of.
             val (lo, hi) = self.sources.main_range()
 
             if m.variadic && args.len() + 1 == m.params.len() then
-                if rp.span.start >= lo && rp.span.start < hi then
-                    self.report.add(warning(rp.span, s"no argument was given for the '...' of macro '${m.name}'"))
+                if rp.span.start >= lo && rp.span.start < hi && !self.target.std.at_least(CStd.C23) then
+                    self.pedwarn(rp.span, s"no argument was given for the '...' of macro '${m.name}'")
 
                 args.push(buf())
 
@@ -985,26 +1127,75 @@ impl Pp
     // `hs` and the place of `origin`, the name being expanded. `raw` are the arguments as written and
     // `expanded` the same fully expanded.
     subst(*self, m: Macro, raw: Buf[Buf[Token]], expanded: Buf[Buf[Token]], hs: string, origin: Token) -> Buf[Token]
+        val glued = self.replaced(m, raw, expanded, origin, 0, m.body.len())
+        var out: Buf[Token] = buf()
+
+        for j in 0..<glued.len()
+            val g = glued[j]
+
+            if g.kind == Kind.End then continue
+
+            val first = out.is_empty()
+
+            out.push(Token(g.kind, g.text, g.span, first && origin.bol, if first then origin.space else g.space, union_hide(g.hide, hs)))
+
+        out
+    end subst
+
+    // The replacement list `m.body[lo..<hi]` with its parameters replaced and `#` and `##` applied,
+    // its placemarkers (tokens of kind `End`) still in it: the whole body, or a `__VA_OPT__`'s operand.
+    replaced(*self, m: Macro, raw: Buf[Buf[Token]], expanded: Buf[Buf[Token]], origin: Token, lo: usize, hi: usize) -> Buf[Token]
         var items: Buf[Token] = buf()
         // Whether each item is a `##` of the body itself, which is the only kind that pastes.
         var ops: Buf[bool] = buf()
         val body = m.body
-        var i = 0
+        var i = lo
 
-        while i < body.len()
+        while i < hi
             val t = body[i]
 
             if m.function_like && is_hash(t) then
-                val p = param_index(m.params, body[i + 1]).unwrap()
+                var text = ""
 
-                items.push(Token(Kind.Str, stringify(raw[p]), origin.span, false, t.space, ""))
+                if m.variadic && body[i + 1].is_ident(va_opt) then
+                    val close = closing(body, i + 2)
+                    val made = self.va_opt_operand(m, raw, expanded, origin, i + 2, close)
+                    var kept: Buf[Token] = buf()
+
+                    for k in 0..<made.len()
+                        if made[k].kind != Kind.End then kept.push(made[k])
+
+                    text = stringify(kept)
+                    i = close + 1
+                else
+                    text = stringify(raw[param_index(m.params, body[i + 1]).unwrap()])
+                    i += 2
+
+                items.push(Token(Kind.Str, text, origin.span, false, t.space, ""))
                 ops.push(false)
-                i += 2
+                continue
+
+            if m.variadic && t.is_ident(va_opt) then
+                val close = closing(body, i + 1)
+                val made = self.va_opt_operand(m, raw, expanded, origin, i + 1, close)
+                val pasted = (i > lo && is_paste(body[i - 1])) || (close + 1 < hi && is_paste(body[close + 1]))
+
+                if made.is_empty() && pasted then
+                    items.push(Token(Kind.End, "", origin.span, false, t.space, ""))
+                    ops.push(false)
+
+                for k in 0..<made.len()
+                    val a = made[k]
+
+                    items.push(Token(a.kind, a.text, a.span, false, if k == 0 then t.space else a.space, a.hide))
+                    ops.push(false)
+
+                i = close + 1
                 continue
 
             // GNU's `, ## __VA_ARGS__` (D786): the comma goes where the variable arguments are empty,
             // and otherwise stays before them with nothing pasted.
-            if m.variadic && t.is_punct(",") && i + 2 < body.len() && is_paste(body[i + 1]) && body[i + 2].kind == Kind.Ident &&
+            if m.variadic && t.is_punct(",") && i + 2 < hi && is_paste(body[i + 1]) && body[i + 2].kind == Kind.Ident &&
                     body[i + 2].text == va_args then
                 val rest = raw[m.params.len() - 1]
 
@@ -1032,7 +1223,7 @@ impl Pp
                     items.push(Token(t.kind, t.text, origin.span, false, t.space, ""))
                     ops.push(false)
                 Some(p) ->
-                    val pasted = (i > 0 && is_paste(body[i - 1])) || (i + 1 < body.len() && is_paste(body[i + 1]))
+                    val pasted = (i > lo && is_paste(body[i - 1])) || (i + 1 < hi && is_paste(body[i + 1]))
                     val arg = if pasted then raw[p] else expanded[p]
 
                     if arg.is_empty() && pasted then
@@ -1068,19 +1259,17 @@ impl Pp
                 glued.push(items[k])
                 k += 1
 
-        var out: Buf[Token] = buf()
+        glued
+    end replaced
 
-        for j in 0..<glued.len()
-            val g = glued[j]
+    // What the `__VA_OPT__` whose operand is in the parentheses at `m.body[open]` and `m.body[close]`
+    // stands for, its placemarkers still in it: the operand replaced as the body is, where the variable
+    // arguments are not empty once expanded, and nothing otherwise (C23 §6.10.5.1p7).
+    va_opt_operand(*self, m: Macro, raw: Buf[Buf[Token]], expanded: Buf[Buf[Token]], origin: Token, open: usize, close: usize) -> Buf[Token]
+        if expanded[m.params.len() - 1].is_empty() then return buf()
 
-            if g.kind == Kind.End then continue
-
-            val first = out.is_empty()
-
-            out.push(Token(g.kind, g.text, g.span, first && origin.bol, if first then origin.space else g.space, union_hide(g.hide, hs)))
-
-        out
-    end subst
+        self.replaced(m, raw, expanded, origin, open + 1, close)
+    end va_opt_operand
 
     // `left ## right`: one token re-read from the two spellings; or `None` where they do not make one,
     // which is reported at the `##`, and both stay unchanged.
@@ -1134,6 +1323,15 @@ impl Pp
                 i = close + 1
                 continue
 
+            if t.is_ident("__has_embed") then
+                val (answer, next) = self.has_embed(line, i) match
+                    Some(a) -> a
+                    None -> return false
+
+                pre.push(Token(Kind.Number, s"${answer}", t.span, false, t.space, ""))
+                i = next
+                continue
+
             if !t.is_ident("defined") then
                 pre.push(t)
                 i += 1
@@ -1149,6 +1347,8 @@ impl Pp
             if paren && (at + 1 >= line.len() || !line[at + 1].is_punct(")")) then
                 self.fail(t.span, "'defined(' needs a ')' after the macro name")
                 return false
+
+            self.nfc_name(line[at])
 
             val yes = self.macros.has(line[at].text) || is_builtin(line[at].text)
 
@@ -1174,7 +1374,11 @@ impl Pp
         val answered = self.defined_after_expansion(made) match
             Some(a) -> a
             None -> return false
-        val toks = self.answer_queries(answered) match
+        val queried = self.answer_queries(answered) match
+            Some(a) -> a
+            None -> return false
+        // A `__has_embed` a macro's body held.
+        val toks = self.answer_embeds(queried) match
             Some(a) -> a
             None -> return false
 
@@ -1204,6 +1408,8 @@ impl Pp
                 self.fail(t.span, "'defined' needs a macro name")
                 return None
 
+            self.nfc_name(toks[at])
+
             val yes = self.macros.has(toks[at].text) || is_builtin(toks[at].text)
 
             out.push(Token(Kind.Number, if yes then "1" else "0", t.span, false, t.space, ""))
@@ -1227,18 +1433,28 @@ impl Pp
                 i += 1
                 continue
 
+            // `prefix::name` is the name of a `__has_c_attribute` that is five tokens long.
+            val prefixed = i + 6 < toks.len() && toks[i + 1].is_punct("(") && toks[i + 2].kind == Kind.Ident && toks[i + 3].is_punct(":") &&
+                toks[i + 4].is_punct(":") && toks[i + 5].kind == Kind.Ident && toks[i + 6].is_punct(")")
+
+            if prefixed then
+                out.push(Token(Kind.Number, query_number(query_value(t.text, toks[i + 2].text + "::" + toks[i + 5].text)), t.span, false, t.space, ""))
+                i += 7
+                continue
+
             if i + 3 >= toks.len() || !toks[i + 1].is_punct("(") || toks[i + 2].kind != Kind.Ident || !toks[i + 3].is_punct(")") then
                 self.fail(t.span, s"'${t.text}' needs a name in parentheses")
                 return None
 
-            val yes = query_answer(t.text, toks[i + 2].text)
-
-            out.push(Token(Kind.Number, if yes then "1" else "0", t.span, false, t.space, ""))
+            out.push(Token(Kind.Number, query_number(query_value(t.text, toks[i + 2].text)), t.span, false, t.space, ""))
             i += 4
 
         Some(out)
     end answer_queries
 end Pp
+
+// The text of a query's answer: `1` or `0`, and a date such as `202311L` for `__has_c_attribute`.
+private query_number(value: u32) -> string = if value > 1 then s"${value}L" else s"${value}"
 
 // The name a variadic macro's body gives what its `...` gathered.
 private val va_args = "__VA_ARGS__"
@@ -1246,16 +1462,48 @@ private val va_args = "__VA_ARGS__"
 // What the use of `__VA_ARGS__` anywhere else is told.
 private val va_args_misplaced = "'__VA_ARGS__' can appear only in the body of a variadic macro"
 
+// The name that keeps its operand in a variadic macro's body only where the `...` gathered something.
+private val va_opt = "__VA_OPT__"
+
+// What the use of `__VA_OPT__` anywhere else is told.
+private val va_opt_misplaced = "__VA_OPT__ can only appear in the expansion of a variadic macro"
+
+// The index of the `)` closing the `(` at `body[open]`, in a body `va_opt_ok` passed.
+private closing(body: Buf[Token], open: usize) -> usize
+    var depth = 0
+    var k = open
+
+    loop
+        if body[k].is_punct("(") then
+            depth += 1
+        elif body[k].is_punct(")") then
+            depth -= 1
+
+            if depth == 0 then return k
+
+        k += 1
+end closing
+
+// What clang calls the token `t` where it says what a `)` is missing after.
+private token_kind(t: Token) -> string = t.kind match
+    Kind.Ident -> "identifier"
+    Kind.Number -> "<numeric_constant>"
+    Kind.Str -> "<string_literal>"
+    Kind.Char -> "<char_constant>"
+    _ -> s"'${t.text}'"
+
 // Whether `name` is one of the macros the preprocessor itself answers, `__has_include`,
 // `__has_include_next` and the compiler's queries (`is_query`) among them, which `#ifdef` sees as
 // defined (as clang has them).
 is_builtin(name: string) -> bool =
-    name == "__FILE__" || name == "__LINE__" || name == "__COUNTER__" || name == "__has_include" || name == "__has_include_next" || is_query(name)
+    name == "__FILE__" || name == "__LINE__" || name == "__COUNTER__" || name == "__has_include" || name == "__has_include_next" ||
+        name == "__has_embed" || is_query(name)
 
 // Whether `name` is one of the predefined macros C99 §6.10.8 forbids a program to define or undefine.
 private is_standard_macro(name: string) -> bool =
     name == "__STDC__" || name == "__STDC_VERSION__" || name == "__STDC_HOSTED__" || name == "__DATE__" ||
-        name == "__TIME__" || name == "__STDC_UTF_16__" || name == "__STDC_UTF_32__"
+        name == "__TIME__" || name == "__STDC_UTF_16__" || name == "__STDC_UTF_32__" || name == "__STDC_EMBED_NOT_FOUND__" ||
+        name == "__STDC_EMBED_FOUND__" || name == "__STDC_EMBED_EMPTY__"
 
 // Whether `name` is one of C11's conditional-feature macros (§6.10.8.3) or environment macros
 // (§6.10.8.2).

@@ -305,6 +305,79 @@ struct Legaliser
 
         ""
 
+    // Whether a value of type `t` is held in exactly two limbs.
+    pair(self, t: TypeId) -> bool = self.hold(t) match
+        HExpand(k) -> k == 2
+        _ -> false
+
+    // The signature a variadic call `i` is made at when an argument its own signature does not list is
+    // held in two limbs: that signature legalised, with every unlisted argument listed after its `...`,
+    // so the limbs say which integer they make (D1760) and the target places them as one (D2112). `None`
+    // for every other call, and where the table splits no such argument.
+    listed_extras(*self, i: InstId) -> Result[Option[SigId], string]
+        if self.asis || self.t.va_pair_align == 0 then return Ok(None)
+
+        val n = self.src.inst_at(i)
+        val (own, first, made) = n.op match
+            OpCall(g) -> (self.m.funcs[g.ix()].sig, 0u32, Some(self.sigs[g.ix()]))
+            OpCallIndirect(s) -> (s, 1u32, None)
+            _ -> return Ok(None)
+        val sig = self.m.sig_at(own)
+
+        if !sig.variadic then return Ok(None)
+
+        val from = first + u32(sig.params.len())
+        var wide = false
+
+        for k in from..<n.args_len
+            if self.pair(self.src.type_of(self.src.arg(i, k))) then wide = true
+
+        if !wide then return Ok(None)
+
+        val base = self.m.sig_at(made match
+            Some(s) -> s
+            None -> legal_sig(self.m, self.t, own)?)
+        var ps: Buf[TypeId] = buf()
+        var pa: Buf[PAttr] = buf()
+        var ra: Buf[PAttr] = buf()
+
+        for k in 0..<base.params.len()
+            ps.push(base.params[k])
+            pa.push(base.attr(k))
+
+        for k in 0..<base.results.len()
+            ra.push(base.rattr(k))
+
+        for k in from..<n.args_len
+            val e = held_attrs(self.m, self.t, self.src.type_of(self.src.arg(i, k)), PaNone, ps, pa)
+
+            if e != "" then return Err(e)
+
+        val extras = base.extras + u32(ps.len() - base.params.len())
+
+        Ok(Some(self.m.sig_at_call(ps.view(), pa.view(), base.results.view(), ra.view(), true, base.cc, extras)))
+    end listed_extras
+
+    // `va.arg` of an integer held in two limbs: the list is rounded up to the slot's alignment, then each
+    // limb is read by a `va.arg` of its own, the low one first (D2111).
+    va_arg_pair(*self, i: InstId) -> string
+        val ap = self.get(self.src.arg(i, 0))[0]
+        val align = i64(self.t.va_pair_align)
+        val p = self.b.load(self.m.ptr(), ap, 8, false)
+        val past = self.b.ptr_add(false, p, self.int(64, align - 1))
+        val down = self.b.bit(BwAnd, self.b.ptr_addr(past), self.int(64, -align))
+
+        self.b.store(self.b.ptr_with_addr(past, down), ap, 8, false)
+
+        var limbs: Buf[ValueId] = buf()
+
+        for _ in 0..<2
+            limbs.push(self.b.va_arg(self.ty(self.t.limb()), ap))
+
+        self.bind_result(i, 0, limbs)
+        ""
+    end va_arg_pair
+
     // The blocks of region `r` reachable from its entry, in reverse postorder.
     reachable(self, r: RegionId) -> Buf[BlockId]
         var post: Buf[BlockId] = buf()
@@ -624,8 +697,8 @@ enum Phase
 // Signature `s` with every type replaced by what it becomes. Attributes travel with their values: a
 // promoted `i8 sext` becomes `i32 sext from i8` (the extension is made at the boundary, and the target
 // still sees the C width), `byval` and `sret` stay on their pointers, and each limb of an expanded
-// value has none. The arguments a call's signature lists after its `...` stay after it: what each
-// becomes is counted, so an expanded one's limbs are all listed.
+// integer says which it is (`i64 limb 0 of i100`). The arguments a call's signature lists after its
+// `...` stay after it: what each becomes is counted, so an expanded one's limbs are all listed.
 legal_sig(m: &Module, t: LegalTable, s: SigId) -> Result[SigId, string]
     val sig = m.sig_at(s)
     var ps: Buf[TypeId] = buf()
@@ -659,6 +732,14 @@ private held_attrs(m: &Module, t: LegalTable, ty: TypeId, a: PAttr, out: Buf[Typ
     if e != "" then return e
 
     val n = m.int_bits(ty)
+
+    // An expanded integer's limbs say which value they make and where in it they stand (D1760).
+    if out.len() > before + 1 && n != 0
+        for k in 0..<out.len() - before
+            attrs.push(PaLimb(u32(k), n))
+
+        return ""
+
     val made = if out.len() == before + 1 && out[before] != ty then a match
         PaSext -> PaSextFrom(n)
         PaZext -> PaZextFrom(n)
@@ -743,6 +824,19 @@ copy_plain(c: *Legaliser, i: InstId) -> string
         _ -> false
     var args: Buf[ValueId] = buf()
 
+    n.op match
+        OpVaArg(t) -> if !c.asis && c.t.va_pair_align != 0 && c.pair(t) then return c.va_arg_pair(i)
+        _ -> ()
+
+    val listed = c.listed_extras(i) match
+        Ok(l) -> l
+        Err(e) -> return c.refuse(i, e)
+
+    // A direct call so listed is made through its callee's address (D2112).
+    n.op match
+        OpCall(g) -> if listed.is_some() then args.push(c.b.constant(c.m.address(SymFunc(g), 0)))
+        _ -> ()
+
     for k in 0..<n.args_len
         val v = c.src.arg(i, k)
         val t = c.src.type_of(v)
@@ -769,6 +863,10 @@ copy_plain(c: *Legaliser, i: InstId) -> string
         succs.push((BlockId(c.blocks[s.block.ix()]), sa.view()))
 
     val op = n.op match
+        OpCall(g) -> listed match
+            Some(ls) -> OpCallIndirect(ls)
+            None -> OpCall(g)
+        OpCallIndirect(s) if listed.is_some() -> OpCallIndirect(listed.unwrap())
         OpCallIndirect(s) ->
             val ls = (if c.soft then soft_sig(c.m, c.t, s) else legal_sig(c.m, c.t, s)) match
                 Ok(ls) -> ls

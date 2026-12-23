@@ -2,6 +2,7 @@ module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf, buf_filled}
 import sysl.math.min
+import sysl.math.bigint.{BigInt, from_int, test_bit}
 import sysl.text.str_builder
 import sh.sysl.parsing.Span
 import sh.sysl.emit.ir as ir
@@ -42,6 +43,8 @@ impl Lowerer
     init_obj(*self, t: CType, off: u64, bf: Option[BitField], init: Init, out: *Buf[Leaf])
         init.kind match
             IExpr(e) -> self.init_expr(t, off, bf, e, out)
+            // Only a character array keeps one: its bytes go in as a string literal's do, one blob.
+            IEmbed(data) -> out.push(Leaf(off, t, LString(data, StrEnc.Narrow, init.span)))
             IList(items) ->
                 // A string in braces initializes a character array whole (§6.7.9p14).
                 if is_array(t) && items.len() == 1 && items[0].designators.is_empty()
@@ -146,7 +149,7 @@ impl Lowerer
             elif done + 1 < path.len()
                 // `.a.b = v` or `[1].x = v`: the rest of the path goes on inside the subobject.
                 self.fill_list(sub, off + sub_off, items, k, false, done + 1, out)
-            elif self.is_aggregate(sub) && !(item.init.kind is IList(_)) && !self.whole(sub, expr_of(item.init))
+            elif self.is_aggregate(sub) && !(item.init.kind is IList(_) || item.init.kind is IEmbed(_)) &&!self.whole(sub, expr_of(item.init))
                 // Brace elision: the subobject takes as many items as it has scalars.
                 self.fill_list(sub, off + sub_off, items, k, false, path.len(), out)
             else
@@ -165,7 +168,7 @@ impl Lowerer
     // designator goes on inside it.
     designate(*self, t: CType, d: Designator) -> (u64, bool) = d match
         At(index) -> (u64.wrap(self.value_of(index).unwrap_or(0)), false)
-        Field(name) -> t.kind match
+        Field(name, _) -> t.kind match
             TRecord(id) ->
                 val ms = self.init_members(id)
 
@@ -231,6 +234,8 @@ impl Lowerer
                     self.at(init.span.start)
                     self.store_v(LV(addr, t), self.conv_v(v, unqual(t), e.span), e.span)
                 IList(items) -> if !items.is_empty() then self.initialize(addr, t, items[0].init)
+                // An `IEmbed` is kept only for an array.
+                IEmbed(_) -> ()
 
             return
 
@@ -318,6 +323,7 @@ impl Lowerer
         val target = self.tables.target
         val elem = enc match
             Narrow -> t_char()
+            Utf8 -> t_int_of(IntKind.UChar)
             Wide -> t_int_of(target.wchar_type)
             Utf16 -> t_int_of(target.char16_type)
             Utf32 -> t_int_of(target.char32_type)
@@ -390,7 +396,7 @@ impl Lowerer
         val linkage = if s.linkage == Linkage.Internal then ir.LkInternal else ir.LkExport
         val g = self.global_named(s, at)
 
-        self.fill_global(g, s.ty, init, linkage, self.object_align(s), s.ty.q.is_const)
+        self.fill_global(g, s.ty, init, linkage, self.object_align(s), s.ty.q.is_const || s.is_constexpr)
         self.place(g, s)
 
     // A block-scope `static` object: an internal global named after its function, `f.x`.
@@ -404,16 +410,14 @@ impl Lowerer
 
         self.mark_thread(g, s)
         self.statics.put(idx, g)
-        self.fill_global(g, s.ty, init, ir.LkInternal, self.object_align(s), s.ty.q.is_const)
+        self.fill_global(g, s.ty, init, ir.LkInternal, self.object_align(s), s.ty.q.is_const || s.is_constexpr)
         self.place(g, s)
     end define_static
 
     // The internal global a compound literal with static storage is (§6.5.2.5p6), `lit`, `lit.1`, …,
     // made on its first use and then the same.
     literal_global(*self, e: Expr, init: Init) -> ir.GlobalId
-        val key = usize(e.span.start)
-
-        self.literals.get(key) match
+        self.literals.get(e.kind) match
             Some(g) -> return g
             None -> ()
 
@@ -425,7 +429,12 @@ impl Lowerer
         else
             self.m.global(ir.scalar_global(name, self.mem_type(t, e.span), None, align, false, ir.LkInternal))
 
-        self.literals.put(key, g)
+        // A `thread_local` literal (C23 §6.5.3.6) is one object in each thread.
+        self.c.stored_sym(e) match
+            Some(i) -> self.mark_thread(g, self.c.sym(i))
+            None -> ()
+
+        self.literals.put(e.kind, g)
         self.fill_global(g, t, Some(init), ir.LkInternal, align, t.q.is_const)
         g
     end literal_global
@@ -488,9 +497,16 @@ impl Lowerer
 
     // The zero value of the scalar type `t` in memory.
     zero_const(*self, t: CType) -> ir.ConstId =
-        if is_ptr(t) then self.m.null_ptr(self.m.ptr())
+        if is_ptr_like(t) then self.m.null_ptr(self.m.ptr())
         elif is_fp(t) then self.float_const(t, 0.0)
         else self.m.const_int(self.mem_type(t, Span(0, 0)), 0)
+
+    // Whether `e` is `nullptr`, or a cast or generic selection of it.
+    nullptr_valued(*self, e: Expr) -> bool = e.kind match
+        NullptrLit -> true
+        Cast(_, x) -> is_nullptr(self.type_of(x)) && self.nullptr_valued(x)
+        Generic(_, _) -> self.nullptr_valued(self.c.checker.selected(e))
+        _ -> false
 
     // The constant the expression `e` gives a static object of scalar type `t` (§6.6): an arithmetic
     // constant converted to `t` as the running program would convert it — an integer to a floating
@@ -506,13 +522,24 @@ impl Lowerer
                     self.nyi(e.span, "this static initializer")
                     self.zero_const(t)
 
+        if is_bitint(t) && self.bits_of(t) > 64 then return self.wide_static(t, e)
+
+        // `nullptr`, alone or cast, is the null pointer, or false for a `bool`.
+        if self.nullptr_valued(e)
+            if self.tables.is_bool(t) then return self.m.const_int(self.mem_type(t, Span(0, 0)), 0)
+
+            if is_ptr_like(t) then return self.m.null_ptr(self.m.ptr())
+
+        // A `constexpr` pointer object, or a part of one, is the null pointer (D1846).
+        if is_ptr_like(t) && self.null_of(e) then return self.m.null_ptr(self.m.ptr())
+
         self.int_of_floating(t, e) match
             Some(n) -> return self.m.const_int(self.mem_type(t, Span(0, 0)), n)
             None -> ()
 
         self.value_of(e).or_else(() -> self.cast_integer(e)) match
             Some(v) ->
-                if is_ptr(t)
+                if is_ptr_like(t)
                     if v == 0 then return self.m.null_ptr(self.m.ptr())
 
                     self.nyi(e.span, "an integer converted to a pointer in a static initializer")
@@ -534,6 +561,30 @@ impl Lowerer
                 self.nyi(e.span, "this static initializer")
                 self.zero_const(t)
     end scalar_const
+
+    // The constant a static `_BitInt` wider than 64 bits holds: an integer constant's whole value
+    // converted to it, or a floating constant's real part converted as a constant's is (D1702), in its
+    // container extended by its sign (D1741).
+    private wide_static(*self, t: CType, e: Expr) -> ir.ConstId = self.wide_const(self.mem_type(t, e.span), self.wide_value(t, e))
+
+    // The value of the constant `e` converted to the `_BitInt` type `t`: an integer constant's wrapped
+    // to it, a floating one's real part as a constant's converts (D1702); anything else is refused, and
+    // zero.
+    private wide_value(*self, t: CType, e: Expr) -> BigInt
+        val k = self.tables.int_kind(t)
+
+        if is_fp(self.type_of(e))
+            self.const_parts(e, float_kind(self.type_of(e))) match
+                Some(c) -> return value_of_float(self.t, k, c.re)
+                None -> ()
+        else
+            self.big_of(e) match
+                Some(v) -> return self.t.wrap_value(k, v)
+                None -> ()
+
+        self.nyi(e.span, "this static initializer")
+        from_int(0)
+    end wide_value
 
     // The integer constant a pointer constant is cast from, as `(int *)8` is.
     cast_integer(self, e: Expr) -> Option[i64] = e.kind match
@@ -671,6 +722,8 @@ impl Lowerer
                             var old: Buf[u8] = self.bytes_at(&spans, lo, hi - lo)
                             val mask = if bf.width >= 64 then ~u64(0) else (u64(1) << bf.width) - 1
                             val bits = v & mask
+                            // A field wider than 64 bits takes its whole value (D1781).
+                            val big = if bf.width > 64 then Some(self.wide_value(leaf.ty, e)) else None
                             val first = leaf.offset - lo
 
                             for i in 0..<bf.bytes
@@ -682,7 +735,11 @@ impl Lowerer
 
                                     if bit >= bf.shift && bit < bf.shift + bf.width
                                         keep = keep & ~(u64(1) << j)
-                                        add = add | (((bits >> (bit - bf.shift)) & 1) << j)
+                                        val one = big match
+                                            Some(b) -> if test_bit(b, usize(bit - bf.shift)) then u64(1) else 0
+                                            None -> (bits >> (bit - bf.shift)) & 1
+
+                                        add = add | (one << j)
 
                                 val k = usize(first + i)
 
@@ -765,8 +822,10 @@ end Lowerer
 scalar_init(i: Init) -> Expr = i.kind match
     IExpr(e) -> e
     IList(items) -> if items.is_empty() then Expr(i.span, ExprKind.Bad) else scalar_init(items[0].init)
+    IEmbed(_) -> Expr(i.span, ExprKind.Bad)
 
 // The expression `i` is, or a stand-in for a list.
 expr_of(i: Init) -> Expr = i.kind match
     IExpr(e) -> e
     IList(_) -> Expr(i.span, ExprKind.Bad)
+    IEmbed(_) -> Expr(i.span, ExprKind.Bad)

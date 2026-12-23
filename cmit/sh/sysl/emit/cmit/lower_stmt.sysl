@@ -3,6 +3,7 @@ module sh.sysl.emit.cmit
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.slices.contains
+import sysl.math.bigint.from_int
 import sh.sysl.parsing.Span
 import sh.sysl.emit.ir as ir
 
@@ -114,10 +115,13 @@ impl Lowerer
 
         for p in params
             val v = self.b.f.param(k)
-            val pname = decl_name(p.decl)
+            // An unnamed one (C23) takes its place all the same; its slot is named for what it is.
+            val written = decl_name(p.decl)
+            val pname = if written == "" then "unnamed" else written
 
             k += 1
-            self.b.f.name_value(v, pname)
+
+            if written != "" then self.b.f.name_value(v, pname)
 
             val idx = self.c.sym_declared(p.decl) match
                 Some(i) -> i
@@ -160,7 +164,7 @@ impl Lowerer
                 val im = self.b.f.param(k)
 
                 k += 1
-                self.b.f.name_value(im, pname + ".im")
+                if written != "" then self.b.f.name_value(im, pname + ".im")
                 self.at(p.span.start)
 
                 val slot = self.b.f.slot(self.slot_name(pname), self.size_of(pt), self.align_of(pt))
@@ -187,7 +191,9 @@ impl Lowerer
             // to the declared type on entry; a `_Bool` keeps the low bit, as clang's callee takes it (D198).
             // A `float` arrives as a `double` and is narrowed — unless a prototype before the
             // definition said `float`, and it travels as that.
-            val arrived = if proto then v
+            // A narrow bit-precise parameter crosses as an `int` (D1742); only C23 has one, and it has
+            // no old-style definitions.
+            val arrived = if proto then self.from_wire(pt, v, p.span)
                 elif self.tables.is_bool(pt) then self.b.trunc(ir.TrWrap, self.m.int(1), v)
                 elif (is_floating(pt) || is_imaginary(pt)) && self.b.type_of(v) == self.value_type(pt, p.span) then v
                 else self.conv(V(v, self.tables.arg_promoted(pt)), pt, p.span)
@@ -199,6 +205,12 @@ impl Lowerer
             self.c.sym_declared(p.decl) match
                 Some(i) ->
                     self.at(p.span.start)
+
+                    self.c.checker.param_outer.get(i) match
+                        Some(e) ->
+                            val _ = self.rv(e)
+                        None -> ()
+
                     self.eval_param_dims(self.c.sym(i).ty)
                 None -> ()
 
@@ -218,7 +230,7 @@ impl Lowerer
             elif name == "main"
                 self.b.ret([self.int_value(ret, 0)])
             else
-                self.b.ret([self.b.poison(self.value_type(ret, f.span))])
+                self.b.ret([self.b.poison(self.wire_type(ret, f.span))])
     end function
 
     block_item(*self, it: BlockItem) = it match
@@ -230,6 +242,10 @@ impl Lowerer
     local_declaration(*self, d: Declaration)
         // A declaration nothing reaches still makes its objects, which a `case` label after it may use.
         if !self.open && self.flat then self.reopen()
+
+        if self.open then
+            self.at(d.span.start)
+            self.eval_typeofs(d.specs)
 
         if d.specs.storage == "typedef"
             // A typedef of a variably modified type evaluates its sizes here, once (§6.7.8p3).
@@ -251,12 +267,22 @@ impl Lowerer
 
             if s.kind != SymKind.Object || d.specs.storage == "extern" then continue
 
+            // A `constexpr` object is in memory only where a use needs it there (D1842).
+            if s.is_constexpr && !s.materialise then continue
+
             if self.open
                 self.at(item.decl.span.start)
                 self.eval_decl_dims(idx)
 
             if is_vla(s.ty)
-                if self.open then self.locals.put(idx, self.vla_storage(idx))
+                if self.open
+                    val storage = self.vla_storage(idx)
+
+                    self.locals.put(idx, storage)
+
+                    // The only initializer one may have is `{}` (§6.7.11p4): zeros over its size.
+                    if item.init.is_some() then
+                        self.b.fill(storage, self.b.int(8, 0), self.dyn_size(s.ty), self.object_align(s))
 
                 continue
 
@@ -505,7 +531,7 @@ impl Lowerer
 
                     self.b.ret([z.v, z.im])
                 else
-                    self.b.ret([self.conv(x, self.ret, e.span)])
+                    self.b.ret([self.to_wire(self.ret, self.conv(x, self.ret, e.span))])
             None ->
                 self.at(s.span.start)
                 self.b.ret([])
@@ -672,6 +698,10 @@ impl Lowerer
 
         var sb = SwitchBlocks(map())
         var cases: Buf[(i64, ir.BlockId, []const ir.ValueId)] = buf()
+        // Past 64 bits each label is its whole value, a constant of the selector's type (D1781).
+        val wide = self.bits_of(x.ty) > 64
+        val xt = self.b.type_of(x.v)
+        var big: Buf[ir.ValueId] = buf()
         var default: Option[ir.BlockId] = None
 
         for l in labels
@@ -680,7 +710,10 @@ impl Lowerer
             sb.cases.put(l.kind, blk)
 
             l.kind match
-                Case(e, _) -> cases.push((self.value_of(e).unwrap_or(0), blk, []))
+                Case(e, _) ->
+                    cases.push((self.value_of(e).unwrap_or(0), blk, []))
+
+                    if wide then big.push(self.b.constant(self.wide_const(xt, self.big_of(e).unwrap_or(from_int(0)))))
                 _ -> default = Some(blk)
 
         val exit = if self.flat then Some(self.b.new_block([], "")) else None
@@ -692,7 +725,21 @@ impl Lowerer
 
         self.b.at(entry)
         self.at(s.span.start)
-        self.b.switch(x.v, other, [], cases.view())
+        if wide
+            var ops: Buf[ir.ValueId] = buf()
+            var succs: Buf[(ir.BlockId, []const ir.ValueId)] = buf()
+
+            ops.push(x.v)
+            succs.push((other, []))
+
+            for k in 0..<big.len()
+                ops.push(big[k])
+                succs.push((cases[k].1, []))
+
+            self.b.f.inst(self.b.cur, ir.OpSwitch, ops.view(), [], succs.view(), 0, "", self.b.loc)
+        else
+            self.b.switch(x.v, other, [], cases.view())
+
         self.open = false
 
         val saved = self.jumps

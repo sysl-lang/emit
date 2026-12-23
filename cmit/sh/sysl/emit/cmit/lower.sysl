@@ -91,6 +91,9 @@ struct LV
     bf: Option[BitField] = None
     // The alignment the object is at, where a packed record puts it below its type's; 0 for its type's.
     align: u64 = 0
+    // A member of a union narrower than the union: the bytes of the union after it, which a store to
+    // the member leaves holding unspecified values (§6.2.6.1p7, `settle_tail`); 0 for any other object.
+    tail: u64 = 0
 
 struct BitField
     bytes: u64
@@ -131,8 +134,9 @@ struct Lowerer
     statics: Map[usize, ir.GlobalId]
     // The global each distinct string literal is, by its bytes.
     strings: Map[string, ir.GlobalId]
-    // The global each compound literal with static storage is, by where it starts.
-    literals: Map[usize, ir.GlobalId]
+    // The global each compound literal with static storage is, by its node's identity: a macro gives the
+    // literals it expands to one span, and each is an object of its own (§6.5.2.5p6).
+    literals: Map[&ExprKind, ir.GlobalId]
     // The layout of each record, by its index, and of each array, by its name.
     record_layouts: Map[usize, ir.LayoutId]
     array_layouts: Map[string, ir.LayoutId]
@@ -249,6 +253,9 @@ impl Lowerer
     // complex type each part's.
     value_type(*self, t: CType, at: Span) -> ir.TypeId = t.kind match
         TInt(Bool) -> self.m.int(1)
+        // A bit-precise type is EMIT's `iN` (D1625) at every width the checker lets a unit name: the
+        // target's `BITINT_MAXWIDTH` is the one limit (D1780).
+        TInt(BitInt(n, _)) -> self.m.int(n)
         TInt(k) -> self.m.int(u32(self.t.size(k) * 8))
         // Its underlying type's: `int` or `unsigned int`, or the type C23 lets it fix (D810).
         TEnum(_) -> self.value_type(t_int_of(self.tables.int_kind(t)), at)
@@ -262,8 +269,18 @@ impl Lowerer
     // (`long double` is binary64 on Darwin arm64, a type of its own with `double`'s format).
     float_type(*self, k: FloatKind) -> ir.TypeId = self.m.float(if self.t.single(k) then ir.F32 else ir.F64)
 
-    // The IR type a scalar of C type `t` has in memory: a `_Bool` is a byte.
-    mem_type(*self, t: CType, at: Span) -> ir.TypeId = if self.tables.is_bool(t) then self.m.int(8) else self.value_type(t, at)
+    // The IR type a scalar of C type `t` has in memory: a `_Bool` is a byte, and a bit-precise type its
+    // container, the integer of its size (D1741): an `unsigned _BitInt(7)` is an `i8`, a `_BitInt(37)` an
+    // `i64`.
+    mem_type(*self, t: CType, at: Span) -> ir.TypeId
+        if self.tables.is_bool(t) then return self.m.int(8)
+
+        if is_bitint(t)
+            self.value_type(t, at)
+
+            return self.m.int(u32(self.size_of(t) * 8))
+
+        self.value_type(t, at)
 
     size_of(self, t: CType) -> u64 = self.tables.size_of(t).unwrap_or(0)
 
@@ -378,9 +395,29 @@ impl Lowerer
 
     // -- signatures -----------------------------------------------------------------------------
 
+    // Whether a value of C type `t` crosses a call — as an argument, a parameter or a result — as an
+    // `int` (D1742): a bit-precise integer narrower than `int`. Apple clang passes one so, though C does
+    // not promote it: extended to 32 bits by its sign in a register, and in a 4-byte slot on the stack,
+    // where a `char` or `short` is packed at its own size (D170).
+    crosses_as_int(self, t: CType) -> bool = is_bitint(t) && self.t.bits(self.tables.int_kind(t)) < self.t.int_size * 8
+
+    // The IR type a value of C type `t` crosses a call as.
+    wire_type(*self, t: CType, at: Span) -> ir.TypeId =
+        if self.crosses_as_int(t) then self.m.int(u32(self.t.int_size * 8)) else self.value_type(t, at)
+
+    // The value `v`, of C type `t`, as it crosses a call: extended to an `int` by its sign where it
+    // crosses as one; any other as it is.
+    to_wire(*self, t: CType, v: ir.ValueId) -> ir.ValueId =
+        if self.crosses_as_int(t) then self.resize(v, self.signed(t), u32(self.t.int_size * 8)) else v
+
+    // The value `v` that crossed a call as C type `t`, back at `t`'s width: an `int` wrapped to it, the
+    // bits above never trusted (D1628); any other as it is.
+    from_wire(*self, t: CType, v: ir.ValueId, at: Span) -> ir.ValueId =
+        if self.crosses_as_int(t) then self.b.trunc(ir.TrWrap, self.value_type(t, at), v) else v
+
     // A parameter or result of C type `t`: its IR type and how it travels — an integer narrower than
-    // `int` says how it widens (as its promotion would), a struct or union goes `byval` (or, as the
-    // result, `sret`).
+    // `int` says how it widens (as its promotion would), a bit-precise one is an `int`, a struct or
+    // union goes `byval` (or, as the result, `sret`).
     param_of(*self, t: CType, at: Span, result: bool) -> (ir.TypeId, ir.PAttr)
         // A transparent union travels as its first member does (D814), as clang passes it wherever it
         // is an argument: after a prototype's `...` and through a declaration with none too.
@@ -395,6 +432,10 @@ impl Lowerer
             return (self.m.ptr(), if result then ir.PaSret(l) else ir.PaByval(l))
 
         val ty = self.value_type(t, at)
+
+        // A bit-precise integer narrower than `int` travels as an `int` (`crosses_as_int`); a wider one
+        // unmarked, the bits above its width unspecified, its receiver assuming nothing of them (D1628).
+        if self.crosses_as_int(t) then return (self.m.int(u32(self.t.int_size * 8)), ir.PaNone)
 
         if is_integer(t)
             val bits = self.m.int_bits(ty)
@@ -529,6 +570,9 @@ impl Lowerer
             val s = self.c.sym(idx)
 
             if s.kind != SymKind.Object then continue
+
+            // A `constexpr` object is in memory only where a use needs it there (D1842).
+            if s.is_constexpr && !s.materialise then continue
 
             if !s.defined && d.specs.storage == "extern" then continue
 

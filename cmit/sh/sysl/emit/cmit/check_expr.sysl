@@ -1,6 +1,7 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
+import sysl.math.bigint.{BigInt, bit_length, div_rem, from_int, from_u64, shl, shr, to_u64}
 import sysl.text.from_utf8_lossy
 import sh.sysl.parsing.Span
 
@@ -19,8 +20,10 @@ import sh.sysl.parsing.Span
 struct EInfo
     ty: CType
     lvalue: bool = false
-    // Its value, when it is an integer constant expression.
-    value: Option[i64] = None
+    // Its value, when it is an integer constant expression: the integer itself, in its type's range at
+    // any width (D1629), so an `unsigned long long`'s largest is 2⁶⁴ − 1 and a `_BitInt(128)`'s
+    // smallest is -2¹²⁷.
+    value: Option[BigInt] = None
     // An lvalue designating an object of static storage duration, or a function.
     stat: bool = false
     // An address constant: `&x` of such an object, an array of one, a function, a string literal.
@@ -39,14 +42,33 @@ struct EInfo
     // converts at once, such as `(int)(1.5 + 1.0)` or `1.0 < 2.0`. A static initializer may hold one;
     // an array's size, a case label, an enumerator and a bit-field's width may not.
     arith: bool = false
+    // Whether it is a whole `register` object, not a part of one.
+    whole: bool = false
+    // The `register` object it is, or is a part of: one more than its index in `registers`, or 0. `&`
+    // refuses one, and the conversion of a whole one that is an array to a pointer.
+    reg: u32 = 0
     // The imaginary part, when it is an arithmetic constant of a complex type, whose real part is
     // `fval`. A constant of an imaginary type has its one value in `fval`.
     ival: Option[real] = None
+    // The `constexpr` object this is the whole or a part of, the byte offset of the part in it, and
+    // whether the part's value was read from the object's folded initializer: one that was needs no
+    // memory (`check_constexpr.sysl`).
+    cobj: Option[usize] = None
+    coff: u64 = 0
+    cfold: bool = false
 end EInfo
 
 einfo(ty: CType) -> EInfo = EInfo(ty)
 
 private bad() -> EInfo = einfo(t_error())
+
+// Whether a compound literal's type name carries storage-class specifiers of the literal's own.
+private has_storage(s: Specs) -> bool = s.storage == "static" || s.storage == "register" || s.thread_local || s.is_constexpr
+
+// Why the address of a `register` object, or of a part of one, is refused: clang's words for a
+// variable and GCC's for a compound literal.
+private register_refusal(literal: bool) -> string =
+    if literal then "address of register compound literal requested" else "address of register variable requested"
 
 // Whether `name` is one of clang's checked-arithmetic builtins, `__builtin_add_overflow` and its kin.
 is_overflow_builtin(name: string) -> bool =
@@ -87,12 +109,17 @@ fenv_builtin(name: string) -> Option[usize] = name match
 // clang's builtins that are a floating value, `<math.h>`'s `HUGE_VAL`, `INFINITY` and `NAN` (D553): the
 // type and the value. A value is no operation, so where `FENV_ACCESS` is on it raises nothing, where
 // the quotients the macros once were raised divide-by-zero and invalid. A NaN builtin takes the empty
-// string, the payload of the canonical quiet NaN.
+// string, the payload of the canonical quiet NaN; `__builtin_nans` and its kin, `<float.h>`'s
+// `*_SNAN`, give the signaling NaN of the same empty string.
 float_value_builtin(name: string) -> Option[(FloatKind, real)]
     val inf = real.from_bits(0x7FF0_0000_0000_0000)
     val nan = real.from_bits(CANONICAL_NAN)
+    val snan = real.from_bits(SIGNALING_NAN)
 
     name match
+        "__builtin_nans" -> Some((Double, snan))
+        "__builtin_nansf" -> Some((Float, snan))
+        "__builtin_nansl" -> Some((LDouble, snan))
         "__builtin_huge_val" -> Some((Double, inf))
         "__builtin_huge_valf" -> Some((Float, inf))
         "__builtin_huge_vall" -> Some((LDouble, inf))
@@ -120,11 +147,15 @@ is_float_comparison_builtin(name: string) -> bool =
 // them, so their values promote by the bit-field's width.
 private bit_read(ty: CType, bits: Option[u64]) -> EInfo = EInfo(ty, bits = bits)
 
-private int_value(ty: CType, v: i64) -> EInfo = EInfo(ty, value = Some(v), is_null = v == 0)
+// The value of the constant `v` as the 64-bit pattern a standard type's folding and the lowering work
+// in: an `unsigned long long` past `LLONG_MAX` reads as negative (`Target.wrap`). A bit-precise one's
+// past 64 bits keeps its low 64.
+low64(v: BigInt) -> i64 = i64.wrap(low_u64(v))
 
-// An integer constant that is an integer constant expression unless `arith`.
-private int_result(ty: CType, v: i64, arith: bool) -> EInfo =
-    if arith then EInfo(ty, value = Some(v), arith = true) else int_value(ty, v)
+// `low64` of a value, when there is one.
+small(v: Option[BigInt]) -> Option[i64] = v match
+    Some(n) -> Some(low64(n))
+    None -> None
 
 private float_value(ty: CType, v: real) -> EInfo = EInfo(ty, fval = Some(v))
 
@@ -138,12 +169,15 @@ private complex_value(ty: CType, c: Cx) -> EInfo = ty.kind match
 // What a constant operand says about its truth: a floating one is true unless it is zero (a NaN is
 // true), a complex one unless both its parts are; `None` when it is not a constant.
 private truth(v: EInfo) -> Option[bool]
+    // `nullptr` and a null constant converted to `nullptr_t` are false.
+    if is_nullptr(v.ty) && v.is_null then return Some(false)
+
     v.fval match
         Some(x) -> return Some(x != 0.0 || v.ival.unwrap_or(0.0) != 0.0)
         None -> ()
 
     v.value match
-        Some(n) -> Some(n != 0)
+        Some(n) -> Some(!n.is_zero())
         None -> None
 end truth
 
@@ -202,13 +236,17 @@ impl Checker
     // `r`, the value of `e`, recorded against the node.
     private record(*self, e: Expr, r: EInfo) -> EInfo
         self.nodes.put(e.kind, self.typed.len())
-        self.typed.push(Typed(e.span, r.ty, r.value, r.sym, r.fval, r.ival))
+        self.typed.push(Typed(e.span, r.ty, r.value, r.sym, r.fval, r.ival, r.is_null && (is_ptr(r.ty) || is_nullptr(r.ty))))
         r
     end record
 
     // The node `e` over its operands' values as checked (`v`).
     private chained(*self, e: Expr, v: Buf[EInfo]) -> EInfo = e.kind match
-        Binary(op, _, _) -> self.binary(op, self.convert(v[0]), self.convert(v[1]), e.span)
+        Binary(op, l, _) ->
+            // The left operand of a comma is evaluated and its value discarded (§6.5.17p2).
+            if op == "," then self.discarded(l)
+
+            self.binary(op, self.convert(v[0]), self.convert(v[1]), e.span)
         Assign(op, _, _) -> self.assign(op, v[0], self.convert(v[1]), e.span)
         Cond(test, _, _) -> self.conditional(test, self.convert(v[0]), self.convert(v[1]), self.convert(v[2]), e.span)
         Unary(op, _) -> self.unary_of(op, self.convert(v[0]), e.span)
@@ -218,14 +256,69 @@ impl Checker
     // qualifiers, an array a pointer to its first element, a function a pointer to it.
     rvalue(*self, e: Expr) -> EInfo = self.convert(self.expr(e))
 
-    convert(self, v: EInfo) -> EInfo = v.ty.kind match
-        TArray(of, _, _) -> EInfo(ptr_to(of), addr = v.stat)
-        TFunc(_, _, _, _) -> EInfo(ptr_to(v.ty), addr = true, sym = v.sym)
-        _ -> EInfo(unqual(v.ty), value = v.value, addr = v.addr, bits = v.bits, sym = v.sym, is_null = v.is_null, fval = v.fval, arith = v.arith,
-            ival = v.ival)
+    // A constant of the integer type `ty` whose value is `v`, read back in `ty`'s range: a 64-bit
+    // pattern as `wrap` gives one, or any value at all (`Target.wrap_value`).
+    private int_value(self, ty: CType, v: i64) -> EInfo = self.big_value(ty, from_int(v))
+
+    private big_value(self, ty: CType, v: BigInt) -> EInfo
+        val n = if is_integer(ty) then self.tables.target.wrap_value(self.tables.int_kind(ty), v) else v
+
+        EInfo(ty, value = Some(n), is_null = n.is_zero())
+    end big_value
+
+    // An integer constant that is an integer constant expression unless `arith`.
+    private int_result(self, ty: CType, v: BigInt, arith: bool) -> EInfo
+        val r = self.big_value(ty, v)
+
+        if arith then EInfo(ty, value = r.value, arith = true) else r
+    end int_result
+
+    // The `int` 1 or 0 a comparison or a logical operator gives.
+    private flag(self, b: bool, arith: bool) -> EInfo = self.int_result(t_int(), from_int(if b then 1 else 0), arith)
+
+    convert(*self, v: EInfo) -> EInfo
+        // A `constexpr` object whose value a fold did not give is read from memory.
+        if !v.cfold then self.needs_memory(v)
+
+        v.ty.kind match
+            TArray(of, _, _) -> if v.whole then self.refuse_decay(v.reg) else EInfo(ptr_to(of), addr = v.stat)
+            TFunc(_, _, _, _) -> EInfo(ptr_to(v.ty), addr = true, sym = v.sym)
+            _ -> EInfo(unqual(v.ty), value = v.value, addr = v.addr, bits = v.bits, sym = v.sym, is_null = v.is_null, fval = v.fval, arith = v.arith,
+                ival = v.ival)
+    end convert
+
+    // The `reg` of a `register` object written at `at`, a compound literal or a variable.
+    @noinline
+    private register_use(*self, literal: bool, at: Span) -> u32
+        self.registers.push((literal, at))
+        u32(self.registers.len())
+
+    // The refusals of a `register` object's address are kept out of line, for the frames a long chain of
+    // operators recurses through.
+    @noinline
+    private refuse_decay(*self, reg: u32) -> EInfo
+        val (literal, at) = self.registers[usize(reg) - 1]
+
+        self.err(at, register_refusal(literal))
+        bad()
+
+    // `&` at `at` of `v`, a `register` object or a part of one. A whole variable is named; a part of one,
+    // and a compound literal, have no name.
+    @noinline
+    private refuse_address(*self, v: EInfo, at: Span) -> EInfo
+        val (literal, _) = self.registers[usize(v.reg) - 1]
+        val name = v.sym match
+            Some(i) -> self.syms[i].name
+            None -> ""
+
+        self.err(at, if name == "" then register_refusal(literal) else s"'&' cannot take the address of the register variable '${name}'")
+        bad()
+    end refuse_address
 
     // The value of the integer constant expression `e`, or `None` after a diagnostic naming it as
-    // `what`.
+    // `what`. An array's size, a case label, an enumerator, a bit-field's width and an alignment are
+    // read through it, so the value must fit 64 bits (D1629): `long long`'s range, or `unsigned long
+    // long`'s for an unsigned type.
     constant(*self, e: Expr, what: string) -> Option[i64] = self.typed_constant(e, what) match
         Some(c) -> Some(c.0)
         None -> None
@@ -233,6 +326,22 @@ impl Checker
     // The same with its type, which tells an `unsigned long long` past `LLONG_MAX` from a negative
     // value (`Target.wrap`).
     typed_constant(*self, e: Expr, what: string) -> Option[(i64, CType)]
+        val (n, ty) = self.big_constant(e, what) match
+            Some(c) -> c
+            None -> return None
+
+        val fits = if self.tables.target.signed(self.tables.int_kind(ty)) then n.to_long().is_some() else to_u64(n).is_some()
+
+        if !fits then
+            self.err(e.span, s"${what} (${n}) does not fit in 64 bits")
+            return None
+
+        Some((low64(n), ty))
+    end typed_constant
+
+    // The value of the integer constant expression `e` at any width, with its type, or `None` after a
+    // diagnostic naming it as `what`.
+    big_constant(*self, e: Expr, what: string) -> Option[(BigInt, CType)]
         val v = self.rvalue(e)
 
         if is_error(v.ty) then return None
@@ -246,7 +355,7 @@ impl Checker
             return None
 
         Some((v.value.unwrap(), v.ty))
-    end typed_constant
+    end big_constant
 
     // The type an operand computes in: its promotion, a bit-field's by its width
     // (`TypeTables.bit_field_promote`).
@@ -267,7 +376,7 @@ impl Checker
             None -> ()
 
         v.value match
-            Some(n) -> Some(float_of_int(self.tables.target, self.tables.int_kind(v.ty), n, single))
+            Some(n) -> Some(float_of_value(n, single))
             None -> None
     end as_float
 
@@ -296,10 +405,12 @@ impl Checker
     private expr_kind(*self, e: Expr) -> EInfo = e.kind match
         Name(name) -> self.name(name, e.span)
         IntLit(text, value) -> self.int_literal(text, value, e.span)
+        // Its digit separators, which `convert` has checked, say nothing of its value.
         FloatLit(text) ->
-            val (k, v) = float_constant(text, self.tables.target)
+            val digits = without_separators(text)
+            val (k, v) = float_constant(digits, self.tables.target)
 
-            float_range_warning(k, self.tables.target.single(k), text, v) match
+            float_range_warning(k, self.tables.target.single(k), digits, v) match
                 Some(w) -> self.warn(e.span, w)
                 None -> ()
 
@@ -307,18 +418,26 @@ impl Checker
         // An `int` (§6.4.4.4p10), its value worked out by `convert` for the target: `'\xff'` is 255, or
         // -1 where plain `char` is signed, and a multi-character constant is clang's. A wide one is a
         // `wchar_t` (§6.4.4.4p11), its value the code unit; a `u` one is a `char16_t` and a `U` one a
-        // `char32_t`, each its code unit.
+        // `char32_t`, each its code unit. A C23 `u8` one is an `unsigned char`, its code unit
+        // (§6.4.4.5p4).
         CharLit(text, value) ->
-            if text.starts_with("L") then
-                int_value(t_int_of(self.tables.target.wchar_type), i64.wrap(value))
+            if text.starts_with("u8") then
+                self.int_value(t_int_of(UChar), i64.wrap(value))
+            elif text.starts_with("L") then
+                self.int_value(t_int_of(self.tables.target.wchar_type), i64.wrap(value))
             elif text.starts_with("u") then
-                int_value(t_int_of(self.tables.target.char16_type), i64.wrap(value))
+                self.int_value(t_int_of(self.tables.target.char16_type), i64.wrap(value))
             elif text.starts_with("U") then
-                int_value(t_int_of(self.tables.target.char32_type), i64.wrap(value))
+                self.int_value(t_int_of(self.tables.target.char32_type), i64.wrap(value))
             else
-                int_value(t_int(), self.tables.target.wrap(IInt, i64.wrap(value)))
+                self.int_value(t_int(), i64.wrap(value))
+        // C23's `true` and `false`: the `bool` constants 1 and 0 (§6.4.4.6p3).
+        BoolLit(value) -> self.int_value(t_int_of(IntKind.Bool), if value then 1 else 0)
+        // C23's `nullptr`: a null pointer constant of the type `nullptr_t` (§6.4.4.6).
+        NullptrLit -> EInfo(t_nullptr(), is_null = true)
         // An array of `char`, of `wchar_t` for a wide one, of `char16_t` for a `u` one and of `char32_t`
-        // for a `U` one, its terminator counted (§6.4.5p5, C11 §6.4.5p6).
+        // for a `U` one, and from C23 on of `unsigned char` for a `u8` one, its terminator counted
+        // (§6.4.5p5, C11 §6.4.5p6, C23 §6.4.5p6).
         StrLit(bytes, enc) ->
             val of = self.element_of(enc)
             val n = bytes.len() / unit_size(enc)
@@ -336,7 +455,7 @@ impl Checker
         SizeofType(tn) -> self.size_of_value(einfo(self.type_name_of(tn, e)), e.span)
         // Never evaluated, so a variable-length array's sizes are not (C11 §6.5.3.4p3).
         AlignofType(tn) -> self.alignment_of(self.type_name(tn), "_Alignof", e.span) match
-            Some(n) -> int_value(t_int_of(self.tables.target.size_type), i64(n))
+            Some(n) -> self.int_value(t_int_of(self.tables.target.size_type), i64(n))
             None -> bad()
         Offsetof(tn, path) -> self.offset_of(tn, path, e.span)
         VaArg(ap, tn) -> self.va_arg(ap, tn, e.span)
@@ -345,6 +464,8 @@ impl Checker
         Member(base, name, arrow) -> self.member(base, name, arrow, e.span)
         Generic(control, assocs) -> self.generic(control, assocs, e)
         CompoundLit(tn, init) ->
+            if has_storage(tn.specs) then return self.stored_literal(tn, init, e)
+
             val is_static = self.names.depth() == 0
             val ty = self.type_name_of(tn, e)
 
@@ -358,6 +479,73 @@ impl Checker
             EInfo(t, lvalue = true, stat = is_static)
         StmtExpr(_) -> self.stmt_expr(e)
         Bad -> bad()
+
+    // A compound literal with storage-class specifiers (C23 §6.5.3.6p3–p5, D1646): an unnamed object
+    // that `SC T x = init` would declare where the literal stands, so that declaration's constraints and
+    // constant-expression rules are its own.
+    private stored_literal(*self, tn: TypeName, init: Init, e: Expr) -> EInfo
+        val specs = tn.specs
+        val file_scope = self.names.depth() == 0
+        var thread = specs.thread_local
+
+        if file_scope && specs.storage == "register" then
+            self.err(specs.storage_span, "illegal storage class on file-scoped variable")
+
+        if thread && !file_scope && specs.storage != "static" then
+            self.err(specs.thread_span, "'_Thread_local' variables must have global storage")
+            thread = false
+
+        val ty = self.type_name_of(tn, e)
+
+        if is_vla(ty) then
+            self.err(e.span, "compound literal cannot be of variable-length array type")
+            return bad()
+
+        val is_static = file_scope || specs.storage == "static"
+        val is_register = specs.storage == "register"
+        val s: &Sym = Sym("", SymKind.Object, ty, 0, e.span, Linkage.NoLinkage, true, is_static, is_register, is_thread = thread)
+        val idx = self.syms.len()
+
+        self.syms.push(s)
+        self.stored.put(e.kind, idx)
+
+        var folding = false
+
+        if specs.is_constexpr then
+            s.is_constexpr = true
+            s.ty = add_quals(ty, Quals(true, false, false, false))
+
+            self.cx_type_problem(s.ty) match
+                Some(t) -> self.err(e.span, s"constexpr compound literal cannot have type '${self.show(t)}'")
+                None -> folding = true
+
+        // The literal may stand in the initializer of a `constexpr` object, whose fold its own leaves
+        // as it was.
+        val outer = (self.cx, self.cx_name, self.cx_at, self.cx_off, self.cx_bits, self.cx_src, self.cx_failed, self.cx_opaque, self.cx_leaves)
+
+        if folding then self.cx_begin("", e.span)
+
+        s.ty = self.initializer(s.ty, init, is_static)
+
+        if folding then
+            self.cx_end(idx, true)
+
+            val (cx, name, at, off, bits, src, failed, opaque, leaves) = outer
+
+            self.cx = cx
+            self.cx_name = name
+            self.cx_at = at
+            self.cx_off = off
+            self.cx_bits = bits
+            self.cx_src = src
+            self.cx_failed = failed
+            self.cx_opaque = opaque
+            self.cx_leaves = leaves
+
+        val reg = if is_register then self.register_use(true, e.span) else 0u32
+
+        self.constexpr_name(idx, EInfo(s.ty, lvalue = true, stat = is_static && !thread, sym = Some(idx), whole = is_register, reg = reg))
+    end stored_literal
 
     // A generic selection (C11 §6.5.1.1). The controlling expression is checked but never evaluated,
     // and its type is taken after lvalue conversion (§6.3.2.1: no qualifiers, an array a pointer to
@@ -487,12 +675,30 @@ impl Checker
         // `_Imaginary_I` is (§7.3.1p3, D444).
         if name == IMAGINARY_UNIT then return EInfo(t_imaginary_of(Float), fval = Some(1.0))
 
+        // The variable an `auto` initializer is checked for: its own type is what the initializer gives, so
+        // the initializer cannot name it, whatever else that name means outside (§6.7.10p4).
+        self.auto_pending match
+            Some(p) ->
+                val (pending, mark) = p
+
+                if pending == name then
+                    val inside = self.names.lookup(name) match
+                        Some(i) -> i >= mark
+                        None -> false
+
+                    if !inside then
+                        self.err(at, s"variable '${name}' declared with deduced type 'auto' cannot appear in its own initializer")
+                        return bad()
+            None -> ()
+
         val i = self.names.lookup(name) match
             Some(i) -> i
             None ->
                 self.err(at, s"'${name}' is not declared")
                 return bad()
         val s = self.syms[i]
+
+        self.use_deprecated(at, name, s.deprecated)
 
         // An inline function with external linkage naming an identifier with internal linkage
         // (§6.7.4p3): clang's warning, as `-pedantic` shows it in the main file too.
@@ -504,15 +710,18 @@ impl Checker
                     if cur.inline_seen && cur.linkage == Linkage.External then
                         val what = if s.kind == SymKind.Function then "function" else "variable"
 
-                        self.warn(at, s"static ${what} '${name}' is used in an inline function with external linkage")
+                        self.pedwarn(at, s"static ${what} '${name}' is used in an inline function with external linkage")
                 None -> ()
 
         s.kind match
             // An object of thread storage has no address constant (§6.6p9 names static storage only):
             // its address is the running thread's copy's.
-            Object -> EInfo(s.ty, lvalue = true, stat = s.is_static && !s.is_thread, sym = Some(i))
+            Object ->
+                val reg = if s.is_register then self.register_use(false, at) else 0u32
+
+                self.constexpr_name(i, EInfo(s.ty, lvalue = true, stat = s.is_static && !s.is_thread, sym = Some(i), whole = s.is_register, reg = reg))
             Function -> EInfo(s.ty, stat = true, sym = Some(i))
-            EnumConst -> int_value(s.ty, s.value)
+            EnumConst -> self.int_value(s.ty, s.value)
             Typedef ->
                 self.err(at, s"'${name}' is a type, not a value")
                 bad()
@@ -521,11 +730,15 @@ impl Checker
     // An integer constant's type (§6.4.4.1p5) at the target's widths: the first of its list that holds
     // the value. Unsuffixed, a decimal one is `int`, `long` or `long long`, and an octal or hexadecimal
     // one may also be the unsigned type after each; `u` keeps the unsigned types, `l` starts at `long`
-    // and `ll` at `long long`. A value past 64 bits never gets here (`parse_int`), so the one constant
-    // with no type is a decimal one without `u` past `LLONG_MAX`, which C gives no unsigned step.
-    private int_literal(*self, text: string, value: u64, at: Span) -> EInfo
+    // and `ll` at `long long`. A value past 64 bits gets here only with `wb` (`parse_int`), so the one
+    // constant with no standard type is a decimal one without `u` past `LLONG_MAX`, which C gives no
+    // unsigned step. C23's `wb` gives `_BitInt(N)` with the least N of at least 2 that holds the
+    // value, and `uwb` `unsigned _BitInt(N)` with the least N of at least 1, whatever the base
+    // (§6.4.4.2p6, D1630); one wider than `BITINT_MAXWIDTH` names the width it needs.
+    private int_literal(*self, text: string, value: BigInt, at: Span) -> EInfo
         var unsigned = false
         var longs = 0
+        var bitprecise = false
         var n = text.len
 
         while n > 0
@@ -535,22 +748,37 @@ impl Checker
                 unsigned = true
             elif c == u8('l') || c == u8('L') then
                 longs += 1
+            elif (c == u8('b') || c == u8('B')) && n > 1 && (text.bytes[n - 2] | 0x20) == u8('w') then
+                bitprecise = true
+                n -= 1
             else
                 break
 
             n -= 1
 
+        val target = self.tables.target
+
+        if bitprecise then
+            val length = u64(bit_length(value))
+            val width = if unsigned then (if length < 1 then 1 else length) else length + 1
+            val least = if width < 2 && !unsigned then 2 else width
+
+            if least > target.bitint_max then
+                self.err(at, s"the integer constant '${text}' needs a '_BitInt' of ${least} bits, and BITINT_MAXWIDTH is ${target.bitint_max}")
+                return bad()
+
+            return self.big_value(t_int_of(BitInt(u32(least), !unsigned)), value)
+
         val decimal = text.len == 1 || text.bytes[0] != u8('0')
         val signed_ok = !unsigned
         val unsigned_ok = unsigned || !decimal
-        val target = self.tables.target
         val steps = [IInt, Long, LLong]
 
         for i in usize(if longs > 2 then 2 else longs)..<steps.len
             val k = steps[i]
 
-            if signed_ok && value <= target.umax(k) then return int_value(t_int_of(k), i64.wrap(value))
-            if unsigned_ok && value <= target.umax(unsigned_of(k)) then return int_value(t_int_of(unsigned_of(k)), i64.wrap(value))
+            if signed_ok && value <= from_u64(target.umax(k)) then return self.big_value(t_int_of(k), value)
+            if unsigned_ok && value <= from_u64(target.umax(unsigned_of(k))) then return self.big_value(t_int_of(unsigned_of(k)), value)
 
         self.err(at, s"the integer constant '${text}' does not fit 'long long', and a decimal constant without 'u' has no unsigned type")
         bad()
@@ -574,12 +802,10 @@ impl Checker
                 self.err(at, "'&' cannot take the address of a bit-field")
                 return bad()
 
-            v.sym match
-                Some(i) ->
-                    if self.syms[i].is_register then
-                        self.err(at, s"'&' cannot take the address of the register variable '${self.syms[i].name}'")
-                        return bad()
-                None -> ()
+            if v.reg != 0 then return self.refuse_address(v, at)
+
+            // The address of a `constexpr` object, or of a part of one, is the object's own.
+            self.needs_memory(v)
 
             return EInfo(ptr_to(v.ty), addr = v.stat)
 
@@ -611,7 +837,7 @@ impl Checker
                 return bad()
 
             return truth(v) match
-                Some(x) -> int_result(t_int(), if x then 0 else 1, v.arith || v.fval.is_some())
+                Some(x) -> self.int_result(t_int(), from_int(if x then 0 else 1), v.arith || v.fval.is_some())
                 None -> einfo(t_int())
 
         // `-` and `+` keep a floating operand's type; `-` flips its sign, a NaN's too, and each
@@ -630,10 +856,11 @@ impl Checker
             return bad()
 
         val t = self.promoted(v)
-        val k = self.tables.int_kind(t)
 
+        // The result is wrapped to `t` (`int_result`): `~` of an unsigned value is its complement in
+        // `t`'s width, and `-` of the most negative value is itself.
         v.value match
-            Some(n) -> int_result(t, self.tables.target.wrap(k, if op == "-" then 0 -% n elif op == "~" then ~n else n), v.arith)
+            Some(n) -> self.int_result(t, if op == "-" then -n elif op == "~" then ~n else n, v.arith)
             None -> einfo(t)
     end unary_of
 
@@ -667,7 +894,7 @@ impl Checker
             self.err(at, s"'${op}' on a pointer to the incomplete type '${self.show(pointee(v.ty))}'")
             return bad()
 
-        if !is_scalar(v.ty) then
+        if !is_scalar(v.ty) || is_nullptr(v.ty) then
             self.err(at, s"'${op}' needs an integer or a pointer, not '${self.show(v.ty)}'")
             return bad()
 
@@ -693,7 +920,7 @@ impl Checker
             val arith = a.arith || b.arith || a.fval.is_some() || b.fval.is_some()
 
             return (truth(a), truth(b)) match
-                (Some(x), Some(y)) -> int_result(t_int(), if (if op == "&&" then x && y else x || y) then 1 else 0, arith)
+                (Some(x), Some(y)) -> self.flag(if op == "&&" then x && y else x || y, arith)
                 _ -> einfo(t_int())
 
         val both_int = is_integer(a.ty) && is_integer(b.ty)
@@ -721,7 +948,7 @@ impl Checker
                 val pa = pointee(a.ty)
                 val pb = pointee(b.ty)
 
-                if !self.tables.compatible_unqual(pa, pb) then
+                if !self.tables.compatible_unqual(pointed_uncv(pa), pointed_uncv(pb)) then
                     self.err(at, s"'-' between pointers to incompatible types '${self.show(a.ty)}' and '${self.show(b.ty)}'")
                     return bad()
 
@@ -754,11 +981,11 @@ impl Checker
                         return bad()
 
                     return (self.as_complex(a, k), self.as_complex(b, k)) match
-                        (Some(x), Some(y)) -> int_result(t_int(), if (x.re == y.re && x.im == y.im) == (op == "==") then 1 else 0, true)
+                        (Some(x), Some(y)) -> self.flag((x.re == y.re && x.im == y.im) == (op == "=="), true)
                         _ -> einfo(t_int())
 
                 return (self.as_float(a, k), self.as_float(b, k)) match
-                    (Some(x), Some(y)) -> int_result(t_int(), if compare_float(op, x, y) then 1 else 0, true)
+                    (Some(x), Some(y)) -> self.flag(compare_float(op, x, y), true)
                     _ -> einfo(t_int())
 
             return self.compare_pointers(op, a, b, at)
@@ -775,21 +1002,22 @@ impl Checker
 
             val c = b.value.unwrap()
 
-            val target = self.tables.target
+            // A count past the width is no constant (§6.5.7p3). The value shifted is the left operand
+            // in `t`, so a signed one shifts right arithmetically and an unsigned one logically; a left
+            // shift keeps the bits `t` holds (`int_result`).
+            if c < from_int(0) || c >= from_u64(self.tables.target.bits(k)) then return einfo(t)
 
-            if c < 0 || c >= i64(target.bits(k)) then return einfo(t)
+            val x = self.tables.target.wrap_value(k, a.value.unwrap())
+            val n = usize(to_u64(c).unwrap())
 
-            val x = target.wrap(k, a.value.unwrap())
-            val r = if op == "<<" then i64.wrap(u64.wrap(x) << u64(c)) elif target.signed(k) then x >> c else i64.wrap(u64.wrap(x) >> u64(c))
-
-            return int_result(t, target.wrap(k, r), arith)
+            return self.int_result(t, if op == "<<" then shl(x, n) else shr(x, n), arith)
 
         val t = self.common_of(a, b)
 
         if a.value.is_none() || b.value.is_none() then return einfo(t)
 
         fold(self.tables.target, op, self.tables.int_kind(t), a.value.unwrap(), b.value.unwrap()) match
-            Some(n) -> int_result(t, n, arith)
+            Some(n) -> self.int_result(t, n, arith)
             None -> einfo(t)
     end binary
 
@@ -807,21 +1035,18 @@ impl Checker
     private fold_compare(self, op: string, k: IntKind, a: EInfo, b: EInfo) -> EInfo
         if a.value.is_none() || b.value.is_none() then return einfo(t_int())
 
-        val x = self.tables.target.wrap(k, a.value.unwrap())
-        val y = self.tables.target.wrap(k, b.value.unwrap())
-        // An `unsigned long long` past `LLONG_MAX` is a negative pattern: ordered as unsigned, the top
-        // bit flipped on both sides orders it as signed.
-        val flip = if self.tables.target.signed(k) then 0 else i64_min
-        val (p, q) = (x ^ flip, y ^ flip)
+        // Both converted to `k`, each is the integer it reads as there, so the order is the integers'.
+        val x = self.tables.target.wrap_value(k, a.value.unwrap())
+        val y = self.tables.target.wrap_value(k, b.value.unwrap())
         val r = op match
-            "<" -> p < q
-            ">" -> p > q
-            "<=" -> p <= q
-            ">=" -> p >= q
+            "<" -> x < y
+            ">" -> x > y
+            "<=" -> x <= y
+            ">=" -> x >= y
             "==" -> x == y
             _ -> x != y
 
-        int_result(t_int(), if r then 1 else 0, a.arith || b.arith)
+        self.flag(r, a.arith || b.arith)
     end fold_compare
 
     // A comparison with a pointer on either side (§6.5.8p2, §6.5.9p2).
@@ -832,7 +1057,7 @@ impl Checker
             val pa = pointee(a.ty)
             val pb = pointee(b.ty)
 
-            if self.tables.compatible_unqual(pa, pb) then
+            if self.tables.compatible_unqual(pointed_uncv(pa), pointed_uncv(pb)) then
                 if !equality && is_func(pa) then
                     self.err(at, s"'${op}' between pointers to functions")
                     return bad()
@@ -846,7 +1071,15 @@ impl Checker
             self.err(at, s"'${op}' between pointers to incompatible types '${self.show(a.ty)}' and '${self.show(b.ty)}'")
             return bad()
 
-        if equality && ((is_ptr(a.ty) && b.is_null) || (is_ptr(b.ty) && a.is_null)) then return einfo(t_int())
+        if equality && ((is_ptr(a.ty) && (b.is_null || is_nullptr(b.ty))) || (is_ptr(b.ty) && (a.is_null || is_nullptr(a.ty)))) then
+            return einfo(t_int())
+
+        // §6.5.9p2: `nullptr_t` against `nullptr_t` or a null pointer constant. Every value of the type
+        // is null, so two constants compare equal.
+        if equality && (is_nullptr(a.ty) || is_nullptr(b.ty)) && (is_nullptr(a.ty) || a.is_null) && (is_nullptr(b.ty) || b.is_null) then
+            if a.is_null && b.is_null then return self.flag(op == "==", false)
+
+            return einfo(t_int())
 
         self.err(at, s"'${op}' between '${self.show(a.ty)}' and '${self.show(b.ty)}'")
         bad()
@@ -893,21 +1126,25 @@ impl Checker
 
         if is_arithmetic(t) && is_arithmetic(v.ty) then return ""
 
-        if t.kind is TInt(Bool) && is_ptr(v.ty) then return ""
+        if t.kind is TInt(Bool) && is_ptr_like(v.ty) then return ""
+
+        // §6.3.2.4: `nullptr_t` takes itself and a null pointer constant, and gives a pointer its null.
+        if is_nullptr(t) && (is_nullptr(v.ty) || v.is_null) then return ""
 
         if is_record(t) && self.tables.compatible_unqual(t, v.ty) then return ""
 
         if is_ptr(t) then
-            if v.is_null then return ""
+            if v.is_null || is_nullptr(v.ty) then return ""
 
             if is_ptr(v.ty) then
                 val lp = pointee(t)
                 val rp = pointee(v.ty)
-                val fits = self.tables.compatible_unqual(lp, rp) || (is_void(lp) && !is_func(rp)) || (is_void(rp) && !is_func(lp))
+                val fits = self.tables.compatible_unqual(pointed_uncv(lp), pointed_uncv(rp)) || (is_void(lp) && !is_func(rp)) ||
+                    (is_void(rp) && !is_func(lp))
 
                 if !fits then return s"incompatible pointer types in ${what}: '${self.show(to)}' from '${self.show(v.ty)}'"
 
-                if !quals_within(rp.q, lp.q) then return s"${what} of '${self.show(to)}' from '${self.show(v.ty)}' discards qualifiers"
+                if !quals_within(pointed_quals(rp), pointed_quals(lp)) then return s"${what} of '${self.show(to)}' from '${self.show(v.ty)}' discards qualifiers"
 
                 return ""
 
@@ -948,12 +1185,11 @@ impl Checker
 
         if is_integer(y.ty) && is_integer(n.ty) then
             val t = self.common_of(y, n)
-            val k = self.tables.int_kind(t)
 
             if truth(c).is_some() && y.value.is_some() && n.value.is_some() then
                 val v = if truth(c).unwrap() then y.value.unwrap() else n.value.unwrap()
 
-                return int_result(t, self.tables.target.wrap(k, v), c.arith || c.fval.is_some() || y.arith || n.arith)
+                return self.int_result(t, v, c.arith || c.fval.is_some() || y.arith || n.arith)
 
             return einfo(t)
 
@@ -969,16 +1205,25 @@ impl Checker
 
         if is_record(y.ty) && self.tables.compatible_unqual(y.ty, n.ty) then return einfo(y.ty)
 
-        if is_ptr(y.ty) && n.is_null then return einfo(y.ty)
+        // §6.5.15p3: two `nullptr_t` operands give `nullptr_t`; a pointer and a null pointer constant or
+        // a `nullptr_t` give the pointer's type. A `nullptr_t` against an integer null constant is not
+        // among the cases.
+        if is_nullptr(y.ty) && is_nullptr(n.ty) then return EInfo(t_nullptr(), is_null = y.is_null && n.is_null)
 
-        if is_ptr(n.ty) && y.is_null then return einfo(n.ty)
+        if is_ptr(y.ty) && (n.is_null || is_nullptr(n.ty)) then return einfo(y.ty)
+
+        if is_ptr(n.ty) && (y.is_null || is_nullptr(y.ty)) then return einfo(n.ty)
 
         if is_ptr(y.ty) && is_ptr(n.ty) then
             val py = pointee(y.ty)
             val pn = pointee(n.ty)
-            val q = Quals(py.q.is_const || pn.q.is_const, py.q.is_volatile || pn.q.is_volatile, py.q.is_restrict || pn.q.is_restrict)
+            val qy = pointed_quals(py)
+            val qn = pointed_quals(pn)
+            val q = Quals(qy.is_const || qn.is_const, qy.is_volatile || qn.is_volatile, qy.is_restrict || qn.is_restrict)
+            val sy = pointed_uncv(py)
+            val sn = pointed_uncv(pn)
 
-            if self.tables.compatible_unqual(py, pn) then return einfo(ptr_to(qualified(self.tables.composite(unqual(py), unqual(pn)), q)))
+            if self.tables.compatible_unqual(sy, sn) then return einfo(ptr_to(add_quals(self.tables.composite(unqual(sy), unqual(sn)), q)))
 
             if (is_void(py) && !is_func(pn)) || (is_void(pn) && !is_func(py)) then return einfo(ptr_to(CType(TVoid, q)))
 
@@ -1006,6 +1251,19 @@ impl Checker
 
         val t = unqual(to)
 
+        // §6.3.2.4: only `nullptr_t` itself and a null pointer constant convert to `nullptr_t`; it
+        // converts to a pointer type and to `bool`, and to nothing arithmetic else.
+        if is_nullptr(t) then
+            if !is_nullptr(v.ty) && !v.is_null then
+                self.err(at, s"cannot cast '${self.show(v.ty)}' to 'nullptr_t'")
+                return bad()
+
+            return EInfo(t, is_null = v.is_null)
+
+        if is_nullptr(v.ty) && !is_ptr(t) && !(t.kind is TInt(Bool)) then
+            self.err(at, s"cannot cast 'nullptr_t' to '${self.show(to)}'")
+            return bad()
+
         // C99 §6.5.4p4: no conversion between a pointer and a floating type.
         if is_ptr(t) && is_fp(v.ty) then
             self.err(at, s"operand of type '${self.show(v.ty)}' cannot be cast to a pointer type")
@@ -1018,7 +1276,7 @@ impl Checker
         if is_integer(t) then
             val k = self.tables.int_kind(t)
 
-            if is_integer(v.ty) && v.value.is_some() then return int_result(t, self.tables.target.wrap(k, v.value.unwrap()), v.arith)
+            if is_integer(v.ty) && v.value.is_some() then return self.int_result(t, v.value.unwrap(), v.arith)
 
             // A floating constant converted at once is an integer constant expression (§6.6p6); any
             // other floating constant converted makes an arithmetic constant.
@@ -1029,9 +1287,9 @@ impl Checker
             // (§6.3.1.2p1).
             v.fval match
                 Some(f) ->
-                    if k == Bool then return int_result(t, if truth(v).unwrap() then 1 else 0, !immediate)
+                    if k == Bool then return self.int_result(t, from_int(if truth(v).unwrap() then 1 else 0), !immediate)
 
-                    return int_result(t, int_of_float(self.tables.target, k, if is_imaginary(v.ty) then 0.0 else f), !immediate)
+                    return self.int_result(t, value_of_float(self.tables.target, k, if is_imaginary(v.ty) then 0.0 else f), !immediate)
                 None -> ()
 
             return einfo(t)
@@ -1043,7 +1301,8 @@ impl Checker
 
         val is_null = v.is_null && is_void(pointee(t)) && !pointee(t).q.any()
 
-        EInfo(t, addr = v.addr || (is_integer(v.ty) && v.value.is_some() && !v.arith), is_null = is_null)
+        // A null constant of type `nullptr_t` is as much an address constant as the integer 0 is.
+        EInfo(t, addr = v.addr || (is_integer(v.ty) && v.value.is_some() && !v.arith) || (is_nullptr(v.ty) && v.is_null), is_null = is_null)
     end cast_of
 
     private size_of_value(*self, v: EInfo, at: Span) -> EInfo
@@ -1062,7 +1321,7 @@ impl Checker
         if is_vla(v.ty) && self.tables.is_complete(v.ty) then return einfo(t_int_of(self.tables.target.size_type))
 
         self.tables.size_of(v.ty) match
-            Some(n) -> int_value(t_int_of(self.tables.target.size_type), i64(n))
+            Some(n) -> self.int_value(t_int_of(self.tables.target.size_type), i64(n))
             None ->
                 self.err(at, s"'sizeof' of the incomplete type '${self.show(v.ty)}'")
                 bad()
@@ -1096,7 +1355,7 @@ impl Checker
 
         for i in 0..<path.len()
             path[i] match
-                Field(name) ->
+                Field(name, _) ->
                     val id = ty.kind match
                         TRecord(id) -> id
                         _ ->
@@ -1135,7 +1394,7 @@ impl Checker
 
         val size_type = self.tables.target.size_type
 
-        int_value(t_int_of(size_type), self.tables.target.wrap(size_type, offset))
+        self.int_value(t_int_of(size_type), offset)
     end offset_of
 
     // -- `stdarg.h` (C99 §7.15) ---------------------------------------------------------------------
@@ -1192,6 +1451,23 @@ impl Checker
     private va_builtin(*self, name: string, args: Buf[Expr], at: Span) -> EInfo
         val what = name[10..<name.len]
         val wanted: usize = if what == "va_end" then 1 else 2
+
+        // From C23 `va_start` takes the list alone, and a second argument is accepted and neither
+        // looked at nor evaluated (§7.16.1.4).
+        if what == "va_start" && self.tables.target.std.at_least(CStd.C23) then
+            if args.len() < 1 || args.len() > 2 then
+                for i in 0..<args.len() do self.expr(args[i])
+
+                self.err(at, s"'va_start' takes 1 or 2 arguments, not ${args.len()}")
+                return bad()
+
+            val listed = self.va_list_lvalue(args[0], what)
+
+            if !self.va_body then
+                self.err(at, "'va_start' used in a function that is not variadic")
+                return bad()
+
+            return if listed then einfo(t_void()) else bad()
 
         if args.len() != wanted then
             for i in 0..<args.len() do self.expr(args[i])
@@ -1261,6 +1537,79 @@ impl Checker
 
         if ok then einfo(t_int_of(Bool)) else bad()
     end overflow_builtin
+
+    // `__builtin_ckd_add(r, a, b)`, and `sub` and `mul`, which `<stdckdint.h>` is written over: as
+    // `__builtin_add_overflow` with the constraints of §7.20.1p3, in clang's words. The operands
+    // and `*r` are integers of a standard type other than `bool` and plain `char`, not bit-precise
+    // and not an enumeration, and `*r` is not `const` or `_Atomic`. The first refusal is the only one.
+    private ckd_builtin(*self, args: Buf[Expr], at: Span) -> EInfo
+        var vs: Buf[EInfo] = buf()
+
+        for i in 0..<args.len()
+            vs.push(self.rvalue(args[i]))
+
+        if args.len() != 3
+            self.err(at, s"too ${if args.len() < 3 then "few" else "many"} arguments to function call, expected 3, have ${args.len()}")
+            return bad()
+
+        for i in 0..<3
+            if is_error(vs[i].ty) then return bad()
+
+        for i in 1..<3
+            if !self.takes_ckd(vs[i].ty)
+                self.err(args[i].span, s"operand argument to checked integer operation must be an integer type other than plain 'char', 'bool', bit-precise, or an enumeration ('${self.show(vs[i].ty)}' invalid)")
+                return bad()
+
+        val r = vs[0].ty
+
+        if !(is_ptr(r) && self.takes_ckd(pointee(r)) && !pointee(r).q.is_const && !pointee(r).q.is_atomic)
+            self.err(args[0].span, s"result argument to checked integer operation must be a pointer to a non-const integer type other than plain 'char', 'bool', bit-precise, or an enumeration ('${self.show(r)}' invalid)")
+            return bad()
+
+        einfo(t_int_of(Bool))
+    end ckd_builtin
+
+    // Whether `t` is an integer type `<stdckdint.h>` takes.
+    private takes_ckd(self, t: CType) -> bool = t.kind match
+        TInt(k) -> is_ckd_kind(k)
+        _ -> false
+
+    // `__builtin_stdc_<f>(x)`, the type-generic form of a `<stdbit.h>` family (§7.18): `x` an
+    // unsigned integer type other than `bool`, or an `unsigned _BitInt` of a standard type's width.
+    // `bit_floor` and `bit_ceil` answer in its type, `has_single_bit` a `bool`, the rest an
+    // `unsigned int`. A constant operand folds, so the call is a constant expression.
+    private stdc_builtin(*self, f: string, args: Buf[Expr], at: Span) -> EInfo
+        var vs: Buf[EInfo] = buf()
+
+        for i in 0..<args.len()
+            vs.push(self.rvalue(args[i]))
+
+        if args.len() != 1
+            self.err(at, s"too ${if args.len() < 1 then "few" else "many"} arguments to function call, expected 1, have ${args.len()}")
+            return bad()
+
+        val t = vs[0].ty
+
+        if is_error(t) then return bad()
+
+        val kind = t.kind match
+            TInt(k) -> if is_stdbit_kind(k) then Some(k) else None
+            _ -> None
+
+        if kind.is_none()
+            self.err(args[0].span, s"'stdc_${f}' operand must be an unsigned integer type other than bool ('${self.show(t)}' invalid)")
+            return bad()
+
+        val k = kind.unwrap()
+        val ret = if f == "bit_floor" || f == "bit_ceil" then unqual(t) elif f == "has_single_bit" then t_int_of(Bool) else t_uint()
+
+        vs[0].value match
+            Some(x) ->
+                val w = u32(self.tables.target.bits(k))
+
+                self.int_value(ret, i64.wrap(stdc_fold(f, low_u64(self.tables.target.wrap_value(k, x)), w)))
+            None -> einfo(ret)
+    end stdc_builtin
 
     // `__builtin_isnan(x)` and its kin, called by name as clang has them, which `<math.h>`'s
     // classification macros are made of (C17 §7.12.3): the last argument a value of a floating type,
@@ -1380,16 +1729,18 @@ impl Checker
             val canonical = args[0].kind match
                 StrLit(bytes, _) ->
                     if bytes.is_empty() then true
-                    else parse_int(from_utf8_lossy(bytes.view())) match
+                    else parse_int(from_utf8_lossy(bytes.view()), self.tables.target.std) match
                         Ok(n) ->
                             val bits: u64 = if self.tables.target.single(k) then 22 else 51
 
-                            n.value & ((u64(1) << bits) - 1) == 0
+                            (n.value & from_u64((u64(1) << bits) - 1)).is_zero()
                         Err(_) -> false
                 _ -> false
 
             if !canonical
-                self.err(args[0].span, s"'${name}' takes the empty string or a payload of 0 here: cmit makes only the canonical quiet NaN")
+                val made = if is_signaling(v) then "signaling NaN of an empty payload" else "canonical quiet NaN"
+
+                self.err(args[0].span, s"'${name}' takes the empty string or a payload of 0 here: cmit makes only the ${made}")
                 return bad()
 
         float_value(t_float_of(k), v)
@@ -1414,7 +1765,7 @@ impl Checker
             // its format is one.
             val lit = args[0].kind is StrLit(_, _)
 
-            return int_value(t_int(), if v.value.is_some() || v.fval.is_some() || lit then 1 else 0)
+            return self.int_value(t_int(), if v.value.is_some() || v.fval.is_some() || lit then 1 else 0)
 
         val (param, ret) = plain_types(name)
         var vs: Buf[EInfo] = buf()
@@ -1440,10 +1791,10 @@ impl Checker
 
         vs[0].value match
             Some(x) ->
-                val wrapped = u64.wrap(self.tables.target.wrap(k, x))
+                val wrapped = low_u64(self.tables.target.wrap_value(k, x))
                 val folded = if name == "__builtin_expect" then wrapped else byte_swapped(wrapped, bytes)
 
-                int_value(ret, self.tables.target.wrap(k, i64.wrap(folded)))
+                self.int_value(ret, i64.wrap(folded))
             None -> einfo(ret)
     end plain_call
 
@@ -1454,6 +1805,12 @@ impl Checker
                     return self.va_builtin(n, args, at)
 
                 if is_overflow_builtin(n) then return self.overflow_builtin(n, args, at)
+
+                if ckd_op(n).is_some() then return self.ckd_builtin(args, at)
+
+                stdc_family(n) match
+                    Some(f) -> return self.stdc_builtin(f, args, at)
+                    None -> ()
 
                 if is_float_builtin(n) then return self.float_builtin(n, args, at)
 
@@ -1541,8 +1898,19 @@ impl Checker
     end call
 
     private index(*self, base: Expr, index: Expr, at: Span) -> EInfo
-        val a = self.rvalue(base)
+        val raw = self.expr(base)
         val b = self.rvalue(index)
+
+        // A subscript of a `register` array converts it to a pointer, which is refused.
+        if raw.whole && is_array(raw.ty) then return self.convert(raw)
+
+        // An element of a `constexpr` array at a constant index is a part of the object, and its folded
+        // value is the element's.
+        self.constexpr_element(raw, b) match
+            Some(r) -> return r
+            None -> ()
+
+        val a = self.convert(raw)
 
         if is_error(a.ty) || is_error(b.ty) then return bad()
 
@@ -1559,7 +1927,8 @@ impl Checker
             self.err(at, s"'[ ]' on a pointer to the incomplete type '${self.show(t)}'")
             return bad()
 
-        EInfo(t, lvalue = true, stat = p.addr && n.value.is_some())
+        // An element of an array member of a `register` object is a part of that object.
+        EInfo(t, lvalue = true, stat = p.addr && n.value.is_some(), reg = if is_array(raw.ty) then raw.reg else 0u32)
     end index
 
     private member(*self, base: Expr, name: string, arrow: bool, at: Span) -> EInfo
@@ -1590,9 +1959,13 @@ impl Checker
 
         self.tables.find_member(id, name) match
             Some(m) ->
-                val stat = if arrow then b.addr else b.stat
+                self.use_deprecated(Span(at.end - name.len, at.end), name, m.deprecated)
 
-                return EInfo(add_quals(m.ty, rt.q), lvalue = arrow || b.lvalue, stat = stat, bits = m.width)
+                val stat = if arrow then b.addr else b.stat
+                val r = EInfo(add_quals(m.ty, rt.q), lvalue = arrow || b.lvalue, stat = stat, bits = m.width, reg = if arrow then 0u32 else b.reg)
+
+                // A member of a `constexpr` object is a part of it, and a scalar one is the folded value.
+                return if arrow then r else self.constexpr_member(b, m, r)
             None -> ()
 
         self.err(at, s"'${self.show(rt)}' has no member '${name}'")
@@ -1618,6 +1991,7 @@ impl Checker
 
                 self.scalar_init(ty, e, is_static)
                 ty
+            IEmbed(data) -> self.embed_initializer(ty, init, data, is_static)
             IList(items) ->
                 // An atomic object, a struct's or a scalar's, takes an expression, never a braced list,
                 // as clang has it: an atomic type is not an aggregate, nor a scalar a brace may
@@ -1629,7 +2003,7 @@ impl Checker
                 // `{}`, which C17 has not: GNU's empty struct or union takes it, its only initializer
                 // (D812); anything else needs an item.
                 if items.is_empty() then
-                    if !self.tables.is_empty_record(ty) then self.err(init.span, "an initializer list needs at least one item")
+                    if !self.tables.is_empty_record(ty) && !self.tables.target.std.at_least(CStd.C23) then self.err(init.span, "an initializer list needs at least one item")
 
                     return ty
 
@@ -1675,11 +2049,11 @@ impl Checker
             None -> return false
 
         if name == "char" then
-            if enc != StrEnc.Narrow then self.err(e.span, s"initializing the char array type '${self.show(ty)}' with a wide string literal")
+            if enc != StrEnc.Narrow && enc != StrEnc.Utf8 then self.err(e.span, s"initializing the char array type '${self.show(ty)}' with a wide string literal")
 
             return true
 
-        if enc == StrEnc.Narrow then
+        if enc == StrEnc.Narrow || enc == StrEnc.Utf8 then
             self.err(e.span, s"initializing the ${name} array type '${self.show(ty)}' with a narrow string literal")
         elif array_int_kind(ty).unwrap_or(Char) != self.enc_kind(enc) then
             self.err(e.span, s"initializing the ${name} array type '${self.show(ty)}' with an incompatible wide string literal")
@@ -1708,6 +2082,7 @@ impl Checker
     // The integer type an element of a string literal of `enc` has.
     private enc_kind(self, enc: StrEnc) -> IntKind = enc match
         Narrow -> Char
+        Utf8 -> UChar
         Wide -> self.tables.target.wchar_type
         Utf16 -> self.tables.target.char16_type
         Utf32 -> self.tables.target.char32_type
@@ -1715,10 +2090,34 @@ impl Checker
     // The type of an element of a string literal of `enc`.
     private element_of(self, enc: StrEnc) -> CType = if enc == StrEnc.Narrow then t_char() else t_int_of(self.enc_kind(enc))
 
+    // A braced list holding only the bytes `#embed` read. An array of a character type they fit keeps
+    // them whole, and its length is theirs where it had none; anything else, and a `constexpr`
+    // object, takes them as the list of constants they stand for, which `init` becomes (D1961).
+    private embed_initializer(*self, ty: CType, init: Init, data: Buf[u8], is_static: bool) -> CType
+        val n = u64(data.len())
+
+        if !self.cx && self.char_array_name(ty).unwrap_or("") == "char"
+            ty.kind match
+                TArray(of, None, None) -> return CType(TArray(of, Some(n), None), ty.q)
+                TArray(_, Some(len), _) if n <= len -> return ty
+                _ -> ()
+
+        var items: Buf[InitItem] = buf()
+
+        for b in data
+            items.push(InitItem(buf(), Init(init.span, IExpr(Expr(init.span, ExprKind.IntLit(s"${b}", from_int(i64(b))))))))
+
+        *init.kind = InitKind.IList(items)
+        self.initializer(ty, init, is_static)
+    end embed_initializer
+
     // `char s[] = "abc"` or `wchar_t s[] = L"abc"`: the string's characters and its terminator, which
     // may be left out when the array is exactly as long as the characters.
     private string_init(*self, ty: CType, e: Expr) -> CType
         val _ = self.expr(e)
+
+        if self.cx then self.cx_string(ty, e)
+
         val n = e.kind match
             StrLit(bytes, enc) -> u64(bytes.len() / unit_size(enc))
             _ -> 0
@@ -1733,13 +2132,25 @@ impl Checker
     end string_init
 
     private scalar_init(*self, ty: CType, e: Expr, is_static: bool)
-        val v = self.rvalue(e)
+        val raw = self.sub_expr(e)
 
+        self.cx_src = Some(raw.ty)
+        self.scalar_init_of(ty, self.convert(raw), e, is_static)
+        self.cx_src = None
+
+        // An aggregate the expression is a whole object of, in a `constexpr` object's initializer.
+        if self.cx && is_record(ty) && self.tables.compatible_unqual(ty, raw.ty) then self.cx_record(raw, ty)
+    end scalar_init
+
+    // The same for the value `v` of `e`, already checked and converted.
+    scalar_init_of(*self, ty: CType, v: EInfo, e: Expr, is_static: bool)
         if !self.assignable(ty, v, "initialization", e.span) then return
 
-        if is_static && !is_error(v.ty) && v.value.is_none() && v.fval.is_none() && !v.addr && !v.is_null then
+        // In a `constexpr` object's initializer each scalar is folded as the subobject's value.
+        if self.cx && is_scalar(unqual(ty)) then self.cx_scalar(ty, v, e)
+
+        if is_static && !self.cx && !is_error(v.ty) && v.value.is_none() && v.fval.is_none() && !v.addr && !v.is_null then
             self.err(e.span, "the initializer of an object with static storage must be a constant")
-    end scalar_init
 
     // The subobjects of the aggregate `ty` from `items`, starting at `*i`: a braced list when `top`,
     // or the items a brace left out covers (§6.7.8p20), which end at a designator or when `ty` is
@@ -1769,7 +2180,10 @@ impl Checker
                             Some(n) -> if idx >= n then return most
                             None -> ()
 
+                        val at = self.cx_enter(idx * self.tables.size_of(of).unwrap_or(0), false)
+
                         self.element(of, items, i, leading, is_static)
+                        self.cx_leave(at)
                         leading = false
 
                     idx += 1
@@ -1795,7 +2209,12 @@ impl Checker
 
                     if k >= rec.members.len() || (rec.is_union && k > 0) then return 0
 
+                    val at = self.cx_enter(rec.members[k].offset, rec.members[k].width.is_some())
+
+                    // A member initialized by position is a use of it, at its initializer.
+                    self.use_deprecated(item.init.span, rec.members[k].name, rec.members[k].deprecated)
                     self.element(rec.members[k].ty, items, i, leading, is_static)
+                    self.cx_leave(at)
                     leading = false
                     k += 1
 
@@ -1809,7 +2228,7 @@ impl Checker
         val item = items[*i]
 
         item.init.kind match
-            IList(_) ->
+            IList(_) | IEmbed(_) ->
                 val _ = self.initializer(ty, item.init, is_static)
 
                 *i += 1
@@ -1828,11 +2247,14 @@ impl Checker
                     return
 
                 if is_record(ty) then
-                    val v = self.rvalue(e)
+                    val raw = self.sub_expr(e)
+                    val v = self.convert(raw)
 
                     if is_error(v.ty) || self.tables.compatible_unqual(ty, v.ty) then
                         if is_static && !is_error(v.ty) then
                             self.err(e.span, "the initializer of an object with static storage must be a constant")
+
+                        if self.cx && !is_error(v.ty) then self.cx_record(raw, ty)
 
                         *i += 1
                         return
@@ -1898,13 +2320,16 @@ impl Checker
                     self.err(e.span, s"the designator [${n}] is outside '${self.show(ty)}'")
                     return 0
 
+                val at = self.cx_enter(u64(n) * self.tables.size_of(of).unwrap_or(0), false)
                 val _ = self.designate(of, items, i, k + 1, true, is_static)
+
+                self.cx_leave(at)
 
                 if nested then
                     val _ = self.fill(ty, items, i, false, u64(n) + 1, false, is_static)
 
                 u64(n)
-            Field(name) ->
+            Field(name, name_at) ->
                 val id = ty.kind match
                     TRecord(id) -> id
                     _ ->
@@ -1913,11 +2338,18 @@ impl Checker
 
                 val rec = self.tables.records[id]
 
+                self.tables.find_member(id, name) match
+                    Some(named) -> self.use_deprecated(name_at, name, named.deprecated)
+                    None -> ()
+
                 for m in 0..<rec.members.len()
                     val direct = rec.members[m].name == name
 
                     if direct || self.tables.leads_to(rec.members[m], name) then
+                        val at = self.cx_enter(rec.members[m].offset, rec.members[m].width.is_some())
                         val _ = self.designate(rec.members[m].ty, items, i, if direct then k + 1 else k, true, is_static)
+
+                        self.cx_leave(at)
 
                         if nested then
                             val _ = self.fill(ty, items, i, false, u64(m) + 1, false, is_static)
@@ -1944,36 +2376,30 @@ private array_int_kind(t: CType) -> Option[IntKind] = t.kind match
 
 private counted_args(n: usize) -> string = if n == 1 then "1 argument" else s"${n} arguments"
 
-// The most negative `i64`: `LLONG_MIN`, and the top bit alone.
-private val i64_min: i64 = -0x7FFF_FFFF_FFFF_FFFF - 1
-
-// `a op b` folded in the integer type `k` of `target`, both operands and the result wrapped to it;
-// `None` for a division by zero, which is not a constant, and for `LLONG_MIN / -1`, whose quotient
-// overflows. The arithmetic wraps at 64 bits, and an unsigned type divides as `u64`, which is what
-// sets an `unsigned long long` past `LLONG_MAX` apart (`Target.wrap`).
-private fold(target: Target, op: string, k: IntKind, a: i64, b: i64) -> Option[i64]
-    val x = target.wrap(k, a)
-    val y = target.wrap(k, b)
+// `a op b` folded in the integer type `k` of `target`, both operands converted to it and the result
+// wrapped to it (D1629): one folder for every integer type at every width, over `sysl.math.bigint`.
+// Each operand is the integer it reads as in `k`, so the arithmetic is the integers' and the wrap
+// alone gives `k`'s modulus: `/` and `%` truncate toward zero (§6.5.5p6) and an unsigned type's
+// operands are never negative. `None` for a division by zero, which is not a constant, and for the
+// most negative value of a signed type divided by -1, whose quotient overflows (§6.5.5p6).
+private fold(target: Target, op: string, k: IntKind, a: BigInt, b: BigInt) -> Option[BigInt]
+    val x = target.wrap_value(k, a)
+    val y = target.wrap_value(k, b)
     val divides = op == "/" || op == "%"
 
-    if divides && y == 0 then return None
+    if divides && y.is_zero() then return None
 
-    if divides && target.signed(k) && x == i64_min && y == -1 then return None
-
-    if divides && !target.signed(k) then
-        val (ux, uy) = (u64.wrap(x), u64.wrap(y))
-
-        return Some(target.wrap(k, i64.wrap(if op == "/" then ux / uy else ux % uy)))
+    if divides && target.signed(k) && x == target.min_value(k) && y == from_int(-1) then return None
 
     val r = op match
-        "*" -> x *% y
-        "/" -> x / y
-        "%" -> x % y
-        "+" -> x +% y
-        "-" -> x -% y
+        "*" -> x * y
+        "/" -> div_rem(x, y).0
+        "%" -> div_rem(x, y).1
+        "+" -> x + y
+        "-" -> x - y
         "&" -> x & y
         "|" -> x | y
         _ -> x ^ y
 
-    Some(target.wrap(k, r))
+    Some(target.wrap_value(k, r))
 end fold

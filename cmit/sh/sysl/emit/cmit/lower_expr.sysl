@@ -1,6 +1,7 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
+import sysl.math.bigint.{BigInt, shr}
 import sh.sysl.parsing.Span
 import sh.sysl.emit.ir as ir
 
@@ -47,10 +48,36 @@ impl Lowerer
         Some(t) -> t.ty
         None -> t_error()
 
-    // The value of the integer constant `e`, if the checker found one.
+    // The value of the integer constant `e`, if the checker found one, as its 64-bit pattern (`low64`):
+    // the whole value of every type but a `_BitInt` wider than 64 bits, whose constants `big_of` reads.
     value_of(self, e: Expr) -> Option[i64] = self.c.typed_of(e) match
+        Some(t) -> if is_integer(t.ty) then small(t.value) else None
+        None -> None
+
+    // The value of the integer constant `e`, if the checker found one, at its full width.
+    big_of(self, e: Expr) -> Option[BigInt] = self.c.typed_of(e) match
         Some(t) -> if is_integer(t.ty) then t.value else None
         None -> None
+
+    // The constant `v` as an integer of IR type `ty`, wrapped to its width: a word for each 64 bits,
+    // least significant first, as `CInt` holds them, so a value past 64 bits keeps every bit (D1781).
+    wide_const(*self, ty: ir.TypeId, v: BigInt) -> ir.ConstId
+        val bits = usize(self.m.int_bits(ty))
+        var ws: Buf[u64] = buf()
+
+        for k in 0..<(bits + 63) / 64
+            ws.push(low_u64(shr(v, 64 * k)))
+
+        if bits % 64 != 0 then ws[ws.len() - 1] = ws[ws.len() - 1] & ((u64(1) << u64(bits % 64)) - 1)
+
+        self.m.constant(ir.CInt(ty, ws))
+
+    // The constant `e`, whose 64-bit pattern is `v`, as a value of the integer type `t`: one wider than
+    // 64 bits takes its whole value from the checker.
+    int_const(*self, t: CType, e: Expr, v: i64) -> ir.ValueId
+        if self.bits_of(t) <= 64 then return self.int_value(t, v)
+
+        self.b.constant(self.wide_const(self.value_type(t, e.span), self.big_of(e).unwrap()))
 
     // The width in bits of the IR type of an integer or pointer C type.
     bits_of(*self, t: CType) -> u32
@@ -112,7 +139,12 @@ impl Lowerer
         FloatLit(_) -> true
         IntLit(_, _) -> true
         CharLit(_, _) -> true
+        BoolLit(_) -> true
+        NullptrLit -> true
         Name(_) -> true
+        // A member or an element of a `constexpr` object the checker folded.
+        Member(_, _, _) -> true
+        Index(_, _) -> true
         Call(_, _) -> true
         SizeofExpr(_) -> true
         SizeofType(_) -> true
@@ -283,7 +315,10 @@ impl Lowerer
 
         if is_record(to) then return x.v
 
-        val from_ptr = is_ptr(x.ty)
+        val from_ptr = is_ptr_like(x.ty)
+
+        // Every `nullptr_t` value is null, whatever the checker let convert to it.
+        if is_nullptr(to) then return if from_ptr then x.v else self.b.null_ptr()
 
         if self.tables.is_bool(to)
             if self.tables.is_bool(x.ty) then return x.v
@@ -377,7 +412,7 @@ impl Lowerer
     private constant_value(*self, e: Expr, ty: CType) -> Option[V]
         // Where `FENV_ACCESS` is on, a fold stands only where it raised nothing (F.8.4, D555).
         self.value_of(e) match
-            Some(v) -> if !self.strict || self.int_fold_ok(e) then return Some(V(self.int_value(unqual(ty), v), unqual(ty)))
+            Some(v) -> if !self.strict || self.int_fold_ok(e) then return Some(V(self.int_const(unqual(ty), e, v), unqual(ty)))
             None -> ()
 
         // A floating constant, and an arithmetic constant expression the checker folded in its type's
@@ -391,8 +426,27 @@ impl Lowerer
             Some(c) -> return Some(self.complex_constant(unqual(ty), c))
             None -> ()
 
+        // A `constexpr` pointer or `nullptr_t` object, or a part of one, is the null pointer.
+        if self.null_of(e) then return Some(V(self.b.null_ptr(), unqual(ty)))
+
         None
     end constant_value
+
+    // Whether `e` names a `constexpr` object, or a member or an element of one, whose value the checker
+    // found to be the null pointer.
+    null_of(self, e: Expr) -> bool
+        val named = e.kind match
+            Name(_) -> true
+            Member(_, _, _) -> true
+            Index(_, _) -> true
+            _ -> false
+
+        if !named then return false
+
+        self.c.typed_of(e) match
+            Some(t) -> t.nullp
+            None -> false
+    end null_of
 
     // The value of `e`, of type `ty`: neither a constant, a binary operator, an assignment nor a
     // conditional.
@@ -402,6 +456,8 @@ impl Lowerer
             Name(_) -> self.load_value(self.lv(e), e.span)
             IntLit(_, _) -> self.placeholder(ty)
             CharLit(_, _) -> self.placeholder(ty)
+            BoolLit(_) -> self.placeholder(ty)
+            NullptrLit -> V(self.b.null_ptr(), ty)
             FloatLit(_) -> self.placeholder(ty)
             StrLit(_, _) -> self.load_value(self.lv(e), e.span)
             Unary(op, x) -> self.unary(op, x, e)
@@ -495,17 +551,40 @@ impl Lowerer
                 val raw = self.load_bits(x, bf)
                 val pt = self.tables.bit_field_promote(t, bf.width)
 
-                V(self.resize(raw, self.signed(t), self.bits_of(pt)), pt)
+                V(self.field_widen(raw, self.signed(t), self.bits_of(pt)), pt)
             None -> V(self.load(x, at), unqual(t))
     end load_value
 
+    // A bit-field's bits `v` widened to `bits` by its sign: a one-bit signed field too, whose one bit
+    // is its sign, so it holds -1 or 0 (`resize` reads an `i1` as a `_Bool`'s, unsigned).
+    field_widen(*self, v: ir.ValueId, signed: bool, bits: u32) -> ir.ValueId =
+        if signed && self.m.int_bits(self.b.type_of(v)) == 1 && bits > 1 then self.b.ext(true, self.m.int(bits), v)
+        else self.resize(v, signed, bits)
+
     // The object `x` (not a bit-field) loaded: a `_Bool`'s byte read back as an `i1`, poison unless it
-    // is 0 or 1.
+    // is 0 or 1; a bit-precise value's container wrapped to its width, whatever the bits above it hold,
+    // as clang leaves them unspecified in memory (D1628, D1741).
     load(*self, x: LV, at: Span) -> ir.ValueId
         val mt = self.mem_type(x.ty, at)
         val v = self.b.load(mt, x.addr, self.lv_align(x), x.ty.q.is_volatile)
 
-        if self.tables.is_bool(x.ty) then self.b.trunc(ir.TrPoisonU, self.m.int(1), v) else v
+        if self.tables.is_bool(x.ty) then return self.b.trunc(ir.TrPoisonU, self.m.int(1), v)
+
+        self.from_container(x.ty, v, at)
+
+    // A bit-precise value of C type `t` read out of its container `v`: wrapped to its width; any other
+    // value as it is.
+    from_container(*self, t: CType, v: ir.ValueId, at: Span) -> ir.ValueId
+        val vt = self.value_type(t, at)
+
+        if !is_bitint(t) || self.b.type_of(v) == vt then v else self.b.trunc(ir.TrWrap, vt, v)
+
+    // A bit-precise value `v` of C type `t` written into its container, extended by `t`'s sign, so the
+    // bits above its width are defined (D1628, D1741); any other value as it is.
+    to_container(*self, t: CType, v: ir.ValueId, at: Span) -> ir.ValueId
+        val mt = self.mem_type(t, at)
+
+        if !is_bitint(t) || self.b.type_of(v) == mt then v else self.resize(v, self.signed(t), self.m.int_bits(mt))
 
     // The bit-field `x`'s bits as an integer of its width: only the bytes holding it are read.
     load_bits(*self, x: LV, bf: BitField) -> ir.ValueId
@@ -524,15 +603,41 @@ impl Lowerer
                     else self.b.trunc(ir.TrWrap, self.m.int(u32(bf.width)), v)
 
                 self.store_bits(x, bf, w)
+                self.settle_tail(x)
 
-                return self.resize(w, self.signed(x.ty), self.m.int_bits(self.b.type_of(v)))
+                return self.field_widen(w, self.signed(x.ty), self.m.int_bits(self.b.type_of(v)))
             None -> ()
 
-        val mv = if self.tables.is_bool(x.ty) then self.b.ext(false, self.m.int(8), v) else v
+        val mv = if self.tables.is_bool(x.ty) then self.b.ext(false, self.m.int(8), v) else self.to_container(x.ty, v, at)
 
         self.b.store(mv, x.addr, self.lv_align(x), x.ty.q.is_volatile)
+        self.settle_tail(x)
         v
     end store
+
+    // After a store to the union member `x`, the union's bytes past it take unspecified values
+    // (§6.2.6.1p7), not indeterminate ones: a wider member read next is the stored bytes and some value
+    // in the rest. In the IR a byte nobody wrote is poison, and a load touching one is poison whole
+    // (`ir.md` § Poison), so each such byte is loaded and **frozen** in place, in pieces of 8, 4, 2 and
+    // 1 bytes: one written before keeps its value, one never written becomes some fixed value (D2102).
+    // A volatile member's bytes are left alone, as touching them would be accesses the program did not
+    // make.
+    settle_tail(*self, x: LV)
+        if x.tail == 0 || x.ty.q.is_volatile then return
+
+        val start = x.bf match
+            Some(bf) -> bf.bytes
+            None -> self.size_of(x.ty)
+        var done: u64 = 0
+
+        while done < x.tail
+            val left = x.tail - done
+            val n: u64 = if left >= 8 then 8 elif left >= 4 then 4 elif left >= 2 then 2 else 1
+            val p = self.offset(x.addr, start + done)
+
+            self.b.store(self.b.freeze(self.b.load(self.m.int(u32(n * 8)), p, 1, false)), p, 1, false)
+            done += n
+    end settle_tail
 
     // The alignment `x` is accessed at: its own where a packed record lowered it, else its type's.
     lv_align(self, x: LV) -> u32 = if x.align > 0 then u32(x.align) else self.align_of(x.ty)
@@ -587,6 +692,14 @@ impl Lowerer
             Member(base, name, arrow) -> self.member(base, name, arrow, e)
             Generic(_, _) -> self.lv(self.c.checker.selected(e))
             CompoundLit(_, init) ->
+                // One `static` or `thread_local` (C23 §6.5.3.6p4) is the same object every time, set
+                // once before the program runs.
+                val lasting = self.c.stored_sym(e) match
+                    Some(i) -> self.c.sym(i).is_static || self.c.sym(i).is_thread
+                    None -> false
+
+                if lasting then return LV(self.b.constant(self.m.address(ir.SymGlobal(self.literal_global(e, init)), 0)), ty)
+
                 // An unnamed object of the block, set afresh each time the literal is evaluated.
                 val addr = self.b.addr(self.b.f.slot(self.slot_name("lit"), self.size_of(ty), self.align_of(ty)))
 
@@ -647,7 +760,9 @@ impl Lowerer
                 val first = mb.bit / 8
                 val shift = mb.bit % 8
 
-                LV(self.offset(bv.v, first), ty, Some(BitField((shift + w + 7) / 8, shift, w)))
+                val bytes = (shift + w + 7) / 8
+
+                LV(self.offset(bv.v, first), ty, Some(BitField(bytes, shift, w)), 0, self.tables.union_tail(id, name, first + bytes))
             None ->
                 // A member of a packed record, or one `#pragma pack` capped, may sit below its type's
                 // alignment: it is accessed at what its record's alignment and its offset promise (D768).
@@ -657,8 +772,9 @@ impl Lowerer
                     a /= 2
 
                 val under = if a < u64(self.align_of(ty)) then a else 0
+                val tail = self.tables.union_tail(id, name, mb.offset + self.size_of(ty))
 
-                LV(self.offset(bv.v, mb.offset), ty, None, under)
+                LV(self.offset(bv.v, mb.offset), ty, None, under, tail)
     end member
 
     // `p` moved `n` bytes on inside its object.
@@ -1030,7 +1146,7 @@ impl Lowerer
 
         if is_fp(v.ty) then return self.complex_truth(v, want)
 
-        val zero = if is_ptr(v.ty) then self.b.null_ptr() else self.int_value(v.ty, 0)
+        val zero = if is_ptr_like(v.ty) then self.b.null_ptr() else self.int_value(v.ty, 0)
 
         self.b.cmp(if want then ir.CcNe else ir.CcEq, v.v, zero)
     end test
@@ -1048,9 +1164,13 @@ impl Lowerer
         var y = b.v
         var signed = false
 
-        if is_ptr(a.ty) || is_ptr(b.ty)
-            x = self.conv(a, if is_ptr(a.ty) then a.ty else b.ty, e.span)
-            y = self.conv(b, if is_ptr(b.ty) then b.ty else a.ty, e.span)
+        if is_ptr_like(a.ty) || is_ptr_like(b.ty)
+            // Each side is converted to the pointer type on either side, or to `nullptr_t` when
+            // neither is a pointer.
+            val common = if is_ptr(a.ty) then a.ty elif is_ptr(b.ty) then b.ty elif is_nullptr(a.ty) then a.ty else b.ty
+
+            x = self.conv(a, common, e.span)
+            y = self.conv(b, common, e.span)
         elif !is_ptr(a.ty) && !is_ptr(b.ty) && (!is_real(a.ty) || !is_real(b.ty))
             return self.complex_equal(a, b, (op == "==") == want, e.span)
         elif is_floating(a.ty) || is_floating(b.ty)
@@ -1185,13 +1305,20 @@ impl Lowerer
 
             if is_record(t)
                 self.b.copy(x.addr, v.v, self.b.int(self.m.ptr_bits, i64.wrap(self.size_of(t))), self.align_of(t), true)
+                self.settle_tail(x)
 
                 return V(x.addr, t)
 
             return self.store_v(x, self.conv_v(v, t, e.span), e.span)
 
-        val old = self.load_value(x, e.span)
+        // The operand first, then the object read: with respect to a function call the operand makes,
+        // the read, the operation and the store are one evaluation (§6.5.16.2p3), so the read must see
+        // what the call stored (D2103).
         val r = self.rv(value)
+
+        self.at(target.span.start)
+
+        val old = self.load_value(x, e.span)
 
         self.at(where)
 
@@ -1284,6 +1411,7 @@ impl Lowerer
             return self.load_complex(LV(dst, t), e.span)
 
         val pt = self.tables.arg_promoted(t)
+
         val list = self.lv(ap).addr
 
         self.at(e.span.start)
@@ -1339,7 +1467,7 @@ impl Lowerer
             self.trap_if(self.b.int(1, 1))
             return V(NO_VALUE, ret)
 
-        if name == "__builtin_constant_p" then return V(self.int_value(ret, self.c.typed_of(e).unwrap().value.unwrap_or(0)), ret)
+        if name == "__builtin_constant_p" then return V(self.int_value(ret, small(self.c.typed_of(e).unwrap().value).unwrap_or(0)), ret)
 
         val (param, _) = plain_types(name)
         val x = self.conv(self.rv(args[0]), param, args[0].span)
@@ -1362,6 +1490,21 @@ impl Lowerer
         callee.kind match
             Name(n) ->
                 if is_overflow_builtin(n) then return self.overflow(n, args, e)
+
+                ckd_op(n) match
+                    Some(op) ->
+                        // `ckd_add(r, a, b)` is `__builtin_add_overflow(a, b, r)`.
+                        var turned: Buf[Expr] = buf()
+
+                        turned.push(args[1])
+                        turned.push(args[2])
+                        turned.push(args[0])
+                        return self.overflow(s"__builtin_${op}_overflow", turned, e)
+                    None -> ()
+
+                stdc_family(n) match
+                    Some(f) -> return self.stdc_call(f, args, e)
+                    None -> ()
 
                 if is_float_builtin(n) then return self.classify(n, args, e)
 
@@ -1476,7 +1619,7 @@ impl Lowerer
                     ops.push(z.v)
                     ops.push(z.im)
             else
-                ops.push(self.conv(v, pt, args[i].span))
+                ops.push(self.to_wire(pt, self.conv(v, pt, args[i].span)))
 
                 val _ = regs.takes(self.tables, pt)
 
@@ -1497,7 +1640,7 @@ impl Lowerer
 
         if is_complex(ret) then return V(self.b.result(inst, 0), ret, self.b.result(inst, 1))
 
-        V(self.b.result(inst, 0), ret)
+        V(self.from_wire(ret, self.b.result(inst, 0), e.span), ret)
     end call
 
     // The argument `v`, written as `arg`, for a parameter of the transparent union `pt`, as the union's
@@ -1638,7 +1781,58 @@ impl Lowerer
 
             over = self.b.bit(ir.BwOr, flag, self.b.cmp(ir.CcNe, back, res))
 
-        self.b.store(out, pv.v, self.align_of(rt), rt.q.is_volatile)
+        self.b.store(self.to_container(rt, out, Span(0, 0)), pv.v, self.align_of(rt), rt.q.is_volatile)
         V(over, t_int_of(Bool))
     end overflow
+
+    // `__builtin_stdc_<f>(x)` (C23 §7.18): the family's operations at `x`'s own width `w`, the
+    // result widened to the call's type. `clz` and `ctz` give `w` for a zero operand, so only the
+    // families that must answer 0 there test for it. `bit_ceil` shifts 1 by the width of `x - 1`,
+    // and answers 0 where that width is `w`, the result not fitting.
+    stdc_call(*self, f: string, args: Buf[Expr], e: Expr) -> V
+        val x = self.rv(args[0])
+        val ret = unqual(self.type_of(e))
+
+        self.at(e.span.start)
+
+        val w = self.bits_of(x.ty)
+        val v = x.v
+        val zero = self.b.int(w, 0)
+        val one = self.b.int(w, 1)
+        val all = self.b.int(w, -1)
+        val width = self.b.int(w, i64(w))
+
+        // The count of `k` of `y`, plus one.
+        val after = (k: ir.Count, y: ir.ValueId) -> self.b.arith(ir.ArAdd, ir.OvWrap, self.b.count(k, y), one)
+        // `a - b`, wrapping.
+        val minus = (a: ir.ValueId, b: ir.ValueId) -> self.b.arith(ir.ArSub, ir.OvWrap, a, b)
+        val out = f match
+            "leading_zeros" -> self.b.count(ir.CtClz, v)
+            "leading_ones" -> self.b.count(ir.CtClz, self.b.bit_not(v))
+            "trailing_zeros" -> self.b.count(ir.CtCtz, v)
+            "trailing_ones" -> self.b.count(ir.CtCtz, self.b.bit_not(v))
+            "first_leading_zero" -> self.b.select(self.b.cmp(ir.CcEq, v, all), zero, after(ir.CtClz, self.b.bit_not(v)))
+            "first_leading_one" -> self.b.select(self.b.cmp(ir.CcEq, v, zero), zero, after(ir.CtClz, v))
+            "first_trailing_zero" -> self.b.select(self.b.cmp(ir.CcEq, v, all), zero, after(ir.CtCtz, self.b.bit_not(v)))
+            "first_trailing_one" -> self.b.select(self.b.cmp(ir.CcEq, v, zero), zero, after(ir.CtCtz, v))
+            "count_zeros" -> minus(width, self.b.count(ir.CtPopcnt, v))
+            "count_ones" -> self.b.count(ir.CtPopcnt, v)
+            "has_single_bit" -> self.b.cmp(ir.CcEq, self.b.count(ir.CtPopcnt, v), one)
+            "bit_width" -> minus(width, self.b.count(ir.CtClz, v))
+            "bit_floor" ->
+                val top = minus(minus(width, one), self.b.count(ir.CtClz, v))
+
+                self.b.select(self.b.cmp(ir.CcEq, v, zero), zero, self.b.shift(ir.ShShl, ir.AmMod, one, top))
+            _ ->
+                val n = minus(width, self.b.count(ir.CtClz, minus(v, one)))
+                // A shift by `w` would be a shift by 0, so it is picked out.
+                val fits = self.b.cmp(ir.CcNe, n, width)
+                val up = self.b.select(fits, self.b.shift(ir.ShShl, ir.AmMod, one, n), zero)
+
+                self.b.select(self.b.cmp(ir.CcUle, v, one), one, up)
+
+        if f == "has_single_bit" then return V(out, ret)
+
+        V(self.resize(out, false, self.bits_of(ret)), ret)
+    end stdc_call
 end Lowerer

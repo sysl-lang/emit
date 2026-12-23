@@ -12701,6 +12701,2423 @@ target's unfinished work.
 **Why:** LLVM's XFAIL with the two checks it lacks: a stale entry and an entry that names nothing
 are both caught.
 
+## D1570. The frame pass gives its own register operands their values
+*2026-12-17 · `backend/sh/sysl/emit/backend/frame.sysl`, `check.sysl`*
+
+**Question:** a final form may name the stack pointer as a register operand (the 48K's `[r15+o]`), and a
+save or restore of the frame may be a value form (Bitty8's `PUSH p` reads `p`, `POP p` writes it). The
+frame pass ran after allocation and refused both: it had no value to read for those registers.
+**Decision:** the frame pass reads a register's value on entry through the description's arg role — an
+instance placed in that register, made at the top of the entry block — and keeps one value per register
+as it writes: the prologue's moves of the stack pointer make new values, and every frame access after
+them reads the newest. Each epilogue starts from the prologue's values. The stack pointer may hold a
+value at a point where the allocator's checker sees two live (the entry's and the moved one); that one
+register is exempt from the one-value-per-register check, since only the frame pass writes it. A
+description with no arg role, or a save role naming no register, is refused, naming the form.
+**Alternatives:** *Leave the stack pointer an implicit operand* — the 48K's forms name it, and its
+semantics read it. *Reserve a value for it in the allocator* — the allocator does not know the frame.
+**Why:** SSA all the way to the final form, so the final checker and the semantics see what the machine does.
+
+## D1571. A register file made of others is allocated a block at a time, by units
+*2026-12-17 · `backend/sh/sysl/emit/backend/alloc_local.sysl`, `alloc.sysl`*
+
+**Question:** Bitty8's D is A and B, an 8-bit value lives in A or B, a pointer in X or Y, and an
+operand may want A alone. The decoupled allocator (D31) counts registers per part, which on such a file
+can say "fits" where no assignment exists.
+**Decision:** a target with any bank that has parts is allocated by the local allocator. A value another
+block reads lives across the boundary in its frame slot, stored once after its definition; a block
+parameter is a slot, written by its predecessors' edges (an edge leaving a branch with two targets gets a
+block of its own). Within a block each group of operations is solved exactly: its operands, results and
+every value held across it get registers by a branch-and-bound search over their allowed registers (the
+operand's class, a fixed register, the value's class), in which no two values live at one point share a
+unit, a value live across a call is in no register the call destroys, and a tied result shares its
+operand's register. The search prices moves, reloads, stores, a result placed where its next reader does
+not want it, and a held value moved by a copy; registers a callee must save are tried last. A regular
+file (A64) keeps the decoupled allocator unchanged.
+**Alternatives:** *Extend the coloring with a unit-aware pressure count* — still no guarantee an
+assignment exists on an irregular file. *An exact global solver (PBQP, ILP)* — the right next step, and
+the search here is its block-local core.
+**Why:** correct by construction on any file the description states; the cost is values crossing blocks
+in memory, which the exact solver of R12 removes.
+
+## D1572. State binds operations into one group where an allocator's move would break it
+*2026-12-17 · `backend/sh/sysl/emit/backend/alloc_local.sysl`*
+
+**Question:** a reload on Bitty8 sets N, Z and V. Where may the allocator put its moves?
+**Decision:** an operation reading a state unit that a reload, spill or copy role writes is grouped with
+the operation that wrote it, and nothing is placed between them. The read counts only where it is
+essential, read off the reader's semantics: `SBC` reads Z only to make its own Z (a sticky borrow chain),
+so it binds only where its Z is read later. A read of such a unit that no earlier operation of the block
+wrote is refused by name.
+**Alternatives:** *Save and restore the flags around every move* — Bitty8 has no cheap way. *Forbid
+flag-setting reloads* — the machine has no other.
+**Why:** the semantics already says what each form reads; the allocator asks it rather than a list.
+
+## D1573. A file with parts owes no copy between classes; completeness asks spills, reloads and a jump
+*2026-12-17 · `backend/sh/sysl/emit/backend/verify_roles.sysl` (spec change to D1224)*
+
+**Question:** D1224 required a copy role between every two classes of one bank and width. Bitty8 copies
+only A↔B and D↔pointer; there is no X↔Y, and no copy of a class to itself.
+**Decision:** on a target with a bank that has parts, the local allocator moves a value its copies cannot
+move through the value's own slot, so `verify_target` asks no class-pair copy there. A regular file still
+owes every pair. A copy is found by register (the copy role whose forms' classes hold both registers).
+**Alternatives:** *Add copy roles Bitty8 does not have* — through D, clobbering it. *Keep the rule and
+leave Bitty8 unallocated* — the rule was the decoupled allocator's, not the machine's.
+**Why:** the rule followed from the allocator; with another allocator it follows from that one.
+
+## D1574. The local allocator deletes same-class copies before it allocates
+*2026-12-17 · `backend/sh/sysl/emit/backend/alloc_local.sysl`*
+
+**Question:** the selector writes a copy as one fixed-register form (`LD A, B`), which would pin both
+values to A and B and force swaps around a join.
+**Decision:** every copy between two values of one class is deleted first, its source read where its
+result was; the allocator makes each move it needs, by register. (The decoupled allocator deletes the same
+copies after it allocates, where both sides ended in one register.)
+**Why:** the `HI A` / `LO B` of a join then lands where the join wants it; an 8-bit add returns in six
+instructions instead of eleven.
+
+## D1575. An argument, a join and a part write no bytes
+*2026-12-17 · `backend/sh/sysl/emit/backend/asm.sysl`*
+
+**Question:** the selector's arg role (`ARG Y`), join (`PAIR D, A, B`) and parts (`HI A, D`) are pseudo
+forms. The assembler refused every form with no encoding.
+**Decision:** the assembler writes nothing for an arg-role instance, a join whose operands are its
+result's register's parts highest first, and a part whose result is a part of its operand's register. A
+join or part whose registers are not so is refused, naming the registers: no instruction moves its value.
+**Alternatives:** *Delete them after allocation* — their results would have no definition. *Give them
+empty encodings* — the decoder and the table tests read encodings as instructions.
+**Why:** the same as A64's `MArg`, stated once for every described target.
+
+## D1576. A twin may name its symbol by number and carry placement operands
+*2026-12-17 · `backend/sh/sysl/emit/backend/asm_desc.sysl`, `asm_check.sysl`, `b8/…/describe.sysl` (spec change to D1493)*
+
+**Question:** the selector's call (`BCallV`) and symbol address (`BLdWSym`) name their symbol by the
+module's number for it; the text assembler's twins (`BCallS`, `BLdWImmS`) by name. The brief asked to
+unify `BLdWSym` with `BLdWImmS`.
+**Decision:** both are symbol twins of the same final form (`CALL nn`, `LD p, #nn`), written by the same
+relocation; the twin's symbol operand may be a number or a name. A twin need not have an addend (it adds
+0), and its other operands are the final form's but for placement — a register list, the values it
+places, an attribute — which no bits write. A twin whose semantics only models what it does (the call,
+whose results its callee makes) is proved by its final form's semantics alone. One form was not deleted:
+MIR names symbols by number and assembly text by name, and each twin is the one its source can write.
+**Alternatives:** *Give the selector string names* — MIR would carry text its checkers cannot verify.
+*Rewrite each call in a finish pass* — two definitions of the same instruction.
+**Why:** one relocation path, one final form, two spellings of the operand.
+
+## D1577. Bitty8's frame hook finishes the pseudo forms only the laid-out frame can
+*2026-12-17 · `b8/sh/sysl/emit/b8/finish.sysl`*
+
+**Question:** `RET D: %x` and `LD r, [ARGS+o]` need the frame's size.
+**Decision:** after the shared frame pass, Bitty8's `frame` hook makes a return of values `RET`, and a read
+of an incoming argument `[SP+n]`, `n` the frame's size plus the return address plus `o`; past 255 bytes
+it is refused by name.
+**Why:** the shared pass lays the frame out once; the target says what its own pseudo forms become.
+
+## D1578. `cmit --target bitty8`: an object per C file, a flat image linked against a sysroot
+*2026-12-17 · `driver/…/cli.sysl`, `b8/…/object.sysl`, `cmit/…/sysroot.sysl`, `backend/…/backend.sysl`*
+
+**Question:** how does a user build a Bitty8 program with cmit?
+**Decision:** `cmit --target bitty8 --sysroot <dir> file.c… -o prog.bin`. The target's name is its
+architecture alone, since it runs on the bare machine (`Os.Bare`). C is Bitty8's ABI (`bitty8()`); the
+headers are cmit's own, then the sysroot's `include`. `-c` writes a `.b8o`, `-S` the final MIR with
+registers. A link is EMIT's flat linker: the sysroot's `crt0.b8o`, the objects, then `libc.b8a`,
+`libb8host.b8a`, `libb8rt.b8a`, by Bitty8's default map, the image spanning memory from 0 with its map and
+symbol files beside it. The sysroot is found only by `--sysroot` (no SDK lookup); one without `include` is
+refused. The module phase weighs code by the target's own costs.
+**Why:** the same command line as the host target, the sysroot b8cc builds, and EMIT's own linker.
+
+## D1579. The runtime and C library are Bitty8's own, built out of tree
+*2026-12-17*
+
+**Question:** what runtime and C library does a Bitty8 program link?
+**Decision:** the sysroot `b8cc --make-sysroot` builds from the `bitty8` checkout (its `rt` is assembly,
+which cmit does not compile; its libc is yalibc configured for 16-bit `int`, unsigned `char`, 64-bit
+`double`, which `bitty8()` matches). EMIT's linker reads its `.b8o` and `.b8a` files as they are. A
+runner finds the sysroot at `$B8_SYSROOT`, else builds it once into the user's cache.
+**Alternatives:** *Compile yalibc with cmit* — preferred later; the runtime's assembly would need EMIT's
+text assembler first.
+**Why:** the program is held to the same libraries b8cc's programs use, so a difference is the compiler's.
+
+## D1580. `b8run/` waits for sysl to build two packages named `obj`
+*2026-12-17*
+
+**Question:** the runner member must reach `b8emu` (`~/dev/bitty8/emu`), and bitty8's workspace has its
+own member named `obj`, as EMIT's does. sysl refuses one build holding both: `'obj' names two
+directories, …/emit-retro-r11/obj and …/bitty8/obj — a package's modules are named by it, so one
+build holds one package called 'obj'`. Neither a declared `obj { workspace = true }` nor a mount of
+bitty8's under another name resolves it.
+**Decision:** the runner stays out of the workspace until sysl resolves the collision. It is not
+written around (vendoring the emulator, renaming EMIT's member, or driving `b8emu` as a process), because
+the collision is sysl's to fix (Rule 9). Bitty8's rungs 4 and 5 stand here; 6 and 7 wait on it.
+**Alternatives:** *Run the image through the `b8emu` binary* — conformance would parse an emulator's
+text, not call its library, and bitty8's own CLI would become EMIT's interface. *Rename EMIT's `obj`* —
+a workspace-wide rename to avoid another package's choice of name.
+**Why:** a language gap stops the work and is reported.
+
+## D1620. C23 is the default edition, flipped last; `-std` reaches the driver through `sysl.args`
+*2026-12-17 · `c23.md` § 1 · amends D52*
+
+**Question:** which edition does cmit compile by default once C23 exists? When does the default
+change? And how does a user choose an edition, given that the driver has no `-std` today?
+**Decision:** `CStd.C23` (`-std=c23`, `c2x`, `iso9899:2024`) becomes the default, and C99, C11 and C17
+stay. The default flips in the last C23 part, once every row of `c23.md § 2` is green. Until then the
+C23 parts test with an explicit edition. `-std=<value>` is parsed with `sysl.args`, and a bad value
+is refused with the list `STD_VALUES` gives. `gnu23` is refused like every GNU dialect.
+**Alternatives:** *Flip first* — every default-mode test in the suites would change meaning part-way
+through the work: a K&R definition would become an error, `()` would become `(void)`, and `bool`
+would become a keyword. *Keep C17 the default* — the flagship compiler would then default to an
+edition that has been superseded.
+**Why:** the current standard is the default a C compiler owes. Flipping after the work makes the
+flip one reviewed change.
+
+## D1621. `CStd` is ordered, and every edition rule asks `at_least`
+*2026-12-17 · `c23.md` § 1, § 3.1*
+
+**Question:** the edition is read at seven sites as `std == CStd.C99` or `std != CStd.C99`. What
+should those sites become with four editions?
+**Decision:** `CStd` is ordered `C99 < C11 < C17 < C23` and has `at_least(s)`. Every site asks
+`at_least(C11)` or `at_least(C23)`, and the first C23 part rewrites them all.
+**Alternatives:** *Add `== C23` tests beside the old ones* — `!= C99` would then silently include
+C23 where a rule is C11-only by accident. *One feature flag per rule* — a flag table nobody can
+check against the standard's editions.
+**Why:** a rule of C belongs to an edition and to every later one. The order says that directly.
+
+## D1622. C23's new keywords are keywords only under C23; `_BitInt` is reserved in every edition
+*2026-12-17 · `c23.md` § 1, § 3.1 · contrasts with D52*
+
+**Question:** C11's keywords are keywords in every edition. Should C23's be too?
+**Decision:** no. `bool`, `true`, `false`, `alignas`, `alignof`, `static_assert`, `thread_local`,
+`nullptr`, `constexpr`, `typeof` and `typeof_unqual` are keywords only under C23. `_BitInt` is a
+keyword in every edition, because it is a reserved name, and before C23 its use is refused with a
+message naming C23. Under C23 the old `_Bool`-style spellings stay keywords that mean the same thing,
+and `true` and `false` are 1 and 0 in `#if`. cmit's `stdbool.h`, `stdalign.h` and `threads.h` define
+their macros only before C23.
+**Alternatives:** *Keywords everywhere, as clang reads `_Static_assert`* — `int typeof;` and
+`bool` defined by a program's own typedef are valid C17, and cmit would refuse them.
+**Why:** C11's keywords were reserved names in C99, so making them keywords everywhere broke nothing.
+C23's are ordinary identifiers to a C17 program, so making them keywords there would refuse valid
+programs.
+
+## D1623. Identifier-list definitions and `()` change only under C23
+*2026-12-17 · `c23.md` § 3.1*
+
+**Question:** C23 removes function definitions with identifier lists and makes `()` mean `(void)`.
+Does cmit apply that in every edition?
+**Decision:** only under C23. There, an identifier list is refused with "a function definition with
+an identifier list is not supported in C23", and a call passing arguments to a `()` function gets
+clang's "too many arguments to function call, expected 0, have N". C17 and earlier keep today's
+warnings.
+**Alternatives:** *Refuse K&R everywhere* — it is valid C17, and `tests_c99kr` pins its meaning.
+**Why:** an edition is a promise about meaning, and the C17 promise includes K&R.
+
+## D1624. Trigraphs are not replaced under C23
+*2026-12-17 · `c23.md` § 2.1 row 8*
+
+**Question:** N3220 has no trigraphs. Does cmit keep replacing them under C23?
+**Decision:** no. Under C23, `??=` is three characters. Earlier editions replace trigraphs as today,
+with their warnings.
+**Alternatives:** *Keep replacing them with a warning* — a C23 program's `"??!"` would then change.
+**Why:** a C23 string `"what??!"` means what it says.
+
+## D1625. `_BitInt(N)` is an `IntKind` of its own, and is `iN` in the IR
+*2026-12-17 · `c23.md` § 3.2*
+
+**Question:** how does cmit represent bit-precise integers?
+**Decision:** `IntKind.BitInt(width, signed)`. The type is not promoted, and its rank orders by width,
+below a standard type of the same width (§6.3.1.1). `_Generic` keeps it distinct from `int` at 32
+bits. In the IR it is `iN` exactly, with the same operation modes cmit uses for `int`. N ≤ 64 needs
+nothing new from legalisation, and 65–128 uses the existing limbs and division routines (D95–D99).
+**Alternatives:** *Round up to the next standard type in the front end* — it loses the type's
+arithmetic at N (wrap at 37 bits) and makes EMIT's any-width integers pointless. *A struct of
+limbs* — it hides arithmetic from the optimiser.
+**Why:** `_BitInt` is the C feature that EMIT's `iN` was designed to carry. LLVM has `iN` too, but its
+legaliser crashes or refuses past 128 bits on most targets. EMIT's carries any width.
+
+## D1626. `_BitInt`'s Darwin layout and argument passing are clang's, as measured
+*2026-12-17 · `c23.md` § 0, § 3.2*
+
+**Question:** what are the size, alignment and passing of `_BitInt(N)` on Darwin arm64?
+**Decision:** clang's, as measured on this machine:
+- size and alignment are the smallest of 1, 2, 4, 8 and 16 bytes that holds N;
+- N ≤ 64 passes in one GPR;
+- 65–128 passes in the next two GPRs, with no even-register rule, or wholly on the stack;
+- results come back in `x0`, or in `x0`/`x1`.
+**Alternatives:** *AAPCS64's published `_BitInt` rules for other systems* — they would not
+interoperate with the platform's compiler.
+**Why:** a type a header can name must pass between cmit and clang objects. Matching the platform's
+compiler is the ABI.
+
+## D1627. `BITINT_MAXWIDTH` is a target field: 128 on Darwin arm64, `ULLONG_WIDTH` on Bitty8
+*2026-12-17 · `c23.md` § 3.2*
+
+**Question:** how wide may a `_BitInt` be?
+**Decision:** each target sets the limit. It is 128 on Darwin arm64, which is Apple clang's
+`__BITINT_MAXWIDTH__`, and `ULLONG_WIDTH` on Bitty8, the standard's minimum. The front end, the IR
+(up to 8388607 bits) and the interpreter carry no limit of their own. A target whose ABI defines
+wider integers raises its field and adds its convention's row.
+**Alternatives:** *8388607 everywhere* — a `_BitInt(256)` would have no Darwin ABI, so it could not
+cross into clang code, and a header naming it would be a trap. *A fixed 128 in the front end* — it
+would bake one platform's limit into every target.
+**Why:** the limit is an ABI fact, so it belongs to the target. The machinery stays unbounded, so
+raising it is one number.
+
+## D1628. Excess bits are written extended and never trusted on read
+*2026-12-17 · `c23.md` § 3.2 · refines D98 for `_BitInt`*
+
+**Question:** AAPCS64 leaves the bits above N unspecified. What does cmit write, and what does it
+assume?
+**Decision:** it assumes nothing. A parameter, a result and a loaded value are extended from N
+before any use that reads past N, and EMIT's `iN` legalisation already does this (D96). It writes
+the bits defined: stores and arguments are sign- or zero-extended to the container. `_BitInt`
+parameters carry no `sext`/`zext` mark in the IR signature.
+**Alternatives:** *Trust the bits* — clang callers leave them arbitrary, as `pass37` shows.
+*Write garbage as clang does* — it saves nothing, and it makes a mixed-compiler bug harder to see in
+a debugger.
+**Why:** be liberal on read, because the ABI demands it, and conservative on write, because it
+costs nothing in EMIT.
+
+## D1629. One integer folder, over `sysl.math.bigint`, wrapped to the type's width
+*2026-12-17 · `c23.md` § 3.2*
+
+**Question:** integer constants are `i64` and `u64` in the checker. How are `_BitInt(128)` constants
+folded?
+**Decision:** a constant's value becomes a width-tagged `sysl.math.bigint` value, wrapped to the
+type's width after each operation. `fold` is rewritten once over it for every integer type. Array
+sizes, case labels, enumerators and bit-field widths still require a value that fits `u64`.
+**Alternatives:** *An i64 folder plus a wide one* — two folders would disagree at the boundary.
+*A private fixed-width big integer* — the standard library already has one (the user's rule of
+2026-12-11).
+**Why:** one folder means one place to be right, and the library's small-value path keeps the common
+case cheap.
+
+## D1630. `0b`, digit separators and `wb`/`uwb` are C23 only
+*2026-12-17 · `c23.md` § 3.2, § 2.4*
+
+**Question:** are binary constants and digit separators accepted under C17, as clang accepts `0b`
+with a warning?
+**Decision:** no. Under C17, `0b101` keeps today's refusal, and `1'000` keeps lexing as C17 lexes it.
+Under C23:
+- `wb` gives `_BitInt(N)` with the least N ≥ 2 that holds the value;
+- `uwb` gives `unsigned _BitInt(N)` with the least N ≥ 1;
+- a literal wider than `BITINT_MAXWIDTH` is refused.
+**Alternatives:** *GNU's `0b` in every edition* — cmit refuses GNU dialects in a unit's own file
+(D52), and a separator would change the lexing of valid C17 (`'` starts a character constant).
+**Why:** the editions mean what they say, the same rule as D1622.
+
+## D1631. `nullptr_t` is a scalar type of its own with a pointer's ABI
+*2026-12-17 · `c23.md` § 3.5*
+
+**Question:** how are `nullptr` and `nullptr_t` represented and passed?
+**Decision:** they are a new `TypeKind`, `TNullptr`, that is neither a pointer nor an arithmetic
+type. Its one value is null, and it is a null pointer constant. It converts implicitly to every
+pointer type and to `bool`, and only a null pointer constant or itself converts to it. It is 8 bytes,
+aligned 8, and passed and returned as a pointer: `ptr` null in the IR, a GPR on Darwin (measured).
+**Alternatives:** *A typedef of `void *`* — `_Generic` could not tell them apart, and §6.3.2.4's
+conversion rules would be lost.
+**Why:** this is the standard's type, with the platform's representation.
+
+## D1632. `constexpr` reuses the folder and keeps the value on the symbol
+*2026-12-17 · `c23.md` § 3.3*
+
+**Question:** how are `constexpr` objects evaluated, and when does one become storage?
+**Decision:** the existing folders (integer, float and complex) fold the initializer, and aggregates
+member by member. Each value must be exactly representable in its target type: `0.1` into `float` is
+refused. The symbol keeps the folded tree, and a name, member or constant-index element of it is a
+constant expression. Only an address-taken `constexpr` object is materialised, as an internal
+constant global or a local of its storage duration.
+**Alternatives:** *An interpreter over the AST* — it would be a second evaluator beside the folder,
+and the two would disagree.
+**Why:** C23's `constexpr` is deliberately only as strong as constant folding. Reusing the folder
+gives exactly that.
+
+## D1633. `typeof` reuses `__typeof__`'s node with an `unqual` flag
+*2026-12-17 · `c23.md` § 3.4 · extends D769*
+
+**Question:** how do `typeof` and `typeof_unqual` enter cmit?
+**Decision:** they reuse D769's `TypeofType` and `TypeofExpr`, with `unqual: bool`. `typeof_unqual`
+drops every qualifier, `_Atomic` included. The operand is evaluated if and only if its type is
+variably modified. A bit-field is refused. The keywords are C23 only, and `__typeof__` stays in
+every edition.
+**Alternatives:** *A new node* — it would duplicate the parsing and the checks.
+**Why:** it is one feature with one more flag.
+
+## D1634. `auto` infers only for one plain declarator with an expression initializer
+*2026-12-17 · `c23.md` § 3.4*
+
+**Question:** what does `auto` mean under C23?
+**Decision:** with no type specifier, one declarator that is a plain identifier and an expression
+initializer, the type is the initializer's after lvalue conversion and decay, unqualified. The
+declaration's own qualifiers apply on top. Every other shape is refused with clang's wording: a
+braced initializer, two declarators, a derived declarator, or an initializer naming the object.
+With a type specifier, `auto` is the storage class in every edition.
+**Alternatives:** *GNU `__auto_type`'s looser rules* — they are not the standard's.
+**Why:** this is §6.7.10 as written, and nothing more.
+
+## D1635. `[[ ]]` is recognised by the parser, not the lexer; C23 only, headers excepted
+*2026-12-17 · `c23.md` § 3.6*
+
+**Question:** how is attribute syntax read, and in which editions?
+**Decision:** the parser recognises two `[` tokens in a row wherever §6.7.13.2 allows an
+attribute-specifier. There is no `[[` token, so `a[[0]]` still parses. Under C17 the syntax is
+refused with "attribute syntax '[[ ]]' is a C23 feature", except in a system header, where it is read
+in every edition, as D787 and D810 read C23 in headers.
+**Alternatives:** *A lexer token* — it breaks nested subscripts.
+**Why:** the grammar positions decide, so the parser decides.
+
+## D1636. The standard attributes' effects; `unsequenced` and `reproducible` are not passed to EMIT
+*2026-12-17 · `c23.md` § 3.6 · revises D767 for `deprecated` and `warn_unused_result`*
+
+**Question:** what does cmit do with each standard attribute?
+**Decision:**
+- `deprecated` warns at each use, and `nodiscard` warns of a discarded result. Both are honoured in
+  both spellings, so the GNU forms move from Ignored to Honoured.
+- `maybe_unused` is accepted and changes nothing, since cmit makes no unused warnings.
+- `fallthrough` must directly precede a `case` or `default` label, or it is an error.
+- `noreturn` is `_Noreturn`.
+- `unsequenced` and `reproducible` belong to the function type and take part in compatibility. They
+  are **not** turned into effect facts for EMIT's optimiser.
+- Unknown names warn, and `gnu::`/`clang::` go through `attr_use`.
+**Alternatives:** *Lower `unsequenced` to an IR "no side effects" fact, as LLVM lowers
+`__attribute__((const))` to `readnone`* — a wrong promise becomes a silent miscompile that the
+checker cannot see.
+**Why:** EMIT infers effects from code it can check. A promise it cannot verify is not a foundation
+for transformation.
+
+## D1637. `__has_c_attribute` answers N3220's Table M.1, not clang's values
+*2026-12-17 · `c23.md` § 3.6 · revises `dialect.sysl`'s answer of 0*
+
+**Question:** what does `__has_c_attribute` answer?
+**Decision:** 202311L for `deprecated`, `fallthrough`, `maybe_unused`, `nodiscard`, `noreturn`,
+`_Noreturn`, `unsequenced` and `reproducible`. A `gnu::` name answers 1 where `attr_use` honours or
+ignores it, and 0 otherwise.
+**Alternatives:** *Clang's values (`nodiscard` 202003, `fallthrough` 201910, `maybe_unused`
+202106, 0 for the last two)* — a header testing `>= 202311L` would think cmit lacked what it has.
+**Why:** the standard's table is the contract a header is written to, and D764's rule is to answer
+with what cmit does.
+
+## D1638. `#embed` is one token carrying bytes, and a byte array's embed is a data blob
+*2026-12-17 · `c23.md` § 3.7*
+
+**Question:** how are `#embed`'s bytes carried from the preprocessor to the object file?
+**Decision:** the preprocessor emits one `Embed` token holding the bytes, with the `prefix` and
+`suffix` tokens around it. The parser reads it as a comma-separated list of `int` constants wherever
+such a list is read. An array of character type whose initializer is only the embed is written
+straight into the global's data. `-E` prints decimal integers, as clang does. The resource is found
+as `#include` finds a header, and `limit`, `prefix`, `suffix` and `if_empty` are honoured. An unknown
+parameter makes `#embed` an error and `__has_embed` answer 0. Both are C23 only.
+**Alternatives:** *One token per byte* — a megabyte resource would become two million tokens and a
+million AST nodes. *A data blob always* — `#embed` may appear in argument lists, where it must be
+values.
+**Why:** this is the feature's purpose, done at the cost it should have.
+
+## D1639. `__VA_OPT__` in every edition; `#elifdef`/`#elifndef` C23 only
+*2026-12-17 · `c23.md` § 3.8*
+
+**Question:** which of the new preprocessor features depend on the edition?
+**Decision:** `__VA_OPT__` is read in every edition, since it is a reserved identifier no C17
+program can rely on. It gets clang's three refusals, and GNU's `, ## __VA_ARGS__` stays (D786).
+`#elifdef` and `#elifndef` are C23 only.
+**Alternatives:** *Every addition in every edition* — a skipped C17 group would stop skipping at
+`#elifdef X`, and valid C17 would change meaning.
+**Why:** what cannot change a valid program goes everywhere, and what can stays with its edition.
+
+## D1640. `u8` characters and strings are `unsigned char` under C23; `mbrtoc8`/`c8rtomb` inline
+*2026-12-17 · `c23.md` § 3.11 · extends D779*
+
+**Question:** what types do `u8'c'` and `u8"s"` have, and where do `char8_t`'s functions come from?
+**Decision:** under C23 both have type `unsigned char` (measured against clang), and C17 keeps
+`char` strings and has no `u8'c'`. `char8_t` is `unsigned char` in `<uchar.h>`, and
+`__CHAR8_TYPE__` is predefined. `mbrtoc8` and `c8rtomb` are `static inline` over `mbrtowc` and
+`wcrtomb`, keeping pending units in the `mbstate_t`'s tail as `mbrtoc16` already does.
+**Alternatives:** *Functions in a cmit runtime library* — the driver links no such library, and D779
+already chose inline.
+**Why:** this is the standard's type, delivered the way the existing `<uchar.h>` delivers.
+
+## D1641. `unreachable()` traps
+*2026-12-17 · `c23.md` § 3.12*
+
+**Question:** what does `unreachable()` lower to?
+**Decision:** `<stddef.h>` defines it as `__builtin_unreachable()`, which traps today. The interpreter
+reports it at its location.
+**Alternatives:** *An IR `unreachable` the optimiser may delete code after* — that is LLVM's
+choice, which turns a wrong `unreachable()` into arbitrary behaviour. It stays open for a later
+EMIT decision that names the optimisation needing it.
+**Why:** a trap is a valid refinement of undefined behaviour, and it is the one a person can debug.
+
+## D1642. Fixed and wide enums leave the header-only rule under C23
+*2026-12-17 · `c23.md` § 3.9 · extends D787, D810*
+
+**Question:** D810 and D787 read a fixed underlying type and wide enumerators only in headers. What
+happens under C23?
+**Decision:** both are read in a unit's own file under C23. An enum without a fixed type takes
+§6.7.3.3's rules for values beyond `int`. Under C17 the header-only rule stays.
+**Alternatives:** *Header-only forever* — it would refuse C23.
+**Why:** they are C23 language now, and the header rule was there only for C17.
+
+## D1643. `{}` initializes every object type, VLAs by a run-time fill
+*2026-12-17 · `c23.md` § 3.9*
+
+**Question:** what may `= {}` initialize?
+**Decision:** under C23, every complete object type and every VLA. The value is zero, null or +0.0,
+recursively, with zero padding. A VLA is lowered as a fill of its run-time size. Under C17 only the
+empty struct keeps it (D812).
+**Alternatives:** none worth weighing; this is §6.7.11.
+**Why:** it is the standard.
+
+## D1644. Labels before declarations and at the end of a block, C23 only
+*2026-12-17 · `c23.md` § 3.9*
+
+**Question:** may a label precede a declaration or end a compound statement?
+**Decision:** yes under C23 (§6.8.2). It is lowered as a label before a null statement, and jumping
+past a VLA's declaration stays refused. C17 keeps its errors.
+**Alternatives:** none.
+**Why:** it is the standard, and it costs only a grammar change.
+
+## D1645. Unnamed parameters in definitions, C23 only
+*2026-12-17 · `c23.md` § 3.9*
+
+**Question:** may a definition's parameter have no name?
+**Decision:** yes under C23. The parameter occupies its slot and is never read. C17 keeps "parameter
+N of the function 'f' has no name".
+**Alternatives:** none.
+**Why:** it is the standard.
+
+## D1646. Compound literals take `static`, `register`, `thread_local` and `constexpr`
+*2026-12-17 · `c23.md` § 3.10*
+
+**Question:** what do storage classes in a compound literal mean in cmit?
+**Decision:**
+- `static` makes an internal global with a constant initializer.
+- `thread_local` needs `static`, and makes a `thread_local` global (D66).
+- `register` forbids taking the address.
+- `constexpr` folds the literal as § 3.3 does.
+
+`auto` and `typedef` are refused.
+**Alternatives:** none.
+**Why:** it is §6.5.3.6.
+
+## D1647. `f(...)` and one-argument `va_start`
+*2026-12-17 · `c23.md` § 3.9*
+
+**Question:** how does a variadic function with no named parameter work on Darwin?
+**Decision:** `...` may be the only parameter under C23. `va_start(ap, ...)` becomes
+`__builtin_va_start(ap, 0)`, and any second argument is ignored. On Darwin every variadic argument is
+on the stack, so `va_start` always points at the first stack argument.
+**Alternatives:** none.
+**Why:** it is §6.7.7.4 and §7.16.1.4, and Darwin's convention makes it free.
+
+## D1648. A compatible redefinition of a tag in one scope names the same type
+*2026-12-17 · `c23.md` § 3.9*
+
+**Question:** may a struct, union or enum be defined twice?
+**Decision:** under C23, yes, in the same scope, when §6.2.7's member-by-member rule finds the two
+compatible. The second definition names the first type. An incompatible one keeps "redefinition of
+'struct s'". Under C17 every redefinition stays an error.
+**Alternatives:** none.
+**Why:** it is the standard's improved tag compatibility, and clang -std=c23 agrees.
+
+## D1649. C23 identifiers are UAX #31 and NFC, and `$` stays out of them
+*2026-12-17 · `c23.md` § 2.1 rows 10–11, § 7*
+
+**Question:** which characters may C23 identifiers hold?
+**Decision:** XID_Start then XID_Continue, in Normalization Form C (§6.4.2.1). The NFC check uses
+`sysl.unicode.normalize(Form.Nfc, …)`. `$` is implementation-defined there, and cmit keeps refusing
+it. Earlier editions keep their Annex D tables. The XID property is a **sysl library gap**, so this
+part waits on sysl.
+**Alternatives:** *A table generated into cmit* — that would be the private copy the standard-library
+rule forbids. *Accept `$`* — clang does, but no platform header needs it.
+**Why:** this is the standard's rule, built from the library once the library has it.
+
+## D1650. No `__STDC_IEC_60559_*` macro is defined; `FENV_ROUND` is refused
+*2026-12-17 · `c23.md` § 3.15 · extends D63*
+
+**Question:** does cmit claim C23's IEC 60559 conformance macros?
+**Decision:** no. `__STDC_IEC_60559_BFP__`, `_COMPLEX__`, `_DFP__` and `_TYPES__` stay undefined, as
+`__STDC_IEC_559__` is (D63). `#pragma STDC FENV_ROUND` is refused with "'#pragma STDC FENV_ROUND' is
+not supported", until EMIT's float operations can carry a static rounding mode.
+**Alternatives:** *Define `_BFP__`* — it claims all of Annex F, which D63 declined.
+**Why:** a macro is a promise, and cmit makes none it does not keep.
+
+## D1651. Decimal floating point is refused
+*2026-12-17 · `c23.md` § 3.15*
+
+**Question:** does cmit implement `_Decimal32`, `_Decimal64` and `_Decimal128`?
+**Decision:** no. Each type, the `df`/`dd`/`dl` suffixes and `FENV_DEC_ROUND` draw "decimal floating
+types are not supported: cmit does not define __STDC_IEC_60559_DFP__", and the macro stays undefined.
+The feature is conditional, so this is conforming.
+**Alternatives:** *Implement BID in software* — it needs a new IR type, legalisation, interpreter and
+folding support, and a TS 18661-2 math library, with no platform ABI (Apple defines none), no
+libSystem support and no clang to interoperate with.
+**Why:** there is no use on the platform, and the cost is the size of a backend. It is reopened when a
+target or a user needs it.
+
+## D1652. The Annex H interchange types are refused; `_Float16` stays as D775 has it
+*2026-12-17 · `c23.md` § 3.15*
+
+**Question:** does cmit provide `_FloatN` and `_FloatNx`?
+**Decision:** no. Each draws "'_FloatN' is an ISO/IEC 60559 interchange type, which cmit does not
+provide (Annex H)", and `__STDC_IEC_60559_TYPES__` stays undefined. `_Float16` stays declared and
+incomplete (D775).
+**Alternatives:** *`_Float32` as a distinct `float`* — Annex H asks for the whole library family with
+it.
+**Why:** it is optional, and partial support would be a false claim.
+
+## D1653. Who supplies each header, and version macros only where the header is whole
+*2026-12-17 · `c23.md` § 3.16 · extends D776*
+
+**Question:** what does cmit supply on Darwin for C23's library, and when does it define
+`__STDC_VERSION_X_H__`?
+**Decision:**
+- cmit's own headers: `stdbit.h` and `stdckdint.h`.
+- cmit's existing headers gain their C23 content.
+- New `#include_next` wrappers for `string.h`, `stdlib.h`, `time.h` and `wchar.h` add, as `static
+  inline` or builtins, what libSystem lacks: `memset_explicit`, `memalignment`, `free_sized`,
+  `free_aligned_sized`, `strfrom*`, `timespec_getres` and the generics.
+- A header defines its version macro only when all of its C23 content is present, so `stdio.h` and
+  `inttypes.h` get none.
+**Alternatives:** *Define every version macro* — it lies to feature tests. *A cmit runtime archive* —
+it is a new link step for a dozen small functions.
+**Why:** a feature test must be answered truthfully (D764), and inline wrappers are D779's proven
+pattern.
+
+## D1654. `<stdbit.h>` is cmit's, one type-generic builtin per family over `clz`/`ctz`/`popcnt`
+*2026-12-17 · `c23.md` § 3.14*
+
+**Question:** how are the 14 `stdc_*` families built?
+**Decision:** one checker builtin per family, `__builtin_stdc_<family>`, is generic over the unsigned
+types §7.18 allows. It lowers at the operand's width to EMIT's `clz`, `ctz` and `popcnt`, which are
+total at zero, so no zero test is needed where the table has none. The typed functions are `static
+inline` over it, and the generic names are macros. Constants fold. `bit_ceil` gives 0 where the
+result does not fit, which is cmit's choice where §7.18.16 gives none. The endian macros are 1234,
+4321 and the little one.
+**Alternatives:** *Header code with shifts and masks* — the optimiser would have to recognise idioms
+that the IR has as operations.
+**Why:** the IR already has the operations, so the header names them.
+
+## D1655. `<stdckdint.h>` is cmit's, over new `__builtin_ckd_*` with the standard's constraints
+*2026-12-17 · `c23.md` § 3.13*
+
+**Question:** may `ckd_add` and its kin be `__builtin_add_overflow`?
+**Decision:** no. They are new builtins sharing its lowering (`overflow`, the least common width and
+`add.flag`, `sub.flag` and `mul.flag`). They refuse what §7.20.1p3 forbids: plain `char`, `bool`, a
+bit-precise or enumerated operand or result, and a non-modifiable result. `__builtin_add_overflow`
+keeps clang's looser rules.
+**Alternatives:** *Clang's header, which maps straight to the GNU builtins* — it accepts `_BitInt`
+and `enum` operands, which the standard forbids.
+**Why:** the standard's constraints, at no cost in code.
+
+## D1656. The qualifier-preserving library functions are `_Generic` macros over the SDK's
+*2026-12-17 · `c23.md` § 3.16*
+
+**Question:** how does cmit give `strchr` and its kin C23's `const`-preserving results?
+**Decision:** under C23, cmit's wrappers define each one as a `_Generic` on the first argument over
+the SDK's function, giving a `const`-qualified result for a `const` argument. The parenthesised name
+still reaches the function.
+**Alternatives:** *Leave the SDK's prototypes* — `strchr` on a `const char *` would still return
+`char *`, which is not C23.
+**Why:** it is the standard's behaviour, built from the existing functions.
+
+## D1657. libSystem's gaps are recorded, not patched
+*2026-12-17 · `c23.md` § 3.16*
+
+**Question:** libSystem's `printf` lacks `%b` and `%wN`, its `strtol` lacks `0b`, and its `<math.h>`
+lacks some C23 functions. Does cmit fill these in?
+**Decision:** no. They are listed in `cmit.md` as known non-conformance of the hosted implementation
+on Darwin. The language and the freestanding headers are claimed in full.
+**Alternatives:** *Wrap `printf` and `strtol`* — it would be a second formatting engine inside the
+compiler, and would still differ from what libSystem prints.
+**Why:** the C library belongs to the platform (D776). Recording the gap is honest, and patching it
+would be a fork.
+
+## D1658. Darwin passes a 65–128-bit integer in the next two GPRs; `aarch64.md`'s D124 is corrected
+*2026-12-17 · `aarch64.md` § The calling convention, `c23.md` § 3.2 · corrects D124*
+
+**Question:** D124 says a `cc c` integer wider than 64 bits takes "an even register pair on Darwin".
+Is that right?
+**Decision:** no. Measured on this machine, `__int128` and `_BitInt(100)` after an `int` arrive in
+`x1`/`x2`, and one that no longer fits in registers goes wholly to the stack. The A64 part that
+places these integers follows the measurement and corrects `aarch64.md`'s sentence. It measures the
+stack slot's alignment before it builds.
+**Alternatives:** *AAPCS64's even-pair rule* — it is what other systems do, but Darwin does not,
+and clang's objects would disagree.
+**Why:** the spec was wrong (the user's rule of 2026-12-07), and the platform's compiler is the
+oracle.
+
+## D1659. How conformance is shown; the corpus gains a `c23` need
+*2026-12-17 · `c23.md` § 4 · amends D1552*
+
+**Question:** what shows that cmit is a conforming C23 compiler, and under which licences?
+**Decision:**
+- cmit's own per-clause tests are the primary evidence: every inventory row, with exact
+  diagnostics.
+- The `conform/` corpus gains C23 programs, with a sixth `// needs:` feature, `c23`, which the runner
+  passes as `-std=c23`. Expectations are recorded from clang -std=c23 under UBSan and at -O2.
+- clang's `test/C/C23/` (Apache-2.0 WITH LLVM-exception) is read and rewritten, not vendored.
+- c-testsuite (mixed licences) and csmith (BSD-2-Clause) run out of tree after the default flips.
+- The LLVM test-suite and yarpgen are not adopted.
+- GCC's torture tests (GPL) are not adopted, and are an open question for the user.
+**Alternatives:** *Vendor clang's tests* — it would mix licences in an ISC tree and assert clang's
+wording, not cmit's. *A commercial suite* — none is available.
+**Why:** evidence is written per clause, in EMIT's tree, under EMIT's licence, with oracles
+independent of cmit.
+
+## D1660. C23's keyword spellings are read as their C11 spellings
+*2026-12-17 · `c23.md` § 3.1 · refines D1622*
+
+**Question:** C23 makes `bool`, `alignas`, `alignof`, `static_assert` and `thread_local` keywords
+and keeps `_Bool`, `_Alignas`, `_Alignof`, `_Static_assert` and `_Thread_local` as alternate
+spellings of them (§6.4.1p2). Where does the parser learn that the two are one keyword?
+**Decision:** at the token, as GNU's alternate spellings already are (D769). Under C23 `convert`
+makes each new spelling a keyword token whose text is the C11 spelling (`c23_keyword`), so the parser
+and the checker have one keyword to know. `true` and `false` keep their own text. A diagnostic names
+the C11 spelling (`'_Thread_local' is only allowed on variable declarations` for a `thread_local`
+parameter).
+**Alternatives:** *Teach every parser site both spellings* — some forty sites, each a chance to miss
+one. *Make the C23 spelling canonical* — every diagnostic of every edition would change for a
+C17 program that wrote `_Bool`.
+**Why:** the standard says the spellings are one keyword, and one place in the front end says so too.
+The cost, a C11 spelling in a message about a C23 spelling, is a wording matter that a spelling
+carried on the token can settle later without touching the parser.
+
+## D1661. `()` under C23 is refused with cmit's prototype wording, not clang's
+*2026-12-17 · `c23.md` § 3.1 · amends D1623's wording*
+
+**Question:** D1623 gave a call with arguments to a `()` function under C23 clang's text, "too many
+arguments to function call, expected 0, have N". cmit already has a text for a call that does not
+match a prototype.
+**Decision:** under C23 `()` makes exactly the type `(void)` makes, so the call gets exactly what a
+`(void)` function's call gets: "the function 'f' takes 0 arguments, not N". The test holds the two
+equal.
+**Alternatives:** *clang's text for `()` alone* — a second message for the same type, which would
+need the parser to remember how an empty list was spelled.
+**Why:** one type, one diagnostic.
+
+## D1662. C23's keyword list grows with the part that gives each keyword its meaning
+*2026-12-17 · `c23.md` § 3.1 · refines D1622*
+
+**Question:** D1622 lists `nullptr`, `constexpr`, `typeof` and `typeof_unqual` among C23's keywords.
+Part 1 gives them no meaning. Are they keywords under C23 from part 1 on?
+**Decision:** no. `c23_keywords` holds the seven part 1 implements (`bool`, `true`, `false`,
+`alignas`, `alignof`, `static_assert`, `thread_local`), and each later part adds its keyword with its
+meaning. Until then each is an identifier in every edition.
+**Alternatives:** *All of them now* — `int typeof;` would be refused under C23 with "expected a name
+to declare", a message that says nothing about why.
+**Why:** a keyword without a meaning only makes worse errors. By the time the default flips (D1620)
+the list is whole.
+
+## D1663. `_BitInt` is refused in every edition until it is built, and read as `int` after
+*2026-12-17 · `c23.md` § 3.1 · refines D1622*
+
+**Question:** `_BitInt` is a keyword in every edition (D1622), refused before C23 with a message
+naming C23. Under C23, before the part that builds it, what does it do?
+**Decision:** under C23 it is refused with "'_BitInt' is not supported"; before C23 with "'_BitInt'
+is a C23 type; compile with -std=c23". Either way the parser takes `_BitInt` and its parenthesised
+width and reads the specifier as `int`, so the rest of the declaration parses.
+**Alternatives:** *Let it fall through as an unknown keyword* — "expected a type, found '_BitInt'"
+under C23, which blames the program for valid C.
+**Why:** a refusal names what is missing. The `_BitInt` part replaces the C23 branch.
+
+## D1664. `true` and `false` are an expression of their own, `BoolLit`
+*2026-12-17 · `c23.md` § 3.1*
+
+**Question:** how does the tree hold C23's `true` and `false`?
+**Decision:** a new `ExprKind.BoolLit(value)`, which the checker types as a `bool` constant 1 or 0
+(§6.4.4.6p3) and the printer prints as written. In `#if` the two are 1 and 0 under C23 and
+identifiers, so 0, before it (§6.10.2p13).
+**Alternatives:** *A cast `(_Bool)1` built by the parser* — the printer would print a cast the
+program never wrote, and a diagnostic would quote it.
+**Why:** the tree says what the program said. The cost is one arm in each of five matches.
+
+## D1665. A false `static_assert` without a message says only that it failed
+*2026-12-17 · `c23.md` § 3.1*
+
+**Question:** what does a false one-argument `static_assert` say?
+**Decision:** "static assertion failed", with no colon. With a message it stays "static assertion
+failed: <message>", an empty message keeping its colon.
+**Alternatives:** *Quote the expression, as clang's "due to requirement" does* — cmit's printer
+re-spells expressions, so the quote would not be the program's text.
+**Why:** the message is the program's; without one there is nothing to add.
+
+## D1666. GCC's torture tests are not used; the LLVM test-suite's single-file programs take their place
+*2026-12-18 · `c23.md` § 4 · supersedes the last two points of D1659 (LLVM test-suite, GCC torture)*
+
+**Question:** D1659 left GCC's torture tests (GPL) open for the user. Their job is many small
+executed programs, each aimed at one corner of code generation. What does that job?
+**Decision:** the user declined the torture tests and asked for another good suite. The LLVM
+test-suite's `SingleSource` programs (`UnitTests`, `Regression/C`) do it. They run **out of tree**
+like c-testsuite: a job clones the suite into scratch, compiles each C program with cmit and compares
+its output with the program's own `.reference_output`. It is never vendored.
+- Only directories under Apache-2.0 WITH LLVM-exception are on the run list. Each directory's licence
+  is read before it is added.
+- `SingleSource/Regression/C/gcc-c-torture` is excluded by name: it is the GPL torture suite copied
+  in, and running it would be adopting what the user declined.
+- C++, Objective-C and target-specific programs are skipped. A program needing a feature cmit lacks
+  is listed as known, with the missing feature, as the corpus does.
+**Alternatives:** *GCC torture* — declined by the user. *c-testsuite alone* — about 220 programs,
+mostly front-end shapes; too few aimed at code generation. *chibicc's or cproc's tests* — small,
+self-checking, but written for those compilers' own growth, and a subset of what the LLVM programs
+cover. *A commercial suite (Plum Hall, Perennial)* — not available.
+**Why:** it is the largest permissively licensed set of executed C programs with recorded outputs,
+written over two decades against real miscompiles. Run out of tree it brings nothing into EMIT's ISC
+tree, and its oracle is its own reference output, not cmit.
+
+## D1680. Before C23 the new literals are refused by name where C17's reading is already an error
+*2026-12-18 · `c23.md` § 2.4, § 3.2, § 3.11 · refines D1630 and D1640*
+
+**Question:** D1630 keeps `0b101` refused and `1'000` lexed as C17 lexes it, and D1640 gives C17 no
+`u8'c'`. Is each refused with C17's own message, or with one naming C23?
+**Decision:** with one naming C23, in part 1's shape (D1663: "'_BitInt' is a C23 type; compile with
+-std=c23"), but only where the C17 reading of the source is itself an error, so no valid C17 program
+changes:
+- a spelling that is a good C23 binary constant: "a binary constant is C23; compile with -std=c23";
+  a `0b` spelling C23 refuses too (`0b2`, 65 ones) keeps C17's "invalid suffix";
+- a number written against a character constant (`1'0'0`, the pieces dropped after the first
+  number) or against an unterminated one (`1'000;`): "a digit separator is C23; compile with
+  -std=c23", once;
+- the name `u8` written against a character constant, where `u8` is no macro: "a 'u8' character
+  constant is C23; compile with -std=c23", the constant then read as C17's `int`;
+- a `u8` string literal is valid C17 and stays an array of `char`, silently.
+"Written against" is the source spans touching, so `1 '0'` and `u8 'a'` keep C17's parse errors and
+`#define u8 (unsigned char)` keeps `u8'a'` valid C17.
+**Alternatives:** *clang's extension with a warning* — D1630 already refused it: cmit has no GNU
+dialect in a unit's own file. *C17's messages alone* — "missing terminating ' character" for `1'000`
+blames a quote the programmer never meant as one.
+**Why:** an error that names the edition says how to fix it, and only programs that were already
+wrong see a different message.
+
+## D1681. A digit separator belongs to the pp-number; the constant checks where it stands
+*2026-12-18 · `c23.md` § 2.4 · extends D1630*
+
+**Question:** where are separators recognised and checked, and does the tree keep them?
+**Decision:** under C23 the lexer continues a pp-number over `'` followed by a digit or an identifier
+character (§6.4.8), so `0x'1` and `1'u` are one pp-number each, as the standard's grammar has them. The
+constant (`separator_problem`) then refuses a separator that does not stand between two digits of one
+sequence, with clang's "digit separator cannot appear at start/end of digit sequence"; the digits are
+hexadecimal after `0x` up to a `p`, binary after `0b`, and decimal elsewhere, so `0x1p1'f` is refused
+(the `f` is a suffix) and `0'7` is octal 7. The spelling is kept as written in the token and the tree,
+so the printer prints `1'000`; the readers of a value (`parse_int`, `float_constant`) read it with the
+separators taken out.
+**Alternatives:** *Strip the separators in `convert`* — one place, but the printer and every message
+would show a spelling the program never had (the D1664 rule: the tree says what the program said).
+*Refuse a misplaced separator in the lexer* — the standard makes `0x'1` a pp-number, so `#` must
+spell it whole.
+**Why:** the standard's split between pp-number and constant, kept; and the value readers are two.
+
+## D1682. A binary constant is never floating, and its errors are octal's and hex's
+*2026-12-18 · `c23.md` § 2.4*
+
+**Question:** what are `0b`, `0b2`, `0b1.0` and `0b1e1`?
+**Decision:** `0b` (no digit) is "'0b' has no digits after its '0b'", as `0x` is; a decimal digit
+past 1 is "invalid digit '2' in the binary constant '0b2'", as octal's 8 is; and `is_float_spelling`
+answers no for a `0b` spelling, so `.` and `e` are an integer's bad suffix ("invalid suffix '.0' …").
+**Alternatives:** *Let `0b1e1` be a bad floating constant* — C has no binary floating constant, and
+"'0b1e1' is not a valid floating constant" points at a form that does not exist.
+**Why:** each message names what the program wrote and what it should be.
+
+## D1683. A `u8` character constant is one UTF-8 code unit, unsigned in `#if` too
+*2026-12-18 · `c23.md` § 3.11 · extends D1640*
+
+**Question:** what is `u8'c'`'s value, which spellings are refused, and is it signed in `#if`?
+**Decision:** its value is its one byte, 0 to 255, of type `unsigned char`. A character that is
+several UTF-8 units (`u8'é'`, `u8'é'`) is refused with clang's "character too large for
+enclosing character literal type", two characters with clang's "Unicode character literals may not
+contain multiple characters", and an escape past a byte as a plain constant's escape is. In `#if` it
+is unsigned (§6.10.2p4: an unsigned type acts as `uintmax_t`), so `-u8'a' < 0` is false, as
+`char16_t`'s `u'a'` already is.
+**Alternatives:** *Signed in `#if`, as `int` after promotion* — `#if` does not promote; the standard
+reads the type, and `unsigned char` is unsigned.
+**Why:** the standard's type, and clang's messages where the condition is the same.
+
+## D1684. A C23 `u8` string is a `StrEnc` of its own, `Utf8`
+*2026-12-18 · `c23.md` § 3.11 · extends D1640*
+
+**Question:** C23 gives `u8"…"` `unsigned char` elements and C17 `char`, with the same bytes. How does
+the tree carry the difference?
+**Decision:** a fifth `StrEnc`, `Utf8`, which `convert` gives a joined `u8` literal under C23 only.
+It is stored as `Narrow` is (unit 1), its element is `unsigned char`, any character array takes it
+as it takes a plain string, and the printer writes it back with its `u8`. Under C17 a `u8` literal
+stays `Narrow`, so nothing before C23 changes.
+**Alternatives:** *A flag beside `Narrow`* — every site that tells encodings apart would need to ask
+two things; an enum case makes a `match` that forgets it fail to compile.
+**Why:** an encoding is what decides the element type, so the type difference lives there.
+
+## D1700. A constant's value is the integer itself, a `BigInt`, from the spelling to the folder
+*2026-12-18 · `c23.md` § 3.2 · implements D1629*
+
+**Question:** D1629 moves the folder onto `sysl.math.bigint`. What does a constant's value look like
+on its way there, and what do the places that need 64 bits get?
+**Decision:** `IntConst.value`, `IntLit`'s value, `EInfo.value` and `Typed.value` are a `BigInt`
+holding the integer itself, in its type's range: `ULLONG_MAX` is 2⁶⁴ − 1, not the pattern -1. The
+parser's token keeps the low 64 bits, so the parser reads the spelling again for `IntLit`
+(`int_constant_value`). `Target.wrap_value` converts at any width, and `fold` is one function over it
+for every integer type. An array's size, an enumerator, a bit-field's width and an alignment go
+through `constant`/`typed_constant`, which refuse a value outside `long long`'s range (an unsigned
+type: `unsigned long long`'s) with "<what> (<value>) does not fit in 64 bits". A `case` label and a
+`_BitInt` width read the whole value (`big_constant`), so a `switch` on `unsigned _BitInt(100)` takes
+a label past 64 bits. The lowering reads a value's 64-bit pattern (`low64`), as before.
+**Alternatives:** *Keep `i64` and add a wide value beside it* — two representations, two folders at
+the boundary, which D1629 rejects. *Carry the `BigInt` in the token* — every token would pay for a
+field only integer constants use.
+**Why:** the integer itself makes every comparison and every division correct without asking
+whether a negative pattern is an unsigned value, which is where the old folder's special cases lived.
+
+## D1701. `_Atomic` on a bit-precise type is refused
+*2026-12-18 · `c23.md` § 3.2*
+
+**Question:** C23 allows `_Atomic _BitInt(N)`. Does cmit?
+**Decision:** no: "_Atomic cannot be applied to integer type '_BitInt(32)'", clang's text, for the
+qualifier and the specifier at every width.
+**Alternatives:** *Accept it, padded as D56 pads other atomics* — Apple clang refuses every width, so
+there is no platform layout or lock-free answer to match, and an object shared with clang code could
+not be declared on both sides.
+**Why:** an atomic's layout is an ABI fact (D56), and the platform has none for this type yet.
+
+## D1702. Floating constants convert to a bit-precise type saturated; the other way rounds once
+*2026-12-18 · `c23.md` § 3.2*
+
+**Question:** how does the folder convert between a floating value and a `_BitInt` of up to 128 bits?
+**Decision:** a floating value converts toward zero, saturated at the type's range, a NaN to 0, as
+cmit's conversions to the standard types saturate (`int_of_float`). A bit-precise value converts to
+`float` or `double` rounded once, to nearest and ties to even: past 64 bits the top 64 bits are kept
+with every lower set bit folded into the last of them (a sticky bit), converted, and scaled back by
+`scalbln`. Both formats hold fewer than 63 bits, so the sticky bit decides exactly what the whole
+value would.
+**Alternatives:** *`to_real` and then `f32`* — rounding twice misrounds a `float` near a tie. *Wrap
+an out-of-range floating value as the integer conversions wrap* — the behaviour is undefined, and
+saturation is what the generated code for the standard types already does.
+**Why:** one rounding is the hardware's rule, so the folded value is the one the program would compute.
+
+## D1703. The most negative value divided by -1 is no constant at any width
+*2026-12-18 · `c23.md` § 3.2 · behaviour change*
+
+**Question:** the old folder refused `LLONG_MIN / -1`, because the host would trap, but folded
+`INT_MIN / -1` to `INT_MIN`. What does the one folder do?
+**Decision:** for every signed type, `/` and `%` of its most negative value by -1 are not constants
+(§6.5.5p6: the quotient is not representable), so `_Static_assert((-2147483647 - 1) / -1)` is refused.
+**Alternatives:** *Wrap as `+` and `*` wrap* — the old `int` behaviour; but a rule that depended on
+the host's word size is not one worth keeping.
+**Why:** one rule at every width, and it is clang's: neither is an integer constant expression there.
+
+## D1704. `signed` and `unsigned` stand on either side of `_BitInt`; widths below the least say so
+*2026-12-18 · `c23.md` § 3.2*
+
+**Question:** which words may stand beside `_BitInt`, and what does a bad width say?
+**Decision:** `signed` or `unsigned`, once, before or after it; a type word before it makes "'long
+_BitInt' is not a type", cmit's wording for a bad combination, and one after it "'long' after another
+type specifier", as after a struct. A second `_BitInt` is "'_BitInt' after another type specifier".
+The widths take clang's three texts; a negative width says "must have a bit size of at least 2" (or 1)
+where clang reads it as huge and says "greater than 128". A non-constant width says "the width of a
+'_BitInt' must be an integer constant expression".
+**Alternatives:** *clang's "'long _BitInt' is invalid"* — cmit already says "is not a type" for every
+other bad combination.
+**Why:** the message names the rule the program broke: a negative width is too small, not too large.
+
+## D1705. The `*_WIDTH` macros: the predefined ones always, `<limits.h>`'s and `__BITINT_MAXWIDTH__` under C23
+*2026-12-18 · `c23.md` § 2.7 row 53*
+
+**Question:** which width macros does cmit define, and in which editions?
+**Decision:** `__BOOL_WIDTH__`, `__SHRT_WIDTH__`, `__INT_WIDTH__`, `__LONG_WIDTH__` and
+`__LLONG_WIDTH__` are predefined in every edition, as clang predefines them (reserved names).
+`__BITINT_MAXWIDTH__` is predefined under C23 only, where `_BitInt` is a type. `<limits.h>` defines
+`BOOL_WIDTH` through `ULLONG_WIDTH` and `BITINT_MAXWIDTH` under C23 only, undefining any the SDK set.
+**Alternatives:** *`__BITINT_MAXWIDTH__` in every edition, as clang* — it would advertise a type cmit
+refuses before C23. *The `<limits.h>` names in every edition* — C17 leaves them to the program.
+**Why:** a macro says what the edition has.
+
+## D1706. A bit-precise constant in `#if` is `intmax_t` or `uintmax_t`
+*2026-12-18 · `c23.md` § 3.2*
+
+**Question:** what is `1wb` in `#if`?
+**Decision:** as every integer constant there (§6.10.2p4), `intmax_t` for `wb` and `uintmax_t` for
+`uwb`; one past 64 bits is "too large for any integer type", as clang says. Before C23 it is refused
+by name (D1680).
+**Alternatives:** *Refuse it in `#if`* — clang takes it, and the standard does not except it.
+**Why:** `#if` has one signed and one unsigned type, and a `_BitInt` is neither wider than both.
+
+## D1707. A `_BitInt` value that reaches the lowering is refused where its IR type is made
+*2026-12-18 · `c23.md` § 3.2, § 5 part 3*
+
+**Question:** the checker takes `_BitInt` programs before the code generation for them exists. Where
+does the lowering stop?
+**Decision:** at `value_type`, the one place a C type becomes an IR type: "cmit cannot lower a
+'_BitInt' value yet", once for each place. A program whose `_BitInt` stays inside constants (a
+folded expression, a `sizeof`) lowers.
+**Alternatives:** *Refuse in the checker under a flag* — the checker's answers are the part's
+deliverable and are tested on their own.
+**Why:** one refusal site cannot miss a path, and its removal is the code generation part's first line.
+
+## D1720. The runner sets the edition on cmit's `Target`, and the `c23` need is the sixth feature
+*2026-12-18 · `conform/`, `c23.md` § 4, § 5 part 4 · amends D1552 and D1659*
+
+**Question:** how does the conformance runner make a program read as C23, when the driver has no `-std`
+yet, and what does a machine say about it?
+**Decision:** the runner calls cmit's API, and `Target` carries the edition (`std: CStd`). `target_of`
+copies the machine's target and sets `std = CStd.C23` for a program whose `// needs:` line names `c23`;
+every other program is read as the machine's edition. `FEATURES` gains `c23` as its sixth word, so the
+reader refuses a misspelt need with the list of six, and a machine without it skips the program. A64
+declares it. The first rung is `c23_keywords.c`, `c23_void_parens.c` and `c23_literals.c`, whose
+expectations were recorded from Apple clang 21.0.0 at `-std=c23`, -O0 under UBSan (every check fatal)
+and -O2, which agreed.
+**Alternatives:** *Build a `-std=c23` argument and parse it* — the runner would parse a command line it
+made itself, and would wait on a driver option that is not released. *A field of `Machine`* — the edition
+is a fact of a program, not of a machine. *Compile every program as C23* — the suite would stop
+showing that the C17 default still works.
+**Why:** one field on a value the runner already passes is the whole interface, and the driver's `-std`
+will set the same field.
+
+## D1740. The lowering takes `_BitInt` up to 64 bits, and refuses a wider one by its width
+*2026-12-18 · `c23.md` § 3.2, § 5 part 5 · amends D1707*
+
+**Question:** part 5 generates code for `_BitInt(N)` with N ≤ 64. What does a wider one meet until
+parts 6 and 7?
+**Decision:** `value_type` keeps its place as the one refusal site (D1707), and refuses only N > 64:
+"cmit cannot lower a '_BitInt' wider than 64 bits yet", once for each place, signed and unsigned.
+Every narrower width lowers to its own `iN`.
+**Alternatives:** *Keep D1707's "a '_BitInt' value"* — it would no longer say what is missing. *Lower
+65–128 in the interpreter only* — a program would run in one path and be refused in the other.
+**Why:** the message names the missing piece, so the part that removes it knows its first line.
+
+## D1741. In memory a `_BitInt` is its container, written extended by its sign and read wrapped
+*2026-12-18 · `c23.md` § 3.2 · implements D1628*
+
+**Question:** an `i37` load or store touches 5 bytes (`ir.md`'s store size). What does cmit load and
+store for a `_BitInt(N)` whose object is 1, 2, 4 or 8 bytes?
+**Decision:** the object's IR type in memory is the integer of its size (`mem_type`), as a `_Bool` is
+an `i8`: an `unsigned _BitInt(7)` is an `i8`, a `_BitInt(37)` an `i64`. A store extends the value to
+it by the type's sign (`to_container`), so every byte of the object is defined; a load wraps the
+container to N (`from_container`) and trusts nothing above, as Apple clang leaves those bits as they
+fall (its store of `unsigned _BitInt(7)` writes the byte unmasked, § 0). Globals' initial values are
+the container's, extended the same way; `__builtin_*_overflow`'s result store goes through the same
+step.
+**Alternatives:** *Store the `iN` itself* — a 37-bit store would leave three bytes of the object
+unwritten, so a `memcpy` or a clang reader would see stale bytes. *Zero-extend every store* — a
+signed value's container would then not read back as its own value through a wider type, which a
+debugger and a `memcmp` show.
+**Why:** the object's size is the C type's, so the access is the C type's; extension by the sign is
+what clang writes for the types that matter (`_BitInt(100)`'s top limb, § 0).
+
+## D1742. A `_BitInt` narrower than `int` crosses a call as an `int`
+*2026-12-18 · `c23.md` § 3.2 · supersedes part of D1628*
+
+**Question:** D1628 said a `_BitInt` argument carries no `sext`/`zext` mark, because clang's caller
+leaves the bits above N unspecified (`pass37`). Is that true at every width?
+**Decision:** no; it holds from 32 bits up. Apple clang lowers a `_BitInt(N)` with N < 32 as a promoted
+integer: `i7 noundef zeroext`, `i17 signext` in its IR, extended to 32 bits by the caller and relied on
+by the callee at `-O2` (measured: a garbage-topped `unsigned _BitInt(7)` read as 4294967173). On the
+stack it takes a 4-byte slot where a `char` takes one byte: after eight `long`s, `_BitInt(7)`,
+`_BitInt(7)`, `unsigned _BitInt(9)`, `signed char`, `_BitInt(17)` and `char` sit at 0, 4, 8, 12, 16
+and 20. So cmit passes such a value as an unmarked `i32` extended by its sign (`to_wire`), and wraps
+what arrives back to N (`from_wire`), as a parameter, an argument and a result. 32 to 64 bits stay
+D1628's: the `iN` itself, unmarked.
+**Alternatives:** *Mark the `iN` `sext`/`zext`, as a `char`* — the register agrees, but EMIT's
+convention packs a marked `i7` at one byte on the stack (D170), which disagrees with clang from the
+second stack argument on (found by `bitint_abi_cmit_and_clang_agree_both_ways`: clang's callee read
+`206` for -50 and `3896604675` for 3). *A new IR attribute for a 4-byte slot* — it would teach EMIT a
+fact of one front end's mapping of one C type, which an `i32` already says.
+**Why:** an `int` is exactly what clang passes, in the register and on the stack, and the IR already
+has the type for it; trusting nothing on arrival costs one `trunc`.
+
+## D1743. A 33- to 64-bit `_BitInt` is written zero above its width at a call, not sign-extended
+*2026-12-18 · `c23.md` § 3.2 · refines D1628*
+
+**Question:** § 3.2 said an argument is "sign- or zero-extended to the container". EMIT's boundary
+zero-extends every unmarked narrow value (D98). Which holds for a `_BitInt(37)` argument or result?
+**Decision:** D98's. cmit passes the unmarked `iN`, and the A64 boundary writes zero above N, whatever
+the sign: a 37-bit -5 is 0x1FFFFFFFFB in `x0`. That is defined, which is what D1628 asked for, and no
+receiver, clang's or EMIT's, reads it. Memory is D1741's, extended by the sign.
+**Alternatives:** *Sign-extend in cmit by passing the container type* — the signature would stop being
+`iN` (D1625), and every receiver would pay a `trunc` for bits it re-extends anyway. *Mark it `sext`* —
+the mark promises a receiver it may rely on the bits, which clang's callers do not honour above 32
+bits.
+**Why:** the bits are written defined either way; the one rule at EMIT's boundary is the simpler one,
+and the spec's sentence described a distinction that buys nothing.
+
+## D1760. A legal signature says which limbs make one integer: `i64 limb 0 of i100`
+*2026-12-18 · `ir.md` § Calls, `mir.md` § Legalisation · amends D125*
+
+**Question:** legalisation turns an `i100` parameter into two `i64`s with no attribute (D125), and
+after that nothing tells them from two `long`s. Darwin places the two cases differently (a wide
+integer takes two registers or goes on the stack whole, 16-aligned; two `long`s go one by one), so the
+target needs to know. Where does that fact live?
+**Decision:** in the legal signature, as an attribute on each limb: `PaLimb(k, bits)`, printed `i64 limb
+0 of i100`, `i64 limb 1 of i100`. Legalisation writes it on every limb of an expanded integer (D97),
+the parser reads it, and the verifier checks it: only an integer is a limb, of an integer wider than
+itself, `k` below its count of limbs, and the limbs of one value stand together, in order and
+complete. A target's classifier groups a run back into the one integer and places it as its
+convention places that integer; A64 does (D1761). A target that does not group places the limbs one
+by one, as before. An expanded value's `sext`/`zext` is not kept, since its top limb crosses
+zero-extended (D98).
+**Alternatives:** *Keep the original signature beside the legal one* — an indirect call's is replaced
+(D125's reason), and two originals (`i128` and `i64, i64`) map to one legal signature, which is the
+ambiguity itself. *Mark only the first limb* — the verifier could then not tell a limb from a stray
+`i64` after it. *Classify before legalisation and carry the boundary through* — every pass between
+would have to keep it. *LLVM's way: an `i128` split by the selector's calling-convention lowering, the
+"consecutive register" flag set on the pieces* — the same information as this, but in the selection
+DAG only, invisible in the IR a test can write and read.
+**Why:** D125 already made the legal signature the place where C facts the target needs survive
+legalisation; this is one more such fact, and as text it can be written in a test, printed, and
+checked.
+
+## D1761. Darwin's convention places an integer of 65 to 128 bits in two GPRs or 16 bytes of stack
+*2026-12-18 · `aarch64.md` § The calling convention; `a64/…/abi.sysl` · implements D1658, corrects D124*
+
+**Question:** how exactly does Apple clang pass and return `__int128`, `_BitInt(65)` and
+`_BitInt(100)`, and what does each side write and trust above the width?
+**Decision:** measured with `clang -std=c23 -O2 -S` on this machine, the three alike:
+- the next two of `x0`–`x7`, low limb first, with no even-register rule (`f(long, __int128)` reads
+  `x1`/`x2`; `g7(0, 1, 2, 3, 4, 5, w, 9)` passes `w` in `x6`/`x7`);
+- where only `x7` is left, the whole value goes on the stack, 16 bytes at 16-byte alignment, and
+  `x7` stays empty: `at7_next(a0…a6, __int128 w, long after)` reads `w` from `[sp]` and `after` from
+  `[sp, #16]`; the bank is closed, as for a struct (D422);
+- on the stack past an `int` at `[sp]` it starts at `[sp, #16]` (`stk_align100` reads the high limb
+  at `[sp, #24]`), and a `char` after it is packed at 32;
+- a result comes back in `x0`/`x1`;
+- above the width, clang's callee trusts nothing (`hi100s` is `sbfx x0, x1, #0, #36`, `hi100u` an
+  `and`, `use100s` re-extends a result), and its caller writes what its arithmetic left
+  (`call100u` passes the full `umulh`, bits 100–127 included). EMIT's receiver extends from the width
+  before any use (D96), and its sender writes zero above it (D98).
+The A64 description gets `any_int().up_to(16)` on `x` with the bank closed, and on the stack;
+`classify` groups D1760's limbs into the integer, classifies, and gives each limb its own `Pass`
+again (a register each, or the stack slot's two 8-byte halves). Results are placed the same way.
+**Alternatives:** *AAPCS64's even pair* — D124's text, which the measurement refutes (D1658). *Leave
+`x7` for a later integer* — clang's objects would then disagree on every argument after it.
+**Why:** the platform's compiler is the oracle (D1658). Shown by IR and C objects linked and run both
+ways (`driver/…/tests_wide_abi.sysl`), with garbage above the width supplied by clang.
+
+## D1762. At a `cc c` boundary A64 refuses an integer over 128 bits, and one over 64 through `...`
+*2026-12-18 · `aarch64.md` § The calling convention; `a64/…/select.sysl` (`boundary_widths`) · replaces
+D124's refusal*
+
+**Question:** with 65–128 bits placed, what does the boundary still refuse, and in which words?
+**Decision:**
+- An integer wider than 128 bits, passed or returned, at a definition, a declaration or a
+  `call.indirect`: "…, and Darwin's convention places no integer wider than 128 bits". Apple's ABI
+  names none (clang refuses `_BitInt(129)`), and AAPCS64's by-reference rule for them is not Darwin's
+  to follow.
+- An integer of 65 to 128 bits after a `...`: a `call.indirect`'s keeps its exact old words ("its
+  signature passes i128, and an integer wider than 64 bits is not placed by the convention yet"),
+  and a direct call, which was not checked at all and would have passed the limbs in two 8-byte
+  slots, says "call @vf: it passes i65 after the `...`, …" in the same words. Measured, clang puts
+  `vf(2, 5, w)`'s `w` in a 16-byte slot at `[sp, #16]`, which is describable, but `va.arg` cannot read
+  a wide value yet (legalisation's refusal), and a direct call's extras reach the classifier as bare
+  `i64`s, so the two are built together or not at all.
+**Alternatives:** *Place the variadic case now* — half a feature: EMIT could pass what it cannot
+read. *Refuse wide integers at every signature still* — `__int128` and `_BitInt(65…128)` could not
+cross a call to or from clang's code at all.
+**Why:** each refusal says why, and the one silent misplacement found (the direct call) is now
+refused by name.
+
+## D1780. The lowering takes every `_BitInt` width the checker allows; `BITINT_MAXWIDTH` is the one limit
+*2026-12-18 · `c23.md` § 3.2, § 5 part 7; `cmit/…/lower.sysl` (`value_type`) · supersedes D1740's refusal*
+
+**Question:** with A64 placing 65–128 bits at a call (D1761), what does cmit's lowering still refuse?
+**Decision:** nothing by width. `value_type` makes `iN` for every `_BitInt(N)`; the checker already
+refuses N past the target's `BITINT_MAXWIDTH` in clang's words (D1627), so on Darwin nothing past 128
+reaches the lowering, and A64's own refusal past 128 (D1762) stands behind it. "cmit cannot lower a
+'_BitInt' wider than 64 bits yet" is gone. Measured with Apple clang (`-std=c23`, arm64): `sizeof` and
+`_Alignof` of `_BitInt(65)`, `(100)`, `(127)` and `(128)`, signed or not, are 16 and 16; `struct { char
+c; _BitInt(65) w; }` is 32 bytes with `w` at 16; `struct { char c; unsigned _BitInt(128) w; char d; }`
+is 48 with `d` at 32; a struct of `T v; unsigned char; T bf : N − 1; T full : N` is 48 bytes at 65
+and 100 bits and 64 at 127 and 128, as a bit-field may not straddle a 16-byte unit. cmit's layout
+agreed with each before any change.
+**Alternatives:** *Keep a cmit limit of its own at 128* — it would say what the checker already says,
+in other words, and a target with a wider ABI would have two numbers to raise.
+**Why:** one limit, the platform's, in one place.
+
+## D1781. A constant past 64 bits is lowered whole, from the checker's value
+*2026-12-18 · `c23.md` § 3.2; `cmit/…/lower_expr.sysl` (`big_of`, `wide_const`, `int_const`),
+`lower_init.sysl` (`wide_static`, `wide_value`), `lower_stmt.sysl` (`switch_stmt`)*
+
+**Question:** the lowering read a constant as its low 64 bits (`value_of`), enough while every type was
+64 bits or narrower. Where does a wider one need its whole value?
+**Decision:** wherever a constant becomes IR: an operand (`int_const`), a static's initializer, from an
+integer constant wrapped to the type or a floating one converted as a constant converts (D1702), a
+bit-field's static bytes, and a `case` label. Each is a `CInt` of the value's words, least significant
+first and cut to the width (`wide_const`), built from the checker's `BigInt` (D1700); a static's is the
+container's, so a negative value is extended by its sign (D1741). A `switch` on a wide selector writes
+its labels as such constants, since the builder's `switch` takes `i64`s; two labels that differ only
+above bit 63 stay distinct, and a duplicate is reported by its whole value
+(`the case value 340282366920938463463374607431768211455 is already in this 'switch'`). Everything of 64
+bits or fewer keeps the `i64` path.
+**Alternatives:** *Widen `value_of` to `BigInt` everywhere* — every narrow use (array sizes, offsets,
+alignments) would convert back, and those already refuse what does not fit 64 bits (D1629). *A
+`switch` builder taking wide values in `ir`* — one caller, which can make the operands itself.
+**Why:** the value already exists whole in the checker; only the few places that turn it into IR need
+to read more than 64 bits of it.
+
+## D1782. A volatile access of exactly two limbs, aligned to its size, is the relaxed `.pair` access
+*2026-12-18 · `mir.md` § Legalisation; `legal/…/convert.sysl` (`volatile_pair`) · refines D101*
+
+**Question:** a `volatile _BitInt(100)` is an `i128` in memory (D1741), and D101 refuses a volatile
+access the table moves in more than one piece: "a volatile i128 takes 2 accesses on aarch64". Apple
+clang moves a volatile `__int128` with one `ldp` or `stp`. What does EMIT do?
+**Decision:** where the type is exactly two limbs, the access is aligned to its whole size, and the
+table's lock-free atomics reach that far (A64: 16 bytes, D71), a volatile `load` or `store` becomes
+`load.atomic.pair.volatile relaxed` or `store.atomic.pair.volatile relaxed`, which A64 selects as one
+`ldp`/`stp` (D485), single-copy atomic under LSE2. Any other volatile access needing several pieces is
+refused as before, `i128` below 16-byte alignment included.
+**Alternatives:** *Refuse volatile wide `_BitInt`* — clang compiles it, and C has no reason to refuse.
+*Split it* — D101's reason stands: a volatile access is one access. *A `.pair` form of plain loads in
+the IR* — the atomic one already says "two halves as one access", and relaxed adds no fence.
+**Why:** the pair form is exactly the one-access guarantee volatile needs, it already exists and is
+selected, and it matches the platform compiler's code.
+
+## D1783. `itof` and `ftoi` at 65 to 128 bits call compiler-rt's routines, named in the table
+*2026-12-18 · `mir.md` § Legalisation; `interpreter.md` § Calls out of the module;
+`legal/…/float.sysl` (`wide_itof`, `wide_ftoi`), `table.sysl` (`wide_convs`, `wide_conv`),
+`soft.sysl` (`wide_int_convs`); `a64/…/table.sysl`; `interp/…/machine.sysl`, `float.sysl`*
+
+**Question:** a conversion between a float and an integer wider than a register was refused ("a runtime
+routine (`__fixdfti` and its kin), which is not called yet"). How is it done?
+**Decision:** the table lists conversion routines between its float formats and integers wider than a
+register (`wide_convs`, built by `wide_int_convs`: `__fixsfti`, `__fixunssfti`, `__floattisf`,
+`__floatuntisf` and the `df` four at 128 bits, C convention); A64's names compiler-rt's, which libSystem
+supplies. `itof` from an `iN` calls the narrowest routine at least N wide of its sign and format, on the
+limbs extended by the conversion's sign and frozen, each 128-bit integer two marked limbs (D1760).
+`ftoi` hands the routine only a value the integer holds — the operand where it truncates into range,
+compared in the float format against −2^(N−1) and 2^(N−1) (or −1 and 2^N unsigned), else zero — and the
+mode decides the rest as at a register's width: `sat` the nearest end and 0 for a NaN, `trap` a trap
+raised by the same operation on a NaN at a register's width, `poison` poison; under `nnan`/`ninf` a NaN
+or an infinity is poison, not a trap. The routines round to nearest and raise no flag, so an `itof` in
+another rounding mode, and either in an environment that observes its flags, is refused by name, as is
+an integer wider than every routine. The interpreter hosts the eight under their C signatures and their
+limb signatures; an operand the integer does not hold is undefined behaviour there (item 7), as C and
+compiler-rt leave it, so a legaliser that let one through is caught.
+**Alternatives:** *Rows of `FmIToF`/`FmFToI` with routines* — a row's routine computes the operation
+itself (`fam_routine_callable` says the conversions' contracts are not stated); a conversion routine's
+contract is C's conversion, as the software-float `ConvRoutine` already states. *Expand in the IR* (an
+integer-to-float by shifts and a rounding step) — larger code than the call for a rare operation, and
+one more algorithm to get right where the platform's routine is the oracle. *Trust compiler-rt's
+saturation* — it is not part of the routine's contract.
+**Why:** the platform's own routines, called only where their contract holds, with each mode's
+out-of-range meaning made explicit around the call, as D95 does for division.
+
+## D1784. A `_BitInt` wider than 64 bits after `...`, and `va_arg` of one, are refused by cmit
+*2026-12-18 · `c23.md` § 3.2; `cmit/…/lower_expr.sysl` (`call`, `va_arg`)*
+
+**Question:** D1762 refuses a wide integer after `...` at A64's boundary, and `va.arg` of one in
+legalisation. A C program that passes a `_BitInt(100)` to `printf` would meet those refusals at code
+generation, in IR words, and the interpreter would run it. What does cmit do?
+**Decision:** refuse it where it stands, once: "cmit cannot lower a '_BitInt' wider than 64 bits after
+'...' yet" at the argument, and "cmit cannot lower 'va_arg' of a '_BitInt' wider than 64 bits yet" at
+the `va_arg`. 64 bits and fewer, and a wide argument to a named parameter of a variadic function, are
+untouched.
+**Alternatives:** *Pass it in a 16-byte slot as clang does* (D1762 measured `[sp, #16]`) — the reading
+side is missing, and both halves are one piece of work (D1762). *Leave it to the back end* — the
+diagnostic would name IR and no C line.
+**Why:** a refusal belongs where the program says the thing that cannot be done.
+
+## D1785. Wide division, MIN / −1 and shifts keep narrow `_BitInt`'s rules
+*2026-12-18 · `c23.md` § 3.2*
+
+**Question:** what do division by zero, MIN / −1, MIN % −1, a shift count at or past N or negative, and
+signed overflow give at 65–128 bits?
+**Decision:** what they give for `int` and narrow `_BitInt`: poison, and a trap under `-fcheck`
+(`div.s.trap`'s "division by zero" and "division overflow", the shift check's trap, `add.trap.s` and its
+kin). Below the IR nothing new was needed: D95's checks before `__divti3` raise each trap with its kind
+and place. Measured with Apple clang: `_BitInt(100)` MIN / −1 gives MIN and MIN % −1 gives 0, a zero
+divisor gives 0 (or the dividend for `%`), `u << 100` at 100 bits gives 0, `u >> -1` gives 0, with no
+trap at any level; UBSan reports every one ("division of … by -1 cannot be represented in type
+'_BitInt(100)'", "division by zero", "left shift of 7 by 100 places cannot be represented", "shift
+exponent -1 is negative").
+**Alternatives:** *Match clang's values* — they are artefacts of `__divti3` and `lsl` on a defined
+program's undefined step; promising them would forbid the optimiser what C allows.
+**Why:** one rule for every integer type; the only difference from clang is on programs UBSan rejects.
+
+## D1800. `nullptr` is its own literal node, a null pointer constant of type `nullptr_t`
+*2026-12-18 · `c23.md` § 3.5 · builds D1631*
+
+**Question:** how does `nullptr` enter the parser and checker, and what does the checker know of it?
+**Decision:** `nullptr` is a C23 keyword (an identifier before C23, D1622) and parses to its own node,
+`NullptrLit`, as `true` and `false` parse to `BoolLit`. The checker gives it `TNullptr` with
+`is_null` set, so every rule that already takes a null pointer constant (assignment, argument,
+return, `?:` against a pointer, `==` against a pointer, a static initializer) takes it without a case
+of its own. A `nullptr_t` *object* is a scalar of the same type but no constant: `is_null` is what
+makes a value a constant, and an lvalue's is false. `truth` answers false for a constant of the type,
+so `!nullptr`, `nullptr && x`, `nullptr ? a : b` and `static_assert(!nullptr)` fold; `(_Bool)nullptr`
+does not, as clang's does not (a cast to an integer type of a non-integer is no constant).
+**Alternatives:** *A typedef of `void *` with the keyword spelling `((void *)0)`* — `_Generic` could not
+tell them apart (D1631). *A new `EInfo` field for "is nullptr"* — `is_null` plus the type already says it.
+**Why:** one concept, a null constant, carries the type's behaviour; the type carries what only it does.
+
+## D1801. What converts to and from `nullptr_t`, and the text of each refusal
+*2026-12-18 · `c23.md` § 3.5*
+
+**Question:** which conversions of `nullptr_t` does cmit accept, and what does it say about the rest?
+**Decision:** § 3.5's list, measured against Apple clang `-std=c23`:
+- *To `nullptr_t`:* itself and a null pointer constant (`0`, `0L`, `'\0'`, `1 - 1`, `(void *)0`) by
+  assignment, initialization, argument, return and cast; nothing else. `(const void *)0` is not a null
+  pointer constant (§6.3.2.3p3), so `(nullptr_t)(const void *)0` is refused, as clang refuses it.
+- *From `nullptr_t`:* every pointer type and `bool` by assignment, a cast to a pointer, `bool` or
+  `void`; nothing arithmetic (clang: "cannot cast an object of type 'nullptr_t' to 'int'", also `float`
+  and `_Complex`).
+- Refusals read `cannot cast 'int *' to 'nullptr_t'` and `cannot cast 'nullptr_t' to 'int'` for casts;
+  assignment, initialization, argument and return keep their `incompatible types in …` text.
+- Operators: `+ - * / % << >> & | ^` and the unary `- + ~ *` and `++ --`, and `+=`-style assignment,
+  refuse through the existing "needs integers" / "needs an arithmetic type" / "needs a pointer" texts,
+  naming `nullptr_t`; `<`, `>`, `<=`, `>=` refuse "between 'nullptr_t' and …". `==` and `!=` take it
+  against a pointer, a `nullptr_t` or a null pointer constant, and fold to 1 and 0 for two constants.
+- `switch (nullptr)`, an array of `nullptr` elements and a subscript by it are refused as any non-integer.
+**Alternatives:** *Let `(int)nullptr` through as 0* — §6.3.2.4 lists no such conversion, and clang
+refuses it. *Fold `nullptr == (void *)0`* — a pointer operand makes it no integer constant expression,
+as clang has it.
+**Why:** the standard's list, with the compiler the corpus is held to as the oracle.
+
+## D1802. `?:` with `nullptr_t`: two give `nullptr_t`, a pointer gives its type, an integer 0 gives nothing
+*2026-12-18 · `c23.md` § 3.5*
+
+**Question:** what type has `c ? nullptr : x`?
+**Decision:** §6.5.15p3: both operands `nullptr_t` give `nullptr_t` (a constant when both are); a pointer
+with a null pointer constant or a `nullptr_t` gives the pointer's type, `void *` for `nullptr : (void *)0`;
+`nullptr_t` with the integer null constant `0` is refused with the existing "the branches of '?:' have
+incompatible types 'nullptr_t' and 'int'", as clang does ("non-pointer operand type 'int' incompatible
+with nullptr") although `==` accepts that pair.
+**Alternatives:** *Treat `0` as a null pointer constant here too* — the standard's list has `nullptr_t`
+only against another `nullptr_t` or a pointer, and clang refuses the pair.
+**Why:** match the standard's cases exactly; the asymmetry with `==` is the standard's.
+
+## D1803. `nullptr_t` is a `ptr` in the IR; every conversion to it is null; `<stddef.h>` names it
+*2026-12-18 · `c23.md` § 3.5 · `<stddef.h>`*
+
+**Question:** how is the type lowered and passed, and what does `<stddef.h>` add?
+**Decision:** `value_type` and `mem_type` of `TNullptr` are `ptr`; `nullptr` is `null`; a conversion
+*to* `nullptr_t` is the null constant whatever the source value (it keeps a pointer-typed or
+`nullptr_t` operand's own value only for its side effects), and a conversion from it to `bool`
+compares against null like a pointer. A call or a definition at a `cc c` boundary therefore passes and
+returns it as a pointer in a general register, a `nullptr_t` in `...` takes a pointer's 8-byte slot
+holding null, and `va_arg(ap, nullptr_t)` reads that slot (all measured against clang, both
+directions). Static objects initialized with `nullptr`, alone or cast or chosen by `_Generic`, are
+`ptr null` (a `bool` one is 0). `<stddef.h>` under C23 gains `typedef __typeof__(nullptr) nullptr_t;`
+(`typeof` is part 9), `#define unreachable() __builtin_unreachable()` and
+`#define __STDC_VERSION_STDDEF_H__ 202311L` (§7.21, the value C23 gives every `__STDC_VERSION_*_H__`;
+the installed clang does not define it yet). Before C23 none of the three exists.
+**Alternatives:** *A zero-size `nullptr_t` in `...`* — the type has a pointer's representation and
+clang's slot is 8 bytes. *Reading the value of a `nullptr_t` parameter* — every value is null, so
+nothing is read.
+**Why:** it is the cheapest representation that is also the ABI clang's objects expect.
+
+## D2100. yalibc's runner reaches cmit through a toolchain file kept in EMIT, at `realprog/yalibc/`
+*2026-12-18 · `yalibc-run.md` · `realprog/yalibc/README.md`*
+
+**Question:** yalibc's test runner names every compiler word in a toolchain file. Where does cmit's
+file live, and what does it do where cmit lacks a flag clang's file uses?
+**Decision:** in EMIT, at `realprog/yalibc/` — a port lives with its consumer, and `realprog/` is
+where each real program cmit is held to gets a directory. Two small scripts sit beside it:
+`yalibc-cmit` gives cmit an empty sysroot (no SDK header behind the `-I` directories) and sends a
+`.S` member to clang's assembler; `yalibc-cmit-program` compiles a program with cmit and links it with
+the system's linker. Each missing flag is expressed another way where cmit's behaviour already is
+the flag's (`-std=c17`, `-fno-builtin`, `-ffp-contract=off`), or its check is left out and named
+(`-dM` becomes `true`, as cmit predefines none of the three macros the runner reads; no preset and
+no `va_list` check, which need `-fsyntax-only` and other targets).
+**Alternatives:** *Keep the file in yalibc* — yalibc is a test input here and is never edited.
+*Wait for the driver's gcc-style options* (sysl 0.21.0) — nothing would run until then, and most of
+the run needs none of them. *Link through cmit* — its link cannot pass `-e` or `-map`, nor take a
+`.dylib`.
+**Why:** every member and every program is compiled by cmit; only what cmit has no tool for (archive,
+symbol list, assembler, linker, the host's services) is the system's, as in clang's own file.
+
+## D2101. A member cmit refuses may fall back to clang, opt-in and logged
+*2026-12-18 · `realprog/yalibc/README.md`*
+
+**Question:** one refused member fails yalibc's library build, so the runner runs no program at all.
+How is the rest of the library and its thousand programs tested before every refusal is lifted?
+**Decision:** with `YALIBC_CMIT_FALLBACK=<file>`, `yalibc-cmit` compiles a member cmit refuses with
+clang (clang's own flags) and appends the member and cmit's first error to `<file>`. A test program
+never falls back. Both runs are reported: the strict run's summary is cmit's honest standing, the
+fallback run's is what the other members and programs say about cmit's code.
+**Alternatives:** *Strict only* — 0 programs, and the two miscompiles found here (D2102, D2103)
+would have stayed hidden behind three refusals. *Drop refused members from the archive* — the
+programs needing them would fail to link, a cause that is not cmit's code.
+**Why:** a refusal is a known, named gap; a miscompile is what a real program exists to find, and the
+fallback lets the program find it while the gaps are still open.
+
+## D2102. A store to a narrower union member freezes the union's bytes past it
+*2026-12-18 · `cmit/lower_expr.sysl` `settle_tail` · `types.sysl` `union_tail`*
+
+**Question:** `union { float f; unsigned long u; } v; v.f = x; v.u` read poison whole at `-O1`:
+the IR's never-written bytes are poison and an integer load touching one is poison entirely
+(`ir.md` § Poison, D13). C says the bytes past the stored member take *unspecified* values
+(§6.2.6.1p7), so the read is defined: the float's bits and some value above them. Found through
+yalibc's printf, scanf and math tests (57 programs).
+**Decision:** after a store to a union member narrower than its union, cmit loads the union's bytes
+past the member, **freezes** them and stores them back, in pieces of 8, 4, 2 and 1 bytes. A byte
+written before keeps its value (so `u.l = …; u.c = 0;` changes only the low byte, as GCC and clang
+leave it); a byte never written becomes one fixed value. The union is the innermost one holding the
+member along anonymous members; a bit-field member's tail starts after the bytes holding it. A
+volatile union is left alone: the extra accesses would be ones the program did not make. SROA folds
+the pieces away when the union lives in registers.
+**Alternatives:** *Zero the tail (`fill`)* — conforming, one operation whatever the size, but it
+overwrites bytes another member wrote, which C allows and programs do not expect. *Change the IR so
+a load of a partly poison integer is poison bitwise* (LLVM's `undef`, or its proposed `byte` type) —
+the right long-term question for the IR, outside this item; it would also cover an object's own
+never-written bytes, which C leaves indeterminate and this does not touch. *Freeze at the load* —
+the load cannot know which bytes were stored.
+**Why:** it is the smallest change that gives C's union semantics exactly on top of the IR's
+per-byte poison, in the front end where the language's rule lives. **Known limit:** a store through
+a named union member of a union (`o.in.c`) settles the inner union's tail alone; the outer union's
+wider member read next is still poison (an ignored test records it).
+
+## D2103. A compound assignment reads its object after evaluating its right operand
+*2026-12-18 · `cmit/lower_expr.sysl` `assign`*
+
+**Question:** cmit lowered `E1 op= E2` as load E1, evaluate E2, operate, store. When E2 calls a
+function that changes E1, the call's change was lost: yalibc's printf counts the float formatter's
+characters as `s->count |= hook(...)`, the hook adding to `s->count`, and every `%f` counted 0.
+**Decision:** E1's address first, then E2, then E1's load, the operation and the store. §6.5.16.2p3
+makes the compound assignment's read-modify-write *one evaluation* with respect to an indeterminately
+sequenced call; the store must follow the call (it needs E2's value), so the read must too.
+**Alternatives:** *Keep the order and call it unspecified* — that is simple assignment's latitude
+(`n = n + f()`), not compound assignment's. *Read E1 twice* — wasteful and still wrong for volatile.
+**Why:** it is what the standard says, it is what GCC and clang do, and it costs nothing: the load
+moves, nothing is added.
+
+## D2120. `-O`'s level stands only in its own word, and a bare `-O` keeps cmit's refusal
+*2026-12-18 · `cmit.md` § The `cmit` command; `driver/…/cli.sysl` (`parse_args`)*
+
+**Question:** sysl 0.21.0's `sysl.args` can say an option's value must be joined to it
+(`.joined_value()`), and refuses a bare use with `DetachedValue` in its own words ("-O requires its
+value attached, as in -O<level>"). Until now `-O 1 t.c` read `1` as the level. What does cmit do with
+`-O` now, and in whose words is a bare `-O` refused?
+**Decision:** `-O` is `short_option('O', …).joined_value()`: `-O1`, `-cO2` give a level, and `-O` never
+takes the next word, so `-O 1 t.c` is refused rather than read as `-O1`. A bare `-O`, wherever it
+stands, is refused as before: "unknown optimisation level '-O'; the levels are -O0, -O1 and -O2".
+Every other `DetachedValue` (`-std`, `-march`, a bare `-W` or `-f`) is the library's own message.
+**Alternatives:** *gcc's reading, a bare `-O` meaning `-O1` (`.joined_value_or("1")`)* — cmit's levels
+are not gcc's (there is no `-O3` or `-Os`), so letting a bare `-O` pick one silently says less than
+refusing it with the list. *The library's words for `-O` too* — they say how to write a level but not
+which levels exist, and the list is what the user needs.
+**Why:** a value read from the next word turned `cc -O t.c`'s file into a level, which is the mistake
+gcc's own syntax avoids. The refusal keeps the one wording `-O3` and `-Os` already have.
+
+## D2121. `-std=`: joined only, one dash only, C90 refused by name, and a `gnu` form is its year's edition
+*2026-12-18 · `c23.md` § 3.1; `cmit/…/target.sysl` (`std_of`, `STD_VALUES`) · supersedes D52's refusal of `gnu*`*
+
+**Question:** with `dash_option` released, how does the driver read `-std`? What do `-std c17`,
+`--std=c17`, `-std=c89` and `-std=gnu17` mean?
+**Decision:**
+- `-std` is `dash_option("std", "edition", …).joined_value()`: `-std=c17` only. `-std c17` is refused in
+  the library's words ("-std requires its value attached, as in -std=<edition>"), as gcc and clang
+  take no detached edition. `--std` is not declared, so `--std=c17` is an unknown option.
+- The last `-std=` given counts. The edition reaches the unit through `with_std` on the target
+  (`c_target`), so `__STDC_VERSION__`, the keywords and every `at_least` rule follow it.
+- `c89`, `c90`, `gnu89`, `gnu90`, `iso9899:1990` and `iso9899:199409` are refused naming why:
+  "'-std=c89' names C90, which cmit does not compile; its editions are C99, C11, C17 and C23".
+- Any other unknown value gets § 3.1's words, "invalid value '<v>' in '-std=<v>'; cmit takes
+  <STD_VALUES>".
+- `gnu99`, `gnu11`, `gnu17`, `gnu18`, `gnu23` and `gnu2x` name the edition of their year.
+**Alternatives:** *Keep refusing `gnu*` (D52)* — D52's own revisit trigger is a real build passing
+one, and Makefiles do; and the refusal claimed a difference cmit does not have. cmit reads every
+edition in the platform's GNU/clang dialect already (D760–D789): GNU attributes and builtins and
+`__asm` labels are honoured, and `__STRICT_ANSI__` is never defined, which is exactly what a `gnu`
+form asks for in the headers. The one thing a `gnu` form adds that cmit lacks is GNU's bare keyword
+spellings (`typeof` and `asm` before C23), and a program using them is refused by name where it
+uses them, not silently miscompiled. *Accept `--std` as gcc does* — one spelling per option keeps
+the help and the refusals single; nothing passes `--std` that does not also pass `-std`.
+*Read `c89` as C99* — a C90 program can mean something else in C99 (`//` comments, implicit `int`).
+**Why:** an option either does what it says or is refused saying why, and `gnu17` does say what
+cmit does.
+**Revisit when:** cmit grows a strict mode, at which point `-std=cNN` would define `__STRICT_ANSI__`
+as clang's does and the two spellings would differ.
+
+## D2122. `-fsyntax-only` is a product of its own: checked, not lowered, nothing written
+*2026-12-18 · `cmit.md` § The `cmit` command*
+
+**Question:** what does `-fsyntax-only` do in cmit, and how does it combine with `-c`, `-o` and link
+inputs?
+**Decision:** it is a fifth product choice beside `-c`, `-S`, `-E` and `--emit-ir` (`Stop.Syntax`),
+declared with `dash_flag` so the whole word wins over the `-f` family. Each C input is preprocessed and
+checked; its diagnostics are printed; nothing is lowered and nothing is written. Another product flag
+with it is refused as two outputs are; `-o` is refused ("'-o' names a file, and '-fsyntax-only'
+writes none"); a link input is refused as with every product that links nothing.
+**Alternatives:** *Lower too* — lowering's refusals ("cmit cannot lower … yet") are the back end's
+gaps, not the program's syntax or semantics; clang's `-fsyntax-only` stops after semantic analysis
+too. *Ignore `-o`, as gcc does* — a run that silently writes nothing where `-o` named a file is the
+quieter mistake.
+**Why:** the checker is exactly what the flag asks for, and every combination says what happens.
+
+## D2123. `-isystem` is searched after every `-I` and before cmit's headers; `-nostdinc` drops both standard places
+*2026-12-18 · `cmit.md` § Headers*
+
+**Question:** where do `-isystem` directories go in the search, and what does `-nostdinc` remove?
+**Decision:** the search is every `-I` directory in order, every `-isystem` directory in order, then
+`<cmit>` (cmit's own headers), then the sysroot's (`include_dirs`), as clang orders them. `-nostdinc`
+leaves only the first two. `-isystem` takes its directory as the next word or after `=`; the
+`-isystem<dir>` joined form is read as letters and refused as unknown. cmit gives a system header no
+other treatment (no warning is silenced in it), since its warnings are not suppressible anywhere.
+**Alternatives:** *Treat `-isystem` as `-I`* — a header in it would then come before a later `-I`
+directory, unlike every other compiler.
+**Why:** the order is the one build systems expect, and the joined `-isystem<dir>` form needs a
+`sysl.args` reading (a dash word whose value follows with no `=`) that it does not have; it is
+refused, not guessed.
+
+## D2124. `-Werror` and `-Wno-error` are honoured; other warning names and `-pedantic` change nothing; `-Werror=<name>` and `-Wl,`/`-Wa,`/`-Wp,` are refused
+*2026-12-18 · `cmit.md` § The `cmit` command*
+
+**Question:** which of gcc's warning options does cmit honour, which does it accept with no effect,
+and which does it refuse?
+**Decision:**
+- `-W` is a `prefix_option` family, and `-Wl,`, `-Wa,` and `-Wp,` are three families beside it, so
+  the longest prefix reads them and each is refused naming why: "'-Wl,…' passes options to the
+  linker, which cmit does not do", "'-Wa,…' passes options to an assembler, and cmit has none",
+  "'-Wp,…' passes options to the preprocessor, which cmit does not do".
+- `-Werror` is honoured: a warning fails its unit as an error does (no product, status 1), and it is
+  printed as `error:`. `-Wno-error` undoes it; the last counts. It covers `-E`'s preprocessor
+  warnings, `-fsyntax-only` and every compile.
+- `-Werror=<name>` and `-Wno-error=<name>` are refused: "'-Werror=format' names a warning, and cmit's
+  warnings have no names; -Werror makes every warning an error".
+- Every other `-W<name>` and `-Wno-<name>` (`-Wall`, `-Wextra`, `-Wpedantic`, `-Wno-unused`, …) and
+  `-pedantic` are accepted and change nothing. A bare `-W` is refused in the library's words.
+**Alternatives:** *Refuse unknown warning names* — the names are clang's and gcc's, hundreds of them,
+and every one only asks for a diagnostic. *Implement `-Werror=<name>`* — cmit's warnings carry no
+names to select by.
+**Why:** a warning option never changes the program cmit makes, only what it says, and cmit's set of
+warnings is fixed and always on: accepting `-Wall` changes nothing and claims nothing false. `-Werror`
+does change the outcome, so it is honoured; an option whose effect cannot be given is refused.
+
+## D2125. The `-f` family: `freestanding`, `hosted`, `wrapv`, `no-wrapv` and `check` honoured; four that ask for what cmit already does accepted; the rest refused
+*2026-12-18 · `cmit.md` § The `cmit` command, § Arithmetic*
+
+**Question:** which `-f` features does cmit take?
+**Decision:**
+- Honoured: `-ffreestanding` (`__STDC_HOSTED__` 0, `main` an ordinary function, through
+  `freestanding`), `-fhosted` (undoes it), `-fwrapv`, `-fno-wrapv`, and cmit's own `-fcheck`, which reach
+  lowering's `LowerOptions`. The last of each pair counts.
+- Accepted with no effect: `-fno-builtin` and `-fno-builtin-<name>` (cmit treats no library function
+  as a builtin), `-fno-strict-aliasing` and `-fstrict-aliasing` (cmit emits no alias classes, D47; the
+  second is a permission it does not use), and `-ffp-contract=off|on|fast|fast-honor-pragmas` (cmit
+  contracts nothing, `cmit.md` § Floating point; `off` is what it does and the rest are permissions).
+- `-ffp-contract=` with another value: "invalid value '<v>' in '-ffp-contract=<v>'; cmit takes off,
+  on, fast and fast-honor-pragmas". Any other `-f` word is an unknown option (`-fPIC`, `-fcommon`,
+  `-fbuiltin`, a value after `=` on a feature that takes none), and so is a bare `-f`'s refusal in the
+  library's words.
+**Alternatives:** *Accept every `-f` word* — `-fPIC` or `-fcommon` would then claim a code model
+or a linkage cmit has not been checked to give.
+**Why:** each accepted name is either done or already true of every program cmit makes; a name whose
+truth has not been established is refused rather than assumed.
+
+## D2126. `-march=` is taken only where it names the machine cmit already makes code for
+*2026-12-18 · `aarch64.md` (the M1 baseline, D39)*
+
+**Question:** what does cmit do with `-march=`?
+**Decision:** `-march` is joined only (`-march=<arch>`), checked once the target is chosen. On
+aarch64-darwin, `-march=native` is accepted: cmit's code is for the Apple M1's features, which every
+Mac that runs it has, so "this machine's features" asks for nothing cmit does not give. Every other
+name is refused: "'-march=armv8-a' names a machine cmit does not make code for: its aarch64-darwin
+code is for the Apple M1's features, and the one -march it takes is native". On another target
+every `-march` is refused: "'-march=native': cmit makes code for one bitty8 machine and takes no
+-march for it".
+**Alternatives:** *Accept `armv8.5-a` and later* — FP16, which the M1 baseline uses, is optional in
+every Armv8 version, so no `armv8.x-a` name promises the instructions cmit emits. *Accept every name
+and ignore it* — `-march=armv8-a` asks for code a Cortex-A53 runs, which cmit's LSE atomics are not.
+**Why:** an architecture flag is a promise about which instructions appear, and cmit keeps only the
+one it can.
+
+## D2127. `-x c` reads every later input as C; `-x none` reads by name again
+*2026-12-18 · `cmit.md` § The `cmit` command*
+
+**Question:** what does `-x` do in cmit?
+**Decision:** `-x c` (or `-xc`) makes every input after it a C source whatever its name, `.o` and
+`.a` included, as gcc's does; `-x none` restores reading by name. Any other language is refused:
+"'-x c++' names a language cmit does not compile; it takes -x c and -x none".
+**Alternatives:** *Accept and ignore `-x c`* — `-x c t.h` would then refuse `t.h` as not C, which is
+exactly what the flag says not to do.
+**Why:** cmit compiles one language, so `-x` either names it or is refused.
+
+## D1820. `typeof` and `typeof_unqual` keep their spelling in the token; `__typeof_unqual__` is the GNU form
+*2026-12-18 · `c23.md` § 3.4 · extends D769, D1633*
+
+**Question:** how do the C23 keywords enter the token stream beside `__typeof__`?
+**Decision:** under C23 `typeof` and `typeof_unqual` are keywords whose token text is the spelling
+written, so a refusal says "expected '(' after 'typeof'" as clang does; before C23 they are
+identifiers. `__typeof_unqual__` and `__typeof_unqual` read as `typeof_unqual` in every edition, as
+`__typeof__` does. The node is D769's with `unqual: bool`; `typeof_unqual` drops every qualifier,
+`_Atomic` and an array's element qualifiers included (`unqual_deep`).
+**Alternatives:** *Normalise `typeof` to `__typeof__`* — the messages would name a keyword the program
+did not write.
+**Why:** it costs two names in the keyword list and keeps the diagnostics in the program's words.
+
+## D1821. A bit-field under `typeof` is refused with clang's text
+*2026-12-18 · `c23.md` § 3.4*
+
+**Question:** what does `typeof(s.bit)` say?
+**Decision:** "invalid application of 'typeof' to bit-field" (or `'typeof_unqual'`), at the operand,
+clang's words; the draft's "'typeof' applied to a bit-field" is replaced. Clang puts the place at the
+opening parenthesis, cmit at the operand's first token.
+**Alternatives:** *Keep the draft's words* — the brief for every C23 refusal is clang's text.
+**Why:** matching clang costs nothing here.
+
+## D1822. Variably modified `typeof` operands run where the declaration is reached; `auto` follows clang's accepts
+*2026-12-18 · `c23.md` § 3.4 · supersedes D1634 in part*
+
+**Question:** how is a variably modified operand evaluated exactly once, and which `auto` shapes are accepted?
+**Decision:** (1) the checker records, per `typeof ( type-name )` with a variably modified type, the
+type and the range of size slots it made, and per `typeof ( expression )` of such a type the
+expression; the generator evaluates them once where a block-scope declaration, a cast or a `sizeof`
+holding the specifiers is reached, before the declarators' own sizes. (2) `auto` is read as clang
+`-std=c23` reads it and not as D1634's one-plain-declarator draft: a parenthesised name or a chain of
+pointers (`auto *p = &x`) is accepted, several declarators are each deduced and must agree, and the
+refusals are clang's (§ 3.4). The initializer is checked once, to deduce the type, and its value is
+handed on (`scalar_init_of`). Atomic is dropped from the deduced type, which clang does not do.
+**Alternatives:** *Refuse derived and multiple declarators as D1634 did* — it would refuse programs
+clang takes, with no safety gain. *Check the initializer twice* — it would report every error twice.
+**Why:** a front end for architecture research should accept what the reference compiler accepts.
+
+## D1823. A name in its own `auto` initializer is refused by name, not by symbol
+*2026-12-18 · `c23.md` § 3.4*
+
+**Question:** how is "the initializer names the object being declared" found when the object has no type yet?
+**Decision:** while the initializer is checked the checker holds the name and the symbol count; a use
+of that name resolving to no symbol, or to one older than the count, is refused. A declaration of the
+same name made inside the initializer (a statement expression) is a newer symbol and is allowed.
+**Alternatives:** *Declare the object with an error type first* — it would hide other errors in the initializer.
+**Why:** it is clang's rule, including an outer `x` that the new `x` shadows.
+
+## D1824. `auto` beside other storage classes asks for inference; at file scope it declares an ordinary object
+*2026-12-18 · `c23.md` § 3.4*
+
+**Question:** what do `static auto x = 1;` and a file-scope `auto x = 1;` mean?
+**Decision:** under C23 `auto` beside `static`, `register` or `extern`, in either order, with no type
+specifier, asks for inference; with a type specifier it is refused "cannot combine with previous
+'static' declaration specifier". At file scope an inferring `auto` is no storage class. Under C17
+nothing changes. A function definition with an inferred return type is refused.
+**Alternatives:** *Keep "at most one storage class"* — C23 §6.7.1 allows the combination.
+**Why:** it is the standard's and clang's behaviour.
+
+## D1840. `constexpr` is a flag on the specifiers beside the storage class, not a storage class
+*2026-12-18 · `c23.md` § 3.3 · extends D1632*
+
+**Question:** how does the parser hold `constexpr`, which stands alone or beside `auto`, `register` and `static`?
+**Decision:** `Specs.is_constexpr` and `constexpr_span`; `Specs.storage` keeps the other class. `constexpr` is a
+keyword under C23 and an identifier before it. It is refused, at the `constexpr` token whichever came first,
+beside `typedef` ("typedef cannot be constexpr"), `extern` and `_Thread_local` ("cannot combine with previous
+'…' declaration specifier"); in a parameter ("function parameter cannot be constexpr"); in a member or a
+type name ("type name does not allow constexpr specifier to be specified"); on a function, a prototype
+and an empty declaration ("'constexpr' can only be used in variable declarations"). Written twice it is accepted.
+**Alternatives:** *A fifth storage-class string `"constexpr"`* — it would leave nowhere for `static constexpr`.
+**Why:** the combinations are independent facts, and clang's words and places follow from keeping them so.
+
+## D1841. A `constexpr` initializer's scalars are folded as the subobject they initialize
+*2026-12-18 · `c23.md` § 3.3*
+
+**Question:** where is the member-by-member folding done, given brace elision and designators?
+**Decision:** inside the checker's one initializer walk (`fill`, `element`, `designate`), which keeps the byte
+offset of the subobject it is at; `scalar_init_of` hands each scalar, with the subobject's declared type, to
+`cx_scalar`. An expression inside the initializer (a compound literal's own braces) is checked with the folding
+suspended.
+**Alternatives:** *A second walk over the initializer to build a tree* — it would repeat brace elision and
+designators, and the two would disagree.
+**Why:** the walk already decides which subobject each item initializes; folding at that place cannot be wrong
+about it.
+
+## D1842. Only a `constexpr` object a use needs in memory is made
+*2026-12-18 · `c23.md` § 3.3 · extends D1632*
+
+**Question:** when does a `constexpr` object become a global or a slot?
+**Decision:** the checker marks the symbol `materialise` where a use needs the object: its address is taken, an
+unfolded part of it is read (`convert` of an `EInfo` that is part of one and was not folded: the whole struct
+copied, an array decayed, a bit-field, a union's other member, an element at a variable index), or its initializer
+was another expression. The lowering skips a `constexpr` declaration not so marked, at file scope, in a block
+and `static` in a block, so an unused or value-only object is not in the IR. A marked one is made once, by the
+ordinary declaration code.
+**Alternatives:** *Make every one, as clang makes a block's* — the point of `constexpr` is that a value use costs
+nothing. *Make it where the first address is taken* — in a block that point may not dominate the later uses.
+**Why:** the checker sees every use before the lowering starts, so the decision is exact and costs no second pass.
+
+## D1843. A file-scope `constexpr` object has internal linkage
+*2026-12-18 · `c23.md` § 3.3*
+
+**Question:** what linkage has `constexpr int x = 1;` at file scope?
+**Decision:** internal, as `static` gives, and an internal constant global when it is made. clang does the same
+(`@g2 = internal constant i32 6`, none for an unused one); `extern constexpr` is refused (D1840).
+**Alternatives:** *External, as an unqualified file-scope object has* — two units each with one would clash at link.
+**Why:** it matches clang and a header's `constexpr` constants must be definable in every unit.
+
+## D1844. Exact representability, and where it differs from clang
+*2026-12-18 · `c23.md` § 3.3 · extends D1632*
+
+**Question:** what does "exactly representable" (§6.7.2p5) mean for each kind of target and source?
+**Decision:** an integer source must lie in the integer target's range (`_Bool` 0 or 1, `_BitInt` at its width, an
+enum in its compatible type); an integer into a floating type must survive the round trip; a floating source must
+convert to the target's format raising nothing (`float_converts_exactly`: `0.1` to `float`, `1e300`, `1e-46`
+refused; `0.5`, `-0.0`, infinities and NaNs accepted); a floating or complex source into an integer or `_Bool`
+target is refused whatever its value ("constexpr initializer for type 'const int' is of type 'double'", clang's
+reading); a pointer takes only a null pointer constant ("constexpr pointer initializer is not null", at the
+declarator); **a complex target has each part held to its format, which clang does not check** (it accepts
+`constexpr _Complex float c = 0.1;`) — the standard says each value must be exact. The words are clang's,
+with a floating value written `%e`. Differences: an array type is written `int [2]` and `float _Complex`
+(cmit's `show`), `_Bool` for clang's `bool`, and a source's `const` is kept only where the expression
+was written with it.
+**Alternatives:** *Copy clang's complex omission* — it is a gap in clang, not a rule.
+**Why:** one constraint, checked the same at every width and kind.
+
+## D1845. A member and a constant-index element of a `constexpr` object are constant expressions
+*2026-12-18 · `c23.md` § 3.3*
+
+**Question:** C23 names only some of these constant expressions; clang folds the rest as an extension with a
+`-Wgnu-folding-constant` warning under `-pedantic`. What does cmit do?
+**Decision:** they are constant expressions of their kind (an array size, a case label, a bit-field width, an
+enumerator, a `_Static_assert` operand, a static initializer), with no warning, as § 3.3 says. An index out of
+range or not constant makes the element no constant ("must be initialized by a constant expression" when it
+initializes a `constexpr`).
+**Alternatives:** *Warn as clang does* — cmit prints no `-pedantic` warnings for this.
+**Why:** the extension is accepted by clang under its default; the value is known.
+
+## D1846. A `constexpr` pointer or `nullptr_t` object folds to the null pointer
+*2026-12-18 · `c23.md` § 3.3*
+
+**Question:** an integer constant is a `value`; what is a null pointer's?
+**Decision:** `Typed.nullp` carries a null pointer constant of a pointer or `nullptr_t` type from the checker to the
+lowering, which reads a name, member or element so marked as `ptr null`. A `constexpr` pointer object is a null
+pointer constant.
+**Alternatives:** *Load it from the object* — a static initializer could not hold it, and the object would always be made.
+**Why:** a null pointer's one value needs no memory.
+
+## D1847. A union's other member and a bit-field are read from the object
+*2026-12-18 · `c23.md` § 3.3*
+
+**Question:** what folds when a leaf was written as one type and read as another?
+**Decision:** a leaf is kept with the type it was folded as, and a read folds only where the read type is the same;
+otherwise the object is made and the load is from memory. A bit-field's leaf is kept `opaque` and a read of a
+bit-field member is never folded, so a union's member that overlays it is read from memory too.
+**Alternatives:** *Reinterpret the bits* — it would repeat the target's layout rules in the checker.
+**Why:** memory has the answer, at the cost of one global where this happens.
+
+## D1848. An aggregate initialized by another expression is copied, or left unfolded
+*2026-12-18 · `c23.md` § 3.3*
+
+**Question:** `constexpr struct S t = s;` and `constexpr struct S t = (struct S){…};`?
+**Decision:** from another `constexpr` object the leaves are copied; from anything else (a compound literal) the
+object is accepted as clang accepts it, nothing is folded, and it is made. A file-scope object so initialized is
+refused by the lowering's own existing limit ("cmit cannot lower a struct initialized from an expression in a
+static initializer yet"), as it is for any object; a block-scope one works.
+**Alternatives:** *Refuse it as no constant* — clang accepts both.
+**Why:** accept what clang accepts, fold only what is known.
+
+## D1849. A string folds to one leaf for each character
+*2026-12-18 · `c23.md` § 3.3*
+
+**Question:** how does `constexpr char s[] = "abc";` fold?
+**Decision:** each character of the literal is a leaf at its offset, wrapped to the element type; the terminator and
+the rest of a longer array are zero. Narrow, UTF-8 and wide strings alike.
+**Alternatives:** *Leave a string unfolded* — `s[1]` is a constant in clang.
+**Why:** the bytes are in the literal.
+
+## D1850. `{}` initializes any object under C23
+*2026-12-18 · `c23.md` row 24*
+
+**Question:** `constexpr struct S s = {};` is the way to zero a `constexpr` object, and cmit refused `{}` (P11).
+**Decision:** under C23 an empty initializer list is accepted for any object the list may initialize; before C23
+the refusal and its words stay. Row 24 stays partial: a variable-length array's initializer is refused whatever it holds.
+**Alternatives:** *Accept it only for `constexpr`* — a rule about one declaration's storage class has no place in §6.7.11.
+**Why:** it is the standard's rule and the part needs it; the lowering already zero-fills what the list leaves out.
+
+## D1860. `[[ ]]` is read where the preprocessing tokens become C tokens, as the one token a GNU `__attribute__` list is
+*2026-12-19 · `c23.md` § 3.6, row 29 · refines D1635*
+
+**Question:** where do two `[` in a row become an attribute-specifier, given that D1635 says "the parser"?
+**Decision:** `convert` (`ctoken.sysl`) reads them, as it already reads `__attribute__((…))`, into one `Attr` token
+holding the attributes (`Attr.std_syntax`, `prefix`, `parens`, `slot`). Still no `[[` token: no expression,
+declarator or initializer begins with `[`, so two `[` in a row can only open an attribute, and `a[b[0]]` (`[b`, `[0`)
+is untouched; digraphs count. The closing `]]` is found by bracket depth, so a `]]` in a string or a nested
+subscript of an argument does not end it. The parser then places the token where §6.7.13.2 allows one and gives it
+a slot (`Entity`, `Type`, `Statement`): after a declarator's name it is the entity's, after a type specifier, a
+pointer's `*`, an array or function declarator, or a tag's `}` it is a type's, at a statement it is the statement's.
+The checker refuses a standard attribute in a slot it does not fit, with clang's words. The edition test is in
+`convert` too (`-std` before C23 and the token outside the unit's own file is refused; headers read it in every edition).
+**Alternatives:** *A parser-side recogniser at each of the positions* — it needs the preprocessing tokens again for
+each argument list and a second copy of the GNU path's argument splitting; the parser's Attr handling is by token.
+**Why:** one representation for both spellings means `gnu::x` is `__attribute__((x))` with no second table, and the
+parser's existing attribute positions are reused. The condition D1635 wanted (a subscript never breaks) holds.
+
+## D1861. The standard attributes are checked for shape and recorded; their effects are part 11b's
+*2026-12-19 · `c23.md` § 3.6, row 30*
+
+**Question:** what does the syntax part do with `deprecated`, `nodiscard`, `maybe_unused`, `fallthrough`,
+`noreturn`, `unsequenced` and `reproducible`?
+**Decision:** each is argument-checked with clang's wording: `deprecated`/`nodiscard` take no argument or one string
+literal (adjacent narrow literals join); `deprecated()` is "parentheses must be omitted…"; more than one is "takes no
+more than 1 argument"; the others "attribute 'x' cannot have an argument list". `noreturn` and `_Noreturn` set the
+same fact as the `_Noreturn` specifier (the spelling `[[_Noreturn]]` also draws clang's deprecation warning); a
+misplaced `[[noreturn]]` is an error where GNU's is a warning, as clang has it. The rest are recorded in
+`AttrAsks.std` (`StdAsks`: place and message of each) and have no effect. Unprefixed names that are not standard
+(`[[aligned(8)]]`) are unknown; `gnu::`/`clang::` go through `attr_use`; any other prefix warns "unknown attribute
+'p::x' ignored".
+**Alternatives:** *Also refuse `unsequenced`/`reproducible` on non-function declarations now* — the standard makes it
+undefined, not a constraint, and Apple clang 21 does not know the attributes to compare with.
+**Why:** the shapes are constraints, so they are refused where written; the effects are a separate piece of work.
+
+## D1862. `__has_c_attribute` takes `prefix::name`
+*2026-12-19 · `c23.md` § 3.6, row 31 · applies D1637*
+
+**Question:** how is the query's name spelled and answered?
+**Decision:** a name is `name` or `prefix::name` (two adjacent colons; the lexer has no `::`), in a condition, in a
+macro body and anywhere else the preprocessor answers a query. Table M.1's date (`202311L`) for the eight standard
+names and their `__x__` spellings; `gnu::` and `clang::` names answer 1 where `has_attribute` does; everything else
+0. The answer carries the `L` clang prints. `query_value` carries the number; `query_answer` stays a Boolean.
+**Alternatives:** *Answer a prefixed name with the unprefixed table* — `[[gnu::aligned]]` and `[[aligned]]` differ.
+**Why:** D1637's table, and D764's rule that the answer is what cmit reads.
+
+## D1863. Where cmit's `[[ ]]` differs from clang's
+*2026-12-19 · `c23.md` § 3.6*
+
+**Decision:** (1) before C23 the syntax is an error ("attribute syntax '[[ ]]' is a C23 feature"); clang accepts it as
+an extension with a warning (D1635). (2) `gnu::packed` and other GNU names after a tag's `}` still apply, as
+`__attribute__` does; clang refuses them there. (3) a statement attribute other than `fallthrough` is refused with
+clang's text; the diagnostic's column is the attribute name, clang's the same for these, but for an argument-list
+error clang points at the `(` and cmit at the name. (4) `__has_c_attribute` answers the standard's date for
+`nodiscard`, `fallthrough`, `maybe_unused`, `noreturn`, and 202311 for `unsequenced`/`reproducible` where Apple clang 21
+gives older dates or 0 (D1637). (5) A malformed list is cmit's own wording ("expected an attribute name, found 'x'",
+"expected ']]' to close the attribute specifier"); clang says "expected ']'"/"expected identifier".
+**Why:** recorded so the corpus and tests state which differences are deliberate.
+
+## D1870. `deprecated` warns at every use, in `[[ ]]` and GNU spellings alike
+*2026-12-19 · `c23.md` § 3.6, row 30 · applies D1636, supersedes D767 for `deprecated`*
+
+**Question:** what does a use of a deprecated entity draw, and where is it silent?
+**Decision:** `[[deprecated]]` and `[[deprecated("why")]]`, `gnu::deprecated`, and GNU's `__attribute__((deprecated))`
+(with up to two string arguments, the second being a replacement clang does not show) are one thing, kept on the
+entity: a function, object, typedef, struct, union or enum tag, enumerator or member. Every use draws clang's warning
+at the use, `'f' is deprecated` with `: why` when the message is not empty (`deprecated("")` has none). A use is a name
+in an expression (calls, `&f`, `sizeof`, `_Generic`, `typeof` included), a typedef name or a tag in a declaration with
+declarators (a definition's own declarators too: `struct [[deprecated]] A {…} av;` warns of `A`), a member read by `.`
+or `->`, and a member initialized by designator or by position. A redeclaration may add `deprecated`; later ones keep
+it; the latest one written gives the message, and one written with none removes an earlier message, as clang does. A
+declaration that is deprecated, its first declarator's `deprecated` included for the specifiers they share, is
+silent for the uses in its types, its initializer and its body, and so is the body of a function an earlier
+declaration deprecated, and the members of a deprecated tag. Nothing is said for a use in a header, where clang is
+silent (the SDK's `sprintf` and friends warn in the unit's own file only). A tag declared alone (`struct S;`), a
+definition without declarators and a redeclaration are no use; `__builtin_offsetof` is none either, as in clang.
+`attr_use` moves `deprecated` from Ignored to Honoured, which `__has_attribute` answers 1 to as before. D767's row
+for `deprecated` is superseded; its other rows stand (`warn_unused_result`, `unused`, `availability`).
+**Alternatives:** *Warn in headers* — clang does not, and an SDK inline function using a deprecated one would draw
+a warning no program can fix. *A typedef declared with a deprecated tag definition is itself deprecated* (clang does
+that for `typedef struct [[deprecated]] B {…} Bt;`) — it is an accident of clang's attribute handling, not what §6.7.13.3
+says, and it would warn of every use of the typedef. *Warn at the declaration of a deprecated entity's redeclaration* —
+clang does not.
+**Why:** §6.7.13.3 asks for "a diagnostic message encouraging the programmer to avoid using it"; clang's rules are
+the ones programs already meet, so matching them is the right choice, and the one place cmit differs is the accident.
+
+## D1871. `nodiscard` warns of a discarded result; the placement warnings are clang's
+*2026-12-19 · `c23.md` § 3.6, row 30 · applies D1636*
+
+**Question:** when is a result discarded, and what silences or extends the warning?
+**Decision:** `nodiscard` and `nodiscard("why")` are kept on a function, on a function pointer object, and on a
+struct, union or enum tag. A call whose value is discarded draws `ignoring return value of function declared with
+'nodiscard' attribute` (`: why` appended): at an expression statement, the first and third clause of a `for`, and the
+left operand of a comma anywhere (the right operand of a comma statement is the statement's value). Parentheses
+are transparent; a cast to a type other than `void` warns at the cast; a cast to `void` silences it; a conditional
+warns only when both arms would, at the second. A function that says nothing takes its return type's rule: a
+`nodiscard` tag draws `ignoring return value of type 'R' declared with 'nodiscard' attribute`, naming the tag
+without `struct`, also through a typedef; the function's own attribute wins. A call through `*f`, `&f`, a generic
+selection's choice or a function pointer that was declared with the attribute warns; a plain pointer assigned from a
+`nodiscard` function does not (the attribute is on the entity, not the type). Where it does not apply, clang's
+warnings: a variable, member, enumerator, parameter or label draws `'nodiscard' attribute only applies to Objective-C
+methods, enums, structs, unions, classes, functions, function pointers, and typedefs`; a function pointer object
+`only applies to functions, classes, or enumerations` and keeps it; a typedef `'[[nodiscard]]' attribute ignored when
+applied to a typedef; consider using '__attribute__((warn_unused_result))' or '[[clang::warn_unused_result]]'
+instead`; a function or pointer returning void `attribute 'nodiscard' cannot be applied to functions without return
+value`, and drops it. GNU's `warn_unused_result` stays Ignored (D767): it has a text of its own and is no part of
+this piece.
+**Alternatives:** *Warn at the call's `)`* — clang warns at the callee's start, so do the tests. *Make `warn_unused_result`
+honoured too* — the SDK marks `reallocf` and a dozen calls with it, so programs that ignore them would start
+drawing warnings; that is a change of its own with its own corpus.
+**Why:** §6.7.13.5 recommends the diagnostic; clang's contexts and wording are the ones to match.
+
+## D1872. `fallthrough` is placed by the structure of the `switch`
+*2026-12-19 · `c23.md` § 3.6, row 30 · applies D1636*
+
+**Question:** what does "directly precedes a label of the same `switch`" mean in a syntax tree?
+**Decision:** the parser keeps `[[fallthrough]];` (and GNU's `__attribute__((fallthrough));`, and `gnu::`/`clang::`) as an
+empty statement carrying the attribute's place (`Stmt.fall`). Entering a `switch` the checker scans its body with
+"a label follows" as a fact passed down: a statement followed, past empty statements and empty blocks, by a `case` or
+`default`; a compound statement's last statement takes what follows the compound; both branches of an `if` take what
+follows it; a `case`/`default`/named label takes what follows its statement; a loop's body is followed by the loop, so
+nothing; a nested `switch` is scanned when it is reached, and its end is followed by nothing. A fallthrough statement
+the scan did not mark draws `fallthrough annotation does not directly precede switch label` where it stands; outside
+every `switch` it is `fallthrough annotation is outside switch statement`, at the attribute's name. The attribute before
+a statement that is not empty is `'fallthrough' attribute only applies to empty statements`, before a `case` or
+`default` `'fallthrough' attribute is only allowed on empty statements`, and on a label, or on a declaration, `cannot be
+applied to a declaration`; GNU's with arguments is `takes no arguments`. GNU's `fallthrough` moves to Honoured. cmit
+makes no implicit-fall-through warnings (`c23.md` § 3.6).
+**Alternatives:** *A control-flow graph pass like clang's* — it would answer for unreachable code and `goto`, but cmit's
+checker builds none, and the structural rule agrees on every placement a program writes. *Check it in the parser* —
+the `switch` is known to the checker, not the parser.
+**Why:** the structural rule is exact for reachable code, and clang's own diagnostic names what it means: the
+statement just before a label.
+
+## D1873. `unsequenced` and `reproducible` take no part in cmit's types
+*2026-12-19 · `c23.md` § 3.6, row 30 · applies D1636*
+
+**Question:** how do the two attributes enter type compatibility (§6.7.13.8.1)?
+**Decision:** they are accepted wherever they were, recorded in `AttrAsks.std`, and **change no compatibility
+decision and no code**. Two declarations of a function that differ in them, a pointer to an attributed function type
+assigned to or from one without, a typedef of a function type with the attribute declared both ways, and a parameter
+of a pointer to an attributed function type redeclared without: all agree, silently. A definition is not checked
+against them, and they are not refused on what is no function (D1861). EMIT's IR for a function and its calls is the
+same with and without them (tested). Apple clang 21 knows neither attribute ("unknown attribute 'unsequenced'
+ignored"), so there is no clang behaviour to match. GCC 16, the one compiler here that implements them, accepts every
+one of those combinations with no diagnostic even under `-Wall -Wextra -pedantic`, and that is what is matched. cmit's
+types (`TFunc`) carry no attribute, which is the other half of the reason: adding a field would make each type
+comparison pay for a property nothing consults, and D1636 forbids acting on it.
+**Alternatives:** *Make them part of the function type, so a mismatch is `conflicting types`* — it refuses programs the
+one implementation of them accepts, and a header written for GCC 15 or later would stop compiling. *Warn where a pointer
+to a plain function is assigned to a pointer to an attributed type* — the promise that the function is effect-free is
+the programmer's, and a warning would be a guess about it.
+**Why:** the attributes are promises, not facts the checker can establish, so the checker gives them no weight.
+
+## D1874. Where cmit's attribute effects differ from clang's
+*2026-12-19 · `c23.md` § 3.6*
+
+**Decision:** (1) `struct [[deprecated]] S7 *p;` (an attribute where a tag is only used) is an error in clang
+("an attribute list cannot appear here"); cmit reads it (D1860) and warns of the use. (2) `typedef struct [[deprecated]]
+B {…} Bt;` does not make `Bt` deprecated (D1870). (3) A `nodiscard` on a function pointer member is the member
+warning and does nothing; clang keeps it for calls through the member. A call through a member function pointer is
+never discarded-warned. (4) A statement expression's last statement is its value, so `({ f(); });` does not warn where
+clang does; and `(*nfp)();` warns at the `*`, clang at the `(`, since cmit drops the parentheses. (5) A
+fallthrough statement after `break`, `goto` or `return` in the same block, with something other than a label after it,
+draws the error; clang's control-flow pass sees the code as unreachable and is silent. (6) `[[clang::fallthrough]]` is
+read like `gnu::fallthrough` (D1872); Apple clang's C mode calls it unknown. (7) Clang gives a deprecated
+enumerator in a `case` label its own flag (`-Wdeprecated-declarations-switch-case`); the text is the same and cmit has
+one warning for it. (8) The notes clang prints under a warning
+(`note: 'f' has been explicitly marked deprecated here`) are not made.
+**Why:** recorded so the tests and the corpus state which differences are deliberate.
+
+## D1880. An array of a qualified type is so qualified, in every edition
+*2026-12-22 · `c23.md` § 3.9*
+
+**Question:** §6.7.4.1p10 (C23) makes an array type with qualified elements itself qualified, so
+`const int (*p)[3] = &a;` is valid and `typeof_unqual` of a `const int[3]` is `int[3]`. Is it C23 only?
+**Decision:** the pointer rules hold in **every edition**: where two pointed-to types are compared (assignment,
+initialization, arguments, `==`, `<`, `-`, `?:`), an array's element qualifiers count as its own. Adding them is
+silent, dropping them "discards qualifiers" (`void *v = &ca;` among them, which cmit used to take without a word).
+`_Generic` and compatibility of the pointers themselves are unchanged, so `int (*)[3]` and `const int (*)[3]` stay
+two types. `_Atomic` elements stay a different array type. `typeof_unqual` already stripped the elements'.
+**Alternatives:** the C23 rule only under C23, refusing `const int (*p)[3] = &a;` before it, as the standard reads.
+**Why:** clang 21 reads it this way under `-std=c17` as under `-std=c23`, `-pedantic` among them, and the C17
+refusal protected nothing: no object can be written through the more qualified pointer.
+Where cmit differs: clang warns "pointer type mismatch" for `c ? p : &a` with `p` a `const int (*)[3]` and `a` a
+non-const array (and gives `void *`), though not for `c ? &a : &ca`; cmit gives `const int (*)[3]` to both.
+
+## D1881. What follows the list in C23's `va_start` is not looked at
+*2026-12-22 · `c23.md` § 3.9 (D1647)*
+
+**Decision:** `<stdarg.h>`'s C23 `va_start(ap, ...)` expands to `__builtin_va_start(ap, 0)`, and the builtin
+takes one or two arguments without reading the second. A macro's `...` given no argument draws no warning under
+C23 (§6.10.5p4). Where cmit differs from clang 21: clang checks what follows as an expression ("use of undeclared
+identifier"), refuses a third argument, and warns that the second is not the last named parameter; §7.16.1.4 says
+it is neither expanded nor evaluated, so cmit takes anything there silently. An array parameter's outermost size
+is now evaluated on entry to a definition, as clang does (`int a[n++]`); cmit used to drop it.
+
+## D1940. `#elifdef` and `#elifndef` are read in every edition
+*2026-12-22 · `c23.md` § 3.8; supersedes that half of D1639*
+
+**Question:** C17 has neither directive, and ignores an unknown directive in a skipped group. Are they C23 only?
+**Decision:** read in every edition. Before C23 each one draws clang's warning, "use of a '#elifdef' directive is a
+C23 extension", in a skipped group and after a kept one too.
+**Alternatives:** C23 only (D1639): under `-std=c17`, `#if 0` / `#elifdef YES` / `x` / `#endif` would give
+nothing, as a strict C17 reading has it.
+**Why:** Apple clang 21 reads them under `-std=c17`, with that warning, so a header written
+against clang that uses them must mean the same to cmit. The C17 program whose meaning differs is one that
+writes a directive C17 does not have inside a skipped group and relies on its being ignored.
+
+## D1941. An empty parameter at the edge of a `__VA_OPT__` operand takes no outer `##`
+*2026-12-22 · `c23.md` § 3.8*
+
+**Question:** with `#define P(X, ...) a ## __VA_OPT__(X b)`, what is `P(, 1)`?
+**Decision:** `ab`. The operand is substituted as a replacement list of its own (§6.10.5.1p7), in which `X`
+is beside no `##`, so it gives nothing and the operand is `b`; the outer `##` then pastes `a` and `b`. The
+same holds at the right edge, `__VA_OPT__(b X) ## c` giving `bc`.
+**Alternatives:** clang 21's `a b` and `b c`, which come of its substituting the operand in the same pass as the
+body, so the outer `##` is consumed by the empty `X`.
+**Why:** the standard's text, and `a ## b` not pasting is a surprise no program can want.
+
+## D1942. Misuse of `__VA_OPT__` is an error, in clang's words
+*2026-12-22 · `c23.md` § 3.8*
+
+**Question:** clang warns, and goes on, where `__VA_OPT__` is outside a variadic macro. What does cmit do?
+**Decision:** an error, "__VA_OPT__ can only appear in the expansion of a variadic macro": in the body of a
+macro without `...`, as a macro's or a parameter's name, after `#undef`, and in the text. `#undef __VA_ARGS__`
+is now refused too, with its own message. `#ifdef __VA_OPT__` answers that it is not defined, silently.
+**Alternatives:** clang's warning.
+**Why:** §6.10.5p5 is a constraint, and `__VA_ARGS__` is already refused. Where cmit differs from clang's text:
+for an operand left unclosed after a keyword cmit says "missing ')' after identifier" where clang names the
+keyword, and the note "to match this '('" carries its place in its words.
+
+## D2140. A64 counts bits with `cnt` and `addv`, at the operand's own view
+*2026-12-22 · `aarch64.md` § Data layout*
+
+**Question:** AArch64's scalar registers have no population count (before CSSC). How is `popcnt` selected?
+**Decision:** `fmov` into a SIMD register, `cnt v.8b`, `addv b`, `fmov` back, as clang does without CSSC. MIR
+has `MCnt` and `MAddv`, each over the view (`Fz`) its operand is in: `s` up to 32 bits (`fmov s, w` leaves the
+other four bytes zero, so they count nothing) and `d` at 64. Narrower and wider widths are legalisation's: a
+zero extension to 32 or 64 bits, and the sum of the 64-bit limbs' counts.
+**Alternatives:** the shift-and-mask expansion in integer registers (about a dozen instructions against four);
+CSSC's scalar `cnt` (ARMv8.9, which the M-series cores Darwin's baseline covers do not have); `uaddlv`, the
+same result for eight byte counts that cannot exceed 64; for 128 bits, both limbs in one register and
+`cnt v.16b`, as clang does, which needs a 128-bit register class and a rule that sees the value before it is
+split. `cnt v.16b` waits for vectors.
+**Why:** it is the shortest sequence on the baseline, and each step is an ordinary MIR form the allocator,
+the proofs and the encoder already understand.
+
+## D2141. The fuzzer writes `popcnt` under the back end's limits
+*2026-12-22 · `interpreter.md` § The fuzzer · supersedes D1013's `popcnt` clause*
+
+**Decision:** `Config.limits` no longer keeps `popcnt` out: selection compiles it (D2140).
+**Why:** D1013 names each limit so that it goes when the back end grows the feature.
+
+## D2040. C23 identifiers are UAX #31 and NFC, from the standard library
+*2026-12-22 · `c23.md` § 5, part 20 · carries out D1649*
+
+**Question:** what holds cmit's C23 identifier rule?
+**Decision:** `sysl.unicode`'s `is_xid_start`, `is_xid_continue` and `normalize(Form.Nfc, …)` (sysl 0.21.0 on),
+in `uax31.sysl`. The first character is XID_Start, `_` or `$`; the rest XID_Continue or `$`. Earlier editions
+keep Annex D's tables.
+**Alternatives:** *A table generated into cmit* — a private copy of what the library holds.
+**Why:** one source of Unicode data, and it moves with the library's Unicode version.
+
+## D2041. `$` is an identifier character under C23
+*2026-12-22 · `c23.md` rows 10–11 · supersedes D1649's `$` rule*
+
+**Question:** may `$` be in an identifier? The standard leaves it implementation-defined (§6.4.2.1).
+**Decision:** yes under C23, anywhere in an identifier, written as itself; a universal character name may not
+spell it ("character '$' cannot be specified by a universal character name", clang's words). It is no part of a
+pp-number. Before C23 cmit still refuses it.
+**Alternatives:** *Refuse it* (D1649) — clang and gcc both take it on this platform, and code and symbol names
+written for them use it. *Take it in every edition*, as clang does — it changes what C17 programs cmit accepts,
+which part 20 leaves alone.
+**Why:** matching clang is right here: the choice is implementation-defined, and refusing buys nothing.
+
+## D2042. Which names are checked for Normalization Form C
+*2026-12-22 · `c23.md` row 11*
+
+**Question:** clang 21 checks no identifier for NFC. Where does cmit check, and what does it say?
+**Decision:** every identifier that reaches the parser (pasted ones included), each macro's name and parameters,
+and the name `#ifdef`, `#ifndef`, `#elifdef`, `#elifndef`, `#undef` and `defined` take. Not a skipped group, a
+macro body never expanded, a literal or a comment. The message is cmit's own, an error: "identifier 'é' is not in
+Unicode Normalization Form C (C23 §6.4.2.1)".
+**Alternatives:** *Warn or stay silent, as clang does* — two spellings that look alike would name two things, the
+confusion the rule exists to stop. *Check every pp-token while lexing* — refuses text in skipped groups.
+**Why:** the standard requires NFC of identifiers, in directives as well as in the program.
+
+## D2043. A refused character is reported when it becomes a token of the program
+*2026-12-22 · `c23.md` row 11*
+
+**Question:** what does a character outside the identifier rule draw under C23?
+**Decision:** the lexer ends the identifier before it, so it is a token of its own, and it is reported when it
+reaches the parser, in clang's words: "character <U+20AC> not allowed in an identifier" where it is written
+against an identifier (the rest of that word is dropped, so one mistake is one diagnostic), "character <U+0301>
+not allowed at the start of an identifier" for one that may continue a name, and "unexpected character <U+1F600>"
+otherwise. ASCII keeps "stray '@' in the program", and so does every edition before C23.
+**Alternatives:** *Report while lexing* — `don’t` in an `#if 0` group would be refused, which clang takes.
+**Why:** a pp-token that is neither identifier nor punctuator is legal until phase 7 (§6.4p3).
+**Differences from clang 21:** clang also refuses such a character in a macro argument that is only stringized,
+and reads it into the name in a `#define`; cmit does neither. Clang takes superscripts and mathematical symbols
+(`x²`, `∂`) as an extension, with a warning; cmit refuses them, since they are not XID. Clang warns of U+200C and
+U+200D, which are XID_Continue; cmit is silent. Clang reads U+00A0 and its like as white space, with a warning;
+cmit refuses them, as it did before.
+
+## D2044. pp-numbers take XID_Continue characters; `'` separates only before ASCII
+*2026-12-22 · `c23.md` row 11*
+
+**Question:** what continues a pp-number under C23?
+**Decision:** XID_Continue characters and universal character names (§6.4.8, identifier-continue), not `$`. A
+`'` is a digit separator only before an ASCII digit or nondigit.
+**Alternatives:** *Any identifier character after `'`*, as before — `1'é'` would be one number; §6.4.8's grammar
+says nondigit, and clang reads a character constant there.
+**Why:** the grammar, and clang agrees.
+
+## D2045. Universal character names are held to the same rule
+*2026-12-22 · `c23.md` row 11*
+
+**Question:** what does a universal character name outside the rule draw under C23?
+**Decision:** the same messages as the character in UTF-8, reported where the name is lexed, as cmit's Annex D
+refusals are. A name equal to a UTF-8 spelling names the same entity, and `-E` writes the character.
+**Alternatives:** *Clang's recovery for one at the start* ("expected identifier or '('") — it says nothing about
+why.
+**Why:** one rule, one message, however the character is written. Stringizing `é` given as `\u00e9` still
+yields the character, where clang keeps the spelling.
+
+## D2110. An integer wider than 128 bits stays refused at a `cc c` boundary and by `va.arg`
+*2026-12-22 · `aarch64.md` § The calling convention; `a64/…/select.sysl` (`boundary_widths`)*
+
+**Question:** AAPCS64 treats a `_BitInt(N)` with N > 128 as an aggregate, passed by address and returned through
+`x8`. Does EMIT follow it on Darwin?
+**Decision:** no. It is refused at a definition, a declaration, a call of any form (after a `...` too) and at
+`va.arg`, each saying "and Darwin's convention places no integer wider than 128 bits". Apple clang 21 refuses the
+type itself ("signed _BitInt of bit sizes greater than 128 not supported"), so no compiler on the platform could
+be on the other side.
+**Alternatives:** *AAPCS64's by-address rule* — an ABI that nothing could check, which a later Apple rule may
+contradict. *The same between EMIT's own functions only* — `cc c` means the platform's C; `cc fast` is where
+EMIT's own choices go.
+**Why:** matching the platform is what `cc c` promises, and here the platform has no answer.
+
+## D2111. A `va.arg` of 65 to 128 bits is split in legalisation: round the list to 16, read two limbs
+*2026-12-22 · `aarch64.md` § The calling convention; `legal/…/table.sysl` (`va_pair_align`), `legalise.sysl`*
+
+**Question:** legalisation leaves no 128-bit register, and two `va.arg i64` alone would start one slot early
+whenever an odd number of 8-byte slots precede. How is a wide `va.arg` read?
+**Decision:** the target's table says the alignment such a slot takes (`va_pair_align`, 16 on A64; 0 elsewhere).
+Legalisation loads the list pointer, rounds it up with `ptr.addr` and `ptr.with_addr` (keeping provenance), stores
+it back, and reads two `va.arg i64`, low limb first. Integers of three limbs or more, and every width on a table
+naming no alignment, are refused as before. The interpreter lays a listed `i64 limb 0 of iN` (N > 64) at 16, so a
+legalised program answers as the original.
+**Alternatives:** *A new IR operation, or a limb mark on `va.arg`* — every pass, the parser and the verifier would
+learn it for one target's alignment. *`va.arg` of a one-field layout into a slot* — three memory operations more,
+and the interpreter would have to read a scalar argument as a struct. *Selecting the wide `va.arg` in A64* — a
+legalised module would hold an illegal type.
+**Why:** the split is ordinary IR that the verifier, the interpreter and the selector already understand, and the
+one target fact is one number in its table. LLVM's `va_arg` of `i128` is lowered in its back end per target,
+where no IR test can see it.
+
+## D2112. A variadic call passing a wide integer lists every argument after the `...` in its signature
+*2026-12-22 · `ir.md` § Calls (D420, D1760); `legal/…/legalise.sysl` (`listed_extras`)*
+
+**Question:** the limbs of an argument no signature lists arrive at the target as bare `i64`s, placed in two 8-byte
+slots. How does legalisation say they are one integer?
+**Decision:** where an unlisted argument after the `...` has two limbs, the call's signature lists every unlisted
+argument, so the limbs carry `limb k of iN`. A direct `call @f` becomes `call.indirect` of `@f`'s address, D420's
+own way of listing. Every other call is left as it was. The cost is `adrp`/`add`/`blr` for a `bl` at such a call.
+**Alternatives:** *A signature on `OpCall`* — a second place a direct call's type lives, for one case. *Peephole the
+indirect call of a constant back to `bl`* — worth doing for every such call, D420's structs included, and is a
+selection change of its own.
+**Why:** D420 already put "what an argument after the parameters is" in the signature; this uses it and adds no
+form to the IR.
+
+## D2113. cmit passes and reads `_BitInt`s wider than 64 bits through `...`
+*2026-12-22 · `c23.md` § 3.2; `cmit/…/lower_expr.sysl` · supersedes D1784*
+
+**Decision:** D1784's two refusals are removed: with D2111 and D2112 the back end places and reads them as Apple
+clang does (a 16-byte slot at 16-byte alignment), checked by objects of both compilers linked and run both ways.
+This also supersedes D1762's refusal of 65 to 128 bits after `...`.
+
+## D1920. A unit's own file reads a fixed underlying type under C23, with clang's refusals
+*2026-12-22 · `c23.md` § 3.9 (D810, D1642)*
+
+**Question:** which types may `enum e : T` name under C23, and what does each refusal say?
+**Decision:** every integer type cmit has, `bool` and `char` among them, qualifiers and `_Atomic` set aside;
+not a bit-precise type (`'_BitInt(5)' is an invalid underlying type`), not an enum, not a non-integer
+(`non-integral type 'float' is an invalid underlying type`). An enumerator outside `T` is refused, `enumerator
+value is not representable in the underlying type 'T'` when written and with the value when counted.
+Redeclarations get clang's `enumeration redeclared with different underlying type 'long' (was 'int')`,
+`enumeration previously declared with fixed underlying type` and `... with nonfixed underlying type`. Before C23
+a header keeps D810's texts. **Where cmit differs from clang 21:** `enum e : unsigned { A = -1 }` is refused,
+as §6.7.3.3p5 has it, where clang wraps it silently; `enum e : int x;` stays refused (the form declares the enum
+only alone), where clang takes it; `(enum b)2` is 1 (D811).
+**Alternatives:** *clang's leniency* — each is a silent change of value or a form C23 forbids.
+**Why:** it is the standard, in clang's words where clang has them.
+
+## D1921. An enum without a fixed type takes C23's types for wide enumerators
+*2026-12-22 · `c23.md` § 3.9 (D787, D1642)*
+
+**Question:** what types do enumerators past `int` have, during the list and after it?
+**Decision:** clang 21's reading of §6.7.3.3p12–p15. While the list is read: a written value `int` holds gives
+an `int`, another its expression's type; one not written has the previous one's type, or, where that cannot hold
+it, the next wider type of the same signedness (`long`/`unsigned long`, then `long long`). After it: all `int`
+where `int` holds every value (the enum compatible with `unsigned int`, or `int` with a negative one);
+otherwise every enumerator has the enum's type, compatible with the first of `unsigned int`, `unsigned long`,
+`unsigned long long` that holds them, `long` or `long long` with a negative one. **Where cmit differs:** a value
+counted past the largest type (`incremented enumerator value N is not representable in the largest integer
+type`) and a negative value beside one past `LLONG_MAX` (`enumeration values exceed range of largest integer`)
+are errors, where clang warns and changes the value. Before C23 D787 stands.
+**Alternatives:** *clang's wrap* — a silent wrong value.
+**Why:** it is the standard, and the types match clang's at every boundary.
+
+## D1922. A second definition in one scope is compared with the first, and the tag keeps the first
+*2026-12-22 · `c23.md` § 3.9 · settles D1648*
+
+**Question:** what is compared, and what does a mismatch say?
+**Decision:** the second definition is read on its own and compared member by member: names, order, types with
+qualifiers, bit-field widths, requested alignment, and the size, alignment and offsets they make. Untagged
+member types compare by their members. Enumerators compare by name and value in any order, with the named
+underlying type. A mismatch is clang 21's `type 'struct s' has incompatible definitions` (not "redefinition",
+which D1648 expected) with one note of the first difference; the tag keeps the first definition. A definition of
+a tag inside its own definition is `nested redefinition of 's'` in every edition: cmit used to take
+`struct s { struct s { int a; } m; };` and lay out a struct containing itself. A union's members must keep their
+order, as clang has it, though §6.2.7 does not ask it: which member `{ 1 }` initializes depends on it.
+**Where cmit differs from clang 21:** attributes that change no layout (`deprecated`, `maybe_unused`) may
+differ, where clang calls the types incompatible; zero-width bit-fields count only by the layout they make;
+members naming differently tagged incomplete types (`struct p *`/`struct r *`) differ, where clang accepts them.
+**Alternatives:** *compare layouts alone* — accepts renamed members. *Clang's attribute rule* — its own
+diagnostic calls it a current limitation.
+**Why:** §6.2.7p1 member by member.
+
+## D1923. Definitions of one tag in different scopes are compatible types under C23
+*2026-12-22 · `c23.md` § 3.9 (D1648)*
+
+**Question:** what may an inner scope's `struct s` do with the outer one's?
+**Decision:** where both have the same tag, are complete and compare equal by D1922, they are compatible:
+pointers convert, values assign, initialize and pass, `_Generic` matches. Untagged types stay distinct.
+Records that point to themselves are taken to agree while their members are compared. An incomplete inner tag,
+a struct against a union, and enums naming different underlying types stay incompatible, as clang has them.
+**Where cmit differs from clang 21:** `c ? in : outer` between two such structs is accepted (clang:
+"incompatible operand types", though it accepts the assignment).
+**Alternatives:** *same scope only* — refuses what §6.2.7 allows and clang takes.
+**Why:** it is the point of the improved tag compatibility.
+
+## D2150. The A64 rule check has its own time limit, 900 s
+*2026-12-22 · `a64/tests_rule_check.sysl`*
+
+**Question:** `rule_check_every_rule_refines` runs 22,011,688 assignments, each a run of the reference
+interpreter and three of the selected code. It took 107 s of CPU time alone and has passed at 290 s in a
+gate on a loaded machine, 10 s inside `sysl test`'s 300 s. How does it stop failing under load?
+**Decision:** `@test(timeout: 900)`, three times the slowest passing run seen, and a run's scratch is asked for
+once.
+**Alternatives:** *Split the cases over several tests* — every added template would change the counts in more
+than one of them, or the totals (cases, exhaustive, boundary, refused, assignments) would no longer be asserted.
+*`optimization = "2"` for `a64`* — 102 s of wall time against 117 s, too little to matter. *Fewer assignments* — less checked.
+*A block fill of a run's memory in place of `buf_filled`*, which pushes one byte at a time — with the scratch, 13%
+less CPU time, but it is the library's to fix, and is reported there.
+**Why:** the cost is the check itself, and nothing in it is waiting that could hang for minutes unnoticed: a
+template's run stops at 10,000 instructions.
+
+## D1960. `#embed` is read under C17 too, with a warning
+*2026-12-22 · `c23.md` § 3.7 · supersedes D1638's "Both are C23 only"*
+
+**Question:** what does C17 make of `#embed` and `__has_embed`?
+**Decision:** as clang 21: `#embed` works and warns "#embed is a C23 extension"; `__has_embed` and the three
+`__STDC_EMBED_*__` macros are there in every edition, without a word.
+**Alternatives:** *Refuse the directive* (D1638) — a header that asks `__has_embed` and then embeds would have
+to be answered "no" and its fallback compiled, where clang compiles the embed.
+**Why:** matching clang is right here: the directive's name was never free for a program to use.
+
+## D1961. The data blob is a braced list that holds the resource, constants around it included
+*2026-12-22 · `c23.md` § 3.7*
+
+**Question:** when are an embed's bytes kept whole, and when are they constants?
+**Decision:** `convert` keeps them whole (`CKind.Embed`, `InitKind.IEmbed`) where a braced list holds the
+resource and nothing else but integer constants from 0 to 127, which `prefix` and `suffix(, 0)` write; those
+join the blob. The checker keeps the blob for an array of `char`, `signed char` or `unsigned char` that the
+bytes fit, and writes it back as a list of constants for every other object, for one too short (so the excess
+is refused as any list's is) and for a `constexpr` object. The lowering gives the blob to the path a string
+literal's bytes take. Everywhere else the bytes are comma-separated `int` constants from the start.
+**Alternatives:** *Only the bare embed* (D1638) — the NUL-terminating `suffix(, 0)` would turn a megabyte into
+two million tokens. *Any constant around it* — a value past 127 converts differently by element type.
+**Why:** the common idiom stays fast, and every other use is the standard's token list by construction.
+
+## D1962. A resource is found as a header is, `<…>` through `-I` and the sysroot
+*2026-12-22 · `c23.md` § 3.7*
+
+**Question:** where is a resource searched for?
+**Decision:** as `#include` searches (D1638): a quoted name beside the including file first, then every
+directory. There is no `--embed-dir`. A `limit` of at most 16 MiB reads no further than it, so
+`#embed "/dev/urandom" limit(16)` ends.
+**Alternatives:** *clang 21's* — `<…>` searches only `--embed-dir`, not `-I`; a second set of directories that
+every build would have to name. *GCC's* `-I` and `--embed-dir` — the second flag can come when a program
+needs it.
+**Why:** one search rule for both directives is what a reader expects.
+
+## D1963. `#embed`'s refusals
+*2026-12-22 · `c23.md` § 3.7*
+
+**Question:** what is refused, and in which words?
+**Decision:** clang's words for the name ("expected \"FILENAME\" or <FILENAME>", "empty filename", "'x' file
+not found"), a parameter ("expected identifier", "expected '('", "cannot specify parameter 'limit' twice in the
+same '#embed' directive", "unknown embed preprocessor parameter 'x'") and `limit` ("expected value in
+expression", "invalid value '-1'; must be positive", "'defined' cannot appear within this context"). Another
+error inside `limit`'s expression is worded as cmit words it in an `#if`. An unbalanced operand says which
+closer was expected. Every vendor parameter, `clang::offset` and `gnu::` ones among them, is unknown: an
+error for `#embed`, and 0 from `__has_embed`. A resource longer than its array is refused as a list's excess
+is, where clang 21 drops the excess silently.
+**Why:** §6.7.11p2 makes the excess a constraint violation; `offset` is clang's own and can be added when a
+program asks.
+
+## D1964. `#embed`'s parameters are macro-expanded, their names too
+*2026-12-22 · `c23.md` § 3.7*
+
+**Question:** what is macro-expanded in the directive?
+**Decision:** as clang 21: a form that begins with neither `"` nor `<` is expanded whole; what follows the
+name is always expanded, so `limit(N)` and `prefix(M)` read macros, and a macro named `limit` renames the
+parameter (`__limit__` is how a header protects itself).
+**Alternatives:** *Expand the operands alone* — a macro that stands for a whole parameter would not work.
+**Why:** headers written against clang rely on it.
+
+## D1900. A compound literal's storage classes follow the declaration they stand for, compared with GCC
+*2026-12-22 · `c23.md` § 3.10 (D1646)*
+
+**Question:** what does cmit do with each form of `(storage-class type-name){…}`, and what is it compared with,
+Apple clang 21 `-std=c23` refusing every one of them ("expected expression")?
+**Decision:** the literal is the unnamed object that `SC T x = init` would declare where it stands (§6.5.3.6p5),
+compared with GCC 16. Messages are clang's for the same fault on a variable where it has one ("illegal storage
+class on file-scoped variable", "'_Thread_local' variables must have global storage", "address of register variable
+requested"), GCC's "address of register compound literal requested" where only a literal can be meant, and cmit's
+"'X' cannot appear in a compound literal" or "… in a type name". A `constexpr` literal that is not constant says
+"constexpr compound literal must be initialized by a constant expression".
+**Alternatives:** keep refusing as clang does (the plan's row 23 asks for the feature); refuse `auto` and `typedef`
+only, as § 3.10 said (`extern`, `inline` and `_Noreturn` have no meaning there either).
+**Why:** one rule covers every combination, and clang's words are what a user of this compiler reads elsewhere.
+
+## D1901. Where cmit's compound literals differ from GCC 16
+*2026-12-22 · `c23.md` § 3.10*
+
+**Decision:**
+- A `register` array literal, or array part of one, is refused at its conversion to a pointer, a subscript
+  included. GCC allows `(register int[]){1, 2}[0]` and `a[0]` of a `register` array; clang refuses `a[0]`, and the
+  conversion is undefined (§6.3.2.1p3). This also refuses the variable in every edition, which cmit accepted before.
+- A `constexpr` literal may declare a tag (`(constexpr struct { int a; }){1}`), which GCC refuses; C23 leaves it to
+  the implementation (§6.7p11), and cmit allows it for a `constexpr` declaration.
+- A constant-index element of a `constexpr` array literal is a constant expression, as for a named one (D1845).
+  GCC does not take it in a static assertion.
+- A `static` literal that is not `constexpr` is no value in a static initializer (`static int s = (static int){1};`),
+  as `(int){1}` is not in cmit. GCC takes it as an extension.
+
+## D1902. A compound literal with static storage is one object for each place it is written
+*2026-12-22 · `c23.md` § 3.10*
+
+**Question:** what names the global of a literal, so that each evaluation finds the same one?
+**Decision:** the expression node's identity, not where its source starts: a macro gives every literal it expands
+to one span, and §6.5.3.6 makes each an object of its own. This holds for file-scope literals of every edition,
+which shared one global when one macro wrote two.
+**Alternatives:** the span and an expansion count.
+**Why:** the checker already keys what it knows of an expression by its node.
+
+## D2130. `-E -dM` writes the macros as clang does, sorted by name
+*2026-12-22 · `cmit.md` § The `cmit` command*
+
+**Decision:** with `-E`, `-dM` replaces each input's tokens by its macros at the end of preprocessing: one
+`#define NAME body` or `#define NAME(a,b) body` line each (no space between parameters, `...` for a variadic
+list, a trailing space after an empty body), in the byte order of the names. `__DATE__` and `__TIME__`, built
+in in clang, are left out. A unit that fails writes nothing, as cmit's `-E` does. Without `-E`, `-dM` changes
+nothing. `-dD` and `-dI` stay unknown.
+**Where cmit differs from clang 21:** the set is cmit's own predefined macros (D761); clang prints the macros
+of a unit with errors.
+**Alternatives:** *definition order* — clang sorts, and a diff against clang's output needs the same order.
+
+## D2131. `-Wl,` words go to the linker; EMIT's linker takes `-e` and three words that change nothing
+*2026-12-22 · `cmit.md` § The `cmit` command; supersedes D2124 for `-Wl,`*
+
+**Decision:** a `-Wl,` word is a link input in its place. The system's linker gets it as written. EMIT's linker
+splits the words of every `-Wl,` in order, drops empty ones, and takes `-e <symbol>` (the last counts; the
+symbol written with its `_`, since a C name is one in Mach-O), `-dead_strip`, `-dead_strip_dylibs` and
+`-no_warn_duplicate_libraries`, which ask for nothing a program can tell; every other word is refused by name.
+A bare `-Wl,` is refused in the library's words, like a bare `-W`, though clang takes it. A flat (Bitty8) link
+takes none, and a product that links nothing refuses it as it does `-l` (D189).
+**Where cmit differs from clang:** clang warns "'linker' input unused" for `-Wl,` with `-c`; cmit refuses,
+as for every link input. EMIT's `-dead_strip` removes nothing.
+**Alternatives:** *ignore unknown words* — an `-rpath` or export list silently dropped makes a program that
+fails when run.
+
+## D2132. `-pedantic-errors` makes errors of the warnings cmit gives that clang counts as extensions
+*2026-12-22 · `cmit.md` § The `cmit` command*
+
+**Decision:** these, probed against `clang -pedantic-errors`, are errors under it: "declaration does not declare
+anything", "typedef requires a name", "variable length array folded to constant array as an extension", a
+`static` used in an external inline function, a K&R parameter's promoted type incompatible with a prototype, no
+argument for a macro's `...` before C23, `#embed`, `#elifdef` and `#elifndef` before C23, the `#pragma STDC`
+warnings, and `#warning` before C23, which keeps its warning and adds "#warning is a C23 extension". Every
+other warning stays a warning, `-Wno-error` changes nothing about these, and the extensions cmit accepts
+with no warning stay accepted, as under `-pedantic` (D2124). The flag is the target's (`Target.pedantic_errors`), so the preprocessor and checker raise the error
+themselves.
+**Alternatives:** *refuse `-pedantic-errors`* — builds pass it, and the listed diagnostics are honest answers.
+*Make every warning an error* — that is `-Werror`, and would fail code clang takes.
+**Where cmit differs from clang:** clang rejects further GNU extensions under it, and `-Wno-pedantic` takes
+some back.
+
+## D2133. `-w` silences every warning, over `-Werror` and `-pedantic-errors`
+*2026-12-22 · `cmit.md` § The `cmit` command*
+
+**Decision:** under `-w` no warning is printed or fails a unit, `-Werror` has nothing to raise, and no pedantic
+error is made, in either order, as clang does. Errors are unchanged. Both linkers' warnings are silenced too
+(the system's is passed `-w`).
+
+## D2134. `-ansi` is refused as C90; assembly is refused by name and by `-x`
+*2026-12-22 · `cmit.md` § The `cmit` command*
+
+**Decision:** `-ansi` means `-std=c89`, which cmit does not compile (D2121), so it is refused in those words even
+where a later `-std=` would override it, as a `-std=c89` is. A `.s` or `.S` input, `-x assembler` and
+`-x assembler-with-cpp` are refused: cmit has no assembler. `-x c` still reads any name as C.
+**Alternatives:** *pass assembly to clang* — the unit would be assembled by another compiler with its own
+predefined macros and headers, which cmit's command line does not describe.
+
+## D2135. The position-independence flags are accepted on Darwin, and `__PIC__` is 2
+*2026-12-22 · `cmit.md` § The `cmit` command*
+
+**Decision:** `-fPIC`, `-fpic`, `-fPIE`, `-fpie` and their `-fno-` forms are accepted on aarch64-darwin and
+change nothing: its code is always position independent, `-fno-pic` included, as clang's is. `__PIC__` and
+`__pic__` are predefined as 2, as clang defines them. On a target that makes no position-independent code
+(Bitty8) the four positive forms are refused unless a later `-fno-` takes them back.
+
+## D2136. `-dynamiclib` and `-shared` make a library with the system's linker; `.dylib` inputs are linked
+*2026-12-22 · `cmit.md` § The `cmit` command*
+
+**Decision:** `-dynamiclib`, and `-shared` as its synonym, pass `-dynamiclib` to the system's linker, which
+links cmit's objects into a library (`a.out` unless `-o`). A `.dylib` input is linked in its place. EMIT's linker
+makes executables linking only libSystem, so it refuses both, as a flat link does; a product that links nothing
+refuses `-dynamiclib`.
+**Alternatives:** *a dylib writer in EMIT's linker* — a linker feature of its own (exports, install names,
+binding between images), not a driver flag.
+**Where cmit differs from clang:** clang warns an unused `-dynamiclib` with `-c`; cmit refuses it.
+
+## D1980. `ckd_*` refusals are clang's words, one a call
+*2026-12-22 · `c23.md` § 3.13 (D1655)*
+
+**Question:** what does a refused `ckd_add` say, and how many things?
+**Decision:** clang 21's two messages: "operand argument to checked integer operation must be an integer type
+other than plain 'char', 'bool', bit-precise, or an enumeration ('T' invalid)" and "result argument to checked
+integer operation must be a pointer to a non-const integer type other than plain 'char', 'bool', bit-precise,
+or an enumeration ('T' invalid)". The first refusal is the only one: the operands before the result. An
+`_Atomic` result is refused, as clang refuses it. `bool` prints as `_Bool`, cmit's spelling of the type.
+**Alternatives:** *The design page's own wording* ("'ckd_add' operand has type 'char', which <stdckdint.h>
+does not take") — one more dialect for a program's build output to carry.
+**Why:** clang's words are what people search for. The design page is changed to match.
+
+## D1981. The `<stdbit.h>` and `<stdckdint.h>` headers read the same in every edition
+*2026-12-22 · `c23.md` § 3.14, § 3.16*
+
+**Question:** do the two headers, which C23 adds, work under `-std=c17`?
+**Decision:** yes, with their version macros, as clang 21's `<stdckdint.h>` does. `<stdbit.h>`, which clang
+lacks, follows it. `has_single_bit` answers `bool` (§7.18.12), where the design page said every count is
+`unsigned int`. A refused operand names its type: "'stdc_bit_width' operand must be an unsigned integer type
+other than bool ('int' invalid)".
+**Alternatives:** *Define nothing under C17* — a program that includes them has asked for them, and no C17
+name can clash, since the header's names are its own.
+
+## D1982. The families that count bits lower to `popcnt`, and each back end selects it
+*2026-12-22 · `c23.md` § 3.14 (D1654)*
+
+**Question:** `count_zeros`, `count_ones` and `has_single_bit` of a variable need a bit count, and AArch64
+counts bits only in its SIMD registers. Who expands it?
+**Decision:** the back end. cmit emits `popcnt`, and A64 selects it through `cnt` and `addv` (D2140).
+**Alternatives:** *Expand the count in cmit as shifts and masks* — the IR has the operation, a target may
+have the instruction, and the front end would hide what the back end can do better.
+
+## D1983. `<float.h>`'s signaling NaNs are `__builtin_nans` and its kin
+*2026-12-22 · `c23.md` § 3.16 (D1653)*
+
+**Question:** how are `FLT_SNAN`, `DBL_SNAN` and `LDBL_SNAN` written?
+**Decision:** as `__builtin_nansf("")`, `__builtin_nans("")` and `__builtin_nansl("")`, new in cmit under
+clang's names. Their payload is the one bit below the quiet bit (`0x7fa00000`, `0x7ff4000000000000`, clang's).
+A conversion to binary32 on the host would quiet one, so the constant's bits are made without it. Negation
+keeps it signaling; a conversion to another format quiets it, as the machine does. Clang 21 defines no
+`*_SNAN`, but C23 §5.2.5.3.3p28 requires them of a type that has signaling NaNs, which binary32 and binary64 do.
+**Alternatives:** *A union in the header* — not a constant expression, which the standard requires.
+
+## D1984. `<float.h>`'s `INFINITY` and `NAN` give way to `<math.h>`'s
+*2026-12-22 · `c23.md` § 3.16*
+
+**Question:** C23 puts `INFINITY` and `NAN` in `<float.h>`, and the SDK's `<math.h>` defines them too, in
+other words.
+**Decision:** `<float.h>` defines each only where it is not defined, and cmit's `<math.h>` undefines
+`<float.h>`'s before reading the SDK's, so the two include in either order with one definition and no
+redefinition.
+
+## D1985. `<uchar.h>`'s UTF-8 pair keeps its state in the `mbstate_t`'s last sixteen bytes
+*2026-12-22 · `c23.md` § 3.11 (D779)*
+
+**Question:** where do `mbrtoc8`'s waiting units and `c8rtomb`'s half-gathered code point live?
+**Decision:** beside `mbrtoc16`'s kept surrogate, in the last sixteen bytes of the `mbstate_t`, which no
+conversion state Darwin keeps reaches. Each is given one unit a call; `c8rtomb` refuses an overlong form, a
+surrogate or a value past U+10FFFF with `EILSEQ` at the unit that cannot follow, and the state is then clean.
+
+## D1986. `<stdatomic.h>` under C23, and the other headers' version macros
+*2026-12-22 · `c23.md` § 3.16 (D1653)*
+
+**Decision:** under C23 `ATOMIC_VAR_INIT` is undefined, and `<stdatomic.h>` adds `atomic_char8_t` and
+`ATOMIC_CHAR8_T_LOCK_FREE` over clang's predefines `__CHAR8_TYPE__`, `__CLANG_ATOMIC_CHAR8_T_LOCK_FREE` and
+`__GCC_ATOMIC_CHAR8_T_LOCK_FREE`, which cmit now states under C23 alone. `<limits.h>`, `<stdarg.h>`,
+`<stdatomic.h>`, `<stdint.h>`, `<float.h>` and `<uchar.h>` state `__STDC_VERSION_*_H__` as 202311L under C23
+only. `<stdint.h>`'s width macros are C23's alone, as `<limits.h>`'s are (D1705). Under C17 clang marks
+`ATOMIC_VAR_INIT` deprecated and warns at each use; cmit does not.
+
 ## D1610. A commutative operation's operands are in a canonical order of their terms, not by age
 *2026-12-17 · `optimizer.md` § The nodes · `opt/…/canon.sysl`, `graph.sysl` (`key_of`) · supersedes the "by age" half of D346*
 
@@ -12713,11 +15130,13 @@ order is a function of the program alone?
 (1 for a constant, 0 otherwise), a height (0 for a leaf or a constant, one more than the highest
 operand for a node), and an ord — a leaf's `ValueId`, a constant's contents hashed, a node's 64-bit
 fingerprint mixed (with `hash_u64` and FNV's prime, the fold `derives Hash` uses) from its operation,
-its type's contents and its operands' ranks in key order. A union ranks as the value it refines; a
-recurrence's leaf (`recur.sysl`) ranks by a mix of the loop parameter's rank. `canon_swaps` compares
-class, then height, then ord, and only where all three tie — one term, or a 64-bit collision — the
-graph value number, so one key still serves both orders. Constants stay second, so immediate forms
-still match. `key_of` is the one place it is applied; a node is written in its key's order.
+its type's contents and its operands' ords in key order. The operands' classes and heights are not
+mixed in: they follow from the terms the ords stand for. A union ranks as the value it refines, or as
+the constant that refines it; a recurrence's leaf (`recur.sysl`) ranks by a mix of the loop
+parameter's ord. `canon_swaps` compares class, then height, then ord, and only where all three tie —
+one term, or a 64-bit collision — the graph value number, so one key still serves both orders.
+Constants stay second, so immediate forms still match. `key_of` is the one place it is applied; a
+node is written in its key's order.
 **Alternatives:** *A bounded-depth structural comparison at each lookup* — recursion per lookup and a
 cut-off that makes deep terms tie; the memoised rank costs O(1) per value and reads the whole term.
 *A fingerprint alone* — orders a leaf against a node and two leaves at random; height first puts what
@@ -12727,7 +15146,8 @@ by the order of the use list, which is history again. *Keep the order as written
 `add %a, %b` would be two keys.
 **Why:** the order is now the same for the same term in every session and every build order, so the
 output of the pipeline depends only on its input. The ranks are a by-product of making a value; the
-comparison is three fields.
+comparison is three fields. Value, type and symbol numbers are the module's own, so the order is a
+function of the module: renumbering a module may reorder operands, a session's history may not.
 
 ## D1611. A pinned `trap`-mode twin with its operands the other way round is redundant too
 *2026-12-17 · `optimizer.md` § The nodes · `opt/…/graph.sysl` (`pin_key`)*
@@ -12740,3 +15160,16 @@ one key for both orders. A non-commutative one (`sub.trap.s`) keeps its order.
 **Alternatives:** *Leave pin keys as written* — a missed merge that the pure nodes do not have.
 **Why:** a commutative `trap` mode traps on the same pairs in either order (`desc` says it commutes
 in every mode), so the twin is redundant exactly as an identical one is.
+
+## D1612. A load moved out of a loop ranks as the leaf it was
+*2026-12-22 · `optimizer.md` § The nodes · `opt/…/graph.sysl` (`load`), `canon.sysl` (`rank_leaf`)*
+
+**Question:** a load is a leaf where it stands, but one that leaves its loop becomes a node over its
+address (D348). A fingerprint of the operation and the address does not say which memory it reads, so
+two such loads of one address at two memory versions are two terms of one rank, and their order would
+fall back to the graph value number. What does a moved load rank by?
+**Decision:** the value number of the load's own result, at height 0: the rank it has as a leaf.
+**Alternatives:** *Mix the memory version in* — versions are numbered per session, which is history.
+*Leave the tie* — D1610's claim that one rank is one term would be false.
+**Why:** the program defines the load's result, so its number is the program's; and a load has one
+rank whether or not it moves, so moving one does not swap the operands of what reads it.
