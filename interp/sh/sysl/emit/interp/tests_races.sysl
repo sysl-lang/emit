@@ -1,0 +1,437 @@
+module sh.sysl.emit.interp
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{Module, parse_module, verify_text, OrRelaxed, OrAcquire, OrRelease, OrAcqRel, OrSeqCst}
+
+// Happens-before and data races between threads (`docs/interpreter.md § Threads`, D2253–D2257). Most
+// tests run every schedule (`Options.all_schedules`) and compare the whole set of outcomes, so a race
+// that only some schedules reach is held to its exact text, and a program without one to having none.
+
+// `text` parsed and verified.
+threaded(text: string) -> &Module
+    val m = parse_module(text, 64).unwrap()
+
+    assert_eq(verify_text(m), "")
+    m
+
+// The functions `names` as the threads of a run, with no arguments.
+thread_entries(names: []const string) -> Buf[ThreadEntry]
+    val es: Buf[ThreadEntry] = buf()
+
+    for n in names
+        es.push(ThreadEntry(n, buf()))
+
+    es
+
+// Options that make every schedule a path, with `steps` operations a run at most.
+every_schedule(steps: u64 = 100000) -> Options
+    var o = default_options()
+
+    o.all_schedules = true
+    o.max_steps = steps
+    o
+
+// Each distinct outcome of the functions `names` of `text` run at once, over every schedule.
+outcomes(text: string, names: []const string) -> string = shown(enumerate_threads(threaded(text), thread_entries(names), every_schedule(), 100000))
+
+// The outcomes of `b`, a line each. The set may be incomplete only for what no interleaving shows.
+shown(b: Behaviours) -> string
+    if b.complete() then return b.text()
+
+    assert(b.unknown.starts_with("what `") || b.unknown.starts_with("a `cmpxchg.weak`"), b.unknown)
+    b.text().replace_all("\nincomplete: " + b.unknown, "")
+
+// The race of a load of `@x` at 5:1 in `@r`, by thread 2, with the store at 2:1 in `@w`, by thread 1.
+private val X_RACE = "UB 4 (data race) at 5:1 in @r: load: thread 2's read of 4 bytes at offset 0 of @x is not ordered with thread 1's write of 4 bytes at offset 0 at 2:1 in @w: store"
+
+private val GLOBALS = "emit 1\nglobal @x : i32 = i32 0, align 4\nglobal @f : i32 = i32 0, align 4\n"
+
+// Thread 1 writes 42 to `@x` and then runs `publish`; thread 2 runs `read`, which leaves in `%f` what it
+// learned, and when that is `want` reads `@x`, and else gives -1.
+private passing(publish: string, read: string, want: string = "1") -> string = outcomes(passing_text(publish, read, want), ["w", "r"])
+
+private passing_text(publish: string, read: string, want: string) -> string =
+    s"${GLOBALS}func @w() {\n    store i32 42, @x, align 4  #2:1\n${publish}\n    ret\n}\n" +
+        s"func @r() -> i32 {\n${read}\n    %c = cmp.eq %f, i32 ${want}\n    br.if %c, ^go, ^no\n^go:\n    %x = load i32, @x, align 4  #5:1\n    ret %x\n^no:\n    ret i32 -1\n}\n"
+
+private store_f(o: string, v: string = "1") -> string = s"    store.atomic ${o} i32 ${v}, @f, align 4"
+private load_f(o: string) -> string = s"    %f = load.atomic ${o} i32, @f, align 4"
+
+private val PASSED = "ret i32 42\nret i32 -1"
+private val RACED = X_RACE + "\nret i32 -1"
+
+// -- which orderings synchronise ---------------------------------------------------------------------
+
+// A store and a load synchronise exactly when the store releases and the load acquires.
+@test
+races_message_passing_by_every_store_and_load_ordering()
+    for s in ["relaxed", "release", "seq_cst"]
+        for l in ["relaxed", "acquire", "seq_cst"]
+            val want = if s != "relaxed" && l != "relaxed" then PASSED else RACED
+
+            check_all([(s"${s} to ${l}", passing(store_f(s), load_f(l)), want)])
+
+// A read-modify-write releases as its write and acquires as its read.
+@test
+races_message_passing_by_every_rmw_ordering()
+    for o in ["relaxed", "acquire", "release", "acq_rel", "seq_cst"]
+        val gives = o == "release" || o == "acq_rel" || o == "seq_cst"
+        val takes = o == "acquire" || o == "acq_rel" || o == "seq_cst"
+
+        check_all([
+            (s"rmw ${o} publishes", passing(s"    %o = rmw.add ${o} @f, i32 1, align 4", load_f("acquire")), if gives then PASSED else RACED),
+            (s"rmw ${o} reads", passing(store_f("release"), s"    %f = rmw.or ${o} @f, i32 0, align 4"), if takes then PASSED else RACED),
+        ])
+
+// A `cmpxchg` that stores has its success ordering alone, and one that does not is a load of its failure
+// ordering alone, whichever is the stronger.
+@test
+races_message_passing_by_every_cmpxchg_ordering()
+    val all = ["relaxed", "acquire", "release", "acq_rel", "seq_cst"]
+
+    for ok in all
+        val gives = ok == "release" || ok == "acq_rel" || ok == "seq_cst"
+        val takes = ok == "acquire" || ok == "acq_rel" || ok == "seq_cst"
+
+        for fail in ["relaxed", "acquire", "seq_cst"]
+            val hears = fail != "relaxed"
+
+            check_all([
+                (s"cmpxchg ${ok} ${fail} publishes", passing(s"    %o, %k = cmpxchg ${ok} ${fail} @f, i32 0, i32 1, align 4", load_f("acquire")), if gives then PASSED else RACED),
+                (s"cmpxchg ${ok} ${fail} stores", passing(store_f("release"), s"    %f, %k = cmpxchg ${ok} ${fail} @f, i32 1, i32 2, align 4"), if takes then PASSED else RACED),
+                (s"cmpxchg ${ok} ${fail} fails", passing(store_f("release"), s"    %f, %k = cmpxchg ${ok} ${fail} @f, i32 9, i32 2, align 4"), if hears then PASSED else RACED),
+            ])
+
+// One that fails releases nothing, so what follows it relaxed carries nothing.
+@test
+races_a_failed_cmpxchg_does_not_release()
+    assert_eq(passing("    %o, %k = cmpxchg seq_cst seq_cst @f, i32 9, i32 7, align 4\n" + store_f("relaxed"), load_f("acquire")), RACED)
+
+// What a thread does after it releases is not among what it released.
+@test
+races_an_access_after_the_release_is_not_ordered()
+    val text = s"${GLOBALS}func @w() {\n    store.atomic release i32 1, @f, align 4\n    store i32 42, @x, align 4  #2:1\n    ret\n}\n" +
+        s"func @r() -> i32 {\n${load_f("acquire")}\n    %x = load i32, @x, align 4  #5:1\n    ret %x\n}\n"
+    val other = "UB 4 (data race) at 2:1 in @w: store: thread 1's write of 4 bytes at offset 0 of @x is not ordered with thread 2's read of 4 bytes at offset 0 at 5:1 in @r: load"
+
+    assert_eq(outcomes(text, ["w", "r"]), X_RACE + "\n" + other)
+
+// The same for a read-modify-write and for a fence.
+@test
+races_each_kind_of_release_starts_a_new_epoch()
+    for release in ["    %o = rmw.add release @f, i32 1, align 4", "    fence release\n    store.atomic relaxed i32 1, @f, align 4"]
+        val text = s"${GLOBALS}func @w() {\n${release}\n    store i32 42, @x, align 4  #2:1\n    ret\n}\n" +
+            s"func @r() -> i32 {\n${load_f("acquire")}\n    %x = load i32, @x, align 4  #5:1\n    ret %x\n}\n"
+
+        assert(outcomes(text, ["w", "r"]).starts_with(X_RACE))
+
+// Reading a value synchronises with the thread that stored it and with all that thread had heard, so
+// happens-before passes along a chain of threads.
+@test
+races_happens_before_is_transitive()
+    val text = (mid: string) -> s"${GLOBALS}global @g : i32 = i32 0, align 4\nfunc @w() {\n    store i32 42, @x, align 4  #2:1\n${store_f("release")}\n    ret\n}\n" +
+        s"func @r() -> i32 {\n    %f = load.atomic acquire i32, @g, align 4\n    %c = cmp.eq %f, i32 1\n    br.if %c, ^go, ^no\n^go:\n    %x = load i32, @x, align 4  #5:1\n    ret %x\n^no:\n    ret i32 -1\n}\n" +
+        s"func @m() {\n${load_f(mid)}\n    store.atomic release %f, @g, align 4\n    ret\n}\n"
+
+    check_all([
+        ("acquired", outcomes(text("acquire"), ["w", "r", "m"]), "ret i32 -1\nret i32 42"),
+        ("not acquired", outcomes(text("relaxed"), ["w", "r", "m"]), "ret i32 -1\n" + X_RACE),
+    ])
+
+// -- release sequences -------------------------------------------------------------------------------
+
+// A later relaxed store of the releasing thread carries its release (C17's rule, D2254), and so does a
+// relaxed read-modify-write of any thread; another thread's store does not.
+@test
+races_a_release_sequence_goes_on_as_c17_says()
+    val by = (op: string) -> s"${passing_text(store_f("release"), load_f("acquire"), "2")}func @t() {\n${op}\n    ret\n}\n"
+    val cas = "    %o, %k = cmpxchg relaxed relaxed @f, i32 1, i32 2, align 4"
+    val plain = "    %o = load.atomic relaxed i32, @f, align 4\n    %n = mul.wrap %o, i32 2\n    store.atomic relaxed %n, @f, align 4"
+
+    check_all([
+        ("own store", passing(store_f("release") + "\n" + store_f("relaxed", "2"), load_f("acquire"), "2"), PASSED),
+        ("own rmw", passing(store_f("release") + "\n    %o = rmw.add relaxed @f, i32 1, align 4", load_f("acquire"), "2"), PASSED),
+        ("other's rmw", outcomes(by(cas), ["w", "r", "t"]), "ret i32 -1\nret i32 42"),
+        ("other's store", outcomes(by(plain), ["w", "r", "t"]), "ret i32 -1\n" + X_RACE),
+    ])
+
+// A store of another thread ends the sequence even when a read-modify-write of the first goes on.
+@test
+races_a_store_replaces_what_the_value_carried()
+    val text = passing_text(store_f("release"), load_f("acquire"), "3") +
+        "func @t() {\n    %o = load.atomic relaxed i32, @f, align 4\n    %n = mul.wrap %o, i32 2\n    store.atomic relaxed %n, @f, align 4\n    %q = rmw.or relaxed @f, i32 1, align 4\n    ret\n}\n"
+
+    assert_eq(outcomes(text, ["w", "r", "t"]), "ret i32 -1\n" + X_RACE)
+
+// -- fences ------------------------------------------------------------------------------------------
+
+// A release fence before a relaxed store and an acquire fence after a relaxed load synchronise as the
+// orderings on the accesses would; either alone, a fence on the wrong side, or a signal fence does not.
+@test
+races_fences_synchronise_through_relaxed_accesses()
+    val pub = (o: string) -> s"    fence ${o}\n${store_f("relaxed")}"
+    val sub = (o: string) -> s"${load_f("relaxed")}\n    fence ${o}"
+
+    for o in ["release", "acq_rel", "seq_cst"]
+        check_all([(s"fence ${o} publishes", passing(pub(o), load_f("acquire")), PASSED)])
+
+    for o in ["acquire", "acq_rel", "seq_cst"]
+        check_all([(s"fence ${o} reads", passing(store_f("release"), sub(o)), PASSED)])
+
+    check_all([
+        ("both", passing(pub("release"), sub("acquire")), PASSED),
+        ("an acquire fence publishes nothing", passing(pub("acquire"), load_f("acquire")), RACED),
+        ("a release fence takes nothing", passing(store_f("release"), sub("release")), RACED),
+        ("after the store", passing(store_f("relaxed") + "\n    fence release", load_f("acquire")), RACED),
+        ("before the load", passing(store_f("release"), "    fence acquire\n" + load_f("relaxed")), RACED),
+        ("a signal fence", passing("    fence.signal seq_cst\n" + store_f("relaxed"), load_f("acquire")), RACED),
+        ("a signal fence reads", passing(store_f("release"), load_f("relaxed") + "\n    fence.signal seq_cst"), RACED),
+        ("through a relaxed rmw", passing("    fence release\n    %o = rmw.add relaxed @f, i32 1, align 4", "    %f = rmw.or relaxed @f, i32 0, align 4\n    fence acquire"), PASSED),
+    ])
+
+// Two `seq_cst` fences order what threads read and not their plain accesses: with no value read between
+// the threads they synchronise nothing.
+@test
+races_seq_cst_fences_alone_do_not_synchronise()
+    val text = s"${GLOBALS}func @w() {\n    store i32 42, @x, align 4  #2:1\n    fence seq_cst\n    ret\n}\nfunc @r() -> i32 {\n    fence seq_cst\n    %x = load i32, @x, align 4  #5:1\n    ret %x\n}\n"
+
+    assert(outcomes(text, ["w", "r"]).starts_with(X_RACE))
+
+// A release fence keeps what the thread had done when it ran, not what it did after.
+@test
+races_a_release_fence_covers_what_came_before_it()
+    val text = s"${GLOBALS}func @w() {\n    fence release\n    store i32 42, @x, align 4  #2:1\n${store_f("relaxed")}\n    ret\n}\n" +
+        s"func @r() -> i32 {\n${load_f("acquire")}\n    %c = cmp.eq %f, i32 1\n    br.if %c, ^go, ^no\n^go:\n    %x = load i32, @x, align 4  #5:1\n    ret %x\n^no:\n    ret i32 -1\n}\n"
+
+    assert_eq(outcomes(text, ["w", "r"]), RACED)
+
+// -- atomics as pairs and calls ----------------------------------------------------------------------
+
+private val WIDE = "emit 1\nglobal @x : i32 = i32 0, align 4\nglobal @p : i128 = i128 0, align 16\nglobal @one : i128 = i128 1, align 16\n" +
+    "decl @__atomic_load(i64, ptr, ptr, i32)\ndecl @__atomic_store(i64, ptr, ptr, i32)\n" +
+    "decl @__atomic_exchange(i64, ptr, ptr, ptr, i32)\ndecl @__atomic_compare_exchange(i64, ptr, ptr, ptr, i32, i32) -> i1\n"
+
+// `passing` over the 16 bytes of `@p`, thread 2 with slot `%s` of 16 bytes holding 1 and `%t` of 16.
+private wide(publish: string, read: string) -> string
+    val text = s"${WIDE}func @w() {\n    slot $$t : 16 align 16\n    %t = addr $$t\n    store i32 42, @x, align 4  #2:1\n${publish}\n    ret\n}\n" +
+        s"func @r() -> i32 {\n    slot $$s : 16 align 16\n    slot $$t : 16 align 16\n    %s = addr $$s\n    %t = addr $$t\n    store i128 1, %s, align 16\n${read}\n" +
+        "    %c = cmp.eq %f, i64 1\n    br.if %c, ^go, ^no\n^go:\n    %x = load i32, @x, align 4  #5:1\n    ret %x\n^no:\n    ret i32 -1\n}\n"
+
+    outcomes(text, ["w", "r"])
+
+@test
+races_pairs_synchronise_by_their_orderings()
+    val st = (o: string) -> s"    store.atomic.pair ${o} i64 1, i64 0, @p, align 16"
+    val ld = (o: string) -> s"    %f, %h = load.atomic.pair ${o} i64, @p, align 16"
+
+    check_all([
+        ("release acquire", wide(st("release"), ld("acquire")), PASSED),
+        ("relaxed store", wide(st("relaxed"), ld("acquire")), RACED),
+        ("relaxed load", wide(st("release"), ld("relaxed")), RACED),
+        ("cmpxchg stores", wide(st("release"), "    %f, %h, %k = cmpxchg.pair acquire relaxed @p, i64 1, i64 0, i64 2, i64 2, align 16"), PASSED),
+        ("cmpxchg fails", wide(st("release"), "    %f, %h, %k = cmpxchg.pair relaxed acquire @p, i64 9, i64 0, i64 2, i64 2, align 16"), PASSED),
+        ("cmpxchg fails relaxed", wide(st("release"), "    %f, %h, %k = cmpxchg.pair acquire relaxed @p, i64 9, i64 0, i64 2, i64 2, align 16"), RACED),
+        ("cmpxchg publishes", wide("    %f, %h, %k = cmpxchg.pair release relaxed @p, i64 0, i64 0, i64 1, i64 0, align 16", ld("acquire")), PASSED),
+        ("an i128", wide("    store.atomic release i128 1, @p, align 16", ld("acquire")), PASSED),
+    ])
+
+// The generic calls synchronise by C's numbers for the orderings: 0 relaxed, 1 consume (an acquire), 2
+// acquire, 3 release, 4 acq_rel, 5 seq_cst.
+@test
+races_generic_calls_synchronise_by_their_orderings()
+    val st = (o: int) -> s"    call @__atomic_store(i64 16, @p, @one, i32 ${o})"
+    val ld = (o: int) -> s"    call @__atomic_load(i64 16, @p, %t, i32 ${o})\n    %f = load i64, %t, align 8"
+    val xch = (o: int) -> s"    call @__atomic_exchange(i64 16, @p, %s, %t, i32 ${o})\n    %f = load i64, %t, align 8"
+    val cas = (ok: int, fail: int) -> s"    %k = call @__atomic_compare_exchange(i64 16, @p, %s, @one, i32 ${ok}, i32 ${fail})\n    %f = select %k, i64 1, i64 0"
+    val miss = (ok: int, fail: int) -> s"    store i128 9, %s, align 16\n    %k = call @__atomic_compare_exchange(i64 16, @p, %s, @one, i32 ${ok}, i32 ${fail})\n    %f = load i64, %s, align 8"
+
+    check_all([
+        ("3 to 2", wide(st(3), ld(2)), PASSED),
+        ("5 to 5", wide(st(5), ld(5)), PASSED),
+        ("4 to 4", wide(st(4), ld(4)), PASSED),
+        ("3 to 1", wide(st(3), ld(1)), PASSED),
+        ("0 to 2", wide(st(0), ld(2)), RACED),
+        ("3 to 0", wide(st(3), ld(0)), RACED),
+        ("3 to 3", wide(st(3), ld(3)), RACED),
+        ("exchange 2", wide(st(3), xch(2)), PASSED),
+        ("exchange 0", wide(st(3), xch(0)), RACED),
+        ("exchange publishes", wide("    call @__atomic_exchange(i64 16, @p, @one, %t, i32 3)", ld(2)), PASSED),
+        ("compare 2 0", wide(st(3), cas(2, 0)), PASSED),
+        ("compare 0 2", wide(st(3), cas(0, 2)), RACED),
+        ("compare fails 0 2", wide(st(3), miss(0, 2)), PASSED),
+        ("compare fails 2 0", wide(st(3), miss(2, 0)), RACED),
+    ])
+
+// The buffers a generic call reads and writes are plain memory, and no bytes are no access.
+@test
+races_the_buffers_of_a_generic_call_are_plain_memory()
+    val prog = (body: string) -> outcomes(s"${WIDE}global @b : i128 = i128 0, align 16\nfunc @a() {\n    store i8 1, @b, align 1  #2:1\n    ret\n}\nfunc @c() {\n    slot $$t : 16 align 16\n    %t = addr $$t\n    store i128 0, %t, align 16\n${body}  #3:1\n    ret\n}\n", ["a", "c"])
+    val at = (role: string, how: string) -> s"UB 4 (data race) at 3:1 in @c: call: ${role}: thread 2's ${how} of 16 bytes at offset 0 of @b is not ordered with thread 1's write of 1 byte at offset 0 at 2:1 in @a: store\n"
+    val cases = [
+        ("load", "    call @__atomic_load(i64 16, @p, @b, i32 5)", at("@__atomic_load's destination", "write")),
+        ("store", "    call @__atomic_store(i64 16, @p, @b, i32 5)", at("@__atomic_store's source", "read")),
+        ("exchange from", "    call @__atomic_exchange(i64 16, @p, @b, %t, i32 5)", at("@__atomic_exchange's source", "read")),
+        ("exchange to", "    call @__atomic_exchange(i64 16, @p, %t, @b, i32 5)", at("@__atomic_exchange's destination", "write")),
+        ("compare expected", "    %k = call @__atomic_compare_exchange(i64 16, @one, @b, %t, i32 5, i32 5)", at("@__atomic_compare_exchange's expected value", "read")),
+        ("compare source", "    %k = call @__atomic_compare_exchange(i64 16, @p, %t, @b, i32 5, i32 5)", at("@__atomic_compare_exchange's source", "read")),
+    ]
+
+    for (name, body, want) in cases
+        assert(prog(body).starts_with(want), s"${name}: ${prog(body)}")
+
+    assert_eq(prog("    call @__atomic_load(i64 0, @p, @b, i32 5)"), "ret")
+
+// -- races of each kind ------------------------------------------------------------------------------
+
+// `one` in thread 1 at 2:1 against `two` in thread 2 at 3:1, over 8 bytes of `@g`.
+private versus(one: string, two: string) -> string =
+    outcomes(s"emit 1\nglobal @g : i64 = i64 0, align 8\nglobal @h : i64 = i64 0, align 8\ndecl @memcpy(ptr, ptr, i64) -> ptr\ndecl @memset(ptr, i32, i64) -> ptr\ndecl @strlen(ptr) -> i64\n" +
+        s"func @a() {\n    ${one}  #2:1\n    ret\n}\nfunc @b() {\n    ${two}  #3:1\n    ret\n}\n", ["a", "b"])
+
+// What a pair that races gives: thread 2 reports when thread 1 went first, and thread 1 when it did not.
+private both(op1: string, how1: string, op2: string, how2: string, role1: string = "", role2: string = "") -> string =
+    s"UB 4 (data race) at 3:1 in @b: ${op2}: ${role2}thread 2's ${how2} of @g is not ordered with thread 1's ${how1} at 2:1 in @a: ${op1}\n" +
+        s"UB 4 (data race) at 2:1 in @a: ${op1}: ${role1}thread 1's ${how1} of @g is not ordered with thread 2's ${how2} at 3:1 in @b: ${op2}"
+
+@test
+races_of_each_kind_name_both_accesses()
+    val st4 = "store i32 1, @g, align 4"
+    val ld4 = "%x = load i32, @g, align 4"
+    val w4 = "write of 4 bytes at offset 0"
+    val r4 = "read of 4 bytes at offset 0"
+
+    check_all([
+        ("write read", versus(st4, ld4), both("store", w4, "load", r4)),
+        ("read write", versus(ld4, st4), both("load", r4, "store", w4)),
+        ("write write", versus(st4, st4), both("store", w4, "store", w4)),
+        ("partial overlap", versus(st4, "store i16 1, ptr.add(@g, i64 3), align 1"), both("store", w4, "store", "write of 2 bytes at offset 3")),
+        ("one byte inside", versus("store i64 1, @g, align 8", "%x = load i8, ptr.add(@g, i64 7), align 1"), both("store", "write of 8 bytes at offset 0", "load", "read of 1 byte at offset 7")),
+        ("volatile", versus("store.volatile i32 1, @g, align 4", "%x = load.volatile i32, @g, align 4"), both("store.volatile", w4, "load.volatile", r4)),
+        ("atomic write, plain read", versus("store.atomic seq_cst i32 1, @g, align 4", ld4), both("store.atomic", "atomic " + w4, "load", r4)),
+        ("atomic read, plain write", versus("%x = load.atomic seq_cst i32, @g, align 4", st4), both("load.atomic", "atomic " + r4, "store", w4)),
+        ("atomic rmw, plain read", versus("%x = rmw.add seq_cst @g, i32 1, align 4", ld4), both("rmw.add", "atomic " + w4, "load", r4)),
+        ("mixed sizes", versus("store.atomic seq_cst i32 1, @g, align 4", "%x = load.atomic seq_cst i64, @g, align 8"), both("store.atomic", "atomic " + w4, "load.atomic", "atomic read of 8 bytes at offset 0")),
+        ("mixed places", versus("store.atomic seq_cst i32 1, ptr.add(@g, i64 4), align 4", "%x = load.atomic seq_cst i64, @g, align 8"),
+            both("store.atomic", "atomic write of 4 bytes at offset 4", "load.atomic", "atomic read of 8 bytes at offset 0")),
+        ("copy to", versus(st4, "copy @g, @h, i64 8, align 8"), both("store", w4, "copy", "write of 8 bytes at offset 0", role2 = "its destination: ")),
+        ("copy from", versus(st4, "copy @h, @g, i64 8, align 8"), both("store", w4, "copy", "read of 8 bytes at offset 0", role2 = "its source: ")),
+        ("fill", versus("fill @g, i8 1, i64 2, align 1", ld4), both("fill", "write of 2 bytes at offset 0", "load", r4, role1 = "its destination: ")),
+        ("memset", versus("%p = call @memset(@g, i32 0, i64 3)", ld4), both("call", "write of 3 bytes at offset 0", "load", r4, role1 = "@memset's destination: ")),
+        ("strlen", versus("store i8 0, @g, align 1", "%n = call @strlen(@g)"), both("store", "write of 1 byte at offset 0", "call", "read of 1 byte at offset 0", role2 = "@strlen's argument: ")),
+    ])
+
+@test
+races_accesses_that_do_not_conflict_are_defined()
+    val rmw = "%x = rmw.add relaxed @g, i32 1, align 4"
+
+    check_all([
+        ("two reads", versus("%x = load i32, @g, align 4", "%x = load i64, @g, align 8"), "ret"),
+        ("neighbouring bytes", versus("store i8 1, ptr.add(@g, i64 3), align 1", "store i32 1, ptr.add(@g, i64 4), align 4"), "ret"),
+        ("two globals", versus("store i64 1, @g, align 8", "store i64 1, @h, align 8"), "ret"),
+        ("two atomic writes", versus("store.atomic relaxed i32 1, @g, align 4", "store.atomic relaxed i32 2, @g, align 4"), "ret"),
+        ("atomic write and read", versus("store.atomic relaxed i32 1, @g, align 4", "%x = load.atomic relaxed i32, @g, align 4"), "ret"),
+        ("two rmws", versus(rmw, rmw), "ret"),
+        ("atomic and plain reads", versus("%x = load.atomic relaxed i32, @g, align 4", "%x = load i32, @g, align 4"), "ret"),
+        ("mixed atomic reads", versus("%x = load.atomic relaxed i32, @g, align 4", "%x = load.atomic relaxed i64, @g, align 8"), "ret"),
+        ("a cmpxchg that fails and a plain read", versus("%x, %k = cmpxchg relaxed relaxed @g, i32 9, i32 1, align 4", "%x = load i32, @g, align 4"), "ret"),
+        ("no bytes", versus("copy @g, @h, i64 0, align 8", "store i64 1, @g, align 8"), "ret"),
+    ])
+
+// An earlier access stays on record beside a later one of its thread that conflicts with less: a write
+// before a read, a plain write before an atomic one, an atomic one before one of another size.
+@test
+races_an_access_is_not_hidden_by_a_later_one()
+    val first = (before: string, after: string, two: string) -> versus(s"${before}  #2:1\n    ${after}", two)
+    val race = (how2: string, op2: string, how1: string, op1: string) -> s"UB 4 (data race) at 3:1 in @b: ${op2}: thread 2's ${how2} of @g is not ordered with thread 1's ${how1} at 2:1 in @a: ${op1}"
+    // The later operation carries 2:1 too, so the text tells the two apart by their names.
+    val got = first("store i32 1, @g, align 4", "%x = load i32, @g, align 4", "%y = load i32, @g, align 4")
+
+    assert(got.starts_with(race("read of 4 bytes at offset 0", "load", "write of 4 bytes at offset 0", "store")), got)
+
+    val atomic = first("store i32 1, @g, align 4", "store.atomic relaxed i32 1, @g, align 4", "store.atomic relaxed i32 1, @g, align 4")
+
+    assert(atomic.starts_with(race("atomic write of 4 bytes at offset 0", "store.atomic", "write of 4 bytes at offset 0", "store")), atomic)
+
+    val sizes = first("store.atomic relaxed i64 1, @g, align 8", "store.atomic relaxed i32 1, @g, align 4", "store.atomic relaxed i32 1, @g, align 4")
+
+    assert(sizes.starts_with(race("atomic write of 4 bytes at offset 0", "store.atomic", "atomic write of 8 bytes at offset 0", "store.atomic")), sizes)
+
+// A race is reported though the accesses ran far apart: here every thread has finished with `@g` before
+// the next reads it, and the seed picks no schedule in which they meet.
+@test
+races_are_found_whatever_the_seed()
+    val text = "emit 1\nglobal @g : i32 = i32 0, align 4\nfunc @a() {\n    store i32 1, @g, align 4\n    ret\n}\n"
+    val m = threaded(text)
+
+    for seed in 0u64..<32
+        var o = default_options()
+
+        o.seed = seed
+        assert(run_threads(m, thread_entries(["a", "a"]), o).outcome.text().starts_with("UB 4 (data race) at nowhere in @a: store: thread "), s"seed ${seed}")
+
+// -- what one interleaving can and cannot show ---------------------------------------------------------
+
+// Store buffering: threads run one at a time, so some thread's store comes first, and both reads giving 0,
+// which every ordering but `seq_cst` allows, is never shown (D2259).
+@test
+races_store_buffering_shows_the_interleavings_alone()
+    val half = (n: string, a: string, b: string, o1: string, o2: string) -> s"func @${n}() -> i32 {\n    store.atomic ${o1} i32 1, @${a}, align 4\n    %r = load.atomic ${o2} i32, @${b}, align 4\n    ret %r\n}\n"
+
+    for (st, ld) in [("relaxed", "relaxed"), ("release", "acquire"), ("seq_cst", "seq_cst")]
+        assert_eq(outcomes(GLOBALS + half("a", "x", "f", st, ld) + half("b", "f", "x", st, ld), ["a", "b"]), "ret i32 0, i32 1\nret i32 1, i32 1\nret i32 1, i32 0")
+
+// A set is complete only when no operation could have answered in a way an interleaving does not show: a
+// program without a race whose every atomic is `seq_cst` has no other behaviour, and any weaker access or
+// weak `cmpxchg` leaves the set incomplete, whatever its text says.
+@test
+races_a_set_is_complete_only_for_seq_cst_atomics()
+    val why = (op: string) -> enumerate_threads(threaded(s"${WIDE}func @a() {\n    slot $$t : 16 align 16\n    %t = addr $$t\n    store i128 0, %t, align 16\n    ${op}\n    ret\n}\nfunc @b() {\n    ret\n}\n"), thread_entries(["a", "b"]), every_schedule(), 1000).unknown
+
+    check_all([
+        ("seq_cst store", why("store.atomic seq_cst i32 1, @x, align 4"), ""),
+        ("seq_cst fence", why("fence seq_cst"), ""),
+        ("seq_cst cmpxchg", why("%o, %k = cmpxchg seq_cst seq_cst @x, i32 0, i32 1, align 4"), ""),
+        ("release store", why("store.atomic release i32 1, @x, align 4"), "what `release` allows beyond an interleaving is sampled"),
+        ("acquire load", why("%o = load.atomic acquire i32, @x, align 4"), "what `acquire` allows beyond an interleaving is sampled"),
+        ("failed relaxed", why("%o, %k = cmpxchg seq_cst relaxed @x, i32 1, i32 1, align 4"), "what `relaxed` allows beyond an interleaving is sampled"),
+        ("weak", why("%o, %k = cmpxchg.weak seq_cst seq_cst @x, i32 0, i32 1, align 4"), "a `cmpxchg.weak` failing spuriously is sampled"),
+        ("weak pair", why("%o, %h, %k = cmpxchg.pair.weak seq_cst seq_cst @p, i64 0, i64 0, i64 1, i64 1, align 16"), "a `cmpxchg.weak` failing spuriously is sampled"),
+        ("generic relaxed", why("call @__atomic_load(i64 16, @p, %t, i32 0)"), "what `relaxed` allows beyond an interleaving is sampled"),
+        ("generic seq_cst", why("call @__atomic_load(i64 16, @p, %t, i32 5)"), ""),
+    ])
+
+// Load buffering: neither thread reads the other's later store, as no interleaving can.
+@test
+races_load_buffering_never_reads_the_future()
+    val half = (n: string, a: string, b: string) -> s"func @${n}() -> i32 {\n    %r = load.atomic relaxed i32, @${a}, align 4\n    store.atomic relaxed i32 1, @${b}, align 4\n    ret %r\n}\n"
+
+    assert_eq(outcomes(GLOBALS + half("a", "x", "f") + half("b", "f", "x"), ["a", "b"]), "ret i32 0, i32 1\nret i32 0, i32 0\nret i32 1, i32 0")
+
+// -- the clocks --------------------------------------------------------------------------------------
+
+@test
+races_clocks_join_by_the_greatest_and_grow()
+    val a: Buf[u64] = buf()
+    val b: Buf[u64] = buf()
+
+    a.push(3)
+    a.push(1)
+    b.push(2)
+    b.push(5)
+    b.push(7)
+    join_clock(a, b)
+
+    assert_eq(a.len(), 3)
+    assert_eq((seen(a, 0), seen(a, 1), seen(a, 2), seen(a, 3)), (3, 5, 7, 0))
+
+    val shorter: Buf[u64] = buf()
+
+    shorter.push(9)
+    join_clock(a, shorter)
+    assert_eq((a.len(), seen(a, 0), seen(a, 2)), (3, 9, 7))
+
+@test
+races_orderings_acquire_and_release()
+    assert_eq((acquires(OrRelaxed), acquires(OrAcquire), acquires(OrRelease), acquires(OrAcqRel), acquires(OrSeqCst)), (false, true, false, true, true))
+    assert_eq((releases(OrRelaxed), releases(OrAcquire), releases(OrRelease), releases(OrAcqRel), releases(OrSeqCst)), (false, false, true, true, true))

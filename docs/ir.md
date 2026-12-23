@@ -147,11 +147,11 @@ memory as poison, and `copy` kept whole until selection.
 
 ## Undefined behaviour
 
-The IR's undefined behaviour is this list and nothing else. The interpreter detects every item
-except item 4: a race needs threads, and the interpreter runs one (D482, D646), so it checks items 1,
-2, 3, 5, 6 and 8 and the parts of item 7 that exist (`assume`, `copy` overlap, the runtime
-divisions). Race detection is `foundation.md` ranked item 9. Item 7's `noalias`, `nonnull` and
-`readonly` are reserved (§ Reserved promises and attributes), so nothing yet checks them.
+The IR's undefined behaviour is this list and nothing else. The interpreter detects every item: 1 to 6
+and 8, and the parts of item 7 that exist (`assume`, `copy` overlap, the runtime divisions). It finds a
+data race (item 4) between any two accesses a run makes, whatever schedule made them; one that only a
+weak-memory outcome leads to it does not reach (`interpreter.md` § Threads). Item 7's `noalias`,
+`nonnull` and `readonly` are reserved (§ Reserved promises and attributes), so nothing yet checks them.
 
 1. An access — a load, a store, a `copy`, a `fill`, or a host function's read or write — through a
    pointer whose provenance does not cover every byte accessed, or whose allocation is dead; a write
@@ -160,8 +160,9 @@ divisions). Race detection is `foundation.md` ranked item 9. Item 7's `noalias`,
    a mark this activation took and no outer restore has freed past.
 2. A load or store whose address is not a multiple of the alignment the operation states.
 3. Poison where a decision is made (the list in the previous section).
-4. A data race: two accesses to the same byte from different threads, at least one a write, at
-   least one non-atomic, not ordered by happens-before (the C11 model).
+4. A data race: two accesses to the same byte from different threads, at least one a write, not
+   ordered by happens-before (the C11 model), unless both are atomic and of exactly the same bytes.
+   Freeing memory is a write to all of it (D2256).
 5. Reaching `unreachable`.
 6. A call whose signature does not match the callee's definition.
 7. Breaking a promise the IR states: an `assume` whose condition is false, a `copy` (or `memcpy`) whose
@@ -662,13 +663,16 @@ combination, and refusing it only moved the strengthening into each front end.
   pass needs a rule of its own for them, and an unused `relaxed` load stays until a pass proves its
   address valid.
 
+- **Decided (Claude, 2026-12-22, D2254):** a **release sequence** is C17's: a releasing store, and the
+  stores after it in the modification order that are its own thread's or read-modify-writes of any
+  thread. C++20 dropped the same-thread stores. The IR keeps them, since a program written to C17 may
+  rely on them, and dropping them buys nothing on a target EMIT has.
+
 The interpreter runs a program's threads one at a time, switching at `sync` operations, and checks
-each non-atomic access against the vector clocks happens-before gives, so a race is reported where it
-happens. It does not explore the weaker outcomes `relaxed` allows; a model checker for those is a
-separate, later tool. **As built (D482):** the interpreter has no threads yet, so it runs every
-atomic as the access of its bytes, a fence as nothing, and `cmpxchg.weak` without spurious failure
-(one of the outcomes it allows); the schedule, the vector clocks and the race and mixed-size checks
-arrive with threads. The scope word of D18 is not built (Deferred, item 7).
+every access against the vector clocks happens-before gives, so a race is reported where it happens
+(`interpreter.md` § Threads). It does not explore the weaker outcomes that orderings below `seq_cst`
+allow, nor a spurious failure of `cmpxchg.weak`; a model checker for those is a separate, later tool
+(D50). The scope word of D18 is not built (Deferred, item 7).
 
 **Decided (Claude, 2026-12-10, D17):** C11's model and orderings (RC11), the operation list, float
 read-modify-writes, runtime calls for widths with no lock-free sequence, through the `__atomic_*`

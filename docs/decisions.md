@@ -15157,3 +15157,118 @@ definition of the name. Writing its indirect calls direct (D2181) is unaffected.
 on which calls were inlined whether an override is called.
 **Why:** `weak` promises the definition can be replaced. This differs from Apple clang 21 only for
 `__attribute__((weak, always_inline))`, which clang inlines; plain `weak` it leaves a `bl`, as here.
+## D2250. A run of several threads is several functions started at once, and ends when they have all returned
+*2026-12-22 · `interpreter.md` § Threads · `machine.sysl` (`run_threads`, `after`) · Decided (Claude, 2026-12-22, D2250)*
+
+**Question:** the IR has no operation that makes a thread. What starts one in the interpreter?
+**Decision:** the runner: `run_threads` takes a list of functions and arguments, starts each on a stack of
+its own over the module's one memory, orders none with another, and returns their results in order. A
+program that makes its own uses the pthread host functions (D2252). `run_func` is the case of one. The run
+ends when every function it was given has returned, whatever the threads made since are doing.
+**Alternatives:** *A `spawn` operation in the IR* — every target would have to lower it, for something a
+library call does. *Only `pthread_create`* — a litmus test would be mostly handles and joins, and its
+results would have to travel through memory that the test is about.
+
+## D2251. The schedule is picked before what another thread could notice, from the seed
+*2026-12-22 · `interpreter.md` § Threads · `machine.sysl` (`schedule`, `noticed`) · Decided (Claude, 2026-12-22, D2251)*
+
+**Question:** when may another thread go on, and who?
+**Decision:** before every `sync` operation, call out of the module, thread's last return, `trap` and
+`unreachable`; the seed picks evenly among the threads that can go on. `Options.preempt` adds every memory
+access. After 4,096 operations with no pick, one is made. The generator is a second stream of the run's
+seed, so adding a thread does not change what `freeze` draws.
+**Alternatives:** *A switch at any operation* — accesses that do not race commute, so in a program without
+a race it adds schedules and no outcomes, and the race check finds a race from either order. *Round robin*
+— one schedule a program, and spin locks that always take the same turn. *No limit on a turn* — a thread
+spinning on a plain variable, the commonest race there is, would run to the step limit with nothing said.
+
+## D2252. The interpreter hosts the pthread functions that make, join and end threads; a deadlock is inconclusive
+*2026-12-22 · `interpreter.md` § Calls out of the module · supersedes D646 for these functions · Decided (Claude, 2026-12-22, D2252)*
+
+**Question:** D646 stopped a run at its first pthread call until the interpreter had threads. Which are
+hosted now, and what does a program that waits for ever report?
+**Decision:** `pthread_create`, `_join`, `_detach`, `_exit`, `_self` and `_equal`, in Darwin's signatures. A
+thread about to join one still running is not picked. When no thread can be picked the run is
+`inconclusive: deadlock: …`, naming each thread, its place and what it waits for; a spin runs to the step
+limit, whose report names the same. Misused handles are item 7. Mutexes, condition variables, `once` and
+thread-specific data still stop the run by name.
+**Alternatives:** *A new kind of end for a deadlock* — a program that hangs has no outcome to compare, just
+as one that loops for ever has none, and every caller already treats that as inconclusive. *Undefined
+behaviour* — C defines a deadlock: the program waits. *The mutexes too* — a lock written with `cmpxchg`
+tests the same orderings; they are the next step for running C programs, not for checking the IR.
+**Why the handle is stored after the thread starts:** POSIX promises the new thread nothing about it, so a
+thread that reads its own handle from its maker's variable has a race, and the interpreter says so.
+
+## D2253. Happens-before is a vector clock a thread, and the clocks each atomic value carries
+*2026-12-22 · `interpreter.md` § Threads · `race.sysl` · Decided (Claude, 2026-12-22, D2253)*
+
+**Decision:** a thread's clock joins those carried by a value it reads acquiring; a releasing write puts the
+thread's clock on the value and starts a new epoch. A release fence keeps the clock for the thread's later
+relaxed stores, and an acquire fence takes the clocks its earlier relaxed reads met. A `seq_cst` fence is
+both and no more: RC11 orders such fences to constrain values, and derives no happens-before from the
+order. A read's synchronisation comes before the check of the read itself, since the initialisation of an
+atomic object by its releasing thread happens before an acquiring read of what it released.
+**Alternatives:** *Locksets* (Eraser) — reports programs that synchronise without locks. *One clock per
+location, replaced by each store* (what most detectors keep) — cannot tell whose release a value carries,
+which a release sequence needs (D2254).
+
+## D2254. A release sequence is C17's, its own thread's relaxed stores included
+*2026-12-22 · `ir.md` § Atomics and the memory model · `race.sysl` (`atomic`) · Decided (Claude, 2026-12-22, D2254)*
+
+**Question:** C17 continues a release sequence through later stores of the releasing thread; C++20 (P0982)
+only through read-modify-writes. `ir.md` cited C17 and did not say.
+**Decision:** C17's. A value keeps, by releasing thread, the clock it carries: a store keeps its own
+thread's, a read-modify-write keeps all.
+**Why:** the IR must define every program its front ends' languages define, and cmit compiles C17. The
+stronger rule is sound for C++20's programs too, and no target EMIT has gains from the weaker.
+**Revisit when:** a target's cheapest releasing store does not give it.
+
+## D2255. A race is checked byte by byte against every access that could still race, and names both
+*2026-12-22 · `interpreter.md` § Threads · `race.sysl` (`access`) · Decided (Claude, 2026-12-22, D2255)*
+
+**Decision:** each byte keeps every earlier access that a later one could race with and nothing would
+already report; a later access of the same thread replaces those it covers, and a plain write replaces all.
+Two atomic accesses conflict unless they are of exactly the same bytes (D482). The report is item 4 at the
+later access, with the thread, kind, extent and place of both.
+**Alternatives:** *The last read and the last write* (FastTrack) — a plain write hidden by its thread's
+later atomic one would go unreported against another thread's atomic. *Four shadow cells a word*
+(ThreadSanitizer) — evicts at random, so a race is sometimes missed; the oracle may be slow but not that.
+**Cost:** nothing in a run of one thread, which records nothing.
+
+## D2256. Freeing memory is a write to all of it, and `calloc`'s zeros are writes
+*2026-12-22 · `ir.md` § Undefined behaviour, `interpreter.md` § Threads · Decided (Claude, 2026-12-22, D2256)*
+
+**Question:** a thread frees a block another read just before, with nothing ordering them. The schedule
+that frees first is a dead access (item 1). What is the other?
+**Decision:** a race: `free` and `realloc` write the whole block. The answer then does not depend on the
+schedule. The end of a slot's life is not checked so, and is caught only when the access comes after.
+
+## D2257. Each thread has its own thread-locals and floating-point environment
+*2026-12-22 · `interpreter.md` § Threads · completes D613 · Decided (Claude, 2026-12-22, D2257)*
+
+**Decision:** thread 1's copy of a `thread_local` global is the global (D613); each other thread gets copies
+made from the initialisers when it starts, which die with it. The rounding mode and the flags start as the
+maker's (C17 § 7.6p2).
+**Alternatives:** *Copies made at the first use*, as Darwin does — no program can tell but by address, and
+the allocations would then depend on the path.
+
+## D2258. A schedule is a sampled choice, or every choice when asked
+*2026-12-22 · `interpreter.md` § What a comparison checks · extends D1430 · Decided (Claude, 2026-12-22, D2258)*
+
+**Decision:** a seeded run with a pick to make counts one sampled choice point, so its set is incomplete and
+never proves anything by itself. Under `Options.all_schedules` each pick is a choice point with the threads
+that can go on as its alternatives, and the walk of D1430 makes every schedule.
+**Alternatives:** *Every pick of a seeded run a sampled point* — the count would say how long the run was.
+*Partial-order reduction* — D50's checker needs it; the litmus tests here are small.
+
+## D2259. Weak-memory outcomes are not shown, and a set that lacks them says so
+*2026-12-22 · `interpreter.md` § Threads · Decided (Claude, 2026-12-22, D2259)*
+
+**Question:** one thread at a time gives only sequentially consistent runs. May a set of all of them be
+called complete?
+**Decision:** only when every atomic access was `seq_cst` and no `cmpxchg.weak` ran: a program without a
+race then has no other behaviour. The first weaker operation of a run of several threads counts a sampled
+choice point, so the set is incomplete and `included` never refutes by it. The page lists what is not
+shown: store and load buffering, stale reads, spurious failure.
+**Alternatives:** *Complete with a caveat in prose* — a comparison would call a legal weak outcome a
+miscompile. *Store buffers in the interpreter* — an approximation of one machine, not of the model; D50.
