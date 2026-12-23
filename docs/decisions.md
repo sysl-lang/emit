@@ -15752,3 +15752,49 @@ the better form, since both rules would follow from liveness, and a change to ev
 allocator, the interpreters and the text, for its own piece of work; *the shared checker, by the `arg` role* —
 A64 does not fill that role, which would also move its prologue below the `arg`s.
 **Revisit when:** the entry's arguments become its block parameters.
+## D2190. The rule check runs every assignment on one machine
+*2026-12-23 · `backend/verify_rules.sysl`*
+
+**Question:** each of the check's 66 million runs of selected code built its machine afresh: values, frame
+memory, frame addresses, step values and a branch's arguments, each two allocations and a push per element.
+A profile put 26% of `run_code` in filling the frame memory, and much of the rest of the check's overhead
+outside the interpreter in allocating and releasing.
+**Decision:** `check_rules` makes one `RuleHost` and every run of every case uses it. `run_code` resets all it
+reads before it starts: values, states, frame addresses, step values and memory. A branch's arguments are
+cleared at the branch. The caller's states are copied in and no longer changed.
+**Alternatives:** *A machine for each case* — the same reset is needed between a case's runs, so sharing it
+across cases costs nothing more. *Resetting at the end of a run* — a run ends in a trap or a fault from
+several places, and each would have to reset.
+**Why:** one place makes a run's starting state, so a run cannot depend on the one before it, and the tests
+compare it with what a new machine gives.
+
+## D2191. A run zeroes only the frame memory the run before it stored to
+*2026-12-23 · `backend/verify_rules.sysl`*
+
+**Decision:** `sem_store` keeps the lowest and highest byte written. A run whose memory is the size of the last
+one's zeroes that range alone; a different size is cleared and resized.
+**Alternatives:** *`clear` then `resize` each run* — keeps the storage, but still pushes every byte, and frame
+memory is at least 128 bytes a slot of which a run stores a few. sysl 0.24 brings a bulk fill, which makes
+refilling cheap; this range is worth keeping only while it costs less than that.
+**Why:** a store is the one way the memory changes, so the range holds every byte that is not zero.
+
+## D2192. A case's states and assignment buffers are made once
+*2026-12-23 · `backend/verify_rules.sysl`*
+
+**Decision:** `check_case` works out the states each of the three patterns starts with once, not at every run,
+and refills one buffer of inputs, one of IR arguments and one of registers from assignment to assignment.
+**Why:** the states of a pattern do not change within a case. `run_func` copies its arguments, so refilling
+them cannot change a finished run.
+
+## D2193. The A64 rule check keeps its 900 s limit
+*2026-12-23 · `a64/tests_rule_check.sysl` (D2150)*
+
+**Question:** with D2190–D2192 the check takes about 80 s of CPU time against 105 s. Does it still need a limit
+of its own?
+**Decision:** yes, and 900 s stands. Timed in turns in one job, the test's wall time was 497, 218 and 330 s
+before and 131, 251 and 342 s after: the machine's load sets it, and the slowest passing run is still past
+`sysl test`'s 300 s.
+**Alternatives:** *A lower limit* — the figure is a backstop against a hang, which a template's 10,000
+instruction bound already rules out within a run; a tighter one would only fail on a busy machine.
+**Left:** the reference interpreter is now the larger part of the check (41% of the profile before this
+change), making its own buffers on each run.
