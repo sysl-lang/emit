@@ -1,7 +1,8 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf, buf_filled}
-import sysl.math.min
+import sysl.container.map
+import sysl.math.{max, min}
 import sysl.math.bigint.{BigInt, from_int, test_bit}
 import sysl.text.str_builder
 import sh.sysl.parsing.Span
@@ -36,15 +37,57 @@ impl Lowerer
     leaves(*self, t: CType, init: Init) -> Buf[Leaf]
         var out: Buf[Leaf] = buf()
 
+        self.leaf_high = 0
+        self.leaf_active = map()
         self.init_obj(t, 0, None, init, &out)
         out
+
+    // `leaf` after the others.
+    put_leaf(*self, leaf: Leaf, out: *Buf[Leaf])
+        self.leaf_high = max(self.leaf_high, leaf.offset + self.size_of(leaf.ty))
+        out.push(leaf)
+
+    // Drops the leaves among the `size` bytes at `off`, which a later initializer gives again whole: what
+    // it leaves out is zero, not what the earlier one gave (§6.7.11p20, p22). Nothing lies there while the
+    // initializers come in order.
+    drop_leaves(*self, off: u64, size: u64, out: *Buf[Leaf])
+        if off >= self.leaf_high then return
+
+        var kept: Buf[Leaf] = buf()
+
+        for leaf in *out
+            if leaf.offset < off || leaf.offset >= off + size then kept.push(leaf)
+
+        *out = kept
+    end drop_leaves
+
+    // `{}` for the scalar at `off` (a bit-field when `bf`): what an earlier initializer gave it is gone.
+    drop_scalar(*self, off: u64, bf: Option[BitField], out: *Buf[Leaf])
+        if off >= self.leaf_high then return
+
+        var kept: Buf[Leaf] = buf()
+
+        for leaf in *out
+            val shift = leaf.bf match
+                Some(b) -> b.shift
+                None -> 0
+            val mine = bf match
+                Some(b) -> b.shift
+                None -> 0
+
+            if leaf.offset != off || shift != mine then kept.push(leaf)
+
+        *out = kept
+    end drop_scalar
 
     // `init` for the object `t` at `off` (a bit-field when `bf`).
     init_obj(*self, t: CType, off: u64, bf: Option[BitField], init: Init, out: *Buf[Leaf])
         init.kind match
             IExpr(e) -> self.init_expr(t, off, bf, e, out)
             // Only a character array keeps one: its bytes go in as a string literal's do, one blob.
-            IEmbed(data) -> out.push(Leaf(off, t, LString(data, StrEnc.Narrow, init.span)))
+            IEmbed(data) ->
+                self.drop_leaves(off, self.size_of(t), out)
+                self.put_leaf(Leaf(off, t, LString(data, StrEnc.Narrow, init.span)), out)
             IList(items) ->
                 // A string in braces initializes a character array whole (§6.7.9p14).
                 if is_array(t) && items.len() == 1 && items[0].designators.is_empty()
@@ -57,9 +100,11 @@ impl Lowerer
 
                 if !self.is_aggregate(t)
                     // A scalar's braces: its first item initializes it (§6.7.8p11).
-                    if !items.is_empty() then self.init_obj(t, off, bf, items[0].init, out)
+                    if !items.is_empty() then self.init_obj(t, off, bf, items[0].init, out) else self.drop_scalar(off, bf, out)
 
                     return
+
+                self.drop_leaves(off, self.size_of(t), out)
 
                 var k: usize = 0
 
@@ -72,15 +117,17 @@ impl Lowerer
         if is_array(t)
             e.kind match
                 StrLit(bytes, enc) ->
-                    out.push(Leaf(off, t, LString(bytes, enc, e.span)))
+                    self.drop_leaves(off, self.size_of(t), out)
+                    self.put_leaf(Leaf(off, t, LString(bytes, enc, e.span)), out)
                     return
                 _ -> ()
 
         if is_record(t)
-            out.push(Leaf(off, t, LCopy(e)))
+            self.drop_leaves(off, self.size_of(t), out)
+            self.put_leaf(Leaf(off, t, LCopy(e)), out)
             return
 
-        out.push(Leaf(off, t, LScalar(e), bf))
+        self.put_leaf(Leaf(off, t, LScalar(e), bf), out)
 
     // Whether the expression `e` initializes the aggregate `t` whole, rather than its first scalar: a
     // string for a character array, a struct or union for one.
@@ -142,6 +189,8 @@ impl Lowerer
                     *k += 1
                     continue
 
+            self.enter_union(t, off, pos, out)
+
             if through
                 // The member is inside this anonymous member: the same designator goes on there, and
                 // the items after it fill what follows.
@@ -162,6 +211,22 @@ impl Lowerer
             // checker refuses excess items.
             if self.is_union(t) && !braced then return
     end fill_items
+
+    // The member at `pos` of `t` at `off` is initialized next: where `t` is a union that another member
+    // initialized before it, what that one was given is dropped, as the checker drops it from a fold
+    // (`cx_enter_member`).
+    enter_union(*self, t: CType, off: u64, pos: u64, out: *Buf[Leaf])
+        val id = t.kind match
+            TRecord(id) if self.tables.records[id].is_union -> id
+            _ -> return
+        // A union is told from another at the same offset, one inside the other, by its record.
+        val key = (off << 24) + u64(id)
+
+        if self.leaf_active.get(key) == Some(pos) then return
+
+        self.drop_leaves(off, self.size_of(t), out)
+        self.leaf_active.put(key, pos)
+    end enter_union
 
     // The position a designator names in `t`: an element's index, or a member's among `init_members`.
     // A member found only through an anonymous member names that member's position, and `true`: the
@@ -227,6 +292,15 @@ impl Lowerer
             return
 
         if !self.is_aggregate(t)
+            // `{}` stores a zero (C23 §6.7.11p11).
+            if gives_nothing(init)
+                self.at(init.span.start)
+
+                if is_complex(t) then self.b.fill(addr, self.b.int(8, 0), self.size_value(t), self.align_of(t))
+                else self.b.store(self.b.constant(self.zero_const(t)), addr, self.align_of(t), t.q.is_volatile)
+
+                return
+
             init.kind match
                 IExpr(e) ->
                     val v = self.rv(e)
@@ -430,7 +504,7 @@ impl Lowerer
 
         val t = self.type_of(e)
         val name = self.fresh_global_name("lit")
-        val align = self.align_of(t)
+        val align = self.literal_align(e, t)
         val g = if self.has_layout(t)
             self.m.layout_global(name, self.object_layout(t, e.span), None, align, false, ir.LkInternal)
         else
@@ -445,6 +519,11 @@ impl Lowerer
         self.fill_global(g, t, Some(init), ir.LkInternal, align, t.q.is_const)
         g
     end literal_global
+
+    // The alignment of the compound literal `e` of type `t`: its type's, or what its specifiers ask for.
+    literal_align(self, e: Expr, t: CType) -> u32 = self.c.stored_sym(e) match
+        Some(i) -> self.object_align(self.c.sym(i))
+        None -> self.align_of(t)
 
     // `stem`, or `stem.k` for the first `k` no global has.
     fresh_global_name(self, stem: string) -> string
@@ -471,11 +550,14 @@ impl Lowerer
         gl.constant = constant
         gl.align = align
 
+        // `{}` gives a scalar what no initializer does: zero (C23 §6.7.11p11).
+        val given = if init.is_some() && gives_nothing(init.unwrap()) then None else init
+
         if is_complex(t)
             // A complex object's two parts, each a constant of its own.
             var pieces: Buf[ir.Piece] = buf()
 
-            init match
+            given match
                 Some(i) ->
                     val (re, im) = self.complex_consts(t, scalar_init(i))
 
@@ -495,7 +577,7 @@ impl Lowerer
         else
             val ty = self.mem_type(t, Span(0, 0))
 
-            gl.init = Some(init match
+            gl.init = Some(given match
                 Some(i) -> self.scalar_const(t, scalar_init(i))
                 None -> self.zero_const(t))
 
@@ -817,6 +899,11 @@ impl Lowerer
         *spans = kept
     end put_span
 end Lowerer
+
+// Whether a scalar's initializer is an empty list, `{}` or one in more braces.
+private gives_nothing(i: Init) -> bool = i.kind match
+    IList(items) -> items.is_empty() || gives_nothing(items[0].init)
+    _ -> false
 
 // The expression of an initializer `{ e }` or `e`, for a scalar.
 scalar_init(i: Init) -> Expr = i.kind match
