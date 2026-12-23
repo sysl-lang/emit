@@ -1402,7 +1402,8 @@ private struct Machine
     // The generic `__atomic_*` function `name` (`docs/interpreter.md § Calls out of the module`, D71)
     // on `args`: `n` bytes moved whole between the object and the caller's buffers, each call one
     // indivisible step. Its orderings are C's numbers, 0 (`relaxed`) to 5 (`seq_cst`); any other is
-    // a broken promise (item 7). `__atomic_compare_exchange` compares as `cmpxchg` does, byte by byte.
+    // a broken promise (item 7). One that reads the object settles its poison bytes first, as an atomic
+    // operation does. `__atomic_compare_exchange` compares as `cmpxchg` does, byte by byte.
     private generic_atomic(*self, name: string, args: Buf[IVal]) -> Res
         val who = s"@${name}'s"
         val first_order: usize = if name == "__atomic_load" || name == "__atomic_store" then 3 else 4
@@ -1413,6 +1414,8 @@ private struct Machine
             if o > 5 then return RUb(7, s"${who} ordering ${o} is not one of C's memory orders")
 
         val n = length(args[0])
+
+        if name != "__atomic_store" then self.settle(args[1], n, 0)
 
         name match
             "__atomic_load" -> self.mem.copy(args[2], args[1], n, 1, false, who)
@@ -1459,14 +1462,96 @@ private struct Machine
         Ok(true)
     end same_bytes
 
-    // The value of type `t` at `p`, read by `op` at alignment `align`: an integer, a pointer, or an
-    // `f32` or `f64`; any other type is refused by name.
-    private load_of(*self, op: Op, t: TypeId, p: IVal, align: u32) -> Res = self.m.type_at(t) match
-        TInt(n) -> self.mem.load(n, false, p, align)
-        TPtr(_) -> self.mem.load(self.pb(), true, p, align)
-        TFloat(F32) -> floated(self.mem.load(32, false, p, align))
-        TFloat(F64) -> floated(self.mem.load(64, false, p, align))
-        _ -> RNotYet(s"`${op_name(op)}` of ${type_text(self.m, t)} is not interpreted yet")
+    // The value of type `t` at `p`, read by `op` at alignment `align`, its poison bytes chosen if
+    // `indet`: an integer, a pointer, or an `f32` or `f64`; any other type is refused by name.
+    private load_of(*self, op: Op, t: TypeId, p: IVal, align: u32, indet: bool) -> Res
+        val (bits, ptr, fp) = self.m.type_at(t) match
+            TInt(n) -> (n, false, false)
+            TPtr(_) -> (self.pb(), true, false)
+            TFloat(F32) -> (u32(32), false, true)
+            TFloat(F64) -> (u32(64), false, true)
+            _ -> return RNotYet(s"`${op_name(op)}` of ${type_text(self.m, t)} is not interpreted yet")
+        val r = if indet then self.load_indet(bits, ptr, fp, p, align) else self.mem.load(bits, ptr, p, align)
+
+        if fp then floated(r) else r
+    end load_of
+
+    // `load.indet` of a value of `bits` bits, a pointer if `ptr`, a float if `fp`: `load`'s value where
+    // no byte is poison, and else one whose poison bytes are chosen, which memory does not keep. A
+    // pointer with a chosen byte has no provenance.
+    private load_indet(*self, bits: u32, ptr: bool, fp: bool, p: IVal, align: u32) -> Res
+        val n = store_bytes(bits)
+        val (k, off) = self.mem.check(p, n, align, false, "") match
+            AOk(k, off) -> (k, off)
+            ABad(item, detail) -> return RUb(item, detail)
+            ANotYet(what) -> return RNotYet(what)
+
+        if !ptr then self.mem.expose_fragments(k, off, n)
+
+        val a = self.mem.at(k)
+        val picks = self.pick_bytes(a, off, n, if ptr || fp then 0 else bits)
+
+        one(read_val(a, off, bits, n, ptr, Some(picks)))
+    end load_indet
+
+    // A value for each poison byte among the `n` bytes of `a` from `off`, by its place; 0 for the others.
+    // One poison byte of an integer of `bits` bits is a choice point with every value of the bits it
+    // holds as an alternative, the first being zero, or a seeded random value under `freeze_random`, and
+    // each next one more by one. More of them, or any with `bits` 0, are sampled: zeros, or seeded
+    // random bytes.
+    private pick_bytes(*self, a: Alloc, off: u64, n: u64, bits: u32) -> Buf[u8]
+        var picks: Buf[u8] = buf()
+        var count: u64 = 0
+        var at: u64 = 0
+
+        for k in 0..<n
+            if a.poisoned[usize(off + k)]
+                picks.push(if self.opts.freeze_random then u8(self.rng.next_u64() & 255) else 0)
+                count += 1
+                at = k
+            else
+                picks.push(0)
+
+        if count == 0 then return picks
+
+        val what = () -> s"a read of ${bytes_text(count)} of poison ${self.here_text()}"
+
+        if count > 1 || bits == 0
+            val _ = self.choose(1, true, what)
+
+            return picks
+
+        // The bits of the value in the poison byte: 8 but in its last byte, whose others are ignored.
+        val held = min(u64(8), u64(bits) - 8 * at)
+        val k = self.choose(u32(1) << u32(held), false, what)
+
+        picks[usize(at)] = u8((u64(picks[usize(at)]) + u64(k)) & ((u64(1) << held) - 1))
+        picks
+    end pick_bytes
+
+    // Gives each poison byte among the `n` bytes at `p` a chosen value, which memory keeps, as an
+    // atomic access of them does before anything else (`docs/ir.md § Atomics and the memory model`).
+    // Where the access itself is undefined there is nothing to settle, and the access says why.
+    private settle(*self, p: IVal, n: u64, bits: u32)
+        self.mem.check(p, n, 1, false, "") match
+            AOk(k, off) ->
+                val a = self.mem.at(k)
+                val picks = self.pick_bytes(a, off, n, bits)
+
+                for j in 0..<n
+                    val i = usize(off + j)
+
+                    if a.poisoned[i]
+                        a.data[i] = picks[usize(j)]
+                        a.poisoned[i] = false
+                        a.frag[i] = 0
+            _ -> ()
+    end settle
+
+    // `load.atomic` of a `t`: its bytes settled, then read.
+    private atomic_load(*self, op: Op, t: TypeId, p: IVal, align: u32) -> Res
+        self.settle(p, self.m.store_size(t), self.m.int_bits(t))
+        self.load_of(op, t, p, align, false)
 
     // The value at `p` of `v`'s type, at alignment `align`, after checking that `p` may also be written
     // there: a read-modify-write and a `cmpxchg` write even when they store nothing new, as the
@@ -1476,6 +1561,8 @@ private struct Machine
             ABad(item, detail) -> return RUb(item, detail)
             ANotYet(what) -> return RNotYet(what)
             AOk(_, _) -> ()
+
+        self.settle(p, store_bytes(v.bits), if v.ptr || v.fp then 0 else v.bits)
 
         if v.fp then floated(self.mem.load(v.bits, false, p, align)) else self.mem.load(v.bits, v.ptr, p, align)
 
@@ -1523,6 +1610,7 @@ private struct Machine
             ABad(item, detail) -> return RUb(item, detail)
             ANotYet(what) -> return RNotYet(what)
 
+        self.settle(p, 2 * bytes, 0)
         self.mem.expose_fragments(k, off, 2 * bytes)
         two(read_val(self.mem.at(k), off, n, bytes, false), read_val(self.mem.at(k), off + bytes, n, bytes, false))
 
@@ -1577,11 +1665,12 @@ private struct Machine
         OpPtrWithAddr ->
             if args[0].poison || args[1].poison then one(poison_ptr(self.pb()))
             else one(ptr_val(self.pb(), self.low(args[1]), args[0].prov))
-        OpLoad(t, align, _) -> self.load_of(op, t, args[0], align)
+        OpLoad(t, align, _, indet) -> self.load_of(op, t, args[0], align, indet)
         OpStore(align, _) -> self.mem.store(args[0], args[1], align)
-        // Threads run one at a time, so an atomic access moves its bytes as a plain one does and a fence
-        // moves nothing; `eval_shared` adds what they synchronise (`docs/interpreter.md § Threads`).
-        OpLoadAtomic(t, _, align, _) -> self.load_of(op, t, args[0], align)
+        // Threads run one at a time, so an atomic access moves its bytes as a plain one does, the poison
+        // ones given a value first, and a fence moves nothing; `eval_shared` adds what they synchronise
+        // (`docs/interpreter.md § Threads`).
+        OpLoadAtomic(t, _, align, _) -> self.atomic_load(op, t, args[0], align)
         OpStoreAtomic(_, align, _) -> self.mem.store(args[0], args[1], align)
         OpRmw(k, _, align, _) -> self.rmw(k, args[0], args[1], align)
         OpCmpxchg(_, _, _, align, _) -> self.cmpxchg(args[0], args[1], args[2], align)

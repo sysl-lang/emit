@@ -242,6 +242,9 @@ private struct Promoter
     pidx: Buf[u32]
     pslot: Buf[u32]
     palign: Buf[u32]
+    // By piece, whether a `load.indet` reads it: a copy bringing it from memory then reads it as one, so
+    // that the bytes written there are kept where others are poison (D2354).
+    indet: Buf[bool]
     // By original `SlotId`, the slot one kept whole became.
     kept: Buf[u32]
     // By promoted index: the piece's type, its name, and the value an unwritten one reads.
@@ -393,7 +396,7 @@ private struct Promoter
 
                     self.bind(x.result(0), self.g.inst_at(j).result(0))
             OpPtrAdd(_) -> if self.sp.vslot[x.result(0).ix()] == NONE then self.plain(i)
-            OpLoad(_, _, _) -> if a != NONE then self.load(i, a) else self.plain(i)
+            OpLoad(_, _, _, _) -> if a != NONE then self.load(i, a) else self.plain(i)
             OpStore(_, _) -> if a != NONE then self.store(i, a) else self.plain(i)
             OpCopy(_, _) -> if a != NONE then self.copy(i, a) else self.plain(i)
             OpFill(_) -> if a != NONE then self.fill(i, a) else self.plain(i)
@@ -490,40 +493,67 @@ private struct Promoter
         self.side(NONE, 0, self.src.arg(i, 1), at, align, loc)
 
     // Byte `rel` on of piece `q` read as `t`, an integer of the bytes a part of a `load` cut across
-    // pieces reads there (D791): from its value, its slot, or the memory it is forwarded from.
-    part(*self, q: u32, rel: u64, t: TypeId, align: u32, loc: LocId) -> ValueId
+    // pieces reads there (D791): from its value, its slot, or the memory it is forwarded from; never
+    // poison where the load is a `load.indet`.
+    part(*self, q: u32, rel: u64, t: TypeId, align: u32, indet: bool, loc: LocId) -> ValueId
         val pc = self.sp.pieces[usize(q)]
 
         pc.fate match
-            FaValue -> self.read_as(ValueId(self.cur[usize(self.pidx[usize(q)])]), pc.ty, t, rel, loc)
+            FaValue ->
+                val v = self.read_as(ValueId(self.cur[usize(self.pidx[usize(q)])]), pc.ty, t, rel, loc)
+
+                if indet then self.frozen(v, t, loc) else v
             FaForward ->
                 val (p, al) = self.fwd_ptr(q, rel, loc)
 
-                self.emit(OpLoad(t, al, false), [p], t, loc)
+                self.emit(OpLoad(t, al, false, indet), [p], t, loc)
             _ ->
                 val p = self.piece_ptr(q, rel, self.m.ptr(), loc)
 
-                self.emit(OpLoad(t, self.piece_align(q, align), false), [p], t, loc)
+                self.emit(OpLoad(t, self.piece_align(q, align), false, indet), [p], t, loc)
+
+    // What a `load.indet` reads where a value `v` of type `t` was stored whole (D2354): each of its bytes
+    // is poison or none is, so it is the value frozen, or a constant that is not poison as it is.
+    frozen(*self, v: ValueId, t: TypeId, loc: LocId) -> ValueId
+        self.g.value_at(v).def match
+            DConst(c) -> if !(self.m.const_at(c) is CPoison(_)) then return v
+            _ -> ()
+
+        self.emit(OpFreeze, [v], t, loc)
+
+    // What a load of a `t` that nothing wrote gives: poison, or for a `load.indet` some value, zero.
+    unwritten(*self, t: TypeId, indet: bool, loc: LocId) -> ValueId
+        if indet && (self.m.type_at(t) is TVec(_, _)) then return self.emit(OpFreeze, [self.g.constant(self.m.poison(t), t)], t, loc)
+
+        if indet then self.fill_value(t, 0) else self.g.constant(self.m.poison(t), t)
 
     // A `load` cut across pieces (D791): poison where any piece it reads is, else each part read as an
-    // integer of its bytes, zero-extended, shifted to its place and joined by `or`, then made the type read.
+    // integer of its bytes, zero-extended, shifted to its place and joined by `or`, then made the type
+    // read. A `load.indet` reads zeros where a piece is poison and each other part frozen on its own
+    // (D2354), so what was stored in one part is kept whatever the others hold.
     load_parts(*self, i: InstId, c: Acc)
         val x = self.src.inst_at(i)
-        val align = x.op match
-            OpLoad(_, al, _) -> al
-            _ -> 1
+        val (align, indet) = x.op match
+            OpLoad(_, al, _, d) -> (al, d)
+            _ -> (u32(1), false)
         val wide = self.m.int(u32(8 * c.size))
         var acc = NONE
+        var holes: u32 = 0
 
         for j in c.first..<c.first + c.count
-            if self.sp.pieces[usize(self.sp.segs[usize(j)].dst)].fate == FaPoison
-                self.vals[x.result(0).ix()] = u32(self.g.constant(self.m.poison(c.ty), c.ty))
-                return
+            if self.sp.pieces[usize(self.sp.segs[usize(j)].dst)].fate == FaPoison then holes += 1
+
+        if holes == c.count || (holes != 0 && !indet)
+            self.vals[x.result(0).ix()] = u32(self.unwritten(c.ty, indet, x.loc))
+            return
 
         for j in c.first..<c.first + c.count
             val g = self.sp.segs[usize(j)]
+
+            if self.sp.pieces[usize(g.dst)].fate == FaPoison then continue
+
             val pt = self.m.int(u32(8 * (g.hi - g.lo)))
-            val v = self.part(g.dst, c.doff + g.lo - self.sp.pieces[usize(g.dst)].lo, pt, align_at(align, g.lo), x.loc)
+            val v = self.part(g.dst, c.doff + g.lo - self.sp.pieces[usize(g.dst)].lo, pt, align_at(align, g.lo), indet, x.loc)
             var w = self.emit(OpExt(false, wide), [v], wide, x.loc)
 
             if g.lo != 0 then w = self.emit(OpShift(ShShl, AmMod), [w, self.int_const(wide, 8 * g.lo)], wide, x.loc)
@@ -569,6 +599,7 @@ private struct Promoter
 
     // A `load` of a split slot: the piece's value, converted; poison from a piece nothing writes; a load
     // of the memory a forwarded piece's bytes are; or a load through the slot a piece in memory became.
+    // A `load.indet` is a value frozen, some value, or a `load.indet` of that memory (D2354).
     load(*self, i: InstId, a: u32)
         val x = self.src.inst_at(i)
         val c = self.sp.accs[usize(a)]
@@ -576,23 +607,26 @@ private struct Promoter
 
         if c.count != 0 then return self.load_parts(i, c)
 
+        val (align, indet) = x.op match
+            OpLoad(_, al, _, d) -> (al, d)
+            _ -> (u32(1), false)
+
         pc.fate match
             FaValue ->
                 val v = ValueId(self.cur[usize(self.pidx[usize(c.piece)])])
+                val r = if c.ty == pc.ty then v else self.read_as(v, pc.ty, c.ty, c.rel, x.loc)
+                val w = if indet then self.frozen(r, c.ty, x.loc) else r
 
-                if c.ty == pc.ty then self.vals[x.result(0).ix()] = u32(v) else self.bind(x.result(0), self.read_as(v, pc.ty, c.ty, c.rel, x.loc))
-            FaPoison -> self.vals[x.result(0).ix()] = u32(self.g.constant(self.m.poison(c.ty), c.ty))
+                if u32(w) == u32(v) then self.vals[x.result(0).ix()] = u32(v) else self.bind(x.result(0), w)
+            FaPoison -> self.vals[x.result(0).ix()] = u32(self.unwritten(c.ty, indet, x.loc))
             FaForward ->
                 val (p, al) = self.fwd_ptr(c.piece, c.rel, x.loc)
 
-                self.bind(x.result(0), self.emit(OpLoad(c.ty, al, false), [p], c.ty, x.loc))
+                self.bind(x.result(0), self.emit(OpLoad(c.ty, al, false, indet), [p], c.ty, x.loc))
             _ ->
-                val align = x.op match
-                    OpLoad(_, al, _) -> al
-                    _ -> 1
                 val p = self.piece_ptr(c.piece, c.rel, self.src.type_of(self.src.arg(i, 0)), x.loc)
 
-                self.bind(x.result(0), self.emit(OpLoad(c.ty, self.piece_align(c.piece, align), false), [p], c.ty, x.loc))
+                self.bind(x.result(0), self.emit(OpLoad(c.ty, self.piece_align(c.piece, align), false, indet), [p], c.ty, x.loc))
 
     // A `store` to a split slot: the piece's new value, a store through the slot a piece in memory
     // became, or nothing for a piece nothing reads.
@@ -655,7 +689,7 @@ private struct Promoter
                 val t = self.sp.pieces[usize(g.dst)].ty
                 val (p, al) = self.side(g.src, c.soff, sv, g.lo, align, x.loc)
 
-                v = u32(self.emit(OpLoad(t, al, false), [p], t, x.loc))
+                v = u32(self.emit(OpLoad(t, al, false, self.indet[usize(g.dst)]), [p], t, x.loc))
 
             which.push(j)
             moved.push(v)
@@ -804,6 +838,25 @@ private struct Promoter
     end structured
 end Promoter
 
+// By piece of `sp`, whether a `load.indet` of `f` reads it.
+private indet_pieces(f: &Function, sp: Split) -> Buf[bool]
+    var out: Buf[bool] = buf_filled(sp.pieces.len(), false)
+
+    for a in sp.accs
+        val indet = f.inst_at(a.inst).op match
+            OpLoad(_, _, _, d) -> d
+            _ -> false
+
+        if !indet || a.dslot == NONE then continue
+
+        if a.count == 0 then out[usize(a.piece)] = true
+
+        for j in a.first..<a.first + a.count
+            out[usize(sp.segs[usize(j)].dst)] = true
+
+    out
+end indet_pieces
+
 // Function `k` of `pm`'s module with its promotable slots made values, or `None` when it has none.
 promote_func(pm: &Manager, k: usize) -> Option[&Function]
     val m = pm.m
@@ -869,7 +922,7 @@ promote_func(pm: &Manager, k: usize) -> Option[&Function]
         if node.seg == 0 then reach[f.block_at(node.block).region.ix()].push(node.block)
 
     var p = Promoter(m, f, g, flow, dom, place(f, flow, dom, sp, pidx, count), reach, buf_filled(f.values.len(), NONE),
-        buf_filled(f.blocks.len(), NONE), buf_filled(f.regions.len(), NONE), sp, pidx, pslot, palign, kept, types, names, poison, count,
+        buf_filled(f.blocks.len(), NONE), buf_filled(f.regions.len(), NONE), sp, pidx, pslot, palign, indet_pieces(f, sp), kept, types, names, poison, count,
         buf_filled(flow.len() * count, NONE), buf_filled(count, NONE), 0, g.entry(), false)
 
     p.region(f.body(), g.body())
