@@ -143,6 +143,30 @@ as the thread's `void *` (D644); `thrd_exit` in the first thread lets the others
 reference interpreter runs the `thrd_*` functions but `thrd_sleep` and `thrd_yield` (D2252) and refuses the
 first other pthread call by name (D646), so programs with mutexes are tested natively. `__STDC_NO_THREADS__` is not defined (D647). **Decided (Claude, 2026-12-13, D640–D647).**
 
+## Source files that are not UTF-8
+
+C source is UTF-8, and a file that is not entirely UTF-8 loses none of its bytes. The reader makes
+**source text** of a file (`source_text.sysl`): a `string` in which each byte that belongs to no UTF-8
+character is one private-use character, U+10FE00 plus the byte. A file that holds one of those
+characters itself has its four bytes held the same way, so the mapping is exact both ways, and every
+other valid file is its own source text, unchanged and uncopied. Tokens, macro bodies, `#` and `##`
+carry source text without knowing it. The bytes come back where text leaves the front end: in a
+literal's value, in what `-E` writes, and in a diagnostic, which shows each as U+FFFD.
+
+| Where the byte is | What cmit does |
+|---|---|
+| a string or character literal with no prefix | keeps it; warns `illegal character encoding in string literal` (or `character literal`), once a literal |
+| a literal with `L`, `u`, `U` or `u8`, or joined to one | refuses it in the same words |
+| an identifier, or between tokens | refuses it: `source file is not valid UTF-8` |
+| a comment, a skipped group, an unused macro or an ignored pragma | nothing |
+| a file name in `#include`, `#embed` or `__has_include` | names no file |
+| a `section` name or an assembler label | refuses it: the IR names both in UTF-8 |
+| the data of `#embed` | keeps it; it is data |
+
+A column counts a bad byte as one, as clang's do.
+
+**Decided (Claude, 2026-12-23, D2400–D2404).**
+
 ## Where lowering sits
 
 ```
