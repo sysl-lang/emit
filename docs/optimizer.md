@@ -992,7 +992,7 @@ extraction cost on the target's `Costs`, an operation one and an address its loa
 for free none (D872); the cost of a call is `Costs.call` plus a move for each argument and result and,
 for a struct by value, a load and a store a word, or a pointer's move past `reg_struct` bytes (D873).
 A body of one block ending in its `ret` is spliced straight in; any other is a `block` whose `ret`s
-are `break`s (D874). Never inlined: a callee that is `inline.never`, variadic, or holds a `tail call`;
+are `break`s (D874). Never inlined: a callee that is `weak` (D2182), `inline.never`, variadic, or holds a `tail call`;
 a `tail call` site; an edge inside a component (D875). An exported or address-taken callee is inlined
 and kept; removal decides what goes (D876). Each body's locations name a new inlined scope (D877,
 `ir.md` § Source locations). `-O2`'s trials, the queue and the growth budget are not built.
