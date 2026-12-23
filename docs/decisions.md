@@ -14735,3 +14735,56 @@ refusals are. A name equal to a UTF-8 spelling names the same entity, and `-E` w
 why.
 **Why:** one rule, one message, however the character is written. Stringizing `é` given as `\u00e9` still
 yields the character, where clang keeps the spelling.
+
+## D2110. An integer wider than 128 bits stays refused at a `cc c` boundary and by `va.arg`
+*2026-12-22 · `aarch64.md` § The calling convention; `a64/…/select.sysl` (`boundary_widths`)*
+
+**Question:** AAPCS64 treats a `_BitInt(N)` with N > 128 as an aggregate, passed by address and returned through
+`x8`. Does EMIT follow it on Darwin?
+**Decision:** no. It is refused at a definition, a declaration, a call of any form (after a `...` too) and at
+`va.arg`, each saying "and Darwin's convention places no integer wider than 128 bits". Apple clang 21 refuses the
+type itself ("signed _BitInt of bit sizes greater than 128 not supported"), so no compiler on the platform could
+be on the other side.
+**Alternatives:** *AAPCS64's by-address rule* — an ABI that nothing could check, which a later Apple rule may
+contradict. *The same between EMIT's own functions only* — `cc c` means the platform's C; `cc fast` is where
+EMIT's own choices go.
+**Why:** matching the platform is what `cc c` promises, and here the platform has no answer.
+
+## D2111. A `va.arg` of 65 to 128 bits is split in legalisation: round the list to 16, read two limbs
+*2026-12-22 · `aarch64.md` § The calling convention; `legal/…/table.sysl` (`va_pair_align`), `legalise.sysl`*
+
+**Question:** legalisation leaves no 128-bit register, and two `va.arg i64` alone would start one slot early
+whenever an odd number of 8-byte slots precede. How is a wide `va.arg` read?
+**Decision:** the target's table says the alignment such a slot takes (`va_pair_align`, 16 on A64; 0 elsewhere).
+Legalisation loads the list pointer, rounds it up with `ptr.addr` and `ptr.with_addr` (keeping provenance), stores
+it back, and reads two `va.arg i64`, low limb first. Integers of three limbs or more, and every width on a table
+naming no alignment, are refused as before. The interpreter lays a listed `i64 limb 0 of iN` (N > 64) at 16, so a
+legalised program answers as the original.
+**Alternatives:** *A new IR operation, or a limb mark on `va.arg`* — every pass, the parser and the verifier would
+learn it for one target's alignment. *`va.arg` of a one-field layout into a slot* — three memory operations more,
+and the interpreter would have to read a scalar argument as a struct. *Selecting the wide `va.arg` in A64* — a
+legalised module would hold an illegal type.
+**Why:** the split is ordinary IR that the verifier, the interpreter and the selector already understand, and the
+one target fact is one number in its table. LLVM's `va_arg` of `i128` is lowered in its back end per target,
+where no IR test can see it.
+
+## D2112. A variadic call passing a wide integer lists every argument after the `...` in its signature
+*2026-12-22 · `ir.md` § Calls (D420, D1760); `legal/…/legalise.sysl` (`listed_extras`)*
+
+**Question:** the limbs of an argument no signature lists arrive at the target as bare `i64`s, placed in two 8-byte
+slots. How does legalisation say they are one integer?
+**Decision:** where an unlisted argument after the `...` has two limbs, the call's signature lists every unlisted
+argument, so the limbs carry `limb k of iN`. A direct `call @f` becomes `call.indirect` of `@f`'s address, D420's
+own way of listing. Every other call is left as it was. The cost is `adrp`/`add`/`blr` for a `bl` at such a call.
+**Alternatives:** *A signature on `OpCall`* — a second place a direct call's type lives, for one case. *Peephole the
+indirect call of a constant back to `bl`* — worth doing for every such call, D420's structs included, and is a
+selection change of its own.
+**Why:** D420 already put "what an argument after the parameters is" in the signature; this uses it and adds no
+form to the IR.
+
+## D2113. cmit passes and reads `_BitInt`s wider than 64 bits through `...`
+*2026-12-22 · `c23.md` § 3.2; `cmit/…/lower_expr.sysl` · supersedes D1784*
+
+**Decision:** D1784's two refusals are removed: with D2111 and D2112 the back end places and reads them as Apple
+clang does (a 16-byte slot at 16-byte alignment), checked by objects of both compilers linked and run both ways.
+This also supersedes D1762's refusal of 65 to 128 bits after `...`.
