@@ -14868,3 +14868,64 @@ than one of them, or the totals (cases, exhaustive, boundary, refused, assignmen
 less CPU time, but it is the library's to fix, and is reported there.
 **Why:** the cost is the check itself, and nothing in it is waiting that could hang for minutes unnoticed: a
 template's run stops at 10,000 instructions.
+
+## D1960. `#embed` is read under C17 too, with a warning
+*2026-12-22 · `c23.md` § 3.7 · supersedes D1638's "Both are C23 only"*
+
+**Question:** what does C17 make of `#embed` and `__has_embed`?
+**Decision:** as clang 21: `#embed` works and warns "#embed is a C23 extension"; `__has_embed` and the three
+`__STDC_EMBED_*__` macros are there in every edition, without a word.
+**Alternatives:** *Refuse the directive* (D1638) — a header that asks `__has_embed` and then embeds would have
+to be answered "no" and its fallback compiled, where clang compiles the embed.
+**Why:** matching clang is right here: the directive's name was never free for a program to use.
+
+## D1961. The data blob is a braced list that holds the resource, constants around it included
+*2026-12-22 · `c23.md` § 3.7*
+
+**Question:** when are an embed's bytes kept whole, and when are they constants?
+**Decision:** `convert` keeps them whole (`CKind.Embed`, `InitKind.IEmbed`) where a braced list holds the
+resource and nothing else but integer constants from 0 to 127, which `prefix` and `suffix(, 0)` write; those
+join the blob. The checker keeps the blob for an array of `char`, `signed char` or `unsigned char` that the
+bytes fit, and writes it back as a list of constants for every other object, for one too short (so the excess
+is refused as any list's is) and for a `constexpr` object. The lowering gives the blob to the path a string
+literal's bytes take. Everywhere else the bytes are comma-separated `int` constants from the start.
+**Alternatives:** *Only the bare embed* (D1638) — the NUL-terminating `suffix(, 0)` would turn a megabyte into
+two million tokens. *Any constant around it* — a value past 127 converts differently by element type.
+**Why:** the common idiom stays fast, and every other use is the standard's token list by construction.
+
+## D1962. A resource is found as a header is, `<…>` through `-I` and the sysroot
+*2026-12-22 · `c23.md` § 3.7*
+
+**Question:** where is a resource searched for?
+**Decision:** as `#include` searches (D1638): a quoted name beside the including file first, then every
+directory. There is no `--embed-dir`. A `limit` of at most 16 MiB reads no further than it, so
+`#embed "/dev/urandom" limit(16)` ends.
+**Alternatives:** *clang 21's* — `<…>` searches only `--embed-dir`, not `-I`; a second set of directories that
+every build would have to name. *GCC's* `-I` and `--embed-dir` — the second flag can come when a program
+needs it.
+**Why:** one search rule for both directives is what a reader expects.
+
+## D1963. `#embed`'s refusals
+*2026-12-22 · `c23.md` § 3.7*
+
+**Question:** what is refused, and in which words?
+**Decision:** clang's words for the name ("expected \"FILENAME\" or <FILENAME>", "empty filename", "'x' file
+not found"), a parameter ("expected identifier", "expected '('", "cannot specify parameter 'limit' twice in the
+same '#embed' directive", "unknown embed preprocessor parameter 'x'") and `limit` ("expected value in
+expression", "invalid value '-1'; must be positive", "'defined' cannot appear within this context"). Another
+error inside `limit`'s expression is worded as cmit words it in an `#if`. An unbalanced operand says which
+closer was expected. Every vendor parameter, `clang::offset` and `gnu::` ones among them, is unknown: an
+error for `#embed`, and 0 from `__has_embed`. A resource longer than its array is refused as a list's excess
+is, where clang 21 drops the excess silently.
+**Why:** §6.7.11p2 makes the excess a constraint violation; `offset` is clang's own and can be added when a
+program asks.
+
+## D1964. `#embed`'s parameters are macro-expanded, their names too
+*2026-12-22 · `c23.md` § 3.7*
+
+**Question:** what is macro-expanded in the directive?
+**Decision:** as clang 21: a form that begins with neither `"` nor `<` is expanded whole; what follows the
+name is always expanded, so `limit(N)` and `prefix(M)` read macros, and a macro named `limit` renames the
+parameter (`__limit__` is how a header protects itself).
+**Alternatives:** *Expand the operands alone* — a macro that stands for a whole parameter would not work.
+**Why:** headers written against clang rely on it.

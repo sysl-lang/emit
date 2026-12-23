@@ -1,0 +1,697 @@
+module sh.sysl.emit.cmit
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{remove_dir_all, temp_dir, write_text}
+import sysl.io.Reader
+import sysl.text.{from_utf8_lossy, str_builder}
+import sysl.time.monotonic
+import sh.sysl.emit.interp
+import sh.sysl.emit.ir
+
+// `#embed` and `__has_embed` (`docs/c23.md` § 3.7, D1638, D1960-D1964). Each C23 acceptance has its
+// C17 twin, which warns as clang does. What clang 21 does was probed once.
+
+private val n23 = with_std(darwin_arm64(), CStd.C23)
+private val n17 = with_std(darwin_arm64(), CStd.C17)
+
+private bytes_of(xs: []const int) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    for x in xs
+        out.push(u8(x))
+
+    out
+end bytes_of
+
+// The files every test has: `abc` holds `abc`, `empty` nothing, `bin` the bytes 0, 1, 127, 128, 255,
+// and `inc/h` holds `HI`, which `<h>` finds.
+private files(text: string) -> MemoryFiles
+    var f = memory_files()
+
+    f.add("t.c", text)
+    f.add("abc", "abc")
+    f.add("empty", "")
+    f.add("x.h", "")
+    f.add("inc/h", "HI")
+    f.add_bytes("bin", bytes_of([0, 1, 127, 128, 255]))
+    f
+end files
+
+private dirs() -> Buf[string]
+    var d: Buf[string] = buf()
+
+    d.push("inc")
+    d
+end dirs
+
+private made(text: string, target: Target) -> Preprocessed
+    var f = files(text)
+
+    preprocess(&f, "t.c", dirs(), "", target)
+end made
+
+private errors_of(pre: Preprocessed) -> string
+    var b = str_builder()
+
+    for i in 0..<pre.report.len()
+        b.push(s"${pre.sources.where(pre.report.at(i).span.start)}: ${pre.report.at(i).severity}: ${pre.report.at(i).message}\n")
+
+    b.finish()
+end errors_of
+
+// The output tokens, one space apart, an `Embed` as `-E` writes it.
+private tokens_of(pre: Preprocessed) -> string
+    var b = str_builder()
+
+    for t in pre.tokens
+        if t.kind == Kind.End then break
+
+        if b.len > 0 then b.push(" ")
+
+        b.push(if t.kind == Kind.Embed then embed_text(t.data) else t.text)
+
+    b.finish()
+end tokens_of
+
+private d23(text: string) -> string = errors_of(made(text, n23))
+
+// `text` preprocesses to `want` under C23 without a word, and under C17 to the same with the
+// extension warning at each line of `lines`.
+private makes(text: string, want: string, lines: []const int = [1])
+    val new = made(text, n23)
+
+    assert_eq(errors_of(new), "")
+    assert_eq(tokens_of(new), want)
+
+    val old = made(text, n17)
+    var w = str_builder()
+
+    for l in lines
+        w.push(s"t.c:${l}:2: warning: #embed is a C23 extension\n")
+
+    assert_eq(errors_of(old), w.finish())
+    assert_eq(tokens_of(old), want)
+end makes
+
+// `text` draws the one error at `line`:`col`.
+private refused(text: string, line: int, col: int, message: string) =
+    assert_eq(d23(text), s"t.c:${line}:${col}: error: ${message}\n")
+
+// -- the directive -------------------------------------------------------------------------------
+
+@test("a resource is its bytes in decimal, comma-separated")
+c23em_bytes() =
+    makes("#embed \"abc\"\n", "97, 98, 99")
+
+@test("bytes 0, 1, 127, 128 and 255 are read as they are, unsigned")
+c23em_binary() =
+    makes("#embed \"bin\"\n", "0, 1, 127, 128, 255")
+
+@test("a <name> is searched for in the directories")
+c23em_angle() =
+    makes("#embed <h>\n", "72, 73")
+
+@test("a quoted name not beside the file is searched for in the directories")
+c23em_quoted_falls_back() =
+    makes("#embed \"h\"\n", "72, 73")
+
+@test("a <name> is not searched for beside the file")
+c23em_angle_not_beside() =
+    refused("#embed <abc>\n", 1, 8, "'abc' file not found")
+
+@test("a quoted name is found beside the including file first")
+c23em_beside()
+    var f = memory_files()
+
+    f.add("d/t.c", "#embed \"r\"\n")
+    f.add("d/r", "B")
+    f.add("inc/r", "I")
+
+    val pre = preprocess(&f, "d/t.c", dirs(), "", n23)
+
+    assert_eq(errors_of(pre), "")
+    assert_eq(tokens_of(pre), "66")
+end c23em_beside
+
+@test("an absolute name is that file")
+c23em_absolute()
+    var f = memory_files()
+
+    f.add("t.c", "#embed \"/r\"\n")
+    f.add("/r", "A")
+
+    assert_eq(tokens_of(preprocess(&f, "t.c", buf(), "", n23)), "65")
+end c23em_absolute
+
+@test("a macro may spell the name, quoted or angled")
+c23em_macro_name()
+    makes("#define N \"abc\"\n#embed N\n", "97, 98, 99", [2])
+    makes("#define A <h>\n#embed A limit(1)\n", "72", [2])
+
+@test("the tokens around a directive stay around its bytes")
+c23em_in_context() =
+    makes("x = {\n#embed \"abc\"\n};\n", "x = { 97, 98, 99 } ;", [2])
+
+@test("a directive in a skipped group reads nothing")
+c23em_skipped()
+    assert_eq(d23("#if 0\n#embed \"nope\" bogus\n#endif\n"), "")
+    assert_eq(errors_of(made("#if 0\n#embed \"nope\"\n#endif\n", n17)), "")
+
+// -- limit -----------------------------------------------------------------------------------------
+
+@test("limit caps the bytes, at 0, 1, the size and past it")
+c23em_limit()
+    makes("#embed \"abc\" limit(0)\n", "")
+    makes("#embed \"abc\" limit(1)\n", "97")
+    makes("#embed \"abc\" limit(2)\n", "97, 98")
+    makes("#embed \"abc\" limit(3)\n", "97, 98, 99")
+    makes("#embed \"abc\" limit(4)\n", "97, 98, 99")
+    makes("#embed \"abc\" limit(100)\n", "97, 98, 99")
+    makes("#embed \"abc\" limit(18446744073709551615u)\n", "97, 98, 99")
+
+@test("__limit__ is limit")
+c23em_limit_underscored() =
+    makes("#embed \"abc\" __limit__(1)\n", "97")
+
+@test("limit's operand is a macro-expanded constant expression")
+c23em_limit_expression()
+    makes("#embed \"abc\" limit(1 + 1)\n", "97, 98")
+    makes("#embed \"abc\" limit((2 > 1) ? 2 : 0)\n", "97, 98")
+    makes("#define L 1\n#embed \"abc\" limit(L)\n", "97", [2])
+    makes("#define L(x) x\n#embed \"abc\" limit(L(2))\n", "97, 98", [2])
+    makes("#embed \"abc\" limit(UNDEFINED) if_empty(u)\n", "u")
+
+// -- prefix, suffix, if_empty ----------------------------------------------------------------------
+
+@test("prefix and suffix surround a resource that holds bytes")
+c23em_prefix_suffix()
+    makes("#embed \"abc\" prefix(a ,) suffix(, b)\n", "a , 97, 98, 99 , b")
+    makes("#embed \"abc\" __prefix__(a) __suffix__(b)\n", "a 97, 98, 99 b")
+    makes("#embed \"abc\" prefix() suffix()\n", "97, 98, 99")
+    makes("#embed \"abc\" suffix(,0) limit(1)\n", "97 , 0")
+
+@test("an empty resource is its if_empty tokens, and neither prefix nor suffix")
+c23em_if_empty()
+    makes("#embed \"empty\" prefix(p) suffix(s) if_empty(e f)\n", "e f")
+    makes("#embed \"abc\" limit(0) __if_empty__(e)\n", "e")
+    makes("#embed \"empty\"\n", "")
+    makes("#embed \"empty\" prefix(p) suffix(s)\n", "")
+    makes("#embed \"abc\" if_empty(e)\n", "97, 98, 99")
+
+@test("the parameters' tokens are macro-expanded")
+c23em_params_expand()
+    makes("#define M mm\n#embed \"abc\" limit(1) prefix(M) suffix(M)\n", "mm 97 mm", [2])
+    makes("#define M mm\n#embed \"empty\" if_empty(M)\n", "mm", [2])
+    makes("#define P prefix(z)\n#embed \"abc\" limit(1) P\n", "z 97", [2])
+
+@test("a parameter's name is macro-expanded, as clang's is")
+c23em_param_name_expands() =
+    refused("#define limit nolimit\n#embed \"abc\" limit(1)\n", 2, 14, "unknown embed preprocessor parameter 'nolimit'")
+
+@test("a parameter's operand may nest every bracket")
+c23em_balanced()
+    makes("#embed \"abc\" limit(1) prefix(f((a), [b], {c}))\n", "f ( ( a ) , [ b ] , { c } ) 97")
+    makes("#embed \"abc\" limit(1) prefix(<: <% %> :>)\n", "<: <% %> :> 97")
+
+// -- refusals --------------------------------------------------------------------------------------
+
+@test("a directive names a resource")
+c23em_no_name()
+    val want = "expected \"FILENAME\" or <FILENAME>"
+
+    refused("#embed\n", 1, 2, want)
+    refused("#embed foo\n", 1, 8, want)
+    refused("#embed 12\n", 1, 8, want)
+    refused("#embed <abc\n", 1, 8, want)
+    refused("#embed L\"abc\"\n", 1, 8, want)
+
+@test("an empty name is refused")
+c23em_empty_name()
+    refused("#embed \"\"\n", 1, 8, "empty filename")
+    refused("#embed <>\n", 1, 8, "empty filename")
+
+@test("a missing resource is refused, a limit of 0 or not")
+c23em_missing()
+    refused("#embed \"nope\"\n", 1, 8, "'nope' file not found")
+    refused("#embed <nope> limit(0) if_empty(x)\n", 1, 8, "'nope' file not found")
+
+@test("an unknown parameter is refused, prefixed or not")
+c23em_unknown()
+    refused("#embed \"abc\" bogus\n", 1, 14, "unknown embed preprocessor parameter 'bogus'")
+    refused("#embed \"abc\" bogus(a (b))\n", 1, 14, "unknown embed preprocessor parameter 'bogus'")
+    refused("#embed \"abc\" gnu::foo\n", 1, 14, "unknown embed preprocessor parameter 'gnu::foo'")
+    refused("#embed \"abc\" clang::offset(1)\n", 1, 14, "unknown embed preprocessor parameter 'clang::offset'")
+    refused("#embed \"abc\" a : : b\n", 1, 14, "unknown embed preprocessor parameter 'a::b'")
+    refused("#embed \"abc\" first second\n", 1, 14, "unknown embed preprocessor parameter 'first'")
+
+@test("a parameter is an identifier")
+c23em_not_identifier()
+    refused("#embed \"abc\" 12\n", 1, 14, "expected identifier")
+    refused("#embed \"abc\" limit(1) )\n", 1, 23, "expected identifier")
+    refused("#embed \"abc\" gnu::\n", 1, 17, "expected identifier")
+    refused("#embed \"abc\" gnu::1\n", 1, 17, "expected identifier")
+
+@test("each parameter appears once")
+c23em_duplicates()
+    for (first, second, name) in [("limit(1)", "limit(1)", "limit"), ("limit(1)", "__limit__(2)", "limit"),
+            ("prefix(a)", "__prefix__(b)", "prefix"), ("suffix()", "suffix()", "suffix"), ("if_empty()", "__if_empty__()", "if_empty")]
+        val at = 14 + int(first.len) + 1
+
+        refused(s"#embed \"abc\" ${first} ${second}\n", 1, at, s"cannot specify parameter '${name}' twice in the same '#embed' directive")
+end c23em_duplicates
+
+@test("a parameter cmit knows takes an operand")
+c23em_no_operand()
+    refused("#embed \"abc\" limit\n", 1, 19, "expected '('")
+    refused("#embed \"abc\" prefix\n", 1, 20, "expected '('")
+    refused("#embed \"abc\" suffix x\n", 1, 20, "expected '('")
+    refused("#embed \"abc\" if_empty limit(1)\n", 1, 22, "expected '('")
+
+@test("a parameter's operand is balanced")
+c23em_unbalanced()
+    refused("#embed \"abc\" prefix((a)\n", 1, 24, "expected ')'")
+    refused("#embed \"abc\" prefix(\n", 1, 21, "expected ')'")
+    refused("#embed \"abc\" prefix([)\n", 1, 22, "expected ']'")
+    refused("#embed \"abc\" prefix({ ])\n", 1, 23, "expected '}'")
+    refused("#embed \"abc\" bogus(()\n", 1, 22, "expected ')'")
+
+@test("limit takes a constant expression that is not negative")
+c23em_limit_refusals()
+    refused("#embed \"abc\" limit()\n", 1, 20, "expected value in expression")
+    refused("#embed \"abc\" limit(-1)\n", 1, 20, "invalid value '-1'; must be positive")
+    refused("#embed \"abc\" limit(0 - 5)\n", 1, 20, "invalid value '-5'; must be positive")
+    refused("#embed \"abc\" limit(defined(X))\n", 1, 20, "'defined' cannot appear within this context")
+    refused("#embed \"abc\" limit(1, 2)\n", 1, 21, "expected ')', found ','")
+    makes("#embed \"abc\" limit((5, 2))\n", "97, 98")
+    refused("#embed \"abc\" limit(x y)\n", 1, 22, "expected ')', found 'y'")
+    refused("#embed \"abc\" limit(1.5)\n", 1, 20, "a floating constant cannot appear in a condition: '1.5'")
+
+@test("-D cannot redefine what the standard predefines, nor __has_embed")
+c23em_reserved()
+    refused("#define __has_embed 1\n", 1, 9, "'__has_embed' cannot be defined as a macro")
+
+    for name in ["__STDC_EMBED_NOT_FOUND__", "__STDC_EMBED_FOUND__", "__STDC_EMBED_EMPTY__"]
+        refused(s"#define ${name} 9\n", 1, 9, s"'${name}' cannot be defined as a macro")
+end c23em_reserved
+
+// -- __has_embed ------------------------------------------------------------------------------------
+
+// Under both editions, `__has_embed(operand)` is `answer`.
+private has(operand: string, answer: int)
+    val text = s"#if __has_embed(${operand}) == ${answer}\nyes\n#else\nno\n#endif\n"
+
+    for target in [n23, n17]
+        val pre = made(text, target)
+
+        assert_eq(errors_of(pre), "")
+        assert_eq(tokens_of(pre), "yes")
+end has
+
+@test("__has_embed answers 0 for a missing resource, 1 for one found, 2 for one empty")
+c23em_has()
+    has("\"abc\"", 1)
+    has("<h>", 1)
+    has("\"nope\"", 0)
+    has("<abc>", 0)
+    has("\"empty\"", 2)
+
+@test("__has_embed weighs the limit: 0 bytes is empty")
+c23em_has_limit()
+    has("\"abc\" limit(0)", 2)
+    has("\"abc\" limit(1)", 1)
+    has("\"nope\" limit(0)", 0)
+
+@test("__has_embed takes every parameter and answers 0 for an unknown one")
+c23em_has_params()
+    has("\"abc\" prefix(a) suffix(b) if_empty(c) limit(2)", 1)
+    has("\"abc\" __limit__(1) __if_empty__()", 1)
+    has("\"abc\" bogus", 0)
+    has("\"abc\" clang::offset(1)", 0)
+    has("\"empty\" vendor::x(a)", 0)
+
+@test("__has_embed reads a macro's name, and may stand in a macro or an elif")
+c23em_has_macros()
+    makes("#define N \"abc\"\n#if __has_embed(N)\ny\n#endif\n", "y", [])
+    makes("#define H __has_embed(\"empty\")\n#if H == 2\ny\n#endif\n", "y", [])
+    makes("#if 0\n#elif __has_embed(\"abc\")\ny\n#endif\n", "y", [])
+
+@test("the macros are 0, 1 and 2, and __has_embed is defined")
+c23em_macros()
+    makes("__STDC_EMBED_NOT_FOUND__ __STDC_EMBED_FOUND__ __STDC_EMBED_EMPTY__\n", "0 1 2", [])
+    makes("#ifdef __has_embed\ny\n#endif\n#if defined __has_embed && defined(__has_embed)\nz\n#endif\n", "y z", [])
+
+@test("__has_embed outside a directive is refused")
+c23em_has_outside()
+    refused("a __has_embed\n", 1, 3, "'__has_embed' must be used within a preprocessing directive")
+
+@test("__has_embed's refusals")
+c23em_has_refusals()
+    refused("#if __has_embed\n#endif\n", 1, 5, "missing '(' after '__has_embed'")
+    refused("#if __has_embed(\"abc\"\n#endif\n", 1, 22, "expected ')'")
+    refused("#if __has_embed()\n#endif\n", 1, 17, "expected \"FILENAME\" or <FILENAME>")
+    refused("#if __has_embed(\"abc\" limit(1) limit(1))\n#endif\n", 1, 32, "cannot specify parameter 'limit' twice in the same '#embed' directive")
+    refused("#if __has_embed(\"abc\" limit)\n#endif\n", 1, 28, "expected '('")
+    refused("#if __has_embed(\"abc\" 12)\n#endif\n", 1, 23, "expected identifier")
+    refused("#if __has_embed(\"abc\" limit(-1))\n#endif\n", 1, 29, "invalid value '-1'; must be positive")
+    // In a macro's body too.
+    refused("#define H __has_embed\n#if H\n#endif\n", 2, 5, "missing '(' after '__has_embed'")
+
+// -- the blob and the list --------------------------------------------------------------------------
+
+private parsed(text: string) -> string
+    var f = files(text)
+    val p = parse_file(&f, "t.c", dirs(), "", n23)
+
+    assert_eq(p.rendered(), "")
+    show_unit(p.unit)
+end parsed
+
+private blob(text: string, bytes: string) = assert(parsed(text).contains(s"{ #embed ${bytes} }"))
+
+private listed(text: string) = assert(!parsed(text).contains("#embed"))
+
+@test("a braced list holding only a resource is a blob")
+c23em_blob()
+    blob("char s[] = {\n#embed \"abc\"\n};\n", "97, 98, 99")
+    blob("char s[] = {\n#embed \"abc\"\n,\n};\n", "97, 98, 99")
+    blob("char s[] = {\n#embed \"bin\"\n};\n", "0, 1, 127, 128, 255")
+    blob("char s[][4] = {{\n#embed \"abc\"\n}};\n", "97, 98, 99")
+
+@test("constants from 0 to 127 around the resource go into the blob")
+c23em_blob_constants()
+    blob("char s[] = {\n#embed \"abc\" suffix(, 0)\n};\n", "97, 98, 99, 0")
+    blob("char s[] = {\n#embed \"abc\" prefix(1, 0x2,) suffix(, 127, 0,)\n};\n", "1, 2, 97, 98, 99, 127, 0")
+    blob("char s[] = {5,\n#embed \"abc\"\n, 6};\n", "5, 97, 98, 99, 6")
+
+@test("anything else in the list leaves it a list of constants")
+c23em_listed()
+    listed("int s[] = {128,\n#embed \"abc\"\n};\n")
+    listed("int s[] = {\n#embed \"abc\"\n, 128};\n")
+    listed("int s[] = {\n#embed \"abc\"\n, 1 + 1};\n")
+    listed("int s[] = {\n#embed \"abc\"\n, 1.5};\n")
+    listed("int s[] = {1 + 1,\n#embed \"abc\"\n};\n")
+    // A constant past 64 bits is not read for its low ones: the list stays one, and says so itself.
+    var f = files("int s[] = {18446744073709551617u,\n#embed \"abc\"\n};\n")
+    val p = parse_file(&f, "t.c", dirs(), "", n23)
+
+    assert(p.rendered().starts_with("error: the integer constant '18446744073709551617u' is too large for any integer type\n"))
+    assert(!show_unit(p.unit).contains("#embed"))
+    listed("int f(int, ...);\nint x = sizeof f(1,\n#embed \"abc\"\n);\n")
+    listed("int g(int, ...);\nint s[] = {sizeof g(1,\n#embed \"abc\"\n)};\n")
+    listed("int s[] = {[2] =\n#embed \"abc\"\n};\n")
+
+@test("an empty resource leaves no token, and the list its braces")
+c23em_blob_empty()
+    assert(parsed("char s[] = {\n#embed \"empty\"\n};\n").contains("{  }"))
+    assert(!parsed("char s[] = {\n#embed \"empty\"\n};\n").contains("#embed"))
+
+// -- the checker ------------------------------------------------------------------------------------
+
+private checked(text: string, target: Target = n23) -> string
+    var f = files(text)
+    val c = check_file(&f, "t.c", dirs(), target = target)
+    val r = c.report()
+    var b = str_builder()
+
+    for i in 0..<r.len()
+        b.push(s"${c.parsed.sources.where(r.at(i).span.start)}: ${r.at(i).severity}: ${r.at(i).message}\n")
+
+    b.finish()
+end checked
+
+@test("a character array of no length takes the resource's, any character type")
+c23em_length()
+    for t in ["char", "signed char", "unsigned char", "const unsigned char"]
+        assert_eq(checked(s"${t} s[] = {\n#embed \"abc\"\n};\n_Static_assert(sizeof s == 3, \"\");\n"), "")
+
+    assert_eq(checked("char s[] = {\n#embed \"abc\" suffix(, 0)\n};\n_Static_assert(sizeof s == 4, \"\");\n"), "")
+    assert_eq(checked("char s[2][4] = {{\n#embed \"abc\"\n}};\n_Static_assert(sizeof s == 8, \"\");\n"), "")
+    assert_eq(checked("_Static_assert(sizeof((char[]){\n#embed \"abc\"\n}) == 3, \"\");\n"), "")
+
+@test("a resource longer than its array has excess elements, as the list does")
+c23em_excess()
+    val want = "t.c:1:13: error: excess elements in the initializer of 'char [2]'\n"
+
+    assert_eq(checked("char s[2] = {\n#embed \"abc\"\n};\n"), want)
+    assert_eq(checked("char s[2] = {97, 98, 99\n};\n"), want)
+    assert_eq(checked("char s[3] = {\n#embed \"abc\"\n};\n"), "")
+    assert_eq(checked("char s[9] = {\n#embed \"abc\"\n};\n"), "")
+
+@test("any other object takes the constants")
+c23em_other_types()
+    assert_eq(checked("int a[] = {\n#embed \"abc\"\n};\n_Static_assert(sizeof a == 12, \"\");\n"), "")
+    assert_eq(checked("_Bool a[] = {\n#embed \"abc\"\n};\n_Static_assert(sizeof a == 3, \"\");\n"), "")
+    assert_eq(checked("struct p { char c[2]; int n; } p = {\n#embed \"abc\"\n};\n"), "")
+    assert_eq(checked("union u { char c[4]; int n; } u = {{\n#embed \"abc\"\n}};\n"), "")
+    assert_eq(checked("int x = {\n#embed \"abc\" limit(1)\n};\n"), "")
+    assert_eq(checked("constexpr char s[] = {\n#embed \"abc\"\n};\n_Static_assert(s[1] == 98, \"\");\n"), "")
+
+@test("the refusals a list has, a resource has")
+c23em_checker_refusals()
+    assert_eq(checked("int x = {\n#embed \"abc\"\n};\n"), "t.c:1:9: error: excess elements in the initializer of 'int'\n")
+    assert_eq(checked("auto x = {\n#embed \"abc\"\n};\n"), "t.c:1:10: error: cannot use 'auto' with array in C\n")
+    assert_eq(checked("void f(int n) { char s[n] = {\n#embed \"abc\"\n}; }\n"), "t.c:1:24: error: variable-sized object may not be initialized\n")
+
+// -- running ---------------------------------------------------------------------------------------
+
+// `text` compiled with the test files and run by the interpreter and natively, which agree.
+private run(text: string) -> string
+    var f = files(text)
+    val l = lower(check_file(&f, "t.c", dirs(), target = n23))
+
+    if !l.ok() then return l.diagnostics()
+
+    assert_eq(ir.verify_text(l.m), "")
+
+    val o = interp.run_func(l.m, "main", buf(), interp.default_options())
+    val got = from_utf8_lossy(o.output.view()) + o.text()
+    var again = files(text)
+
+    assert_eq(native_ran(lower(check_file(&again, "t.c", dirs(), target = n23)).m), native_expected(o) + from_utf8_lossy(o.output.view()))
+    got
+end run
+
+private val dump = "int putchar(int);\n" +
+    "static void pn(int v) { if (v > 9) pn(v / 10); putchar('0' + v % 10); }\n" +
+    "static void dump(const void *p, int n) { const unsigned char *s = p; for (int i = 0; i < n; i++) { pn(s[i]); putchar(' '); } putchar('|'); }\n"
+
+@test("static and local blobs hold the bytes their list twins hold")
+c23em_run_twins()
+    val got = run(dump +
+        "static const unsigned char a[] = {\n#embed \"bin\"\n};\n" +
+        "static const unsigned char b[] = {0, 1, 127, 128, 255};\n" +
+        "signed char c[] = {\n#embed \"bin\" suffix(, 0)\n};\n" +
+        "int main(void) {\n" +
+        "  unsigned char d[] = {\n#embed \"bin\"\n};\n" +
+        "  dump(a, sizeof a); dump(b, sizeof b); dump(c, sizeof c); dump(d, sizeof d);\n" +
+        "  return c[3] + c[4];\n}\n")
+
+    assert_eq(got, "0 1 127 128 255 |0 1 127 128 255 |0 1 127 128 255 0 |0 1 127 128 255 |ret i32 -129")
+
+@test("an array longer than the resource is zero-filled past it, static and local")
+c23em_run_padded()
+    val got = run(dump +
+        "char a[5] = {\n#embed \"abc\"\n};\n" +
+        "int main(void) {\n" +
+        "  char b[6] = {\n#embed \"abc\"\n};\n" +
+        "  char c[3] = {\n#embed \"abc\"\n};\n" +
+        "  char m[2][4] = {{\n#embed \"abc\"\n}, {\n#embed \"abc\" limit(1)\n}};\n" +
+        "  dump(a, sizeof a); dump(b, sizeof b); dump(c, sizeof c); dump(m, sizeof m); return 0;\n}\n")
+
+    assert_eq(got, "97 98 99 0 0 |97 98 99 0 0 0 |97 98 99 |97 98 99 0 97 0 0 0 |ret i32 0")
+
+@test("constants, arguments and compound literals take the bytes as ints")
+c23em_run_values()
+    val got = run(dump +
+        "static int sum(int a, int b, int c) { return a * 1 + b * 2 + c * 3; }\n" +
+        "int w[] = {\n#embed \"bin\"\n};\n" +
+        "struct p { char c[2]; int n; } p = {\n#embed \"abc\"\n};\n" +
+        "int main(void) {\n" +
+        "  int x = {\n#embed \"abc\" limit(1)\n};\n" +
+        "  int y =\n#embed \"abc\" limit(1)\n;\n" +
+        "  pn(sum(\n#embed \"abc\"\n)); putchar('|');\n" +
+        "  dump((char[]){\n#embed \"abc\"\n}, 3);\n" +
+        "  pn(w[3] + w[4] + p.c[1] + p.n + x + y); return 0;\n}\n")
+
+    assert_eq(got, "590|97 98 99 |774ret i32 0")
+
+@test("an empty resource initializes to zeros")
+c23em_run_empty()
+    val got = run(dump + "int main(void) { char b[3] = {\n#embed \"empty\"\n}; dump(b, 3); return 0; }\n")
+
+    assert_eq(got, "0 0 0 |ret i32 0")
+
+@test("a static blob is one piece of bytes in the IR")
+c23em_one_blob()
+    var f = files("char a[] = {\n#embed \"abc\"\n};\n")
+    val l = lower(check_file(&f, "t.c", dirs(), target = n23))
+    val text = ir.print_module(l.m)
+
+    assert(text.contains("\"abc\""))
+
+@test("a megabyte resource compiles to its blob in seconds, not minutes")
+c23em_megabyte()
+    var data: Buf[u8] = buf()
+
+    for i in 0..<1048576
+        data.push(u8(i % 251))
+
+    val source = dump +
+        "unsigned char big[] = {\n#embed \"big\" suffix(, 0)\n};\n" +
+        "int main(void) {\n" +
+        "  unsigned long n = 0;\n" +
+        "  for (unsigned long i = 0; i < sizeof big - 1; i++) if (big[i] != i % 251) n++;\n" +
+        "  pn(n); putchar(' '); pn(sizeof big); return 0;\n}\n"
+    var f = memory_files()
+
+    f.add("t.c", source)
+    f.add_bytes("big", data)
+
+    val start = monotonic().us
+    val l = lower(check_file(&f, "t.c", buf(), target = n23))
+
+    assert(l.ok())
+    assert_eq(native_ran(l.m), "exit 0\n0 1048577")
+    assert(monotonic().us - start < 60000000)
+end c23em_megabyte
+
+// -- the disk ----------------------------------------------------------------------------------------
+
+@test("a directory is no resource, a limit is not read past, and /dev/zero ends")
+c23em_disk()
+    val r = HostedReader(memory_files())
+
+    assert(r.bytes(".", None).is_none())
+    assert(r.bytes(".", Some(1)).is_none())
+    assert(r.bytes("/no/such", None).is_none())
+    assert(r.bytes("/no/such", Some(3)).is_none())
+    assert_eq(r.bytes("/dev/zero", Some(5)).unwrap().len(), 5)
+    assert_eq(r.bytes("/dev/null", Some(5)).unwrap().len(), 0)
+    assert_eq(r.bytes("/dev/null", None).unwrap().len(), 0)
+
+@test("the disk gives a file's bytes, whole or its first")
+c23em_disk_file()
+    val d = temp_dir("cmit-embed-").unwrap()
+    val p = d + "/r"
+
+    write_text(p, "hello").unwrap()
+
+    var held = memory_files()
+
+    held.add("held", "xy")
+
+    val r = HostedReader(held)
+
+    assert_eq(from_utf8_lossy(r.bytes(p, None).unwrap().view()), "hello")
+    assert_eq(from_utf8_lossy(r.bytes(p, Some(2)).unwrap().view()), "he")
+    assert_eq(from_utf8_lossy(r.bytes(p, Some(9)).unwrap().view()), "hello")
+    assert_eq(from_utf8_lossy(r.bytes(p, Some(18446744073709551615)).unwrap().view()), "hello")
+    assert_eq(from_utf8_lossy(r.bytes("held", Some(1)).unwrap().view()), "x")
+    remove_dir_all(d).unwrap()
+end c23em_disk_file
+
+// -- the edges -------------------------------------------------------------------------------------
+
+@test("a <name> keeps the space between its words")
+c23em_angle_spaced()
+    var f = memory_files()
+
+    f.add("t.c", "#embed <a b>\n")
+    f.add("inc/a b", "K")
+
+    val pre = preprocess(&f, "t.c", dirs(), "", n23)
+
+    assert_eq(errors_of(pre), "")
+    assert_eq(tokens_of(pre), "75")
+end c23em_angle_spaced
+
+@test("a name that expands to nothing is no name")
+c23em_name_expands_away() =
+    refused("#define E\n#embed E\n", 2, 2, "expected \"FILENAME\" or <FILENAME>")
+
+@test("a missing absolute name is not found")
+c23em_absolute_missing() =
+    refused("#embed \"/no/such\"\n", 1, 8, "'/no/such' file not found")
+
+@test("digraph braces hold a blob as braces do")
+c23em_blob_digraphs()
+    blob("char s[] = <%\n#embed \"abc\"\n%>;\n", "97, 98, 99")
+    blob("char s[] = <%\n#embed \"abc\"\n,%>;\n", "97, 98, 99")
+
+@test("a name after the resource leaves the list a list")
+c23em_listed_name() =
+    listed("enum { N = 1 };\nint s[] = {\n#embed \"abc\"\n, N};\n")
+
+@test("a designator may name the object a blob initializes")
+c23em_run_designated()
+    val got = run(dump +
+        "struct p { char a[4]; int n; } s = { .a = {\n#embed \"abc\"\n}, .n = 5 };\n" +
+        "int main(void) {\n" +
+        "  char m[2][4] = {[1] = {\n#embed \"abc\"\n}};\n" +
+        "  dump(s.a, 4); pn(s.n); putchar('|'); dump(m, sizeof m); return 0;\n}\n")
+
+    assert_eq(got, "97 98 99 0 |5|0 0 0 0 97 98 99 0 |ret i32 0")
+
+// What parsing `text` reports.
+private parse_report(text: string) -> string
+    var f = files(text)
+
+    parse_file(&f, "t.c", dirs(), "", n23).rendered()
+end parse_report
+
+@test("a resource as a block's whole content is an error naming it")
+c23em_in_a_block() =
+    assert(parse_report("void f(void) {\n#embed \"abc\" limit(1)\n}\n").starts_with("error: expected an expression, found '#embed'\n"))
+
+@test("a list the file ends inside is refused, with and without the comma")
+c23em_unclosed_list()
+    for text in ["char s[] = {\n#embed \"abc\"\n", "char s[] = {\n#embed \"abc\"\n,\n", "char s[] = {\n#embed \"abc\"\n, 1\n", "#embed \"abc\"\n"]
+        assert(parse_report(text).starts_with("error: "))
+        assert(!parsed_blob(text))
+end c23em_unclosed_list
+
+private parsed_blob(text: string) -> bool
+    var f = files(text)
+
+    show_unit(parse_file(&f, "t.c", dirs(), "", n23).unit).contains("#embed")
+end parsed_blob
+
+@test("a header cmit holds is a resource too")
+c23em_disk_held_header()
+    var held = memory_files()
+
+    held.add(include_dir + "/h", "zz")
+
+    val r = HostedReader(held)
+
+    assert_eq(from_utf8_lossy(r.bytes(include_dir + "/h", Some(1)).unwrap().view()), "z")
+    assert(r.bytes(include_dir + "/no", None).is_none())
+end c23em_disk_held_header
+
+// A file that opens and then fails to be read, or one that gives `text` in one-byte pieces.
+struct Faulty
+    text: string
+    broken: bool
+    at: usize = 0
+
+impl Fallible for Faulty
+    override failed(*self) -> bool = self.broken
+
+impl Reader for Faulty
+    read(*self, into: []u8) -> []const u8
+        if self.at >= self.text.bytes.len || into.len == 0 then return into[0..<0]
+
+        into[0] = self.text.bytes[self.at]
+        self.at += 1
+        into[0..<1]
+    end read
+
+@test("a read that fails is no resource, and short reads are all read")
+c23em_read_failure()
+    var bad = Faulty("abc", true)
+    var good = Faulty("abc", false)
+
+    assert(read_first(&bad, 2).is_none())
+    assert_eq(from_utf8_lossy(read_first(&good, 2).unwrap().view()), "ab")
+end c23em_read_failure
