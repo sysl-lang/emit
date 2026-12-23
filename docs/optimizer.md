@@ -236,7 +236,8 @@ nodes** — in the graph so they can be matched and merged, placed only where a 
 
 - **A load** is placed only where the original program would have executed some load of that
   address at that version (it is *anticipated*), or where its address is proved dereferenceable (a
-  slot, a global, a `deref` parameter). A hoisted load must not fault where the program did not.
+  slot, a global, a `deref` parameter) and never poison (D2308): a range says where an address lies
+  only where it is one. A hoisted load must not fault where the program did not.
 - **A `trap`-mode operation** stays at its skeleton position. A second identical one dominated by
   the first cannot trap, so it takes the first's value. A fact that proves it cannot trap (below)
   gives it a `poison`-mode alternative, which is pure and keeps the proved fact in its name. A

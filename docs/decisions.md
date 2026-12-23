@@ -15157,5 +15157,21 @@ eleven arrivals: the start, the step and the bound are drawn from ranges in whic
 A `continue` from inside steps as the loop does, and a loop tested at its bottom takes none.
 **Alternatives:** *Any start and bound, with a second counter to stop the loop* — every loop then has two
 exits, and one of them is the shape the fuzzer already made.
+**What it found besides:** D2308, in three of the first twenty thousand seeds.
 **Cost:** a new family moves every seed to another program, so a seed named before this is not the
 program it was; every reduced case is kept as text (D1024).
+
+## D2308. A load runs where the program does not reach it only through an address that is never poison
+*2026-12-23 · `optimizer.md` § placement (D255, D464)*
+
+**Question:** a load in an arm of a loop was written before the loop because its address, a slot plus
+`x & 15`, is in range. Where `x` is poison and the arm is never taken the program is defined, and the load
+written before the loop is undefined behaviour. Is the range enough?
+**Decision:** no. `dereferenceable` also asks that the address is never poison: by its facts, or as one
+step from the start of its allocation by an offset that is never poison. That second form keeps
+`ptr.add.inbounds`, which gives poison only out of bounds, where the range already says it is not. Two such
+steps are not looked through: the first may leave the allocation and give poison, though the sum is inside.
+**Alternatives:** *Freeze the offset where the load is written* — a frozen `x & 15` need not be below 16
+where the mask itself is poison, so the range would have to be proved again on the frozen value.
+**Why:** a range and known bits are facts of a value where it is not poison (D1101). This is what LLVM means
+by "speculatable": dereferenceable and not undefined, two questions.
