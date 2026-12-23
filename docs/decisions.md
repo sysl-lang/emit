@@ -16629,3 +16629,132 @@ is a view of its file's.
 **Alternatives:** *One shared empty buffer* — a push through one token would show in all of them. *An
 `Option[Buf]` for each* — two words apiece, with which the test of a thousand prefix operators and casts in
 a row overflowed the stack.
+
+## D2330. `noalias` binds a byte's last write and the access after it; a write across it is undefined, a read is poison
+*2026-12-23 · `ir.md` § The noalias promise; item 7 · closes O2 · supersedes D265's sentence and D465 · Decided (Claude, 2026-12-23, D2330)*
+
+**Question:** what exactly does `noalias` on a parameter promise (`foundation.md`, item 13)?
+**Decision:** each activation tells pointers derived from the pointer it received from all others. While it
+lasts, an access to a byte whose last write was made during it, from the other side, is a broken promise: a
+write is undefined behaviour, item 7; a read reads the byte as poison. Reads are not recorded, so nothing a
+read did makes a later access wrong. Freeing is no access.
+**Alternatives:** *D265's sentence* ("every byte written through a derived pointer is accessed only through
+derived pointers") — it is about the whole activation, so it cannot be checked at the operation that breaks it;
+it says nothing of a byte the function reads through the parameter and the other side writes; and it makes a
+moved load undefined. *C's rule word for word* — the same faults, and "based on" is defined by a thought
+experiment, not by the program's operations. *Undefined for reads too* — then moving a load out of a branch,
+which D464 does and every optimiser wants, can make a defined program undefined: the hole LLVM has. *A flag on
+moved loads that lets them break the promise* — every pass that moves a load must remember it, and the first
+that forgets miscompiles. *Poison for writes too* — a store has no result to be poison, and giving the byte
+poison would make the exchange of two stores observable.
+**Why:** each use the optimiser makes is one step of this text, and the interpreter checks the same text at
+the operation. The price is a load that may not move later past the other side's write, which EMIT never does.
+**Why LLVM's form went wrong:** the promise was a sentence about "memory locations accessed via the pointer"
+with no operational meaning, so no tool could find a violation and passes disagreed about it. A violation is
+undefined for reads, though passes speculate loads. It sits on declarations and call sites, where nothing keeps
+it. Inlining turns it into scope metadata, which was wrong for years when the inlined body was in a loop and was
+duplicated (the two iterations shared one scope). Rust turned it off and on as each was found.
+
+## D2331. Tags as in Stacked and Tree Borrows, without their record of reads
+*2026-12-23 · `ir.md` § The noalias promise; `foundation.md` § the literature table · Decided (Claude, 2026-12-23, D2331)*
+
+**Decision:** a pointer carries which activation's parameter it is derived from, as those models' pointers
+carry a borrow. There is no per-byte stack or tree of permissions: a byte has its last write and no more.
+**Alternatives:** *Tree Borrows* — it is the best model of Rust's references, which also promise about reads
+and outside calls. For that it records reads: a read by an outsider freezes a borrow, and a later write through
+it is undefined. A load the program never needed then changes what is defined, so moving a load needs proof that
+the other side will not write. It has retags, two-phase borrows and a tree per location, all to express a
+language's rules that a front end can check on its own IR. *Stacked Borrows* — the same, and stricter.
+**Why:** the IR needs the part that optimisations use. C, Fortran (D974: a modified dummy argument is not
+reached through another name) and Rust's `&mut` all forbid more than this, so each may emit it.
+
+## D2332. The promise belongs to a definition's body, not to its signature
+*2026-12-23 · `ir.md` § The noalias promise; `ir/func.sysl` `Function.noalias` · Decided (Claude, 2026-12-23, D2332)*
+
+**Decision:** `noalias` is a list of parameters on the function, printed after the parameter's type. A signature,
+a call and a `decl` do not have it: the parser refuses it there by name.
+**Alternatives:** *A `PAttr`, as `sext` and `byval` are* — those say how a value travels, and a caller must agree
+(item 6). A caller has nothing to agree to here, and a signature that differs by a promise would make calls
+through pointers, and two units' declarations, disagree about nothing. *On declarations too*, as LLVM does — it
+would let a caller keep a load across a call given the pointer, but that follows from what the callee writes, a
+summary D265 already wants, not from who else may write.
+
+## D2333. Inlining drops the callee's promise
+*2026-12-23 · `ir.md` § The noalias promise; `opt/inline.sysl` · Decided (Claude, 2026-12-23, D2333)*
+
+**Decision:** the spliced body has no promise; the caller keeps its own. The inliner needs no code for it, as
+the promise is the callee's function's and only its body is copied.
+**Alternatives:** *Scopes on the accesses*, LLVM's `alias.scope` — an access's metadata outlives the activation it
+spoke of, which is how unrolling miscompiled. *Leaving a function with a promise uninlined* — it costs more than
+it keeps. *A promise on a `block` region's parameter* — the right form, an activation in the structured IR; D2339.
+**Why:** dropping a promise only removes undefined behaviour and poison. Inlining is callees first with
+optimised bodies (D266), so what the promise allowed inside the callee has been done by then.
+
+## D2334. Casts, exposure and threads
+*2026-12-23 · `ir.md` § The noalias promise; `interp/alias.sysl` · Decided (Claude, 2026-12-23, D2334)*
+
+**Decision:** a pointer made by `ptr.from_exposed` may stand for one derived from any parameter exposed before
+the cast and is held to nothing about those; of any other it is not derived. So an optimiser that sees no
+derived pointer exposed, stored or passed knows that none was made of an address. Another thread's write is
+before an activation only if it happens before its start.
+**Alternatives:** *Resolve the cast to one tag* — which one is a choice, and each choice would be a behaviour to
+enumerate. *Casts as outsiders always* — a round trip through an integer, defined in C, would break the promise.
+*"During" by the interpreter's clock* — a write seen done by a relaxed read outside the activation and acquired
+inside it would be before it, and a load moved above the acquire could read the value of before the write. No
+order but happens-before exists between threads.
+
+## D2335. The interpreter keeps a tag in the pointer and the last write of each byte, made on first use
+*2026-12-23 · `interpreter.md` § The noalias promise · Decided (Claude, 2026-12-23, D2335)*
+
+**Decision:** a pointer value has a 32-bit tag and a stored fragment a 24-bit one, above its provenance. The table
+of tags and writes is made by the first call of a function with a promise, or by a second thread in a module
+that has such a function. A dead tag is left out of a new tag's parents, so a pointer handed down and back in a
+loop keeps a short history. A run past 16,777,215 tags is inconclusive. A read's report is kept
+(`Outcome.hidden`) and named by a later decision on poison.
+**Alternatives:** *Shadow state for every run* — a cost to every program for a promise few make. *Tag the
+allocation, not the pointer* — cannot tell two pointers to one object apart, which is the whole question.
+
+## D2336. A confined parameter's bytes are a partition; for the rest rule 5 is a step of the walk
+*2026-12-23 · `optimizer.md` § (g); `opt/origin.sysl` · Decided (Claude, 2026-12-23, D2336)*
+
+**Decision:** one forward fixed point gives every pointer its origin. A parameter never stored, exposed, passed on
+or mixed with another pointer has a partition of its own, so its loads pass calls, joins and loops at no cost a
+load. Otherwise rule 5 steps past one write at a time, as rules 1–3 do. Returning the pointer lets nothing out: the
+promise ends there.
+**Alternatives:** *Rule 5 in the walk alone* — the walk stops at joins and calls, where the promise is worth most.
+*Partitions alone* — a parameter given to any call would lose everything.
+
+## D2337. The audit derives origins again; the samples leave rule 5 out
+*2026-12-23 · `optimizer.md` § (g); D466 · Decided (Claude, 2026-12-23, D2337)*
+
+**Decision:** `memory_audit` holds every value's origin to its operation and to every value passed to it, finds
+again which parameters get out, and refuses a partition for one that does. The class samples skip rule 5, as they
+do rule 2. The pass validator runs a function before and after on objects given twice (`RaAlias`), where a read
+the promise made poison may become any value, and a wrong step shows as a difference.
+**Alternatives:** *Sample two `noalias` parameters apart* — it would hide the case the promise is about.
+
+## D2338. cmit says `noalias` for a `restrict` parameter that is only moved, in a unit that touches no more than C says
+*2026-12-23 · `cmit.md` § restrict · Decided (Claude, 2026-12-23, D2338)*
+
+**Decision:** the definition's own qualifier decides. Said for a parameter whose slot is only loaded and stored,
+each stored value the parameter or a load of it moved by `ptr.add`; found in the lowered IR, so no form of C
+expression is missed. Not said after `p = q`, with `p`'s address taken, `volatile` or `_Atomic`, or in a unit
+that reads or writes a bit-field or settles the bytes past a union's member (D2220): both touch bytes C does not
+count as accessed, which another pointer may own. Units are never joined in the IR, so the unit is the whole a promise is
+read in. A pointer that is "based on" the parameter only by comparison or integer arithmetic is not derived, a
+deliberate difference from §6.7.3.1p3 that Clang 21 shares for `q + (p - q)`, by probe.
+**Alternatives:** *Every `restrict` parameter* — `*p = 1; p = q; y = *p;` is defined C, and the
+write would be on one side and the read on the other. *Bit-field stores of single bits* — no machine has them.
+
+## D2339. Open: a promise on a region's parameter, for a block's `restrict` and for inlining
+*2026-12-23 · `cmit.md` § restrict · Open (Claude, 2026-12-23, D2339)*
+
+**Question:** should `restrict` on a block's pointer, a file's and a structure's member mean something, and should
+an inlined callee's promise survive?
+**Proposed:** `noalias` on the parameter of a `block` region: its activation is one execution of the region, so
+unrolling makes two and D2330's text needs no change but that word. An inlined body would be such a region,
+taking the callee's arguments, and a C block that declares `int *restrict p = e;` is one whose parameter is `e`.
+**What it needs:** partitions scoped to a region; what `flatten` and `rotate` do with the promise; and, for a
+file's or a member's `restrict`, whose lifetime C ties to the object that holds the pointer, a separate answer,
+which may be to ignore it for good (a probe of Clang 21 at `-O2` shows it using neither).
+**Until then** each of them promises nothing, which is always sound.

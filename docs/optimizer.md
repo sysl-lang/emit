@@ -1164,13 +1164,15 @@ otherwise may:
 4. **Different alias classes** (`!class`), which the front end stated. EMIT invents none, and a
    class is a field of the operation, checked by the verifier like any other, so a pass cannot
    drop it.
-5. **`noalias`.** One pointer is derived from a `noalias` parameter and the other is not.
+5. **`noalias`.** One pointer is derived from a `noalias` parameter and the other is not
+   (`ir.md § The noalias promise`, D2330).
 
 A call's reads and writes are its callee's summary. These five are also what partitions memory
-for D254. Rule 5 needs the promise stated exactly, which `ir.md` does not yet do; **proposed IR
-change**: *during the activation, every byte written through a pointer derived from a `noalias`
-parameter is accessed only through pointers derived from that parameter; bytes that are only read
-are unconstrained* (C's `restrict`, and what rustc needs).
+for D254. **Rule 5 is not symmetric in time.** The other four say two accesses never meet. This one says
+that where they do, a read after the other side's write is poison and a write after it is undefined, while
+a write after the other side's *read* is defined. So a load may move back past such a write, and two such
+writes may be exchanged, but a load may not move forward past such a write. Everything the session does with
+memory moves loads back; dependence analysis, when it comes, must keep the read-then-write pair.
 
 Dependence between loop iterations is alias analysis applied to recurrences: two accesses
 `{a, +, s}` and `{b, +, s}` of one base are independent across iterations when the distance
@@ -1184,8 +1186,30 @@ linear offsets and range facts; redundant loads and store-to-load forwarding pas
 loads moved to a loop's entry; the audit of every judgment and every moved load, and the samples
 that hold rules 1 and 3 to evaluated addresses.
 
-**Not built, each sound to leave out:** rule 4, as the IR carries no classes, and rule 5, which
-waits for its IR change and an interpreter check (D465); `nocapture`, so any address passed to a
+**Built (D2336, D2337), in `origin.sysl` and `memory.sysl`:** which `noalias` parameter each pointer is
+derived from, the least fixed point over the operations that keep provenance and the values blocks and
+regions pass: one parameter, none, *far* (from memory, a call or an address, so from none but one that got
+out) or *any* (from one on some paths only). It is used twice. A parameter that is never let out (stored,
+exposed, given to a call) and never mixed with another pointer is **confined**, and what it reaches is a
+partition of its own, which no call, no other thread and no other pointer writes, so its loads go past
+calls, joins and loops as an unescaped slot's do. A load does not leave a loop past an operation that may
+not return, as before: the promise says who writes the bytes, not that they are there. For the others, and
+past the budget's count of partitions, rule 5 is a step of the walk, where one address's origin is a
+parameter and the other's is another, none, or far with the parameter never let out. The audit finds every
+origin again from its operation and every value passed, and refuses a partition for a parameter that gets
+out. The samples are not held to rule 5: two parameters may be sampled at one address, which the promise
+answers with poison, not by keeping them apart.
+
+**Measured (rule 5):** at `-O1` the fifteen bench programs and every corpus program that says no
+`restrict` compile to the same object, byte for byte, as before. `conform/corpus/restrict.c` goes from 458
+instructions to 455. Four kernels written for the rule (a scaled copy, a sum through a pointer, axpy, and a sum
+of three rows reached through a pointer to pointers) go from 264 to 261, and one run of each build on a machine
+doing other work takes 77 and 73 ms, 119 and 112, 76 and 70, and 146 and 76. The loads that leave the loop are the
+two fields of the scale, axpy's factor and the three row pointers. The sum is the same code in both builds,
+still loading and storing its total each time round, since no pass moves a store out of a loop; so its 7 ms
+is the measurement's error, and only the last kernel's gain is more than that.
+
+**Not built, each sound to leave out:** rule 4, as the IR carries no classes; `nocapture`, so any address passed to a
 call escapes; partitions for `alloca`s; the recurrence facts and the scoped truths in rule 3, since
 the walk runs during the build and the loop phase after it (D463); a walk through a join, and one
 longer than 16 steps; moving a load out of a loop whose partition the loop writes at offsets apart
@@ -1407,7 +1431,8 @@ form's cost and its size, and the growth budget; the graph and the rules are the
    undefined behaviour when `%c` is false or poison, and sits in the skeleton so that it scopes
    its fact by dominance; elaboration drops it. A front end uses it for what its language
    promises and the IR cannot otherwise say.
-2. **The exact `noalias` promise** (D265), replacing the one-line statement.
+2. **The exact `noalias` promise** (D265), replacing the one-line statement. **Done (Claude, 2026-12-23,
+   D2330).**
 3. **`weights` on `br.if`, `switch` and `if`, and a function entry count** (D269), with PGO.
 4. **A rematerialisation recipe on MIR values** (D276), in `mir.md`.
 5. **Foreseen, undecided:** an independence promise on `loop`, with (f).

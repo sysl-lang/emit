@@ -1,0 +1,498 @@
+module sh.sysl.emit.interp
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.replace_all
+import sh.sysl.emit.ir.{parse_module, verify_text}
+
+// The noalias promise (`docs/ir.md § The noalias promise`, D2330–D2335) as the interpreter holds a run to
+// it. Most tests call one function with one address twice, `%p` a `noalias` parameter and `%q` a plain
+// one, so anything `%p` writes and `%q` reaches is a conflict and nothing else is.
+
+// A module whose `@f`, of parameters `params`, has the body `body`, and whose `@main` calls it with the
+// address of the eight bytes of `@x` as each.
+private twice(body: string, params: string = "%p: ptr noalias, %q: ptr", more: string = "") -> string =
+    "emit 1\nglobal @x : i64 = i64 0, align 8\nglobal @y : i64 = i64 0, align 8\n" + more + s"func @f(${params}) -> i32 {\n${body}}\n" +
+        "func @main() -> i32 {\n    %r = call @f(@x, @x)\n    ret %r\n}\n"
+
+private ran(text: string) -> Outcome
+    assert_eq(verify_text(parse_module(text, 64).unwrap()), "")
+    run_text(text, default_options())
+
+// How `@f` with body `body` ends when both its parameters are `@x`.
+private ends(body: string, params: string = "%p: ptr noalias, %q: ptr", more: string = "") -> string = ran(twice(body, params, more)).text()
+
+private val PQ = "    store i32 7, %p, align 4  #2:1\n    %v = load i32, %q, align 4  #3:1\n    ret %v\n"
+private val QP = "    store i32 7, %q, align 4  #2:1\n    %v = load i32, %p, align 4  #3:1\n    ret %v\n"
+
+// -- the rule --------------------------------------------------------------------------------------------
+
+@test
+alias_a_read_of_what_the_other_side_wrote_is_poison()
+    assert_eq(ends(PQ), "ret poison i32")
+    assert_eq(ends(QP), "ret poison i32")
+    assert_eq(ran(twice(PQ)).hidden,
+        "at 3:1 in @f: load: 4 bytes at offset 0 of @x are read through a pointer not derived from noalias parameter 0 of @f, and were written through one that is at 2:1 in @f: store")
+    assert_eq(ran(twice(QP)).hidden,
+        "at 3:1 in @f: load: 4 bytes at offset 0 of @x are read through a pointer derived from noalias parameter 0 of @f, and were written through one that is not at 2:1 in @f: store")
+
+@test
+alias_a_write_over_what_the_other_side_wrote_is_undefined()
+    assert_eq(ends("    store i32 7, %p, align 4  #2:1\n    store i16 8, %q, align 2  #3:1\n    ret i32 0\n"),
+        "UB 7 (a broken promise) at 3:1 in @f: store: 2 bytes at offset 0 of @x are written through a pointer not derived from noalias parameter 0 of @f, and were written through one that is at 2:1 in @f: store")
+    assert_eq(ends("    store i32 7, %q, align 4  #2:1\n    store i8 8, %p, align 1  #3:1\n    ret i32 0\n"),
+        "UB 7 (a broken promise) at 3:1 in @f: store: 1 byte at offset 0 of @x is written through a pointer derived from noalias parameter 0 of @f, and was written through one that is not at 2:1 in @f: store")
+
+// Without the attribute the same functions say nothing of it, and neither does a run that keeps the promise.
+@test
+alias_a_plain_parameter_promises_nothing()
+    assert_eq(ends(PQ, "%p: ptr, %q: ptr"), "ret i32 7")
+    assert_eq(ran(twice(PQ, "%p: ptr, %q: ptr")).hidden, "")
+    assert_eq(ran(replace_all(twice(PQ), "(@x, @x)", "(@x, @y)")).text(), "ret i32 0")
+    assert_eq(ran(replace_all(twice(PQ), "(@x, @x)", "(@x, @y)")).hidden, "")
+
+// Bytes that are only read are reached by anyone, and a read leaves no trace: a write after it, by either
+// side, is defined.
+@test
+alias_a_read_never_forbids_what_comes_after_it()
+    assert_eq(ends("    %a = load i32, %p, align 4\n    %b = load i32, %q, align 4\n    %c = add.wrap %a, %b\n    ret %c\n"), "ret i32 0")
+    assert_eq(ends("    %a = load i32, %q, align 4\n    store i32 5, %p, align 4\n    %b = load i32, %p, align 4\n    ret %b\n"), "ret i32 5")
+    assert_eq(ends("    %a = load i32, %p, align 4\n    store i32 5, %q, align 4\n    %b = load i32, %q, align 4\n    ret %b\n"), "ret i32 5")
+
+// A conflicting read whose value nothing needs changes nothing, so a load may be put anywhere.
+@test
+alias_an_unused_read_is_harmless()
+    val o = ran(twice("    store i32 7, %p, align 4\n    %v = load i32, %q, align 4\n    %w = load i32, %p, align 4\n    ret %w\n"))
+
+    assert_eq(o.text(), "ret i32 7")
+    assert(o.hidden != "")
+
+@test
+alias_the_promise_is_byte_by_byte()
+    // The other four bytes.
+    assert_eq(ends("    store i32 7, %p, align 4\n    %q4 = ptr.add %q, i64 4\n    store i32 9, %q4, align 4\n    %v = load i32, %q4, align 4\n    ret %v\n"), "ret i32 9")
+    // One byte of four is enough to make an integer poison, first or last.
+    assert_eq(ends("    store i8 7, %p, align 1\n    %v = load i32, %q, align 4\n    ret %v\n"), "ret poison i32")
+    assert_eq(ends("    %p3 = ptr.add %p, i64 3\n    store i8 7, %p3, align 1\n    %v = load i32, %q, align 4\n    ret %v\n"), "ret poison i32")
+    assert_eq(ends("    %p4 = ptr.add %p, i64 4\n    store i8 7, %p4, align 1\n    %v = load i32, %q, align 4\n    ret %v\n"), "ret i32 0")
+    // The bytes beside it, written by each side in turn.
+    assert_eq(ends("    %p1 = ptr.add %p, i64 1\n    store i8 7, %p1, align 1  #2:1\n    store i8 1, %q, align 1  #3:1\n    store i16 1, %q, align 2  #4:1\n    ret i32 0\n"),
+        "UB 7 (a broken promise) at 4:1 in @f: store: 2 bytes at offset 0 of @x are written through a pointer not derived from noalias parameter 0 of @f, and were written through one that is at 2:1 in @f: store")
+
+// Two `noalias` parameters each promise for themselves.
+@test
+alias_two_promises()
+    val both = "%p: ptr noalias, %q: ptr noalias"
+
+    assert_eq(ends(PQ, both), "ret poison i32")
+    assert_eq(ends(QP, both), "ret poison i32")
+    assert_eq(ends("    store i32 3, %q, align 4\n    %v = load i32, %q, align 4\n    ret %v\n", both), "ret i32 3")
+    assert_eq(ran(twice(PQ, "%p: ptr, %q: ptr noalias")).hidden,
+        "at 3:1 in @f: load: 4 bytes at offset 0 of @x are read through a pointer derived from noalias parameter 1 of @f, and were written through one that is not at 2:1 in @f: store")
+
+// A decision on what a promise made poison says which read it was.
+@test
+alias_a_decision_on_hidden_bytes_names_the_read()
+    val why = "; a noalias promise made a read poison at 3:1 in @f: load: 4 bytes at offset 0 of @x are read through a pointer not derived from noalias parameter 0 of @f, and were written through one that is at 2:1 in @f: store"
+
+    assert_eq(ends("    store i32 7, %p, align 4  #2:1\n    %v = load i32, %q, align 4  #3:1\n    %c = cmp.eq %v, i32 7\n    br.if %c, ^a, ^b  #4:1\n^a:\n    ret i32 1\n^b:\n    ret i32 2\n"),
+        "UB 3 (poison at a decision) at 4:1 in @f: br.if: its condition is poison" + why)
+    assert_eq(ends("    store i32 7, %p, align 4  #2:1\n    %v = load i32, %q, align 4  #3:1\n    %c = add.trap.s %v, i32 7  #4:1\n    ret %c\n"),
+        "UB 8 (poison in a trap mode) at 4:1 in @f: add.trap.s: operand 0 is poison" + why)
+    // An end that is no decision on poison says nothing of it.
+    assert_eq(ends("    store i32 7, %p, align 4  #2:1\n    %v = load i32, %q, align 4  #3:1\n    unreachable  #4:1\n"),
+        "UB 5 (unreachable) at 4:1 in @f: unreachable: reached")
+
+// -- what is derived from the parameter -------------------------------------------------------------------
+
+// `make` makes `%d` of the parameters; what is written through `%d` is then read through `from`.
+private through(make: string, from: string, more: string = "") -> string =
+    ends(make + s"    store i32 5, %d, align 4\n    %v = load i32, ${from}, align 4\n    ret %v\n", "%p: ptr noalias, %q: ptr", more)
+
+// `%d` is derived from `%p`: `%p` reads what it wrote, and `%q` may not.
+private inside(make: string, more: string = "")
+    assert_eq(through(make, "%p", more), "ret i32 5")
+    assert_eq(through(make, "%q", more), "ret poison i32")
+
+// `%d` is not.
+private outside(make: string, more: string = "")
+    assert_eq(through(make, "%p", more), "ret poison i32")
+    assert_eq(through(make, "%q", more), "ret i32 5")
+
+@test
+alias_arithmetic_on_a_pointer_derives()
+    inside("    %e = ptr.add %p, i64 4\n    %d = ptr.add.inbounds %e, i64 -4\n")
+    outside("    %e = ptr.add %q, i64 4\n    %d = ptr.add.inbounds %e, i64 -4\n")
+
+// `ptr.with_addr` derives from the pointer that gives it its provenance, whatever gives it its address.
+@test
+alias_with_addr_derives_from_its_first_operand()
+    inside("    %a = ptr.addr %q\n    %d = ptr.with_addr %p, %a\n")
+    outside("    %a = ptr.addr %p\n    %d = ptr.with_addr %q, %a\n")
+
+@test
+alias_a_choice_derives_from_what_it_chose()
+    inside("    %d = select i1 1, %p, %q\n")
+    outside("    %d = select i1 0, %p, %q\n")
+    inside("    br ^on(%p)\n^on(%d: ptr):\n")
+    outside("    br ^on(%q)\n^on(%d: ptr):\n")
+    inside("    %d = loop 'l (%e = %p) -> ptr {\n        break 'l %e\n    }\n")
+
+// Finding two pointers equal makes neither derived from the other: what is chosen by a comparison is
+// what it was.
+@test
+alias_a_comparison_derives_nothing()
+    outside("    %c = cmp.eq %p, %q\n    %d = select %c, %q, %p\n")
+    inside("    %c = cmp.eq %p, %q\n    %d = select %c, %p, %q\n")
+
+// An offset computed from `%p`'s address does not make `%q` derived from it.
+@test
+alias_an_address_as_an_offset_derives_nothing()
+    outside("    %a = ptr.addr %p\n    %b = ptr.addr %q\n    %o = sub.wrap %a, %b\n    %d = ptr.add %q, %o\n")
+
+@test
+alias_a_pointer_keeps_its_side_through_memory()
+    val slots = "    slot $s : 8 align 8\n    slot $t : 8 align 8\n\n    %s = addr $s\n    %t = addr $t\n"
+
+    inside(slots + "    store %p, %s, align 8\n    %d = load ptr, %s, align 8\n")
+    outside(slots + "    store %q, %s, align 8\n    %d = load ptr, %s, align 8\n")
+    inside(slots + "    store %p, %s, align 8\n    copy %t, %s, i64 8, align 8\n    %d = load ptr, %t, align 8\n")
+    inside("    store %p, @g, align 8\n    %d = load ptr, @g, align 8\n", "global @g : ptr = ptr null, align 8\n")
+    // An atomic exchange moves it whole.
+    inside(slots + "    store %q, %s, align 8\n    %o = rmw.xchg relaxed %s, %p, align 8\n    %d = load ptr, %s, align 8\n")
+
+@test
+alias_a_pointer_keeps_its_side_through_a_call()
+    val id = "func @id(%a: ptr) -> ptr {\n    ret %a\n}\nfunc @same(%a: ptr noalias) -> ptr {\n    ret %a\n}\n"
+
+    inside("    %d = call @id(%p)\n", id)
+    outside("    %d = call @id(%q)\n", id)
+    // What a call's own promise gave the pointer ends with the call, and it is derived from what it was.
+    inside("    %d = call @same(%p)\n", id)
+    outside("    %d = call @same(%q)\n", id)
+
+// -- integers --------------------------------------------------------------------------------------------
+
+// A pointer made of an address may stand for one derived from any parameter exposed by then: it conflicts
+// with neither side.
+@test
+alias_an_exposed_parameters_address_stands_for_either_side()
+    val cast = "    %i = ptr.expose %p\n    %d = ptr.from_exposed ptr, %i\n"
+
+    assert_eq(through(cast, "%p"), "ret i32 5")
+    assert_eq(through(cast, "%q"), "ret i32 5")
+    // Exposed by a pointer derived from it, or by reading its bytes as an integer.
+    assert_eq(through("    %e = ptr.add %p, i64 4\n    %j = ptr.expose %e\n    %i = sub.wrap %j, i64 4\n    %d = ptr.from_exposed ptr, %i\n", "%p"), "ret i32 5")
+    assert_eq(through("    store %p, @g, align 8\n    %i = load i64, @g, align 8\n    %d = ptr.from_exposed ptr, %i\n", "%p", "global @g : ptr = ptr null, align 8\n"), "ret i32 5")
+    // A pointer derived from the cast stands where it does.
+    assert_eq(through("    %i = ptr.expose %p\n    %c = ptr.from_exposed ptr, %i\n    %b = ptr.add %c, i64 4\n    %d = ptr.add %b, i64 -4\n", "%p"), "ret i32 5")
+
+// A callee's pointer exposed exposes the caller's it is derived from, and a callee's promise on a cast
+// leaves the cast standing where it did to the caller's.
+@test
+alias_exposure_through_a_callees_promise()
+    val give = "func @give(%a: ptr noalias) -> i64 {\n    %i = ptr.expose %a\n    ret %i\n}\n"
+    val same = "func @same(%a: ptr noalias) -> ptr {\n    ret %a\n}\nfunc @set(%a: ptr noalias) {\n    store i32 5, %a, align 4\n    ret\n}\n"
+
+    assert_eq(through("    %i = call @give(%p)\n    %d = ptr.from_exposed ptr, %i\n", "%p", give), "ret i32 5")
+    assert_eq(through("    %i = ptr.expose %p\n    %c = ptr.from_exposed ptr, %i\n    %d = call @same(%c)\n", "%p", same), "ret i32 5")
+    assert_eq(ends("    %i = ptr.expose %p\n    %c = ptr.from_exposed ptr, %i\n    call @set(%c)\n    %v = load i32, %p, align 4\n    ret %v\n", "%p: ptr noalias, %q: ptr", same), "ret i32 5")
+
+    // Handed back by a function whose promise is over, and given to another.
+    val twice_ = "    %i = ptr.expose %p\n    %c = ptr.from_exposed ptr, %i\n    %e = call @same(%c)\n    call @set(%e)\n    %v = load i32, %p, align 4\n    ret %v\n"
+
+    assert_eq(ends(twice_, "%p: ptr noalias, %q: ptr", same), "ret i32 5")
+
+// Exposing `%q` says nothing of `%p`, so an address made a pointer is no pointer of its.
+@test
+alias_a_parameter_never_exposed_is_not_an_address()
+    outside("    %i = ptr.expose %q\n    %d = ptr.from_exposed ptr, %i\n")
+    // Nor is one made before it was.
+    outside("    %i = ptr.expose %q\n    %d = ptr.from_exposed ptr, %i\n    %j = ptr.expose %p\n")
+
+// A pointer made of an address before the call is outside the promise of the call, exposed or not.
+@test
+alias_a_cast_before_the_call_is_outside()
+    val text = "emit 1\nglobal @x : i64 = i64 0, align 8\nfunc @f(%p: ptr noalias, %q: ptr) -> i32 {\n    %i = ptr.expose %p\n    store i32 5, %q, align 4\n    %v = load i32, %p, align 4\n    ret %v\n}\n" +
+        "func @main() -> i32 {\n    %i = ptr.expose @x\n    %q = ptr.from_exposed ptr, %i\n    %r = call @f(@x, %q)\n    ret %r\n}\n"
+
+    assert_eq(ran(text).text(), "ret poison i32")
+
+    // The same with another promise in force where the cast is made, which gives the cast a tag of its own.
+    val inner = "emit 1\nglobal @x : i64 = i64 0, align 8\nglobal @y : i64 = i64 0, align 8\nfunc @f(%p: ptr noalias, %q: ptr) -> i32 {\n    %i = ptr.expose %p\n    store i32 5, %q, align 4\n    %v = load i32, %p, align 4\n    ret %v\n}\n" +
+        "func @g(%y: ptr noalias) -> i32 {\n    %i = ptr.expose @x\n    %q = ptr.from_exposed ptr, %i\n    %r = call @f(@x, %q)\n    ret %r\n}\nfunc @main() -> i32 {\n    %r = call @g(@y)\n    ret %r\n}\n"
+
+    assert_eq(ran(inner).text(), "ret poison i32")
+
+// A read that a promise hides learns nothing of the bytes, so it exposes no pointer among them.
+@test
+alias_a_hidden_read_exposes_nothing()
+    val text = "emit 1\nglobal @g : ptr = ptr null, align 8\nglobal @x : i32 = i32 3, align 4\nfunc @f(%p: ptr noalias, %q: ptr) -> i32 {\n" +
+        "    store @x, %p, align 8\n    %i = load i64, FROM, align 8\n    %a = ptr.addr @x\n    %d = ptr.from_exposed ptr, %a\n    %v = load i32, %d, align 4  #6:1\n    ret %v\n}\n" +
+        "func @main() -> i32 {\n    %r = call @f(@g, @g)\n    ret %r\n}\n"
+
+    assert_eq(ran(replace_all(text, "FROM", "%p")).text(), "ret i32 3")
+    assert(ran(replace_all(text, "FROM", "%q")).text().starts_with("UB 1 (out-of-provenance or dead access) at 6:1 in @f: load: the pointer 0x"))
+
+// -- activations -----------------------------------------------------------------------------------------
+
+// What was written before the call is not the call's, and what is done after it is not held to it.
+@test
+alias_the_promise_lasts_the_activation()
+    val text = "emit 1\nglobal @x : i32 = i32 0, align 4\nfunc @set(%p: ptr noalias, %v: i32) {\n    %o = load i32, %p, align 4\n    %n = add.wrap %o, %v\n    store %n, %p, align 4\n    ret\n}\n" +
+        "func @main() -> i32 {\n    store i32 1, @x, align 4\n    call @set(@x, i32 10)\n    %a = load i32, @x, align 4\n    store i32 %a, @x, align 4\n    call @set(@x, i32 100)\n    %b = load i32, @x, align 4\n    ret %b\n}\n"
+
+    assert_eq(ran(replace_all(text, "store i32 %a", "store %a")).text(), "ret i32 111")
+
+// A callee's writes are the caller's activation's too, on the side its pointer is on.
+@test
+alias_a_callee_is_inside_its_callers_promise()
+    val set = "func @set(%a: ptr) {\n    store i32 5, %a, align 4\n    ret\n}\n"
+
+    assert_eq(ends("    call @set(%p)\n    %v = load i32, %p, align 4\n    ret %v\n", "%p: ptr noalias, %q: ptr", set), "ret i32 5")
+    assert_eq(ends("    call @set(%q)\n    %v = load i32, %p, align 4\n    ret %v\n", "%p: ptr noalias, %q: ptr", set), "ret poison i32")
+    assert_eq(ends("    call @set(@x)\n    %v = load i32, %p, align 4\n    ret %v\n", "%p: ptr noalias, %q: ptr", set), "ret poison i32")
+
+// A callee with a promise of its own on a pointer derived from the caller's: within the callee the
+// caller's pointer is outside it, and after it the two are one side again.
+@test
+alias_a_promise_inside_a_promise()
+    val g = "func @g(%a: ptr noalias, %b: ptr) -> i32 {\n    store i32 5, %a, align 4\n    %v = load i32, %b, align 4\n    ret %v\n}\n"
+
+    assert_eq(ends("    %v = call @g(%p, %p)\n    ret %v\n", "%p: ptr noalias, %q: ptr", g), "ret poison i32")
+    assert_eq(ends("    %u = call @g(%p, %p)\n    %v = load i32, %p, align 4\n    ret %v\n", "%p: ptr noalias, %q: ptr", g), "ret i32 5")
+    assert_eq(ends("    %u = call @g(%p, %p)\n    %v = load i32, %q, align 4\n    ret %v\n", "%p: ptr noalias, %q: ptr", g), "ret poison i32")
+    assert_eq(ends("    %u = call @g(%q, %q)\n    %v = load i32, %p, align 4\n    ret %v\n", "%p: ptr noalias, %q: ptr", g), "ret poison i32")
+
+// A function that calls itself makes a promise each time.
+@test
+alias_each_activation_promises_for_itself()
+    val text = "emit 1\nglobal @x : i32 = i32 0, align 4\nfunc @f(%p: ptr noalias, %q: ptr, %n: i32) -> i32 {\n    %c = cmp.eq %n, i32 0\n    br.if %c, ^last, ^more\n" +
+        "^more:\n    %m = sub.wrap %n, i32 1\n    %r = call @f(%q, %p, %m)\n    ret %r\n^last:\n    store i32 5, %p, align 4\n    %v = load i32, READ, align 4\n    ret %v\n}\n" +
+        "func @main() -> i32 {\n    %r = call @f(@x, @x, i32 N)\n    ret %r\n}\n"
+
+    for n in ["0", "1", "2", "5"]
+        assert_eq(ran(replace_all(replace_all(text, "READ", "%p"), "i32 N", "i32 " + n)).text(), "ret i32 5")
+        assert_eq(ran(replace_all(replace_all(text, "READ", "%q"), "i32 N", "i32 " + n)).text(), "ret poison i32")
+
+// A tail call ends the activation, and its promise with it.
+@test
+alias_a_tail_call_ends_the_promise()
+    val rest = "func @rest(%a: ptr) -> i32 {\n    %v = load i32, %a, align 4\n    ret %v\n}\n"
+
+    assert_eq(ends("    store i32 5, %p, align 4\n    tail call @rest(%q)\n", "%p: ptr noalias, %q: ptr", rest), "ret i32 5")
+    assert_eq(ends("    store i32 5, %p, align 4\n    %v = call @rest(%q)\n    ret %v\n", "%p: ptr noalias, %q: ptr", rest), "ret poison i32")
+
+// A pointer handed back a thousand times is still what it was, and its history is not walked.
+@test
+alias_a_pointer_handed_back_over_and_over()
+    val same = "func @same(%a: ptr noalias) -> ptr {\n    ret %a\n}\n"
+    val body = "    %d = loop 'l (%e = %p, %i = i32 0) -> ptr {\n        %n = call @same(%e)\n        %j = add.wrap %i, i32 1\n        %c = cmp.eq %j, i32 1000\n        br.if %c, ^out, ^on\n    ^on:\n        continue 'l %n, %j\n    ^out:\n        break 'l %n\n    }\n"
+
+    inside(body, same)
+
+// -- every way to reach memory ----------------------------------------------------------------------------
+
+private val CONFLICT = "UB 7 (a broken promise) at 3:1 in @f: "
+
+private after_p(op: string) -> string = ends("    store i64 7, %p, align 8  #2:1\n" + op + "    ret i32 0\n", "%p: ptr noalias, %q: ptr",
+    "decl @memcpy(ptr, ptr, i64) -> ptr\ndecl @memmove(ptr, ptr, i64) -> ptr\ndecl @memset(ptr, i32, i64) -> ptr\n")
+
+@test
+alias_every_write_is_held_to_the_promise()
+    val tail8 = "8 bytes at offset 0 of @x are written through a pointer not derived from noalias parameter 0 of @f, and were written through one that is at 2:1 in @f: store"
+    val tail4 = replace_all(tail8, "8 bytes", "4 bytes")
+
+    assert_eq(after_p("    copy %q, @y, i64 8, align 8  #3:1\n"), CONFLICT + "copy: its destination: " + tail8)
+    assert_eq(after_p("    fill %q, i8 0, i64 8, align 8  #3:1\n"), CONFLICT + "fill: its destination: " + tail8)
+    assert_eq(after_p("    store.atomic relaxed i32 1, %q, align 4  #3:1\n"), CONFLICT + "store.atomic: " + tail4)
+    assert_eq(after_p("    %o = rmw.add relaxed %q, i32 1, align 4  #3:1\n"), CONFLICT + "rmw.add: " + tail4)
+    // A `cmpxchg` counts as a write whether or not it stores.
+    assert_eq(after_p("    %o, %c = cmpxchg relaxed relaxed %q, i32 1, i32 2, align 4  #3:1\n"), CONFLICT + "cmpxchg: " + tail4)
+    assert_eq(after_p("    store.atomic.pair relaxed i32 1, i32 2, %q, align 8  #3:1\n"), CONFLICT + "store.atomic.pair: " + tail8)
+    assert_eq(after_p("    %l, %h, %c = cmpxchg.pair relaxed relaxed %q, i32 1, i32 2, i32 3, i32 4, align 8  #3:1\n"), CONFLICT + "cmpxchg.pair: " + tail8)
+    assert_eq(after_p("    %r = call @memcpy(%q, @y, i64 8)  #3:1\n"), CONFLICT + "call: @memcpy's destination: " + tail8)
+    assert_eq(after_p("    %r = call @memmove(%q, @y, i64 8)  #3:1\n"), CONFLICT + "call: @memmove's destination: " + tail8)
+    assert_eq(after_p("    %r = call @memset(%q, i32 0, i64 8)  #3:1\n"), CONFLICT + "call: @memset's destination: " + tail8)
+
+@test
+alias_every_read_is_held_to_the_promise()
+    assert_eq(ends("    store i32 7, %p, align 4\n    %v = load.atomic relaxed i32, %q, align 4\n    ret %v\n"), "ret poison i32")
+    // Each half of a pair by its own bytes.
+    val pair = "    %p4 = ptr.add %p, i64 4\n    store i32 7, %p4, align 4\n    %l, %h = load.atomic.pair relaxed i32, %q, align 8\n"
+
+    assert_eq(ends(pair + "    ret %l\n"), "ret i32 0")
+    assert_eq(ends(pair + "    ret %h\n"), "ret poison i32")
+
+    val cmp = "decl @memcmp(ptr, ptr, i64) -> i32\ndecl @strlen(ptr) -> i64\n"
+
+    assert(ends("    store i32 7, %p, align 4\n    %v = call @memcmp(%q, @y, i64 4)  #3:1\n    ret %v\n", "%p: ptr noalias, %q: ptr", cmp).starts_with(
+        "UB 3 (poison at a decision) at 3:1 in @f: call: @memcmp's first argument reads a poison byte at offset 0 of @x; a noalias promise made a read poison at 3:1 in @f: call: 1 byte at offset 0 of @x is read through a pointer not derived from noalias parameter 0 of @f, and was written through one that is at "))
+    assert(ends("    store i32 7, %p, align 4\n    %v = call @strlen(%q)  #3:1\n    ret i32 0\n", "%p: ptr noalias, %q: ptr", cmp).starts_with(
+        "UB 3 (poison at a decision) at 3:1 in @f: call: @strlen's argument reads a poison byte at offset 0 of @x"))
+
+// A `copy` copies the bytes a promise hides as poison, and the others as they are.
+@test
+alias_a_copy_takes_hidden_bytes_as_poison()
+    val body = "    store i32 7, %p, align 4\n    copy @y, %q, i64 8, align 8\n    %y4 = ptr.add @y, i64 4\n"
+
+    assert_eq(ends(body + "    %v = load i32, @y, align 4\n    ret %v\n"), "ret poison i32")
+    assert_eq(ends(body + "    %v = load i32, %y4, align 4\n    ret %v\n"), "ret i32 0")
+
+// The generic compare-exchange compares a hidden byte as a poison one: equal to a poison byte alone.
+@test
+alias_the_generic_compare_exchange_sees_hidden_bytes_as_poison()
+    val decl = "decl @__atomic_compare_exchange(i64, ptr, ptr, ptr, i32, i32) -> i1\n"
+    val body = "    store i32 0, %p, align 4\n    %z = ptr.add @y, i64 4\n    %c = call @__atomic_compare_exchange(i64 4, @y, %q, %z, i32 0, i32 0)\n    %v = ext.u i32, %c\n    ret %v\n"
+    val object = "    store i32 0, %p, align 4\n    %z = ptr.add @y, i64 4\n    %c = call @__atomic_compare_exchange(i64 4, %q, @y, %z, i32 0, i32 0)\n    %v = ext.u i32, %c\n    ret %v\n"
+
+    assert(ends(body, "%p: ptr noalias, %q: ptr", decl).starts_with("UB 7 (a broken promise)"))
+    assert_eq(ends(body, "%p: ptr, %q: ptr", decl), "ret i32 1")
+    assert_eq(ends(object, "%p: ptr, %q: ptr", decl), "ret i32 1")
+    assert_eq(ends(object, "%p: ptr noalias, %q: ptr", decl), "ret i32 0")
+
+// Freeing memory is no access: the promise says nothing of who frees what was written.
+@test
+alias_freeing_is_no_access()
+    val text = "emit 1\ndecl @malloc(i64) -> ptr\ndecl @free(ptr)\ndecl @realloc(ptr, i64) -> ptr\nfunc @f(%p: ptr noalias, %q: ptr) -> i32 {\n    store i32 5, %p, align 4\nEND}\n" +
+        "func @main() -> i32 {\n    %m = call @malloc(i64 4)\n    %r = call @f(%m, %m)\n    ret %r\n}\n"
+
+    assert_eq(ran(replace_all(text, "END", "    call @free(%q)\n    ret i32 0\n")).text(), "ret i32 0")
+    // `realloc` reads what it moves.
+    assert_eq(ran(replace_all(text, "END", "    %n = call @realloc(%p, i64 8)\n    %v = load i32, %n, align 4\n    ret %v\n")).text(), "ret i32 5")
+    assert_eq(ran(replace_all(text, "END", "    %n = call @realloc(%q, i64 8)\n    %v = load i32, %n, align 4\n    ret %v\n")).text(), "ret poison i32")
+
+// Memory made while the promise lasts is on neither side until it is written.
+@test
+alias_memory_of_its_own_is_outside()
+    val slot = "    slot $s : 4 align 4\n\n    %s = addr $s\n    store i32 9, %s, align 4\n    store i32 5, %p, align 4\n    %v = load i32, %s, align 4\n    ret %v\n"
+
+    assert_eq(ends(slot), "ret i32 9")
+
+// -- threads ---------------------------------------------------------------------------------------------
+
+// Another thread's accesses during the activation are held to it as the thread's own are, though they are
+// ordered with it and so no race.
+@test
+alias_another_threads_write_is_held_to_the_promise()
+    val text = "emit 1\nglobal @x : i32 = i32 0, align 4\nglobal @a : i32 = i32 0, align 4\nglobal @b : i32 = i32 0, align 4\n" +
+        "func @f(%p: ptr PROMISE) -> i32 {\n    store.atomic seq_cst i32 1, @a, align 4\n    loop 'w {\n        %b = load.atomic seq_cst i32, @b, align 4\n        %c = cmp.eq %b, i32 1\n        br.if %c, ^out, ^on\n    ^on:\n        continue 'w\n    ^out:\n        break 'w\n    }\n    %v = load i32, %p, align 4\n    ret %v\n}\n" +
+        "func @one() -> i32 {\n    %r = call @f(@x)\n    ret %r\n}\n" +
+        "func @two() -> i32 {\n    loop 'w {\n        %a = load.atomic seq_cst i32, @a, align 4\n        %c = cmp.eq %a, i32 1\n        br.if %c, ^out, ^on\n    ^on:\n        continue 'w\n    ^out:\n        break 'w\n    }\n    store i32 5, @x, align 4\n    store.atomic seq_cst i32 1, @b, align 4\n    ret i32 0\n}\n"
+
+    for (promise, want) in [("", "ret i32 5, i32 0"), ("noalias", "ret poison i32, i32 0")]
+        for seed in 0..<8
+            var o = default_options()
+
+            o.seed = u64(seed)
+            assert_eq(run_threads(threaded(replace_all(text, "PROMISE", promise)), thread_entries(["one", "two"]), o).outcome.text(), want)
+
+// What another thread wrote is before the activation only where it happens before its start: a write seen
+// done by a relaxed read, and synchronised with inside the activation alone, is during it, so a load may be
+// moved above what synchronises.
+@test
+alias_another_threads_write_is_before_only_where_it_happens_before()
+    val text = "emit 1\nglobal @x : i32 = i32 0, align 4\nglobal @a : i32 = i32 0, align 4\n" +
+        "func @f(%p: ptr PROMISE) -> i32 {\n    INSIDE\n    %v = load i32, %p, align 4\n    ret %v\n}\n" +
+        "func @one() -> i32 {\n    loop 'w {\n        %a = load.atomic relaxed i32, @a, align 4\n        %c = cmp.eq %a, i32 1\n        br.if %c, ^out, ^on\n    ^on:\n        continue 'w\n    ^out:\n        break 'w\n    }\n    BEFORE\n    %r = call @f(@x)\n    ret %r\n}\n" +
+        "func @two() -> i32 {\n    store i32 5, @x, align 4\n    store.atomic release i32 1, @a, align 4\n    ret i32 0\n}\n"
+    val with_ = (promise: string, before: string, inside: string, seed: u64) ->
+        var o = default_options()
+
+        o.seed = seed
+        run_threads(threaded(replace_all(replace_all(replace_all(text, "PROMISE", promise), "BEFORE", before), "INSIDE", inside)), thread_entries(["one", "two"]), o).outcome.text()
+
+    for seed in 0..<8
+        val s = u64(seed)
+
+        assert_eq(with_("", "", "fence acquire", s), "ret i32 5, i32 0")
+        assert_eq(with_("noalias", "", "fence acquire", s), "ret poison i32, i32 0")
+        assert_eq(with_("noalias", "fence acquire", "", s), "ret i32 5, i32 0")
+
+// What the program wrote before it had a second thread is before every activation of either.
+@test
+alias_what_came_before_the_threads_is_before_the_promise()
+    val text = "emit 1\nglobal @x : i32 = i32 0, align 4\ndecl @pthread_create(ptr, ptr, ptr, ptr) -> i32\ndecl @pthread_join(ptr, ptr) -> i32\n" +
+        "func @f(%p: ptr noalias) -> ptr {\n    %v = load i32, %p, align 4\n    %w = ext.u i64, %v\n    %r = ptr.with_addr ptr null, %w\n    ret %r\n}\n" +
+        "func @main() -> i32 {\n    slot $t : 8 align 8\n    slot $r : 8 align 8\n\n    %t = addr $t\n    %r = addr $r\n    store i32 5, @x, align 4\n    %e = call @pthread_create(%t, ptr null, @f, @x)\n    %h = load ptr, %t, align 8\n    %j = call @pthread_join(%h, %r)\n    %q = load ptr, %r, align 8\n    %a = ptr.addr %q\n    %v = trunc.wrap i32, %a\n    ret %v\n}\n"
+
+    assert_eq(ran(text).text(), "ret i32 5")
+
+// -- the edges -------------------------------------------------------------------------------------------
+
+@test
+alias_a_null_or_poison_argument_promises_nothing()
+    val text = "emit 1\nglobal @x : i32 = i32 3, align 4\nfunc @f(%p: ptr noalias, %q: ptr) -> i32 {\n    %v = load i32, %q, align 4\n    ret %v\n}\nfunc @main() -> i32 {\n    %r = call @f(ARG, @x)\n    ret %r\n}\n"
+
+    assert_eq(ran(replace_all(text, "ARG", "ptr null")).text(), "ret i32 3")
+    assert_eq(ran(replace_all(text, "ARG", "poison ptr")).text(), "ret i32 3")
+
+// `run_func_with` gives a function's own parameters tags, and the memory it answers with has none: the
+// fragments of a pointer stored are those of a run without the promise.
+@test
+alias_a_run_given_the_same_object_twice()
+    val text = "emit 1\nfunc @f(%p: ptr PROMISE, %q: ptr) -> i32 {\n    store i32 5, %p, align 4\n    %v = load i32, %q, align 4\n    %p8 = ptr.add %p, i64 8\n    store %p, %p8, align 8\n    ret %v\n}\n"
+    val bytes: Buf[u8] = buf()
+
+    for _ in 0..<16
+        bytes.push(0)
+
+    var args: Buf[RunArg] = buf()
+
+    args.push(RaObject(bytes, 8))
+    args.push(RaAlias(0, 0))
+
+    val plain = run_func_with(parse_module(replace_all(text, "PROMISE", ""), 64).unwrap(), "f", args, default_options())
+    val held = run_func_with(parse_module(replace_all(text, "PROMISE", "noalias"), 64).unwrap(), "f", args, default_options())
+
+    assert_eq(plain.outcome.text(), "ret i32 5")
+    assert_eq(held.outcome.text(), "ret poison i32")
+    assert(plain.images[0].frag[8] != 0)
+
+    for j in 0..<16
+        assert_eq(held.images[0].frag[j], plain.images[0].frag[j])
+
+@test
+alias_the_limit_on_tags()
+    val text = "emit 1\nglobal @x : i32 = i32 0, align 4\nfunc @f(%p: ptr noalias) {\n    ret\n}\nfunc @main() -> i32 {\n    call @f(@x)\n    call @f(@x)\n    ret i32 0\n}\n"
+    val cast = "emit 1\nglobal @x : i32 = i32 0, align 4\nfunc @main(%p: ptr noalias) -> i32 {\n    %i = ptr.expose %p\n    %q = ptr.from_exposed ptr, %i\n    ret i32 0\n}\n"
+    var o = default_options()
+
+    o.max_tags = 2
+    assert_eq(run_text(text, o).text(), "ret i32 0")
+    o.max_tags = 1
+    assert_eq(run_text(text, o).text(), "inconclusive: the limit of 1 noalias tags was reached")
+
+    var args: Buf[RunArg] = buf()
+
+    args.push(RaGlobal(0, 0))
+    assert_eq(run_func_with(parse_module(cast, 64).unwrap(), "main", args, o).outcome.text(), "inconclusive: the limit of 1 noalias tags was reached")
+    o.max_tags = 2
+    assert_eq(run_func_with(parse_module(cast, 64).unwrap(), "main", args, o).outcome.text(), "ret i32 0")
+    assert_eq(default_options().max_tags, 16777215)
+
+// A `byval` parameter is the callee's own copy, and a struct result's destination is a parameter as any.
+@test
+alias_on_a_byval_copy_and_a_results_destination()
+    val pair = "layout %pair = struct { i32 @0, i32 @4 } size 8 align 4\n"
+
+    assert_eq(ends("    store i32 5, %p, align 4\n    %v = load i32, %q, align 4\n    ret %v\n", "%p: byval %pair noalias, %q: ptr", pair), "ret i32 0")
+
+    val text = "emit 1\n" + pair + "global @x : i64 = i64 0, align 8\nfunc @f(%q: ptr) -> sret %pair into %d noalias {\n    store i32 5, %d, align 4  #2:1\n    store i32 6, %q, align 4  #3:1\n    ret\n}\n" +
+        "func @main() -> i32 {\n    call @f(@x) into @x\n    ret i32 0\n}\n"
+
+    assert_eq(ran(text).text(),
+        "UB 7 (a broken promise) at 3:1 in @f: store: 4 bytes at offset 0 of @x are written through a pointer not derived from noalias parameter 0 of @f, and were written through one that is at 2:1 in @f: store")
+
+// Fragments hold a tag, a provenance and an index each at its widest.
+@test
+alias_a_fragment_holds_its_parts()
+    val v = tagged(ptr_val(64, 0x1234, 0xffffffff), MAX_TAGS)
+    val f = frag_of(v)
+
+    assert_eq(frag_prov(f), 0xffffffff)
+    assert_eq(frag_tag(f), 0xffffff)
+    assert_eq(f & 255, 0)
+    assert_eq(frag_of(tagged(ptr_val(64, 0x1234, 0), 7)), 0)
+    assert_eq(frag_of(poison_ptr(64)), 0)
+    assert_eq(frag_of(int_val(64, of_u64(64, 5))), 0)

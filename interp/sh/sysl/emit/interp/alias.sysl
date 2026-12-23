@@ -1,0 +1,238 @@
+module sh.sysl.emit.interp
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sh.sysl.emit.ir.*
+
+// The noalias promise (`docs/ir.md § The noalias promise`, D2330–D2335). Each activation of a function
+// gives the pointer it receives as a `noalias` parameter a tag of its own, whose parent is the tag the
+// pointer had. A pointer carries its tag wherever its provenance goes: through `ptr.add`, a block's
+// parameter, a call, and memory. It is derived from a tag when that tag is its own or an ancestor of it.
+//
+// Every byte keeps its last write. While a tag's activation lasts, a byte written since the activation
+// began, through a pointer derived from the tag, is not to be reached through one that is not derived from
+// it, nor the other way round: a write that does so is undefined behaviour (item 7), and a read finds
+// poison. A read leaves no trace, so one more read never changes what a program means. A write by another
+// thread is before the activation only where it happens before the activation's start (D2334).
+//
+// Nothing here exists until a run gives its first tag, and nothing is recorded while no activation with a
+// tag is in progress, but in a run of several threads that may give one: there what was written earlier may
+// not be what was written before.
+
+// A pointer as one activation received it. Tag `t` is `tags[t - 1]`, and 0 is no tag, so of two tags the
+// larger was made later.
+struct Tag
+    parent: u32
+    // Whether its activation is in progress.
+    live: bool
+    // Not a parameter's: a pointer `ptr.from_exposed` made of an address, which may stand for a pointer
+    // derived from any tag exposed before it, and is held to no promise about those.
+    cast: bool
+    // How many tags there were when a pointer derived from it was first exposed, or 0.
+    exposed: u32
+    // The parameter: `param` of `f`. For a cast, the function that made it.
+    f: &Function
+    param: u32
+    // The thread of its activation, and that thread's clock when the activation began (`race.sysl`).
+    thread: u32
+    clock: Buf[u64]
+
+// A write through a pointer with tag `tag`, when there were `at` tags, by thread `thread` in its epoch
+// `epoch`: operation `i` of `f`.
+struct Wrote
+    tag: u32
+    at: u32
+    thread: u32
+    epoch: u64
+    f: &Function
+    i: InstId
+
+// Whether a pointer is derived from a tag, or may stand for one that is.
+enum Side
+    SdOut
+    SdIn
+    SdEither
+
+struct Aliases
+    m: &Module
+    // The most tags the run may make.
+    limit: u32
+    tags: Buf[Tag]
+    // How many are live.
+    live: u32
+    // By allocation: the last write of each byte that has one.
+    last: Buf[Buf[Option[&Wrote]]]
+    // The operation running.
+    f: &Function
+    i: InstId
+    // What the last access checked, a read, may not see: by byte, or empty when it sees every one.
+    hid: Buf[bool]
+    // The first such read, as a report names it, or "".
+    first: string = ""
+    // The threads' clocks, in a run that has several.
+    races: Option[&Races] = None
+
+    // The thread running, and its clock.
+    private now(self) -> (u32, Buf[u64]) = self.races match
+        Some(r) -> (r.cur, r.clocks[usize(r.cur)])
+        None -> (0, buf())
+
+    // Whether write `w` was not before the activation tag `t` belongs to.
+    private during(self, t: u32, w: &Wrote) -> bool
+        val x = self.tags[usize(t) - 1]
+
+        t <= w.at || w.thread != x.thread && w.epoch > seen(x.clock, w.thread)
+
+    // A new tag, or `None` past the limit.
+    private make(*self, t: Tag) -> Option[u32]
+        if u32(self.tags.len()) >= self.limit then return None
+
+        self.tags.push(t)
+        Some(u32(self.tags.len()))
+
+    // The tag of parameter `param` of an activation of `f` that receives a pointer with tag `from`. Its
+    // parent is the nearest ancestor that still means something, so a pointer passed down and handed back
+    // over and over keeps a short chain.
+    begin(*self, from: u32, f: &Function, param: u32) -> Option[u32]
+        var p = from
+
+        while p != 0 && !self.tags[usize(p) - 1].live && !self.tags[usize(p) - 1].cast
+            p = self.tags[usize(p) - 1].parent
+
+        val (thread, clock) = self.now()
+        val t = self.make(Tag(p, true, false, 0, f, param, thread, clock.copy()))
+
+        if t.is_some() then self.live += 1
+
+        t
+
+    // The activation tag `t` belongs to ends.
+    end_of(*self, t: u32)
+        var x = self.tags[usize(t) - 1]
+
+        x.live = false
+        self.tags[usize(t) - 1] = x
+        self.live -= 1
+
+    // The tag of a pointer `ptr.from_exposed` makes: none when there is nothing it could stand for.
+    cast(*self) -> Option[u32] = if self.live == 0 then Some(0) else self.make(Tag(0, false, true, 0, self.f, 0, 0, buf()))
+
+    // A pointer with tag `t` is exposed.
+    expose(*self, t: u32)
+        var s = t
+
+        while s != 0
+            var x = self.tags[usize(s) - 1]
+
+            if x.live && x.exposed == 0
+                x.exposed = u32(self.tags.len())
+                self.tags[usize(s) - 1] = x
+
+            s = x.parent
+
+    // Where a pointer with tag `s` stands to tag `t`. An ancestor's number is smaller, so the walk ends at
+    // the first tag no larger than `t`.
+    side(self, s: u32, t: u32) -> Side
+        var at = s
+
+        while at > t
+            val x = self.tags[usize(at) - 1]
+
+            if x.cast
+                val e = self.tags[usize(t) - 1].exposed
+
+                return if e != 0 && e < at then SdEither else SdOut
+
+            at = x.parent
+
+        if at == t then SdIn else SdOut
+    end side
+
+    // The live tag that `s` or `w`'s is derived from and the other is not, whose activation `w`, the last
+    // write of a byte that a pointer with tag `s` reaches, was not before; or 0.
+    private parted(self, s: u32, w: &Wrote) -> u32
+        for (from, other) in [(s, w.tag), (w.tag, s)]
+            var t = from
+
+            while t != 0
+                val x = self.tags[usize(t) - 1]
+
+                if x.live && self.during(t, w) && self.side(other, t) == SdOut then return t
+
+                t = x.parent
+
+        0
+
+    // The last writes of allocation `k`.
+    private rows(*self, k: u32) -> Buf[Option[&Wrote]]
+        while self.last.len() <= usize(k)
+            self.last.push(buf())
+
+        self.last[usize(k)]
+
+    // Forgets allocation `k`, which no access reaches any more.
+    forget(*self, k: u32)
+        if usize(k) < self.last.len() then self.last[usize(k)] = buf()
+
+    // Holds an access of `n` bytes, `n` at least 1, from offset `off` of allocation `k`, called `name`,
+    // through a pointer with tag `tag`, to the promises in force. Why a write breaks one, or "". What a
+    // read may not see is left in `hid`.
+    access(*self, k: u32, name: string, off: u64, n: u64, tag: u32, write: bool) -> string
+        if !self.hid.is_empty() then self.hid = buf()
+
+        if self.live == 0 && self.races.is_none() then return ""
+
+        val rows = self.rows(k)
+        // What `parted` reads of the last write met, and the tag it is apart from this access by: the bytes
+        // of one store are most often reached together.
+        var met: Option[(u32, u32, u32, u64)] = None
+        var apart: u32 = 0
+        var hid: Buf[bool] = buf()
+
+        for b in off..<off + n
+            if b >= u64(rows.len()) then break
+
+            rows[usize(b)] match
+                Some(w) ->
+                    val what = (w.tag, w.at, w.thread, w.epoch)
+
+                    if met != Some(what)
+                        apart = if w.tag == tag then 0 else self.parted(tag, w)
+                        met = Some(what)
+
+                    if apart != 0
+                        val inside = self.side(tag, apart) == SdIn
+
+                        if write then return self.broken(name, off, n, apart, inside, w, "written")
+
+                        if hid.is_empty()
+                            hid = buf_filled(usize(n), false)
+
+                            if self.first == ""
+                                self.first = s"${where_text(where_at(self.m, self.f, self.i))}: ${self.broken(name, off, n, apart, inside, w, "read")}"
+
+                        hid[usize(b - off)] = true
+                None -> ()
+
+        self.hid = hid
+
+        if write
+            val (thread, clock) = self.now()
+            val w: &Wrote = Wrote(tag, u32(self.tags.len()), thread, seen(clock, thread), self.f, self.i)
+
+            while u64(rows.len()) < off + n
+                rows.push(None)
+
+            for b in off..<off + n
+                rows[usize(b)] = Some(w)
+
+        ""
+    end access
+
+    // `4 bytes at offset 0 of @x are written through a pointer derived from noalias parameter 0 of @f, and
+    // were written through one that is not at 3:1 in @f: store`.
+    private broken(self, name: string, off: u64, n: u64, t: u32, inside: bool, w: &Wrote, done: string) -> string
+        val x = self.tags[usize(t) - 1]
+        val (now, then_) = if inside then ("derived", "is not") else ("not derived", "is")
+
+        s"${bytes_text(n)} at offset ${off} of ${name} ${if n == 1 then "is" else "are"} ${done} through a pointer ${now} from noalias parameter ${x.param} of @${x.f.name}, and ${if n == 1 then "was" else "were"} written through one that ${then_} ${where_text(where_at(self.m, w.f, w.i))}"
+end Aliases

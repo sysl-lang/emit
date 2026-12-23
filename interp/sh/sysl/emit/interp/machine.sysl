@@ -36,6 +36,8 @@ struct Options
     // Each pick is a choice point instead (`choice.sysl`), the threads that can go on its alternatives in
     // the order they were made, so `enumerate` runs every schedule.
     all_schedules: bool = false
+    // The `noalias` tags a run may make (`alias.sysl`) before it is inconclusive.
+    max_tags: u32 = MAX_TAGS
 
 // `@main`, `freeze` picking zero, a billion steps, ten thousand frames and 16 MiB of memory.
 default_options() -> Options = Options("main", false, 0, 1000000000, 10000, 16777216)
@@ -63,6 +65,8 @@ private struct Frame
     first: usize
     before: u64
     va: Buf[IVal] = buf()
+    // The tags its `noalias` parameters were given (`alias.sysl`), which die with it.
+    tags: Buf[u32] = buf()
 
 // The threads one run may make before it is inconclusive.
 val MAX_THREADS: usize = 256
@@ -183,8 +187,34 @@ private struct Machine
                 Ok(k) -> slots.push(k)
                 Err(limit) -> return Err(EInconclusive(limit))
 
-        Ok(Frame(f, vals, cur, self.serial, slots, buf(), buf(), first, before))
+        val fr = Frame(f, vals, cur, self.serial, slots, buf(), buf(), first, before)
+
+        for k in f.noalias
+            val p = vals[f.param(k).ix()]
+
+            // Nothing is derived from a poison pointer.
+            if !p.poison
+                self.aliases(f).begin(p.tag, f, k) match
+                    Some(t) ->
+                        vals[f.param(k).ix()] = tagged(p, t)
+                        fr.tags.push(t)
+                    None -> return Err(EInconclusive(self.tag_limit()))
+
+        Ok(fr)
     end new_frame
+
+    // What accesses are checked against once a function with a `noalias` parameter is called; made at the
+    // first, for the operation `f` runs.
+    private aliases(*self, f: &Function) -> &Aliases = self.mem.aliases match
+        Some(al) -> al
+        None ->
+            val al: &Aliases = Aliases(self.m, self.opts.max_tags, buf(), 0, buf(), f, self.here, buf())
+
+            self.mem.aliases = Some(al)
+            al
+
+    // How reaching the limit on tags is reported.
+    private tag_limit(self) -> string = s"the limit of ${self.opts.max_tags} noalias tags was reached"
 
     // Ends the lives of everything frame `fr` allocated.
     private release(*self, fr: Frame)
@@ -196,6 +226,9 @@ private struct Machine
 
         for k in fr.marks
             self.mem.kill(k, "its call returned")
+
+        for t in fr.tags
+            self.mem.aliases.unwrap().end_of(t)
 
         // When nothing made since the call began lives on, its addresses are given back, as a
         // machine's stack pointer gives a returned frame's back: the caller's next `alloca` lands
@@ -955,6 +988,10 @@ private struct Machine
         val _ = r.begin()
 
         self.mem.races = Some(r)
+
+        // A write one thread makes before another's activation begins may still not happen before it.
+        if self.m.funcs.iter().any((f) -> !f.noalias.is_empty()) then self.aliases(fr.f).races = Some(r)
+
         self.many = true
         self.team = Some(Crew(buf(), rng(self.opts.seed, 1)))
         self.crew().threads.push(Thread(self.frames, self.consts, self.fround, self.fflags, true, buf()))
@@ -1440,6 +1477,7 @@ private struct Machine
             AOk(k, off) -> (k, off)
             ABad(item, detail) -> return Err(RUb(item, detail))
             ANotYet(what) -> return Err(RNotYet(what))
+        val hid = self.mem.hidden()
         val (kb, ob) = self.mem.check(b, n, 1, false, s"${who} expected value") match
             AOk(k, off) -> (k, off)
             ABad(item, detail) -> return Err(RUb(item, detail))
@@ -1450,9 +1488,12 @@ private struct Machine
         for j in 0..<n
             val i = usize(oa + j)
             val h = usize(ob + j)
+            // A byte a `noalias` promise hides is a poison one.
+            val px = x.poisoned[i] || !hid.is_empty() && hid[usize(j)]
+            val py = y.poisoned[h] || self.mem.hides(j, 1)
 
-            if x.poisoned[i] || y.poisoned[h]
-                if !(x.poisoned[i] && y.poisoned[h]) then return Ok(false)
+            if px || py
+                if !(px && py) then return Ok(false)
             else if x.data[i] != y.data[h]
                 return Ok(false)
 
@@ -1524,7 +1565,8 @@ private struct Machine
             ANotYet(what) -> return RNotYet(what)
 
         self.mem.expose_fragments(k, off, 2 * bytes)
-        two(read_val(self.mem.at(k), off, n, bytes, false), read_val(self.mem.at(k), off + bytes, n, bytes, false))
+        two(self.mem.seen_val(read_val(self.mem.at(k), off, n, bytes, false), 0, bytes),
+            self.mem.seen_val(read_val(self.mem.at(k), off + bytes, n, bytes, false), bytes, bytes))
 
     // Stores halves `lo` and `hi` at `p` as one access at alignment `align`.
     private store_pair(*self, lo: IVal, hi: IVal, p: IVal, align: u32) -> Res
@@ -1568,15 +1610,23 @@ private struct Machine
         OpPtrAdd(inbounds) -> one(self.ptr_add(inbounds, args[0], args[1]))
         OpPtrAddr -> one(self.address(args[0]))
         OpPtrExpose ->
-            if !args[0].poison && args[0].prov != 0 then self.mem.expose(args[0].prov - 1)
+            if !args[0].poison && args[0].prov != 0 then self.mem.expose_ptr(args[0].prov, args[0].tag)
 
             one(self.address(args[0]))
         OpPtrFromExposed(_) ->
-            if args[0].poison then one(poison_ptr(self.pb()))
-            else one(ptr_val(self.pb(), self.low(args[0]), self.mem.exposed_at(self.low(args[0]))))
+            if args[0].poison then return one(poison_ptr(self.pb()))
+
+            val p = ptr_val(self.pb(), self.low(args[0]), self.mem.exposed_at(self.low(args[0])))
+
+            // It may stand for a pointer derived from any `noalias` parameter exposed by now.
+            self.mem.aliases match
+                Some(al) -> al.cast() match
+                    Some(t) -> one(tagged(p, t))
+                    None -> RLimit(self.tag_limit())
+                None -> one(p)
         OpPtrWithAddr ->
             if args[0].poison || args[1].poison then one(poison_ptr(self.pb()))
-            else one(ptr_val(self.pb(), self.low(args[1]), args[0].prov))
+            else one(tagged(ptr_val(self.pb(), self.low(args[1]), args[0].prov), args[0].tag))
         OpLoad(t, align, _) -> self.load_of(op, t, args[0], align)
         OpStore(align, _) -> self.mem.store(args[0], args[1], align)
         // Threads run one at a time, so an atomic access moves its bytes as a plain one does and a fence
@@ -1668,6 +1718,12 @@ private struct Machine
                 return Some(EError(s"`${at.op}` of ${type_text(self.m, fr.f.type_of(ids[k]))} is not interpreted yet; ${at.loc} in @${at.func}"))
 
         self.here = i
+
+        self.mem.aliases match
+            Some(al) ->
+                al.f = fr.f
+                al.i = i
+            None -> ()
 
         // A pending NaN is decided where its bits are read, which is anywhere but the operations that
         // only move it or whose answer does not depend on its payload and sign (D1432). One decided
@@ -1930,6 +1986,18 @@ private struct Machine
 
         Ok(vals)
     end given
+
+    // What allocation `a` holds when the run has ended. No activation is in progress then, so a fragment's
+    // `noalias` tag means nothing and is left out.
+    image(self, a: Alloc) -> MemImage
+        if self.mem.aliases.is_none() then return MemImage(a.name, a.data, a.poisoned, a.frag)
+
+        var frag: Buf[u64] = buf()
+
+        for f in a.frag
+            frag.push(f & 0xffffffffff)
+
+        MemImage(a.name, a.data, a.poisoned, frag)
 
     // Starts the run's first functions, one a thread, each with its values.
     begin(*self, fs: Buf[&Function], vals: Buf[Buf[IVal]]) -> Option[End]
@@ -2319,14 +2387,19 @@ run_threads_scripted(m: &Module, entries: Buf[ThreadEntry], opts: Options, scrip
     for x in 0..<m.globals.len()
         val a = mc.mem.at(mc.globals[x])
 
-        if !a.external then images.push(MemImage(a.name, a.data, a.poisoned, a.frag))
+        if !a.external then images.push(mc.image(a))
 
     for o in objects
-        val a = mc.mem.at(o)
+        images.push(mc.image(mc.mem.at(o)))
 
-        images.push(MemImage(a.name, a.data, a.poisoned, a.frag))
-
-    val run = FuncRun(Outcome(mc.out, e, mc.mem.places(), mc.choices), before, images)
+    val hidden = mc.mem.aliases match
+        Some(al) -> al.first
+        None -> ""
+    // A decision on poison that a `noalias` promise may have made says which read it was.
+    val end_ = e match
+        EUndefined(item, detail, at) if hidden != "" && (item == 3 || item == 8) -> EUndefined(item, s"${detail}; a noalias promise made a read poison ${hidden}", at)
+        _ -> e
+    val run = FuncRun(Outcome(mc.out, end_, mc.mem.places(), mc.choices, hidden), before, images)
 
     Scripted(run, mc.counts, mc.choices > u64(MAX_POINTS), mc.sampled)
 end run_threads_scripted
