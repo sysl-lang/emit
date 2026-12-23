@@ -15167,7 +15167,8 @@ order of the position and the widths, and is worth its own item: C keeps a `_Bit
 **Decision:** `Rule.generic` is written where the rule is, as `Rule.solver` is, and `proved_at` answers yes to a
 generic rule at any widths. In every `sysl test` the record must equal the checker's verdict on all 140 rules,
 both ways; the older tiers still prove every rule; and z3, which knows nothing of normal forms, proves the 74
-at 13, 100 and 128 bits. Rules true at 8, 16, 32 and 64 bits and false at 100, or at `i1`, are planted: z3
+at 13, 100 and 128 bits. At 100 and 128 it answers "unknown" after a minute for the four products by an
+unknown power of two, so those are asked of each power, 100 and 128 of them, which is every case. Rules true at 8, 16, 32 and 64 bits and false at 100, or at `i1`, are planted: z3
 confirms where each is true and false, and the checker refuses them.
 **Alternatives:** *Run the checker as the table is built* — the record could not be wrong, but every compile
 would pay for a proof whose answer never changes, and a mistake in the checker would show in no diff.
