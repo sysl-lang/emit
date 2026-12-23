@@ -1,0 +1,731 @@
+module sh.sysl.emit.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{replace_all, split}
+import sh.sysl.emit.ir.*
+import sh.sysl.emit.interp.{run_func_with, default_options, RunArg, RaObject, RaAlias, RaGlobal, RaValue, int_val, ptr_val, of_u64}
+
+// A location a loop reads and writes at one address, held in a register round it (`docs/optimizer.md § (c)
+// Loops`, D2445–D2453): which locations are, what is written before and after, and that every refusal is
+// one. `count` runs the pass with each rewrite run before and after on samples, so a test of what is carried is
+// a test of what it does too.
+
+private val HEAD = "emit 1\n\ndecl @ext(ptr) -> ptr\n\ndecl @pure(i32) -> i32 effects()\n\nglobal @g : i32 = i32 5, align 4, export\n\nglobal @in : i32 = i32 5, align 4, internal\n\nglobal @k : i32 = i32 7, align 4, constant\n\n"
+
+private val PARAMS = "%p: ptr, %q: ptr, %n: i32"
+
+// A function that does `before`, then `body` for `%i` from 0 while it is below `%n`, tested at the bottom
+// under a guard, then `after`.
+private counted(body: string, params: string = PARAMS, before: string = "", after: string = "ret i32 0\n") -> string =
+    HEAD + s"func @main(${params}) -> i32 {\nslot $$s : 16 align 8\n${before}%e = cmp.sle %n, i32 0\nif %e {\nyield\n} else {\nloop 'l (%i = i32 0) {\n${body}%j = add.wrap %i, i32 1\n%c = cmp.eq %j, %n\nif %c {\nbreak 'l\n}\ncontinue 'l %j\n}\nyield\n}\n${after}}\n"
+
+private val SUM = "%x = load i32, %p, align 4\n%y = add.wrap %x, %i\nstore %y, %p, align 4\n"
+
+// `SUM` with its address `at`.
+private sum_at(at: string) -> string = replace_all(SUM, "%p", at)
+
+// `body` where `%i` is above 3.
+private late(body: string) -> string = "%d = cmp.sgt %i, i32 3\nif %d {\n" + body + "yield\n}\n"
+
+private val S = "%t = addr $s\n"
+
+// The slot written by a fill of a length no one knows, which keeps `promote` from making it a value.
+private val ZEROED = "%b = addr $s\n%m = ext.u i64, %n\nfill %b, i8 0, %m, align 1\n"
+
+// How many locations of the last function of `text` the pass carries on a target of `costs`: the function is
+// taken by the verifier with the locations in slots and with the slots made values.
+private count(text: string, costs: Costs = unit_costs()) -> u32
+    val m = parsed(text)
+
+    assert_eq(verify_text(m), "")
+
+    val pm = manager(m)
+
+    pm.costs = costs
+    pm.validation = validation_on()
+    assert_eq(run_pass(pm, "carry"), "")
+    assert_eq(verify_text(m), "")
+
+    // Five trips, with the two pointers apart, at one object, and overlapping.
+    if text.contains(PARAMS) || text.contains("%p: ptr noalias, %q: ptr, %n: i32") || text.contains("%p: ptr, %q: ptr noalias, %n: i32")
+        for other in [object(16), RaAlias(0, 0), RaAlias(0, 2)]
+            val args = three(object(16), other, 5)
+
+            compare_runs(run_func_with(parsed(text), "main", args, default_options()), run_func_with(m, "main", args, default_options())) match
+                Some(e) -> assert_eq(e, "")
+                None -> ()
+
+    val s = manager(parsed(text))
+
+    s.costs = costs
+    carry_func(s, s.m.funcs.len() - 1, escaped_globals(s.m)) match
+        Some((g, n)) ->
+            s.m.funcs[s.m.funcs.len() - 1] = g
+            assert_eq(verify_text(s.m), "")
+            assert_eq(n, pm.carried)
+        None -> assert_eq(pm.carried, 0)
+
+    pm.carried
+end count
+
+// The last function of `text` with its locations in slots, and with those values, printed.
+private slotted(text: string) -> string
+    val m = parsed(text)
+
+    m.funcs[m.funcs.len() - 1] = carry_func(manager(m), m.funcs.len() - 1, escaped_globals(m)).unwrap().0
+    print_function(m, FuncId(u32(m.funcs.len() - 1)))
+
+private held(text: string) -> string = held_for(text, unit_costs())
+
+private held_for(text: string, costs: Costs) -> string
+    val m = parsed(text)
+    val pm = manager(m)
+
+    pm.costs = costs
+    assert_eq(run_pass(pm, "carry"), "")
+    print_function(m, FuncId(u32(m.funcs.len() - 1)))
+
+private zeros(n: usize) -> Buf[u8]
+    val out: Buf[u8] = buf()
+
+    for _ in 0..<n
+        out.push(0)
+
+    out
+
+// How `text` ends given `args`, which it must also do once carried, leaving the same memory.
+private ends(text: string, args: Buf[RunArg]) -> string
+    val m = parsed(text)
+    val b = run_func_with(parsed(text), "main", args, default_options())
+
+    carry(m)
+
+    val a = run_func_with(m, "main", args, default_options())
+
+    compare_runs(b, a) match
+        Some(_) -> s"${b.outcome.text()}, then ${a.outcome.text()}"
+        None -> if b.outcome.text() == a.outcome.text() then b.outcome.text() else s"${b.outcome.text()}, then ${a.outcome.text()}"
+
+private number(n: u64) -> RunArg = RaValue(int_val(32, of_u64(32, n)))
+
+private object(n: usize) -> RunArg
+    val bytes: Buf[u8] = buf()
+
+    for j in 0..<n
+        bytes.push(u8(j + 1))
+
+    RaObject(bytes, 8)
+
+private three(a: RunArg, b: RunArg, n: u64) -> Buf[RunArg]
+    val out: Buf[RunArg] = buf()
+
+    out.push(a)
+    out.push(b)
+    out.push(number(n))
+    out
+
+// -- what is written -----------------------------------------------------------------------------------------
+
+@test
+carry_a_sum_in_memory_is_a_loop_parameter()
+    assert_eq(slotted(counted(SUM)), "func @main(%p: ptr, %q: ptr, %n: i32) -> i32 {\n    slot $s : 16 align 8\n    slot $0 : 4 align 4\n\n    %e = cmp.sle %n, i32 0\n    if %e {\n        yield\n    } else {\n        %0 = addr $0\n        %1 = load i32, %p, align 4\n        store %1, %0, align 4\n        loop 'l (%i = i32 0) {\n            %x = load i32, %0, align 4\n            %y = add.wrap %x, %i\n            store %y, %0, align 4\n            %j = add.wrap %i, i32 1\n            %c = cmp.eq %j, %n\n            if %c {\n                %2 = load i32, %0, align 4\n                store %2, %p, align 4\n                break 'l\n            }\n            continue 'l %j\n        }\n        yield\n    }\n    ret i32 0\n}\n")
+    assert_eq(held(counted(SUM)), "func @main(%p: ptr, %q: ptr, %n: i32) -> i32 {\n    %e = cmp.sle %n, i32 0\n    if %e {\n        yield\n    } else {\n        %0 = load i32, %p, align 4\n        loop 'l (%i = i32 0, %1 = %0) {\n            %y = add.wrap %1, %i\n            %j = add.wrap %i, i32 1\n            %c = cmp.eq %j, %n\n            if %c {\n                store %y, %p, align 4\n                break 'l\n            }\n            continue 'l %j, %y\n        }\n        yield\n    }\n    ret i32 0\n}\n")
+    assert_eq(count(counted(SUM)), 1)
+
+// Only the last value stored is written, and nothing is loaded where nothing is read.
+@test
+carry_a_store_no_load_reads_is_made_once()
+    assert_eq(held(counted("store %i, %p, align 4\n")), "func @main(%p: ptr, %q: ptr, %n: i32) -> i32 {\n    %e = cmp.sle %n, i32 0\n    if %e {\n        yield\n    } else {\n        loop 'l (%i = i32 0) {\n            %j = add.wrap %i, i32 1\n            %c = cmp.eq %j, %n\n            if %c {\n                store %i, %p, align 4\n                break 'l\n            }\n            continue 'l %j\n        }\n        yield\n    }\n    ret i32 0\n}\n")
+
+// A location only read is loaded once, whatever the loop writes beside it.
+@test
+carry_a_load_beside_other_stores_is_made_once()
+    val body = "%x = load i32, %p, align 4\n%o = ptr.add %p, i64 4\n%v = ptr.add %p, i64 8\nstore %x, %o, align 4\nstore %x, %v, align 4\n"
+    val text = held(counted(body))
+
+    assert_eq(count(counted(body)), 3)
+    assert(text.contains("        %0 = load i32, %p, align 4\n        %1 = ptr.add %p, i64 4\n        %2 = ptr.add %p, i64 8\n        loop 'l (%i = i32 0) {\n"))
+    assert(text.contains("            if %c {\n                store %0, %1, align 4\n                store %0, %2, align 4\n                break 'l\n"))
+
+// -- where the loop may not have stored (D2447) ----------------------------------------------------------------
+
+// A store under a condition: an `i1` beside the value says whether it ran, and memory is written only then.
+@test
+carry_a_store_that_may_not_run_is_written_under_a_flag()
+    val body = "%w = load i32, %p, align 4\n" + late(SUM)
+
+    assert_eq(held(counted(body)), "func @main(%p: ptr, %q: ptr, %n: i32) -> i32 {\n    %e = cmp.sle %n, i32 0\n    if %e {\n        yield\n    } else {\n        %0 = load i32, %p, align 4\n        loop 'l (%i = i32 0, %1 = %0, %2 = i1 0) {\n            %d = cmp.sgt %i, i32 3\n            %3, %4 = if %d -> (i32, i1) {\n                %y = add.wrap %1, %i\n                yield %y, i1 1\n            } else {\n                yield %1, %2\n            }\n            %j = add.wrap %i, i32 1\n            %c = cmp.eq %j, %n\n            if %c {\n                if %4 {\n                    store %3, %p, align 4\n                    yield\n                }\n                break 'l\n            }\n            continue 'l %j, %3, %4\n        }\n        yield\n    }\n    ret i32 0\n}\n")
+
+// The store never runs, so the memory may be read-only: the constant is not written, and no run is undefined
+// that was not.
+@test
+carry_a_loop_that_stores_nothing_writes_nothing()
+    val body = "%w = load i32, %p, align 4\n" + late(SUM)
+
+    assert_eq(count(counted(body)), 1)
+    assert_eq(ends(counted(body), three(RaGlobal(2, 0), object(16), 3)), "ret i32 0")
+    assert_eq(ends(counted(SUM), three(RaGlobal(2, 0), object(16), 0)), "ret i32 0")
+    assert_eq(ends(counted(body), three(object(16), object(16), 9)), "ret i32 0")
+
+// A loop tested at its top, with no guard, may be left before the store has run.
+@test
+carry_a_loop_left_before_its_store()
+    val body = "%d = cmp.sgt %i, i32 3\nif %d {\nbreak 'l\n}\nstore %i, %p, align 4\n"
+    val text = held(counted(body))
+
+    assert_eq(count(counted(body)), 1)
+    assert(text.contains("loop 'l (%i = i32 0, %0 = poison i32, %1 = i1 0) {"))
+    assert(text.contains("            if %d {\n                if %1 {\n                    store %0, %p, align 4\n                    yield\n                }\n                break 'l\n            }\n"))
+    // By the other way out it always has.
+    assert(text.contains("            if %c {\n                store %i, %p, align 4\n                break 'l\n            }\n            continue 'l %j, %i, i1 1\n"))
+
+    val top = HEAD + "func @main(%p: ptr, %q: ptr, %n: i32) -> i32 {\nloop 'l (%i = i32 0) {\n%d = cmp.sge %i, %n\nif %d {\nbreak 'l\n}\nstore %i, %p, align 4\n%j = add.wrap %i, i32 1\ncontinue 'l %j\n}\nret i32 0\n}\n"
+
+    assert_eq(count(top), 1)
+    assert_eq(ends(top, three(RaGlobal(2, 0), object(4), 0)), "ret i32 0")
+    assert_eq(ends(top, three(object(4), object(4), 4)), "ret i32 0")
+
+// A way out no store of the loop reaches writes nothing, and needs no flag.
+@test
+carry_a_way_out_before_any_store()
+    val body = "%x = load i32, %p, align 4\n%d = cmp.sgt %x, i32 3\nif %d {\n%z = cmp.eq %i, i32 0\nif %z {\nbreak 'l\n}\nyield\n}\nstore %i, %p, align 4\n"
+    // Every trip but the first comes round with the location stored, so it is a flag's to say here.
+    val text = held(counted(body))
+
+    assert_eq(count(counted(body)), 1)
+    assert(text.contains("if %z {\n                    if %"))
+
+    val once = HEAD + "func @main(%p: ptr, %q: ptr, %n: i32) -> i32 {\nloop 'l (%i = i32 0) {\n%x = load i32, %p, align 4\n%o = ptr.add %q, i64 8\nstore %x, %o, align 4\n%c = cmp.eq %i, %n\nif %c {\nbreak 'l\n}\n%j = add.wrap %i, i32 1\ncontinue 'l %j\n}\nret i32 0\n}\n"
+
+    // `%p` and `%q` may meet.
+    assert_eq(count(once), 0)
+
+// Stored before the loop, with nothing since that orders threads or frees: the write back needs no flag.
+@test
+carry_a_location_just_stored_is_written_back_without_a_flag()
+    val before = "store i32 0, %p, align 4\n"
+    val text = held(counted(late(SUM), before = before))
+
+    assert_eq(count(counted(late(SUM), before = before)), 1)
+    assert(text.contains("        loop 'l (%i = i32 0, %1 = %0) {\n"))
+    assert(text.contains("            if %c {\n                store %2, %p, align 4\n                break 'l\n"))
+    // A store of the location under a condition between the two leaves it whole.
+    assert(!held(counted(late(SUM), before = before + "%f = cmp.eq %n, i32 9\nif %f {\nstore i32 1, %p, align 4\nyield\n}\n")).contains("i1 0"))
+
+// A store of part of it, or that may be, or that is not of it alone, says nothing of what a whole write puts back.
+@test
+carry_a_location_stored_otherwise_before_keeps_the_flag()
+    for before in ["store i64 0, %p, align 8\n", "store i32 0, %p, align 4\nstore i8 1, %q, align 1\n",
+            "store f32 0x0, %p, align 4\n", "store i32 0, %p, align 4\nfill %q, i8 1, i64 4, align 1\n",
+            "store i32 0, %p, align 4\ncopy.overlap %q, %p, i64 4, align 1\n",
+            "store i32 0, %p, align 4\n%f = cmp.eq %n, i32 9\nif %f {\nstore i8 1, %q, align 1\nyield\n}\n"]
+        val text = counted(late(SUM), before = before)
+
+        assert_eq(count(text), 1)
+        assert(held(text).contains("i1 0"))
+
+// -- whether its bytes are there (D2448) -------------------------------------------------------------------------
+
+// A load that may not run is not put where it always does, unless the bytes are known to be there.
+@test
+carry_a_load_that_may_not_run_needs_the_bytes_known()
+    assert_eq(count(counted(late(SUM))), 0)
+    // A global is there, but another thread may be writing it while this one leaves it alone.
+    assert_eq(count(counted(late(sum_at("@in")))), 0)
+    assert_eq(count(counted(late(sum_at("@g")))), 0)
+    // A slot whose address stays in the function is there, and only the function's.
+    assert_eq(count(counted(S + late(sum_at("%t")))), 1)
+    assert_eq(count(counted(S + "%u = ptr.add %t, i64 12\n" + late(sum_at("%u")))), 1)
+    // Not past its end, before its start, or once its address is out.
+    assert_eq(count(counted(S + "%u = ptr.add %t, i64 13\n" + late(sum_at("%u")))), 0)
+    assert_eq(count(counted(S + "%u = ptr.add %t, i64 16\n" + late(sum_at("%u")))), 0)
+    assert_eq(count(counted(S + "%u = ptr.add %t, i64 -4\n" + late(sum_at("%u")))), 0)
+    assert_eq(count(counted(late(sum_at("%t")), before = S + "%z = call @ext(%t)\n")), 0)
+    // The null pointer such a loop never reads is not read.
+    assert_eq(ends(counted(late(SUM)), three(RaValue(ptr_val(64, 0, 0)), object(4), 3)), "ret i32 0")
+
+// An access before the loop shows them, with nothing after it that could free them or let another thread in.
+@test
+carry_an_access_before_the_loop_shows_the_bytes()
+    val seen = (before: string) -> count(counted(late(SUM), before = before))
+
+    assert_eq(seen("%w = load i32, %p, align 4\n"), 1)
+    assert_eq(seen("%w = load i64, %p, align 8\n"), 1)
+    assert_eq(seen("%o = ptr.add %p, i64 -4\n%w = load i64, %o, align 4\n"), 1)
+    assert_eq(seen("store i32 1, %p, align 4\n%w = add.trap.s %n, %n\n"), 1)
+    assert_eq(seen("%w = load i32, %p, align 4\n%z = load i32, %q, align 4\nstore i32 1, %q, align 4\n"), 1)
+    // Not of every byte, or of other bytes.
+    assert_eq(seen("%w = load i16, %p, align 2\n"), 0)
+    assert_eq(seen("%o = ptr.add %p, i64 4\n%w = load i32, %o, align 4\n"), 0)
+    assert_eq(seen("%o = ptr.add %p, i64 -1\n%w = load i32, %o, align 1\n"), 0)
+    assert_eq(seen("%w = load i32, %q, align 4\n"), 0)
+    // Not when something between may free them or order threads.
+    assert_eq(seen("%w = load i32, %p, align 4\n%z = call @ext(%q)\n"), 0)
+    assert_eq(seen("%w = load i32, %p, align 4\n%z = load.volatile i32, %q, align 4\n"), 0)
+    assert_eq(seen("%w = load i32, %p, align 4\nstore.volatile %w, %q, align 4\n"), 0)
+    assert_eq(seen("%w = load i32, %p, align 4\nfence seq_cst\n"), 0)
+    assert_eq(seen("%w = load.volatile i32, %p, align 4\n"), 0)
+
+// The same through what lies on every path between, and not on some path only.
+@test
+carry_an_access_on_every_path_to_the_loop()
+    val seen = (before: string) -> count(counted(late(SUM), before = "%f = cmp.eq %n, i32 9\n" + before))
+    val w = "%w = load i32, %p, align 4\n"
+
+    assert_eq(seen(w + "if %f {\nstore i32 1, %q, align 4\nyield\n}\n"), 1)
+    assert_eq(seen(w + "if %f {\n%z = call @ext(%q)\nyield\n}\n"), 0)
+    assert_eq(seen("if %f {\n" + w + "yield\n}\n"), 0)
+
+// Every path from the loop's top comes to an access before it may stop, leave or go round.
+@test
+carry_an_access_every_trip_makes()
+    val there = (body: string) -> count(counted(body))
+
+    // On both sides of a branch, or after it.
+    assert_eq(there("%d = cmp.eq %i, i32 3\nif %d {\n%v = load i32, %p, align 4\nyield\n} else {\nstore %i, %p, align 4\nyield\n}\n" + SUM), 1)
+    assert_eq(there("%d = cmp.eq %i, i32 3\nif %d {\nyield\n}\n" + SUM), 1)
+    // One side goes nowhere.
+    assert_eq(there("%d = cmp.eq %i, i32 3\nif %d {\nunreachable\n}\n" + SUM), 1)
+    // It may trap, leave, or never come out of a loop first.
+    assert_eq(there("%d = add.trap.s %i, %n\n" + SUM), 0)
+    assert_eq(there(SUM + "%d = add.trap.s %i, %n\n"), 1)
+    assert_eq(there("%d = cmp.eq %i, i32 3\nif %d {\ntrap\n}\n" + SUM), 0)
+    assert_eq(there("%d = cmp.eq %i, i32 3\nif %d {\nret i32 1\n}\n" + SUM), 0)
+    assert_eq(there("%d = cmp.eq %i, i32 3\nif %d {\nbreak 'l\n}\n" + SUM), 0)
+    assert_eq(there("loop 'm {\n%b = cmp.ne %i, i32 7\nif %b {\nbreak 'm\n}\ncontinue 'm\n}\n" + SUM), 0)
+
+// -- what in the loop may touch it (D2446) ------------------------------------------------------------------------
+
+@test
+carry_nothing_across_what_may_reach_memory()
+    // A call that writes nothing may still not come back, and what runs then may read memory.
+    for x in ["%z = call @ext(%q)\n", "%z = call @pure(%i)\n", "%z = load.volatile i32, %q, align 4\n", "store.volatile %i, %q, align 4\n", "fence seq_cst\n", "fence.signal seq_cst\n",
+            "%z = load.atomic relaxed i32, %q, align 4\n", "store.atomic relaxed %i, %q, align 4\n", "%z = rmw.add relaxed %q, %i, align 4\n",
+            "%z = ptr.expose %q\n", "%z = stack.save\nstack.restore %z\n"]
+        for at in ["%p", "@in", "@g"]
+            assert_eq(count(counted(sum_at(at) + x)), 0)
+
+        assert_eq(count(counted(SUM + x, "%p: ptr noalias, %q: ptr, %n: i32")), 0)
+        // None of them reaches a slot whose address stays in the function.
+        assert_eq(count(counted(S + sum_at("%t") + x)), 1)
+
+@test
+carry_no_volatile_or_atomic_access()
+    assert_eq(count(counted(replace_all(SUM, "load", "load.volatile"))), 0)
+    assert_eq(count(counted(replace_all(SUM, "store", "store.volatile"))), 0)
+    assert_eq(count(counted(S + replace_all(sum_at("%t"), "store", "store.volatile"))), 0)
+    assert_eq(count(counted(S + "%z = load.volatile i32, %t, align 4\n" + sum_at("%t"))), 0)
+    assert_eq(count(counted(S + "%z = load.atomic relaxed i32, %t, align 4\n" + sum_at("%t"))), 0)
+    assert_eq(count(counted(SUM + "%z = rmw.add relaxed %p, %i, align 4\n")), 0)
+
+// Two pointers that may meet keep each other in memory, unless both only read.
+@test
+carry_past_another_pointer_only_where_they_are_apart()
+    assert_eq(count(counted(SUM + "store %i, %q, align 4\n")), 0)
+    assert_eq(count(counted(SUM + "%z = load i32, %q, align 4\n")), 0)
+    assert_eq(count(counted("%x = load i32, %p, align 4\n%z = load i32, %q, align 4\n")), 2)
+    // A promise, an allocation the pointer cannot be in, two allocations.
+    assert_eq(count(counted(SUM + "store %i, %q, align 4\n", "%p: ptr noalias, %q: ptr, %n: i32")), 2)
+    assert_eq(count(counted(SUM + "store %i, %q, align 4\n", "%p: ptr, %q: ptr noalias, %n: i32")), 2)
+    assert_eq(count(counted(sum_at("@in") + "store %i, %q, align 4\n")), 2)
+    assert_eq(count(counted(sum_at("@g") + "store %i, %q, align 4\n")), 0)
+    assert_eq(count(counted(sum_at("@g") + "store %i, @in, align 4\n")), 2)
+    assert_eq(count(counted(S + sum_at("%t") + "store %i, %q, align 4\n")), 2)
+    assert_eq(count(counted(sum_at("%t") + "store %i, %q, align 4\n", before = S + "%z = call @ext(%t)\n")), 0)
+    // The other pointer's address changes, so it is no location, and it stays in memory.
+    assert_eq(count(counted(SUM + "%o = shl.mod %i, i32 2\n%a = ptr.add %q, %o\n%z = load i32, %a, align 4\n", "%p: ptr noalias, %q: ptr, %n: i32")), 1)
+    assert_eq(count(counted(SUM + "%o = shl.mod %i, i32 2\n%a = ptr.add %q, %o\n%z = load i32, %a, align 4\n")), 0)
+    assert_eq(count(counted(SUM + "%o = shl.mod %i, i32 2\n%a = ptr.add %p, %o\n%z = load i32, %a, align 4\n")), 0)
+
+// Given one object as both, a promise broken by a read alone leaves a defined program defined.
+@test
+carry_past_a_promise_that_is_broken()
+    val body = "%z = load i32, %q, align 4\n%x = load i32, %p, align 4\n%y = add.wrap %x, %i\nstore %y, %p, align 4\n"
+
+    assert_eq(ends(counted(body, "%p: ptr noalias, %q: ptr, %n: i32"), three(object(16), RaAlias(0, 0), 3)), "ret i32 0")
+    assert_eq(ends(counted(body, "%p: ptr noalias, %q: ptr, %n: i32"), three(object(16), RaAlias(0, 4), 3)), "ret i32 0")
+
+@test
+carry_offsets_from_one_address()
+    val beside = (k: i64, op: string) -> count(counted(SUM + s"%o = ptr.add %p, i64 ${k}\n" + op))
+
+    assert_eq(beside(4, "store %i, %o, align 4\n"), 2)
+    assert_eq(beside(-4, "store %i, %o, align 4\n"), 2)
+    assert_eq(beside(3, "store %i, %o, align 1\n"), 0)
+    assert_eq(beside(-3, "store %i, %o, align 1\n"), 0)
+    assert_eq(beside(2, "%z = load i8, %o, align 1\n"), 0)
+    assert_eq(beside(-1, "%z = load i8, %o, align 1\n"), 2)
+    // The same bytes at another size or type are another location that meets it.
+    assert_eq(beside(0, "%z = load i64, %o, align 8\n"), 0)
+    assert_eq(beside(0, "%z = load f32, %o, align 4\n"), 0)
+    // The same address reached another way is the same location.
+    assert_eq(count(counted("%o = ptr.add %p, i64 8\n%b = ptr.add.inbounds %o, i64 -8\n%x = load i32, %b, align 4\n%y = add.wrap %x, %i\nstore %y, %p, align 4\n")), 1)
+
+@test
+carry_past_copies_and_fills()
+    val both = (body: string) -> count(counted(SUM + "%o = ptr.add %p, i64 4\n%b = ptr.add %p, i64 12\n" + body))
+
+    assert_eq(both("copy %b, %o, i64 8, align 1\n"), 1)
+    assert_eq(both("copy %o, %p, i64 4, align 1\n"), 0)
+    assert_eq(both("copy %p, %o, i64 4, align 1\n"), 0)
+    assert_eq(both("copy %b, %o, i64 0, align 1\n"), 1)
+    assert_eq(both("%m = ext.u i64, %n\ncopy %b, %o, %m, align 1\n"), 0)
+    assert_eq(both("fill %o, i8 0, i64 8, align 1\n"), 1)
+    assert_eq(both("fill %p, i8 0, i64 1, align 1\n"), 0)
+    assert_eq(both("%m = ext.u i64, %n\nfill %o, i8 0, %m, align 1\n"), 0)
+    assert_eq(count(counted("%x = load i32, %p, align 4\n%o = ptr.add %q, i64 4\ncopy %o, %q, i64 4, align 1\n", "%p: ptr noalias, %q: ptr, %n: i32")), 1)
+
+// Two locations of which only one may be carried, and two that may both be.
+@test
+carry_several_locations()
+    assert_eq(count(counted(SUM + "%o = ptr.add %p, i64 4\n%v = load i32, %o, align 4\n%w = xor %v, %i\nstore %w, %o, align 4\n%a = ptr.add %p, i64 8\n%z = load.volatile i32, %q, align 4\n")), 0)
+    assert_eq(count(counted(SUM + "%o = ptr.add %p, i64 4\n%v = load i32, %o, align 4\n%w = xor %v, %i\nstore %w, %o, align 4\n")), 2)
+    assert_eq(count(counted(S + sum_at("%t") + "%v = load i32, %p, align 4\n%w = xor %v, %i\nstore %w, %q, align 4\n")), 1)
+
+// -- the address ----------------------------------------------------------------------------------------------------
+
+// An address computed in the loop from what the loop does not change is computed before it.
+@test
+carry_an_address_computed_in_the_loop()
+    val body = "%m = shl.mod %n, i32 2\n%t = ptr.add.inbounds %p, %m\n%a = ptr.add.inbounds %t, i64 4\n" + sum_at("%a")
+    val text = slotted(counted(body))
+
+    assert(text.contains("        %1 = shl.mod %n, i32 2\n        %2 = ptr.add.inbounds %p, %1\n        %3 = ptr.add %2, i64 4\n        %4 = load i32, %3, align 4\n"))
+    assert(text.contains("                store %5, %3, align 4\n                break 'l\n"))
+    assert_eq(count(counted(body)), 1)
+    // Computed twice, it is one address still; from something the loop changes, it is none.
+    assert_eq(count(counted("%m = shl.mod %n, i32 2\n%t = ptr.add %p, %m\n%x = load i32, %t, align 4\n%m2 = shl.mod %n, i32 2\n%u = ptr.add %p, %m2\nstore %i, %u, align 4\n")), 1)
+    assert_eq(count(counted("%m = shl.mod %n, i32 2\n%t = ptr.add %p, %m\n%x = load i32, %t, align 4\n%m2 = shl.mod %n, i32 3\n%u = ptr.add %p, %m2\nstore %i, %u, align 4\n")), 0)
+    assert_eq(count(counted("%m = shl.mod %i, i32 2\n%t = ptr.add %p, %m\n" + sum_at("%t"))), 0)
+    // Two freezes of one value may choose two; one is written where it stood.
+    assert_eq(count(counted("%m = freeze %n\n%t = ptr.add %p, %m\n" + sum_at("%t"))), 0)
+
+// The most operations deep an address is followed, and one more.
+@test
+carry_an_address_as_deep_as_it_is_followed()
+    val deep = (n: u32) ->
+        var body = ""
+        var last = "%n"
+
+        for k in 0..<n
+            body = body + s"%m${k} = not ${last}\n"
+            last = s"%m${k}"
+
+        count(counted(body + s"%t = ptr.add %p, ${last}\n" + sum_at("%t")))
+
+    assert_eq(deep(CARRY_DEPTH - 1), 1)
+    assert_eq(deep(CARRY_DEPTH), 0)
+
+@test
+carry_a_global_at_an_offset()
+    val text = replace_all(counted("%a = ptr.add @g, i64 0\n" + sum_at("%a")), "global @g : i32 = i32 5", "global @g : i64 = i64 5")
+
+    assert_eq(count(text), 1)
+    assert(held(text).contains("load i32, @g, align 4\n"))
+
+    val at4 = replace_all(text, "@g, i64 0", "@g, i64 4")
+
+    assert_eq(count(at4), 1)
+    assert(held(at4).contains("load i32, ptr.add(@g, i64 4), align 4\n"))
+    assert(held(at4).contains("store %y, ptr.add(@g, i64 4), align 4\n"))
+
+// The load and the store state the least alignment the accesses do, or what is known where one was found.
+@test
+carry_the_alignment_that_is_known()
+    val body = replace_all(SUM, "store %y, %p, align 4", "store %y, %p, align 2")
+
+    assert(held(counted(body)).contains("%0 = load i32, %p, align 2\n"))
+    assert(held(counted(body)).contains("store %y, %p, align 2\n"))
+
+    val wide = held(counted(late(SUM), before = "%o = ptr.add %p, i64 -2\n%w = load i64, %o, align 8\n"))
+
+    assert(wide.contains("load i32, %p, align 2\n"))
+
+    val slot = held(counted(S + "%u = ptr.add %t, i64 10\n" + late(sum_at("%u")), before = ZEROED))
+
+    assert(slot.contains(", align 2\n"))
+    assert(!slot.contains(", align 4\n"))
+    // The accesses that may not run say no more than the one that did.
+    assert(held(counted(late(SUM), before = "%w = load i32, %p, align 1\n")).contains("%0 = load i32, %p, align 1\n"))
+    assert(held(counted(late(replace_all(SUM, "align 4", "align 1")), before = "%w = load i32, %p, align 4\n")).contains("%0 = load i32, %p, align 1\n"))
+
+// Every kind of value memory holds.
+@test
+carry_a_location_of_each_type()
+    for t in ["i1", "i8", "i13", "i64", "i100", "f32", "f64", "ptr", "<4 x i32>"]
+        val body = s"%x = load ${t}, %p, align 1\nstore %x, %p, align 1\n"
+
+        assert_eq(count(counted(body)), 1)
+
+// -- ways out ---------------------------------------------------------------------------------------------------------
+
+@test
+carry_the_store_is_made_on_every_way_out()
+    val ret = SUM + "%d = cmp.eq %y, i32 6\nif %d {\nret i32 1\n}\n"
+    val text = held(counted(ret))
+
+    assert_eq(count(counted(ret)), 1)
+    assert(text.contains("            if %d {\n                store %y, %p, align 4\n                ret i32 1\n"))
+    assert(text.contains("            if %c {\n                store %y, %p, align 4\n                break 'l\n"))
+    assert_eq(ends(counted(ret, after = "%z = load i32, %p, align 4\nret %z\n"), three(RaObject(zeros(4), 4), object(4), 5)), "ret i32 1")
+    assert_eq(ends(counted(ret, after = "%z = load i32, %p, align 4\nret %z\n"), three(RaObject(zeros(4), 4), object(4), 3)), "ret i32 3")
+
+    // The callee of a tail call reads what was stored.
+    val tail = "func @look(%p: ptr, %q: ptr, %n: i32) -> i32 {\n%z = load i32, %p, align 4\nret %z\n}\n\n"
+    val call = replace_all(counted(SUM + "%d = cmp.eq %i, i32 2\nif %d {\ntail call @look(%p, %q, %n)\n}\n"), "func @main", tail + "func @main")
+
+    assert_eq(count(call), 1)
+    assert(held(call).contains("                store %y, %p, align 4\n                tail call @look(%p, %q, %n)\n"))
+    assert_eq(ends(call, three(RaObject(zeros(4), 4), object(4), 5)), "ret i32 3")
+
+// Out of a loop round this one, and on with it.
+@test
+carry_the_store_is_made_on_the_way_to_an_outer_loop()
+    val nest = (out: string) -> HEAD + "func @main(%p: ptr, %q: ptr, %n: i32) -> i32 {\nloop 'o (%a = i32 0) {\n%z = call @ext(%q)\n%b = add.wrap %a, i32 1\nloop 'l (%i = i32 0) {\n" + SUM +
+        s"%d = cmp.eq %i, %n\nif %d {\n${out}\n}\n%j = add.wrap %i, i32 1\n%c = cmp.eq %j, i32 5\nif %c {\nbreak 'l\n}\ncontinue 'l %j\n}\n%f = cmp.eq %b, i32 3\nif %f {\nbreak 'o\n}\ncontinue 'o %b\n}\nret i32 0\n}\n"
+
+    for out in ["break 'o", "continue 'o %b"]
+        assert_eq(count(nest(out)), 1)
+        assert(held(nest(out)).contains(s"store %y, %p, align 4\n                ${out}\n"))
+
+// A trap ends the run and `unreachable` is never reached, so neither is stored before; and a loop that never
+// ends stores nothing anyone may look at.
+@test
+carry_nothing_is_stored_where_the_run_ends()
+    val stop = held(counted(SUM + "%d = cmp.eq %y, i32 9\nif %d {\ntrap\n}\n%f = cmp.eq %y, i32 8\nif %f {\nunreachable\n}\n"))
+
+    assert(stop.contains("if %d {\n                trap\n"))
+    assert(stop.contains("if %f {\n                unreachable\n"))
+
+    val ever = HEAD + "func @main(%p: ptr) -> i32 {\nloop 'l (%i = i32 0) {\n" + SUM + "%j = add.wrap %i, i32 1\ncontinue 'l %j\n}\nunreachable\n}\n"
+
+    assert_eq(count(ever), 1)
+    assert(!held(ever).contains("store"))
+    // The trap is the one the program made, as often.
+    assert_eq(ends(counted(SUM + "%d = add.trap.s %i, i32 2147483645\n"), three(object(4), object(4), 9)),
+        ends(counted("%d = add.trap.s %i, i32 2147483645\n"), three(object(4), object(4), 9)))
+
+// A slot of the function's own dies with it, so it is not stored where the function ends.
+@test
+carry_an_own_slot_is_not_stored_at_the_functions_end()
+    val body = S + sum_at("%t") + "%d = cmp.eq %y, i32 9\nif %d {\nret i32 1\n}\n"
+    val text = held(counted(body, before = ZEROED, after = "%z = load i32, %b, align 4\nret %z\n"))
+
+    assert(text.contains("            if %d {\n                ret i32 1\n"))
+    assert(text.contains("            if %c {\n                store %y, %"))
+
+// The most ways out a location is stored on, and one more.
+@test
+carry_as_many_ways_out_as_are_stored_on()
+    val out = (n: u32) ->
+        var body = SUM
+
+        // The last way out is the test at the bottom.
+        for k in 1..<n
+            body = body + s"%d${k} = cmp.eq %y, i32 ${k + 100}\nif %d${k} {\nret i32 ${k}\n}\n"
+
+        count(counted(body))
+
+    assert_eq(out(CARRY_EXITS), 1)
+    assert_eq(out(CARRY_EXITS + 1), 0)
+
+// -- which loop --------------------------------------------------------------------------------------------------------
+
+// Round the outermost loop that may hold it: here both, and with a call in the outer one the inner alone.
+@test
+carry_round_the_outermost_loop_that_may()
+    val nest = (extra: string) -> HEAD + "func @main(%p: ptr, %q: ptr, %n: i32) -> i32 {\nloop 'o (%a = i32 0) {\n" + extra + "%b = add.wrap %a, i32 1\nloop 'l (%i = i32 0) {\n" + SUM +
+        "%j = add.wrap %i, i32 1\n%c = cmp.eq %j, i32 5\nif %c {\nbreak 'l\n}\ncontinue 'l %j\n}\n%f = cmp.sge %b, %n\nif %f {\nbreak 'o\n}\ncontinue 'o %b\n}\nret i32 0\n}\n"
+    val both = held(nest(""))
+
+    assert_eq(count(nest("")), 1)
+    assert(both.contains("    %0 = load i32, %p, align 4\n    loop 'o (%a = i32 0, %1 = %0) {\n"))
+    assert(both.contains("        if %f {\n            store %2, %p, align 4\n            break 'o\n"))
+
+    val inner = held(nest("%z = call @ext(%q)\n"))
+
+    assert_eq(count(nest("%z = call @ext(%q)\n")), 1)
+    assert(inner.contains("        %0 = load i32, %p, align 4\n        loop 'l (%i = i32 0, %1 = %0) {\n"))
+    assert(inner.contains("                store %y, %p, align 4\n                break 'l\n"))
+
+// One location goes round the outer loop and another, whose address the outer one changes, round the inner.
+@test
+carry_a_location_each_round_its_own_loop()
+    val text = HEAD + "func @main(%p: ptr noalias, %q: ptr noalias, %n: i32) -> i32 {\nloop 'o (%a = i32 0) {\n%b = add.wrap %a, i32 1\n%m = shl.mod %a, i32 2\n%r = ptr.add %q, %m\nloop 'l (%i = i32 0) {\n" + SUM +
+        "%v = load i32, %r, align 4\n%w = add.wrap %v, %y\nstore %w, %r, align 4\n%j = add.wrap %i, i32 1\n%c = cmp.eq %j, i32 5\nif %c {\nbreak 'l\n}\ncontinue 'l %j\n}\n%f = cmp.eq %b, i32 4\nif %f {\nbreak 'o\n}\ncontinue 'o %b\n}\nret i32 0\n}\n"
+
+    assert_eq(count(text), 2)
+    assert_eq(ends(text, three(object(16), object(16), 0)), "ret i32 0")
+
+// A cycle of plain blocks is left as it is, and so is a `loop` nothing goes round.
+@test
+carry_only_round_a_loop_region()
+    val plain = HEAD + "func @main(%p: ptr, %q: ptr, %n: i32) -> i32 {\nbr ^h(i32 0)\n^h(%i: i32):\n" + SUM + "%j = add.wrap %i, i32 1\n%c = cmp.sge %j, %n\nbr.if %c, ^x, ^h(%j)\n^x:\nret i32 0\n}\n"
+    val once = HEAD + "func @main(%p: ptr, %q: ptr, %i: i32) -> i32 {\nloop 'l {\n" + SUM + "%v = load i32, %p, align 4\nstore %v, %p, align 4\nbreak 'l\n}\nret i32 0\n}\n"
+
+    assert_eq(count(plain), 0)
+    assert_eq(count(once), 0)
+    assert_eq(count(HEAD + "func @main(%p: ptr, %q: ptr, %i: i32) -> i32 {\n" + SUM + "ret %y\n}\n"), 0)
+
+// A `switch`'s plain blocks in the loop: a store some of them make is under a flag.
+@test
+carry_through_plain_blocks_in_the_loop()
+    val body = "%w = load i32, %p, align 4\nblock 'b {\nswitch %i, ^d [0: ^a, 1: ^b]\n^a:\nstore i32 7, %p, align 4\nbreak 'b\n^b:\nstore i32 8, %p, align 4\nbr ^d\n^d:\nbreak 'b\n}\n"
+
+    assert_eq(count(counted(body)), 1)
+    assert(held(counted(body)).contains("i1 0"))
+    assert_eq(ends(counted(body, after = "%z = load i32, %p, align 4\nret %z\n"), three(RaObject(zeros(4), 4), object(4), 5)), "ret i32 8")
+
+// -- what is worth it (D2450) ----------------------------------------------------------------------------------------------
+
+// Under two conditions the flag costs more than the accesses it saves; with none to keep, it is worth it.
+@test
+carry_weighs_what_it_saves()
+    val twice = "%d = cmp.sgt %i, i32 3\nif %d {\n%f = cmp.slt %i, i32 7\nif %f {\n" + SUM + "yield\n}\nyield\n}\n"
+
+    assert_eq(count(counted(twice, before = "%w = load i32, %p, align 4\n")), 0)
+    assert_eq(count(counted(twice, before = "store i32 0, %p, align 4\n")), 1)
+    // Accesses only on a way out run once whatever the loop does.
+    assert_eq(count(counted("%d = cmp.eq %i, i32 3\nif %d {\n%x = load i32, %p, align 4\nstore %i, %p, align 4\nbreak 'l\n}\n", before = "%w = load i32, %p, align 4\n")), 0)
+
+private costs_with(regs: u64, kept: u64, floats: u64, kept_floats: u64) -> Costs
+    var c = unit_costs()
+
+    c.regs = regs
+    c.kept_regs = kept
+    c.floats = floats
+    c.kept_floats = kept_floats
+    c
+
+// The loop holds its counter and reads `%n` and `%p` from outside: with the spare registers, one more is needed.
+@test
+carry_while_there_are_registers()
+    assert_eq(count(counted(SUM), costs_with(CARRY_SPARE + 4, 0, 16, 0)), 1)
+    assert_eq(count(counted(SUM), costs_with(CARRY_SPARE + 3, 9, 16, 9)), 0)
+    // The one worth more goes first: `%p`'s is loaded and stored, the other only stored.
+    val two = SUM + "%o = ptr.add %p, i64 4\nstore %i, %o, align 4\n"
+
+    assert_eq(count(counted(two), costs_with(CARRY_SPARE + 5, 0, 16, 0)), 2)
+    assert_eq(count(counted(two), costs_with(CARRY_SPARE + 4, 0, 16, 0)), 1)
+    assert(held_for(counted("%o = ptr.add %p, i64 4\nstore %i, %o, align 4\n" + SUM), costs_with(CARRY_SPARE + 4, 0, 16, 0)).contains("store %i, %o, align 4\n"))
+
+    // A flag takes one too.
+    val flagged = counted("%w = load i32, %p, align 4\n" + late(SUM))
+
+    assert_eq(count(flagged, costs_with(CARRY_SPARE + 5, 0, 16, 0)), 1)
+    assert_eq(count(flagged, costs_with(CARRY_SPARE + 4, 0, 16, 0)), 0)
+
+    // A value wider than a register takes several.
+    val wide = counted("%x = load i128, %p, align 8\nstore %x, %p, align 8\n")
+
+    assert_eq(count(wide, costs_with(CARRY_SPARE + 5, 0, 16, 0)), 1)
+    assert_eq(count(wide, costs_with(CARRY_SPARE + 4, 0, 16, 0)), 0)
+
+// A loop that calls has only the registers a call keeps.
+@test
+carry_across_a_call_only_in_registers_it_keeps()
+    val body = S + sum_at("%t") + "%z = call @ext(%q)\n"
+
+    assert_eq(count(counted(body), costs_with(99, CARRY_SPARE + 4, 99, 0)), 1)
+    assert_eq(count(counted(body), costs_with(99, CARRY_SPARE + 3, 99, 99)), 0)
+
+// Floats have registers of their own, or share the integers' where the target has one bank.
+@test
+carry_a_float_in_a_float_register()
+    val body = counted("%x = load f64, %p, align 8\nstore %x, %p, align 8\n")
+
+    assert_eq(count(body, costs_with(0, 0, CARRY_SPARE + 1, 0)), 1)
+    assert_eq(count(body, costs_with(99, 0, CARRY_SPARE, 0)), 0)
+    // One bank: the spare registers of both are kept from it.
+    assert_eq(count(body, costs_with(2 * CARRY_SPARE + 4, 0, 0, 0)), 1)
+    assert_eq(count(body, costs_with(2 * CARRY_SPARE + 3, 0, 0, 0)), 0)
+
+    // What the loop reads from outside and carries itself counts against each bank.
+    val reads = counted("%x = load f64, %p, align 8\n%v = fadd %x, %f\nstore %v, %p, align 8\n", "%p: ptr, %q: ptr, %n: i32, %f: f64")
+
+    assert_eq(count(reads, costs_with(99, 0, CARRY_SPARE + 2, 0)), 1)
+    assert_eq(count(reads, costs_with(99, 0, CARRY_SPARE + 1, 0)), 0)
+
+@test
+carry_a_loop_of_too_many_accesses_is_left()
+    val many = (n: usize) ->
+        var body = SUM
+
+        for k in 2..<n
+            body = body + s"%o${k} = ptr.add %p, i64 ${k * 4}\n%v${k} = load.volatile i32, %q, align 4\n"
+
+        count(counted(S + replace_all(body, "%p, align", "%t, align")))
+
+    assert_eq(many(CARRY_ACCESSES), 1)
+    assert_eq(many(CARRY_ACCESSES + 1), 0)
+
+// -- through the pass manager and the checks -----------------------------------------------------------------------------------
+
+// At `-O1` the loop holds the sum, and no access of memory is left in it.
+@test
+carry_the_sum_at_o1()
+    val m = parsed(counted("%o = shl.mod %i, i32 2\n%a = ptr.add %q, %o\n%v = load i32, %a, align 4\n%x = load i32, %p, align 4\n%y = add.wrap %x, %v\nstore %y, %p, align 4\n", "%p: ptr noalias, %q: ptr, %n: i32"))
+
+    assert_eq(optimise(m, O1, (name: string) -> verify_text(m)), "")
+
+    val parts = split(print_function(m, FuncId(u32(m.funcs.len() - 1))), "loop '")
+
+    // One load of the sum before the loop; in it, the array's load alone; one store of the sum after.
+    assert_eq(parts.len, 2)
+    assert(parts[0].contains("load i32, %p, align 4\n"))
+    assert(!parts[1].contains("load i32, %p,"))
+    assert_eq(split(parts[1], "load i32").len, 2)
+    assert_eq(split(parts[1], "store ").len, 2)
+
+// The function written again is the one it was in all but its loops: its promise, its attributes, its slots.
+@test
+carry_keeps_what_the_function_says_of_itself()
+    val text = replace_all(counted(SUM, "%p: ptr noalias, %q: ptr, %n: i32", ZEROED), ") -> i32 {", ") -> i32 export used {")
+    val out = held(text)
+
+    assert(out.starts_with("func @main(%p: ptr noalias, %q: ptr, %n: i32) -> i32 export used {\n    slot $s : 16 align 8\n\n"))
+    assert_eq(count(text), 1)
+
+// A region no one goes into twice, and a `loop` in a function that is not reached, are walked as any other.
+@test
+carry_in_code_nothing_reaches()
+    val text = HEAD + "func @main(%p: ptr, %q: ptr, %n: i32) -> i32 {\nret i32 0\n^dead:\nloop 'l (%i = i32 0) {\n" + SUM + "%j = add.wrap %i, i32 1\n%c = cmp.sge %j, %n\nif %c {\nbreak 'l\n}\ncontinue 'l %j\n}\nret i32 1\n}\n"
+
+    assert_eq(count(text), 0)
+
+// A function with nothing to carry is not written again.
+@test
+carry_leaves_a_function_with_nothing_to_carry()
+    val m = parsed(counted("store %i, %q, align 4\n%z = call @ext(%q)\n"))
+    val pm = manager(m)
+
+    assert_eq(run_pass(pm, "carry"), "")
+    assert_eq(pm.counts[m.funcs.len() - 1], 0)
+    assert_eq(pm.carried, 0)
+
+// A wrong rewrite is refused by the check that runs the function before and after it.
+@test
+carry_a_store_left_out_is_refused()
+    val m = parsed(counted(replace_all(SUM, "%x, %i", "%x, i32 3")))
+    val pm = manager(m)
+
+    pm.validation = validation_on()
+    pm.validation.tamper = Some((pass: string, g: &Function) ->
+        for k in 0..<g.insts.len()
+            if pass == "carry" && g.insts[k].op is OpStore(_, _) && g.type_of(g.arg(InstId(u32(k)), 1)) == g.type_of(g.param(0)) && g.arg(InstId(u32(k)), 1) == g.param(0)
+                val is = g.blocks[g.insts[k].block.ix()].insts
+
+                for j in 0..<is.len()
+                    if j < is.len() && is[j] == InstId(u32(k)) then is.remove(j)
+        g)
+    assert_eq(run_pass(pm, "carry"), "internal error (a bug in EMIT, not in the program): the pass 'carry' changed what @main does: on sample 7, (ptr to a fresh object of 64 bytes, ptr to a fresh object of 64 bytes, i32 1), it gave ret i32 0 before and ret i32 0 after; the object of argument 0 + 0 holds 0x37 after and 0x3a before")
+
+// The place of each access is held by what stands in for it.
+@test
+carry_keeps_the_places_of_its_accesses()
+    val body = "%x = load i32, %p, align 4  #1:1\n%y = add.wrap %x, %i  #2:2\nstore %y, %p, align 4  #3:3\nstore %i, %p, align 4  #4:4\n"
+    val text = held(counted(body))
+
+    assert(text.contains("load i32, %p, align 4  #1:1\n"))
+    assert(text.contains("store %i, %p, align 4  #{3:3, 4:4}\n"))
