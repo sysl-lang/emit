@@ -15117,3 +15117,85 @@ surrogate or a value past U+10FFFF with `EILSEQ` at the unit that cannot follow,
 `<stdatomic.h>`, `<stdint.h>`, `<float.h>` and `<uchar.h>` state `__STDC_VERSION_*_H__` as 202311L under C23
 only. `<stdint.h>`'s width macros are C23's alone, as `<limits.h>`'s are (D1705). Under C17 clang marks
 `ATOMIC_VAR_INIT` deprecated and warns at each use; cmit does not.
+
+## D2220. A store through a union's member settles every union on the path, and the padding
+*2026-12-23 · `cmit/lower_expr.sysl` `settle`, `member`, `element_lv`, `pointer_lv` · `types.sysl`
+`member_gaps`, `value_holes` · extends D2102 and closes its known limit*
+
+**Question:** D2102 froze the bytes past the stored member up to the end of the innermost union along
+anonymous members. After `o.in.c = 9`, with `in` a union inside the union `o`, `o.l` was still poison;
+so it was after `u.a[0] = 1`, after a store into a structure with padding, and after a store to an
+inner anonymous union.
+**Decision:** the lvalue carries, from the root of the path that names it, the bytes a store to it
+leaves holding unspecified values, each range relative to an address on the path, and every store
+through it freezes them (simple and compound assignment, `++`, whole structures and complex numbers,
+bit-fields, atomic assignment and atomic `op=`, an initializer's copied values):
+- in **every** union on the path, the bytes past the union's member the path takes, whether the
+  members are named or anonymous and the structures between them named or not;
+- in every structure on the path inside a union, its padding (§6.2.6.1p6), an unnamed bit-field's
+  bytes among it;
+- in the value stored, its padding at any depth, a union value's being what lies past its longest
+  member.
+An array element keeps the ranges of its array, which are relative to the union's own address, so a
+variable index costs nothing more. The path goes through `.`, `[]`, `*`, `->`, a decayed array, `&`
+of a member or element used at once, and `_Generic`. A volatile lvalue is left alone (D2102).
+**Alternatives:** *Everything from the stored member to the outermost union's end* — one range, but
+it loads and stores back the structure's later members, see D2223. *Freeze the whole outermost union
+on each store* — no ranges to track, the same fault and a cost that grows with the union.
+**Why:** it is exactly the set of bytes §6.2.6.1p6 and p7 call unspecified, along the path the
+program wrote.
+
+## D2221. An automatic union starts with its bytes zero
+*2026-12-23 · `cmit/lower_stmt.sysl` `zero_unions` · `types.sysl` `union_spans`*
+
+**Question:** `p = &o.in; p->c = 9; o.l` is as defined as `o.in.c = 9; o.l`, but the store through `p`
+names no path to `o`, so D2220 cannot see it, and the same holds of `set(&o.in)` in another function
+and of `memcpy(o.buf, …)`.
+**Decision:** an automatic object declared with no initializer has the bytes of each union in it (the
+whole of an array holding one, a variable length array too) filled with zero where the declaration is
+reached. Its value there is indeterminate (§6.2.4p6), so zero is one of the values it may have, and no
+byte of it is poison afterwards. A volatile union is not touched. Where the object stays in registers
+the zeros are dead and SROA drops them.
+**Alternatives:** *Freeze the union when a member's address is taken* — it is a store the program did
+not make, at a point where another thread may already be storing into the union (`&u.slot[i]` in a
+loop that starts threads) or where the union is in read-only memory. *Zero only where a member's
+address is taken in the function* — it needs a pass over the body to find what SROA finds anyway: an
+object whose address does not escape is promoted and the fill disappears. *Change the IR* (D2222).
+**Why:** one operation at a point where the object is nobody else's, for every path a pointer can take.
+**Limits:** a declaration that control jumps past (a `goto` or `case` label after it) is not zeroed;
+an ignored test records it. A union that stays in memory costs a `memset` of its size at each entry,
+which clang does not do; a large scratch union in a hot function pays it.
+
+## D2222. Open: a union member stored through a pointer into allocated memory
+*2026-12-23 · `ir.md` § Poison*
+
+**Open:** `union O *o = malloc(sizeof *o); set(&o->in); o->l` still reads poison in the interpreter,
+and may once `set` is inlined: `set`'s store settles only what `set` can see, and allocated memory is
+not zeroed (D2221 is for automatic objects).
+**The design that closes it:** a load flag (`load.indet`) under which each poison byte reads as some
+fixed value and each written byte as itself, used by cmit for every load through a union member. It
+also covers the automatic objects of D2221 and lets D2220's stores go: nothing is settled at a store.
+**Cost:** the flag in the IR, its text form, parser, printer and verifier; the interpreter's load;
+SROA and load forwarding, which must freeze a forwarded value byte by byte where only part of it was
+stored (`ir.md` § Poison has no per-byte freeze, so this needs one, or a rule that the pass leaves
+such a load alone); GVN, which may not merge a flagged load with a plain one. No back end changes: it
+is an ordinary load. About the size of one IR feature with its optimiser rules.
+**Alternatives:** *Make every load of a partly poison integer poison bitwise* — D2102's IR question,
+a change to what every pass may assume. *Treat `malloc`'s memory as zero* — wrong for any other
+allocator, and it says nothing about memory from elsewhere.
+**Why open:** the case needs allocated memory and a pointer to a member together, the native code
+reads some value where no pass can see the allocation, and the change is to the IR.
+
+## D2223. A structure's other members are not settled
+*2026-12-23 · `types.sysl` `member_gaps`*
+
+**Question:** after `u.s.a = 1`, with `s` a structure inside a union, should the bytes of `s.b` be
+frozen too? D2102 did so for an anonymous `s`.
+**Decision:** no. Only padding and the bytes past a union's member are settled. `s.a` and `s.b` are
+separate memory locations (§3.14) that two threads may store to at once; loading `b` and storing it
+back after a store to `a` can lose the other thread's store, the head-and-tail union being the usual
+shape. A sibling nobody wrote is indeterminate, as in any structure; in an automatic object D2221
+has already given it a value.
+**Alternatives:** *Settle them, as before* — a wider read of allocated memory with `b` unwritten is
+then defined in cmit, at the price of a miscompile of a correct threaded program.
+**Why:** C makes `b`'s bytes no part of the store to `a`.
