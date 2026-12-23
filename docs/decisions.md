@@ -16277,10 +16277,11 @@ type." C17's §6.6p4 has the same words. Where does cmit check it?
 reason, through every operator. It is read only where the grammar or a constraint requires a constant: a
 `constexpr` object refuses it; an enumerator, `static_assert`, a bit-field's width, `_Alignas`, an array's
 size, a designator, a `case` label and a static initializer keep the wrapped value and draw a pedantic warning,
-"constant expression is undefined: <reason>", an error under `-pedantic-errors` and silent in a system
-header. C17 does the same, without `constexpr`. `INT_MIN / -1` stays no constant at all, like a division by
-zero. The marked computations are signed `+ - *`, unary `-`, a left shift of a negative value or one that loses bits, and a floating value converted to an
-integer type that does not hold its whole part. An operand §6.6p3 leaves unevaluated marks nothing.
+"constant expression is undefined: <reason>", an error under `-pedantic-errors` and silent in any
+header, whose text the program does not own. C17 does the same, without `constexpr`. `INT_MIN / -1` stays
+no constant at all, like a division by zero. The marked computations are signed `+ - *`, unary `-`, a left
+shift of a negative value or one that loses bits, and a floating value converted to an integer type that
+does not hold its whole part. An operand §6.6p3 leaves unevaluated marks nothing.
 **Alternatives:** *Every expression that folds* — wrong: `c ? INT_MAX + 1 : 0` need never be reached, so
 nothing is owed there. *An error everywhere* — clang only warns by default, and real headers hold `~0 << 4`.
 *`constexpr` alone* — leaves the constraint unchecked in the places C17 has it too.
