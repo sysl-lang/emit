@@ -105,7 +105,8 @@ with what cmit does, not what clang does (D760):
 | `__asm("_name")` after a declarator | the symbol's name (D770); other assembly refused except the compiler barrier, a signal fence |
 | `_Nonnull` and the other nullability qualifiers, `__nullable` | change nothing (D771) |
 | `__inline`, `__restrict`, `__signed`, `__const`, `__volatile`, `__alignof`, `__thread`, `__typeof__`, `__extension__` | the keywords they spell (D769) |
-| `__builtin_va_list`, `__int128_t`, `__uint128_t`, `_Float16` | `char *`; 16-byte storage with no arithmetic; an incomplete type (D772, D774, D775) |
+| `__int128`, `signed` and `unsigned __int128`, `__int128_t`, `__uint128_t` | an integer type in every edition, 16 bytes aligned to 16, ranked above `long long`, with every operation an integer has; `__SIZEOF_INT128__` is 16 and `intmax_t` stays `long` (D2200–D2207). A target without it (Bitty8) refuses the keyword and has neither the typedefs nor the macro |
+| `__builtin_va_list`, `_Float16` | `char *`; an incomplete type (D772, D775) |
 | `__builtin_expect`, `__builtin_constant_p`, `__builtin_bswap*`, `__builtin_fabs*`, `__builtin_trap`, `__builtin_unreachable` | the IR's operations (D765) |
 | `__builtin_os_log_format`, `__builtin_os_log_format_buffer_size` | clang's buffer, byte for byte; the size an integer constant expression; a format clang would warn of refused (D816) |
 | `transparent_union` | a parameter takes any member's type and every argument is passed as the first member, as clang passes it; the members checked as GCC checks them (D814, D815) |

@@ -15117,3 +15117,75 @@ surrogate or a value past U+10FFFF with `EILSEQ` at the unit that cannot follow,
 `<stdatomic.h>`, `<stdint.h>`, `<float.h>` and `<uchar.h>` state `__STDC_VERSION_*_H__` as 202311L under C23
 only. `<stdint.h>`'s width macros are C23's alone, as `<limits.h>`'s are (D1705). Under C17 clang marks
 `ATOMIC_VAR_INIT` deprecated and warns at each use; cmit does not.
+
+## D2200. `__int128` is an integer type (supersedes D774)
+*2026-12-22 · `cmit.md` § Headers · Decided (Claude, 2026-12-22, D2200)*
+
+**Question:** D774 made `__int128_t` and `__uint128_t` 16-byte records with no arithmetic, to be revisited
+when the C side has 128-bit integers. What is `__int128` now?
+**Decision:** two more of the checker's integer kinds, `__int128` and `unsigned __int128`, 16 bytes aligned
+to 16, ranked above `long long`. `__int128` is a keyword in every edition, written alone or with one
+`signed` or `unsigned` in any order; `__int128_t` and `__uint128_t` are typedefs of the two types.
+Everything below the checker goes by width, so they run on what `_BitInt(128)` runs on. Whether a target has
+the type is a fact of its ABI: Darwin arm64 does, and Bitty8, whose widest routines are 64 bits, refuses the
+keyword by name and declares neither typedef.
+**Alternatives:** *a spelling of `_BitInt(128)`* — another type to `_Generic`, with no promotion of what is
+narrower and another rank, so a program would not mean what it means to clang. *Emulate it on Bitty8* —
+clang refuses it on every 16- and 32-bit target, and a program tests `__SIZEOF_INT128__` for that.
+
+## D2201. `__int128` outranks a `_BitInt` of up to 128 bits
+*2026-12-22 · `c23.md` § 3.2*
+
+**Decision:** as clang has it: `__int128` with a `_BitInt(N)` of N ≤ 128 is an `__int128`, unsigned where
+the `__int128` is or where the `_BitInt` is an unsigned one of 128 bits. A bit-field of `__int128` promotes
+by its width: to `int` or `unsigned int` where one holds every value, else to its declared type.
+**Alternatives:** *Rank by width alone* — two types of 128 bits would tie, and C23 §6.3.1.1p1 already puts a
+standard type above a bit-precise one of its width.
+
+## D2202. A diagnostic names `__int128` by its type, not by the typedef
+*2026-12-22 · `cmit.md` § Headers*
+
+**Decision:** a message says `__int128` or `unsigned __int128`, clang's canonical spelling, whichever name
+the program wrote, as cmit's messages do for every typedef; clang adds the typedef and "aka".
+
+## D2203. `__SIZEOF_INT128__` is defined, and `intmax_t` stays `long`
+*2026-12-22 · `cmit.md` § Headers*
+
+**Decision:** `__SIZEOF_INT128__` is 16 wherever the target has the type, in every edition, as clang's.
+D774 withheld it as arithmetic was refused; it is now true. `intmax_t` does not widen: it is part of the
+platform's ABI (`imaxabs`, `%jd`), and C23 §7.22.1.5 lets a type exceed it.
+
+## D2204. An enum without a fixed type never takes `__int128`
+*2026-12-22 · `c23.md` § 3.7*
+
+**Question:** `enum { A = (__int128)1 << 64 }` has a value no standard type holds. Clang warns that the
+"enumeration values exceed range of largest integer", makes the enum 8 bytes and drops the high bits.
+**Decision:** refuse the enumerator, saying the value does not fit in 64 bits. C23 §6.7.3.3 asks for a type
+that holds every value, and a constant that silently is not what the program wrote is a wrong program.
+`enum e : __int128` is accepted, with values of the full width, as clang accepts it.
+**Alternatives:** *Clang's truncation* — a miscompile with a warning. *Take `__int128` by itself* — an ABI
+clang's side of a call would not share.
+
+## D2205. The generic builtins take `__int128` where a program could want it
+*2026-12-22 · `c23.md` §§ 3.13, 3.14*
+
+**Decision:** `ckd_add`, `ckd_sub`, `ckd_mul` and `__builtin_*_overflow` take both types as operands and
+result, as clang's do. `<stdbit.h>`, which clang lacks, takes `unsigned __int128`, as an extended unsigned
+type (§7.18.3p2), and as clang's `__builtin_popcountg` does; it refuses the signed one like every signed type.
+`unsigned _BitInt(128)` stays refused: the standard takes a bit-precise type only at the width of a standard
+or extended one, and `__int128` is GNU's extension, which cmit does not claim as an extended integer type (it
+would oblige `intmax_t`).
+
+## D2206. A store to a bit-field masks its whole unit
+*2026-12-22 · `c23.md` § 3.2*
+
+**Question:** the mask that keeps a field's neighbours was worked out in 64 bits, so a store to a field in a
+unit wider than that could clear a neighbour, for `_BitInt` fields as for `__int128`.
+**Decision:** the mask is an integer constant of the unit's own width, whatever it is.
+
+## D2207. A constant is converted from its whole value
+*2026-12-22 · `cmit.md` § Lowering*
+
+**Decision:** a wide integer constant converted to `_Bool`, to a pointer or to a floating type, in a static
+initializer or under `FENV_ACCESS`, is judged by all of its bits. The low 64 made `(__int128)1 << 100` a
+false `_Bool`, and `0.0` as a complex number; both held for `_BitInt` past 64 bits too.
