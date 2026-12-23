@@ -15117,3 +15117,45 @@ surrogate or a value past U+10FFFF with `EILSEQ` at the unit that cannot follow,
 `<stdatomic.h>`, `<stdint.h>`, `<float.h>` and `<uchar.h>` state `__STDC_VERSION_*_H__` as 202311L under C23
 only. `<stdint.h>`'s width macros are C23's alone, as `<limits.h>`'s are (D1705). Under C17 clang marks
 `ATOMIC_VAR_INIT` deprecated and warns at each use; cmit does not.
+
+## D2305. An operand of a graph node is read only under its operation
+*2026-12-23 · `optimizer.md` § loops (D403)*
+
+**Question:** `argc--; while (argc < 2UL) argc++;` stopped the compiler at `-O1`: `starts_within`, asking
+whether a counter's start is one step past a known value, read the second operand of whatever node made
+the start before looking at its operation. An extension has one operand, and its second is `NONE`. Who
+keeps an absent operand from being read?
+**Decision:** the reader. A `GVal` is `op` over the first `n` of `a`, `b`, `c`, so a field means something
+only once the operation, or `n`, is known; code matches the operation first and reads operands inside the
+arm. `starts_within` now does. Every other read of a second or third operand in `opt` was checked and
+already does, by the operation or by `n`.
+**Alternatives:** *`const_in(NONE)` answers `NONE`* — the panic goes and the mistake stays, silent, in
+every later caller. *The start's shape decided by its operand count* — two operands do not make it an
+addition.
+**What it does not buy:** the loop above still has no trip count. Its test's start is `ext(n + 1)`, and
+that this is `ext(n) + 1` needs the step before the start not to wrap, which nothing records.
+
+## D2306. A constant's neighbour wraps at 64 bits as at every width
+*2026-12-23 · `optimizer.md` § loops (D403)*
+
+**Question:** the exits' constants are held as `i64`. One step back from `INT64_MIN`, or the unsigned
+neighbour of `INT64_MAX`, overflows it: a release build wrapped, a checked one stopped.
+**Decision:** those three sums are `+%` and `-%`. The wrapped number is the right one: as an unsigned
+neighbour it is exact, and as the value one step back it lies at the far end of the type, on the near
+side of no limit.
+
+## D2307. The fuzzer's `walk` loops
+*2026-12-23 · `interpreter.md` § The fuzzer (D1012, D1029)*
+
+**Question:** could the fuzzer have found D2305? No. Its loops all counted up by 1 from the constant 0 and
+tested `uge` on the counter itself.
+**Decision:** a family `walk`. Its counter starts as a constant, a sum, or an operation of one operand
+(`neg`, `abs`, `ext`, `trunc`); steps up by 1 to 3 or down by 1, by `add` or `sub`, wrapping or
+`poison.s`; and is tested by any comparison but `ne`, at the top or the bottom, itself or its next value,
+as it is, extended or cut, the bound on either side and constant or not. It ends by construction, within
+eleven arrivals: the start, the step and the bound are drawn from ranges in which every comparison is met.
+A `continue` from inside steps as the loop does, and a loop tested at its bottom takes none.
+**Alternatives:** *Any start and bound, with a second counter to stop the loop* — every loop then has two
+exits, and one of them is the shape the fuzzer already made.
+**Cost:** a new family moves every seed to another program, so a seed named before this is not the
+program it was; every reduced case is kept as text (D1024).

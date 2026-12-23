@@ -348,7 +348,8 @@ EMIT can run it, holds every run to this interpreter's, and shrinks a program th
     `fill`, `alloca` with `stack.save` and `stack.restore`;
   - direct and indirect calls of helper functions, and tail calls when unlimited;
   - `if`, `loop` and `block` nested to a depth, loops carrying counters of one family (D1029),
-    escapes by `break` and `continue`;
+    loops that start, step and are tested every way the loop phase reads (D2307), escapes by `break`
+    and `continue`;
   - diamonds, switches and loops of plain blocks;
   - floats observed through their bits with NaN made one (D1015);
   - `trap` and `unreachable` in arms never taken.
