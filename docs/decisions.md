@@ -15124,8 +15124,8 @@ only. `<stdint.h>`'s width macros are C23's alone, as `<limits.h>`'s are (D1705)
 **Question:** `struct s { int A; char C[]; } t = { 4, "fo" };` is GNU C that real programs use. cmit gave the
 object `sizeof(struct s)` bytes and dropped the string without a word. How is it held?
 **Decision:** the global takes a layout of its own, the struct's with the member at the length given
-(`%struct.s.flex3`), and its size is the larger of `sizeof` and the member's end, rounded up to the struct's
-alignment. The C type, and so `sizeof` and assignment, are unchanged. The length is that of the furthest
+(`%struct.s.flex3`), and its size is the member's end rounded up to the struct's alignment, never less than
+`sizeof`. The C type, and so `sizeof` and assignment, are unchanged. The length is that of the furthest
 element the last initializer of the member reached, counting one given nothing (`{ { 1 }, {} }`), and a
 string's terminator; `#embed`'s bytes have none. Objects with one struct and length share a layout.
 **Alternatives:** *Keep the struct's layout and let pieces run past it* — the IR's verifier refuses it, rightly:
