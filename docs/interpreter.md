@@ -49,8 +49,8 @@ first, one run per path, up to a budget of runs (256 unless the caller says othe
 | `freeze` of a poison `i1`–`i8` | every value: the first zero (or the seeded value under `--freeze=random`), each next one more |
 | `freeze` of a poison wider integer, `f32`, `f64` or `ptr` | **sampled**: one alternative, zero or the seeded value |
 | an arithmetic NaN result, where its bits are first read | the canonical quiet NaN, then each NaN operand's payload quietened (converted to the result's format), each with either sign |
-| a `load.indet` of an integer with one poison byte, or an atomic access that settles one | every value of the bits the integer has in that byte, the first zero (or the seeded value) |
-| a `load.indet` or an atomic access with more poison bytes than one, or of a float or a pointer with any | **sampled**: one alternative, zeros or seeded bytes |
+| a `load.indet` of an integer with one byte nobody wrote, or an atomic access that settles one | every value of the bits the integer has in that byte, the first zero (or the seeded value) |
+| a `load.indet` or an atomic access with more such bytes than one, or of a float or a pointer with any | **sampled**: one alternative, zeros or seeded bytes |
 | a `cmpxchg` whose expected value is poison | equal, or not, the first as `same_value` takes it |
 | which of several threads goes on | under `Options.all_schedules`, each that can; otherwise **sampled**, one point for the whole schedule (D2258) |
 | the first access weaker than `seq_cst`, or `cmpxchg.weak`, of a run of several threads | **sampled**: what an interleaving cannot show (D2259) |
@@ -144,10 +144,12 @@ a `flag` mode gives a poison value and a poison flag (`ir.md § Integer arithmet
   byte keeps its provenance and a pointer rebuilt from integers does not.
 - A `load` or `store` checks the access against its provenance (UB 1) and its alignment (UB 2)
   before touching anything.
-- A `load.indet` chooses a value for each poison byte it reads and leaves the memory as it was, still
-  poison to a plain load; an atomic access writes what it chose into the memory (`ir.md § Memory`,
-  D2350, D2352). So a program that reads an atomic object nobody wrote is not reported, and `--freeze=random`
-  shows one that depends on what it reads.
+- A poison byte also says whether nobody wrote it or poison was stored in it. A `load.indet` chooses a
+  value for each of the first kind and gives poison for one of the second; it leaves the memory as it
+  was, still poison to a plain load. An atomic access chooses for both and writes what it chose into the
+  memory (`ir.md § Memory`, D2350, D2352). A comparison of two memories holds the kinds apart: a byte
+  nobody wrote may become any value, and not stored poison. So a program that reads an atomic object
+  nobody wrote is not reported, and `--freeze=random` shows one that depends on what it reads.
 
 **Decided (Claude, 2026-12-10, D90):** the layout. No address below `0x10000` is allocated, so `null`
 and small integers reach nothing; in an address space smaller than 2²⁰ bytes the floor is a

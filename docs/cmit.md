@@ -208,8 +208,9 @@ An atomic read needs no flag: the IR's atomics never give poison (D2352).
 too, as the text of §6.3.2.1p2 has it; `sizeof` and `typeof` operands count as clang and GCC count them
 for `register`. A structure or an array is read through its address and is always on the defined side.
 
-The interpreter therefore reports an uninitialized `int` that is a plain local and not one in a
-`malloc`ed block; `--freeze=random` runs give the latter different values each time, which shows a
+A value that is itself undefined, an overflow's say, is poison however it is stored and read back, so the
+interpreter still reports it when it decides something. It reports an uninitialized `int` that is a plain
+local and not one in a `malloc`ed block; `--freeze=random` runs give the latter different values each time, which shows a
 result that depends on one.
 
 ## Arithmetic, and what C's undefined behaviour becomes
