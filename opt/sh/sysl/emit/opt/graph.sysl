@@ -267,6 +267,9 @@ struct Session
     msib: Buf[u32] = buf()
     mhand: Buf[u64] = buf()
     picks: Buf[Pick] = buf()
+    // By graph value, the node that computes each thread-local address, where the target computes one
+    // (`reach.sysl`, D2285).
+    reached: Map[u32, u32] = map()
     // Locations (D1476): by graph value, the fused location of every value extraction resolved to it,
     // which is what writing it carries; by `InstId`, whether elaboration wrote the operation itself.
     wloc: Buf[LocId] = buf()
@@ -291,6 +294,19 @@ struct Session
     held(self, t: TypeId) -> bool = self.legal match
         Some(l) -> held_by(l, t)
         None -> true
+
+    // How many forms computing a thread-local's address takes, or 0 where it is a constant (D2286).
+    thread_local_cost(self) -> u64 = self.legal match
+        Some(l) -> l.thread_local
+        None -> 0
+
+    // What the nodes of `reach.sysl` need of a session held as a reference: the nodes made, one's price
+    // and its writing, and the checks of them all.
+    make_reaches(*self) = reach_nodes(self)
+
+    reached_price(*self, r: u32, needed: Buf[bool]) -> u64 = reach_price(self, r, needed)
+
+    write_reach(*self, r: u32) -> ValueId = reach_emit(self, r)
 
     // The width of integer type `t`, or 0 for any other type.
     bits(self, t: TypeId) -> u32 = self.m.type_at(t) match
@@ -1269,6 +1285,15 @@ struct Session
                             j = self.mnext[usize(j - self.mfirst)]
                 else if x.kind == K_MACH
                     cost = self.mach_cost(u32(v), needed)
+                else if x.kind == K_REACH
+                    cost = self.reached_price(u32(v), needed)
+                else if x.kind == K_CONST
+                    // A thread-local's address is the node that computes it (D2285).
+                    self.reached.get(u32(v)) match
+                        Some(r) ->
+                            pick = r
+                            cost = self.reached_price(r, needed)
+                        None -> ()
                 else if x.kind == K_UNION
                     val refined = self.cost[usize(x.b)] <= self.cost[usize(x.a)]
 
@@ -1293,7 +1318,7 @@ struct Session
                 val v = work.pop().unwrap()
                 val x = self.vals[usize(v)]
 
-                if (x.kind == K_NODE || x.kind == K_MACH) && !needed[usize(v)]
+                if is_written(x) && !needed[usize(v)]
                     needed[usize(v)] = true
 
                     if x.n > 0 then work.push(self.res[usize(x.a)])
@@ -1384,7 +1409,7 @@ struct Session
             val x = self.vals[v]
 
             if x.kind == K_LEAF then first[v] = x.b
-            else if x.kind == K_NODE || x.kind == K_MACH
+            else if is_written(x)
                 var e: u32 = 0
 
                 for k in 0..<x.n
@@ -1490,8 +1515,8 @@ struct Session
 
         if self.x.over_of(v) != NONE then panic(s"@${self.f.name}: graph value ${v} is written though the loop phase replaced it")
 
-        if x.kind == K_MACH
-            val m = mach_emit(self, v)
+        if x.kind == K_MACH || x.kind == K_REACH
+            val m = if x.kind == K_MACH then mach_emit(self, v) else self.write_reach(v)
 
             if self.names[usize(v)] != "" then self.g.name_value(m, self.names[usize(v)])
 
@@ -1850,7 +1875,7 @@ struct Session
 
         val x = self.vals[usize(p)]
 
-        if x.kind == K_NODE || x.kind == K_MACH then return self.out[usize(p)] != NONE
+        if is_written(x) then return self.out[usize(p)] != NONE
 
         if x.kind != K_LEAF || x.a == NONE then return false
 
@@ -1871,6 +1896,7 @@ struct Session
 
             if x.kind == K_LEAF then line = line + " leaf"
             else if x.kind == K_CONST then line = line + " const"
+            else if x.kind == K_REACH then line = line + s" reach ${shown_address(self.m, ConstId(x.a))}"
             else if x.kind == K_UNION then line = line + s" union g${x.a} g${x.b} by ${self.rule_name(x.c)}"
             else if x.kind == K_MACH
                 line = line + s" machine '${self.mtable.unwrap().rules[usize(self.mrule[v - usize(self.mfirst)])].name}' for g${self.mroot[v - usize(self.mfirst)]}"
@@ -1939,7 +1965,9 @@ struct Session
 
                 if self.apply(usize(x.c), root) != x.b then return s"g${v}: rule '${self.rules[usize(x.c)].name}' does not make g${x.b} of g${root}"
 
-        memory_audit(self)
+        val reached = reach_audit(self)
+
+        if reached != "" then reached else memory_audit(self)
     end audit_round
 
     // Term `t` under the bindings `b` as a value of the graph: what a rule's side stands for.
@@ -2048,8 +2076,9 @@ struct Session
                                         val r = stepped(op, value, each.unwrap(), n)
 
                                         if r.is_some() then value = r.unwrap() else ok = false
-                else if x.kind == K_CONST
-                    val c = self.ival(u32(v))
+                else if x.kind == K_CONST || x.kind == K_REACH
+                    // A reach node is the address of the constant it names.
+                    val c = if x.kind == K_CONST then self.ival(u32(v)) else None
 
                     if c.is_some()
                         ok = true
@@ -2122,6 +2151,10 @@ struct Session
             val judged = claims_sampled(self, k, known, got)
 
             if judged != "" then return judged
+
+            val reached = reach_sampled(self, k, known, got)
+
+            if reached != "" then return reached
 
             // Each step a load's walk took past a write: the two accesses do not meet. A pointer that
             // came from outside is a sampled number, so only the rules on known allocations and on
@@ -2230,6 +2263,7 @@ private one_session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: 
 
     s.legal = legal
     s.build_graph()
+    s.make_reaches()
 
     // On legal IR the target's machine rules add their nodes once the graph and its analyses are done
     // (D1290, D1291).

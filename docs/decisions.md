@@ -15117,3 +15117,80 @@ surrogate or a value past U+10FFFF with `EILSEQ` at the unit that cannot follow,
 `<stdatomic.h>`, `<stdint.h>`, `<float.h>` and `<uchar.h>` state `__STDC_VERSION_*_H__` as 202311L under C23
 only. `<stdint.h>`'s width macros are C23's alone, as `<limits.h>`'s are (D1705). Under C17 clang marks
 `ATOMIC_VAR_INIT` deprecated and warns at each use; cmit does not.
+
+## D2285. A thread-local's address is a node of the back session, beside the constant
+*2026-12-22 · `optimizer.md` § Two placements of one engine · `opt/…/reach.sysl` · foundation item 15, C12 · supersedes D616*
+
+**Question:** D616 had the selector compute each thread-local's address once, at the function's entry. That is
+an optimisation the graph cannot see, and it makes the call on paths that never touch the variable. How does the
+graph share and place the address instead?
+**Decision:** the graph keeps `@x` as the constant it is, and beside it holds a **reach node** that computes it,
+as machine nodes stand beside the nodes they cover (D1291). An address at an offset is the sum of the variable's
+reach node and the offset, a node of its own. Extraction resolves the constant to its node, and from there
+placement is the session's: written once, at the latest point that dominates every use among those in the fewest
+loops. So a use in one arm is computed in that arm, one after an early return after it, one in a loop before the
+loop. The selector's `hoist` flag, its table and its walk are gone.
+**Why it is sound across calls:** a function runs on one thread from entry to return and its callees run on that
+thread, so the address is one value for the activation (D612). What would break it is an activation resumed on
+another thread after a suspension. EMIT's IR has no suspension point, and `pthread_create` starts another
+activation, which computes its own address.
+**Alternatives:** *Replace the constant by the node as the graph is built* — a rule that folds a chain of
+`ptr.add`s, or a fact or alias judgment that reads the global, would then need to see through the node, and one
+that bound the constant under it would undo the sharing. *The nearest common dominator in the selector* (D616's
+own alternative) — a second placement algorithm beside the session's. LLVM's Darwin access is a pseudo-call that
+later passes may share but the DAG selects per block; here it is an ordinary node from the start.
+**Limit:** a use on a rare path inside a loop is computed before the loop, as every loop-invariant node is; at
+worst that is the one call D616 always made.
+
+## D2286. A target says what a thread-local's address costs, and 0 keeps it a constant
+*2026-12-22 · `backend/…/pipeline.sysl` (`thread_local_cost`), `opt/…/legality.sysl` · uses D1251*
+
+**Question:** the optimiser names no target. How does the session know that `@x` is a computation on Darwin and
+not on another target?
+**Decision:** a `Stages` method, `thread_local_cost()`, 0 by default, reaches the session in its `Legality`. A64
+answers 4 (`adrp`, `ldr`, `ldr`, `blr`). It decides both whether there are nodes at all and what extraction
+prices one at (three units a form, as the hand selector's code, D1293). Bitty8 and the 48K say nothing and
+their code is unchanged. The session before legalisation has no `Legality`, so it makes none.
+**Alternatives:** *a boolean* — extraction would then have to make up a price.
+
+## D2287. A reach node is written `ptr.add @x, i64 0`; there is no `tls.addr` operation
+*2026-12-22 · `opt/…/reach.sysl` (`reach_emit`) · keeps D610*
+
+**Question:** the back session's output is IR, where the address is an operand. How does the IR say "computed
+here, once"?
+**Decision:** as an addition of nothing to the constant, whose result the uses read. The selector already gives
+an addition of 0 its operand's register, and a thread-local constant in a register is a `tlv`, so it needs no
+rule for the shape. The verifier, the legality checker, both interpreters, validation and the solver take it as
+they stand.
+**Alternatives:** *an operation of its own* — D610 rejected it because it carries nothing the constant does not,
+and every member that switches over operations would gain a case. *A side table, as picks are* (D1294) — the
+placement would then not be in the text of the stage, where a reader and the checkers see it.
+
+## D2288. The audit and the samples hold each node to its address
+*2026-12-22 · `opt/…/reach.sysl` (`reach_audit`, `reach_sampled`) · extends D1253*
+
+**Decision:** the union audit checks that what stands for each thread-local address is that variable's reach
+node, or its reach node plus exactly that offset (`g5 does not compute the thread-local address g0`); class
+consistency checks that the two are one number on every sample (`g5 is not the thread-local address g0 on
+sample 0`). The memory audit takes a reach node as an address that is written, so a load moved out of its loop
+must come after it.
+**Why:** the pairing is no union, so neither check would have met it.
+
+## D2289. Where no session runs, each address is computed once at the entry
+*2026-12-22 · `opt/…/reach.sysl` (`reach_at_entry`) · uses D282*
+
+**Question:** a function with a cycle entered two ways is not taken by the session (D282). With the selector's
+hoist gone, each of its uses would be a call of its own, inside the cycle too.
+**Decision:** the pass `back` writes such a function again with each thread-local address a path reaches computed
+at its entry, an offset over it, and every use reading that. The entry is outside every cycle, so this needs no
+loop depths. It is what D616 did, now visible in the stage and validated as any pass's work is.
+**Alternatives:** *Leave them one a use* — code grows and slows where it did not before. *The nearest common
+dominator* — it may lie in the cycle, and the forest cannot say which nodes do.
+
+## D2290. A reach node has no source location
+*2026-12-22 · `opt/…/reach.sysl` · uses D1476*
+
+**Decision:** its location is `nowhere`, as D616's was: it stands for no operation the program wrote, and it
+serves every use. No place is lost, since each use keeps its own.
+**Alternatives:** *The fused places of every use* — a call shown at every line that reads the variable tells a
+profiler less than no line does.
