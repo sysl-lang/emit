@@ -15360,3 +15360,56 @@ that holds its bits (an integer, a float, `null`, poison). Within a class the fi
 fingerprints fall that way.
 **Why:** constants go second for the sake of immediate forms (D346); no immediate form takes an
 address, so the same reason puts the address first.
+## D2225. The out-of-tree suites have a runner in the tree, `extsuite/`
+*2026-12-23 · `c23.md` § 4 · carries out D1659 and D1666*
+
+**Question:** D1659 and D1666 run c-testsuite, the LLVM test-suite's single-file programs and csmith
+out of tree. By what, and what makes a run fail?
+**Decision:** a workspace member `extsuite/` in sysl, with a command `extsuite` that takes a clone's
+path and the compiler under test. It builds each program at -O0, -O1 and -O2 and at `-std=c17` and
+`-std=c23`, runs it in a directory of its own under a time limit, and prints one line a program.
+Several programs run at once, each in a forked child. A list file a suite under `extsuite/known/`
+names each program that is skipped or fails, with the configurations that fail (`all`, an edition, a
+level, or one configuration) and a reason. A failure the list does not name, a listed configuration
+that passes, and a listed program the suite does not have each fail the run.
+**Alternatives:** *A shell script* — no tests of its parsing and verdicts. *The suites' own runners*
+(c-testsuite's shell, LLVM's lit and CMake) — two harnesses, one of them needing LLVM's build, and no
+list of known failures of ours. *A list without configurations* — a program that fails only at -O1
+would hide a new failure at -O0.
+**Why:** a list that is exact in both directions turns each suite into a regression test: a fix shows
+as a listed program passing, a regression as an unlisted failure.
+
+## D2226. Which LLVM directories are run
+*2026-12-23 · `c23.md` § 4 · refines D1666*
+
+**Decision:** of `SingleSource/`: `Regression/C` and `UnitTests` with its `Float`, `HashRecognize`,
+`Integer`, `SetjmpLongjmp/C`, `SignlessTypes`, `Threads` and `Vector`, the `.c` files that have a
+`.reference_output`. Each is under the repository's Apache-2.0 WITH LLVM-exception: `LICENSE.TXT`
+names no third party in them but `Regression/C/gcc-c-torture`, which is not run, and the files that
+carry a header carry LLVM's. Every other directory holds C++, Objective-C or one target's programs
+(`AArch64` among them, whose intrinsics headers cmit does not have). `Integer` and `SignlessTypes`
+programs get their `RUN_OPTIONS` argument. `Threads` is run although LLVM's CMake leaves it out on
+Darwin.
+
+## D2227. The suites are held to strict C17 and C23
+*2026-12-23 · `c23.md` § 4*
+
+**Question:** the suites are written for compilers in GNU mode. Is a program that needs an extension a
+failure?
+**Decision:** it is run as written at `-std=c17` and `-std=c23`, and its failure is listed with a
+reason of one of three kinds: `missing:` a feature cmit lacks, `bug:` cmit or EMIT is wrong, or
+`program:` the program relies on undefined behaviour, on a constraint violation a compiler only warns
+of, or on an extension cmit has no reason to have. Clang over the same clone is the control: what it
+fails too is the program's.
+**Alternatives:** *Add `-std=gnu17`* — a third edition that cmit does not have. *Skip such programs* —
+a skipped program cannot show that the feature has arrived.
+
+## D2228. csmith is held to clang at -O0, seed by seed
+*2026-12-23 · `c23.md` § 4*
+
+**Decision:** for each seed `extsuite` runs csmith, builds the program with the reference compiler
+(clang) at -O0 and takes its output and status as expected. A seed whose reference build runs past 5
+seconds, or dies of a signal, is skipped: csmith writes programs that do not end. The list names seeds,
+which holds for one csmith version and one set of its options.
+**Alternatives:** *clang -O2 as a second reference* — a disagreement between clang's own levels is
+clang's to answer, and the run is already the longest of the three.

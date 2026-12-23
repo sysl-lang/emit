@@ -1,0 +1,257 @@
+module sh.sysl.emit.extsuite
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{create, make_dir_all, metadata, read_bytes, remove_dir_all, write_text}
+import sysl.process.{capture, run, Status, Stdio, FromPath, ToFile, Exited, Signalled, TimedOut}
+import sysl.text.{from_utf8_lossy}
+
+// One program built and run in every configuration, in a directory of its own.
+
+// What a run needs beyond the program.
+struct Settings
+    // The compiler under test, and the arguments added to each of its compiles.
+    cc: string
+    flags: []string
+    // The reference compiler and csmith, for seeded programs.
+    reference: string
+    csmith: string
+    // The arguments csmith is given beside the seed.
+    csmith_args: []string
+    // The editions built, each at -O0, -O1 and -O2.
+    stds: []string
+    // Milliseconds a compile, a run of the tested build and a run of the reference build may take.
+    compile_timeout: int
+    timeout: int
+    reference_timeout: int
+end Settings
+
+// The most output a run is read for.
+private val output_limit: long = 16777216
+
+// What one run of a binary came to: its status, and what it wrote to standard output and error.
+private struct Ran
+    status: Status
+    output: []u8
+end Ran
+
+// `bin` run in `dir` with `args`, both streams to one file of `dir`, or why it could not be.
+private execute(bin: string, args: []const string, dir: string, timeout: int) -> Result[Ran, string]
+    val out = dir + "/output"
+    var file = create(out) match
+        Ok(f) -> f
+        Err(e) -> return Err(s"cannot write ${out}: ${e}")
+
+    val status = run(bin, args, dir, timeout = timeout, stdin = FromPath("/dev/null"),
+        stdout = ToFile(file), stderr = ToFile(file))
+
+    _ = file.close()
+
+    val st = status match
+        Ok(s) -> s
+        Err(e) -> return Err(s"cannot start ${bin}: ${e}")
+
+    val size = metadata(out) match
+        Ok(m) -> m.size
+        Err(e) -> return Err(s"cannot read ${out}: ${e}")
+
+    if size > output_limit then return Err(s"wrote more than ${output_limit} bytes")
+
+    read_bytes(out) match
+        Ok(b) -> Ok(Ran(st, b))
+        Err(e) -> Err(s"cannot read ${out}: ${e}")
+end execute
+
+// `source` compiled by `cc` with `args` to `bin`: none when it did, else the outcome's code and detail.
+private compile(cc: string, args: []const string, source: string, bin: string, dir: string,
+                timeout: int) -> Option[(string, string)]
+    var argv: Buf[string] = buf()
+
+    argv.extend(args)
+    argv.push("-o")
+    argv.push(bin)
+    argv.push(source)
+
+    capture(cc, argv.view(), dir, stderr = true, timeout = timeout, stdin = FromPath("/dev/null")) match
+        Ok(o) ->
+            val said = one_line(o.err.unwrap_or(""))
+
+            o.status match
+                Exited(c) ->
+                    if c == 0 then None
+                    else if said.len == 0 then Some(("compile", s"exit ${c}"))
+                    else Some(("compile", said))
+                Signalled(n) -> Some(("compile-crash", s"signal ${n} ${said}".trim()))
+                TimedOut -> Some(("compile-timeout", ""))
+        Err(e) -> Some(("compile", s"cannot start ${cc}: ${e}"))
+end compile
+
+// Whether two byte strings are the same.
+private same(a: []const u8, b: []const u8) -> bool
+    if a.len != b.len then return false
+
+    for i in 0..<a.len
+        if a[i] != b[i] then return false
+
+    true
+end same
+
+// Where `got` first differs from `want`: the line's number and both lines.
+first_difference(want: []const u8, got: []const u8) -> string
+    var at: usize = 0
+
+    while at < want.len && at < got.len && want[at] == got[at]
+        at += 1
+
+    var start = at
+
+    while start > 0 && want[start - 1] != u8('\n')
+        start -= 1
+
+    var number = 1
+
+    for i in 0..<start
+        if want[i] == u8('\n') then number += 1
+
+    s"line ${number}: want '${line_at(want, start)}', got '${line_at(got, start)}'"
+end first_difference
+
+// The line of `bytes` starting at `start`, shortened, its bytes outside ASCII's printable ones as `?`.
+private line_at(bytes: []const u8, start: usize) -> string
+    var out: Buf[u8] = buf()
+    var i = start
+
+    while i < bytes.len && bytes[i] != u8('\n') && out.len() < 60
+        val b = bytes[i]
+
+        out.push(if b >= u8(32) && b < u8(127) then b else u8('?'))
+        i += 1
+
+    from_utf8_lossy(out.view())
+end line_at
+
+// The status a shell would report: the exit status, or 128 and the signal.
+private shell_status(st: Status) -> int = st match
+    Exited(c) -> c
+    Signalled(n) -> 128 + n
+    TimedOut -> -1
+
+// The outcome of a run held to `want`: the bytes `ran` wrote, with `exit <status>` after them when
+// `with_status` (and a status of 0 required when not), against `want`.
+judge_run(config: string, status: Status, output: []const u8, want: []const u8, with_status: bool) -> Outcome
+    status match
+        TimedOut -> return Outcome(config, "timeout", "")
+        _ -> ()
+
+    var got: Buf[u8] = buf()
+
+    got.extend(output)
+
+    if with_status then got.extend(s"exit ${shell_status(status)}\n".bytes)
+
+    val matched = same(got.view(), want)
+
+    status match
+        Signalled(n) ->
+            if !(with_status && matched) then return Outcome(config, "signal", s"signal ${n}")
+        Exited(c) ->
+            if !with_status && c != 0 then return Outcome(config, "exit", s"exit ${c}, want 0")
+        TimedOut -> ()
+
+    if matched then
+        Outcome(config, "pass", "")
+    else
+        Outcome(config, "output", first_difference(want, got.view()))
+end judge_run
+
+// The outcomes of `p`, built and run in the directory `dir`, which is made and removed. A seeded
+// program whose reference build does not end in time has the one outcome `skip`.
+run_program(s: Settings, p: Program, dir: string) -> Buf[Outcome]
+    var out: Buf[Outcome] = buf()
+
+    make_dir_all(dir) match
+        Ok(_) -> ()
+        Err(e) ->
+            out.push(Outcome("all", "harness", s"cannot make ${dir}: ${e}"))
+            return out
+
+    var source = p.source
+    var want: []u8 = []
+    var with_status = false
+
+    p.check match
+        Printed(path) -> want = read_bytes(path).unwrap_or([])
+        PrintedAndStatus(path) ->
+            want = read_bytes(path).unwrap_or([])
+            with_status = true
+        Seeded(seed) ->
+            source = s"${dir}/seed-${seed}.c"
+            with_status = true
+
+            reference_output(s, seed, source, dir) match
+                Ok(w) -> want = w
+                Err((code, why)) ->
+                    out.push(Outcome("all", code, why))
+                    _ = remove_dir_all(dir)
+                    return out
+
+    for c in configs(s.stds).view()
+        val name = config_name(c)
+        val bin = s"${dir}/${name}"
+        var args: Buf[string] = buf()
+
+        args.push(s"-std=${c.std}")
+        args.push(s"-O${c.level}")
+        args.extend(s.flags)
+
+        compile(s.cc, args.view(), source, bin, dir, s.compile_timeout) match
+            Some((code, detail)) -> out.push(Outcome(name, code, detail))
+            None -> execute(bin, p.args, dir, s.timeout) match
+                Ok(r) -> out.push(judge_run(name, r.status, r.output, want, with_status))
+                Err(e) -> out.push(Outcome(name, "run", e))
+
+    _ = remove_dir_all(dir)
+
+    out
+end run_program
+
+// What the reference compiler's build of csmith's program for `seed` writes, `exit <status>` after it,
+// the program left at `source`. An error is a `skip` when the program itself does not end in time, and
+// `reference` when it could not be generated or built.
+private reference_output(s: Settings, seed: long, source: string, dir: string) -> Result[[]u8, (string, string)]
+    var generate: Buf[string] = buf()
+
+    generate.push("--seed")
+    generate.push(s"${seed}")
+    generate.push("--output")
+    generate.push(source)
+    generate.extend(s.csmith_args)
+
+    capture(s.csmith, generate.view(), dir, stderr = true, timeout = s.compile_timeout) match
+        Ok(o) ->
+            if !o.status.ok() then return Err(("reference", s"csmith: ${o.status}"))
+        Err(e) -> return Err(("reference", s"cannot start ${s.csmith}: ${e}"))
+
+    val bin = dir + "/reference"
+    var args: Buf[string] = buf()
+
+    args.push("-O0")
+    args.extend(s.flags)
+
+    compile(s.reference, args.view(), source, bin, dir, s.compile_timeout) match
+        Some((code, detail)) -> return Err(("reference", s"${code}: ${detail}"))
+        None -> ()
+
+    val ran = execute(bin, [], dir, s.reference_timeout) match
+        Ok(r) -> r
+        Err(e) -> return Err(("reference", e))
+
+    ran.status match
+        TimedOut -> Err(("skip", s"the reference build ran past ${s.reference_timeout} ms"))
+        Signalled(n) -> Err(("skip", s"the reference build died of signal ${n}"))
+        Exited(c) ->
+            var want: Buf[u8] = buf()
+
+            want.extend(ran.output)
+            want.extend(s"exit ${c}\n".bytes)
+            Ok(want.into_view())
+end reference_output
