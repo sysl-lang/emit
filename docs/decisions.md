@@ -14612,12 +14612,12 @@ is now evaluated on entry to a definition, as clang does (`int a[n++]`); cmit us
 *2026-12-22 · `a64/tests_rule_check.sysl`*
 
 **Question:** `rule_check_every_rule_refines` runs 22,011,688 assignments, each a run of the reference
-interpreter and three of the selected code. It takes 94–125 s of CPU time alone and has passed at 290 s in a
+interpreter and three of the selected code. It took 107 s of CPU time alone and has passed at 290 s in a
 gate on a loaded machine, 10 s inside `sysl test`'s 300 s. How does it stop failing under load?
 **Decision:** `@test(timeout: 900)`, three times the slowest passing run seen, and a run's memory and scratch
 are asked for once each (13% less CPU time, 107.4 s to 93.7 s).
 **Alternatives:** *Split the cases over several tests* — every added template would change the counts in more
 than one of them, or the totals (cases, exhaustive, boundary, refused, assignments) would no longer be asserted.
-*`optimization = "2"` for `a64`* — 102 s against 117 s, too little to matter. *Fewer assignments* — less checked.
+*`optimization = "2"` for `a64`* — 102 s of wall time against 117 s, too little to matter. *Fewer assignments* — less checked.
 **Why:** the cost is the check itself, and nothing in it is waiting that could hang for minutes unnoticed: a
 template's run stops at 10,000 instructions.
