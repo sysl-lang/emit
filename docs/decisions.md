@@ -14663,3 +14663,75 @@ the proofs and the encoder already understand.
 
 **Decision:** `Config.limits` no longer keeps `popcnt` out: selection compiles it (D2140).
 **Why:** D1013 names each limit so that it goes when the back end grows the feature.
+
+## D2040. C23 identifiers are UAX #31 and NFC, from the standard library
+*2026-12-22 · `c23.md` § 5, part 20 · carries out D1649*
+
+**Question:** what holds cmit's C23 identifier rule?
+**Decision:** `sysl.unicode`'s `is_xid_start`, `is_xid_continue` and `normalize(Form.Nfc, …)` (sysl 0.21.0 on),
+in `uax31.sysl`. The first character is XID_Start, `_` or `$`; the rest XID_Continue or `$`. Earlier editions
+keep Annex D's tables.
+**Alternatives:** *A table generated into cmit* — a private copy of what the library holds.
+**Why:** one source of Unicode data, and it moves with the library's Unicode version.
+
+## D2041. `$` is an identifier character under C23
+*2026-12-22 · `c23.md` rows 10–11 · supersedes D1649's `$` rule*
+
+**Question:** may `$` be in an identifier? The standard leaves it implementation-defined (§6.4.2.1).
+**Decision:** yes under C23, anywhere in an identifier, written as itself; a universal character name may not
+spell it ("character '$' cannot be specified by a universal character name", clang's words). It is no part of a
+pp-number. Before C23 cmit still refuses it.
+**Alternatives:** *Refuse it* (D1649) — clang and gcc both take it on this platform, and code and symbol names
+written for them use it. *Take it in every edition*, as clang does — it changes what C17 programs cmit accepts,
+which part 20 leaves alone.
+**Why:** matching clang is right here: the choice is implementation-defined, and refusing buys nothing.
+
+## D2042. Which names are checked for Normalization Form C
+*2026-12-22 · `c23.md` row 11*
+
+**Question:** clang 21 checks no identifier for NFC. Where does cmit check, and what does it say?
+**Decision:** every identifier that reaches the parser (pasted ones included), each macro's name and parameters,
+and the name `#ifdef`, `#ifndef`, `#elifdef`, `#elifndef`, `#undef` and `defined` take. Not a skipped group, a
+macro body never expanded, a literal or a comment. The message is cmit's own, an error: "identifier 'é' is not in
+Unicode Normalization Form C (C23 §6.4.2.1)".
+**Alternatives:** *Warn or stay silent, as clang does* — two spellings that look alike would name two things, the
+confusion the rule exists to stop. *Check every pp-token while lexing* — refuses text in skipped groups.
+**Why:** the standard requires NFC of identifiers, in directives as well as in the program.
+
+## D2043. A refused character is reported when it becomes a token of the program
+*2026-12-22 · `c23.md` row 11*
+
+**Question:** what does a character outside the identifier rule draw under C23?
+**Decision:** the lexer ends the identifier before it, so it is a token of its own, and it is reported when it
+reaches the parser, in clang's words: "character <U+20AC> not allowed in an identifier" where it is written
+against an identifier (the rest of that word is dropped, so one mistake is one diagnostic), "character <U+0301>
+not allowed at the start of an identifier" for one that may continue a name, and "unexpected character <U+1F600>"
+otherwise. ASCII keeps "stray '@' in the program", and so does every edition before C23.
+**Alternatives:** *Report while lexing* — `don’t` in an `#if 0` group would be refused, which clang takes.
+**Why:** a pp-token that is neither identifier nor punctuator is legal until phase 7 (§6.4p3).
+**Differences from clang 21:** clang also refuses such a character in a macro argument that is only stringized,
+and reads it into the name in a `#define`; cmit does neither. Clang takes superscripts and mathematical symbols
+(`x²`, `∂`) as an extension, with a warning; cmit refuses them, since they are not XID. Clang warns of U+200C and
+U+200D, which are XID_Continue; cmit is silent. Clang reads U+00A0 and its like as white space, with a warning;
+cmit refuses them, as it did before.
+
+## D2044. pp-numbers take XID_Continue characters; `'` separates only before ASCII
+*2026-12-22 · `c23.md` row 11*
+
+**Question:** what continues a pp-number under C23?
+**Decision:** XID_Continue characters and universal character names (§6.4.8, identifier-continue), not `$`. A
+`'` is a digit separator only before an ASCII digit or nondigit.
+**Alternatives:** *Any identifier character after `'`*, as before — `1'é'` would be one number; §6.4.8's grammar
+says nondigit, and clang reads a character constant there.
+**Why:** the grammar, and clang agrees.
+
+## D2045. Universal character names are held to the same rule
+*2026-12-22 · `c23.md` row 11*
+
+**Question:** what does a universal character name outside the rule draw under C23?
+**Decision:** the same messages as the character in UTF-8, reported where the name is lexed, as cmit's Annex D
+refusals are. A name equal to a UTF-8 spelling names the same entity, and `-E` writes the character.
+**Alternatives:** *Clang's recovery for one at the start* ("expected identifier or '('") — it says nothing about
+why.
+**Why:** one rule, one message, however the character is written. Stringizing `é` given as `\u00e9` still
+yields the character, where clang keeps the spelling.
