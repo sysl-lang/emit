@@ -93,7 +93,7 @@ target's **legality table**:
 | a vector wider than a register | **split** into halves until legal |
 | a vector of an illegal element type | **scalarise** |
 | a float type with no hardware (`f32` and `f64` on Bitty8 and the 48K) | **soften**: the integer of its bits, and a call into the runtime per operation (below) |
-| an operation with no instruction (`popcnt` on scalar AArch64, `frem`) | **expand** into other operations, or **call** the runtime |
+| an operation with no instruction (`popcnt` on Bitty8, `frem`) | **expand** into other operations, or **call** the runtime |
 | an atomic wider than the target's lock-free width | **call** the runtime |
 
 Legalisation keeps every operation's effects and location. Because it produces IR, the verifier and
@@ -271,7 +271,7 @@ writer reads a fused location as the IR does. An instruction that covers several
 their locations fused, and the survival check runs after selection, allocation and the frame pass
 (D1479, `ir.md` § Source locations). Poison constants are made as zero, `freeze` is its
 operand's register, a `poison` mode is the `wrap` instruction. What legal IR may contain that no rule
-covers is refused by name (`@f: popcnt: …`, `tail call`, an `alloca` aligned above the stack's 16
+covers is refused by name (`@f: frem: …`, `tail call`, an `alloca` aligned above the stack's 16
 bytes). Selected MIR runs in an interpreter over its virtual registers, against the
 IR's interpreter, on edge values. **Decided (Claude, 2026-12-10, D120):** one rule per key, folding at
 the user, BURS covering and proved rules deferred until two rules compete for one tree; this
