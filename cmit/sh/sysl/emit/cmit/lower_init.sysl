@@ -777,7 +777,8 @@ impl Lowerer
         _ -> None
 
     // The pieces of an aggregate's initializer: each scalar a constant, each string and each run of
-    // bit-field bytes its bytes, in order of offset, a later leaf replacing any it overlaps.
+    // bit-field bytes its bytes, and a part of a `constexpr` object the pieces it was folded to, in order
+    // of offset, a later leaf replacing any it overlaps.
     pieces_of(*self, t: CType, init: Init) -> Buf[ir.Piece]
         var spans: Buf[(u64, u64, ir.PieceVal)] = buf()
 
@@ -788,50 +789,15 @@ impl Lowerer
                         Some(bf) ->
                             // A floating constant is truncated toward zero to the field's type first.
                             val v = self.value_of(e) match
-                                Some(x) -> u64.wrap(x)
+                                Some(x) -> x
                                 None -> self.int_of_floating(leaf.ty, e) match
-                                    Some(x) -> u64.wrap(x)
+                                    Some(x) -> x
                                     None ->
                                         self.nyi(e.span, "this static initializer")
                                         0
-                            // The run of bytes the bit-fields sharing these bytes already hold grows
-                            // to take this one's in.
-                            var lo = leaf.offset
-                            var hi = leaf.offset + bf.bytes
 
-                            for (o, len, x) in spans
-                                if x is ir.PvBytes(_) && o < hi && lo < o + len
-                                    if o < lo then lo = o
-
-                                    if o + len > hi then hi = o + len
-
-                            var old: Buf[u8] = self.bytes_at(&spans, lo, hi - lo)
-                            val mask = if bf.width >= 64 then ~u64(0) else (u64(1) << bf.width) - 1
-                            val bits = v & mask
                             // A field wider than 64 bits takes its whole value (D1781).
-                            val big = if bf.width > 64 then Some(self.wide_value(leaf.ty, e)) else None
-                            val first = leaf.offset - lo
-
-                            for i in 0..<bf.bytes
-                                var keep: u64 = 0xff
-                                var add: u64 = 0
-
-                                for j in 0..<8
-                                    val bit = i * 8 + j
-
-                                    if bit >= bf.shift && bit < bf.shift + bf.width
-                                        keep = keep & ~(u64(1) << j)
-                                        val one = big match
-                                            Some(b) -> if test_bit(b, usize(bit - bf.shift)) then u64(1) else 0
-                                            None -> (bits >> (bit - bf.shift)) & 1
-
-                                        add = add | (one << j)
-
-                                val k = usize(first + i)
-
-                                old[k] = u8.wrap((u64(old[k]) & keep) | add)
-
-                            self.put_span(&spans, lo, hi - lo, ir.PvBytes(old))
+                            self.put_bits(&spans, leaf.offset, bf.bytes, bf.shift, bf.width, if bf.width > 64 then self.wide_value(leaf.ty, e) else from_int(v))
                         None ->
                             if is_complex(leaf.ty)
                                 val (re, im) = self.complex_consts(leaf.ty, e)
@@ -853,7 +819,9 @@ impl Lowerer
 
                     if n > 0 then self.put_span(&spans, leaf.offset, n, ir.PvBytes(out))
                 LCopy(e) ->
-                    self.nyi(e.span, "a struct initialized from an expression in a static initializer")
+                    self.c.checker.copies.get(e.kind) match
+                        Some((i, at)) -> self.put_folded(&spans, leaf.offset, self.size_of(unqual(leaf.ty)), i, at)
+                        None -> self.nyi(e.span, "a struct initialized from an expression in a static initializer")
 
         var pieces: Buf[ir.Piece] = buf()
 
@@ -862,6 +830,58 @@ impl Lowerer
 
         pieces
     end pieces_of
+
+    // Puts at `off` the `size` bytes from the byte `from` of the `constexpr` object `i`: each scalar its
+    // initializer was folded to, which the part holds whole (`Checker.cx_whole`). What it left out is
+    // zero, as every byte no piece names is.
+    put_folded(*self, spans: *Buf[(u64, u64, ir.PieceVal)], off: u64, size: u64, i: usize, from: u64)
+        for (key, x) in self.c.sym(i).leaves.unwrap()
+            val (first, _) = self.c.checker.leaf_bits(key, x)
+
+            if first < from * 8 || first >= (from + size) * 8 then continue
+
+            val bit = off * 8 + (first - from * 8)
+            val at = bit / 8
+
+            if x.width > 0
+                self.put_bits(spans, at, (bit % 8 + x.width + 7) / 8, bit % 8, x.width, x.value.unwrap())
+            elif x.nullp
+                self.put_span(spans, at, self.size_of(x.ty), ir.PvConst(self.m.null_ptr(self.m.ptr())))
+            elif is_complex(x.ty)
+                val part = part_type(x.ty)
+                val n = self.size_of(part)
+
+                self.put_span(spans, at, n, ir.PvConst(self.float_const(part, x.fval.unwrap())))
+                self.put_span(spans, at + n, n, ir.PvConst(self.float_const(part, x.ival.unwrap())))
+            elif is_fp(x.ty)
+                self.put_span(spans, at, self.size_of(x.ty), ir.PvConst(self.float_const(x.ty, x.fval.unwrap())))
+            else
+                self.put_span(spans, at, self.size_of(x.ty), ir.PvConst(self.wide_const(self.mem_type(x.ty, Span(0, 0)), x.value.unwrap())))
+    end put_folded
+
+    // Puts the low `width` bits of `v` in the `bytes` bytes at `off`, from their bit `shift` up: a
+    // bit-field's. The run of bytes the bit-fields sharing those bytes already hold grows to take them in.
+    put_bits(*self, spans: *Buf[(u64, u64, ir.PieceVal)], off: u64, bytes: u64, shift: u64, width: u64, v: BigInt)
+        var lo = off
+        var hi = off + bytes
+
+        for (o, len, x) in *spans
+            if x is ir.PvBytes(_) && o < hi && lo < o + len
+                if o < lo then lo = o
+
+                if o + len > hi then hi = o + len
+
+        var old: Buf[u8] = self.bytes_at(spans, lo, hi - lo)
+
+        for i in 0..<width
+            val at = (off - lo) * 8 + shift + i
+            val k = usize(at / 8)
+            val mask = u8(1) << u8(at % 8)
+
+            old[k] = if test_bit(v, usize(i)) then old[k] | mask else old[k] & ~mask
+
+        self.put_span(spans, lo, hi - lo, ir.PvBytes(old))
+    end put_bits
 
     // The bytes `off..off + n` hold so far among `spans`: a run of bytes copied out, zero elsewhere.
     // A bit-field shares its bytes only with other bit-fields, whose pieces are bytes.
