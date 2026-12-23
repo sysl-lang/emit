@@ -15272,3 +15272,91 @@ choice point, so the set is incomplete and `included` never refutes by it. The p
 shown: store and load buffering, stale reads, spurious failure.
 **Alternatives:** *Complete with a caveat in prose* — a comparison would call a legal weak outcome a
 miscompile. *Store buffers in the interpreter* — an approximation of one machine, not of the model; D50.
+## D1610. A commutative operation's operands are in a canonical order of their terms, not by age
+*2026-12-17 · `optimizer.md` § The nodes · `opt/…/canon.sysl`, `graph.sysl` (`key_of`) · supersedes the "by age" half of D346*
+
+**Question:** D346 orders a commutative operation's first two operands "a constant after a value,
+otherwise by age", age being the order the session made the graph values in. When the back session
+landed (D1250), A64 output at `-O1`/`-O2` changed by swaps of commutative operands that came from
+which session made a node first: the code depended on the graph's history, not on the program. What
+order is a function of the program alone?
+**Decision:** each graph value gets a **rank** when it is pushed, from its operands' ranks: a class
+(constants after every other value, D1614), a height (0 for a leaf or a constant, one more than the
+highest operand for a node), and an ord — a leaf's `ValueId`, a constant's 64-bit fingerprint mixed
+from its contents, a node's mixed (D1613) from its operation, its type's contents and its operands'
+ords in key order. The operands' classes and heights are not
+mixed in: they follow from the terms the ords stand for. A union ranks as the value it refines, or as
+the constant that refines it; a recurrence's leaf (`recur.sysl`) ranks by a mix of the loop
+parameter's ord. `canon_swaps` compares class, then height, then ord, and only where all three tie —
+one term, or a 64-bit collision — the graph value number, so one key still serves both orders.
+Constants stay second, so immediate forms still match. `key_of` is the one place it is applied; a
+node is written in its key's order.
+**Alternatives:** *A bounded-depth structural comparison at each lookup* — recursion per lookup and a
+cut-off that makes deep terms tie; the memoised rank costs O(1) per value and reads the whole term.
+*A fingerprint alone* — orders a leaf against a node and two leaves at random; height first puts what
+is shallower first, and value numbers order leaves as the program defines them. *LLVM's complexity
+rank* (`InstCombine`'s `getComplexity`: constants, then arguments, then instructions) — it breaks ties
+by the order of the use list, which is history again. *Keep the order as written* — `add %b, %a` and
+`add %a, %b` would be two keys.
+**Why:** the order is now the same for the same term in every session and every build order, so the
+output of the pipeline depends only on its input. The ranks are a by-product of making a value; the
+comparison is three fields. Value, type and symbol numbers are the module's own, so the order is a
+function of the module: renumbering a module may reorder operands, a session's history may not.
+
+## D1611. A pinned `trap`-mode twin with its operands the other way round is redundant too
+*2026-12-17 · `optimizer.md` § The nodes · `opt/…/graph.sysl` (`pin_key`)*
+
+**Question:** a `trap`-mode operation is pinned and keyed by its operation and operands as written
+(D348), so `add.trap.s %x, %a` after `add.trap.s %a, %x` stays though it can trap only where the
+first did. Should a pin key take the canonical order?
+**Decision:** yes: `pin_key` builds its key through `key_of`, so a commutative pinned operation has
+one key for both orders. A non-commutative one (`sub.trap.s`) keeps its order.
+**Alternatives:** *Leave pin keys as written* — a missed merge that the pure nodes do not have.
+**Why:** a commutative `trap` mode traps on the same pairs in either order (`desc` says it commutes
+in every mode), so the twin is redundant exactly as an identical one is.
+
+## D1612. A load moved out of a loop ranks as the leaf it was
+*2026-12-22 · `optimizer.md` § The nodes · `opt/…/graph.sysl` (`load`), `canon.sysl` (`rank_leaf`)*
+
+**Question:** a load is a leaf where it stands, but one that leaves its loop becomes a node over its
+address (D348). A fingerprint of the operation and the address does not say which memory it reads, so
+two such loads of one address at two memory versions are two terms of one rank, and their order would
+fall back to the graph value number. What does a moved load rank by?
+**Decision:** the value number of the load's own result, at height 0: the rank it has as a leaf.
+**Alternatives:** *Mix the memory version in* — versions are numbered per session, which is history.
+*Leave the tie* — D1610's claim that one rank is one term would be false.
+**Why:** the program defines the load's result, so its number is the program's; and a load has one
+rank whether or not it moves, so moving one does not swap the operands of what reads it.
+
+## D1613. The fingerprints that order operands are EMIT's own fold, not the library's `Hash`
+*2026-12-22 · `optimizer.md` § The nodes · `opt/…/canon.sysl` (`mix`, `fingerprint`)*
+
+**Question:** D1610's ords were first mixed with the standard library's `hash_u64` and the derived
+`Hash` of an operation, a type and a constant. sysl 0.22 changed both, and the same terms came out in
+another order: what EMIT wrote depended on the sysl release that built it. `Hash` allows that, since
+it promises distinct values for distinct keys and says nothing about which. What is a fingerprint
+made from?
+**Decision:** a generic fold of EMIT's own, `fingerprint`, which walks a value by compile-time
+reflection: an enum's variant by its name and then its fields, a struct's fields, a number or an id
+as it is. `mix` is a xor, a multiply by the golden ratio's 64 bits and a fold of the high half down. A
+test holds three results to exact numbers worked out apart from the code.
+**Alternatives:** *Keep `Hash`* — reproducible only within one sysl release. *A variant's position*,
+as `derives Hash` mixes — an operation added in the middle of `Op` would reorder operands everywhere.
+*The operation's printed word* (`op_word`) — it leaves out the mode, so `add.wrap` and `add.poison.s`
+of the same operands would tie. *A hand-written match over `Op`* — an operation's new field would be
+left out silently; reflection cannot miss one.
+**Why:** a compiler's output is a function of its input and its own source. The library's `Hash` stays
+where its values are not seen: the hash tables' keys.
+
+## D1614. Of two constants the address goes first
+*2026-12-22 · `optimizer.md` § The nodes · `opt/…/canon.sysl` (`rank_const`)*
+
+**Question:** a commutative operation over two constants usually folds; one over an address (`cmp.ne
+@g, ptr null` for a weak `@g`) does not, and ordering constants by contents alone wrote `null` first,
+where the target's compare with an immediate cannot take it. Which constant goes second?
+**Decision:** the class has three values: 0 for a value, 1 for a constant address, 2 for a constant
+that holds its bits (an integer, a float, `null`, poison). Within a class the fingerprint decides.
+**Alternatives:** *One class of constants* — an extra instruction for `null` whenever the
+fingerprints fall that way.
+**Why:** constants go second for the sake of immediate forms (D346); no immediate form takes an
+address, so the same reason puts the address first.
