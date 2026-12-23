@@ -15157,6 +15157,7 @@ definition of the name. Writing its indirect calls direct (D2181) is unaffected.
 on which calls were inlined whether an override is called.
 **Why:** `weak` promises the definition can be replaced. This differs from Apple clang 21 only for
 `__attribute__((weak, always_inline))`, which clang inlines; plain `weak` it leaves a `bl`, as here.
+
 ## D2250. A run of several threads is several functions started at once, and ends when they have all returned
 *2026-12-22 · `interpreter.md` § Threads · `machine.sysl` (`run_threads`, `after`) · Decided (Claude, 2026-12-22, D2250)*
 
@@ -15272,6 +15273,7 @@ choice point, so the set is incomplete and `included` never refutes by it. The p
 shown: store and load buffering, stale reads, spurious failure.
 **Alternatives:** *Complete with a caveat in prose* — a comparison would call a legal weak outcome a
 miscompile. *Store buffers in the interpreter* — an approximation of one machine, not of the model; D50.
+
 ## D1610. A commutative operation's operands are in a canonical order of their terms, not by age
 *2026-12-17 · `optimizer.md` § The nodes · `opt/…/canon.sysl`, `graph.sysl` (`key_of`) · supersedes the "by age" half of D346*
 
@@ -15360,6 +15362,7 @@ that holds its bits (an integer, a float, `null`, poison). Within a class the fi
 fingerprints fall that way.
 **Why:** constants go second for the sake of immediate forms (D346); no immediate form takes an
 address, so the same reason puts the address first.
+
 ## D2225. The out-of-tree suites have a runner in the tree, `extsuite/`
 *2026-12-23 · `c23.md` § 4 · carries out D1659 and D1666*
 
@@ -15413,6 +15416,7 @@ seconds, or dies of a signal, is skipped: csmith writes programs that do not end
 which holds for one csmith version and one set of its options.
 **Alternatives:** *clang -O2 as a second reference* — a disagreement between clang's own levels is
 clang's to answer, and the run is already the longest of the three.
+
 ## D2220. A store through a union's member settles every union on the path, and the padding
 *2026-12-23 · `cmit/lower_expr.sysl` `settle`, `member`, `element_lv`, `pointer_lv` · `types.sysl`
 `member_gaps`, `value_holes` · extends D2102 and closes its known limit*
@@ -15494,3 +15498,92 @@ has already given it a value.
 **Alternatives:** *Settle them, as before* — a wider read of allocated memory with `b` unwritten is
 then defined in cmit, at the price of a miscompile of a correct threaded program.
 **Why:** C makes `b`'s bytes no part of the store to `a`.
+
+## D2160. Only the hosted `<string.h>` and `<time.h>` state a version
+*2026-12-22 · `c23.md` § 3.16 (D1653)*
+
+**Question:** which of the four hosted wrappers define `__STDC_VERSION_*_H__`?
+**Decision:** `<string.h>` and `<time.h>`. `<stdlib.h>` and `<wchar.h>` define none: C23 makes
+`strtol` and `wcstol` take `0b`, and `wprintf` take `%b`, which libSystem does not.
+**Alternatives:** *State it for every wrapper, the gaps being libSystem's* — a program testing the
+macro would then expect `strtol("0b1", 0, 0)` to give 1.
+**Why:** the macro answers for the header's whole C23 content (D764, D1653).
+
+## D2161. `memset_explicit` is a builtin lowered to volatile byte stores
+*2026-12-22 · `c23.md` § 3.16*
+
+**Question:** how does the fill survive an optimiser that sees the object is dead?
+**Decision:** `__builtin_memset_explicit(s, c, n)` lowers to a loop of `store.volatile`, one a byte,
+which the IR states is never removed, merged or split.
+**Alternatives:** *A `fill.volatile` operation in the IR* — a new operation in every printer, pass and
+back end for one library function; it can replace the loop later without changing the header.
+*libSystem's `memset_s`* — it needs `__STDC_WANT_LIB_EXT1__` and has its own constraint handling.
+*`memset` through a volatile function pointer* — correct only as long as no pass reasons about it.
+**Why:** the guarantee is one the IR already makes. The cost is a byte a turn.
+
+## D2162. The generic searches choose on `1 ? (s) : (void *)1`
+*2026-12-22 · `c23.md` § 3.16 (D1656)*
+
+**Question:** `_Generic` on the argument itself does not serve a `void *`, an array, every pointer
+type `memchr` takes, or a null pointer constant. What is the controlling expression?
+**Decision:** `1 ? (s) : (void *)1`, with the association `const void *` and a `default`. The
+conditional's type is `const void *` for a pointer to `const`, and `void *` otherwise, `0`,
+`(void *)0` and `nullptr` included. `(void *)1` is not a null pointer constant, so it never takes the
+other operand's type. The argument is evaluated once, in the call. Apple clang 21's headers do not do
+this: its `strchr` of a `const char *` gives `char *`, which C23 §7.26.5.1 does not allow.
+**Alternatives:** *Association on each pointer type* — `memchr` and `bsearch` take any. *A checker
+builtin* — the language already says it.
+**Why:** standard C expresses the rule exactly.
+
+## D2163. `strfrom*` answers -1 for a format outside §7.24.1.3
+*2026-12-22 · `c23.md` § 3.16*
+
+**Question:** the standard leaves another format undefined. What does cmit's do?
+**Decision:** it checks the format at run time (`%`, an optional `.` and digits, one of `aAeEfFgG`,
+the end) and answers -1, writing nothing, for any other; otherwise it is `snprintf`. `strfroml`
+passes the value as a `double`, which Darwin's `long double` is, and asserts so.
+**Alternatives:** *Pass any format to `snprintf`* — `%n` or `%s` would read or write through an
+argument that is not there.
+**Why:** a defined failure costs a short scan.
+
+## D2164. `timespec_getres` is `clock_getres` of the real-time clock
+*2026-12-22 · `c23.md` § 3.16*
+
+**Question:** which bases, and what of a null `ts`?
+**Decision:** `TIME_UTC` alone answers, with its base, and writes the resolution unless `ts` is null;
+any other base answers 0 and writes nothing. `TIME_MONOTONIC` stays undefined, as `timespec_get` in
+libSystem takes `TIME_UTC` alone.
+**Alternatives:** *Add `TIME_MONOTONIC`* — `timespec_get` would refuse a base its header names.
+**Why:** §7.29.2 asks the two functions to agree on their bases. `clock_getres` faults on a null
+pointer, so it is always given an object.
+
+## D2165. `once_flag` and `call_once` are one block both headers define once
+*2026-12-22 · `c23.md` § 3.16 (D780)*
+
+**Question:** `<stdlib.h>` must declare them without bringing in `<pthread.h>`'s names, and
+`<threads.h>` includes `<stdlib.h>`.
+**Decision:** one guarded block in both, over `<sys/_pthread/_pthread_types.h>`: `once_flag` is the
+struct `pthread_once_t` names, `ONCE_FLAG_INIT` is `{0x30B1BCBA, {0}}`, and `call_once` calls
+`pthread_once` under a reserved name bound to its symbol.
+**Alternatives:** *`<stdlib.h>` includes `<threads.h>`* — every program including `<stdlib.h>` would
+lose the names `<pthread.h>` defines.
+**Why:** a header declares its own names (§7.1.2).
+
+## D2166. `<math.h>` gains nothing: the SDK has no C23 addition
+*2026-12-22 · `c23.md` § 3.16 (D1657)*
+
+**Question:** which of §7.12's C23 additions does the SDK declare and libSystem export?
+**Decision:** none, so there is no wrapper work and no version macro. The audit is a table in
+`cmit.md`. `c23.md` row 49 said the SDK had some; it was wrong.
+**Alternatives:** *Implement the simple ones (`roundeven`, `nextup`, `fmaximum`)* — a partial math
+library inside the compiler (D1657).
+**Why:** the C library belongs to the platform.
+
+## D2167. The wrappers add only for Darwin, and only under C23
+*2026-12-22 · `c23.md` § 3.16*
+
+**Question:** `<cmit>` is searched for every target; what does a wrapper do elsewhere?
+**Decision:** it reads the next header and, unless `__APPLE__` and C23, adds nothing. A search macro
+is function-like, so a program that wants the function writes its name in parentheses.
+**Alternatives:** *Add the names for every target* — another C library's own declarations would clash.
+**Why:** the additions are written over libSystem.
