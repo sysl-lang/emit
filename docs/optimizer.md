@@ -214,6 +214,17 @@ from the list above.
   more than any legal choice, and a node over it at least the cost cap. A width the target only moves keeps the one
   shape legalisation gave it: no constant of it, no forwarding of its store, no sharing of it between
   readers, no rewrite of it at all.
+- **A thread-local's address is a node** (Decided (Claude, 2026-12-22, D2285–D2290)). `@x` of a
+  thread-local is a constant of the IR, but on Darwin computing it is a call. A target says how many
+  forms it takes (`thread_local_cost`, 0 where it is a constant like any other global's), and for one
+  that says so the session gives each address its function names a **reach node**, and an address at an
+  offset the sum of that node and the offset. The graph keeps the constant, so rules, facts and alias
+  judgments read what they always read; extraction resolves the constant to the node, and placement
+  treats it as any node: once, at the latest point that dominates its uses in the fewest loops. It is
+  written `ptr.add @x, i64 0`, so the stage stays plain IR. One node serves the whole activation,
+  across calls too, because a function runs on one thread from entry to return; only a function
+  resumed on another thread would break that, and the IR has no suspension. In a function no session
+  takes (D282), each address is computed once at the entry.
 - The loop phase does not run on legal IR (D1252). The audit and the class-consistency samples cover
   the back session (D1253), and the IR fuzzer's oracle runs the rewritten legal IR as a stage of its
   own.

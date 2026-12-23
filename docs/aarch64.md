@@ -340,7 +340,7 @@ refused by legalisation (D361).
 | a global defined in this object, not preemptible | `adrp x, sym@PAGE` + `add x, x, sym@PAGEOFF` |
 | a global defined elsewhere | `adrp x, sym@GOTPAGE` + `ldr x, [x, sym@GOTPAGEOFF]` |
 | a function call | `bl sym` (the linker adds a stub for an imported one) |
-| a thread-local global | `tlv @x + off`: `adrp x0, sym@TLVPPAGE` + `ldr x0, [x0, sym@TLVPPAGEOFF]` + `ldr x16, [x0]` + `blr x16`; the address is returned in `x0`. The call preserves every register but `x0`, `x16`, `x17`, `lr`, so the pointer goes through `x16` (clang uses `x8`, destroying one more), and with the result elsewhere `x0` is pushed and popped around it: to the allocator it destroys nothing it hands out, and the function keeps its frame record. At `-O1` each thread-local is reached once, at the entry. **Decided (Claude, 2026-12-13, D615, D616).** |
+| a thread-local global | `tlv @x + off`: `adrp x0, sym@TLVPPAGE` + `ldr x0, [x0, sym@TLVPPAGEOFF]` + `ldr x16, [x0]` + `blr x16`; the address is returned in `x0`. The call preserves every register but `x0`, `x16`, `x17`, `lr`, so the pointer goes through `x16` (clang uses `x8`, destroying one more), and with the result elsewhere `x0` is pushed and popped around it: to the allocator it destroys nothing it hands out, and the function keeps its frame record. At `-O0` each use is its own `tlv`. At `-O1` the back session makes each thread-local's address one node and places it for its uses (`optimizer.md` § Two placements of one engine): not on a path that does not need it, and before a loop that does; an offset folds into the access. **Decided (Claude, 2026-12-13, D615; 2026-12-22, D2285, which supersedes D616).** |
 
 ## The frame (Darwin)
 
