@@ -15681,10 +15681,10 @@ header would be silent where it now speaks.
 ## D2383. The SDK `xcrun` names is remembered with the state of everything it was decided from
 *2026-12-23 · `cmit.md` § Headers · D778 · Decided (Claude, 2026-12-23, D2383)*
 
-**Decision:** `~/Library/Caches/cmit/macos-sdk` holds the answer and, for each file that decides it, its device,
-inode, size, times and link target: the `xcrun` on `$PATH`, `$DEVELOPER_DIR`, `xcode-select`'s link, the
-developer directories chosen from without one, and the answer's own directory, its parent and its settings
-file. The answer is used while all of that is unchanged, and `xcrun` is asked otherwise. Nothing is kept that
+**Decision:** `~/Library/Caches/cmit/macos-sdk` holds the answer and, for each file that decides it, where it
+leads if it is a link and the device, inode, size and times of what is there: the `xcrun` on `$PATH`,
+`$DEVELOPER_DIR`, `xcode-select`'s link, the developer directories chosen from without one, and the
+answer's own directory, its parent and its settings file. The answer is used while all of that is unchanged, and `xcrun` is asked otherwise. Nothing is kept that
 `xcrun` refused, or that it answered while the tools were changing. A cache that cannot be written costs only
 the asking.
 **Alternatives:** *Keep the answer for a time* — stale within it, and slow after. *`xcselect_host_sdk_path`*,
