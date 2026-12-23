@@ -1,0 +1,245 @@
+module sh.sysl.emit.extsuite
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, remove_dir_all, temp_dir, write_text}
+import sysl.process.{run}
+
+// The runner end to end, on suites of a test's own, with shell scripts in place of the compilers: a
+// "program" is a shell script too, and compiling it copies it and makes it runnable. So a program's
+// text says what its build does.
+
+// The compiler: it copies the source to the output. A source holding `REFUSE` is refused with a line
+// on standard error, one holding `CRASH` kills the compiler, one holding `HANG-COMPILE` never ends,
+// and a line `# only-at <arg>` is kept only when `<arg>` was given.
+private val compiler_text = "#!/bin/sh\nargs=\"$*\"\nwhile [ $# -gt 0 ]; do\n  case $1 in\n    -o) out=$2; shift 2 ;;\n    -*) shift ;;\n    *) src=$1; shift ;;\n  esac\ndone\nif grep -q REFUSE \"$src\"; then echo \"$src:1: error: refused\" >&2; exit 1; fi\nif grep -q CRASH \"$src\"; then kill -SEGV $$; fi\nif grep -q HANG-COMPILE \"$src\"; then exec sleep 20; fi\ncp \"$src\" \"$out\"\ncase \"$args\" in *-std=c23*) grep -q BREAKS-AT-C23 \"$src\" && echo 'echo broken' >> \"$out\" ;; esac\nchmod +x \"$out\"\n"
+
+// Csmith: the program it writes for a seed prints the seed; seed 2's never ends, seed 3's is refused.
+private val csmith_text = "#!/bin/sh\nseed=$2\nout=$4\ncase $seed in\n  2) printf '#!/bin/sh\\nexec sleep 20\\n' > \"$out\" ;;\n  3) printf '#!/bin/sh\\n# REFUSE\\n' > \"$out\" ;;\n  4) exit 1 ;;\n  5) printf '#!/bin/sh\\nkill -ABRT $$\\n' > \"$out\" ;;\n  *) printf '#!/bin/sh\\necho %s\\nexit 3\\n' \"$seed\" > \"$out\" ;;\nesac\n"
+
+// The files of a test's own under a new directory, each `(name, text)`, and both scripts, runnable.
+private tree(files: []const (string, string)) -> string
+    val d = temp_dir("extsuite-test-").unwrap()
+
+    make_dir_all(d + "/tests/single-exec").unwrap()
+
+    for sub in llvm_dirs
+        make_dir_all(s"${d}/SingleSource/${sub}").unwrap()
+
+    write_text(d + "/cc", compiler_text).unwrap()
+    write_text(d + "/csmith", csmith_text).unwrap()
+    _ = run("/bin/chmod", ["+x", d + "/cc", d + "/csmith"])
+
+    for (name, text) in files
+        write_text(d + "/" + name, text).unwrap()
+
+    d
+end tree
+
+private val says_hi = "#!/bin/sh\necho hi\n"
+
+private request(d: string, suite: string, root: string) -> Request =
+    parse_request([suite, root, "--cc", d + "/cc", "--work", d + "/work"]).unwrap()
+
+// The lines `report` gives each program of `r`'s suite, one child at a time, and the list's text.
+private lines_of(r: Request, known: string) -> Buf[string]
+    val programs = if r.suite == "llvm" then
+        llvm_programs(r.root).unwrap()
+    else if r.suite == "csmith" then
+        seeded_programs(r.first, r.last)
+    else
+        c_testsuite_programs(r.root).unwrap()
+    val entries = parse_known("list", known).unwrap()
+    var out: Buf[string] = buf()
+
+    var i = 0
+
+    for p in programs.view()
+        val entry = entry_for(entries.view(), p.name)
+        val outcomes = run_program(r.settings, p, s"${r.work}/${i}")
+        val (_, line) = report(p.name, entry, outcomes.view(), r.settings.stds)
+
+        out.push(line)
+        i += 1
+
+    out
+end lines_of
+
+@test
+discovers_c_testsuite_sorted_with_expectations()
+    val d = tree([("tests/single-exec/2.c", says_hi), ("tests/single-exec/2.c.expected", "hi\n"),
+        ("tests/single-exec/1.c", says_hi), ("tests/single-exec/1.c.expected", "hi\n"),
+        ("tests/single-exec/3.c", says_hi), ("tests/single-exec/1.c.tags", "c89\n")])
+    val programs = c_testsuite_programs(d).unwrap()
+    var names = ""
+
+    for p in programs.view()
+        names += p.name + " "
+
+    assert_eq(names, "1.c 2.c ")
+    _ = remove_dir_all(d)
+
+@test
+discovers_llvm_with_arguments()
+    val d = tree([("SingleSource/UnitTests/b.c", says_hi), ("SingleSource/UnitTests/b.reference_output", ""),
+        ("SingleSource/UnitTests/a.c", says_hi), ("SingleSource/UnitTests/c.cpp", ""),
+        ("SingleSource/UnitTests/c.reference_output", ""),
+        ("SingleSource/UnitTests/Integer/i.c", says_hi),
+        ("SingleSource/UnitTests/Integer/i.reference_output", ""),
+        ("SingleSource/Regression/C/r.c", says_hi),
+        ("SingleSource/Regression/C/r.reference_output", "")])
+    val programs = llvm_programs(d).unwrap()
+    var names = ""
+
+    for p in programs.view()
+        names += s"${p.name}(${p.args.join(",")}) "
+
+    assert_eq(names, "Regression/C/r.c() UnitTests/b.c() UnitTests/Integer/i.c(31415926) ")
+    _ = remove_dir_all(d)
+
+@test
+discovery_refusals()
+    val d = tree([])
+
+    assert_eq(c_testsuite_programs(d) match
+        Ok(_) -> "found"
+        Err(e) -> e, s"no program with a .c.expected under ${d}/tests/single-exec")
+    assert_eq(llvm_programs(d) match
+        Ok(_) -> "found"
+        Err(e) -> e, s"no program with a .reference_output under ${d}/SingleSource")
+    assert_eq(llvm_programs(d + "/none") match
+        Ok(_) -> "found"
+        Err(e) -> e, s"no directory ${d}/none/SingleSource/Regression/C")
+    assert(c_testsuite_programs(d + "/none") match
+        Ok(_) -> false
+        Err(e) -> e.starts_with(s"cannot read ${d}/none/tests/single-exec: "))
+    _ = remove_dir_all(d)
+
+@test
+every_way_a_program_can_go()
+    val d = tree([("tests/single-exec/a-pass.c", says_hi), ("tests/single-exec/a-pass.c.expected", "hi\n"),
+        ("tests/single-exec/b-refused.c", "REFUSE\n"), ("tests/single-exec/b-refused.c.expected", ""),
+        ("tests/single-exec/c-crash.c", "CRASH\n"), ("tests/single-exec/c-crash.c.expected", ""),
+        ("tests/single-exec/d-exit.c", "#!/bin/sh\nexit 2\n"), ("tests/single-exec/d-exit.c.expected", ""),
+        ("tests/single-exec/e-output.c", says_hi), ("tests/single-exec/e-output.c.expected", "ho\n"),
+        ("tests/single-exec/f-signal.c", "#!/bin/sh\nkill -ABRT $$\n"), ("tests/single-exec/f-signal.c.expected", ""),
+        ("tests/single-exec/g-hangs.c", "#!/bin/sh\nexec sleep 20\n"), ("tests/single-exec/g-hangs.c.expected", ""),
+        ("tests/single-exec/h-compile-hangs.c", "HANG-COMPILE\n"), ("tests/single-exec/h-compile-hangs.c.expected", ""),
+        ("tests/single-exec/i-stderr.c", "#!/bin/sh\necho out\necho err >&2\necho out\n"), ("tests/single-exec/i-stderr.c.expected", "out\nerr\nout\n"),
+        ("tests/single-exec/j-c23.c", "#!/bin/sh\necho hi\n# BREAKS-AT-C23\n"), ("tests/single-exec/j-c23.c.expected", "hi\n")])
+    var r = request(d, "c-testsuite", d)
+
+    r.settings.timeout = 2000
+    r.settings.compile_timeout = 2000
+
+    val lines = lines_of(r, "")
+    val all = "c17-O0,c17-O1,c17-O2,c23-O0,c23-O1,c23-O2"
+
+    assert_eq(lines[0], "PASS a-pass.c")
+    assert_eq(lines[1], s"FAIL b-refused.c: ${all} compile: ${d}/tests/single-exec/b-refused.c:1: error: refused")
+    assert_eq(lines[2], s"FAIL c-crash.c: ${all} compile-crash: signal 11")
+    assert_eq(lines[3], s"FAIL d-exit.c: ${all} exit: exit 2, want 0")
+    assert_eq(lines[4], s"FAIL e-output.c: ${all} output: line 1: want 'ho', got 'hi'")
+    assert_eq(lines[5], s"FAIL f-signal.c: ${all} signal: signal 6")
+    assert_eq(lines[6], s"FAIL g-hangs.c: ${all} timeout")
+    assert_eq(lines[7], s"FAIL h-compile-hangs.c: ${all} compile-timeout")
+    assert_eq(lines[8], "PASS i-stderr.c")
+    assert_eq(lines[9], "FAIL j-c23.c: c23-O0,c23-O1,c23-O2 output: line 2: want '', got 'broken'")
+    _ = remove_dir_all(d)
+
+@test
+a_compiler_that_is_not_there()
+    val d = tree([("tests/single-exec/a.c", says_hi), ("tests/single-exec/a.c.expected", "hi\n")])
+    var r = request(d, "c-testsuite", d)
+
+    r.settings.cc = d + "/no-such"
+
+    val lines = lines_of(r, "")
+
+    assert(lines[0].starts_with(s"FAIL a.c: c17-O0,c17-O1,c17-O2,c23-O0,c23-O1,c23-O2 compile: cannot start ${d}/no-such: "))
+    _ = remove_dir_all(d)
+
+@test
+flags_reach_the_compiler()
+    val d = tree([("tests/single-exec/a.c", says_hi), ("tests/single-exec/a.c.expected", "hi\n")])
+    var r = request(d, "c-testsuite", d)
+
+    write_text(d + "/cc", "#!/bin/sh\necho \"$@\" >&2\nexit 1\n").unwrap()
+    r.settings.flags = ["-w", "-lm"]
+    r.settings.stds = ["c17"]
+
+    val outcomes = run_program(r.settings, c_testsuite_programs(d).unwrap()[0], d + "/work/0")
+
+    assert(outcomes[1].detail.starts_with("-std=c17 -O1 -w -lm -o "))
+    _ = remove_dir_all(d)
+
+@test
+llvm_programs_are_judged_with_their_status_and_argument()
+    val d = tree([("SingleSource/UnitTests/Integer/i.c", "#!/bin/sh\necho got $1\nexit 7\n"),
+        ("SingleSource/UnitTests/Integer/i.reference_output", "got 31415926\nexit 7\n")])
+
+    assert_eq(lines_of(request(d, "llvm", d), "")[0], "PASS UnitTests/Integer/i.c")
+    _ = remove_dir_all(d)
+
+@test
+seeded_programs_against_the_reference()
+    val d = tree([])
+    var r = parse_request(["csmith", "--cc", d + "/cc", "--reference", d + "/cc", "--csmith", d + "/csmith",
+        "--work", d + "/work", "--seeds", "1-5", "--reference-timeout", "1000"]).unwrap()
+
+    val lines = lines_of(r, "")
+
+    assert_eq(lines[0], "PASS seed-1")
+    assert_eq(lines[1], "SKIP seed-2: the reference build ran past 1000 ms")
+    assert(lines[2].starts_with("FAIL seed-3: reference: compile: "))
+    assert_eq(lines[3], "FAIL seed-4: reference: csmith: exited 1")
+    assert_eq(lines[4], "SKIP seed-5: the reference build died of signal 6")
+    _ = remove_dir_all(d)
+
+@test
+the_whole_suite_run_at_once_in_order()
+    val d = tree([("tests/single-exec/1.c", "#!/bin/sh\nsleep 1\necho hi\n"), ("tests/single-exec/1.c.expected", "hi\n"),
+        ("tests/single-exec/2.c", says_hi), ("tests/single-exec/2.c.expected", "hi\n"),
+        ("tests/single-exec/3.c", says_hi), ("tests/single-exec/3.c.expected", "no\n"),
+        ("tests/single-exec/4.c", says_hi), ("tests/single-exec/4.c.expected", "hi\n"),
+        ("tests/single-exec/5.c", "REFUSE\n"), ("tests/single-exec/5.c.expected", "")])
+    var r = request(d, "c-testsuite", d)
+
+    r.jobs = 3
+
+    val programs = c_testsuite_programs(d).unwrap()
+    val entries = parse_known("list", "2.c all was broken\n4.c skip not ours\n5.c all refused\ngone.c all x\n").unwrap()
+    val tally = run_suite(r, programs.view(), entries.view()).unwrap()
+
+    assert_eq(summary("c-testsuite", tally), "extsuite c-testsuite: 5 programs, 1 passed, 1 known, 1 skipped, 1 failed, 1 listed but passing, 0 listed but absent")
+    assert_eq(absent(r, programs.view(), entries.view()).view().join(","), "gone.c")
+
+    r.only = ["1.c"]
+    assert_eq(absent(r, programs.view(), entries.view()).len(), 0)
+    _ = remove_dir_all(d)
+
+@test
+the_command_answers_0_1_and_2()
+    val d = tree([("tests/single-exec/1.c", says_hi), ("tests/single-exec/1.c.expected", "hi\n"),
+        ("tests/single-exec/2.c", says_hi), ("tests/single-exec/2.c.expected", "no\n"),
+        ("list", "2.c all known\n"), ("bad", "2.c\n"), ("stale", "2.c all known\n3.c all gone\n")])
+    val base = ["c-testsuite", d, "--cc", d + "/cc", "--work", d + "/work"]
+
+    assert_eq(extsuite_main(with(base, ["--known", d + "/list"])), 0)
+    assert_eq(extsuite_main(with(base, [])), 1)
+    assert_eq(extsuite_main(with(base, ["--known", d + "/stale"])), 1)
+    assert_eq(extsuite_main(with(base, ["--known", d + "/stale", "--only", "1.c"])), 0)
+    assert_eq(extsuite_main(with(base, ["--known", d + "/bad"])), 2)
+    assert_eq(extsuite_main(with(base, ["--known", d + "/none"])), 2)
+    assert_eq(extsuite_main(with(base, ["--only", "9.c"])), 2)
+    assert_eq(extsuite_main(["nothing"]), 2)
+    assert_eq(extsuite_main(["--help"]), 0)
+    _ = remove_dir_all(d)
+
+private with(a: []const string, b: []const string) -> []string
+    var out: Buf[string] = buf()
+
+    out.extend(a)
+    out.extend(b)
+    out.into_view()
+end with
