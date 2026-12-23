@@ -15644,3 +15644,58 @@ count as a proof. Those are asked of each power instead, which is every case, at
 and the checker refuses them.
 **Alternatives:** *Run the checker as the table is built* — the record could not be wrong, but every compile
 would pay for a proof whose answer never changes, and a mistake in the checker would show in no diff.
+
+## D2380. The preprocessor reads a file a token at a time, and passes over a skipped group as lines
+*2026-12-23 · `cmit.md` § Headers · Decided (Claude, 2026-12-23, D2380)*
+
+**Decision:** `Lexer` makes each token when the preprocessor comes to it, and in a group no condition keeps
+`skip_group` looks only for comments, literals and a `#` that begins a line. Most of a system header is such
+groups, and reading them as tokens was the largest cost of `#include <stdio.h>`. A `'` that may be a digit
+separator (C23) sends the rest of its line through the lexer, which alone can tell; a file with a trigraph
+or a universal character name to report is read whole, since that is where they are reported.
+**Alternatives:** *Lex the file first and skip tokens*, as cmit did — simpler, and the skipped tokens are
+nearly all of the work. *Lex skipped groups only for their directives' names, ignoring literals* — `"/*"`
+would open a comment.
+
+## D2381. What is wrong with a file's text is still reported before what its directives say
+*2026-12-23 · `cmit.md` § Headers · Decided (Claude, 2026-12-23, D2381)*
+
+**Decision:** The lexer remembers where in the report its file began and inserts each diagnostic of the text
+there. Reading a token at a time would otherwise mix them with the directives' and the included files', and
+the order of cmit's output would have changed with its speed.
+**Alternatives:** *Report in the order of reading*, as clang does — arguably better, and a change of output
+to be decided for itself, not as a side effect.
+
+## D2382. A guarded header is not entered again, and a path is asked of the reader once in a unit
+*2026-12-23 · `cmit.md` § Headers · Decided (Claude, 2026-12-23, D2382)*
+
+**Decision:** A file that is one `#ifndef X` (or `#if !defined X`, `#if !defined(X)`) group with nothing but
+white space and comments around it, no `#else` or `#elif` of its own and nothing reported while it was read
+is remembered with `X`, and passed over while `X` is defined. The macro is looked at each time, so `#undef X`
+reads the file again. Every path's text is remembered, a missing file's absence too, since a search of three
+directories misses in two.
+**Alternatives:** *Treat a guard as `#pragma once`* — wrong after `#undef`, which `<assert.h>`-like headers
+and X-macro files rely on. *Remember the guard and keep the diagnostics* — the second reading of a faulty
+header would be silent where it now speaks.
+
+## D2383. The SDK `xcrun` names is remembered with the state of everything it was decided from
+*2026-12-23 · `cmit.md` § Headers · D778 · Decided (Claude, 2026-12-23, D2383)*
+
+**Decision:** `~/Library/Caches/cmit/macos-sdk` holds the answer and, for each file that decides it, its device,
+inode, size, times and link target: the `xcrun` on `$PATH`, `$DEVELOPER_DIR`, `xcode-select`'s link, the
+developer directories chosen from without one, and the answer's own directory, its parent and its settings
+file. The answer is used while all of that is unchanged, and `xcrun` is asked otherwise. Nothing is kept that
+`xcrun` refused, or that it answered while the tools were changing. A cache that cannot be written costs only
+the asking.
+**Alternatives:** *Keep the answer for a time* — stale within it, and slow after. *`xcselect_host_sdk_path`*,
+Apple's own function for it — quick, but on a machine with Xcode and the Command Line Tools and no selection
+it names the tools' SDK where `xcrun`, and so clang, names Xcode's. *Work out the SDK as `xcrun` does* — a
+private copy of rules Apple does not publish.
+
+## D2384. A token holds a buffer only when it has bytes to hold
+*2026-12-23 · Decided (Claude, 2026-12-23, D2384)*
+
+**Decision:** `Token.data`, `CTok.held` and `CTok.listed` are `None` but on a resource, a string literal and an
+attribute list. An empty `Buf` is an allocation, and there were three for every token of every header. A
+token's text is a view of its file's.
+**Alternatives:** *One shared empty buffer* — a push through one token would show in all of them.
