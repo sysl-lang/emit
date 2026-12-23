@@ -15117,3 +15117,57 @@ surrogate or a value past U+10FFFF with `EILSEQ` at the unit that cannot follow,
 `<stdatomic.h>`, `<stdint.h>`, `<float.h>` and `<uchar.h>` state `__STDC_VERSION_*_H__` as 202311L under C23
 only. `<stdint.h>`'s width macros are C23's alone, as `<limits.h>`'s are (D1705). Under C17 clang marks
 `ATOMIC_VAR_INIT` deprecated and warns at each use; cmit does not.
+
+## D2270. A rule is proved at every width by one normal form over the integers
+*2026-12-23 · `optimizer.md` § What is proved; `foundation.md` item 18 · extends D343 · Decided (Claude, 2026-12-23, D2270)*
+
+**Question:** how is a rewrite rule proved without naming a width, so that it fires at `i13` and `i128`?
+**Decision:** `prove_generic` (`opt/generic.sysl`) brings both sides to a polynomial with integer coefficients
+whose unknowns are the rule's variables and the `and`s of them, and accepts where the two are the same.
+It is sound for three reasons, none of which asks what N is. (1) Reduction modulo 2ᴺ keeps sums and
+products, so an integer identity holds at every N; `not x` is `-1 - x`. (2) A function f applied to the bits at
+each position has as its word the sum over j of 2ʲ·f(bits at j). Written over the integers, f is a sum of
+products of bits, a product of bits becomes the word `and`, and the constant 1 becomes the word of ones, -1.
+So `or`, `xor` and the mixed identities (`(x & y) + (x | y) = x + y`) need no second method. (3) Where `C` is a
+power of two, `ctz C` is below N and `shl` by it multiplies by `C`. Any other shift but one by 0 is refused:
+its amount is taken modulo N, or is poison, so `x + x => x << 1` is wrong at `i1`. Coefficients are exact in
+128 bits and an overflow is a refusal, since a wrapped one would prove `x * 2³² * 2³² = 0`.
+**Alternatives:** *A polynomial for the ring and a truth table for bits, apart* — two checkers, and neither
+proves a mixed identity. *A solver over unbounded integers, or an induction on N in Why3* — a proof no one
+can check by reading, from a tool with a time limit. *Proof at a width beyond which no rule can fail* — true
+of the bitwise rules at one bit, and of no ring rule with constants. *Firing at any width on the strength
+of the listed ones* — D343 refuses it, and the planted rules show why.
+**Why above LLVM:** InstCombine fires at every width with no proof, and Alive2 checks the widths it is given.
+
+## D2271. The generic tier proves refinement: poison and types beside the value
+*2026-12-23 · `optimizer.md` § What is proved · D261 · Decided (Claude, 2026-12-23, D2271)*
+
+**Decision:** the normal form is of the value a side has where it is not poison, so a `poison` mode on the left
+is its wrapped form. The right side must then not be poison where the left is not: it may hold no `poison`-mode
+arithmetic, and a variable that may make it poison must make the left side poison always, a `select`'s arm
+counting only where it is taken or both arms agree. The two sides' types must agree by what the left side alone
+says, which a value cannot show: `cmp.ne x, x` and `x - x` are both 0, and one is an `i1`. Conditions other than
+"`C` is a power of two" are not used, so a proof that ignores them is of a stronger rule.
+**Alternatives:** *Accept a `poison` mode on the right where the left has the same one* — sound where the two
+operations' operands are equal, and no rule in the table wants it.
+
+## D2272. Division, `ext` and `trunc` chains and the rules that read facts keep their listed widths
+*2026-12-23 · `optimizer.md` § What is proved · Decided (Claude, 2026-12-23, D2272)*
+
+**Decision:** 74 of the 140 rules are generic. Of the other 66, 48 read facts, which are kept at the listed widths
+alone (D1101), so a proof would have no reader. Eight are division or remainder, which are no ring
+operations. Ten are `ext` and `trunc` chains, whose terms have several widths at once.
+**Alternatives:** *A position-by-position proof of the `ext` and `trunc` chains* — it is within reach, by the
+order of the position and the widths, and is worth its own item: C keeps a `_BitInt(13)` in 16 bits, so a
+`trunc (ext x)` stands between the operations of most `i13` code and hides identities from the generic rules.
+
+## D2273. The table records which rules are generic, and three checks hold the record
+*2026-12-23 · `opt/rules.sysl` `always` · D343, D347 · Decided (Claude, 2026-12-23, D2273)*
+
+**Decision:** `Rule.generic` is written where the rule is, as `Rule.solver` is, and `proved_at` answers yes to a
+generic rule at any widths. In every `sysl test` the record must equal the checker's verdict on all 140 rules,
+both ways; the older tiers still prove every rule; and z3, which knows nothing of normal forms, proves the 74
+at 13, 100 and 128 bits. Rules true at 8, 16, 32 and 64 bits and false at 100, or at `i1`, are planted: z3
+confirms where each is true and false, and the checker refuses them.
+**Alternatives:** *Run the checker as the table is built* — the record could not be wrong, but every compile
+would pay for a proof whose answer never changes, and a mistake in the checker would show in no diff.

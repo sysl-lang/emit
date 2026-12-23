@@ -528,9 +528,16 @@ coefficients whose unknowns are the rule's variables and the `and`s of them:
   side may hold no `poison`-mode arithmetic, and a variable that can make it poison must always make
   the left side poison too. The two sides' types must agree by what the left side alone says.
 
-The other rules keep their listed widths: division and remainder, which are no ring operations; `ext`
-and `trunc` chains, whose types are of several widths; and the rules that read facts, which nothing
-keeps above 64 bits.
+The other rules keep their listed widths (D2272): division and remainder, which are no ring
+operations; `ext` and `trunc` chains, whose types are of several widths; and the rules that read
+facts, which are kept at the listed widths alone.
+
+*Measured:* the fifteen bench programs compile to the same object bytes at `-O1` and `-O2` as before.
+`((x + 1) + 2) * 8` on A64 at `-O2` goes from 18 instructions to 13 as an `unsigned _BitInt(100)` and
+from 16 to 11 as an `unsigned _BitInt(128)`. At `_BitInt(13)`, `x * 8` signed goes from 10 to 8, and
+`x ^ (y - y)` compared with itself loses its subtraction, `xor`, comparison and branch in the IR. But
+C keeps such a value in 16 bits, and the `trunc (ext x)` that leaves between two operations hides
+`(x + 1) + 2` and `~~x` from these rules: those chains are what `i13` needs next.
 
 ### Why EMIT's modes make this cleaner than LLVM's history
 
