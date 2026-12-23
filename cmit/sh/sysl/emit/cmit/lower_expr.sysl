@@ -603,7 +603,7 @@ impl Lowerer
                     else self.b.trunc(ir.TrWrap, self.m.int(u32(bf.width)), v)
 
                 self.store_bits(x, bf, w)
-                self.settle_tail(x)
+                self.settle(x)
 
                 return self.field_widen(w, self.signed(x.ty), self.m.int_bits(self.b.type_of(v)))
             None -> ()
@@ -611,33 +611,46 @@ impl Lowerer
         val mv = if self.tables.is_bool(x.ty) then self.b.ext(false, self.m.int(8), v) else self.to_container(x.ty, v, at)
 
         self.b.store(mv, x.addr, self.lv_align(x), x.ty.q.is_volatile)
-        self.settle_tail(x)
+        self.settle(x)
         v
     end store
 
-    // After a store to the union member `x`, the union's bytes past it take unspecified values
-    // (§6.2.6.1p7), not indeterminate ones: a wider member read next is the stored bytes and some value
-    // in the rest. In the IR a byte nobody wrote is poison, and a load touching one is poison whole
-    // (`ir.md` § Poison), so each such byte is loaded and **frozen** in place, in pieces of 8, 4, 2 and
-    // 1 bytes: one written before keeps its value, one never written becomes some fixed value (D2102).
-    // A volatile member's bytes are left alone, as touching them would be accesses the program did not
-    // make.
-    settle_tail(*self, x: LV)
-        if x.tail == 0 || x.ty.q.is_volatile then return
+    // After a store to `x`, reached through a union, the bytes around it that the store leaves holding
+    // unspecified values (§6.2.6.1p6, p7), not indeterminate ones: in every union on the path, those
+    // past the union's member the path takes, and the padding of the structures inside one and of the
+    // value stored (D2220). A wider member read next is the stored bytes and some value in the rest. A
+    // volatile object's surroundings are left alone, as touching them would be accesses the program did
+    // not make.
+    settle(*self, x: LV)
+        if x.ty.q.is_volatile then return
 
-        val start = x.bf match
-            Some(bf) -> bf.bytes
-            None -> self.size_of(x.ty)
+        x.gaps match
+            Some(gs) -> for g in gs do self.settle_bytes(g.base, g.from, g.len)
+            None -> ()
+
+        if x.in_union
+            var holes: Buf[ByteRange] = buf()
+
+            self.tables.value_holes(x.ty, 0, holes)
+
+            for h in holes do self.settle_bytes(x.addr, h.from, h.len)
+    end settle
+
+    // Gives the `len` bytes from byte `from` past `base` fixed values. In the IR a byte nobody wrote is
+    // poison, and a load touching one is poison whole (`ir.md` § Poison), so each is loaded and
+    // **frozen** in place, in pieces of 8, 4, 2 and 1 bytes: one written before keeps its value, one
+    // never written becomes some value (D2102).
+    settle_bytes(*self, base: ir.ValueId, from: u64, len: u64)
         var done: u64 = 0
 
-        while done < x.tail
-            val left = x.tail - done
+        while done < len
+            val left = len - done
             val n: u64 = if left >= 8 then 8 elif left >= 4 then 4 elif left >= 2 then 2 else 1
-            val p = self.offset(x.addr, start + done)
+            val p = self.offset(base, from + done)
 
             self.b.store(self.b.freeze(self.b.load(self.m.int(u32(n * 8)), p, 1, false)), p, 1, false)
             done += n
-    end settle_tail
+    end settle_bytes
 
     // The alignment `x` is accessed at: its own where a packed record lowered it, else its type's.
     lv_align(self, x: LV) -> u32 = if x.align > 0 then u32(x.align) else self.align_of(x.ty)
@@ -685,10 +698,10 @@ impl Lowerer
             Unary(op, p) ->
                 if op != "*" then return LV(self.rv(e).v, ty)
 
-                val pv = self.rv(p)
+                val from = self.pointer_lv(p)
 
-                LV(pv.v, ty)
-            Index(base, index) -> LV(self.element_addr(base, index, e, false), ty)
+                LV(from.addr, ty, gaps = from.gaps, in_union = from.in_union)
+            Index(base, index) -> self.element_lv(base, index, e, false)
             Member(base, name, arrow) -> self.member(base, name, arrow, e)
             Generic(_, _) -> self.lv(self.c.checker.selected(e))
             CompoundLit(_, init) ->
@@ -743,17 +756,31 @@ impl Lowerer
 
     // `base.name` or `base->name`: the member's address, and for a bit-field the bytes holding it.
     member(*self, base: Expr, name: string, arrow: bool, e: Expr) -> LV
-        val bv = self.rv(base)
-        val rt = if arrow then pointee(bv.ty) else self.type_of(base)
+        val from = if arrow then self.pointer_lv(base) else self.record_lv(base)
+        val rt = if arrow then pointee(from.ty) else self.type_of(base)
 
         self.at(e.span.start)
 
         val id = rt.kind match
             TRecord(i) -> i
-            _ -> return LV(bv.v, self.type_of(e))
+            _ -> return LV(from.addr, self.type_of(e))
 
         val mb = self.tables.find_member(id, name).unwrap()
         val ty = qualified(self.type_of(e), rt.q)
+        var own: Buf[ByteRange] = buf()
+        val in_union = self.tables.member_gaps(id, name, from.in_union, 0, own)
+        var gaps = from.gaps
+
+        if !own.is_empty()
+            var all: Buf[Gap] = buf()
+
+            from.gaps match
+                Some(gs) -> for g in gs do all.push(g)
+                None -> ()
+
+            for r in own do all.push(Gap(from.addr, r.from, r.len))
+
+            gaps = Some(all)
 
         mb.width match
             Some(w) ->
@@ -762,7 +789,7 @@ impl Lowerer
 
                 val bytes = (shift + w + 7) / 8
 
-                LV(self.offset(bv.v, first), ty, Some(BitField(bytes, shift, w)), 0, self.tables.union_tail(id, name, first + bytes))
+                LV(self.offset(from.addr, first), ty, Some(BitField(bytes, shift, w)), 0, gaps, in_union)
             None ->
                 // A member of a packed record, or one `#pragma pack` capped, may sit below its type's
                 // alignment: it is accessed at what its record's alignment and its offset promise (D768).
@@ -772,9 +799,8 @@ impl Lowerer
                     a /= 2
 
                 val under = if a < u64(self.align_of(ty)) then a else 0
-                val tail = self.tables.union_tail(id, name, mb.offset + self.size_of(ty))
 
-                LV(self.offset(bv.v, mb.offset), ty, None, under, tail)
+                LV(self.offset(from.addr, mb.offset), ty, None, under, gaps, in_union)
     end member
 
     // `p` moved `n` bytes on inside its object.
@@ -811,11 +837,16 @@ impl Lowerer
     // The address of `base[index]` (either may be the pointer, §6.5.2.1p2). Under `-fcheck` an index
     // into an array whose length its type gives is checked against it and traps (D48): past the last
     // element for an access, past one beyond it for `&a[i]` (`address`).
-    element_addr(*self, base: Expr, index: Expr, e: Expr, address: bool) -> ir.ValueId
+    element_addr(*self, base: Expr, index: Expr, e: Expr, address: bool) -> ir.ValueId =
+        self.element_lv(base, index, e, address).addr
+
+    // `base[index]` as `element_addr` finds it, with what a store to it settles where the array is
+    // reached through a union.
+    element_lv(*self, base: Expr, index: Expr, e: Expr, address: bool) -> LV
         val bt = self.type_of(base)
         val (pe, ie) = if is_ptr(bt) || is_array(bt) then (base, index) else (index, base)
         val pt = self.type_of(pe)
-        val p = self.rv(pe)
+        val p = self.pointer_lv(pe)
         val i0 = self.rv(ie)
         val elem = self.type_of(e)
 
@@ -839,8 +870,60 @@ impl Lowerer
                         self.trap_if(self.b.cmp(if address then ir.CcUgt else ir.CcUge, i.v, bound))
                 _ -> ()
 
-        self.step(p.v, i, elem, false, e.span)
-    end element_addr
+        LV(self.step(p.addr, i, elem, false, e.span), elem, gaps = p.gaps, in_union = p.in_union)
+    end element_lv
+
+    // The pointer `e` gives, as an LV's `addr` of its pointer type. Where `e` names it by a path — an
+    // array that decays, or `&` of a member or an element — what a store through it settles comes too.
+    pointer_lv(*self, e: Expr) -> LV
+        val t = self.type_of(e)
+
+        if is_array(t)
+            e.kind match
+                Generic(_, _) -> return self.pointer_lv(self.c.checker.selected(e))
+                Name(_) -> ()
+                StrLit(_, _) -> ()
+                CompoundLit(_, _) -> ()
+                _ ->
+                    val x = self.lv(e)
+
+                    return LV(x.addr, ptr_to(element(x.ty)), gaps = x.gaps, in_union = x.in_union)
+
+        e.kind match
+            Unary(op, x) ->
+                if op == "&"
+                    x.kind match
+                        Member(_, _, _) ->
+                            val m = self.lv(x)
+
+                            return LV(m.addr, ptr_to(self.type_of(x)), gaps = m.gaps, in_union = m.in_union)
+                        Index(base, index) ->
+                            val m = self.element_lv(base, index, x, true)
+
+                            return LV(m.addr, ptr_to(self.type_of(x)), gaps = m.gaps, in_union = m.in_union)
+                        _ -> ()
+            _ -> ()
+
+        val v = self.rv(e)
+
+        LV(v.v, v.ty)
+    end pointer_lv
+
+    // The record `e` that a member is taken of, where it is, with what a store to the member settles on
+    // the way to it.
+    record_lv(*self, e: Expr) -> LV
+        val t = self.type_of(e)
+
+        if !is_atomic(t)
+            e.kind match
+                Generic(_, _) -> return self.record_lv(self.c.checker.selected(e))
+                Member(_, _, _) -> return self.lv(e)
+                Index(_, _) -> return self.lv(e)
+                Unary(op, _) -> if op == "*" then return self.lv(e)
+                _ -> ()
+
+        LV(self.rv(e).v, t)
+    end record_lv
 
     // The address `&x` gives.
     address_of(*self, x: Expr, e: Expr) -> V
@@ -1294,9 +1377,12 @@ impl Lowerer
 
             self.at(where)
 
-            if op == "=" then return self.atomic_write(x, self.conv_v(v, t, e.span), e.span)
+            val done = if op == "=" then self.atomic_write(x, self.conv_v(v, t, e.span), e.span)
+                else self.atomic_modify(base_op(op), x, v, false, e.span, where)
 
-            return self.atomic_modify(base_op(op), x, v, false, e.span, where)
+            self.settle(x)
+
+            return done
 
         if op == "="
             val v = self.rv(value)
@@ -1305,7 +1391,7 @@ impl Lowerer
 
             if is_record(t)
                 self.b.copy(x.addr, v.v, self.b.int(self.m.ptr_bits, i64.wrap(self.size_of(t))), self.align_of(t), true)
-                self.settle_tail(x)
+                self.settle(x)
 
                 return V(x.addr, t)
 
@@ -1349,7 +1435,12 @@ impl Lowerer
 
         self.at(where)
 
-        if is_atomic(x.ty) then return self.atomic_modify(if op == "++" then "+" else "-", x, V(self.int_value(t_int(), 1), t_int()), !prefix, e.span, where)
+        if is_atomic(x.ty)
+            val done = self.atomic_modify(if op == "++" then "+" else "-", x, V(self.int_value(t_int(), 1), t_int()), !prefix, e.span, where)
+
+            self.settle(x)
+
+            return done
 
         x.bf match
             Some(bf) ->
@@ -1360,6 +1451,7 @@ impl Lowerer
                     val next = if op == "++" then self.b.add(ir.OvWrap, raw, one) else self.b.sub(ir.OvWrap, raw, one)
 
                     self.store_bits(x, bf, next)
+                    self.settle(x)
 
                     val pt = self.tables.bit_field_promote(t, bf.width)
 
