@@ -15644,3 +15644,74 @@ count as a proof. Those are asked of each power instead, which is every case, at
 and the checker refuses them.
 **Alternatives:** *Run the checker as the table is built* — the record could not be wrong, but every compile
 would pay for a proof whose answer never changes, and a mistake in the checker would show in no diff.
+
+## D2395. A solver query is limited by z3's resource count, not by time
+*2026-12-23 · `opt/smt.sysl` `SOLVER_HEADER`, `FACT_CHECK_LIMIT`; `optimizer.md` § What is proved · D347, D701, D1102 · Decided (Claude, 2026-12-23, D2395)*
+
+**Question:** each query had a time limit (`:timeout`, 60 s, and 300 s for a fact query), so a loaded
+machine could answer `unknown` to a proof that holds. D701 refuses a proof whose verdict depends on the
+machine's load, and D1102 bought headroom without removing the dependence. What limits a query?
+**Decision:** `:rlimit`, z3's count of the work it has done. No query carries a time limit. With z3
+4.15.5 the allowance is per `check-sat`: each check of a script starts with the whole of it, inside and
+outside `push` and `pop`, and a check that used all of its allowance leaves the next one its own. A
+check that reaches it answers `unknown`, having used exactly the limit. The same script gives the same
+counts on every run, one z3 at a time or ten on a machine already loaded past its cores. The count does
+depend on what the script asked before: one query asked three times over used 784,915, then 767,497,
+then 741,581. So a limit is chosen with room, and is not a property of a query alone.
+**Alternatives:** *A longer time limit* — it moves the line and keeps the dependence. *Retry on
+`unknown`* — the verdict would still depend on the load, and a proof that fails would cost twice.
+*A limit on conflicts or decisions* — each bounds one engine's work, where `:rlimit` counts them all,
+the rewriter and bit-blaster included.
+**Why:** a proof tier is a gate, and a gate has to answer the same on the same tree.
+
+## D2396. The limits are ten times the largest passing check, at least
+*2026-12-23 · `opt/smt.sysl` · D2395 · Decided (Claude, 2026-12-23, D2396)*
+
+**Question:** what are the two limits?
+**Decision:** every script the driver's solver tests write was run again and the count read before and
+after each `check-sat`, with z3 4.15.5. The most a passing check of a rule, a derived rule or an
+encoding uses is 32,330,446 (a division rule at 32 bits): `SOLVER_HEADER` allows 400,000,000, twelve
+times that. The most a passing check of a fact or lemma query uses is 157,898,717: `FACT_CHECK_LIMIT`
+allows 1,600,000,000, ten times that. The margin covers what moves a count without moving the proof: a
+query added ahead of it in the same script, and a change to a transfer function's terms. A check that
+fails at its limit takes minutes (a passing one of 158 million took about two on a loaded machine), and
+only a broken tree pays it. The widths recorded for rules (D701) and facts (D1102) are unchanged: they
+were measured against a time, and every one of them is within the counts above. A width that the new
+allowance might reach is not recorded by this decision.
+**A new version of z3** counts differently, and its counts are to be measured again (`optimizer.md`
+§ What is proved says how).
+**Alternatives:** *One limit for both* — 1.6 thousand million would let a failing rule run four times
+as long before saying so. *Twice the largest* — a new rule ahead of the division rules in their batch,
+or a minor release of z3, could then fail a proof that holds.
+**Why:** the limit is there so that a check ends, not to measure how hard it is.
+
+## D2397. One run of z3 has an hour, and says so when it is stopped there
+*2026-12-23 · `driver/tests_solver.sysl` `SOLVER_TIME_LIMIT` · D2395 · Decided (Claude, 2026-12-23, D2397)*
+
+**Question:** a resource limit does not end a process that hangs, or one that does work z3 does not
+count. What does?
+**Decision:** `capture`'s time limit, an hour for one run; the longest run measured took about seven
+minutes on a loaded machine. Every test that asks z3 has two hours, past the 300 s a test has by
+default, so that neither a slow machine nor a failing proof is reported as the test's own timeout. A
+run stopped at the hour answers one line, "z3 was stopped after 3600000 ms, the time limit that guards
+against a hung process: no check has a verdict". The harness had read a stopped run as a finished one,
+since `capture` answers `Ok` with the status `TimedOut`: its verdicts so far were taken as the whole
+answer, and the failure said only that there were too few.
+**Alternatives:** *No time limit* — a hung z3 would hold the gate until someone looked. *Keep the
+verdicts given before the stop* — the check that was running is the one that matters, and the line
+that says why the run has none is what a reader needs first.
+
+## D2398. An `unknown` says which check it was and what it used
+*2026-12-23 · `driver/tests_solver.sysl` `solver_script`, `read_solver` · D2395 · Decided (Claude, 2026-12-23, D2398)*
+
+**Question:** z3 answers `unknown` with no word of which check, or why.
+**Decision:** the harness asks z3 for its resource count before and after each `check-sat`, and for its
+reason after. An `unknown` reads "unknown: check 2 of query 2 of 3 used 1000 resources of a limit of
+1000 (z3: …)", with the limit in force at that check. The count is what tells a limit reached from a
+query z3 gave up on, since its reason does not: it is `sat.canceled` for some checks stopped at their
+limit and "no reason given" for others. A line z3 prints that is no part of an answer (an `error`), or
+a run that ends with verdicts missing, is one answer saying so, since the verdicts after the gap would
+be read as those of other checks. `answers` prints the count of checks and the most any used.
+**Alternatives:** *Read `(get-info :all-statistics)`* — it gives the same count among some forty other
+figures to be skipped. *Put a name in each query with `(echo …)`* — every writer of a query would have
+to carry it, and the caller already knows the names by position.

@@ -337,8 +337,8 @@ and unions valid only in a scope, which are not needed.)*
   width each part is proved at; a node at a width not on the list, or above its record, gets no fact
   of that part. Every part is proved at every width but a product's (bits to 8 or 13, range to 8,
   soundness to 13 or 16), `div.u.poison`'s range (13), `rem.u.poison`'s bits and range (16) and
-  `popcnt`'s range (32), where z3 gives no answer within a minute above; none was refuted. The proofs
-  run in the gate (`driver/tests_fact_solver.sysl`), with eighteen planted wrong transfer functions
+  `popcnt`'s range (32), where z3 gave no answer within a minute above when the record was measured;
+  none was refuted. The proofs, limited by z3's resource count (§ What is proved, D2395), run in the gate (`driver/tests_fact_solver.sysl`), with eighteen planted wrong transfer functions
   that must be refused. Constants' facts, slot, `alloca` and global addresses, and a leaf's soundness
   are axioms. *(Until D1100, facts were held to the interpreter at `i1`–`i4` and used at every width
   to 64 — D695.)*
@@ -535,6 +535,28 @@ Three proof tiers, the same three as selection rules have (D153), and a rule sta
 match touches is within the exhaustive tier, or every one is a solver width the rule records. So the
 proof and the use cannot drift apart. All three tiers run in every `sysl test`; the solver's needs
 `z3` on `PATH`.
+
+**A query is limited by what z3 does, not by how long it takes** (**Decided (Claude, 2026-12-23,
+D2395):**). Each `check-sat` is given an allowance of z3's resource count (`:rlimit`), which is the
+same on every run of the same script, so a loaded machine cannot turn a proof into `unknown`. The
+limits and the largest passing check, measured with **z3 4.15.5** (D2396):
+
+| queries | most a passing check uses | limit a check |
+|---|---|---|
+| rules, derived rules, encodings (`SOLVER_HEADER`) | 32,330,446 | 400,000,000 |
+| facts and their lemmas (`FACT_CHECK_LIMIT`) | 157,898,717 | 1,600,000,000 |
+
+An `unknown` answer names its query and check, the resources used and the limit (D2398). One run of
+z3 also has an hour, which only a hung process reaches, and a run stopped there says it is no verdict
+(D2397).
+
+**A new version of z3 counts differently.** After one, run the driver's solver tests. Where they
+pass, the limits still hold: take the measurements again and update the table, to know the margin
+left. Where a check answers `unknown` at its limit, measure that check with no limit (`(set-option
+:rlimit 0)` in its query) and raise the limit to at least ten times the largest, or, if the check no
+longer finishes, lower the width recorded for the rule or the fact as D701 does. The counts are read
+with `(get-info :rlimit)` before and after a `check-sat`; the harness does that for every check
+(`driver/tests_solver.sysl`), and a test reads the largest from `solve`'s answer.
 
 **The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 74 of the table's 140 rules, so they
 fire at `i13`, `i100` and `i128` as at `i32`. Its normal form is a polynomial with integer
