@@ -36,7 +36,7 @@ struct Sym
     kind: SymKind
     ty: CType
     // An enumerator's value.
-    value: i64
+    value: BigInt
     span: Span
     linkage: Linkage
     // A function with a body, or an object with an initializer.
@@ -559,6 +559,8 @@ impl Checker
         "unsigned long" -> t_int_of(ULong)
         "long long" -> t_int_of(LLong)
         "unsigned long long" -> t_int_of(ULLong)
+        "__int128" -> t_int_of(Int128)
+        "unsigned __int128" -> t_int_of(UInt128)
         "float" -> t_float_of(Float)
         "double" -> t_float_of(Double)
         "long double" -> t_float_of(LDouble)
@@ -941,10 +943,12 @@ impl Checker
 
         // C99 §6.7.2.1p4 leaves every bit-field type past `_Bool`, `int` and `unsigned int` to the
         // implementation; this one takes every integer type as wide as `long` or narrower: on Darwin
-        // all of them, as clang does. A bit-precise type of any width may be one (C23 §6.7.3.2p5).
+        // all of them, as clang does. A bit-precise type of any width may be one (C23 §6.7.3.2p5), and
+        // so may `__int128` where the target has it.
         val most = self.tables.target.bits(Long)
+        val k = self.tables.int_kind(dd.ty)
 
-        if !is_bitint(dd.ty) && self.tables.target.bits(self.tables.int_kind(dd.ty)) > most then
+        if !is_bitint_kind(k) && !is_int128_kind(k) && self.tables.target.bits(k) > most then
             self.err(dd.span, s"${what} has the type '${self.show(dd.ty)}', and a bit-field's type is at most ${most} bits wide")
             return None
 
@@ -953,7 +957,7 @@ impl Checker
         v match
             None -> return None
             Some(n) ->
-                val bits = self.tables.target.bits(self.tables.int_kind(dd.ty))
+                val bits = self.tables.target.bits(k)
 
                 if n < 0 then
                     self.err(w.span, s"the width of ${what} is negative")
@@ -1064,59 +1068,83 @@ impl Checker
             None -> ()
     end redefine_enum
 
-    // The enumerators of the enum `id` before C23: each an `int`, but that a header may give one only
-    // `unsigned int` holds (D787).
+    // The enumerators of the enum `id` before C23: each an `int`, but that a header may give one `int`
+    // does not hold, as clang lets a system header (the SDK's `IPC_OTYPE_UNKNOWN = ~0u` and
+    // `DISPATCH_WALLTIME_NOW = ~1ull`). Then the enum's compatible type is the first that holds them all
+    // (`enum_kind`), and every enumerator has it, as clang's have (D2208).
     private int_enumerators(*self, id: usize, es: Buf[Enumerator])
         val info = self.tables.enums[id]
-        var next: i64 = 0
-        // The first enumerator past `int`'s range that a header may write (D787).
-        var wide: Option[Span] = None
+        var next = from_int(0)
+        var lo = from_int(0)
+        var hi = from_int(0)
+        var syms: Buf[&Sym] = buf()
 
         for i in 0..<es.len()
             es[i].value match
                 Some(e) ->
-                    self.constant(e, s"the value of enumerator '${es[i].name}'") match
-                        Some(v) -> next = v
+                    // At its whole width: 64 bits of an unsigned value can read as one `int` holds.
+                    self.big_constant(e, s"the value of enumerator '${es[i].name}'") match
+                        Some((v, _)) -> next = v
                         None -> ()
                 None -> ()
 
-            var ty = t_int()
-
-            if next < self.tables.target.min(IInt) || next > self.tables.target.max(IInt) then
-                // A header may give an enumerator a value only `unsigned int` holds, as clang lets
-                // a system header (the SDK's `IPC_OTYPE_UNKNOWN = ~0u`): the enumerator is an
-                // `unsigned int`, and so is the enum's compatible type (D787).
-                if self.in_header(es[i].span) && next > 0 && next <= self.tables.target.max(UInt) then
-                    ty = t_uint()
-
-                    if wide.is_none() then wide = Some(es[i].span)
-                else
+            if !self.holds(IInt, next) then
+                if !self.in_header(es[i].span) then
                     self.err(es[i].span, s"the value of enumerator '${es[i].name}' (${next}) does not fit 'int'")
-                    next = 0
+                    next = from_int(0)
+                elif !self.holds(LLong, next) && !self.holds(ULLong, next) then
+                    self.err(es[i].span, s"the value of enumerator '${es[i].name}' (${next}) does not fit in 64 bits")
+                    next = from_int(0)
 
-            if next < 0 then info.signed = true
+            if next < lo then lo = next
 
-            self.declare_enumerator(es[i], ty, next)
-            next += 1
+            if next > hi then hi = next
 
-        if info.signed then
-            wide match
-                Some(w) -> self.err(w, "an enum's values need both a negative 'int' and an 'unsigned int' beyond 'int': no type holds them all")
-                None -> ()
+            syms.push(self.declare_enumerator(es[i], if self.holds(IInt, next) then t_int() else t_int_of(self.enum_kind(next, next)), next))
+            next = next + from_int(1)
+
+        info.signed = lo.sign() < 0
+
+        if !self.holds(IInt, lo) || !self.holds(IInt, hi) then
+            val kind = self.settle_wide(info, lo, hi)
+
+            for i in 0..<syms.len()
+                syms[i].ty = t_int_of(kind)
     end int_enumerators
+
+    // The compatible type of an enum with no fixed type whose values are from `lo` to `hi`, not all of
+    // which `int` holds: the first of `unsigned int`, `unsigned long`, `unsigned long long` — `long`,
+    // `long long` with a negative value among them — that holds them, the last where none does.
+    private enum_kind(self, lo: BigInt, hi: BigInt) -> IntKind
+        if lo.sign() < 0 then return if self.holds(Long, lo) && self.holds(Long, hi) then Long else LLong
+
+        if self.holds(UInt, hi) then UInt elif self.holds(ULong, hi) then ULong else ULLong
+    end enum_kind
+
+    // Gives the enum `info` that type, and refuses values no type holds together.
+    private settle_wide(*self, info: &EnumInfo, lo: BigInt, hi: BigInt) -> IntKind
+        val kind = self.enum_kind(lo, hi)
+
+        if !self.holds(kind, lo) || !self.holds(kind, hi) then
+            self.err(info.span, "enumeration values exceed range of largest integer")
+
+        info.wide = Some(kind)
+        info.signed = self.tables.target.signed(kind)
+        kind
+    end settle_wide
 
     // The enumerators of the enum `id` without a fixed underlying type, as C23 types them
     // (§6.7.3.3p12-p15). While the list is read, one whose value `int` holds where it is written is an
     // `int`, another has its expression's type, and one not written has the type of the one before, or
     // the next wider type of the same signedness that holds it. Afterwards every one is an `int` where
-    // `int` holds them all, and otherwise has the enum's type, whose compatible type is the first of
-    // `unsigned int`, `unsigned long`, `unsigned long long` — `long`, `long long` with a negative
-    // value among them — that holds them all.
+    // `int` holds them all, and otherwise has the enum's type, whose compatible type is the first that
+    // holds them all (`enum_kind`). `__int128` is none of the standard's integer types, so no
+    // enum takes it unless written: a value past 64 bits is refused (D2204).
     private wide_enumerators(*self, id: usize, es: Buf[Enumerator])
         val info = self.tables.enums[id]
-        var next: i128 = 0
-        var lo: i128 = 0
-        var hi: i128 = 0
+        var next = from_int(0)
+        var lo = from_int(0)
+        var hi = from_int(0)
         var prev = t_int()
         var syms: Buf[&Sym] = buf()
 
@@ -1125,10 +1153,15 @@ impl Checker
 
             es[i].value match
                 Some(e) ->
-                    self.typed_constant(e, s"the value of enumerator '${es[i].name}'") match
+                    val what = s"the value of enumerator '${es[i].name}'"
+
+                    self.big_constant(e, what) match
                         Some((v, vt)) ->
-                            next = self.value_of(v, vt)
-                            ty = if self.holds(IInt, next) then t_int() else unqual(vt)
+                            if self.holds(LLong, v) || self.holds(ULLong, v) then
+                                next = v
+                                ty = if self.holds(IInt, next) then t_int() else unqual(vt)
+                            else
+                                self.err(e.span, s"${what} (${v}) does not fit in 64 bits")
                         None -> ()
                 None ->
                     if i > 0 && !self.holds(self.tables.int_kind(prev), next) then
@@ -1136,41 +1169,30 @@ impl Checker
                             Some(k) -> ty = t_int_of(k)
                             None ->
                                 self.err(es[i].span, s"incremented enumerator value ${next} is not representable in the largest integer type")
-                                next = 0
+                                next = from_int(0)
                                 ty = t_int()
 
             if next < lo then lo = next
 
             if next > hi then hi = next
 
-            syms.push(self.declare_enumerator(es[i], ty, i64.wrap(next)))
-            info.consts.push(EnumValue(es[i].name, i64.wrap(next)))
+            syms.push(self.declare_enumerator(es[i], ty, next))
+            info.consts.push(EnumValue(es[i].name, next))
             prev = ty
-            next += 1
+            next = next + from_int(1)
 
-        info.signed = lo < 0
+        info.signed = lo.sign() < 0
 
         // Where `int` holds every value, each enumerator was typed `int` as it was read.
         if !self.holds(IInt, lo) || !self.holds(IInt, hi) then
-            var kind = UInt
-
-            if lo < 0 then
-                kind = if self.holds(Long, lo) && self.holds(Long, hi) then Long else LLong
-
-                if !self.holds(kind, lo) || !self.holds(kind, hi) then
-                    self.err(info.span, "enumeration values exceed range of largest integer")
-            elif !self.holds(UInt, hi) then
-                kind = if self.holds(ULong, hi) then ULong else ULLong
-
-            info.wide = Some(kind)
-            info.signed = self.tables.target.signed(kind)
+            val _ = self.settle_wide(info, lo, hi)
 
             for i in 0..<syms.len()
                 syms[i].ty = ctype(TEnum(id))
     end wide_enumerators
 
     // Declares the enumerator `en` with its type and value, and returns its symbol.
-    private declare_enumerator(*self, en: Enumerator, ty: CType, value: i64) -> &Sym
+    private declare_enumerator(*self, en: Enumerator, ty: CType, value: BigInt) -> &Sym
         val s: &Sym = Sym(en.name, SymKind.EnumConst, ty, value, en.span, Linkage.NoLinkage, true, false, false)
 
         s.deprecated = self.enumerator_deprecation(en.attrs)
@@ -1178,22 +1200,13 @@ impl Checker
         s
     end declare_enumerator
 
-    // The value whose bits `v` are, of the integer type `ty`.
-    private value_of(self, v: i64, ty: CType) -> i128 =
-        if v < 0 && !self.tables.target.signed(self.tables.int_kind(ty)) then i128(v) + (i128(1) << 64) else i128(v)
-
     // Whether the kind `k` holds `v`.
-    private holds(self, k: IntKind, v: i128) -> bool
-        val target = self.tables.target
-
-        if !target.signed(k) then return v >= 0 && v <= i128(target.umax(k))
-
-        v >= i128(target.min(k)) && v <= i128(target.max(k))
-    end holds
+    private holds(self, k: IntKind, v: BigInt) -> bool =
+        v >= self.tables.target.min_value(k) && v <= self.tables.target.max_value(k)
 
     // The wider type an enumerator not written takes when the type of the one before cannot hold its
     // value (§6.7.3.3p12), of the same signedness.
-    private wider_kind(self, prev: IntKind, v: i128) -> Option[IntKind]
+    private wider_kind(self, prev: IntKind, v: BigInt) -> Option[IntKind]
         val signed = self.tables.target.signed(prev)
         val first = if signed then Long else ULong
         val second = if signed then LLong else ULLong
@@ -1304,10 +1317,10 @@ impl Checker
         val info = self.tables.enums[id]
         val k = info.fixed.unwrap()
         val target = self.tables.target
-        val hi = i128(target.umax(k))
-        val lo = if target.signed(k) then -hi - 1 else i128(0)
+        val hi = target.max_value(k)
+        val lo = target.min_value(k)
         val c23 = target.std.at_least(CStd.C23)
-        var next: i128 = 0
+        var next = from_int(0)
 
         info.defined = true
         info.defining = true
@@ -1315,8 +1328,8 @@ impl Checker
         for i in 0..<es.len()
             es[i].value match
                 Some(e) ->
-                    self.typed_constant(e, s"the value of enumerator '${es[i].name}'") match
-                        Some((v, ty)) -> next = self.value_of(v, ty)
+                    self.big_constant(e, s"the value of enumerator '${es[i].name}'") match
+                        Some((v, _)) -> next = v
                         None -> next = lo
                 None -> ()
 
@@ -1330,9 +1343,9 @@ impl Checker
 
                 next = lo
 
-            self.declare_enumerator(es[i], ctype(TEnum(id)), i64.wrap(next))
-            info.consts.push(EnumValue(es[i].name, i64.wrap(next)))
-            next += 1
+            self.declare_enumerator(es[i], ctype(TEnum(id)), next)
+            info.consts.push(EnumValue(es[i].name, next))
+            next = next + from_int(1)
 
         info.defining = false
     end fixed_enumerators
@@ -1477,7 +1490,7 @@ impl Checker
                     var proto: Option[usize] = None
 
                     if pd.name != "" then
-                        val s: &Sym = Sym(pd.name, SymKind.Object, pd.ty, 0, pd.span, Linkage.NoLinkage, false, false,
+                        val s: &Sym = Sym(pd.name, SymKind.Object, pd.ty, from_int(0), pd.span, Linkage.NoLinkage, false, false,
                             params[i].specs.storage == "register")
 
                         proto = Some(self.declare_ordinary(s))
@@ -1656,7 +1669,7 @@ impl Checker
 
                 self.no_label(item.decl, "a typedef")
 
-                val s: &Sym = Sym(dd.name, SymKind.Typedef, dd.ty, 0, dd.span, Linkage.NoLinkage, true, false, false)
+                val s: &Sym = Sym(dd.name, SymKind.Typedef, dd.ty, from_int(0), dd.span, Linkage.NoLinkage, true, false, false)
                 val idx = self.declare_ordinary(s)
 
                 if idx < self.syms.len() then self.syms[idx].deprecated = merged(self.syms[idx].deprecated, asks.std.deprecation())
@@ -1806,8 +1819,11 @@ impl Checker
     // declaration an error when it is 0, which quotes the message (p2) as clang words it; C23's
     // assertion without a message (§6.7.12) says only that it failed.
     static_assert(*self, a: StaticAssert)
-        self.constant(a.cond, "the expression of a '_Static_assert'") match
-            Some(0) ->
+        // At any width: `__int128` and `_BitInt` constants past 64 bits are as true as any.
+        self.big_constant(a.cond, "the expression of a '_Static_assert'") match
+            Some((n, _)) ->
+                if !n.is_zero() then return
+
                 val message = a.message match
                     Some(m) -> m.kind match
                         StrLit(bytes, enc) -> ": " + literal_text(bytes.view(), enc)
@@ -1815,7 +1831,7 @@ impl Checker
                     None -> ""
 
                 self.err(a.cond.span, s"static assertion failed${message}")
-            _ -> ()
+            None -> ()
     end static_assert
 
     // A declaration of the object `s`, its earlier declarations already merged into `s`, whose
@@ -1977,7 +1993,7 @@ impl Checker
 
         val linkage = self.linkage_of(dd.name, storage, file_scope, true)
         val ty = if defined then self.old_style_type(dd) else dd.ty
-        val s: &Sym = Sym(dd.name, SymKind.Function, ty, 0, dd.span, linkage, defined, true, false)
+        val s: &Sym = Sym(dd.name, SymKind.Function, ty, from_int(0), dd.span, linkage, defined, true, false)
         val idx = self.declare_ordinary(s)
 
         if idx < self.syms.len() && self.syms[idx].kind == SymKind.Function then
@@ -2082,7 +2098,7 @@ impl Checker
             size_at: Span, thread: bool, pre: Option[EInfo], constexpr_: bool) -> usize
         val linkage = self.linkage_of(dd.name, storage, file_scope, false)
         val is_static = file_scope || storage == "static" || storage == "extern"
-        val s: &Sym = Sym(dd.name, SymKind.Object, dd.ty, 0, dd.span, linkage, init.is_some(), is_static, storage == "register",
+        val s: &Sym = Sym(dd.name, SymKind.Object, dd.ty, from_int(0), dd.span, linkage, init.is_some(), is_static, storage == "register",
             is_thread = thread)
         var folding = false
 
@@ -2426,7 +2442,7 @@ impl Checker
             // A definition's parameters have sizes the body can evaluate (§6.7.5.2p4); clang's text.
             if p.star then self.err(p.span, "variable length array must be bound in function definition")
 
-            val s: &Sym = Sym(p.name, SymKind.Object, p.ty, 0, p.span, Linkage.NoLinkage, true, false, false)
+            val s: &Sym = Sym(p.name, SymKind.Object, p.ty, from_int(0), p.span, Linkage.NoLinkage, true, false, false)
             // An unnamed one is a symbol no name finds.
             var idx = self.syms.len()
 
@@ -2449,7 +2465,7 @@ impl Checker
 
         // `__func__`, as if `static const char __func__[] = "name";` opened the body (§6.4.2.2).
         val func_name = CType(TArray(qualified(t_char(), Quals(true, false, false)), Some(u64(dd.name.len + 1)), None), no_quals())
-        val fs: &Sym = Sym("__func__", SymKind.Object, func_name, 0, dd.span, Linkage.NoLinkage, true, true, false)
+        val fs: &Sym = Sym("__func__", SymKind.Object, func_name, from_int(0), dd.span, Linkage.NoLinkage, true, true, false)
 
         self.declare_ordinary(fs)
         self.ret = ret

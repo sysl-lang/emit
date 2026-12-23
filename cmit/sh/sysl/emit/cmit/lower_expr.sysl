@@ -1,7 +1,7 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
-import sysl.math.bigint.{BigInt, from_int, shl, shr}
+import sysl.math.bigint.{BigInt, from_int, from_u64, shl, shr}
 import sh.sysl.parsing.Span
 import sh.sysl.emit.ir as ir
 
@@ -69,7 +69,8 @@ impl Lowerer
         None -> t_error()
 
     // The value of the integer constant `e`, if the checker found one, as its 64-bit pattern (`low64`):
-    // the whole value of every type but a `_BitInt` wider than 64 bits, whose constants `big_of` reads.
+    // the whole value of every type but a `_BitInt` wider than 64 bits and `__int128`, whose constants
+    // `big_of` reads.
     value_of(self, e: Expr) -> Option[i64] = self.c.typed_of(e) match
         Some(t) -> if is_integer(t.ty) then small(t.value) else None
         None -> None
@@ -138,7 +139,10 @@ impl Lowerer
             Some(v) -> return convert_float_value(self.single(unqual(self.type_of(x))), self.single(t), v)
             None -> ()
 
-        float_of_int(self.t, self.tables.int_kind(unqual(self.type_of(x))), self.value_of(x).unwrap_or(0), self.single(t))
+        self.big_of(x) match
+            Some(n) -> float_of_value(n, self.single(t))
+            None -> 0.0
+    end real_in
 
     // Whether the folded `x` converts to the floating type `t` raising nothing.
     private converts_exactly(*self, x: Expr, t: CType) -> bool
@@ -148,9 +152,11 @@ impl Lowerer
             Some(v) -> return float_converts_exactly(self.single(xt), self.single(t), v)
             None -> ()
 
-        self.value_of(x) match
-            Some(n) -> int_converts_exactly(self.t, self.tables.int_kind(xt), n, self.single(t))
+        // At any width: a value past 64 bits has bits its low half does not show.
+        self.big_of(x) match
+            Some(n) -> int_exact_in_float(n, self.single(t))
             None -> false
+    end converts_exactly
 
     // Whether the floating constant the checker folded `e` to stands for `e`: a constant does, as do
     // `<math.h>`'s values; an operation does where its operands do and computing it raised nothing; a
@@ -209,7 +215,7 @@ impl Lowerer
             val v = self.fvalue_of(x).unwrap_or(0.0)
             val k = self.tables.int_kind(unqual(self.type_of(e)))
 
-            k == Bool || (v == v.trunc() && real(int_of_float(self.t, k, v)) == v)
+            k == Bool || (v == v.trunc() && float_of_value(value_of_float(self.t, k, v), false) == v)
         Unary(op, x) -> if op == "!" && is_floating(unqual(self.type_of(x))) then self.exact_fold(x) else true
         _ -> true
 
@@ -232,16 +238,17 @@ impl Lowerer
             _ -> None
         _ -> None
 
-    // The value of `v` when it is a constant of integer C type `t`, read by `t`'s sign.
-    const_int(*self, v: ir.ValueId, t: CType) -> Option[i64]
-        val have = self.m.int_bits(self.b.type_of(v))
-        val w = self.const_word(v) match
-            Some(w) -> w
-            None -> return None
+    // The value of `v`, whole, when it is a constant of integer C type `t`, read by `t`'s sign.
+    const_int(self, v: ir.ValueId, t: CType) -> Option[BigInt] = self.b.f.value_at(v).def match
+        ir.DConst(c) -> self.m.const_at(c) match
+            ir.CInt(_, ws) ->
+                var n = from_int(0)
 
-        if have == 0 || have > 64 then return None
+                for i in 0..<ws.len() do n = n + shl(from_u64(ws[i]), 64 * i)
 
-        Some(if self.signed(t) && have > 1 && have < 64 then i64.wrap(w << u64(64 - have)) >> i64(64 - have) else i64.wrap(w))
+                Some(self.t.wrap_value(self.tables.int_kind(t), n))
+            _ -> None
+        _ -> None
     end const_int
 
     // A conversion to or from a floating type (§6.3.1.2, §6.3.1.4, §6.3.1.5), `rne ignore`:
@@ -266,10 +273,7 @@ impl Lowerer
             // Where `FENV_ACCESS` is on a constant is converted here only when that is exact (F.8.4,
             // D555); otherwise the conversion runs, rounding by the mode in force and raising inexact.
             self.const_int(x.v, x.ty) match
-                Some(n) ->
-                    val f = float_of_int(self.t, self.tables.int_kind(x.ty), n, self.single(to))
-
-                    if !self.strict || int_converts_exactly(self.t, self.tables.int_kind(x.ty), n, self.single(to)) then return self.float_value(to, f)
+                Some(n) -> if !self.strict || int_exact_in_float(n, self.single(to)) then return self.float_value(to, float_of_value(n, self.single(to)))
                 None -> ()
 
             return self.b.itof(self.signed(x.ty), self.value_type(to, Span(0, 0)), env, x.v)
@@ -350,7 +354,7 @@ impl Lowerer
         if is_ptr(to)
             if from_ptr then return x.v
 
-            if self.value_is(x, 0) then return self.b.null_ptr()
+            if self.is_zero_const(x) then return self.b.null_ptr()
 
             val wide = self.resize(x.v, self.signed(x.ty), self.m.ptr_bits)
 
@@ -370,10 +374,14 @@ impl Lowerer
             _ -> None
         _ -> None
 
-    // Whether `x` is the constant `k`.
-    value_is(self, x: V, k: i64) -> bool = self.b.f.value_at(x.v).def match
+    // Whether `x` is the integer constant 0, of any width.
+    is_zero_const(self, x: V) -> bool = self.b.f.value_at(x.v).def match
         ir.DConst(c) -> self.m.const_at(c) match
-            ir.CInt(_, ws) -> ws.len() == 1 && ws[0] == u64.wrap(k)
+            ir.CInt(_, ws) ->
+                for w in ws
+                    if w != 0 then return false
+
+                true
             _ -> false
         _ -> false
 
