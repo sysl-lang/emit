@@ -1,0 +1,616 @@
+module sh.sysl.emit.cmit
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
+import sh.sysl.emit.ir as ir
+import sh.sysl.emit.opt.{OptLevel, O0, O1, O2, optimise, module_phase}
+
+// C23 part 18, the hosted wrappers: `<string.h>`, `<stdlib.h>`, `<time.h>` and `<wchar.h>` over the
+// SDK's own (D1653, D2160-D2166), `__builtin_memset_explicit`, the generic searches' result types,
+// and each version macro.
+
+private val h23 = with_std(darwin_arm64(), CStd.C23)
+
+private fine(text: string) = assert_eq(hdr_diags(CStd.C23, text), "")
+
+private fine17(text: string) = assert_eq(hdr_diags(CStd.C17, text), "")
+
+private refused(text: string, want: string) = assert_eq(hdr_diags(CStd.C23, text), want)
+
+// `text` runs as C23 printing `out`: in the interpreter, at `-O1` in it and compiled for the machine.
+private runs(text: string, out: string) = assert_eq(ran_with(text, LowerOptions(), h23, headers = true), s"${out}ret i32 0")
+
+// `text` compiled for the machine at `-O0` and `-O1`, printing `out`: for a program that calls
+// libSystem.
+private runs_natively(text: string, out: string)
+    for level in [O0, O1, O2]
+        val l = lowered_unit(text, LowerOptions(), h23, true)
+
+        assert_eq(l.diagnostics(), "")
+        assert_eq(native_ran_at(l.m, level), s"exit 0\n${out}")
+end runs_natively
+
+// The module `text` lowers to, optimised at `level`, as text.
+private optimised_text(text: string, level: OptLevel) -> string
+    val l = lowered_unit(text, LowerOptions(), h23, true)
+
+    assert_eq(l.diagnostics(), "")
+    module_phase(l.m, level)
+    assert_eq(optimise(l.m, level, (name: string) -> ir.verify_text(l.m)), "")
+    ir.print_module(l.m)
+end optimised_text
+
+private lines_with(text: string, part: string) -> u32
+    var n = u32(0)
+
+    for line in text.split("\n")
+        if line.contains(part) then n = n + 1
+
+    n
+end lines_with
+
+// -- memset_explicit ------------------------------------------------------------------------------
+
+private val FILL_PROGRAM = raw"""
+    #include <string.h>
+    int putchar(int);
+    static void show(const char *s, int n) { for (int i = 0; i < n; i++) putchar(s[i]); putchar('\n'); }
+    int main(void) {
+        char a[8] = "abcdefg";
+        if (memset_explicit(a + 2, 'x', 3) != a + 2) return 1;
+        show(a, 7);
+        memset_explicit(a, 'y', 0);
+        show(a, 7);
+        memset_explicit(a + 6, 0x141, 1);
+        show(a, 7);
+        if (memset_explicit((void *)0, 1, 0) != (void *)0) return 2;
+        long long w[2] = { 0, 0 };
+        memset_explicit(w, -1, sizeof w);
+        putchar(w[0] == -1 && w[1] == -1 ? 'y' : 'n');
+        putchar('\n');
+        return 0;
+    }
+    """
+
+@test
+memset_explicit_fills_exactly_its_bytes() = runs(FILL_PROGRAM, "abxxxfg\nabxxxfg\nabxxxfA\ny\n")
+
+// The object is never read after the fill, and every level keeps the volatile store.
+memset_explicit_stays_when_the_object_is_dead()
+    val text = raw"""
+        void take(char *);
+        void wipe(void) {
+            char secret[16];
+            take(secret);
+            __builtin_memset_explicit(secret, 0, sizeof secret);
+        }
+        void local(void) {
+            char secret[16];
+            __builtin_memset_explicit(secret, 7, sizeof secret);
+        }
+        """ + "\n"
+
+    for level in [O0, O1, O2]
+        // One volatile store in each function's fill loop.
+        assert_eq(s"${lines_with(optimised_text(text, level), "store.volatile")}", "2")
+
+// Through the header, where the function may be inlined into each caller or stay a call of it.
+@test
+memset_explicit_of_the_header_stays_when_the_object_is_dead()
+    val text = "#include <string.h>\nvoid local(void) { char secret[16]; memset_explicit(secret, 7, sizeof secret); }\n"
+
+    for level in [O0, O1, O2]
+        val m = optimised_text(text, level)
+
+        val body = m.split("func @local")[1].split("\n}")[0]
+
+        assert(lines_with(m, "store.volatile") >= 1)
+        assert(body.contains("store.volatile") || body.contains("@memset_explicit"))
+
+// The control: an ordinary store into an object nothing reads again is removed.
+@test
+a_plain_store_to_a_dead_object_is_removed()
+    val m = optimised_text("void local(void) { char secret[2]; secret[0] = 1; secret[1] = 2; }\n", O2)
+
+    assert_eq(lines_with(m, "store"), u32(0))
+
+// The builtin converts its arguments as a prototype would, and evaluates each once.
+@test
+memset_explicit_evaluates_each_argument_once()
+    runs(raw"""
+        #include <string.h>
+        int putchar(int);
+        static int calls;
+        static char a[4];
+        static char *where(void) { calls += 1; return a; }
+        static int what(void) { calls += 10; return 'z'; }
+        static unsigned char many(void) { calls += 100; return 3; }
+        int main(void) {
+            __builtin_memset_explicit(where(), what(), many());
+            putchar(calls == 111 ? 'y' : 'n'); putchar(a[0]); putchar(a[2]); putchar(a[3] == 0 ? 'y' : 'n'); putchar('\n');
+            return 0;
+        }
+        """ + "\n", "yzzy\n")
+
+@test
+memset_explicit_has_its_address_and_parenthesised_name()
+    runs(raw"""
+        #include <string.h>
+        int putchar(int);
+        int main(void) {
+            void *(*f)(void *, int, size_t) = memset_explicit;
+            char a[3] = "ab";
+            f(a, 'q', 1);
+            (memset_explicit)(a + 1, 'r', 1);
+            putchar(a[0]); putchar(a[1]); putchar('\n');
+            return 0;
+        }
+        """ + "\n", "qr\n")
+
+@test
+the_memset_explicit_builtin_refuses_the_wrong_arguments()
+    refused("void f(char *p) { __builtin_memset_explicit(p, 0); }\n", "t.c:1:19: '__builtin_memset_explicit' takes 3 arguments, not 2\n")
+    refused("void f(char *p) { __builtin_memset_explicit(p, 0, 1, 2); }\n", "t.c:1:19: '__builtin_memset_explicit' takes 3 arguments, not 4\n")
+    refused("void f(void) { __builtin_memset_explicit(); }\n", "t.c:1:16: '__builtin_memset_explicit' takes 3 arguments, not 0\n")
+    refused("struct s { int x; } v;\nvoid f(char *p) { __builtin_memset_explicit(v, 0, 1); }\n",
+        "t.c:2:45: incompatible types in argument 1 of '__builtin_memset_explicit': 'void *' from 'struct s'\n")
+    refused("struct s { int x; } v;\nvoid f(char *p) { __builtin_memset_explicit(p, v, 1); }\n",
+        "t.c:2:48: incompatible types in argument 2 of '__builtin_memset_explicit': 'int' from 'struct s'\n")
+    refused("struct s { int x; } v;\nvoid f(char *p) { __builtin_memset_explicit(p, 0, v); }\n",
+        "t.c:2:51: incompatible types in argument 3 of '__builtin_memset_explicit': 'unsigned long' from 'struct s'\n")
+
+@test
+the_memset_explicit_builtin_refuses_a_const_object()
+    assert(hdr_diags(CStd.C23, "void f(const char *p) { __builtin_memset_explicit(p, 0, 1); }\n").contains("t.c:1:51: "))
+
+@test
+the_memset_explicit_builtin_has_no_value()
+    assert(hdr_diags(CStd.C23, "int f(char *p) { return __builtin_memset_explicit(p, 0, 1); }\n").starts_with("t.c:1:"))
+    fine("#if !__has_builtin(__builtin_memset_explicit)\n#error no\n#endif\n")
+
+// -- the generic searches -------------------------------------------------------------------------
+
+private val SEARCHES = ["memchr", "strchr", "strpbrk", "strrchr", "strstr", "bsearch", "wcschr", "wcspbrk", "wcsrchr", "wmemchr", "wcsstr"]
+
+private val SEARCH_INCLUDES = "#include <string.h>\n#include <stdlib.h>\n#include <wchar.h>\n"
+
+private val SEARCH_DECLS = SEARCH_INCLUDES +
+    "#define IS(e, t) static_assert(_Generic((e), t: 1, default: 0), #e)\n" +
+    "int cmp(const void *, const void *);\n" +
+    "const char *cs; char *s; const void *cv; void *v; const wchar_t *cw; wchar_t *w; const int *ci; int *mi;\n" +
+    "const char ca[4]; char ma[4]; const int cia[2]; int mia[2];\n"
+
+// Each call with its argument `const`-qualified or not.
+private val SEARCH_CALLS = [
+    ("memchr(Q, 'a', 1)", "cv", "v", "const void *", "void *"),
+    ("memchr(Q, 'a', 1)", "cs", "s", "const void *", "void *"),
+    ("memchr(Q, 'a', 1)", "ca", "ma", "const void *", "void *"),
+    ("strchr(Q, 'a')", "cs", "s", "const char *", "char *"),
+    ("strchr(Q, 'a')", "ca", "ma", "const char *", "char *"),
+    ("strpbrk(Q, \"a\")", "cs", "s", "const char *", "char *"),
+    ("strrchr(Q, 'a')", "cs", "s", "const char *", "char *"),
+    ("strstr(Q, \"a\")", "cs", "s", "const char *", "char *"),
+    ("bsearch(&ca, Q, 1, 4, cmp)", "ci", "mi", "const void *", "void *"),
+    ("bsearch(&ca, Q, 1, 4, cmp)", "cia", "mia", "const void *", "void *"),
+    ("wcschr(Q, L'a')", "cw", "w", "const wchar_t *", "wchar_t *"),
+    ("wcspbrk(Q, L\"a\")", "cw", "w", "const wchar_t *", "wchar_t *"),
+    ("wcsrchr(Q, L'a')", "cw", "w", "const wchar_t *", "wchar_t *"),
+    ("wcsstr(Q, L\"a\")", "cw", "w", "const wchar_t *", "wchar_t *"),
+    ("wmemchr(Q, L'a', 1)", "cw", "w", "const wchar_t *", "wchar_t *")]
+
+@test
+each_search_keeps_its_arguments_const()
+    var b = str_builder()
+
+    b.push(SEARCH_DECLS)
+    b.push("void f(void) {\n")
+
+    for (call, c, m, ct, mt) in SEARCH_CALLS
+        b.push(s"IS(${call.split("Q").join(c)}, ${ct});\n")
+        b.push(s"IS(${call.split("Q").join(m)}, ${mt});\n")
+
+    b.push("}\n")
+    fine(b.finish())
+end each_search_keeps_its_arguments_const
+
+// A second `const` among the other arguments, and a string literal, which is a `char` array, leave the
+// result to the first.
+@test
+only_the_first_argument_chooses()
+    fine(SEARCH_DECLS + "void f(void) { IS(strpbrk(s, cs), char *); IS(strstr(s, cs), char *); IS(wcsstr(w, cw), wchar_t *);\n" +
+        "IS(bsearch(cv, mi, 1, 4, cmp), void *); IS(strchr(\"abc\", 'a'), char *); IS(wcschr(L\"abc\", L'a'), wchar_t *); }\n")
+
+@test
+a_null_pointer_constant_is_not_const()
+    var b = str_builder()
+
+    b.push(SEARCH_DECLS)
+    b.push("void f(void) {\n")
+
+    for n in ["0", "NULL", "(void *)0", "nullptr", "(0 * 1)"]
+        b.push(s"IS(strchr(${n}, 'a'), char *);\nIS(memchr(${n}, 'a', 0), void *);\nIS(bsearch(cv, ${n}, 0, 1, cmp), void *);\n" +
+            s"IS(wcsstr(${n}, L\"\"), wchar_t *);\n")
+
+    b.push("}\n")
+    fine(b.finish())
+end a_null_pointer_constant_is_not_const
+
+@test
+a_const_null_pointer_is_const()
+    fine(SEARCH_DECLS + "void f(void) { IS(strchr((const char *)0, 'a'), const char *); IS(memchr((const void *)0, 'a', 0), const void *); }\n")
+
+@test
+a_void_pointer_keeps_its_const_in_memchr_and_bsearch()
+    fine(SEARCH_DECLS + "void f(const void *a, void *b) { IS(strchr(a, 'a'), const char *); IS(strchr(b, 'a'), char *); }\n")
+
+// The result is not an lvalue, and a `const` result cannot be written through.
+@test
+a_const_result_cannot_be_written_through()
+    refused(SEARCH_DECLS + "void f(void) { *strchr(cs, 'a') = 0; }\n", "t.c:8:16: '=' cannot assign to an object of the type 'const char'\n")
+    refused(SEARCH_DECLS + "void f(void) { *wcschr(cw, L'a') = 0; }\n", "t.c:8:16: '=' cannot assign to an object of the type 'const int'\n")
+    fine(SEARCH_DECLS + "void f(void) { *strchr(s, 'a') = 0; }\n")
+
+@test
+a_volatile_argument_reaches_the_function_and_is_refused_there()
+    assert(hdr_diags(CStd.C23, SEARCH_DECLS + "volatile char *vs;\nvoid f(void) { strchr(vs, 'a'); }\n") != "")
+
+// The parenthesised name, and the name's address, are the SDK's function, whose result is never
+// `const`; `#undef` leaves only it.
+@test
+the_function_behind_each_search_is_still_reached()
+    fine(SEARCH_DECLS + "void f(void) {\n" +
+        "IS((memchr)(cv, 'a', 1), void *); IS((strchr)(cs, 'a'), char *); IS((strpbrk)(cs, cs), char *);\n" +
+        "IS((strrchr)(cs, 'a'), char *); IS((strstr)(cs, cs), char *); IS((bsearch)(cv, cv, 1, 1, cmp), void *);\n" +
+        "IS((wcschr)(cw, 1), wchar_t *); IS((wcspbrk)(cw, cw), wchar_t *); IS((wcsrchr)(cw, 1), wchar_t *);\n" +
+        "IS((wcsstr)(cw, cw), wchar_t *); IS((wmemchr)(cw, 1, 1), wchar_t *);\n}\n")
+    fine(SEARCH_DECLS + "void f(void) {\n" +
+        "IS(&memchr, void *(*)(const void *, int, size_t)); IS(&strchr, char *(*)(const char *, int));\n" +
+        "IS(&strpbrk, char *(*)(const char *, const char *)); IS(&strrchr, char *(*)(const char *, int));\n" +
+        "IS(&strstr, char *(*)(const char *, const char *));\n" +
+        "IS(&bsearch, void *(*)(const void *, const void *, size_t, size_t, int (*)(const void *, const void *)));\n" +
+        "IS(&wcschr, wchar_t *(*)(const wchar_t *, wchar_t)); IS(&wcspbrk, wchar_t *(*)(const wchar_t *, const wchar_t *));\n" +
+        "IS(&wcsrchr, wchar_t *(*)(const wchar_t *, wchar_t)); IS(&wcsstr, wchar_t *(*)(const wchar_t *, const wchar_t *));\n" +
+        "IS(&wmemchr, wchar_t *(*)(const wchar_t *, wchar_t, size_t));\n}\n")
+
+    var b = str_builder()
+
+    b.push(SEARCH_DECLS)
+
+    for n in SEARCHES do b.push(s"#ifndef ${n}\n#error ${n}\n#endif\n#undef ${n}\n")
+
+    b.push("void f(void) { IS(strchr(cs, 'a'), char *); IS(wcsstr(cw, cw), wchar_t *); }\n")
+    fine(b.finish())
+end the_function_behind_each_search_is_still_reached
+
+@test
+the_searches_are_plain_functions_in_c17()
+    var b = str_builder()
+
+    b.push(SEARCH_INCLUDES)
+
+    for n in SEARCHES do b.push(s"#ifdef ${n}\n#error ${n}\n#endif\n")
+
+    b.push("const char *cs; const wchar_t *cw;\n_Static_assert(_Generic(strchr(cs, 'a'), char *: 1, default: 0), \"\");\n" +
+        "_Static_assert(_Generic(wcschr(cw, 1), wchar_t *: 1, default: 0), \"\");\n")
+    fine17(b.finish())
+end the_searches_are_plain_functions_in_c17
+
+private val SEARCH_PROGRAM = raw"""
+    #include <string.h>
+    #include <stdlib.h>
+    #include <wchar.h>
+    #include <stdio.h>
+    static int n;
+    static const char *hay(void) { n++; return "hello world"; }
+    static char mut[] = "hello world";
+    static int cmp(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+    static const int table[] = { 1, 3, 5, 7 };
+    #define AT(p, base) ((p) ? (int)((p) - (base)) : -1)
+    int main(void) {
+        const char *c = "hello world";
+        printf("%d %d %d\n", AT(strchr(c, 'o'), c), AT(strrchr(c, 'o'), c), AT(strchr(c, 'z'), c));
+        printf("%d %d %d\n", AT((const char *)memchr(c, 'w', 11), c), AT(strpbrk(c, "xwl"), c), AT(strstr(c, "o w"), c));
+        printf("%d %d\n", AT(strchr(mut, 'o'), mut), AT((char *)memchr(mut, 'z', 11), mut));
+        int key = 5, none = 4;
+        printf("%d %d\n", AT((const int *)bsearch(&key, table, 4, sizeof *table, cmp), table),
+            AT((const int *)bsearch(&none, table, 4, sizeof *table, cmp), table));
+        const char *once = strchr(hay(), 'l');
+        printf("%d %d\n", once != 0, n);
+        printf("%d\n", AT(strchr(strchr(c, 'o') + 1, 'o'), c));
+        char m[] = "hello world";
+        int values[] = { 1, 3, 5, 7 };
+        printf("%d %d %d\n", AT(strchr(m, 'o'), m), AT(strrchr(m, 'o'), m), AT((char *)memchr(m, 'w', 11), m));
+        printf("%d %d %d\n", AT(strpbrk(m, "xwl"), m), AT(strstr(m, "o w"), m), AT((int *)bsearch(&key, values, 4, sizeof *values, cmp), values));
+        return 0;
+    }
+    """
+
+@test
+the_searches_find_what_they_search_for()
+    runs_natively(SEARCH_PROGRAM, "4 7 -1\n6 2 4\n4 -1\n2 -1\n1 1\n7\n4 7 6\n2 4 2\n")
+
+// The wide searches, over strings `mbstowcs` makes, the characters given as constants.
+@test
+the_wide_searches_find_what_they_search_for()
+    runs_natively(raw"""
+        #include <stdlib.h>
+        #include <wchar.h>
+        #include <stdio.h>
+        #define AT(p, base) ((p) ? (int)((p) - (base)) : -1)
+        int main(void) {
+            static wchar_t w[16], set[4], sub[4];
+            mbstowcs(w, "hello world", 16);
+            mbstowcs(set, "wl", 4);
+            mbstowcs(sub, "o w", 4);
+            const wchar_t *c = w;
+            printf("%d %d %d\n", AT(wcschr(c, 'o'), c), AT(wcsrchr(c, 'o'), c), AT(wcspbrk(c, set), c));
+            printf("%d %d %d %d\n", AT(wcsstr(c, sub), c), AT(wmemchr(c, 'w', 11), c), AT(wmemchr(c, 'w', 6), c), AT(wcschr(w, 'd'), w));
+            printf("%d %d %d\n", AT(wcschr(w, 'o'), w), AT(wcsrchr(w, 'o'), w), AT(wcspbrk(w, set), w));
+            printf("%d %d\n", AT(wcsstr(w, sub), w), AT(wmemchr(w, 'w', 11), w));
+            return 0;
+        }
+        """ + "\n", "4 7 2\n4 6 -1 10\n4 7 2\n4 6\n")
+
+@test
+the_wide_searches_read_wide_string_literals()
+    runs_natively("#include <wchar.h>\n#include <stdio.h>\nint main(void) { const wchar_t *c = L\"hello world\";\n" +
+        "printf(\"%d %d\\n\", (int)(wcsstr(c, L\"o w\") - c), (int)(wcspbrk(c, L\"wl\") - c)); return 0; }\n", "4 2\n")
+
+// -- <stdlib.h> -----------------------------------------------------------------------------------
+
+private val STDLIB_NAMES = ["once_flag", "ONCE_FLAG_INIT", "call_once", "memalignment", "free_sized", "free_aligned_sized",
+    "strfromd", "strfromf", "strfroml"]
+
+// Under C17 a program may define each name itself.
+@test
+c17_stdlib_and_string_and_time_take_no_new_name()
+    var b = str_builder()
+
+    b.push("#include <stdlib.h>\n#include <string.h>\n#include <time.h>\n")
+
+    for n in ["ONCE_FLAG_INIT", "__STDC_VERSION_STRING_H__", "__STDC_VERSION_TIME_H__", "__STDC_VERSION_STDLIB_H__"]
+        b.push(s"#ifdef ${n}\n#error ${n}\n#endif\n")
+
+    for n in STDLIB_NAMES
+        if n != "ONCE_FLAG_INIT" then b.push(s"static int ${n};\n")
+
+    b.push("static int memset_explicit; static int timespec_getres;\n")
+    fine17(b.finish())
+end c17_stdlib_and_string_and_time_take_no_new_name
+
+// The names a wrapper declares for itself are reserved ones, so a program's own stay.
+@test
+the_wrappers_take_no_name_of_another_header()
+    fine("#include <stdlib.h>\nstatic int snprintf, pthread_once, pthread_once_t;\n")
+
+@test
+memalignment_is_the_lowest_set_bit_of_the_address()
+    runs(raw"""
+        #include <stdlib.h>
+        #include <stdint.h>
+        int putchar(int);
+        int main(void) {
+            static_assert(_Generic(memalignment(0), size_t: 1, default: 0));
+            uintptr_t a[] = { 0, 1, 2, 3, 12, 48, 4096, (uintptr_t)1 << 63, UINTPTR_MAX };
+            uintptr_t want[] = { 0, 1, 2, 1, 4, 16, 4096, (uintptr_t)1 << 63, 1 };
+            for (int i = 0; i < 9; i++) putchar(memalignment((void *)a[i]) == want[i] ? 'y' : 'n');
+            alignas(64) static char c[1];
+            putchar(memalignment(c) >= 64 ? 'y' : 'n');
+            putchar('\n');
+            return 0;
+        }
+        """ + "\n", "yyyyyyyyyy\n")
+
+@test
+the_sized_deallocations_free()
+    runs_natively(raw"""
+        #include <stdlib.h>
+        #include <stdio.h>
+        #include <malloc/malloc.h>
+        int main(void) {
+            malloc_statistics_t before, after;
+            void *keep[100];
+            malloc_zone_statistics(0, &before);
+            for (int i = 0; i < 100; i++) keep[i] = i % 2 ? aligned_alloc(64, 4096) : malloc(4096);
+            for (int i = 0; i < 100; i++) if (i % 2) free_aligned_sized(keep[i], 64, 4096); else free_sized(keep[i], 4096);
+            malloc_zone_statistics(0, &after);
+            free_sized(0, 0);
+            free_aligned_sized(0, 16, 0);
+            void (*f)(void *, size_t) = free_sized;
+            void (*g)(void *, size_t, size_t) = free_aligned_sized;
+            f(malloc(1), 1);
+            g(aligned_alloc(16, 16), 16, 16);
+            printf("%d\n", after.size_in_use < before.size_in_use + 100 * 4096 / 2);
+            return 0;
+        }
+        """ + "\n", "1\n")
+
+private val STRFROM_PROGRAM = raw"""
+    #include <stdlib.h>
+    #include <stdio.h>
+    #include <string.h>
+    static char b[64];
+    static void show(int n) { printf("%d [%s]\n", n, b); memset(b, 0, sizeof b); }
+    int main(void) {
+        show(strfromd(b, sizeof b, "%a", 1.5));
+        show(strfromd(b, sizeof b, "%A", 1.5));
+        show(strfromd(b, sizeof b, "%e", 1.5));
+        show(strfromd(b, sizeof b, "%E", 1.5));
+        show(strfromd(b, sizeof b, "%f", 1.5));
+        show(strfromd(b, sizeof b, "%F", 1.5));
+        show(strfromd(b, sizeof b, "%g", 1.5));
+        show(strfromd(b, sizeof b, "%G", 1e20));
+        show(strfromd(b, sizeof b, "%.0f", 2.5));
+        show(strfromd(b, sizeof b, "%.f", 1.5));
+        show(strfromd(b, sizeof b, "%.12f", 1.0));
+        show(strfromf(b, sizeof b, "%.9g", 0.1f));
+        show(strfroml(b, sizeof b, "%.3g", 1.0L / 3));
+        show(strfromd(b, 3, "%f", 1.5));
+        show(strfromd(b, 1, "%f", 1.5));
+        printf("%d %d\n", strfromd(0, 0, "%.3f", 1.5), strfromf(0, 0, "%g", 0.25f));
+        int (*f)(char *restrict, size_t, const char *restrict, double) = strfromd;
+        show(f(b, sizeof b, "%g", -0.0));
+        return 0;
+    }
+    """
+
+@test
+strfrom_converts_as_printf_does()
+    runs_natively(STRFROM_PROGRAM, "8 [0x1.8p+0]\n8 [0X1.8P+0]\n12 [1.500000e+00]\n12 [1.500000E+00]\n8 [1.500000]\n8 [1.500000]\n" +
+        "3 [1.5]\n5 [1E+20]\n1 [2]\n1 [2]\n14 [1.000000000000]\n11 [0.100000001]\n5 [0.333]\n8 [1.]\n8 []\n5 4\n2 [-0]\n")
+
+// A format §7.24.1.3 does not allow writes nothing and answers -1, in all three.
+@test
+strfrom_refuses_every_other_format()
+    var b = str_builder()
+
+    b.push("#include <stdlib.h>\n#include <stdio.h>\nint main(void) {\n")
+    b.push("const char *bad[] = { \"\", \"f\", \"%\", \"%d\", \"%s\", \"%n\", \"%lf\", \"%Lf\", \"% f\", \"%+f\", \"%-f\", \"%#f\", \"%05f\", \"%5f\", " +
+        "\"%.*f\", \"%.-1f\", \"%.2\", \"%.\", \"%fx\", \"%f \", \" %f\", \"x%f\", \"%%\", \"%f%f\", \"%..f\" };\n")
+    b.push("for (int i = 0; i < (int)(sizeof bad / sizeof *bad); i++) {\n")
+    b.push("  char o[8] = \"keep\";\n")
+    b.push("  if (strfromd(o, sizeof o, bad[i], 1.0) != -1 || strfromf(o, sizeof o, bad[i], 1.0f) != -1 || strfroml(o, sizeof o, bad[i], 1.0L) != -1\n")
+    b.push("      || o[0] != 'k' || o[3] != 'p' || o[4]) printf(\"%s\\n\", bad[i]);\n")
+    b.push("}\nputs(\"done\"); return 0; }\n")
+    runs_natively(b.finish(), "done\n")
+end strfrom_refuses_every_other_format
+
+// -- once_flag and call_once ----------------------------------------------------------------------
+
+private val ONCE_BODY = raw"""
+    #include <stdio.h>
+    static int n;
+    static void one(void) { n++; }
+    static once_flag st = ONCE_FLAG_INIT;
+    int main(void) {
+        static_assert(sizeof(once_flag) == 16 && alignof(once_flag) == 8);
+        static_assert(_Generic(&call_once, void (*)(once_flag *, void (*)(void)): 1, default: 0));
+        once_flag local = ONCE_FLAG_INIT;
+        for (int i = 0; i < 3; i++) call_once(&st, one);
+        printf("%d", n);
+        for (int i = 0; i < 3; i++) (call_once)(&local, one);
+        printf("%d\n", n);
+        return 0;
+    }
+    """
+
+@test
+call_once_is_stdlibs()
+    runs_natively("#include <stdlib.h>\n" + ONCE_BODY, "12\n")
+
+@test
+call_once_is_shared_with_threads_h_in_either_order()
+    runs_natively("#include <stdlib.h>\n#include <threads.h>\n" + ONCE_BODY, "12\n")
+    runs_natively("#include <threads.h>\n#include <stdlib.h>\n" + ONCE_BODY, "12\n")
+
+    for order in ["#include <stdlib.h>\n#include <threads.h>\n", "#include <threads.h>\n#include <stdlib.h>\n"]
+        fine(order)
+        fine17(order + "once_flag f = ONCE_FLAG_INIT;\nvoid g(void (*h)(void)) { call_once(&f, h); }\n")
+
+// A unit using libSystem's `pthread_once` and `call_once` binds one symbol twice.
+@test
+call_once_and_pthread_once_in_one_unit()
+    runs_natively("#include <stdlib.h>\n#include <pthread.h>\n#include <stdio.h>\nstatic int n;\nstatic void one(void) { n++; }\n" +
+        "int main(void) { pthread_once_t p = PTHREAD_ONCE_INIT; once_flag f = ONCE_FLAG_INIT;\n" +
+        "pthread_once(&p, one); call_once(&f, one); call_once(&p, one); pthread_once(&f, one); printf(\"%d\\n\", n); return 0; }\n", "2\n")
+
+// -- <time.h> -------------------------------------------------------------------------------------
+
+@test
+timespec_getres_answers_for_time_utc_alone()
+    runs_natively(raw"""
+        #include <time.h>
+        #include <stdio.h>
+        #ifdef TIME_MONOTONIC
+        #error monotonic
+        #endif
+        int main(void) {
+            struct timespec r = { -1, -1 }, k = { 7, 7 };
+            int a = timespec_getres(&r, TIME_UTC);
+            printf("%d %d %d\n", a == TIME_UTC, r.tv_sec == 0, r.tv_nsec > 0 && r.tv_nsec <= 1000000000);
+            printf("%d %d %d\n", timespec_getres(&k, 0), timespec_getres(&k, TIME_UTC + 1), timespec_getres(&k, -1));
+            printf("%d\n", k.tv_sec == 7 && k.tv_nsec == 7);
+            printf("%d %d\n", timespec_getres(0, TIME_UTC) == TIME_UTC, timespec_getres(0, 2));
+            int (*f)(struct timespec *, int) = timespec_getres;
+            printf("%d\n", f(&r, TIME_UTC));
+            return 0;
+        }
+        """ + "\n", "1 1 1\n0 0 0\n1\n1 0\n1\n")
+
+// -- version macros -------------------------------------------------------------------------------
+
+@test
+wchar_h_defines_its_width()
+    fine("#include <wchar.h>\nstatic_assert(WCHAR_WIDTH == sizeof(wchar_t) * 8);\n#if WCHAR_WIDTH != 32\n#error width\n#endif\n")
+    fine("#include <stdint.h>\n#include <wchar.h>\nstatic_assert(WCHAR_WIDTH == 32);\n")
+    fine("#include <wchar.h>\n#include <stdint.h>\nstatic_assert(WCHAR_WIDTH == 32);\n")
+    fine17("#include <wchar.h>\n#ifdef WCHAR_WIDTH\n#error width\n#endif\n")
+
+// Every SDK header that declares or includes one of the four, together under C23, so no macro of a
+// wrapper meets a later declaration of its name.
+@test
+the_sdks_headers_check_together_under_c23()
+    val names = ["string.h", "stdlib.h", "time.h", "wchar.h", "stdio.h", "strings.h", "unistd.h", "signal.h", "locale.h", "wctype.h",
+        "inttypes.h", "search.h", "pthread.h", "sys/time.h", "sys/stat.h", "sys/types.h", "dirent.h", "fcntl.h", "regex.h", "xlocale.h",
+        "malloc/malloc.h", "mach/mach.h", "sys/socket.h", "netinet/in.h", "threads.h", "uchar.h", "tgmath.h"]
+    var fwd = ""
+    var back = ""
+
+    for n in names
+        fwd = fwd + s"#include <${n}>\n"
+        back = s"#include <${n}>\n" + back
+
+    fine(fwd + "size_t n;\n")
+    fine(back + "size_t n;\n")
+
+@test
+string_and_time_state_their_version_and_stdlib_and_wchar_do_not()
+    fine("#include <string.h>\n#include <time.h>\nstatic_assert(__STDC_VERSION_STRING_H__ == 202311L && __STDC_VERSION_TIME_H__ == 202311L);\n")
+    fine("#include <string.h>\n#include <time.h>\n#include <stdlib.h>\n#include <wchar.h>\n" +
+        "#if defined(__STDC_VERSION_STDLIB_H__) || defined(__STDC_VERSION_WCHAR_H__) || defined(__STDC_VERSION_STDIO_H__)\n#error no\n#endif\n")
+
+// Every C23 addition of the two headers that state a version is declared.
+@test
+the_headers_that_state_a_version_declare_every_addition()
+    fine(raw"""
+        #include <string.h>
+        #include <time.h>
+        void *(*a)(void *, int, size_t) = memset_explicit;
+        void *(*b)(void *restrict, const void *restrict, int, size_t) = memccpy;
+        char *(*c)(const char *) = strdup;
+        char *(*d)(const char *, size_t) = strndup;
+        time_t (*e)(struct tm *) = timegm;
+        struct tm *(*f)(const time_t *restrict, struct tm *restrict) = gmtime_r;
+        struct tm *(*g)(const time_t *restrict, struct tm *restrict) = localtime_r;
+        int (*h)(struct timespec *, int) = timespec_getres;
+        """ + "\n")
+
+// -- where the wrappers add nothing ---------------------------------------------------------------
+
+// A target that is not Darwin reads its own library's headers as they are.
+@test
+another_platforms_headers_are_left_as_they_are()
+    var files = darwin_headers()
+
+    for h in ["string", "stdlib", "time", "wchar"]
+        files.add(s"lib/${h}.h", s"int own_${h};\n")
+
+    files.add("t.c", "#include <string.h>\n#include <stdlib.h>\n#include <time.h>\n#include <wchar.h>\n" +
+        "#if defined(strchr) || defined(bsearch) || defined(wcschr) || defined(__STDC_VERSION_STRING_H__)\n#error added\n#endif\n" +
+        "int sum(void) { return own_string + own_stdlib + own_time + own_wchar; }\nstatic int memset_explicit, memalignment, timespec_getres;\n")
+
+    var dirs: Buf[string] = buf()
+
+    dirs.push(include_dir)
+    dirs.push("lib")
+
+    val c = check_file(&files, "t.c", dirs, target = with_std(bitty8(), CStd.C23))
+    val r = c.report()
+
+    var out = ""
+
+    for i in 0..<r.len() do out = out + r.at(i).message + "\n"
+
+    assert_eq(out, "")
+end another_platforms_headers_are_left_as_they_are

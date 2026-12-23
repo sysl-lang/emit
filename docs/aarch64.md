@@ -103,8 +103,8 @@ against clang's output.
   half first (**Darwin**; checked). Legalisation splits its `va.arg`: the list is rounded up to 16,
   then two `va.arg i64` read it. **Decided (Claude, 2026-12-22, D2111).** A call passing one lists
   every argument after the `...` that its signature does not, so the limbs say which integer they
-  make; a direct `call @f` so listed is made through `@f`'s address. **Decided (Claude, 2026-12-22,
-  D2112).**
+  make; a direct `call @f` so listed is written `call.indirect` of `@f`'s address, which is still a
+  `bl` (D2180). **Decided (Claude, 2026-12-22, D2112).**
 - **A struct after the `...`** — an argument the call's signature lists there as `byval %L`
   (`ir.md § Calls`, D420) — is on the stack like every variadic argument, and no register carries any
   of it (**Darwin**; each line checked against clang):
@@ -223,6 +223,13 @@ front end's. libSystem's `sqrt`, `fmod` and `printf` with `%f` are called this w
 far `cc fast` departs, and in what order, as above. **Decided (Claude, 2026-12-10, D73):** the HFA
 test runs on the flattened fields.
 
+**The branch of a call.** A `call`, and a `call.indirect` whose callee operand is the address of a
+function at offset 0, is `bl` with a `branch26` relocation against the function, whether it is
+defined here, declared, or `weak`; the arguments and results are placed by the signature the call is
+made at, which for a `call.indirect` is the one written at it, so what is passed where is the same as
+through `blr`. Any other callee, an address past a function's start, a global's or a thread-local's
+among them, is read into a register for `blr`. **Decided (Claude, 2026-12-22, D2180).**
+
 ## Selection
 
 The selection rules cover, among others:
@@ -333,7 +340,7 @@ refused by legalisation (D361).
 | a global defined in this object, not preemptible | `adrp x, sym@PAGE` + `add x, x, sym@PAGEOFF` |
 | a global defined elsewhere | `adrp x, sym@GOTPAGE` + `ldr x, [x, sym@GOTPAGEOFF]` |
 | a function call | `bl sym` (the linker adds a stub for an imported one) |
-| a thread-local global | `tlv @x + off`: `adrp x0, sym@TLVPPAGE` + `ldr x0, [x0, sym@TLVPPAGEOFF]` + `ldr x16, [x0]` + `blr x16`; the address is returned in `x0`. The call preserves every register but `x0`, `x16`, `x17`, `lr`, so the pointer goes through `x16` (clang uses `x8`, destroying one more), and with the result elsewhere `x0` is pushed and popped around it: to the allocator it destroys nothing it hands out, and the function keeps its frame record. At `-O1` each thread-local is reached once, at the entry. **Decided (Claude, 2026-12-13, D615, D616).** |
+| a thread-local global | `tlv @x + off`: `adrp x0, sym@TLVPPAGE` + `ldr x0, [x0, sym@TLVPPAGEOFF]` + `ldr x16, [x0]` + `blr x16`; the address is returned in `x0`. The call preserves every register but `x0`, `x16`, `x17`, `lr`, so the pointer goes through `x16` (clang uses `x8`, destroying one more), and with the result elsewhere `x0` is pushed and popped around it: to the allocator it destroys nothing it hands out, and the function keeps its frame record. At `-O0` each use is its own `tlv`. At `-O1` the back session makes each thread-local's address one node and places it for its uses (`optimizer.md` § Two placements of one engine): not on a path that does not need it, and before a loop that does; an offset folds into the access. **Decided (Claude, 2026-12-13, D615; 2026-12-22, D2285, which supersedes D616).** |
 
 ## The frame (Darwin)
 

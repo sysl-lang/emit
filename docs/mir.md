@@ -519,7 +519,10 @@ every state value is live in its unit at each use, with no clobber or call betwe
 (§ SSA in MIR, D1182). After the frame pass: every frame operand is resolved, and each distance
 from the stack pointer fits the instruction that reads it (the frame checker, D194); and each
 callee-saved register a value lives in, general or floating-point, is saved by the prologue and
-restored before every return (D370). That the stack
+restored before every return (D370). An argument's `arg` is at the top of the entry, after nothing but
+other `arg`s, the copies and spill stores beside them, the prologue, and the address of a spill slot its
+store cannot encode; and nothing before it writes the register the argument waits in, which the checker
+of live values cannot see, an argument being no value before its `arg` (D2315). That the stack
 pointer is 16-aligned at every call is the frame layout's guarantee — its areas are rounded to the
 target's stack alignment — and not yet a check of its own; the interpreter of final code, like the machine, refuses an `sp`
 that is not 16-aligned where it is a base register.

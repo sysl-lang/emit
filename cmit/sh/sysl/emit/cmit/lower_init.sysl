@@ -32,15 +32,36 @@ struct Leaf
 
 // The leaves an initializer has given so far.
 struct Leaves
-    items: Buf[Leaf]
-    // Each union entered: its offset, its record and the position of the member it holds.
-    unions: Buf[(u64, usize, u64)]
+    // Every leaf given, in the order given, and whether each is still there; `standing` has those that are.
+    private items: Buf[Leaf] = buf()
+    private live: Buf[bool] = buf()
+    // Where each leaf still there begins, by its index in `items`.
+    private places: Places = Places()
+    unions: UnionsHeld = UnionsHeld()
     // The end of the furthest subobject reached, given a value or not: nothing at or past it has been
     // initialized. With a flexible array member it says how many elements the initializer gives.
     end: u64 = 0
 
     reach(*self, end: u64)
         self.end = max(self.end, end)
+
+    push(self, leaf: Leaf)
+        self.places.put(leaf.offset, u64(self.items.len()))
+        self.items.push(leaf)
+        self.live.push(true)
+
+    // Drops the leaves that begin among the `n` bytes at `off` and `inside` answers true for.
+    drop_where(self, off: u64, n: u64, inside: Leaf -> bool)
+        for (at, i) in self.places.take(off, n)
+            if inside(self.items[usize(i)]) then self.live[usize(i)] = false else self.places.put(at, i)
+
+    standing(self) -> Buf[Leaf]
+        var out: Buf[Leaf] = buf()
+
+        for i in 0..<self.items.len()
+            if self.live[i] then out.push(self.items[i])
+
+        out
 end Leaves
 
 impl Lowerer
@@ -48,7 +69,7 @@ impl Lowerer
 
     // The leaves of `init` for an object of type `t`.
     leaves(*self, t: CType, init: Init) -> Leaves
-        var out = Leaves(buf(), buf())
+        var out = Leaves()
 
         self.init_obj(t, 0, None, init, &out)
         out
@@ -70,46 +91,34 @@ impl Lowerer
     // what a union around it does; for a bit-field `bf`, only that field's own leaf, since others share
     // its bytes.
     private drop_inside(self, t: CType, off: u64, n: u64, bf: Option[BitField], out: *Leaves)
-        var kept: Buf[Leaf] = buf()
+        if bf is Some(b)
+            out.drop_where(off, 1, (leaf) -> leaf.bf match
+                Some(x) -> x.shift == b.shift && x.width == b.width
+                None -> false)
 
-        for leaf in out.items
-            val inside = bf match
-                Some(b) -> leaf.offset == off && (leaf.bf match
-                    Some(x) -> x.shift == b.shift && x.width == b.width
-                    None -> false)
-                None ->
-                    val len = leaf.bf match
-                        Some(x) -> x.bytes
-                        None -> self.size_of(leaf.ty)
+            return
 
-                    leaf.offset >= off && leaf.offset + len <= off + n
+        out.drop_where(off, n, (leaf) ->
+            val len = leaf.bf match
+                Some(x) -> x.bytes
+                None -> self.size_of(leaf.ty)
 
-            if !inside then kept.push(leaf)
-
-        out.items = kept
-
-        if bf.is_some() then return
-
-        var unions: Buf[(u64, usize, u64)] = buf()
-
-        for (o, id, pos) in out.unions
-            if o < off || o >= off + n || !self.tables.holds_record(t, id) then unions.push((o, id, pos))
-
-        out.unions = unions
+            leaf.offset + len <= off + n)
+        out.unions.forget(self.tables, t, off, n)
     end drop_inside
 
     // The union `t`, record `id`, at `off` takes its member at `pos`: what another member was given is
-    // dropped, since a union holds one, so the bytes of this one its initializer leaves out are zero.
+    // dropped, since a union holds one, so the bytes of this one its initializer leaves out are zero. One
+    // no member of was entered holds nothing, or a copy whose other parts stay.
     private enter_union(self, t: CType, id: usize, off: u64, pos: u64, out: *Leaves)
-        if off < out.end
-            for (o, u, held) in out.unions
-                if o == off && u == id
-                    if held == pos then return
+        out.unions.held(off, id) match
+            Some(held) ->
+                if held == pos then return
 
-                    self.drop_inside(t, off, self.size_of(t), None, out)
-                    break
+                self.drop_inside(t, off, self.size_of(t), None, out)
+            None -> ()
 
-        out.unions.push((off, id, pos))
+        out.unions.hold(off, id, pos)
     end enter_union
 
     // The array `t` with the `n` elements its initializer gives where it has no length of its own, as a
@@ -122,7 +131,7 @@ impl Lowerer
     private put_string(self, t: CType, off: u64, bytes: Buf[u8], enc: StrEnc, n: usize, at: Span, out: *Leaves)
         val whole = self.completed(t, n)
 
-        out.items.push(Leaf(off, whole, LString(bytes, enc, at)))
+        out.push(Leaf(off, whole, LString(bytes, enc, at)))
         out.reach(off + self.size_of(whole))
 
     // `init` for the object `t` at `off` (a bit-field when `bf`).
@@ -144,7 +153,7 @@ impl Lowerer
                         _ -> ()
 
                 if !self.is_aggregate(t)
-                    // A scalar's braces: its first item initializes it (§6.7.8p11).
+                    // A scalar's braces: its first item initializes it (§6.7.8p11), and `{}` leaves it zero.
                     if !items.is_empty() then self.init_obj(t, off, bf, items[0].init, out)
 
                     return
@@ -166,10 +175,10 @@ impl Lowerer
                 _ -> ()
 
         if is_record(t)
-            out.items.push(Leaf(off, t, LCopy(e)))
+            out.push(Leaf(off, t, LCopy(e)))
             return
 
-        out.items.push(Leaf(off, t, LScalar(e), bf))
+        out.push(Leaf(off, t, LScalar(e), bf))
 
     // Whether the expression `e` initializes the aggregate `t` whole, rather than its first scalar: a
     // string for a character array, a struct or union for one.
@@ -292,10 +301,7 @@ impl Lowerer
             val ty = qualified(m.ty, t.q)
 
             m.width match
-                Some(w) ->
-                    val shift = m.bit % 8
-
-                    Some((ty, m.bit / 8, Some(BitField((shift + w + 7) / 8, shift, w))))
+                Some(_) -> Some((ty, m.bit / 8, Some(self.bit_field(id, m))))
                 None -> Some((ty, m.offset, None))
         _ -> None
 
@@ -323,6 +329,15 @@ impl Lowerer
             return
 
         if !self.is_aggregate(t)
+            // `{}` stores a zero (C23 §6.7.11p11).
+            if gives_nothing(init)
+                self.at(init.span.start)
+
+                if is_complex(t) then self.b.fill(addr, self.b.int(8, 0), self.size_value(t), self.align_of(t))
+                else self.b.store(self.b.constant(self.zero_const(t)), addr, self.align_of(t), t.q.is_volatile)
+
+                return
+
             init.kind match
                 IExpr(e) ->
                     val v = self.rv(e)
@@ -346,10 +361,10 @@ impl Lowerer
                     return
             _ -> ()
 
-        val leaves = self.leaves(t, init).items
+        val leaves = self.leaves(t, init).standing()
         // A string that fills the whole array leaves no byte to zero.
         val whole = leaves.len() == 1 && leaves[0].offset == 0 && (leaves[0].kind match
-            LString(bytes, enc, _) -> enc != StrEnc.Wide && self.string_len(t, bytes, unit_size(enc)) == self.size_of(t)
+            LString(bytes, enc, _) -> self.string_len(t, bytes, unit_size(enc)) == self.size_of(t)
             _ -> false)
 
         self.at(init.span.start)
@@ -357,25 +372,33 @@ impl Lowerer
         if !whole then self.b.fill(addr, self.b.int(8, 0), self.size_value(t), self.align_of(t))
 
         for leaf in leaves
-            val at = self.offset(addr, leaf.offset)
+            val x = leaf.bf match
+                Some(bf) -> self.bit_lv(addr, leaf.offset, leaf.ty, bf)
+                None -> LV(self.offset(addr, leaf.offset), leaf.ty)
+            val at = x.addr
 
             leaf.kind match
                 LScalar(e) ->
                     val v = self.rv(e)
 
                     self.at(e.span.start)
-                    self.store_v(LV(at, leaf.ty, leaf.bf), self.conv_v(v, unqual(leaf.ty), e.span), e.span)
+                    self.store_v(x, self.conv_v(v, unqual(leaf.ty), e.span), e.span)
                 LCopy(e) ->
                     val v = self.rv(e)
 
                     self.at(e.span.start)
                     // An atomic struct's own bytes: its padding was zeroed with the rest.
                     self.b.copy(at, v.v, self.size_value(unqual(leaf.ty)), self.align_of(unqual(leaf.ty)), false)
-                LString(bytes, enc, span) ->
-                    if enc == StrEnc.Wide
-                        self.nyi(span, "a wide string literal")
-                        continue
 
+                    // The copied value's padding takes unspecified values (§6.2.6.1p6), which a
+                    // union's wider member may read.
+                    if self.tables.holds_union(t) && !leaf.ty.q.is_volatile
+                        var holes: Buf[ByteRange] = buf()
+
+                        self.tables.value_holes(unqual(leaf.ty), 0, holes)
+
+                        for h in holes do self.settle_bytes(at, h.from, h.len)
+                LString(bytes, enc, span) ->
                     val n = self.string_len(leaf.ty, bytes, unit_size(enc))
 
                     if n > 0
@@ -398,9 +421,11 @@ impl Lowerer
 
         self.b.constant(self.m.address(ir.SymGlobal(g), 0))
 
-    // The global of the string literal `bytes` of `enc`: an array of `char`, `char16_t` or `char32_t`
-    // elements with their terminating zero, aligned as an element is. Two literals are one global when
-    // their elements are the same bytes of the same size.
+    // The global of the string literal `bytes` of `enc`: an array of its element type — `char`,
+    // `wchar_t`, `char16_t` or `char32_t` — with the terminating zero, aligned as an element is. Two
+    // literals are one global when their elements are the same bytes of the same size, so on Darwin
+    // `L"x"` and `U"x"` are one, `int` and `unsigned int` reading the same bits, and `u"ab"` and a
+    // `U"…"` of its bytes, which need different alignments, are two (D2327).
     string_global(*self, bytes: Buf[u8], enc: StrEnc) -> ir.GlobalId
         val unit = unit_size(enc)
         var spelled = str_builder()
@@ -420,7 +445,7 @@ impl Lowerer
         val elem = enc match
             Narrow -> t_char()
             Utf8 -> t_int_of(IntKind.UChar)
-            Wide -> t_int_of(target.wchar_type)
+            Wide16 | Wide32 -> t_int_of(target.wchar_type)
             Utf16 -> t_int_of(target.char16_type)
             Utf32 -> t_int_of(target.char32_type)
         val n = u64(bytes.len() / unit) + 1
@@ -519,7 +544,7 @@ impl Lowerer
 
         val t = self.type_of(e)
         val name = self.fresh_global_name("lit")
-        val align = self.align_of(t)
+        val align = self.literal_align(e, t)
         val g = if self.has_layout(t)
             self.m.layout_global(name, self.object_layout(t, e.span), None, align, false, ir.LkInternal)
         else
@@ -534,6 +559,11 @@ impl Lowerer
         self.fill_global(g, t, Some(init), ir.LkInternal, align, t.q.is_const)
         g
     end literal_global
+
+    // The alignment of the compound literal `e` of type `t`: its type's, or what its specifiers ask for.
+    literal_align(self, e: Expr, t: CType) -> u32 = self.c.stored_sym(e) match
+        Some(i) -> self.object_align(self.c.sym(i))
+        None -> self.align_of(t)
 
     // `stem`, or `stem.k` for the first `k` no global has.
     fresh_global_name(self, stem: string) -> string
@@ -560,11 +590,14 @@ impl Lowerer
         gl.constant = constant
         gl.align = align
 
+        // `{}` gives a scalar what no initializer does: zero (C23 §6.7.11p11).
+        val given = if init.is_some() && gives_nothing(init.unwrap()) then None else init
+
         if is_complex(t)
             // A complex object's two parts, each a constant of its own.
             var pieces: Buf[ir.Piece] = buf()
 
-            init match
+            given match
                 Some(i) ->
                     val (re, im) = self.complex_consts(t, scalar_init(i))
 
@@ -591,7 +624,7 @@ impl Lowerer
         else
             val ty = self.mem_type(t, Span(0, 0))
 
-            gl.init = Some(init match
+            gl.init = Some(given match
                 Some(i) -> self.scalar_const(t, scalar_init(i))
                 None -> self.zero_const(t))
 
@@ -669,7 +702,7 @@ impl Lowerer
                     self.nyi(e.span, "this static initializer")
                     self.zero_const(t)
 
-        if is_bitint(t) && self.bits_of(t) > 64 then return self.wide_static(t, e)
+        if is_integer(t) && self.bits_of(t) > 64 then return self.wide_static(t, e)
 
         // `nullptr`, alone or cast, is the null pointer, or false for a `bool`.
         if self.nullptr_valued(e)
@@ -683,6 +716,12 @@ impl Lowerer
         self.int_of_floating(t, e) match
             Some(n) -> return self.m.const_int(self.mem_type(t, Span(0, 0)), n)
             None -> ()
+
+        // A `_Bool` asks whether the whole value is zero, which 64 bits of a wider one do not say.
+        if self.tables.is_bool(t)
+            self.big_of(e) match
+                Some(n) -> return self.m.const_int(self.mem_type(t, Span(0, 0)), if n.is_zero() then 0 else 1)
+                None -> ()
 
         self.value_of(e).or_else(() -> self.cast_integer(e)) match
             Some(v) ->
@@ -709,12 +748,12 @@ impl Lowerer
                 self.zero_const(t)
     end scalar_const
 
-    // The constant a static `_BitInt` wider than 64 bits holds: an integer constant's whole value
+    // The constant a static `__int128` or `_BitInt` wider than 64 bits holds: an integer constant's whole value
     // converted to it, or a floating constant's real part converted as a constant's is (D1702), in its
     // container extended by its sign (D1741).
     private wide_static(*self, t: CType, e: Expr) -> ir.ConstId = self.wide_const(self.mem_type(t, e.span), self.wide_value(t, e))
 
-    // The value of the constant `e` converted to the `_BitInt` type `t`: an integer constant's wrapped
+    // The value of the constant `e` converted to the wide integer type `t`: an integer constant's wrapped
     // to it, a floating one's real part as a constant's converts (D1702); anything else is refused, and
     // zero.
     private wide_value(*self, t: CType, e: Expr) -> BigInt
@@ -809,10 +848,7 @@ impl Lowerer
             if !s.is_static then return None
 
             Some((ir.SymGlobal(self.global_named(s, e.span)), 0))
-        StrLit(bytes, enc) ->
-            if enc == StrEnc.Wide then return None
-
-            Some((ir.SymGlobal(self.string_global(bytes, enc)), 0))
+        StrLit(bytes, enc) -> Some((ir.SymGlobal(self.string_global(bytes, enc)), 0))
         Index(base, index) ->
             val (pe, ie) = if is_ptr(self.type_of(base)) || is_array(self.type_of(base)) then (base, index) else (index, base)
 
@@ -840,18 +876,26 @@ impl Lowerer
     // The pieces of an aggregate's initializer: each scalar a constant, each string and each run of
     // bit-field bytes its bytes, in order of offset, a later leaf replacing the bytes it overlaps; and
     // the end of the furthest subobject the initializer reached.
+    //
+    // The leaves are taken in order of offset, so that a piece meets others at the end of the list
+    // alone. Two that overlap keep their order: one of them is a part of the other, given after it,
+    // since an initializer of the whole drops the parts given before.
     pieces_of(*self, t: CType, init: Init) -> (Buf[ir.Piece], u64)
         var spans: Buf[(u64, u64, ir.PieceVal)] = buf()
         val leaves = self.leaves(t, init)
+        val given = leaves.standing()
 
-        for leaf in leaves.items
+        given.sort_stable_by((a, b) -> a.offset < b.offset)
+
+        for leaf in given
             leaf.kind match
                 LScalar(e) ->
                     leaf.bf match
                         Some(bf) ->
-                            // A floating constant is truncated toward zero to the field's type first.
-                            val v = self.value_of(e) match
-                                Some(x) -> u64.wrap(x)
+                            // A floating constant is truncated toward zero to the field's type first, and
+                            // a `_Bool` field holds whether the constant is zero, not its low bit.
+                            val v = self.big_of(e) match
+                                Some(x) -> if self.tables.is_bool(leaf.ty) then (if x.is_zero() then u64(0) else 1) else low_u64(x)
                                 None -> self.int_of_floating(leaf.ty, e) match
                                     Some(x) -> u64.wrap(x)
                                     None ->
@@ -862,8 +906,12 @@ impl Lowerer
                             var lo = leaf.offset
                             var hi = leaf.offset + bf.bytes
 
-                            for (o, len, x) in spans
-                                if x is ir.PvBytes(_) && o < hi && lo < o + len
+                            for i in (0..<spans.len()).rev()
+                                val (o, len, x) = spans[i]
+
+                                if o + len <= lo then break
+
+                                if x is ir.PvBytes(_) && o < hi
                                     if o < lo then lo = o
 
                                     if o + len > hi then hi = o + len
@@ -907,11 +955,7 @@ impl Lowerer
                             val c = self.scalar_const(leaf.ty, e)
 
                             self.put_span(&spans, leaf.offset, self.size_of(leaf.ty), ir.PvConst(c))
-                LString(bytes, enc, span) ->
-                    if enc == StrEnc.Wide
-                        self.nyi(span, "a wide string literal")
-                        continue
-
+                LString(bytes, enc, _) ->
                     val n = self.string_len(leaf.ty, bytes, unit_size(enc))
                     var out: Buf[u8] = buf()
 
@@ -935,7 +979,11 @@ impl Lowerer
     bytes_at(self, spans: *Buf[(u64, u64, ir.PieceVal)], off: u64, n: u64) -> Buf[u8]
         var out: Buf[u8] = buf_filled(usize(n), 0)
 
-        for (o, len, v) in *spans
+        for k in (0..<spans.len()).rev()
+            val (o, len, v) = (*spans)[k]
+
+            if o + len <= off then break
+
             v match
                 ir.PvBytes(bs) ->
                     for i in 0..<len
@@ -951,10 +999,17 @@ impl Lowerer
     // either side, as `{ .s = "abc", .s[1] = 'x' }` keeps the string's other characters; a constant it
     // overlaps goes whole.
     put_span(self, spans: *Buf[(u64, u64, ir.PieceVal)], off: u64, n: u64, v: ir.PieceVal)
+        // Those that end before it stay as they are, at the front.
+        var from = spans.len()
+
+        while from > 0 && (*spans)[from - 1].0 + (*spans)[from - 1].1 > off
+            from -= 1
+
         var kept: Buf[(u64, u64, ir.PieceVal)] = buf()
         var placed = false
 
-        for (o, len, x) in *spans
+        for i in from..<spans.len()
+            val (o, len, x) = (*spans)[i]
             val hit = o < off + n && off < o + len
 
             if hit
@@ -976,7 +1031,10 @@ impl Lowerer
 
         if !placed then kept.push((off, n, v))
 
-        *spans = kept
+        spans.truncate(from)
+
+        for s in kept
+            spans.push(s)
     end put_span
 end Lowerer
 
@@ -989,6 +1047,11 @@ private run_of(bs: Buf[u8], from: u64, n: u64) -> Buf[u8]
 
     out
 end run_of
+
+// Whether a scalar's initializer is an empty list, `{}` or one in more braces.
+private gives_nothing(i: Init) -> bool = i.kind match
+    IList(items) -> items.is_empty() || gives_nothing(items[0].init)
+    _ -> false
 
 // The expression of an initializer `{ e }` or `e`, for a scalar.
 scalar_init(i: Init) -> Expr = i.kind match

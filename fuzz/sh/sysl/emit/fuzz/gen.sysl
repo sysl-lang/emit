@@ -40,11 +40,12 @@ struct Config
 default_config() -> Config = Config(3, 24, 3, "")
 
 // The families of statements, each the name `Config.only` takes: integer operations, memory, calls,
-// structured regions, plain blocks (`diamond`, `switch`, `cfgloop`), an escape (a `break` or `continue`
-// to an enclosing region), floating point, and a `trap` or `unreachable` in an arm that never runs.
-val FAMILIES: [31]string = ["arith", "flag", "unary", "count", "div", "shift", "minmax", "cmp", "select",
+// structured regions (`walk` is a loop whose counter starts, steps and is tested every way the loop phase
+// reads), plain blocks (`diamond`, `switch`, `cfgloop`), an escape (a `break` or `continue` to an
+// enclosing region), floating point, and a `trap` or `unreachable` in an arm that never runs.
+val FAMILIES: [32]string = ["arith", "flag", "unary", "count", "div", "shift", "minmax", "cmp", "select",
     "cast", "freeze", "assume", "load", "store", "volatile", "atomic", "copy", "fill", "ptr", "alloca",
-    "call", "indirect", "if", "loop", "block", "diamond", "switch", "cfgloop", "escape", "float", "dead"]
+    "call", "indirect", "if", "loop", "walk", "block", "diamond", "switch", "cfgloop", "escape", "float", "dead"]
 
 // A value in scope, and whether it may be poison.
 struct Avail
@@ -66,8 +67,9 @@ struct Obj
     local: bool = false
 
 // A region a `break` or `continue` may leave: its label, whether it is a loop, its results' types,
-// and whether each may be poison (shared, so every break adds to it). A loop also has its counter, its
-// bound and its other parameters, with whether each may be poison.
+// and whether each may be poison (shared, so every break adds to it). A loop a `continue` may go round
+// also has its counter, its other parameters, with whether each may be poison, and how the counter
+// steps: the operation, and the constant it takes second.
 struct Exit
     label: string
     is_loop: bool
@@ -76,6 +78,8 @@ struct Exit
     counter: Option[Val]
     params: Buf[Val]
     pmp: Buf[bool]
+    form: string = "add.wrap {0}, {1}"
+    by: u128 = 1
 
 // A function's signature: its parameters, the first a pointer to a clean 16-byte object when `ptr`,
 // and its results.
@@ -472,12 +476,12 @@ struct Gen
             // A region family's own body still needs something to hold, an escape a region to leave,
             // and an `alloca` something to reach it.
             val o = self.cfg.only
-            val regions = o == "if" || o == "loop" || o == "block" || o == "diamond" || o == "switch" || o == "cfgloop" || o == "escape" || o == "dead"
+            val regions = o == "if" || o == "loop" || o == "walk" || o == "block" || o == "diamond" || o == "switch" || o == "cfgloop" || o == "escape" || o == "dead"
             val helps = (regions && f == "arith") || (o == "escape" && (f == "loop" || f == "block")) || (o == "alloca" && (f == "load" || f == "store"))
 
             if !helps then return false
 
-        val nested = f == "if" || f == "loop" || f == "block" || f == "diamond" || f == "switch" || f == "cfgloop" || f == "dead" || f == "escape"
+        val nested = f == "if" || f == "loop" || f == "walk" || f == "block" || f == "diamond" || f == "switch" || f == "cfgloop" || f == "dead" || f == "escape"
 
         if nested && (self.depth >= self.cfg.depth || self.left < 2) then return false
 
@@ -526,6 +530,7 @@ struct Gen
             "indirect" -> self.call(true)
             "if" -> self.if_stmt()
             "loop" -> self.loop_stmt()
+            "walk" -> self.walk_stmt()
             "block" -> self.block_stmt()
             "diamond" -> self.diamond()
             "switch" -> self.switch_stmt()
@@ -1267,7 +1272,7 @@ struct Gen
 
         if e.is_loop && self.chance(50)
             val i = e.counter.unwrap()
-            val next = self.def2(i.ty, false, "add.wrap {0}, {1}", AVal(i), int_const(int_bits(i.ty), 1))
+            val next = self.def2(i.ty, false, e.form, AVal(i), int_const(int_bits(i.ty), e.by))
             var vs: Buf[Arg] = buf()
 
             vs.push(next)
@@ -1388,6 +1393,141 @@ struct Gen
         self.leave(saved)
         self.finish_region(KLoop, ts, mp, inits, one_region(r), label)
     end loop_stmt
+
+    // `form`, which names one type, of `a`: a value of type `t`.
+    private converted(*self, form: string, t: Ty, a: Arg) -> Arg = self.def(t, false, form + " {T0}, {0}", one_ty(t), one(a))
+
+    // What a `walk`'s counter of type `t` starts as: from -3 to 3 counting `up`, and from 1 to 4
+    // counting down. A constant, a sum or difference, or an operation of one operand — an extension or a
+    // cut of a value of another width, `neg`, `abs`.
+    private walk_start(*self, t: Ty, up: bool) -> Arg
+        val n = int_bits(t)
+
+        self.below(5) match
+            0 -> int_const(n, if up then u128.wrap(i128(self.below(7)) - 3) else u128(self.below(4) + 1))
+            1 ->
+                val raw = self.masked(self.pick_clean(t), n, 3)
+
+                if up then self.def2(t, false, "sub.wrap {0}, {1}", raw, int_const(n, 1))
+                else self.def2(t, false, "add.wrap {0}, {1}", raw, int_const(n, 1))
+            2 ->
+                val raw = self.masked(self.pick_clean(t), n, 3)
+
+                if up then self.def1(t, false, "neg.wrap {0}", raw)
+                else self.def1(t, false, "abs.wrap {0}", self.def2(t, false, "or {0}, {1}", raw, int_const(n, 1)))
+            3 -> if up then self.masked(self.pick_clean(t), n, 3) else self.def2(t, false, "or {0}, {1}", self.masked(self.pick_clean(t), n, 3), int_const(n, 1))
+            _ ->
+                val from = if n > 8 then 8u32 else 32
+                val raw = self.masked(self.pick_clean(TInt(from)), from, 3)
+                val a = self.def2(TInt(from), false, if up then "sub.wrap {0}, {1}" else "add.wrap {0}, {1}", raw, int_const(from, 1))
+
+                self.converted(if n < from then "trunc.wrap" else if up || self.chance(50) then "ext.s" else "ext.u", t, a)
+    end walk_start
+
+    // A loop whose counter starts at `walk_start`, steps up by 1 to 3 or down by 1, wrapping or never
+    // wrapping as signed, and leaves by a comparison of the counter, or of what it steps to, as it is,
+    // extended or cut, with a bound on either side: at the top, or at the bottom after its body.
+    //
+    // It ends within eleven arrivals. Counting up, a signed test leaves past a bound from 0 to 3, an
+    // unsigned one there or at once on a negative counter, and `eq` steps by 1 to a bound from 4 to 7,
+    // which no start is past. Counting down from 1 or more, by 1, every test leaves at 0 at the latest. The
+    // counter stays between -3 and 9, which 5 bits hold, so no signed step overflows and no cut or
+    // extension maps two of its values to one.
+    private walk_stmt(*self)
+        val ct = TInt(self.width_at_least(5))
+        val n = int_bits(ct)
+        val up = self.chance(60)
+        val start = self.walk_start(ct, up)
+        val cc = self.below(5) match
+            0 -> "eq"
+            1 -> if up then "uge" else "ule"
+            2 -> if up then "ugt" else "ult"
+            3 -> if up then "sge" else "sle"
+            _ -> if up then "sgt" else "slt"
+        val size = if up && cc != "eq" && self.chance(30) then 2 + u128(self.below(2)) else 1
+        val minus = self.chance(50)
+        // Up by `size` is `add` of it or `sub` of its negative; down, the other way round.
+        val by = if minus == up then u128(0) -% size else size
+        val form = (if minus then "sub." else "add.") + (if self.chance(50) then "poison.s" else "wrap") + " {0}, {1}"
+        // The type the test is made in.
+        val vt = if self.chance(40) then ct else TInt(self.width_at_least(5))
+        val vn = int_bits(vt)
+        val view = if self.chance(50) then "ext.s" else "ext.u"
+        val zero = !up && cc == "eq"
+        val least: u128 = if up && cc == "eq" then 4 else if cc == "ult" || cc == "slt" then 1 else 0
+        val bound = if zero then int_const(vn, 0) else if self.chance(60) then int_const(vn, u128(self.below(4)) | least) else
+            val b = self.masked(self.pick_clean(vt), vn, 3)
+
+            if least == 0 then b else self.def2(vt, false, "or {0}, {1}", b, int_const(vn, least))
+        val left = self.chance(30)
+        val bottom = self.chance(40)
+        val on_next = bottom && self.chance(50)
+        val at = TInt(self.width())
+        val (a0, m0) = self.pick(at)
+        val i = self.fresh(ct)
+        val acc = self.fresh(at)
+        var rest: Buf[Val] = buf()
+        var pmp: Buf[bool] = buf()
+        var ts: Buf[Ty] = buf()
+        var mp: Buf[bool] = buf()
+
+        rest.push(acc)
+        pmp.push(m0)
+
+        // The loop's results: the counter, the other parameter, both or neither.
+        val gives_i = self.chance(60)
+        val gives_acc = self.chance(60)
+
+        if gives_i
+            ts.push(ct)
+            mp.push(false)
+
+        if gives_acc
+            ts.push(at)
+            mp.push(m0)
+
+        val label = self.label("w")
+        val r = Region(two_vals(i, acc), buf())
+        val saved = self.enter(r)
+
+        self.scope.push(Avail(i, false))
+        self.scope.push(Avail(acc, m0))
+
+        var next: Option[Arg] = None
+
+        if bottom
+            // A `continue` would go round without the test.
+            self.exits.push(Exit(label, false, ts, mp, None, buf(), buf()))
+            self.some()
+            next = Some(self.def2(ct, false, form, AVal(i), int_const(n, by)))
+
+        val on = if on_next then next.unwrap() else AVal(i)
+        val seen = if vn == n then on else self.converted(if vn < n then "trunc.wrap" else view, vt, on)
+        val done = if left then self.def2(TInt(1), false, s"cmp.${turned_cc(cc)} {0}, {1}", bound, seen) else self.def2(TInt(1), false, s"cmp.${cc} {0}, {1}", seen, bound)
+        val arm = Region(buf(), buf())
+        val saved_arm = self.enter(arm)
+        var outs: Buf[Arg] = buf()
+
+        if gives_i then outs.push(AVal(i))
+
+        if gives_acc then outs.push(AVal(acc))
+
+        self.emit(op(buf(), s"break '${label} {*}", buf(), outs))
+        self.leave(saved_arm)
+        self.emit(Inst(KIf, buf(), "", buf(), one(done), buf(), one_region(arm), ""))
+
+        if !bottom
+            self.exits.push(Exit(label, true, ts, mp, Some(i), rest, pmp, form, by))
+            self.some()
+            next = Some(self.def2(ct, false, form, AVal(i), int_const(n, by)))
+
+        val (a1, m1) = self.pick(at)
+
+        self.emit(op(buf(), s"continue '${label} {*}", buf(), two(next.unwrap(), if m0 then a1 else self.clean(a1, m1))))
+        self.exits.pop()
+        self.leave(saved)
+        self.finish_region(KLoop, ts, mp, two(start, a0), one_region(r), label)
+    end walk_stmt
 
     // A `block` that yields at its end, and that a `break` inside may leave early.
     private block_stmt(*self)
@@ -1542,6 +1682,18 @@ val FPREDS: [14]string = ["oeq", "one", "olt", "ole", "ogt", "oge", "ord", "ueq"
 
 // The ten integer comparisons.
 val CCS: [10]string = ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"]
+
+// The comparison that says of `y` and `x` what `cc` says of `x` and `y`, for one a `walk` tests with.
+turned_cc(cc: string) -> string = cc match
+    "uge" -> "ule"
+    "ule" -> "uge"
+    "ugt" -> "ult"
+    "ult" -> "ugt"
+    "sge" -> "sle"
+    "sle" -> "sge"
+    "sgt" -> "slt"
+    "slt" -> "sgt"
+    _ -> cc
 
 // The program of `seed` under `cfg`.
 generate(seed: u64, cfg: Config) -> Prog

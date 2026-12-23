@@ -50,6 +50,8 @@ first, one run per path, up to a budget of runs (256 unless the caller says othe
 | `freeze` of a poison wider integer, `f32`, `f64` or `ptr` | **sampled**: one alternative, zero or the seeded value |
 | an arithmetic NaN result, where its bits are first read | the canonical quiet NaN, then each NaN operand's payload quietened (converted to the result's format), each with either sign |
 | a `cmpxchg` whose comparison has a poison side | equal, or not, the first as `same_value` takes it |
+| which of several threads goes on | under `Options.all_schedules`, each that can; otherwise **sampled**, one point for the whole schedule (D2258) |
+| the first access weaker than `seq_cst`, or `cmpxchg.weak`, of a run of several threads | **sampled**: what an interleaving cannot show (D2259) |
 
 A NaN result is held *pending*: the operations whose answer does not depend on a NaN's bits (the
 float arithmetic, comparisons and conversions to integers, `select`, `freeze`, passing to a block, a
@@ -189,15 +191,14 @@ piece of a type not interpreted yet (a vector) ends the run as an error naming t
 The run ends with one of: the function's results, a **trap** (with its location and kind), or an
 **undefined-behaviour report** naming the list item, the operation, its location, and for a memory
 fault the allocation and the offset. Each item of `ir.md § Undefined behaviour` has its check below,
-and every one is built except item 4 (races need threads, which the interpreter does not have yet) and
-the reserved promises of item 7:
+and every one is built except the reserved promises of item 7:
 
 | item | checked by |
 |---|---|
 | 1 out-of-provenance or dead access | the provenance, liveness and bounds of every access (a host function's too), a store's target against `constant`, every `free` and `realloc` against the live heap allocations' starts, every `stack.restore` against its activation's live marks |
 | 2 misaligned access | the address against the stated alignment |
 | 3 poison at a decision | every branch condition, selector, address, callee, length, `alloca` size, mark, host function argument, and byte a host function decides on |
-| 4 data race | **not built today**: the interpreter runs one thread (D482, D646). Vector clocks per thread and a last-access record per byte are the design (§ Threads; `foundation.md` ranked item 9) |
+| 4 data race | in a run of several threads, every access against the earlier ones of the same bytes, by a vector clock per thread; both accesses are named (§ Threads) |
 | 5 `unreachable` | reaching it |
 | 6 a call that does not match its callee | the call's signature against the callee's |
 | 7 a broken promise | `assume`; the ranges of a `copy` and a `memcpy` against each other; a runtime division's zero divisor and MIN / −1. `noalias`, `nonnull` and `readonly` are reserved (`ir.md` § Reserved promises and attributes, D970), so nothing checks them |
@@ -226,17 +227,94 @@ D86):** `putchar` and `exit` as the first host functions, their signatures and a
 
 ## Threads
 
-Threads run one at a time, switching only at `sync` operations, by a seeded schedule; the same seed
-replays the same interleaving. Happens-before is tracked with vector clocks, so a race is reported
-whether or not the schedule made it visible. Weak-memory outcomes (`relaxed` reordering) are not
-explored here. They are explored by a **separate tool**, later, reusing the interpreter's step
-function: stateless model checking of RC11 (the IR's model) in the GenMC style. The AArch64 atomic
-mapping is checked on its own against the published RC11-to-Armv8 mappings with `herd7` litmus tests.
+Threads run one at a time, each on a stack of its own over the one memory, by a seeded schedule; the
+same seed replays the same interleaving. Happens-before is tracked with vector clocks, so a race is
+reported whether or not the schedule made it visible. A run of one thread records nothing and is the run
+it always was.
 
-A `thread_local` global is, today, one allocation like any global: the interpreter runs one thread, and
-that thread's copy is the global, so a single-threaded program using thread-locals runs as it does on
-the machine. When threads arrive, each needs its own copy made from the initialiser.
-**Decided (Claude, 2026-12-13, D613).**
+**How threads begin and end (D2250, D2252).** `run_threads` starts several functions of a module at
+once, a thread each, with nothing ordering one with another. A program makes its own through the pthread
+functions (§ Calls out of the module). Thread 1 is the first function; the rest are numbered as they are
+made, 256 at most. The run ends when every function it was given has returned, with their results in the
+threads' order, so a `main` that returns ends the threads it made, as a C program's does. A function
+that ends by `pthread_exit` leaves the others running, and the run then ends with status 0 after the last
+thread. `exit`, a trap and undefined behaviour end every thread.
+
+**The schedule (D2251).** A thread is picked before each operation another thread could notice: a `sync`
+one (an atomic, a fence, a `volatile` access), a call out of the module, a thread's last return, `trap`
+and `unreachable`. The seed picks among the threads that can go on, each as likely as another, from
+numbers apart from the ones `freeze` draws. Three things vary it:
+
+- `Options.preempt` picks before every memory access too. No program without a race can tell; in one with
+  a race it changes which accesses meet first.
+- A thread that runs 4,096 operations without a pick gives up its turn, so one that spins on a plain
+  variable, which is a race, lets the other thread reach the store.
+- `Options.all_schedules` makes each pick a choice point, so `enumerate` and `enumerate_threads` run
+  every schedule (D2258). A thread that waits by spinning has endless schedules, and the budget or the step
+  limit ends the walk.
+
+A trap other than the `trap` operation (an `add.trap.s` that overflows) is not a place to switch, so a run
+may miss the outcome where another thread wrote something just before it.
+
+**Waiting for ever.** When every thread left waits to join another, the run is inconclusive, since a
+program that never ends has no outcome: `inconclusive: deadlock: thread 1 at 9:2 in @main: call, which waits
+for thread 2; thread 2 at …`. Threads that wait by spinning run until the step limit, and the report then
+says where each one is.
+
+**Happens-before (D2253, D2254).** Each thread has a vector clock, and moves to a new epoch when it
+releases. An atomic value carries the clocks of the releases whose sequences it belongs to:
+
+| operation | effect on the clocks |
+|---|---|
+| a releasing store or read-modify-write | the value carries the thread's clock |
+| an acquiring load or read-modify-write | the thread's clock joins those the value carries |
+| a release fence | later non-releasing stores of the thread carry the clock it had at the fence |
+| an acquire fence | the thread's clock joins those its earlier non-acquiring reads met |
+| a `seq_cst` fence | both; on its own it orders the values read, which the interleaving does, and no plain access |
+| a store | the value keeps only the releases of its own thread (C17's release sequence) |
+| a read-modify-write | the value keeps the releases of every thread |
+| a `cmpxchg` | a read-modify-write of its success ordering, or a load of its failure ordering |
+| `pthread_create`, `pthread_join` | the new thread starts from its maker's clock; the joiner takes the ended thread's |
+
+`fence.signal` orders nothing between threads.
+
+**The race check (D2255, D2256).** Every byte keeps the accesses a later one could race with: the thread,
+its epoch, whether it wrote, whether it was atomic, its extent and its operation. Two conflict when one
+writes and they are not atomic accesses of exactly the same bytes, so atomic accesses of different sizes
+race as plain ones do (D482). Host functions' accesses are checked too; `free` and `realloc` count as a
+write of the whole block, and `calloc`'s zeros as writes. The report is item 4, at the later access:
+
+```
+UB 4 (data race) at 5:1 in @r: load: thread 2's read of 4 bytes at offset 0 of @x is not ordered with thread 1's write of 4 bytes at offset 0 at 2:1 in @w: store
+```
+
+Only accesses that ran are compared, so a schedule that never reaches one of the two reports nothing. The
+end of a slot's life is not an access: a thread using another's dead slot is caught as item 1, when it
+does so after the slot died.
+
+**What an interleaving cannot show (D2259).** Every read gives the newest value, so a run is always one that
+sequential consistency allows. These outcomes are allowed by the IR and never shown:
+
+- **store buffering**: two threads that each store and then load the other's variable both reading the old
+  value, which every ordering but `seq_cst` allows;
+- **load buffering** and any other reordering of `relaxed` accesses to different variables;
+- **a stale read**: a load giving an older value than the newest one, where happens-before allows it, and
+  so two readers that disagree on the order of two writers' stores;
+- **a spurious failure** of `cmpxchg.weak`.
+
+So a race that only such an outcome leads to is missed. A set of runs that met an ordering weaker than
+`seq_cst`, or a `cmpxchg.weak`, is marked incomplete (`what `relaxed` allows beyond an interleaving is
+sampled`), even over every schedule. A program with no race whose atomics are all `seq_cst` has no other
+outcomes, and its set is complete. The weaker outcomes are for a **separate tool**, later, reusing the
+interpreter's step function: stateless model checking of RC11 (the IR's model) in the GenMC style (D50).
+The AArch64 atomic mapping is checked on its own against the published RC11-to-Armv8 mappings with `herd7`
+litmus tests.
+
+**What a thread has of its own (D2257).** Thread 1's copy of a `thread_local` global is the global, so a
+single-threaded program runs as it does on the machine (D613). Every other thread gets copies made from the
+initialisers when it starts (`@t of thread 2`), which end with it. Another thread may reach one through a
+pointer, and races on it as on any memory. A new thread starts in its maker's rounding mode and status
+flags (C17 § 7.6p2), and changes only its own.
 
 ## Calls out of the module
 
@@ -274,11 +352,18 @@ behaviour (item 7, `@__fixdfti's operand is outside the integer's range`), as C 
 each the IR's operation (`frem`, `fsqrt`, `fabs`, `fma`) in `dyn observe`: it rounds in the mode in
 force and raises its flags there, as libSystem's do (Annex F). `fma` rounds once.
 
-**Not provided (D646):** libSystem's pthread functions, which cmit's `<threads.h>` calls. The
-interpreter runs one thread, so a program's first pthread call ends the run as any unknown function's
-does (`error: @pthread_create has no body and is not a host function this interpreter provides; …`),
-rather than imitate threads by running each to completion, which would deadlock where the machine
-does not.
+**Provided (D2252):** the pthread functions that make, name and end threads, in Darwin's signatures, a
+handle being a pointer to an object of no bytes: `pthread_create` (its attributes must be null),
+`pthread_join`, `pthread_detach`, `pthread_exit`, `pthread_self` and `pthread_equal`. A thread starts in a
+`(ptr) -> ptr` of the module (item 6 otherwise). Joining or detaching a thread already joined or detached,
+or something that is no handle, is a broken promise (item 7, `@pthread_join of thread 2, which was joined
+already`). A thread joining itself gets Darwin's `EDEADLK`, 11. `pthread_create` writes the handle after
+the thread may have started, so the new thread reading that variable is a race, as POSIX leaves it.
+
+**Not provided (D646, D2252):** the mutexes, condition variables, `pthread_once` and thread-specific data
+that the rest of cmit's `<threads.h>` calls. A program's first such call ends the run as any unknown
+function's does (`error: @pthread_mutexattr_init has no body and is not a host function this interpreter
+provides; …`).
 
 The `__atomic_*` ABI is among the host functions (`ir.md § Atomics`, D71). That covers the generic
 functions (`__atomic_load(n, p, ret, order)`, `__atomic_store`, `__atomic_exchange`,
@@ -294,11 +379,10 @@ order outside C's 0–5 is a broken promise (item 7, `@__atomic_load's ordering 
 memory orders`). The compare-exchange compares byte by byte, a poison byte equal only to a poison
 byte (D483). The sized functions are not provided: no target EMIT has yet calls them (D486).
 
-**As built (D482):** with one thread, every atomic operation is the plain access of its bytes, a
-read-modify-write and a `cmpxchg` check the bytes are writable even when they store nothing, a fence
-does nothing, and `cmpxchg.weak` never fails spuriously. Threads, the seeded schedule, the vector
-clocks, and the race and mixed-size checks are not built; they arrive with the first concurrent
-program in the corpus.
+The bytes of every atomic operation move as a plain access's do, a read-modify-write and a `cmpxchg`
+check that the bytes are writable even when they store nothing, and `cmpxchg.weak` never fails
+spuriously. In a run of several threads each also synchronises by its ordering (§ Threads), and the
+buffers a generic `__atomic_*` call reads and writes are plain accesses beside its atomic one.
 
 Once cmit lowers the corpus, the host functions shrink to a **small host interface** — write and read
 a stream, exit, allocate and free (an allocation's identity is interpreter state), the clock — and
@@ -348,7 +432,8 @@ EMIT can run it, holds every run to this interpreter's, and shrinks a program th
     `fill`, `alloca` with `stack.save` and `stack.restore`;
   - direct and indirect calls of helper functions, and tail calls when unlimited;
   - `if`, `loop` and `block` nested to a depth, loops carrying counters of one family (D1029),
-    escapes by `break` and `continue`;
+    loops that start, step and are tested every way the loop phase reads (D2307), escapes by `break`
+    and `continue`;
   - diamonds, switches and loops of plain blocks;
   - floats observed through their bits with NaN made one (D1015);
   - `trap` and `unreachable` in arms never taken.
@@ -377,9 +462,8 @@ EMIT can run it, holds every run to this interpreter's, and shrinks a program th
 
   The suite keeps seeds 0–499, and each reduced case as its own test (D1024).
 
-Set inclusion over enumerated choices, `--nan=random`, threads, and observing host calls and
-`volatile` accesses as a trace are not built. Until they are, the fuzzer compares deterministic runs
-only.
+`--nan=random`, programs of several threads, and observing host calls and `volatile` accesses as a trace
+are not built in the fuzzer.
 
 ## Deferred, collected
 

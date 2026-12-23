@@ -84,8 +84,9 @@ which in a hosted unit read the SDK's first through `#include_next`, as clang's 
 SDK's with the classification macros as cmit's builtins over it (D777); `complex.h`, `tgmath.h`
 (§ Complex numbers) and `fenv.h` (§ Floating point), whole, since they lower to the IR's own
 operations where the SDK's call libSystem; and what Darwin lacks, `threads.h` (D780) and `uchar.h`
-(D779). Every other header — `stdio.h`, `stdlib.h`, `string.h`, `time.h`, `errno.h`, `assert.h`,
-`ctype.h`, `setjmp.h`, `signal.h`, `locale.h`, `wchar.h`, `unistd.h`, `pthread.h`, `sys/*.h`,
+(D779). `string.h`, `stdlib.h`, `time.h` and `wchar.h` are the SDK's with what C23 adds that
+libSystem lacks (§ The hosted library under C23). Every other header — `stdio.h`, `errno.h`,
+`assert.h`, `ctype.h`, `setjmp.h`, `signal.h`, `locale.h`, `unistd.h`, `pthread.h`, `sys/*.h`,
 `mach/*.h`, … — is the SDK's. The driver's tests preprocess, compile, link and run every C17 header
 and the common POSIX ones, link every function the SDK's `stdio.h`, `stdlib.h` and `string.h`
 declare, and hold a program using the platform's libc to what clang's build of it prints.
@@ -102,14 +103,17 @@ with what cmit does, not what clang does (D760):
 | `, ## __VA_ARGS__` | GNU's: the comma goes with empty arguments (D786) |
 | `__attribute__((…))` | read wherever GNU C puts it; `aligned`, `packed`, `noreturn`, `gnu_inline`, `section`, `internal_linkage` honoured, the rest ignored or refused, each with its reason (D766–D768, D773, D785) |
 | `#pragma pack` | as clang (D768) |
+| `#pragma push_macro("X")`, `#pragma pop_macro("X")` | as clang: the definition of `X`, or that it has none, saved and restored, the words after the pragma's name macro-expanded; a saved definition may be replaced without the redefinition error (D2300–D2303) |
+| `_Pragma("…")` | read as the directive it spells, `pack`, `once`, `push_macro`, `pop_macro` and `STDC` alike; in a macro argument it acts where the argument is put (D2304) |
 | `__asm("_name")` after a declarator | the symbol's name (D770); other assembly refused except the compiler barrier, a signal fence |
 | `_Nonnull` and the other nullability qualifiers, `__nullable` | change nothing (D771) |
 | `__inline`, `__restrict`, `__signed`, `__const`, `__volatile`, `__alignof`, `__thread`, `__typeof__`, `__extension__` | the keywords they spell (D769) |
-| `__builtin_va_list`, `__int128_t`, `__uint128_t`, `_Float16` | `char *`; 16-byte storage with no arithmetic; an incomplete type (D772, D774, D775) |
+| `__int128`, `signed` and `unsigned __int128`, `__int128_t`, `__uint128_t` | an integer type in every edition, 16 bytes aligned to 16, ranked above `long long`, with every operation an integer has; `__SIZEOF_INT128__` is 16 and `intmax_t` stays `long` (D2200–D2207). A target without it (Bitty8) refuses the keyword and has neither the typedefs nor the macro |
+| `__builtin_va_list`, `_Float16` | `char *`; an incomplete type (D772, D775) |
 | `__builtin_expect`, `__builtin_constant_p`, `__builtin_bswap*`, `__builtin_fabs*`, `__builtin_trap`, `__builtin_unreachable` | the IR's operations (D765) |
 | `__builtin_os_log_format`, `__builtin_os_log_format_buffer_size` | clang's buffer, byte for byte; the size an integer constant expression; a format clang would warn of refused (D816) |
 | `transparent_union` | a parameter takes any member's type and every argument is passed as the first member, as clang passes it; the members checked as GCC checks them (D814, D815) |
-| in a header only: a repeated typedef under C99, an empty declaration, an enumerator past `int`, a zero-length array, an enum with a fixed underlying type, an empty struct or union | accepted as clang accepts them in a system header; refused in the unit's own file (D782, D783, D787, D810, D812). A fixed enum is C23's, a `bool` one converting as `bool` does, unlike clang (D811); an empty record has size 0 and is not passed on Darwin arm64 (D813) |
+| in a header only: a repeated typedef under C99, an empty declaration, an enumerator past `int`, a zero-length array, an enum with a fixed underlying type, an empty struct or union | accepted as clang accepts them in a system header; refused in the unit's own file (D782, D783, D787, D810, D812). An enum with a value past `int` has the first of clang's types that holds them all, up to 64 bits, and so has each enumerator (D2208). A fixed enum is C23's, a `bool` one converting as `bool` does, unlike clang (D811); an empty record has size 0 and is not passed on Darwin arm64 (D813) |
 | blocks (`^`) | not read: `__BLOCKS__` is never defined and a `^` declarator is refused (D817) |
 | `({ … })`, GNU's statement expression | in any file, inside a function: its value the last expression statement's, lvalue-converted; `break`, `continue`, `goto` and `return` leave it; nothing jumps into it; never a constant expression (D830–D832) |
 | `__label__` | refused: a label's scope is its function (D839) |
@@ -139,8 +143,8 @@ threads, once flags and keys, and every function is `static inline` over libSyst
 declared by the SDK's `<pthread.h>`, which the header includes (D640, D780). Errors map to §7.26's answers per function (D642); `mtx_timedlock`, which
 Darwin's pthreads lack, tries and naps until the deadline (D643); results travel through a trampoline
 as the thread's `void *` (D644); `thrd_exit` in the first thread lets the others finish (D645). The
-reference interpreter refuses the first pthread call by name (D646), so threaded programs are tested
-natively. `__STDC_NO_THREADS__` is not defined (D647). **Decided (Claude, 2026-12-13, D640–D647).**
+reference interpreter runs the `thrd_*` functions but `thrd_sleep` and `thrd_yield` (D2252) and refuses the
+first other pthread call by name (D646), so programs with mutexes are tested natively. `__STDC_NO_THREADS__` is not defined (D647). **Decided (Claude, 2026-12-13, D640–D647).**
 
 ## Where lowering sits
 
@@ -169,7 +173,32 @@ data layout cannot disagree. Bitty8's 16-bit-`int` target stays available, for E
 | `float`, `double`, `long double` | `f32`, `f64`, `f64` (Darwin) |
 | any pointer | `ptr` |
 | a struct, union or array | a `layout`, used in memory and in signatures only |
-| a bit-field | an integer of its own width (`unsigned v : 13` is an `i13`), read from just the bytes holding it — a load of `i(8n)` at its first byte, a shift, a `trunc.wrap` — and promoted; a store loads those bytes, **freezes** them, masks in the new bits and stores them, so a fresh struct's other fields do not turn the stored one to poison (`ir.md § Poison and freeze`). Its layout names each byte a bit-field holds as an `i8` (D105) |
+| a bit-field | an integer of its own width (`unsigned v : 13` is an `i13`), read from just the bytes holding it — a load of `i(8n)` at its first byte, a shift, a `trunc.wrap` — and promoted; a store loads the first and the last of those bytes where a neighbour has bits there, **freezes** each by itself, masks in the new bits and stores all the bytes, so a byte nobody has written does not turn a neighbour's to poison (`ir.md § Poison and freeze`, D2312). Its layout names each byte a bit-field holds as an `i8` (D105) |
+| a `volatile` bit-field | the same integer, through its **access unit** (§ Volatile bit-fields) |
+
+### Volatile bit-fields
+
+A volatile access is one access of a stated width (`ir.md § Memory`), so which bytes a volatile
+bit-field's access moves is the front end's choice. **Decided (Claude, 2026-12-23, D2310):** its access
+unit is the first of these that exists:
+
+1. **Its container**: the object of the field's declared type, aligned to its size, that holds the
+   field, as AAPCS64 has it. `volatile unsigned f : 3` alone in a struct is a 4-byte access, and
+   `volatile unsigned char f : 3` a 1-byte one.
+2. **The smallest 1, 2, 4 or 8 bytes** holding the field, aligned to their size where such bytes do:
+   for a container that is not free, a packed record, or a target whose types are aligned to 1.
+3. **None**, and the field takes several accesses: its bytes in the fewest pieces of 8, 4, 2 and 1
+   from the lowest, each its own `load.volatile` or `store.volatile`.
+
+A unit stays inside the field's **memory location** (C11 §3.14): the bit-fields beside it, up to an
+ordinary member or a zero-width bit-field between two others, and the padding around them. So a
+24-bit field with a `char` after it is the third case, a half and a byte: a 4-byte store would write
+the `char`, a race with a thread writing it. In a union the location is the whole union.
+
+A read loads the unit once. A write loads it once, freezes it, masks in the new bits and stores it once;
+a field that is the whole of its unit (or a piece the field fills) is stored without being read
+(**D2311**). An assignment's value is not read back, and `++` and a compound assignment are two reads and
+a write, as AAPCS64 and clang have them. The read and the write are not one atomic step.
 
 ## Storage of locals
 
@@ -201,7 +230,8 @@ amount inside the width and a constant index inside the bound need no check (D11
 The arithmetic of a type narrower than `int` happens in `int` after promotion, so it cannot
 overflow, and converting back wraps (implementation-defined, and wrapping on every target EMIT has).
 `++` and `--` on a bit-field narrower than `int` count in the field's own width (`add.wrap i13`),
-which is exactly C's result. `__builtin_add_overflow`, `sub` and `mul` compute in the narrowest
+which is exactly C's result; a `_Bool` one goes through `int`, as its conversion back is a test
+against zero (D2314). `__builtin_add_overflow`, `sub` and `mul` compute in the narrowest
 integer holding every value of their three types, as clang does — signed if any is, one bit wider
 for an unsigned type beside a signed one — so `long long` and `unsigned long long` meet in `i65`:
 `add.flag.s`, the result wrapped to `*r`'s type, and the answer true when either the flag or the
@@ -236,6 +266,7 @@ cmit keeps C's structure where C has it:
 | `while`, `for`, `do … while` | a `loop` region holding a `block` region for the body; the canonical forms are below |
 | `switch` | a `block` region whose body is plain blocks: a `switch` terminator to one block per case, fall-through as a branch to the next, `break` as a `break` out of the region |
 | `return` | `ret` |
+| a `case` or `default` label inside an `if` or a loop of its `switch` | the same region, in which the statements are plain blocks too, but for a loop holding no such label, which keeps its regions |
 | `goto`, labels | the function's statements are lowered as **plain blocks throughout**, each label a block of its name; its expressions keep their `if` regions (`?:`, `&&`), which no jump enters or leaves |
 
 The IR's `continue` goes to the loop's head, but C's `continue` must still run a `for`'s step and a
@@ -266,10 +297,41 @@ Locals live in stack slots (above), so these loops carry no block arguments when
 
 A `goto` may jump into and out of loops, which no region may do, so a function that holds one is
 lowered as a flat control-flow graph; EMIT's `structurize` can rebuild regions from it where the
-graph is reducible. Every other function keeps its regions. A `case` label inside a statement nested
-in its `switch` (Duff's device) would jump into that statement's region, so a structured function
-refuses it as not yet lowered; a function of plain blocks takes it. Code after a terminator that
-nothing reaches is not lowered, unless a label inside it can reach it (D109).
+graph is reducible. Every other function keeps its regions.
+
+A `case` label inside a statement nested in its `switch` (Duff's device) jumps into the middle of that
+statement, which no region allows either, and takes the same plain blocks. How far they reach is the
+one difference: no such jump starts or ends outside the `switch`, so they stop at the `switch`'s own
+`block` region, and the function around it keeps its regions. **Decided (Claude, 2026-12-23, D2320):**
+
+```
+switch (n % 2) {            block 'switch {
+case 0:                         switch %r, ^none [0: ^c0, 1: ^c1]
+    do {                    ^c0:
+        a();                    br ^body
+case 1:                     ^body:
+        b();                    call @a()
+    } while (--n > 0);          br ^c1
+}                           ^c1:
+                                call @b()
+                                …            the test: br.if ^body, ^exit
+                            ^exit:
+                                break 'switch
+                            ^none:
+                                break 'switch
+                            }
+```
+
+Inside, a loop that holds a label of the `switch` is a test, a body, a step and an exit block, and its
+`break` and `continue` branch to the exit and the step. A loop that holds none is entered only at its
+start, and its `break` and `continue` end in it, so it is a `loop` region as anywhere else. An `if` is
+plain blocks whether it holds a label or not, since it may hold a `break` of a loop that is. A `break`
+of the `switch`, and a `continue` of a loop around it, leave by their regions. A `switch` inside starts
+again: its own labels decide its own shape.
+
+Code after a terminator is not lowered, since nothing reaches it, unless a label inside it can be
+jumped to: any label where the function has a `goto`, and otherwise a `case` of the `switch` around it
+(D109, D2321).
 
 A function whose end is reached returns: nothing from a `void` function or through `sret`, 0 from
 `main` (§5.1.2.2.3), and poison from any other, since using that value is undefined (§6.9.1p12).
@@ -574,12 +636,61 @@ and `__STDC_NO_ATOMICS__` left undefined.
 - An atomic struct, union or complex number as a parameter or a result is refused in lowering
   (D507).
 
+## The hosted library under C23
+
+On Darwin, cmit's wrappers over `<string.h>`, `<stdlib.h>`, `<time.h>` and `<wchar.h>` add, under
+C23 alone (`headers_hosted.sysl`, D1653, D2160–D2167):
+
+- `memset_explicit`, over `__builtin_memset_explicit`, whose fill is one volatile store a byte, so it
+  stays when the object is never read again (D2161);
+- `memchr`, `strchr`, `strpbrk`, `strrchr`, `strstr`, `bsearch`, `wcschr`, `wcspbrk`, `wcsrchr`,
+  `wmemchr` and `wcsstr` as function-like macros giving a `const` result for a `const` argument, which
+  clang's headers do not do (D2162);
+- `memalignment`, `free_sized`, `free_aligned_sized`, `strfromd`, `strfromf`, `strfroml` (-1 for a
+  format §7.24.1.3 does not allow, D2163), `once_flag` and `call_once` (D2165);
+- `timespec_getres` for `TIME_UTC` (D2164), and `WCHAR_WIDTH`.
+
+`<string.h>` and `<time.h>` state `__STDC_VERSION_*_H__`; `<stdlib.h>`, `<wchar.h>`, `<math.h>`,
+`<stdio.h>` and `<inttypes.h>` do not (D2160).
+
+### Known non-conformance: libSystem
+
+cmit does not reimplement `printf`, `strtol` or the math functions (D1657). Each gap below was
+measured by a program built with clang against the macOS SDK and run:
+
+| call | C23 asks | libSystem answers |
+|---|---|---|
+| `strtol("0b101", &e, 0)`, and with base 2 | 5 | 0, `e` at `"b101"` |
+| `strtoul`, `strtoll`, `strtoull`, `strtoimax`, `wcstol` of `0b101` | 5 | 0 |
+| `sscanf("0b101", "%i", &i)` | 5 | 1 item, 0 |
+| `sscanf("101", "%b", &u)` | 5 | -1 |
+| `printf("%b %B", 5u, 5u)`, `wprintf` alike | `101 101` | `b B` |
+| `printf("%w8d %w32d %wf32d", …)` | the values | `w8d w32d wf32d` |
+
+`<math.h>` against §7.12, in the installed SDK (D2166). "Declared" is by `<math.h>` under
+`-std=c23`, "exported" by `dlsym` in libSystem:
+
+| C23 additions, each with its `f` and `l` forms | declared | exported |
+|---|---|---|
+| `acospi`, `asinpi`, `atanpi`, `atan2pi`, `cospi`, `sinpi`, `tanpi` | no | no |
+| `exp10`, `exp10m1`, `exp2m1`, `log10p1`, `log2p1`, `logp1` | no | no |
+| `compoundn`, `pown`, `powr`, `rootn`, `rsqrt` | no | no |
+| `llogb`, `fromfp`, `ufromfp`, `fromfpx`, `ufromfpx` | no | no |
+| `fmaximum`, `fminimum`, and their `_num`, `_mag` and `_mag_num` forms | no | no |
+| `nextup`, `nextdown`, `roundeven`, `canonicalize` | no | no |
+| `getpayload`, `setpayload`, `setpayloadsig`, `totalorder`, `totalordermag` | no | no |
+| the narrowing `fadd`, `fsub`, `fmul`, `fdiv`, `ffma`, `fsqrt` and their `d` forms | no | no |
+| the macros `iscanonical`, `issignaling`, `issubnormal`, `iszero`, `iseqsig`, `FP_LLOGB0`, `FP_LLOGBNAN`, `FP_INT_*`, `FP_FAST_FADD` | no | — |
+
+The SDK has its own `__sinpi`, `__cospi`, `__tanpi` and `__exp10` (`double` and `float`), which are
+not C23's names.
+
 ## Not lowered yet
 
 Each of these is refused at its place with `cmit cannot lower <what> yet` (D112):
-wide string literals, an integer converted to a pointer in a static initializer, a `case`
-label inside a nested statement of a structured
-function, and an atomic struct, union or complex number as a parameter or result (D507).
+an integer converted to a pointer in a static initializer, a jump out of a
+statement expression that is an operand of `&&`, `||` or `?:` where its target is a plain block (D832,
+D2322), and an atomic struct, union or complex number as a parameter or result (D507).
 `_Thread_local` is refused by the parser before lowering.
 
 ## Testing

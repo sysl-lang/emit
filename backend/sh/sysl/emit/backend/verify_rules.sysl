@@ -249,18 +249,44 @@ rule_mem_base(addr_bits: u32) -> u64 = if addr_bits > 16 then 0x10000 else u64(1
 private val SLOT_GAP: u64 = 64
 
 // The machine `run_code` runs semantics on: a value per number, the states, the frame objects' memory,
-// the instance running, and the choices a run makes.
-private struct RuleHost
-    vals: Buf[u64]
-    widths: Buf[u32]
-    states: Buf[u64]
-    mem: Buf[u8]
-    slots: Buf[u64]
+// the instance running, and the choices a run makes. One machine serves every run of a check, keeping its
+// buffers' storage (D2190): a run begins by resetting all it reads, so nothing passes from run to run.
+private[backend] struct RuleHost
     float: FloatArith
+    widths: Buf[u32] = buf()
+    vals: Buf[u64] = buf()
+    states: Buf[u64] = buf()
+    mem: Buf[u8] = buf()
+    slots: Buf[u64] = buf()
     args: Buf[u32] = buf()
     results: Buf[u32] = buf()
+    // Each step's value of the instruction running, and the flags its floating-point steps raised.
+    scratch: Buf[u128] = buf()
+    // A branch's arguments, read before any parameter is written.
+    moved: Buf[u64] = buf()
     unspec: u64 = 0
     base: u64 = 0x10000
+    // The bytes of `mem` a store has written since they were last zero: from `lo` up to `hi`, none where
+    // `lo >= hi`.
+    lo: usize = 0
+    hi: usize = 0
+
+    // Every value zero and `bytes` bytes of zero memory, for `values` values (D2191). Memory of the size
+    // the last run had is zeroed only where that run stored, the one way its bytes change.
+    clear_values(*self, values: usize, bytes: usize)
+        self.vals.clear()
+        self.vals.resize(values, 0)
+
+        if self.mem.len() == bytes
+            for k in self.lo..<self.hi
+                self.mem[k] = 0
+        else
+            self.mem.clear()
+            self.mem.resize(bytes, 0)
+
+        self.lo = bytes
+        self.hi = 0
+    end clear_values
 
     // Why `bytes` bytes at `a` are not in memory, or "".
     outside(self, a: u64, bytes: u32) -> string
@@ -301,8 +327,14 @@ impl SemHost for RuleHost
 
         if e != "" then return e
 
+        val at = usize(addr - self.base)
+
         for k in 0..<bytes
-            self.mem[usize(addr - self.base) + usize(k)] = u8((v >> u128(8 * k)) & 0xff)
+            self.mem[at + usize(k)] = u8((v >> u128(8 * k)) & 0xff)
+
+        if at < self.lo then self.lo = at
+
+        if at + usize(bytes) > self.hi then self.hi = at + usize(bytes)
 
         ""
 
@@ -366,20 +398,24 @@ bind_code[F, C](t: TargetDesc[F, C], code: RuleCode[F]) -> Result[Buf[Buf[Sem]],
 // The most instructions one run may execute before it is refused as one that does not end.
 private val RULE_STEPS: u32 = 10000
 
-// Runs `code` (its semantics `bound`) with its inputs holding `ins`, the states `states` (in `t.states`'
-// order) and every `unspec` answering `unspec`: what it returns, or the trap or fault it ends with.
-run_code[F, C](t: TargetDesc[F, C], code: RuleCode[F], bound: Buf[Buf[Sem]], float: FloatArith,
+// Runs `code` (its semantics `bound`) on the machine `h`, its inputs holding `ins`, the states starting
+// at `states` (in `t.states`' order, and left as they are) and every `unspec` answering `unspec`: what it
+// returns, or the trap or fault it ends with.
+private[backend] run_code[F, C](t: TargetDesc[F, C], code: RuleCode[F], bound: Buf[Buf[Sem]], h: *RuleHost,
         ins: Buf[u64], states: Buf[u64], unspec: u64) -> RunEnd
     var size: u64 = 0
-    var slots: Buf[u64] = buf()
     val base = rule_mem_base(t.addr_bits)
 
+    h.slots.clear()
+
     for s in code.slots
-        slots.push(base + size)
+        h.slots.push(base + size)
         size = size + ((s + SLOT_GAP - 1) / SLOT_GAP) * SLOT_GAP + SLOT_GAP
 
-    var h = RuleHost(buf_filled(code.widths.len(), 0), code.widths, states, buf_filled(usize(size), 0), slots, float)
-
+    h.clear_values(code.widths.len(), usize(size))
+    h.states.clear()
+    h.states.extend(states.view())
+    h.widths = code.widths
     h.unspec = unspec
     h.base = base
 
@@ -391,16 +427,15 @@ run_code[F, C](t: TargetDesc[F, C], code: RuleCode[F], bound: Buf[Buf[Sem]], flo
     for s in code.splits
         h.vals[usize(s.to)] = (h.vals[usize(s.from)] >> u64(s.lo)) & mask64(code.widths[usize(s.to)])
 
-    var scratch: Buf[u128] = buf()
     var widest: usize = 0
 
     for row in bound
         for s in row
             if s.steps.len() > widest then widest = s.steps.len()
 
-    // The check runs this once an assignment, millions of times, so the scratch is asked for once
-    // rather than grown to size step by step.
-    scratch.reserve(2 * widest)
+    // Room for the widest instruction's steps and their flags.
+    h.scratch.clear()
+    h.scratch.resize(2 * widest, 0)
 
     var b: usize = 0
     var steps: u32 = 0
@@ -417,13 +452,10 @@ run_code[F, C](t: TargetDesc[F, C], code: RuleCode[F], bound: Buf[Buf[Sem]], flo
 
             if steps > RULE_STEPS then return ReFault(s"the code runs past ${RULE_STEPS} instructions")
 
-            while scratch.len() < 2 * sem.steps.len()
-                scratch.push(0)
-
             h.args = n.args
             h.results = n.results
 
-            val end = eval_sem(sem, &h, scratch)
+            val end = eval_sem(sem, h, h.scratch)
 
             end match
                 SeNext -> ()
@@ -432,13 +464,13 @@ run_code[F, C](t: TargetDesc[F, C], code: RuleCode[F], bound: Buf[Buf[Sem]], flo
 
                     val s = n.succs[usize(k)]
                     val to = code.blocks[usize(s.block)]
-                    var moved: Buf[u64] = buf()
+                    h.moved.clear()
 
                     for a in s.args
-                        moved.push(h.vals[usize(a)])
+                        h.moved.push(h.vals[usize(a)])
 
                     for p in 0..<to.params.len()
-                        h.vals[usize(to.params[p])] = moved[p]
+                        h.vals[usize(to.params[p])] = h.moved[p]
 
                     next = Some(usize(s.block))
                     break
@@ -619,8 +651,9 @@ private refines_frozen[F](rs: RuleSet[F], c: RuleCase[F], given: Buf[Given], got
 
     any && refines(rs, c.code, run_func(c.ir, "main", args, default_options()), got)
 
-// Every defect of case `c` (at most one: the first assignment that refutes it), and the assignments run.
-check_case[F, C](t: TargetDesc[F, C], rs: RuleSet[F], c: RuleCase[F], seed: u64) -> (Buf[string], u64)
+// Every defect of case `c` (at most one: the first assignment that refutes it), and the assignments run,
+// on the machine `h`.
+private[backend] check_case[F, C](t: TargetDesc[F, C], rs: RuleSet[F], c: RuleCase[F], seed: u64, h: *RuleHost) -> (Buf[string], u64)
     var out: Buf[string] = buf()
     val at = s"case '${c.name}' (${c.keys.join(", ")})"
 
@@ -653,10 +686,18 @@ check_case[F, C](t: TargetDesc[F, C], rs: RuleSet[F], c: RuleCase[F], seed: u64)
             return (out, 0)
     var at_k: Buf[usize] = buf_filled(values.len(), 0)
     var runs: u64 = 0
+    // The states each pattern starts with, and the buffers each assignment refills (D2192).
+    var entries: Buf[Buf[u64]] = buf()
+    var given: Buf[Given] = buf()
+    var args: Buf[IVal] = buf()
+    var ins: Buf[u64] = buf()
+
+    for p in 0..<PATTERNS.len
+        entries.push(entry_states(t, rs, PATTERNS[p]))
 
     loop
-        var given: Buf[Given] = buf()
-        var args: Buf[IVal] = buf()
+        given.clear()
+        args.clear()
 
         for k in 0..<values.len()
             given.push(values[k][at_k[k]])
@@ -676,7 +717,7 @@ check_case[F, C](t: TargetDesc[F, C], rs: RuleSet[F], c: RuleCase[F], seed: u64)
 
         for p in 0..<PATTERNS.len
             val pat = PATTERNS[p]
-            var ins: Buf[u64] = buf()
+            ins.clear()
 
             for k in 0..<given.len()
                 val g = given[k]
@@ -688,7 +729,7 @@ check_case[F, C](t: TargetDesc[F, C], rs: RuleSet[F], c: RuleCase[F], seed: u64)
 
                 ins.push(g.reg | high)
 
-            val got = run_code(t, c.code, bound, rs.float, ins, entry_states(t, rs, pat), pat)
+            val got = run_code(t, c.code, bound, h, ins, entries[p], pat)
 
             if !refines(rs, c.code, want, got) && !refines_frozen(rs, c, given, got)
                 out.push(s"${at} is no refinement at ${given_text(given)}, the bits above each input, the states and every unspec " +
@@ -742,6 +783,8 @@ check_rules[F, C](t: TargetDesc[F, C], rs: RuleSet[F]) -> RuleReport
 
         if m.reason == "" then r.errors.push(s"rule '${m.key}' is left to the machine model with no reason")
 
+    var h = RuleHost(rs.float)
+
     for i in 0..<rs.cases.len()
         val c = rs.cases[i]
 
@@ -749,7 +792,7 @@ check_rules[F, C](t: TargetDesc[F, C], rs: RuleSet[F]) -> RuleReport
             r.refused += 1
             continue
 
-        val (bad, runs) = check_case(t, rs, c, u64(i) +% 1)
+        val (bad, runs) = check_case(t, rs, c, u64(i) +% 1, &h)
 
         r.assignments = r.assignments + runs
         r.errors.extend(bad.view())

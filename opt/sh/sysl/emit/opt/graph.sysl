@@ -263,14 +263,23 @@ struct Session
     mnext: Buf[u32] = buf()
     mhead: Buf[u32] = buf()
     // By machine node, the next of its tuple, around a ring (itself where it is alone, D1322); by node,
-    // what the hand selector's code for it is priced as, in forms (D1327).
+    // what the hand selector's code for it is priced as (D1327); by graph value, whether it is an address
+    // written at each load and store that reads it (`cover.sysl`, D2369).
     msib: Buf[u32] = buf()
-    mhand: Buf[u64] = buf()
+    mhand: Buf[Price] = buf()
+    folded: Buf[bool] = buf()
+    // By graph value, whether extraction may leave it, a node, to the hand selector (D1251).
+    by_hand: Buf[bool] = buf()
     picks: Buf[Pick] = buf()
+    // By graph value, the node that computes each thread-local address, where the target computes one
+    // (`reach.sysl`, D2285).
+    reached: Map[u32, u32] = map()
     // Locations (D1476): by graph value, the fused location of every value extraction resolved to it,
     // which is what writing it carries; by `InstId`, whether elaboration wrote the operation itself.
     wloc: Buf[LocId] = buf()
     wrote: Buf[bool] = buf()
+    // By graph value, its rank in the canonical order of commutative operands (`canon.sysl`, D1610).
+    rank: Buf[Rank] = buf()
 
     // Selection by extraction on a session held as a reference (`select.sysl`): its machine nodes added,
     // how often value `v`'s place runs, and what writing node `v` by hand costs.
@@ -278,8 +287,14 @@ struct Session
     freq_of(*self, v: u32) -> u64 = mach_freq(self, v)
     hand_cost(*self, v: u32, free: bool) -> u64 = ir_own(self, v, free)
 
+    // The picks gone over with what is shared counted once, and the addresses folded where they are read
+    // (`cover.sysl`).
+    cover_picks(*self) = cover(self)
+    fold_picks(*self) = fold_addresses(self)
+
     push(*self, v: GVal) -> u32
         self.vals.push(v)
+        self.rank.push(rank_new(self, v))
         note_facts(self, v)
         self.x.first.push(first_of(self, v))
         u32(self.vals.len() - 1)
@@ -291,6 +306,19 @@ struct Session
     held(self, t: TypeId) -> bool = self.legal match
         Some(l) -> held_by(l, t)
         None -> true
+
+    // How many forms computing a thread-local's address takes, or 0 where it is a constant (D2286).
+    thread_local_cost(self) -> u64 = self.legal match
+        Some(l) -> l.thread_local
+        None -> 0
+
+    // What the nodes of `reach.sysl` need of a session held as a reference: the nodes made, one's price
+    // and its writing, and the checks of them all.
+    make_reaches(*self) = reach_nodes(self)
+
+    reached_price(*self, r: u32, needed: Buf[bool]) -> u64 = reach_price(self, r, needed)
+
+    write_reach(*self, r: u32) -> ValueId = reach_emit(self, r)
 
     // The width of integer type `t`, or 0 for any other type.
     bits(self, t: TypeId) -> u32 = self.m.type_at(t) match
@@ -570,10 +598,11 @@ struct Session
     // The value of `op` over `args`, of type `ty`: the one already made for that key, a constant, or
     // a new node with every alternative the rules give it.
     // The key of `op` over `x`, `y` and `z` (`NONE` for an operand it does not have). A commutative
-    // operation has one key for both orders: a constant operand second, where a target's immediate
-    // forms want it, and otherwise the older operand first.
+    // operation has one key for both orders, its first two operands in the canonical order of
+    // `canon.sysl` (D346, D1610): a constant second, where a target's immediate forms want it, and
+    // otherwise by the terms they stand for, never by when they were made.
     key_of(self, op: Op, x: u32, y: u32, z: u32) -> Key
-        if desc(op).commutative && (self.vals[usize(x)].kind == K_CONST) == (self.vals[usize(y)].kind == K_CONST) && x > y || desc(op).commutative && self.vals[usize(x)].kind == K_CONST && self.vals[usize(y)].kind != K_CONST then return Key(op, y, x, z)
+        if desc(op).commutative && canon_swaps(self.rank[usize(x)], self.rank[usize(y)], x, y) then return Key(op, y, x, z)
 
         Key(op, x, y, z)
 
@@ -1040,8 +1069,8 @@ struct Session
         self.x.use_kind.push(bytes)
 
     // The key under which pinned operation `i` may stand for a later twin, or `None` for an operation
-    // that is not pinned or is a load (`load`): a `trap`-mode operation, by its operation and operands;
-    // a `freeze`, by its operand.
+    // that is not pinned or is a load (`load`): a `trap`-mode operation, by its operation and operands in
+    // the order `key_of` gives them; a `freeze`, by its operand.
     private pin_key(*self, i: InstId) -> Option[Key]
         val x = self.f.inst_at(i)
 
@@ -1055,7 +1084,7 @@ struct Session
 
                 val n = x.args_len
 
-                Some(Key(x.op, self.gval(self.f.arg(i, 0)), if n > 1 then self.gval(self.f.arg(i, 1)) else NONE, NONE))
+                Some(self.key_of(x.op, self.gval(self.f.arg(i, 0)), if n > 1 then self.gval(self.f.arg(i, 1)) else NONE, NONE))
 
     // Whether pinned operation `i`, operation `k` of flow node `n`, which finds memory at the versions
     // `ver`, is not written where it stands: a site that dominates it makes it redundant — an earlier
@@ -1139,6 +1168,7 @@ struct Session
         if q != NONE
             value = self.push(GVal(K_NODE, t, OpLoad(t, align, false), addr, NONE, NONE, 1, x.loc))
             self.x.first[usize(value)] = q
+            self.rank[usize(value)] = rank_leaf(u32(x.result(0).ix()))
             mem.floor.put(value, q)
             mem.hoists.push(Hoist(value, q, i, k, p, ver[usize(p)], dereferenceable(self, addr, bytes)))
 
@@ -1220,15 +1250,17 @@ struct Session
 
     // One alternative per value (D259): the cheaper side of each union by tree cost at one a node,
     // the refinement where they tie; then again with the nodes already needed free, until nothing
-    // changes or three rounds pass.
+    // changes or three rounds pass. With machine rules one round is where the cover starts, which counts
+    // what is shared itself (`cover.sysl`, D2367).
     extract(*self)
         val n = self.vals.len()
         var needed: Buf[bool] = buf_filled(n, false)
 
         self.cost = buf_filled(n, 0)
         self.res = buf_filled(n, NONE)
+        self.by_hand = buf_filled(n, false)
 
-        for round in 0..<3
+        for round in 0..<(if self.mtable.is_some() then 1 else 3)
             var changed = false
 
             for v in 0..<n
@@ -1254,21 +1286,32 @@ struct Session
                         Some(l) -> if !node_legal(self, l, u32(v)) then cost = ILLEGAL
                         None -> ()
 
-                    // A machine node beside it is picked where it costs less, its operands counted
-                    // (D1293); it is legal by its rule.
+                    self.by_hand[v] = cost < COST_MAX
+
+                    // A machine node beside it is picked where it costs no more, its operands counted
+                    // (D1293); it is legal by its rule. The cover settles the ties again (`plainness`).
                     if self.mtable.is_some() && v < self.mhead.len()
                         var j = self.mhead[v]
 
                         while j != NONE
                             val c = self.mach_cost(j, needed)
 
-                            if c < cost
+                            if c < cost || (c == cost && pick == u32(v) && c < COST_MAX)
                                 cost = c
                                 pick = j
 
                             j = self.mnext[usize(j - self.mfirst)]
                 else if x.kind == K_MACH
                     cost = self.mach_cost(u32(v), needed)
+                else if x.kind == K_REACH
+                    cost = self.reached_price(u32(v), needed)
+                else if x.kind == K_CONST
+                    // A thread-local's address is the node that computes it (D2285).
+                    self.reached.get(u32(v)) match
+                        Some(r) ->
+                            pick = r
+                            cost = self.reached_price(r, needed)
+                        None -> ()
                 else if x.kind == K_UNION
                     val refined = self.cost[usize(x.b)] <= self.cost[usize(x.a)]
 
@@ -1293,7 +1336,7 @@ struct Session
                 val v = work.pop().unwrap()
                 val x = self.vals[usize(v)]
 
-                if (x.kind == K_NODE || x.kind == K_MACH) && !needed[usize(v)]
+                if is_written(x) && !needed[usize(v)]
                     needed[usize(v)] = true
 
                     if x.n > 0 then work.push(self.res[usize(x.a)])
@@ -1301,6 +1344,8 @@ struct Session
                     if x.n > 1 then work.push(self.res[usize(x.b)])
 
                     if x.n > 2 then work.push(self.res[usize(x.c)])
+
+        if self.mtable.is_some() then self.cover_picks()
     end extract
 
     // What node or machine node `x`'s operands cost, as extraction has priced them.
@@ -1384,7 +1429,7 @@ struct Session
             val x = self.vals[v]
 
             if x.kind == K_LEAF then first[v] = x.b
-            else if x.kind == K_NODE || x.kind == K_MACH
+            else if is_written(x)
                 var e: u32 = 0
 
                 for k in 0..<x.n
@@ -1438,8 +1483,9 @@ struct Session
         for _ in 0..<self.flow.len()
             self.placed.push(buf())
 
+        // A folded address is written at each access that reads it, not where it could be computed (D2369).
         for k in 0..<n
-            if self.place[k] != NONE then self.placed[usize(self.place[k])].push(u32(k))
+            if self.place[k] != NONE && !is_folded(self, u32(k)) then self.placed[usize(self.place[k])].push(u32(k))
     end place_nodes
 
     // Every value, each after the values its node is written from as picked (D1090). Picks are acyclic;
@@ -1484,16 +1530,19 @@ struct Session
 
         if x.kind == K_CONST then return self.g.constant(ConstId(x.a), x.ty)
 
-        if self.out[usize(v)] != NONE then return ValueId(self.out[usize(v)])
+        // An address every reader folds is written afresh for each (D2369).
+        val fresh = is_folded(self, v)
 
-        if !is_written(x) || self.place[usize(v)] != self.node_at then panic(s"@${self.f.name}: graph value ${v} is not available where it is used")
+        if self.out[usize(v)] != NONE && !fresh then return ValueId(self.out[usize(v)])
+
+        if !is_written(x) || (self.place[usize(v)] != self.node_at && !fresh) then panic(s"@${self.f.name}: graph value ${v} is not available where it is used")
 
         if self.x.over_of(v) != NONE then panic(s"@${self.f.name}: graph value ${v} is written though the loop phase replaced it")
 
-        if x.kind == K_MACH
-            val m = mach_emit(self, v)
+        if x.kind == K_MACH || x.kind == K_REACH
+            val m = if x.kind == K_MACH then mach_emit(self, v) else self.write_reach(v)
 
-            if self.names[usize(v)] != "" then self.g.name_value(m, self.names[usize(v)])
+            if self.names[usize(v)] != "" && self.out[usize(v)] == NONE then self.g.name_value(m, self.names[usize(v)])
 
             self.out[usize(v)] = u32(m)
             return m
@@ -1506,7 +1555,7 @@ struct Session
         val j = self.g.inst(self.at, x.op, args.view(), [x.ty], [], 0, "", self.wloc[usize(v)])
         val made = self.g.inst_at(j).result(0)
 
-        if self.names[usize(v)] != "" then self.g.name_value(made, self.names[usize(v)])
+        if self.names[usize(v)] != "" && self.out[usize(v)] == NONE then self.g.name_value(made, self.names[usize(v)])
 
         self.out[usize(v)] = u32(made)
         made
@@ -1850,7 +1899,7 @@ struct Session
 
         val x = self.vals[usize(p)]
 
-        if x.kind == K_NODE || x.kind == K_MACH then return self.out[usize(p)] != NONE
+        if is_written(x) then return self.out[usize(p)] != NONE
 
         if x.kind != K_LEAF || x.a == NONE then return false
 
@@ -1871,6 +1920,7 @@ struct Session
 
             if x.kind == K_LEAF then line = line + " leaf"
             else if x.kind == K_CONST then line = line + " const"
+            else if x.kind == K_REACH then line = line + s" reach ${shown_address(self.m, ConstId(x.a))}"
             else if x.kind == K_UNION then line = line + s" union g${x.a} g${x.b} by ${self.rule_name(x.c)}"
             else if x.kind == K_MACH
                 line = line + s" machine '${self.mtable.unwrap().rules[usize(self.mrule[v - usize(self.mfirst)])].name}' for g${self.mroot[v - usize(self.mfirst)]}"
@@ -1939,7 +1989,9 @@ struct Session
 
                 if self.apply(usize(x.c), root) != x.b then return s"g${v}: rule '${self.rules[usize(x.c)].name}' does not make g${x.b} of g${root}"
 
-        memory_audit(self)
+        val reached = reach_audit(self)
+
+        if reached != "" then reached else memory_audit(self)
     end audit_round
 
     // Term `t` under the bindings `b` as a value of the graph: what a rule's side stands for.
@@ -2048,8 +2100,9 @@ struct Session
                                         val r = stepped(op, value, each.unwrap(), n)
 
                                         if r.is_some() then value = r.unwrap() else ok = false
-                else if x.kind == K_CONST
-                    val c = self.ival(u32(v))
+                else if x.kind == K_CONST || x.kind == K_REACH
+                    // A reach node is the address of the constant it names.
+                    val c = if x.kind == K_CONST then self.ival(u32(v)) else None
 
                     if c.is_some()
                         ok = true
@@ -2123,6 +2176,10 @@ struct Session
 
             if judged != "" then return judged
 
+            val reached = reach_sampled(self, k, known, got)
+
+            if reached != "" then return reached
+
             // Each step a load's walk took past a write: the two accesses do not meet. A pointer that
             // came from outside is a sampled number, so only the rules on known allocations and on
             // offsets are held to the samples.
@@ -2164,7 +2221,7 @@ private stepped(op: Op, a: IVal, b: IVal, bits: u32) -> Option[IVal]
 end stepped
 
 // No cost is more than this, so the cost of a deep tree stays a number.
-private val COST_MAX: u64 = 1 << 40
+val COST_MAX: u64 = 1 << 48
 
 // The cost of what the target does not take, on legal IR: more than any cost a tree of what it does
 // take may have, so a union picks the other side (D1251).
@@ -2230,6 +2287,7 @@ private one_session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: 
 
     s.legal = legal
     s.build_graph()
+    s.make_reaches()
 
     // On legal IR the target's machine rules add their nodes once the graph and its analyses are done
     // (D1290, D1291).
@@ -2250,6 +2308,9 @@ private one_session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: 
     if (legal.is_none() && s.loops()) || s.res.len() != s.vals.len() then s.extract()
 
     s.settled()
+
+    if s.mtable.is_some() then s.fold_picks()
+
     s.place_nodes()
     s
 end one_session

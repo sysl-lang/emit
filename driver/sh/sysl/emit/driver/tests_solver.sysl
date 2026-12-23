@@ -3,37 +3,132 @@ module sh.sysl.emit.driver
 
 import sysl.buf.{Buf, buf}
 import sysl.fs.{temp_dir, remove_dir_all, write_text}
-import sysl.text.{str_builder, split}
-import sysl.process.{capture}
+import sysl.text.{str_builder, lines, parse_ulong}
+import sysl.process.{capture, Status}
 import sh.sysl.emit.ir.*
-import sh.sysl.emit.opt.{Rule, Term, XVar, XConst, XLit, XOp, CZero, CSame, rule, rule_if, rule_table, rule_queries, prove, SOLVER_HEADER, SOLVER_WIDTHS}
+import sh.sysl.emit.opt.{Rule, Term, XVar, XConst, XLit, XOp, CZero, CSame, rule, rule_if, rule_table, rule_queries, prove, prove_generic, SOLVER_HEADER, SOLVER_WIDTHS, FACT_CHECK_LIMIT}
 
 // The solver tier of the optimiser's rule proofs (`docs/optimizer.md § What is proved`, D347): every
 // rule the table records as solver-proved is proved here by z3, at every assignment of the solver's
 // widths, and the queries are held to the interpreter at the widths the exhaustive tier covers.
 
-// The solver's answer to each query of `qs`, in order: `unsat`, `sat`, `unknown`, or what went wrong.
-// `tests_fact_solver.sysl` asks through it too.
-answers(qs: Buf[string]) -> Buf[string]
-    val dir = temp_dir("emit-solver-").unwrap()
+// The longest one run of z3 may take, in milliseconds: an hour, where the longest run measured took
+// seven minutes. It guards against a hung process and limits no proof: a check is limited by the
+// resources z3 counts (`SOLVER_HEADER`), which no load on the machine changes (D2395). Every test
+// that asks z3 may run two hours, so a run stopped here says so itself (D2397).
+private val SOLVER_TIME_LIMIT: int = 3600000
+
+// A `check-sat` of a batch: the query it is in (from 0), which of that query's checks it is (from 1),
+// and the resource limit in force when z3 reaches it.
+private struct Check
+    query: usize
+    check: usize
+    limit: u64
+
+// What a run of z3 gave: a verdict a check, and the most resources any check used.
+private struct Solved
+    answers: Buf[string]
+    most: u64
+
+private val LIMIT_OPTION: string = "(set-option :rlimit "
+
+// The number that follows `before` in `line`, which a `)` ends.
+private number_after(line: string, before: string) -> u64 = parse_ulong(line[before.len..<line.len - 1]).unwrap()
+
+// The script z3 is given for `qs`, and its checks: each is asked between two readings of z3's resource
+// count, then for the reason an `unknown` would have.
+private solver_script(qs: Buf[string]) -> (string, Buf[Check])
     var text = str_builder()
-    var out: Buf[string] = buf()
+    var checks: Buf[Check] = buf()
+    var limit: u64 = 0
+
+    for line in SOLVER_HEADER.lines()
+        if line.starts_with(LIMIT_OPTION) then limit = number_after(line, LIMIT_OPTION)
 
     text.push(SOLVER_HEADER)
 
-    for q in qs
-        text.push(q)
+    for i in 0..<qs.len()
+        var k: usize = 0
 
-    write_text(dir + "/rules.smt2", text.finish()).unwrap()
+        for line in qs[i].lines()
+            if line.starts_with(LIMIT_OPTION) then limit = number_after(line, LIMIT_OPTION)
 
-    capture("z3", ["-smt2", dir + "/rules.smt2"], stderr = true, timeout = 900000) match
-        Ok(got) ->
-            for line in split(got.text, "\n")
-                if line != "" then out.push(line)
-        Err(e) -> out.push(s"the solver tier needs z3 on PATH: ${e}")
+            if line == "(check-sat)"
+                k += 1
+                checks.push(Check(i, k, limit))
+                text.push("(get-info :rlimit)\n(check-sat)\n(get-info :rlimit)\n(get-info :reason-unknown)\n")
+            else
+                text.push(line)
+                text.push("\n")
+
+    (text.finish(), checks)
+end solver_script
+
+// What z3 printed for the `checks` of `n` queries. A check prints its count, its verdict, its count and
+// its reason; an `unknown` says which check it was and what it had used. Any other line, or a verdict
+// missing, is one answer saying so, since the verdicts after it would be of the wrong checks.
+private read_solver(text: string, checks: Buf[Check], n: usize) -> Solved
+    var out: Buf[string] = buf()
+    var most: u64 = 0
+    var before: u64 = 0
+    var used: u64 = 0
+    var verdict = ""
+    val broken = (why: string) ->
+        var only: Buf[string] = buf()
+
+        only.push(why)
+        Solved(only, most)
+
+    for line in text.lines()
+        if line.starts_with("(:rlimit ")
+            val count = number_after(line, "(:rlimit ")
+
+            if verdict == "" then before = count else used = count - before
+        else if line == "sat" || line == "unsat" || line == "unknown" then verdict = line
+        else if line.starts_with("(:reason-unknown \"") && out.len() < checks.len()
+            val c = checks[out.len()]
+            val reason = line["(:reason-unknown \"".len..<line.len - 2]
+
+            if used > most then most = used
+
+            out.push(if verdict != "unknown" then verdict else s"unknown: check ${c.check} of query ${c.query + 1} of ${n} used ${used} resources of a limit of ${c.limit} (z3: ${reason})")
+            verdict = ""
+        else return broken(s"z3 printed: ${line}")
+
+    if out.len() != checks.len() then return broken(s"z3 answered ${out.len()} of ${checks.len()} checks")
+
+    Solved(out, most)
+end read_solver
+
+// `qs` asked of the program `z3`, given `ms` milliseconds for the whole run.
+private solve(z3: string, qs: Buf[string], ms: int) -> Solved
+    val dir = temp_dir("emit-solver-").unwrap()
+    val (script, checks) = solver_script(qs)
+    var failed: Buf[string] = buf()
+
+    write_text(dir + "/rules.smt2", script).unwrap()
+
+    val got = capture(z3, ["-smt2", dir + "/rules.smt2"], stderr = true, timeout = ms)
 
     remove_dir_all(dir).unwrap()
-    out
+
+    got match
+        Ok(o) ->
+            if o.status != Status.TimedOut then return read_solver(o.text, checks, qs.len())
+
+            failed.push(s"z3 was stopped after ${ms} ms, the time limit that guards against a hung process: no check has a verdict")
+        Err(e) -> failed.push(s"the solver tier needs z3 on PATH: ${e}")
+
+    Solved(failed, 0)
+
+// The solver's verdict on each check of the queries of `qs`, in order: `unsat`, `sat`, or `unknown:`
+// with the check and its resources. A run that gave no verdicts answers one line saying why.
+// `tests_fact_solver.sysl` asks through it too.
+answers(qs: Buf[string]) -> Buf[string]
+    val got = solve("z3", qs, SOLVER_TIME_LIMIT)
+
+    println(s"z3: ${got.answers.len()} checks, the most used ${got.most} resources")
+    got.answers
 
 // Each rule of `rules` with the solver's verdict over `among`: `proved` when every query is `unsat`,
 // else the first other answer; a line a rule.
@@ -116,16 +211,28 @@ private three(op: Op, a: Term, b: Term, c: Term) -> Term
     ts.push(c)
     XOp(op, ts)
 
+// Whether `r` is a product by a constant power of two, which the solver settles within its time limit
+// to 32 bits, and past them only at each power (`solver_a_product_by_a_power_of_two_holds_at_each_power`).
+private by_power(r: Rule) -> bool = r.generic && r.name.ends_with(" if pow2 C")
+
 // Every rule is proved by the solver at every width it records, in one run of the solver.
-@test
+@test(timeout: 7200)
 solver_every_recorded_proof_is_proved()
     val t = rule_table()
     var wide: Buf[Rule] = buf()
     var narrow: Buf[Rule] = buf()
+    var products: Buf[Rule] = buf()
     var out = ""
 
     for r in t
-        if r.solver == 64 then wide.push(r) else narrow.push(r)
+        if by_power(r) then products.push(r)
+        else if r.solver == 64 then wide.push(r)
+        else narrow.push(r)
+
+    for r in products
+        assert_eq(r.solver, 64)
+
+    assert_eq(verdicts(products, upto(32).view()).join(","), "proved,proved,proved,proved")
 
     val v = verdicts(wide, SOLVER_WIDTHS)
 
@@ -133,7 +240,7 @@ solver_every_recorded_proof_is_proved()
         if v[k] != "proved" then out = out + s"${if k < wide.len() then wide[k].name else ""}: ${v[k]}\n"
 
     assert_eq(out, "")
-    assert_eq(v.len(), 132)
+    assert_eq(v.len(), 128)
     assert_eq(narrow.len(), 8)
 
     for r in narrow
@@ -141,8 +248,93 @@ solver_every_recorded_proof_is_proved()
 
     assert_eq(verdicts(narrow, upto(32).view()).join(","), "proved,proved,proved,proved,proved,proved,proved,proved")
 
+// The generic tier's proofs name no width (D2270), and the solver, which knows nothing of them, finds
+// each rule so proved to hold at widths no other tier has. At 100 and 128 bits it gives up on a product
+// by an unknown power of two, so those four rules are asked of each power there.
+@test(timeout: 7200)
+solver_a_rule_proved_at_every_width_holds_at_widths_no_tier_lists()
+    var generic: Buf[Rule] = buf()
+    var others: Buf[Rule] = buf()
+    var products = ""
+
+    for r in rule_table()
+        if r.generic
+            generic.push(r)
+
+            if by_power(r) then products = products + r.name + "\n" else others.push(r)
+
+    assert_eq(generic.len(), 74)
+    assert_eq(unproved(generic, [1, 13]), "")
+    assert_eq(others.len(), 70)
+    assert_eq(unproved(others, [1, 100, 128]), "")
+    assert_eq(products, "mul.wrap x, C => shl.mod x, ctz C if pow2 C\nmul.poison.s x, C => shl.mod x, ctz C if pow2 C\nmul.poison.u x, C => shl.mod x, ctz C if pow2 C\nmul.poison.su x, C => shl.mod x, ctz C if pow2 C\n")
+
+private val PAST_32: [3]u32 = [64, 100, 128]
+
+// A constant of `w` bits with one bit set is `1 << k` for one `k` below `w`, so a rule under that
+// condition is its instances at those: 64 of them at 64 bits, and 128 at 128.
+@test(timeout: 7200)
+solver_a_product_by_a_power_of_two_holds_at_each_power()
+    for w in PAST_32
+        var each: Buf[Rule] = buf()
+
+        for r in rule_table()
+            if by_power(r)
+                for k in 0..<w
+                    each.push(Rule(s"${r.name}, C = 1 << ${k}", at_power(r.lhs, k), at_power(r.rhs, k), buf(), 1, 0, 0))
+
+        assert_eq(each.len(), 4 * usize(w))
+        assert_eq(unproved(each, [w]), "")
+
+    // The instance is of the power named: `x * 2^70` is no shift by 71.
+    var wrong: Buf[Rule] = buf()
+
+    wrong.push(rule("r", two(OpArith(ArMul, OvWrap), XVar(0), at_power(XConst(1), 70)), two(OpShift(ShShl, AmMod), XVar(0), XLit(71)), 1))
+    assert_eq(unproved(wrong, [100]), "r: sat\n")
+
+// `t` with constant variable 1 as `1 << k`.
+private at_power(t: Term, k: u32) -> Term = t match
+    XConst(1) -> two(OpShift(ShShl, AmMod), XLit(1), XLit(i64(k)))
+    XOp(op, ts) ->
+        var out: Buf[Term] = buf()
+
+        for x in ts
+            out.push(at_power(x, k))
+
+        XOp(op, out)
+    _ -> t
+
+// The rules of `rules` that the solver does not prove at some assignment of the widths `among`, a line
+// a rule with its answer.
+private unproved(rules: Buf[Rule], among: []const u32) -> string
+    val v = verdicts(rules, among)
+    var out = ""
+
+    for k in 0..<v.len()
+        if v[k] != "proved" then out = out + s"${if k < rules.len() then rules[k].name else ""}: ${v[k]}\n"
+
+    out
+
+// Rules every listed width accepts and another does not, which the generic tier must refuse: the
+// solver proves them at 8 to 64 bits and refutes them at 100, or at `i1`.
+@test(timeout: 7200)
+solver_a_rule_true_at_the_listed_widths_alone_is_refused_by_the_generic_tier()
+    val add = OpArith(ArAdd, OvWrap)
+    val mul = OpArith(ArMul, OvWrap)
+    val wide = rule("x * 2^32 * 2^32 => 0", two(mul, two(mul, XVar(0), XLit(1 << 32)), XLit(1 << 32)), XLit(0), 1)
+    val one_bit = rule("x + x => shl.mod x, 1", two(add, XVar(0), XVar(0)), two(OpShift(ShShl, AmMod), XVar(0), XLit(1)), 1)
+    var both: Buf[Rule] = buf()
+
+    both.push(wide)
+    both.push(one_bit)
+    assert_eq(verdicts(both, [8, 16, 32, 64]).join(","), "proved,proved")
+    assert_eq(verdicts(both, [100]).join(","), "sat,proved")
+    assert_eq(verdicts(both, [1]).join(","), "proved,sat")
+    assert_eq(prove_generic(wide), "rule 'x * 2^32 * 2^32 => 0' is not proved at every width: the two sides have different normal forms")
+    assert_eq(prove_generic(one_bit), "rule 'x + x => shl.mod x, 1' is not proved at every width: the amount of `shl.mod` is not 0, nor `ctz` of a power of two under `shl`")
+
 // The solver refuses what the exhaustive tier refuses.
-@test
+@test(timeout: 7200)
 solver_a_wrong_rule_is_refused()
     val bad = bad_rules()
 
@@ -154,7 +346,7 @@ solver_a_wrong_rule_is_refused()
 
 // The queries mean what the interpreter means: at the exhaustive tier's widths the solver proves
 // every rule of the table, as `prove` does.
-@test
+@test(timeout: 7200)
 solver_the_queries_agree_with_the_interpreter_at_small_widths()
     val t = rule_table()
     val v = verdicts(t, [1, 2, 3, 4, 5])
@@ -165,3 +357,122 @@ solver_the_queries_agree_with_the_interpreter_at_small_widths()
 
     assert_eq(out, "")
     assert_eq(v.len(), 140)
+
+// -- how z3 is asked and what its answer says (D2395-D2398) ------------------------------------------
+
+private queries(of: []const string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for q in of
+        out.push(q)
+
+    out
+
+// A query z3 settles by search: that 8-bit division and remainder give back the dividend, which costs
+// it about 780,000 resources.
+private val MEDIUM: string = "(push)\n(declare-const a (_ BitVec 8))\n(declare-const b (_ BitVec 8))\n(assert (and (distinct b (_ bv0 8)) (distinct (bvadd (bvmul (bvudiv a b) b) (bvurem a b)) a)))\n(check-sat)\n(pop)\n"
+
+// The same at 32 bits, which z3 settles in no time a test would wait.
+private val HARD: string = "(push)\n(declare-const a (_ BitVec 32))\n(declare-const b (_ BitVec 32))\n(assert (and (distinct b (_ bv0 32)) (distinct (bvadd (bvmul (bvudiv a b) b) (bvurem a b)) a)))\n(check-sat)\n(pop)\n"
+
+private limited(n: string, q: string) -> string = s"(set-option :rlimit ${n})\n${q}"
+
+private val EASY: string = "(push)\n(assert false)\n(check-sat)\n(pop)\n"
+
+@test
+solver_the_script_asks_for_the_count_around_each_check()
+    val two = "(push)\n(check-sat)\n(check-sat)\n(pop)\n"
+    val (script, checks) = solver_script(queries([two, limited("5000", EASY), EASY]))
+    val asked = "(get-info :rlimit)\n(check-sat)\n(get-info :rlimit)\n(get-info :reason-unknown)\n"
+
+    assert_eq(script, s"${SOLVER_HEADER}(push)\n${asked}${asked}(pop)\n(set-option :rlimit 5000)\n(push)\n(assert false)\n${asked}(pop)\n(push)\n(assert false)\n${asked}(pop)\n")
+
+    var seen = ""
+
+    for c in checks
+        seen = seen + s"${c.query} ${c.check} ${c.limit}; "
+
+    // A limit a query sets is z3's for the queries after it too.
+    assert_eq(seen, "0 1 400000000; 0 2 400000000; 1 1 5000; 2 1 5000; ")
+
+    // A fact query opens with its own, four times the header's.
+    val (_, fact) = solver_script(queries([FACT_CHECK_LIMIT + EASY]))
+
+    assert_eq(fact[0].limit, 1600000000)
+
+@test
+solver_each_check_has_a_verdict_in_order()
+    val got = answers(queries([EASY, "(push)\n(check-sat)\n(push)\n(assert false)\n(check-sat)\n(pop)\n(pop)\n", EASY]))
+
+    assert_eq(got.join(","), "unsat,sat,unsat,unsat")
+    assert_eq(answers(queries([])).len(), 0)
+
+@test(timeout: 3600)
+solver_a_check_past_its_limit_says_which_it_was_and_what_it_used()
+    val two = "(push)\n(check-sat)\n(pop)\n" + MEDIUM
+    val got = answers(queries([EASY, limited("1000", two), EASY]))
+
+    assert_eq(got.join("\n"), "unsat\nsat\nunknown: check 2 of query 2 of 3 used 1000 resources of a limit of 1000 (z3: no reason given)\nunsat")
+
+// The limit is each check's own: three checks that together use more than it are all answered, and one
+// that needs more is not, whatever came before it.
+@test(timeout: 3600)
+solver_the_limit_is_each_checks_own()
+    val got = solve("z3", queries([limited("1000000", MEDIUM), MEDIUM, MEDIUM]), SOLVER_TIME_LIMIT)
+
+    assert_eq(got.answers.join(","), "unsat,unsat,unsat")
+    assert(got.most > 500000 && got.most <= 1000000)
+
+    val short = answers(queries([limited("100000", MEDIUM)]))
+
+    assert_eq(short.join(","), "unknown: check 1 of query 1 of 1 used 100000 resources of a limit of 100000 (z3: sat.canceled)")
+
+// The count is z3's own work, so a run gives the same one again.
+@test(timeout: 3600)
+solver_the_count_is_the_same_on_every_run()
+    val qs = queries([MEDIUM, EASY, MEDIUM])
+    val first = solve("z3", qs, SOLVER_TIME_LIMIT)
+    val second = solve("z3", qs, SOLVER_TIME_LIMIT)
+
+    assert_eq(first.most, second.most)
+    assert(first.most > 0)
+
+@test(timeout: 3600)
+solver_the_time_limit_says_it_is_no_verdict()
+    val got = solve("z3", queries([limited("200000000", HARD)]), 200)
+
+    assert_eq(got.answers.join("\n"), "z3 was stopped after 200 ms, the time limit that guards against a hung process: no check has a verdict")
+    assert_eq(got.most, 0)
+
+@test
+solver_a_missing_z3_is_named()
+    val got = solve("/no/such/z3", queries([EASY]), SOLVER_TIME_LIMIT)
+
+    assert_eq(got.answers.join("\n"), "the solver tier needs z3 on PATH: no such file or directory")
+
+@test
+solver_an_error_of_z3s_is_the_answer()
+    val got = answers(queries([EASY, "(assert zz)\n(check-sat)\n"]))
+
+    assert_eq(got.join("\n"), "z3 printed: (error \"line 10 column 8: unknown constant zz\")")
+
+// A run that ends early answers one line, whatever it had answered: the verdicts after a missing one
+// would be read as those of the wrong checks.
+@test
+solver_a_run_cut_short_is_not_read_as_verdicts()
+    var checks: Buf[Check] = buf()
+
+    checks.push(Check(0, 1, 10))
+    checks.push(Check(1, 1, 10))
+
+    val one = "(:rlimit 1)\nunsat\n(:rlimit 5)\n(:reason-unknown \"\")\n"
+    val got = read_solver(one, checks, 2)
+
+    assert_eq(got.answers.join("\n"), "z3 answered 1 of 2 checks")
+    assert_eq(got.most, 4)
+
+    val more = read_solver(one + one + one, checks, 2)
+
+    assert_eq(more.answers.join("\n"), "z3 printed: (:reason-unknown \"\")")
+    assert_eq(read_solver("", buf(), 0).answers.len(), 0)
+    assert_eq(read_solver("Segmentation fault\n", checks, 2).answers.join("\n"), "z3 printed: Segmentation fault")
