@@ -15859,3 +15859,70 @@ steps are not looked through: the first may leave the allocation and give poison
 where the mask itself is poison, so the range would have to be proved again on the frozen value.
 **Why:** a range and known bits are facts of a value where it is not poison (D1101). This is what LLVM means
 by "speculatable": dereferenceable and not undefined, two questions.
+
+## D2325. An `L` literal is decoded and stored at the width of the target's `wchar_t`
+*2026-12-23 · `c17.md` § 3.5; `cmit/…/ctoken.sysl`, `literals.sysl`, `pp_if.sysl`, `lower_init.sysl` · completes D114*
+
+**Question:** `L"…"` was read as 16-bit code units on every target, so on Darwin, whose `wchar_t` is a
+32-bit `int`, it could not be lowered, `sizeof L"😀"` was 12 and `L'\x12345'` was refused.
+**Decision:** the string encoding `Wide` becomes two, `Wide16` and `Wide32`, and the token converter picks
+one from the target's `wchar_t`. `Wide32` holds code points and takes `\x` escapes up to 0xFFFFFFFF, as a
+`U` string does; `Wide16` holds UTF-16 units, as a `u` one does. An `L` character constant has the same
+limit. In `#if` its value is signed or unsigned as `wchar_t` is, so `L'\xffffffff' < 0` on Darwin and
+`-1 < L'a'` is false on Bitty8. Every position a string can stand in then lowers with the code `u` and `U`
+strings already had; no refusal is left. The bytes match clang's in both editions.
+**Alternatives:** *One `Wide` whose width every reader asks the target for* — `unit_size` and seven callers
+would each need the target, and one that forgot it would be silently wrong; with two encodings the width is
+in the literal. *Widen 16-bit units when lowering* — a lone surrogate and an escape past 0xFFFF are already
+lost by then.
+**Differences from clang, kept:** a string longer than its array is an error (a constraint, §6.7.9p2), where
+clang warns and drops the rest; an unknown escape is an error, where clang warns. Both are cmit's rules for
+every prefix.
+
+## D2326. An element of a string literal is an arithmetic constant
+*2026-12-23 · `c17.md` § 3.5; `cmit/…/check_constexpr.sysl` (`literal_element`)*
+
+**Question:** clang folds `L"abc"[1]`, `*"abc"` and `*(u"abc" + 1)`, so `static int x = "abc"[1];` compiles
+there; cmit refused it. What kind of constant is it?
+**Decision:** an arithmetic constant that is not an integer constant expression, the kind `(int)(1.5 + 1.0)`
+already is (`EInfo.arith`), for every prefix. A static or `constexpr` initializer takes it, an array size at
+file scope takes it with clang's folding warning, and `_Static_assert`, a case label, an enumerator and a
+bit-field's width refuse it, since §6.6p6 does not list a string literal's element. An index past the
+terminator has no value. A read through a cast is not folded.
+**Alternatives:** *An integer constant expression, as clang in effect treats it* — clang accepts it in
+`_Static_assert` silently and says so only under `-pedantic`; it would make `L"abc"[3]` a null pointer
+constant unless a second flag said otherwise, and would treat this one arithmetic constant unlike the rest.
+Whether cmit should fold arithmetic constants where C asks for an integer constant expression, as clang does,
+is one question for all of them and is left as it was.
+**Why:** it is what C17 says, and it accepts the initializers programs write.
+
+## D2327. String literals are shared by element size and bytes, across prefixes
+*2026-12-23 · `cmit/…/lower_init.sysl` (`string_global`) · D114's rule, confirmed for `L`*
+
+**Question:** may `L"x"` and `U"x"`, `int` and `unsigned int` arrays of the same bytes, be one global?
+**Decision:** yes. The key is the element size and the bytes, so the two share one, and strings of different
+element sizes never do even where their bytes agree: their alignments differ. §6.4.5p7 leaves open whether
+literals are distinct, the bytes carry no type, and reading an `int` object as `unsigned int` is allowed
+(§6.5p7). clang shares them the same way.
+**Alternatives:** *Key on the element type* — a second copy of the same bytes that no program may rely on.
+
+## D2328. Invalid UTF-8 in a literal: the design, not yet built
+*2026-12-23 · `cmit/…/sysroot.sysl`, `files.sysl`, `lex.sysl`, `literals.sysl`*
+
+**Question:** clang keeps an invalid byte in a plain string, with the warning "illegal character encoding in
+string literal", and refuses one in an `L`, `u`, `U` or `u8` string with the same words as an error. cmit
+does neither: `HostedReader.read` turns the file into a sysl `string` with `from_utf8_lossy`, so every bad
+sequence is U+FFFD before a token exists. `"a\xffb"` with a raw 0xFF byte holds `61 ef bf bd 62`, where clang
+holds `61 ff 62`, and no diagnostic says so.
+**Decision:** the reader must hand over the file's bytes, not a repaired string. `FileReader.read` answers
+bytes; `Sources.add` keeps the repaired text the lexer reads and, beside it, the offset and the original
+bytes of each repair; `lex_with` gives a string or character token that covers a repair the original bytes,
+as a field of the token; `decode_quoted` puts them back in a plain literal with clang's warning, and
+`decode_units` and a `u8` string report clang's error. A repair in a comment stays silent, as in clang.
+**Cost:** the `FileReader` trait and its two implementations, five callers in `pp.sysl`, `SourceFile`,
+`Token`, `CTok` and the spellings `#` and `##` make, which must carry the bytes through. All of that is outside
+the literal code, so it is an item of its own.
+**Alternatives:** *Refuse U+FFFD in a wide literal* — it also refuses a program that writes the character
+itself. *Build the source `string` unchecked* — a sysl `string` promises UTF-8, and every `char` read from it
+relies on that. *Refuse any file that is not UTF-8* — Latin-1 comments are common and clang takes them.
+**Until then:** `wide_invalid_utf8_in_a_literal` (`tests_wide.sysl`) holds clang's answers, ignored.

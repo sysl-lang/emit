@@ -616,9 +616,8 @@ not C23's names.
 ## Not lowered yet
 
 Each of these is refused at its place with `cmit cannot lower <what> yet` (D112):
-wide string literals, an integer converted to a pointer in a static initializer, a `case`
-label inside a nested statement of a structured
-function, and an atomic struct, union or complex number as a parameter or result (D507).
+an integer converted to a pointer in a static initializer, a `case` label inside a nested
+statement of a structured function, and an atomic struct, union or complex number as a parameter or result (D507).
 `_Thread_local` is refused by the parser before lowering.
 
 ## Testing
