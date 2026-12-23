@@ -644,3 +644,26 @@ function, and an atomic struct, union or complex number as a parameter or result
    `i` against 10 and traps), as UBSan's `-fsanitize=array-bounds` does. Nothing that needs
    allocation sizes at run time: full bounds checking is the interpreter's job, which checks every
    access exactly.
+
+### restrict
+
+**Decided (Claude, 2026-12-23, D2338).** A parameter whose own type is a `restrict`-qualified pointer in the
+function's **definition** (`int *restrict p`, `int a[restrict n]`, a typedef of one; no declaration's
+qualifier counts, §6.7.6.3p15) is `noalias` (`ir.md § The noalias promise`). C's rule (§6.7.3.1p4) binds any two
+accesses to an object modified while the function runs, and the IR's an access and the last write before it, so a
+program C defines keeps the IR's promise, with three exceptions, and a parameter any of them touches says
+nothing:
+
+- **given another pointer.** After `p = q`, C's `p` reaches what `q` points to, and the IR's promise is of the
+  pointer that came in. `p++`, `--p`, `p += n`, `p = p + n` and `p = &p[n]` move it along its own array and
+  keep the promise; every other assignment loses it;
+- **its address taken**, or `volatile` or `_Atomic`;
+- **in a unit that reads or writes a bit-field**, in any function. Two adjacent bit-fields are two objects to C,
+  and a store to either writes the bytes they share.
+
+`restrict` on a block's or a file's variable, a structure's member or a pointer inside another type is accepted
+and promises nothing (D2339), as leaving it out always may (§6.7.3p8).
+
+One difference from the letter of §6.7.3.1p3 is deliberate, and Clang and GCC share it: there a pointer is
+"based on" `p` if changing `p` would change it, which makes `(p == q) ? q : r` and `q + (p - q)` based on `p`.
+Here only what is computed from the pointer itself is.
