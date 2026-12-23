@@ -15587,6 +15587,7 @@ library inside the compiler (D1657).
 is function-like, so a program that wants the function writes its name in parentheses.
 **Alternatives:** *Add the names for every target* — another C library's own declarations would clash.
 **Why:** the additions are written over libSystem.
+
 ## D2270. A rule is proved at every width by one normal form over the integers
 *2026-12-23 · `optimizer.md` § What is proved; `foundation.md` item 18 · extends D343 · Decided (Claude, 2026-12-23, D2270)*
 
