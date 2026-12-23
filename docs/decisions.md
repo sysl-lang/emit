@@ -15695,7 +15695,11 @@ private copy of rules Apple does not publish.
 ## D2384. A token holds a buffer only when it has bytes to hold
 *2026-12-23 · Decided (Claude, 2026-12-23, D2384)*
 
-**Decision:** `Token.data`, `CTok.held` and `CTok.listed` are `None` but on a resource, a string literal and an
-attribute list. An empty `Buf` is an allocation, and there were three for every token of every header. A
-token's text is a view of its file's.
-**Alternatives:** *One shared empty buffer* — a push through one token would show in all of them.
+**Decision:** `Token.data` and `CTok.payload` are each an `Option` of a reference, `None` but on a resource, a
+string literal and an attribute list. An empty `Buf` is an allocation, and there were three for every token
+of every header. The parser holds a `CTok` in each frame of a nested expression, so it is one word for all of
+it: the token is smaller than it was, and so is what a thousand nested casts take of the stack. A token's text
+is a view of its file's.
+**Alternatives:** *One shared empty buffer* — a push through one token would show in all of them. *An
+`Option[Buf]` for each* — two words apiece, with which the test of a thousand prefix operators and casts in
+a row overflowed the stack.
