@@ -103,8 +103,8 @@ against clang's output.
   half first (**Darwin**; checked). Legalisation splits its `va.arg`: the list is rounded up to 16,
   then two `va.arg i64` read it. **Decided (Claude, 2026-12-22, D2111).** A call passing one lists
   every argument after the `...` that its signature does not, so the limbs say which integer they
-  make; a direct `call @f` so listed is made through `@f`'s address. **Decided (Claude, 2026-12-22,
-  D2112).**
+  make; a direct `call @f` so listed is written `call.indirect` of `@f`'s address, which is still a
+  `bl` (D2180). **Decided (Claude, 2026-12-22, D2112).**
 - **A struct after the `...`** — an argument the call's signature lists there as `byval %L`
   (`ir.md § Calls`, D420) — is on the stack like every variadic argument, and no register carries any
   of it (**Darwin**; each line checked against clang):
@@ -222,6 +222,13 @@ front end's. libSystem's `sqrt`, `fmod` and `printf` with `%f` are called this w
 **Decided (Claude, 2026-12-10, D40):** all of the above. **Decided (Claude, 2026-12-10, D41):** how
 far `cc fast` departs, and in what order, as above. **Decided (Claude, 2026-12-10, D73):** the HFA
 test runs on the flattened fields.
+
+**The branch of a call.** A `call`, and a `call.indirect` whose callee operand is the address of a
+function at offset 0, is `bl` with a `branch26` relocation against the function, whether it is
+defined here, declared, or `weak`; the arguments and results are placed by the signature the call is
+made at, which for a `call.indirect` is the one written at it, so what is passed where is the same as
+through `blr`. Any other callee, an address past a function's start, a global's or a thread-local's
+among them, is read into a register for `blr`. **Decided (Claude, 2026-12-22, D2180).**
 
 ## Selection
 

@@ -688,6 +688,17 @@ power of two are reached through the generic calls.
 tail call @f(%a)                              // a terminator
 ```
 
+A `call.indirect` calls the function its first operand is the address of, at the signature written
+in place, which must be that function's own, or its own with arguments listed after its `...`
+(below); any other call is undefined. So `call.indirect (sig), @f(…)` with `sig` exactly `@f`'s is
+`call @f(…)`, and the optimiser writes it so, before the inliner reads the call graph and again
+where an address has folded to a function's. A signature that differs in a parameter, an
+attribute, a result, the `...` or the convention, or that lists arguments, stays indirect.
+**Decided (Claude, 2026-12-22, D2181).**
+
+A `weak` function's body replaces no call of it: the link may keep another definition of the name.
+**Decided (Claude, 2026-12-22, D2182).**
+
 A **signature** is written in C terms, and EMIT lowers it per target: which registers, which stack
 slots, what is split, what goes by hidden pointer.
 

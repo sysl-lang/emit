@@ -15117,3 +15117,43 @@ surrogate or a value past U+10FFFF with `EILSEQ` at the unit that cannot follow,
 `<stdatomic.h>`, `<stdint.h>`, `<float.h>` and `<uchar.h>` state `__STDC_VERSION_*_H__` as 202311L under C23
 only. `<stdint.h>`'s width macros are C23's alone, as `<limits.h>`'s are (D1705). Under C17 clang marks
 `ATOMIC_VAR_INIT` deprecated and warns at each use; cmit does not.
+
+## D2180. A64 branches with `bl` to a function whose address a `call.indirect` names
+*2026-12-22 · `aarch64.md` § The calling convention; `a64/…/calls.sysl` (`known_callee`) · follows D2112*
+
+**Question:** `call.indirect (sig), @f(…)` made the address in a register and `blr`ed to it. Where should the
+direct branch be chosen?
+**Decision:** selection takes `bl _f` where the callee operand is a function's address at offset 0, whatever
+the signature written at the call, which still places the arguments. Every level does it, `-O0` included, and
+it reaches the calls no IR rewrite can: D420's and D2112's, whose listed arguments a `call` cannot write.
+**Alternatives:** *The IR rewrite alone* — leaves those calls `blr`. *A signature on `OpCall`* — a second
+place a direct call's type lives. *Only where the signatures agree* — the branch's target does not depend on
+them; a mismatched call passes what it passed through `blr`.
+**Why:** which branch reaches an address is the back end's choice; what is passed is the call's signature's.
+
+## D2181. A `call.indirect` of a function at its own signature is written `call`
+*2026-12-22 · `ir.md` § Calls; `opt/…/direct.sysl`*
+
+**Question:** should the optimiser also rewrite such a call, and when may it?
+**Decision:** yes, above `-O0`, where the callee operand is the function's address at offset 0 and the
+signature is the function's own, identically (parameters, attributes, results, `...`, convention, nothing
+listed). It runs over the module before the inliner reads its call graph, checked as every module step is
+(D1380), and over what each session elaborates, for an address folded there. A `weak` or declared callee is
+rewritten too: the name is the same either way. There is no indirect tail call to consider, and the call's
+location stays.
+**Alternatives:** *A graph rule* — calls are effects outside the e-graph, and the inliner reads the call
+graph before any session. *Rewriting a compatible but different signature* — the two IR forms would no
+longer say the same thing where the difference is in an extension or a `byval`.
+**Why:** a direct call is what the inliner, recursion removal and removal of unreached functions can see.
+
+## D2182. A `weak` function is never inlined
+*2026-12-22 · `optimizer.md` § (e); `opt/…/inline.sysl` · amends D875*
+
+**Question:** D875's list of what is never inlined did not name a `weak` callee, and the inliner replaced
+calls of one with its body.
+**Decision:** a `weak` body replaces no call of it, `inline.always` or not: the link may keep another
+definition of the name. Writing its indirect calls direct (D2181) is unaffected.
+**Alternatives:** *Inline a `weak` callee that is `inline.always`, as clang does* — the program then depends
+on which calls were inlined whether an override is called.
+**Why:** `weak` promises the definition can be replaced. This differs from Apple clang 21 only for
+`__attribute__((weak, always_inline))`, which clang inlines; plain `weak` it leaves a `bl`, as here.
