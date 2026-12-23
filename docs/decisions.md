@@ -15189,3 +15189,17 @@ unit wider than that could clear a neighbour, for `_BitInt` fields as for `__int
 **Decision:** a wide integer constant converted to `_Bool`, to a pointer or to a floating type, in a static
 initializer or under `FENV_ACCESS`, is judged by all of its bits. The low 64 made `(__int128)1 << 100` a
 false `_Bool`, and `0.0` as a complex number; both held for `_BitInt` past 64 bits too.
+
+## D2208. A header's enum before C23 takes any 64-bit value (supersedes D787's rule for enumerators)
+*2026-12-23 · `cmit.md` § Headers (D787)*
+
+**Question:** D787 let a header's enumerator be past `int` only as far as `unsigned int`, since "nothing in
+the SDK needs" more. The SDK's `<dispatch/time.h>` does: `DISPATCH_WALLTIME_NOW = ~1ull`. It was read only
+because the value was judged by 64 bits taken as signed, so it became an `int` of -2 where clang has
+18446744073709551614. Judging the value whole (D2204) refused the header.
+**Decision:** what clang does in a system header. The enum's compatible type is the first of `unsigned int`,
+`unsigned long`, `unsigned long long` — `long`, `long long` with a negative value among them — that holds
+every value, and every enumerator has that type, those `int` would hold among them. Values no type holds
+together are refused in C23's words, and one past 64 bits as in D2204. The unit's own file is held to C17.
+**Alternatives:** *Refuse what D787 refused* — `<dispatch/dispatch.h>` and `<os/log.h>` would not compile.
+*Keep reading it as -2* — a different value from clang's in every comparison and every call.
