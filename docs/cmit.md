@@ -84,8 +84,9 @@ which in a hosted unit read the SDK's first through `#include_next`, as clang's 
 SDK's with the classification macros as cmit's builtins over it (D777); `complex.h`, `tgmath.h`
 (§ Complex numbers) and `fenv.h` (§ Floating point), whole, since they lower to the IR's own
 operations where the SDK's call libSystem; and what Darwin lacks, `threads.h` (D780) and `uchar.h`
-(D779). Every other header — `stdio.h`, `stdlib.h`, `string.h`, `time.h`, `errno.h`, `assert.h`,
-`ctype.h`, `setjmp.h`, `signal.h`, `locale.h`, `wchar.h`, `unistd.h`, `pthread.h`, `sys/*.h`,
+(D779). `string.h`, `stdlib.h`, `time.h` and `wchar.h` are the SDK's with what C23 adds that
+libSystem lacks (§ The hosted library under C23). Every other header — `stdio.h`, `errno.h`,
+`assert.h`, `ctype.h`, `setjmp.h`, `signal.h`, `locale.h`, `unistd.h`, `pthread.h`, `sys/*.h`,
 `mach/*.h`, … — is the SDK's. The driver's tests preprocess, compile, link and run every C17 header
 and the common POSIX ones, link every function the SDK's `stdio.h`, `stdlib.h` and `string.h`
 declare, and hold a program using the platform's libc to what clang's build of it prints.
@@ -562,6 +563,55 @@ and `__STDC_NO_ATOMICS__` left undefined.
   `__has_include_next` and `#include_next` in the preprocessor (D510).
 - An atomic struct, union or complex number as a parameter or a result is refused in lowering
   (D507).
+
+## The hosted library under C23
+
+On Darwin, cmit's wrappers over `<string.h>`, `<stdlib.h>`, `<time.h>` and `<wchar.h>` add, under
+C23 alone (`headers_hosted.sysl`, D1653, D2160–D2167):
+
+- `memset_explicit`, over `__builtin_memset_explicit`, whose fill is one volatile store a byte, so it
+  stays when the object is never read again (D2161);
+- `memchr`, `strchr`, `strpbrk`, `strrchr`, `strstr`, `bsearch`, `wcschr`, `wcspbrk`, `wcsrchr`,
+  `wmemchr` and `wcsstr` as function-like macros giving a `const` result for a `const` argument, which
+  clang's headers do not do (D2162);
+- `memalignment`, `free_sized`, `free_aligned_sized`, `strfromd`, `strfromf`, `strfroml` (-1 for a
+  format §7.24.1.3 does not allow, D2163), `once_flag` and `call_once` (D2165);
+- `timespec_getres` for `TIME_UTC` (D2164), and `WCHAR_WIDTH`.
+
+`<string.h>` and `<time.h>` state `__STDC_VERSION_*_H__`; `<stdlib.h>`, `<wchar.h>`, `<math.h>`,
+`<stdio.h>` and `<inttypes.h>` do not (D2160).
+
+### Known non-conformance: libSystem
+
+cmit does not reimplement `printf`, `strtol` or the math functions (D1657). Each gap below was
+measured by a program built with clang against the macOS SDK and run:
+
+| call | C23 asks | libSystem answers |
+|---|---|---|
+| `strtol("0b101", &e, 0)`, and with base 2 | 5 | 0, `e` at `"b101"` |
+| `strtoul`, `strtoll`, `strtoull`, `strtoimax`, `wcstol` of `0b101` | 5 | 0 |
+| `sscanf("0b101", "%i", &i)` | 5 | 1 item, 0 |
+| `sscanf("101", "%b", &u)` | 5 | -1 |
+| `printf("%b %B", 5u, 5u)`, `wprintf` alike | `101 101` | `b B` |
+| `printf("%w8d %w32d %wf32d", …)` | the values | `w8d w32d wf32d` |
+
+`<math.h>` against §7.12, in the installed SDK (D2166). "Declared" is by `<math.h>` under
+`-std=c23`, "exported" by `dlsym` in libSystem:
+
+| C23 additions, each with its `f` and `l` forms | declared | exported |
+|---|---|---|
+| `acospi`, `asinpi`, `atanpi`, `atan2pi`, `cospi`, `sinpi`, `tanpi` | no | no |
+| `exp10`, `exp10m1`, `exp2m1`, `log10p1`, `log2p1`, `logp1` | no | no |
+| `compoundn`, `pown`, `powr`, `rootn`, `rsqrt` | no | no |
+| `llogb`, `fromfp`, `ufromfp`, `fromfpx`, `ufromfpx` | no | no |
+| `fmaximum`, `fminimum`, and their `_num`, `_mag` and `_mag_num` forms | no | no |
+| `nextup`, `nextdown`, `roundeven`, `canonicalize` | no | no |
+| `getpayload`, `setpayload`, `setpayloadsig`, `totalorder`, `totalordermag` | no | no |
+| the narrowing `fadd`, `fsub`, `fmul`, `fdiv`, `ffma`, `fsqrt` and their `d` forms | no | no |
+| the macros `iscanonical`, `issignaling`, `issubnormal`, `iszero`, `iseqsig`, `FP_LLOGB0`, `FP_LLOGBNAN`, `FP_INT_*`, `FP_FAST_FADD` | no | — |
+
+The SDK has its own `__sinpi`, `__cospi`, `__tanpi` and `__exp10` (`double` and `float`), which are
+not C23's names.
 
 ## Not lowered yet
 
