@@ -43,17 +43,28 @@ val RULE_KNOWN: u32 = 0xfffffffc
 val CHOICE_CANDIDATES: usize = 24
 val CHOICE_ADDED: usize = 4
 
-// Which address forms a load or a store takes for nothing on the target: a base and an offset, constant
-// or not, and a base and a value shifted by the size of what is read. A constant offset folds only
-// where it is from `disp_min` to `disp_max`, or a multiple of the size read, not negative, of at most
+// What code costs (D160): its cost, in the units a target's description states, 1 a form unless it says
+// otherwise, and its bytes.
+struct Price derives Eq
+    cost: u64
+    size: u64
+
+// Whether `a` is below `b`: less cost, or as much and fewer bytes.
+cheaper(a: Price, b: Price) -> bool = a.cost < b.cost || (a.cost == b.cost && a.size < b.size)
+
+// What a load or a store costs through each address form of the target beyond what it costs through a
+// register alone, or `None` where the target has no such form (D2370): a base and a constant offset, a base
+// and a register, and a base and a register shifted by the size of what is read. A constant offset folds
+// only where it is from `disp_min` to `disp_max`, or a multiple of the size read, not negative, of at most
 // `disp_units` of them (D951) — AArch64's `ldur` and `ldr` forms. Then what a call costs beside what
 // its callee does (D873), which the inliner weighs a body against: `call` for the call and the return,
 // `move` for each argument or result put in place, and a struct passed or returned by value travels in
 // registers, a load and a store each machine word, up to `reg_struct` bytes, and in memory beyond. The
 // call figures are a register-passing C convention's, AArch64's among them.
 struct Costs
-    indexed: bool
-    scaled: bool
+    offset: Option[Price]
+    indexed: Option[Price]
+    scaled: Option[Price]
     call: u64 = 2
     move: u64 = 1
     reg_struct: u64 = 16
@@ -62,12 +73,12 @@ struct Costs
     disp_units: i64 = 4095
 
 // One a node, addresses included: no target's forms.
-unit_costs() -> Costs = Costs(false, false)
+unit_costs() -> Costs = Costs(None, None, None)
 
 // Whether a load or a store of `size` bytes (`NONE` for accesses of more than one size) through a base
-// plus the constant `k` takes the offset for nothing under `c` (D951).
+// plus the constant `k` takes the offset under `c` (D951), at `c.offset`'s price.
 folds(c: Costs, k: i64, size: u32) -> bool
-    if !c.indexed then return false
+    if c.offset.is_none() then return false
 
     if k >= c.disp_min && k <= c.disp_max then return true
 
@@ -1232,37 +1243,53 @@ private cost_of(s: *Session, l: u32, t: Trial, roots: Buf[u32], after: Buf[u32])
 
     var cost = u32(t.cut.len()) + (if t.exit != NONE then 1 else 0)
     val c = s.x.costs
-    // How many of a shift's users are addresses that take it for nothing.
+    // How many of a shift's users are addresses that take it, and what each node costs: one, or, for an
+    // address its loads and stores take, what they cost more through it (D2370).
     var scaled: Buf[u32] = buf_filled(n, 0)
-    var free: Buf[bool] = buf_filled(n, false)
+    var own: Buf[u32] = buf_filled(n, 1)
 
     for v in nodes
         val x = s.vals[usize(v)]
         val k = shared_at(t, v)
 
         if k.is_some()
-            free[usize(v)] = k.unwrap() == 0 || plain[usize(v)] == 0 && users[usize(v)] == 0 && addr[usize(v)] > 0 && folds(c, k.unwrap(), size[usize(v)])
+            if k.unwrap() == 0 then own[usize(v)] = 0
+            else if plain[usize(v)] == 0 && users[usize(v)] == 0 && addr[usize(v)] > 0 && folds(c, k.unwrap(), size[usize(v)])
+                own[usize(v)] = taken_at(c.offset, addr[usize(v)])
         else if x.op == OpPtrAdd(true) || x.op == OpPtrAdd(false)
             if plain[usize(v)] == 0 && users[usize(v)] == 0 && addr[usize(v)] > 0
                 val o = read(s, x.b)
                 val y = s.vals[usize(o)]
                 val by = if y.kind == K_NODE && y.op == OpShift(ShShl, AmMod) then signed_const(s, y.b) else None
 
-                if c.scaled && by.is_some() && by.unwrap() >= 0 && by.unwrap() < 32 && (u32(1) << u32(by.unwrap())) == size[usize(v)] && !is_cut(t, o) && shared_at(t, o).is_none()
-                    free[usize(v)] = true
+                // The shift goes with the address where taking both costs no more than one operation.
+                if scales(c.scaled, addr[usize(v)]) && by.is_some() && by.unwrap() >= 0 && by.unwrap() < 32 && (u32(1) << u32(by.unwrap())) == size[usize(v)] && !is_cut(t, o) && shared_at(t, o).is_none()
+                    own[usize(v)] = taken_at(c.scaled, addr[usize(v)])
                     scaled[usize(o)] = scaled[usize(o)] + 1
                 else
                     val off = signed_const(s, o)
+                    val form = if off.is_none() then c.indexed else if folds(c, off.unwrap(), size[usize(v)]) then c.offset else None
 
-                    free[usize(v)] = if off.is_some() then folds(c, off.unwrap(), size[usize(v)]) else c.indexed
+                    own[usize(v)] = taken_at(form, addr[usize(v)])
 
     for v in nodes
-        if scaled[usize(v)] > 0 && scaled[usize(v)] == users[usize(v)] && plain[usize(v)] == 0 && addr[usize(v)] == 0 then free[usize(v)] = true
+        if scaled[usize(v)] > 0 && scaled[usize(v)] == users[usize(v)] && plain[usize(v)] == 0 && addr[usize(v)] == 0 then own[usize(v)] = 0
 
-        if !free[usize(v)] then cost += 1
+        cost += own[usize(v)]
 
     Walk(nodes, cost)
 end cost_of
+
+// What an address costs read by `n` loads and stores that take it in form `form`, against the 1 of
+// computing it once: the less of the two.
+private taken_at(form: Option[Price], n: u32) -> u32 = form match
+    Some(p) -> if p.cost * u64(n) < 1 then 0 else 1
+    None -> 1
+
+// Whether `n` loads and stores taking an address in form `form` cost at most one operation beyond plain ones.
+private scales(form: Option[Price], n: u32) -> bool = form match
+    Some(p) -> p.cost * u64(n) <= 1
+    None -> false
 
 // Whether `v` can be a parameter: an integer of 64 bits or fewer or a pointer, with a recurrence in
 // loop `l` that the picked node itself has.

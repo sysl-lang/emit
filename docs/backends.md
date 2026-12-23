@@ -653,7 +653,9 @@ parameter, since they place values by size.
 
 Scheduling data is **optional and absent until measured** (D160, consistent with D35). Without it:
 
-- an instruction's **size** is exact, taken from its encoding;
+- an instruction's **size** is exact, taken from its encoding: the shortest a form states, or the
+  description's `word_bytes` where the target's own encoder writes every instruction at one length
+  (D2366);
 - its **cost** is 1 by default, or what the form states;
 - latency is unknown, and no pass that needs it runs.
 
