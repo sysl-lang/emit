@@ -14607,3 +14607,42 @@ C23 (§6.10.5p4). Where cmit differs from clang 21: clang checks what follows as
 identifier"), refuses a third argument, and warns that the second is not the last named parameter; §7.16.1.4 says
 it is neither expanded nor evaluated, so cmit takes anything there silently. An array parameter's outermost size
 is now evaluated on entry to a definition, as clang does (`int a[n++]`); cmit used to drop it.
+
+## D1900. A compound literal's storage classes follow the declaration they stand for, compared with GCC
+*2026-12-22 · `c23.md` § 3.10 (D1646)*
+
+**Question:** what does cmit do with each form of `(storage-class type-name){…}`, and what is it compared with,
+Apple clang 21 `-std=c23` refusing every one of them ("expected expression")?
+**Decision:** the literal is the unnamed object that `SC T x = init` would declare where it stands (§6.5.3.6p5),
+compared with GCC 16. Messages are clang's for the same fault on a variable where it has one ("illegal storage
+class on file-scoped variable", "'_Thread_local' variables must have global storage", "address of register variable
+requested"), GCC's "address of register compound literal requested" where only a literal can be meant, and cmit's
+"'X' cannot appear in a compound literal" or "… in a type name". A `constexpr` literal that is not constant says
+"constexpr compound literal must be initialized by a constant expression".
+**Alternatives:** keep refusing as clang does (the plan's row 23 asks for the feature); refuse `auto` and `typedef`
+only, as § 3.10 said (`extern`, `inline` and `_Noreturn` have no meaning there either).
+**Why:** one rule covers every combination, and clang's words are what a user of this compiler reads elsewhere.
+
+## D1901. Where cmit's compound literals differ from GCC 16
+*2026-12-22 · `c23.md` § 3.10*
+
+**Decision:**
+- A `register` array literal, or array part of one, is refused at its conversion to a pointer, a subscript
+  included. GCC allows `(register int[]){1, 2}[0]` and `a[0]` of a `register` array; clang refuses `a[0]`, and the
+  conversion is undefined (§6.3.2.1p3). This also refuses the variable in every edition, which cmit accepted before.
+- A `constexpr` literal may declare a tag (`(constexpr struct { int a; }){1}`), which GCC refuses; C23 leaves it to
+  the implementation (§6.7p11), and cmit allows it for a `constexpr` declaration.
+- A constant-index element of a `constexpr` array literal is a constant expression, as for a named one (D1845).
+  GCC does not take it in a static assertion.
+- A `static` literal that is not `constexpr` is no value in a static initializer (`static int s = (static int){1};`),
+  as `(int){1}` is not in cmit. GCC takes it as an extension.
+
+## D1902. A compound literal with static storage is one object for each place it is written
+*2026-12-22 · `c23.md` § 3.10*
+
+**Question:** what names the global of a literal, so that each evaluation finds the same one?
+**Decision:** the expression node's identity, not where its source starts: a macro gives every literal it expands
+to one span, and §6.5.3.6 makes each an object of its own. This holds for file-scope literals of every edition,
+which shared one global when one macro wrote two.
+**Alternatives:** the span and an expansion count.
+**Why:** the checker already keys what it knows of an expression by its node.

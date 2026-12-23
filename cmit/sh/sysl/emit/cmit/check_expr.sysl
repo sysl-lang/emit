@@ -42,6 +42,11 @@ struct EInfo
     // converts at once, such as `(int)(1.5 + 1.0)` or `1.0 < 2.0`. A static initializer may hold one;
     // an array's size, a case label, an enumerator and a bit-field's width may not.
     arith: bool = false
+    // Whether it is a whole `register` object, not a part of one.
+    whole: bool = false
+    // The `register` object it is, or is a part of: one more than its index in `registers`, or 0. `&`
+    // refuses one, and the conversion of a whole one that is an array to a pointer.
+    reg: u32 = 0
     // The imaginary part, when it is an arithmetic constant of a complex type, whose real part is
     // `fval`. A constant of an imaginary type has its one value in `fval`.
     ival: Option[real] = None
@@ -56,6 +61,14 @@ end EInfo
 einfo(ty: CType) -> EInfo = EInfo(ty)
 
 private bad() -> EInfo = einfo(t_error())
+
+// Whether a compound literal's type name carries storage-class specifiers of the literal's own.
+private has_storage(s: Specs) -> bool = s.storage == "static" || s.storage == "register" || s.thread_local || s.is_constexpr
+
+// Why the address of a `register` object, or of a part of one, is refused: clang's words for a
+// variable and GCC's for a compound literal.
+private register_refusal(literal: bool) -> string =
+    if literal then "address of register compound literal requested" else "address of register variable requested"
 
 // Whether `name` is one of clang's checked-arithmetic builtins, `__builtin_add_overflow` and its kin.
 is_overflow_builtin(name: string) -> bool =
@@ -263,11 +276,39 @@ impl Checker
         if !v.cfold then self.needs_memory(v)
 
         v.ty.kind match
-            TArray(of, _, _) -> EInfo(ptr_to(of), addr = v.stat)
+            TArray(of, _, _) -> if v.whole then self.refuse_decay(v.reg) else EInfo(ptr_to(of), addr = v.stat)
             TFunc(_, _, _, _) -> EInfo(ptr_to(v.ty), addr = true, sym = v.sym)
             _ -> EInfo(unqual(v.ty), value = v.value, addr = v.addr, bits = v.bits, sym = v.sym, is_null = v.is_null, fval = v.fval, arith = v.arith,
                 ival = v.ival)
     end convert
+
+    // The `reg` of a `register` object written at `at`, a compound literal or a variable.
+    @noinline
+    private register_use(*self, literal: bool, at: Span) -> u32
+        self.registers.push((literal, at))
+        u32(self.registers.len())
+
+    // The refusals of a `register` object's address are kept out of line, for the frames a long chain of
+    // operators recurses through.
+    @noinline
+    private refuse_decay(*self, reg: u32) -> EInfo
+        val (literal, at) = self.registers[usize(reg) - 1]
+
+        self.err(at, register_refusal(literal))
+        bad()
+
+    // `&` at `at` of `v`, a `register` object or a part of one. A whole variable is named; a part of one,
+    // and a compound literal, have no name.
+    @noinline
+    private refuse_address(*self, v: EInfo, at: Span) -> EInfo
+        val (literal, _) = self.registers[usize(v.reg) - 1]
+        val name = v.sym match
+            Some(i) -> self.syms[i].name
+            None -> ""
+
+        self.err(at, if name == "" then register_refusal(literal) else s"'&' cannot take the address of the register variable '${name}'")
+        bad()
+    end refuse_address
 
     // The value of the integer constant expression `e`, or `None` after a diagnostic naming it as
     // `what`. An array's size, a case label, an enumerator, a bit-field's width and an alignment are
@@ -418,6 +459,8 @@ impl Checker
         Member(base, name, arrow) -> self.member(base, name, arrow, e.span)
         Generic(control, assocs) -> self.generic(control, assocs, e)
         CompoundLit(tn, init) ->
+            if has_storage(tn.specs) then return self.stored_literal(tn, init, e)
+
             val is_static = self.names.depth() == 0
             val ty = self.type_name_of(tn, e)
 
@@ -431,6 +474,73 @@ impl Checker
             EInfo(t, lvalue = true, stat = is_static)
         StmtExpr(_) -> self.stmt_expr(e)
         Bad -> bad()
+
+    // A compound literal with storage-class specifiers (C23 §6.5.3.6p3–p5, D1646): an unnamed object
+    // that `SC T x = init` would declare where the literal stands, so that declaration's constraints and
+    // constant-expression rules are its own.
+    private stored_literal(*self, tn: TypeName, init: Init, e: Expr) -> EInfo
+        val specs = tn.specs
+        val file_scope = self.names.depth() == 0
+        var thread = specs.thread_local
+
+        if file_scope && specs.storage == "register" then
+            self.err(specs.storage_span, "illegal storage class on file-scoped variable")
+
+        if thread && !file_scope && specs.storage != "static" then
+            self.err(specs.thread_span, "'_Thread_local' variables must have global storage")
+            thread = false
+
+        val ty = self.type_name_of(tn, e)
+
+        if is_vla(ty) then
+            self.err(e.span, "compound literal cannot be of variable-length array type")
+            return bad()
+
+        val is_static = file_scope || specs.storage == "static"
+        val is_register = specs.storage == "register"
+        val s: &Sym = Sym("", SymKind.Object, ty, 0, e.span, Linkage.NoLinkage, true, is_static, is_register, is_thread = thread)
+        val idx = self.syms.len()
+
+        self.syms.push(s)
+        self.stored.put(e.kind, idx)
+
+        var folding = false
+
+        if specs.is_constexpr then
+            s.is_constexpr = true
+            s.ty = add_quals(ty, Quals(true, false, false, false))
+
+            self.cx_type_problem(s.ty) match
+                Some(t) -> self.err(e.span, s"constexpr compound literal cannot have type '${self.show(t)}'")
+                None -> folding = true
+
+        // The literal may stand in the initializer of a `constexpr` object, whose fold its own leaves
+        // as it was.
+        val outer = (self.cx, self.cx_name, self.cx_at, self.cx_off, self.cx_bits, self.cx_src, self.cx_failed, self.cx_opaque, self.cx_leaves)
+
+        if folding then self.cx_begin("", e.span)
+
+        s.ty = self.initializer(s.ty, init, is_static)
+
+        if folding then
+            self.cx_end(idx, true)
+
+            val (cx, name, at, off, bits, src, failed, opaque, leaves) = outer
+
+            self.cx = cx
+            self.cx_name = name
+            self.cx_at = at
+            self.cx_off = off
+            self.cx_bits = bits
+            self.cx_src = src
+            self.cx_failed = failed
+            self.cx_opaque = opaque
+            self.cx_leaves = leaves
+
+        val reg = if is_register then self.register_use(true, e.span) else 0u32
+
+        self.constexpr_name(idx, EInfo(s.ty, lvalue = true, stat = is_static && !thread, sym = Some(idx), whole = is_register, reg = reg))
+    end stored_literal
 
     // A generic selection (C11 §6.5.1.1). The controlling expression is checked but never evaluated,
     // and its type is taken after lvalue conversion (§6.3.2.1: no qualifiers, an array a pointer to
@@ -601,7 +711,10 @@ impl Checker
         s.kind match
             // An object of thread storage has no address constant (§6.6p9 names static storage only):
             // its address is the running thread's copy's.
-            Object -> self.constexpr_name(i, EInfo(s.ty, lvalue = true, stat = s.is_static && !s.is_thread, sym = Some(i)))
+            Object ->
+                val reg = if s.is_register then self.register_use(false, at) else 0u32
+
+                self.constexpr_name(i, EInfo(s.ty, lvalue = true, stat = s.is_static && !s.is_thread, sym = Some(i), whole = s.is_register, reg = reg))
             Function -> EInfo(s.ty, stat = true, sym = Some(i))
             EnumConst -> self.int_value(s.ty, s.value)
             Typedef ->
@@ -684,12 +797,7 @@ impl Checker
                 self.err(at, "'&' cannot take the address of a bit-field")
                 return bad()
 
-            v.sym match
-                Some(i) ->
-                    if self.syms[i].is_register then
-                        self.err(at, s"'&' cannot take the address of the register variable '${self.syms[i].name}'")
-                        return bad()
-                None -> ()
+            if v.reg != 0 then return self.refuse_address(v, at)
 
             // The address of a `constexpr` object, or of a part of one, is the object's own.
             self.needs_memory(v)
@@ -1707,6 +1815,9 @@ impl Checker
         val raw = self.expr(base)
         val b = self.rvalue(index)
 
+        // A subscript of a `register` array converts it to a pointer, which is refused.
+        if raw.whole && is_array(raw.ty) then return self.convert(raw)
+
         // An element of a `constexpr` array at a constant index is a part of the object, and its folded
         // value is the element's.
         self.constexpr_element(raw, b) match
@@ -1730,7 +1841,8 @@ impl Checker
             self.err(at, s"'[ ]' on a pointer to the incomplete type '${self.show(t)}'")
             return bad()
 
-        EInfo(t, lvalue = true, stat = p.addr && n.value.is_some())
+        // An element of an array member of a `register` object is a part of that object.
+        EInfo(t, lvalue = true, stat = p.addr && n.value.is_some(), reg = if is_array(raw.ty) then raw.reg else 0u32)
     end index
 
     private member(*self, base: Expr, name: string, arrow: bool, at: Span) -> EInfo
@@ -1764,7 +1876,7 @@ impl Checker
                 self.use_deprecated(Span(at.end - name.len, at.end), name, m.deprecated)
 
                 val stat = if arrow then b.addr else b.stat
-                val r = EInfo(add_quals(m.ty, rt.q), lvalue = arrow || b.lvalue, stat = stat, bits = m.width)
+                val r = EInfo(add_quals(m.ty, rt.q), lvalue = arrow || b.lvalue, stat = stat, bits = m.width, reg = if arrow then 0u32 else b.reg)
 
                 // A member of a `constexpr` object is a part of it, and a scalar one is the folded value.
                 return if arrow then r else self.constexpr_member(b, m, r)

@@ -303,7 +303,8 @@ A function whose end is reached returns: nothing from a `void` function or throu
 A compound literal in a function is an unnamed slot (`lit`, `lit.1`, …) of the function, initialized
 where the literal is evaluated, so each pass of a loop sets it again; its value is that of an
 lvalue of its type. At file scope it is an internal global (`lit`, `lit.1`, …) with the initializer's
-pieces, and its address is an address constant. A designator naming a member found only through an
+pieces, and its address is an address constant. C23's storage classes (`c23.md` § 3.10) make a
+literal in a function such a global too when it is `static` or `static thread_local`. A designator naming a member found only through an
 anonymous struct or union designates that anonymous member and goes on inside it; the items after
 it fill the rest of that member and then what follows it.
 
