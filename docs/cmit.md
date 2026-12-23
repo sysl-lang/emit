@@ -659,7 +659,10 @@ nothing:
   keep the promise; every other assignment loses it;
 - **its address taken**, or `volatile` or `_Atomic`;
 - **in a unit that reads or writes a bit-field**, in any function. Two adjacent bit-fields are two objects to C,
-  and a store to either writes the bytes they share.
+  and a store to either writes the bytes they share;
+- **in a unit that stores to a union's member and settles the bytes past it** (D2220), in any function. C counts
+  no access to those bytes, so in `*q = 5; p->c = 1;` the pointer `q` may point at one of them, and the code
+  for the second store writes it. A store to a member as long as the union, with no padding, settles nothing.
 
 `restrict` on a block's or a file's variable, a structure's member or a pointer inside another type is accepted
 and promises nothing (D2339), as leaving it out always may (§6.7.3p8).

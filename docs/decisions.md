@@ -15748,13 +15748,14 @@ do rule 2. The pass validator runs a function before and after on objects given 
 the promise made poison may become any value, and a wrong step shows as a difference.
 **Alternatives:** *Sample two `noalias` parameters apart* — it would hide the case the promise is about.
 
-## D2338. cmit says `noalias` for a `restrict` parameter that is only moved, in a unit without bit-fields
+## D2338. cmit says `noalias` for a `restrict` parameter that is only moved, in a unit that touches no more than C says
 *2026-12-23 · `cmit.md` § restrict · Decided (Claude, 2026-12-23, D2338)*
 
 **Decision:** the definition's own qualifier decides. Said for a parameter whose slot is only loaded and stored,
 each stored value the parameter or a load of it moved by `ptr.add`; found in the lowered IR, so no form of C
 expression is missed. Not said after `p = q`, with `p`'s address taken, `volatile` or `_Atomic`, or in a unit
-that reads or writes a bit-field. Units are never joined in the IR, so the unit is the whole a promise is
+that reads or writes a bit-field or settles the bytes past a union's member (D2220): both touch bytes C does not
+count as accessed, which another pointer may own. Units are never joined in the IR, so the unit is the whole a promise is
 read in. A pointer that is "based on" the parameter only by comparison or integer arithmetic is not derived, a
 deliberate difference from §6.7.3.1p3 that Clang 21 shares for `q + (p - q)`, by probe.
 **Alternatives:** *Every `restrict` parameter* — `*p = 1; p = q; y = *p;` is defined C, and the
