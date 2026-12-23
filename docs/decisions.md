@@ -14852,3 +14852,19 @@ a struct against a union, and enums naming different underlying types stay incom
 "incompatible operand types", though it accepts the assignment).
 **Alternatives:** *same scope only* — refuses what §6.2.7 allows and clang takes.
 **Why:** it is the point of the improved tag compatibility.
+
+## D2150. The A64 rule check has its own time limit, 900 s
+*2026-12-22 · `a64/tests_rule_check.sysl`*
+
+**Question:** `rule_check_every_rule_refines` runs 22,011,688 assignments, each a run of the reference
+interpreter and three of the selected code. It took 107 s of CPU time alone and has passed at 290 s in a
+gate on a loaded machine, 10 s inside `sysl test`'s 300 s. How does it stop failing under load?
+**Decision:** `@test(timeout: 900)`, three times the slowest passing run seen, and a run's scratch is asked for
+once.
+**Alternatives:** *Split the cases over several tests* — every added template would change the counts in more
+than one of them, or the totals (cases, exhaustive, boundary, refused, assignments) would no longer be asserted.
+*`optimization = "2"` for `a64`* — 102 s of wall time against 117 s, too little to matter. *Fewer assignments* — less checked.
+*A block fill of a run's memory in place of `buf_filled`*, which pushes one byte at a time — with the scratch, 13%
+less CPU time, but it is the library's to fix, and is reported there.
+**Why:** the cost is the check itself, and nothing in it is waiting that could hang for minutes unnoticed: a
+template's run stops at 10,000 instructions.
