@@ -127,8 +127,12 @@ There is one deferred-error value, **poison**. There is no `undef`.
 - So a `copy` is not equivalent to integer loads and stores: an `i64` load of a struct with padding
   would make its defined bytes poison too, and a pointer copied through an integer loses its
   provenance. `copy` stays an operation until selection, where MIR (which has neither poison nor
-  provenance) expands a small one into register moves. A front end updating a bit-field freezes the
-  storage unit it loaded before masking in the new bits, so the neighbouring fields stay defined.
+  provenance) expands a small one into register moves.
+- **`load.indet`** reads memory that may hold poison without giving poison: each poison byte it reads
+  gives some value, chosen each time the load runs, and every other byte gives itself (§ Memory). A
+  `freeze` of a plain load cannot do this, since by then one poison byte has spoilt the bytes beside
+  it. So a front end updating a bit-field reads the storage unit with a `load.indet` before masking in
+  the new bits, and the neighbouring fields keep their values.
 - Using poison where a decision is made is **undefined behaviour** (below): a branch condition, a
   `switch` selector, an `if` condition, a load or store address, a call target, a `copy`'s or
   `fill`'s pointers and length (even a length of zero), an `alloca`'s size, a `stack.restore`'s
@@ -519,8 +523,9 @@ PNVI-ae model the C committee published, and close to Rust's strict and exposed 
 | operation | meaning |
 |---|---|
 | `load T, %p, align A` | reads `T`; effects `reads` (and `traps` only if marked `.trap`, for guarded loads) |
+| `load.indet T, %p, align A` | the same, but never poison: each poison byte reads as some value and every other byte as itself (below); the same effects |
 | `store %v, %p, align A` | writes; effect `writes` |
-| `load.volatile`, `store.volatile` | add `sync`; never merged, split, removed or reordered with other `sync` operations, and always one access of the stated width |
+| `load.volatile`, `load.volatile.indet`, `store.volatile` | add `sync`; never merged, split, removed or reordered with other `sync` operations, and always one access of the stated width |
 | atomics | see the next section |
 | `copy %dst, %src, %n, align A` / `copy.overlap` | `memcpy` / `memmove` |
 | `fill %dst, %byte, %n, align A` | `memset` |
@@ -539,6 +544,28 @@ zero when stored and ignored when loaded — a legalised `i13` lives in a wider 
 bits are unspecified, so the back end masks before a store (one `and`, or a zero-extending
 legalisation it already does) and needs nothing at a load (`ldrh` then `ubfx`), and a program that
 reads the storage wider sees the same zeros the interpreter does.
+
+**`load.indet`** is how a front end reads memory whose bytes its language calls unspecified: C's
+padding, the rest of a union past the member last stored, an allocated object nobody wrote. Its rules,
+**Decided (Claude, 2026-12-23, D2350, D2351):**
+
+- **Per byte.** A byte that is not poison reads as itself. A poison byte reads as *some* value of a
+  byte, any at all, of which the type keeps the bits it has there. The result is never poison, at any
+  type, and every use of one result sees the same value.
+- **The memory is not changed.** The bytes chosen are not written back, so two loads of one location may
+  differ where it is poison. One load may therefore stand for two (they chose alike), and one may be
+  hoisted out of a loop that does not change its memory; it may never be duplicated, or sunk into a
+  loop, where the copies' results must agree.
+- **Provenance.** A pointer read whole, every byte one pointer's in order, keeps its provenance, as with
+  a plain load. A pointer with a chosen byte in it has none, so it may be compared and not accessed
+  through. Read at any other type it exposes what a plain load does.
+- **Everything else is a plain load's.** The address, the alignment and the bounds are held to the same
+  rules, and a race is a race. Memory nobody wrote is readable; memory that is not there is not.
+- **`load.volatile.indet`** is one access of the stated width, as `load.volatile` is.
+- A plain `load` may always be made a `load.indet`, since any value refines poison. The reverse is
+  allowed only where no byte read can be poison.
+
+No target does anything for the flag: real memory has a value in every byte, and the load reads it.
 
 An alignment is always written; `align 1` is the honest value when nothing better is known. Loads and
 stores will be able to carry an **alias class** (`!class 3`), but **it is reserved**: the IR as built
@@ -649,10 +676,16 @@ combination, and refusing it only moved the strengthening into each front end.
   and/or `writes`. A `relaxed` load may still not be merged with another load, nor removed; it may be
   removed only if its result is unused and its address is known valid.
 - Comparison in `cmpxchg` is bitwise (a float `-0.0` does not match `+0.0`; a NaN matches itself
-  bit for bit). **Decided (Claude, 2026-12-12, D483):** a poison expected value, or poison in the
-  memory compared, is a frozen value, so the comparison may go either way and is never undefined: a
-  `cmpxchg` loop compares a value read from memory with that memory, and an uninitialised object must
-  not make it undefined where the `rmw` it replaces is not.
+  bit for bit). **Decided (Claude, 2026-12-12, D483):** a poison expected value is a frozen value, so
+  the comparison may go either way and is never undefined.
+- **An atomic access never reads poison: it settles it.** Before an atomic operation reads its bytes,
+  each poison one among them takes some value, and the memory *keeps* it, so every later access of any
+  kind reads the same. This is `load.indet`'s choice made once and for good, and atomics need no flag.
+  A choice made anew at each access would let a `cmpxchg` loop on a fresh object run for ever, each
+  failure reporting a value the next try no longer finds, which no machine does. No optimisation is
+  lost, as an atomic access is `sync` and is never forwarded to. **Decided (Claude, 2026-12-23,
+  D2352)**, superseding D483 for the memory's side. A `store.atomic` reads nothing and writes a poison
+  value as poison bytes.
 - Mixing atomic and non-atomic accesses to the same bytes is allowed when happens-before orders
   them (initialisation before publication is the common case). Mixing atomic accesses of different
   sizes to overlapping bytes is undefined behaviour when happens-before does not order them, a data

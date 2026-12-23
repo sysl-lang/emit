@@ -257,7 +257,11 @@ another thread may name an internal global without its address escaping — the 
 each partition no path between writes (D462). Within a partition a load walks down the versions past
 writes the alias rules say it does not touch (D463). A load in a loop is moved to the node that
 enters the loop when its partition has its version there and the program reaches it from there or
-its bytes are known to lie in an allocation (D464).
+its bytes are known to lie in an allocation (D464). A `load.indet` stands for a plain load of the same
+bytes after it and never the reverse; the value of a store stands for either, but where it may be
+poison the `load.indet` becomes a `freeze` of it, and loads after that find the `freeze`
+(**Decided (Claude, 2026-12-23, D2355)**). A `load.indet`'s result is known never to be poison, so a
+`freeze` of it goes and an exit test may read it.
 
 **Decided (Claude, 2026-12-11, D255):** operations that are not freely movable are **pinned
 nodes** — in the graph so they can be matched and merged, placed only where a rule below allows.
@@ -339,8 +343,9 @@ and unions valid only in a scope, which are not needed.)*
   soundness to 13 or 16), `div.u.poison`'s range (13), `rem.u.poison`'s bits and range (16) and
   `popcnt`'s range (32), where z3 gives no answer within a minute above; none was refuted. The proofs
   run in the gate (`driver/tests_fact_solver.sysl`), with eighteen planted wrong transfer functions
-  that must be refused. Constants' facts, slot, `alloca` and global addresses, and a leaf's soundness
-  are axioms. *(Until D1100, facts were held to the interpreter at `i1`–`i4` and used at every width
+  that must be refused. Constants' facts, slot, `alloca` and global addresses, a leaf's soundness, and
+  that a `bitcast` or a floating-point operation other than `ftoi.poison` gives poison only for a poison
+  operand (D2357) are axioms. *(Until D1100, facts were held to the interpreter at `i1`–`i4` and used at every width
   to 64 — D695.)*
 - **Scoped facts are read where something stands, never made into unions** (D694, D697): a `trap`-mode
   operation that its operands' facts or a dominating condition prove cannot trap becomes the pure
@@ -715,6 +720,12 @@ inlining:
   (**Decided (Claude, 2026-12-11, D284)**).
 - A range that is read before any store yields `poison T`, which is what the IR says fresh memory
   holds. LLVM's `mem2reg` yields `undef` here, the value EMIT does not have.
+- **A `load.indet` promoted never loses a byte that was written** (**Decided (Claude, 2026-12-23,
+  D2354)**). Read from one piece it is the value frozen, which is exact, as a value stored whole has every
+  byte poison or none; a constant needs no `freeze`. Cut across pieces, each part is frozen on its own
+  and a piece nothing wrote gives zeros. A piece nothing writes at all reads as zero. A read that stays
+  in memory, or is forwarded to the memory copied from, stays a `load.indet`; and memory copied into a
+  value that a `load.indet` reads is itself read by one.
 - A range read at a different type than it was written stays in memory, unless the read is exact:
   an integer read anywhere inside an integer (`shr.u`, then `trunc` or `ext.u`), or an integer and
   a float of one width (`bitcast`); a store converts by the same two, or as a narrower integer of the
