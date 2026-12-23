@@ -408,7 +408,11 @@ picked node into the skeleton.
 - **Extraction is greedy over the DAG, not the tree.** A first bottom-up pass takes the cheapest
   alternative per value by tree cost; further passes re-cost with already-chosen nodes free, until
   nothing changes or three rounds pass. Tree cost alone (Cranelift) charges a shared subexpression
-  to every user and so avoids sharing; optimal DAG extraction is NP-hard.
+  to every user and so avoids sharing; optimal DAG extraction is NP-hard. **Spec change (2026-12-23,
+  D2367):** a session with machine rules does not re-cost with the chosen nodes free, which cannot say
+  what a node costs whose last reader has just folded it. After the first pass it counts the readers of
+  every value and changes one choice at a time by what the whole code then costs (§ Selection is
+  extraction).
 - **An integer-programming extractor exists as a yardstick only.** It runs offline on the
   benchmark corpus, and the gap between its cost and the greedy one's is a number in `bench.md`.
   A gap over a few percent is a defect in the greedy extractor.
@@ -475,9 +479,8 @@ with the rules derived from its description (§ Rules derived from instruction s
 pipeline hands them to the back session in its `Legality` (`opt/…/select.sysl`). After the graph and
 its analyses, each integer node a rule matches gets a **machine node** beside it, not in its class
 (D1291); a pattern operation matches every node it refines, `add.wrap` an `add.poison.s` (D1292).
-Extraction prices an IR node at 3 and a machine node at twice its form's cost plus 2 for each constant
-it needs in a register, both times 8 to the node's loop depth (D1293), so a `madd` beats a `mul` and an
-`add`, and an operation the hand rules fold elsewhere stays theirs. A picked machine node is written as
+Extraction prices a machine node at what its form costs and one form more for each constant it needs in a
+register, and an IR node at what the cheapest rule covering it alone does (below). A picked machine node is written as
 its pattern's IR and recorded as a **pick**; flattening carries the picks to selection, which emits the
 form at the pick's root (D1294). The audit and class consistency hold each machine node to its node
 (D1295). **Spec change (2026-12-17, D1290):** this section priced IR nodes "at infinity", so the result
@@ -487,6 +490,35 @@ session's output IR with picks beside it, so the checker after the stage, the in
 fuzzer still see the stage; MIR is still made only by selection. The hand rules that remain are
 calls, memory and addresses, the flags and their readers, constants, conversions and floats; folding
 those into extraction is R5's (multi-output inversion, level 1) and item 12's (addresses).
+
+**Every way a rule binds is a choice. Decided (Claude, 2026-12-23, D2365):** a rule gets a machine node
+for each way it binds at a node: each order of a commutative operation, at the root and inside the
+pattern, and each alternative of an operand's class. `add x, y` where both are shifts has two `add` with a
+shifted operand, and which shift is folded is the cost's to say. The number is bounded: at most 4 ways a
+rule and 16 machine nodes a node, the rules in table order; and two operands that are both plain registers
+the pattern reads once are not offered the other way round, since that is the same instruction (except in
+a rule of a tuple, whose other results read the same registers by position). The canonical operand order
+(D1610–D1614) is chosen for equality and says nothing of selection.
+
+**One price, cost first and size to settle. Decided (Claude, 2026-12-23, D2366):** a form's price is the
+cost its description states and its bytes: its shortest encoding's, or `word_bytes` on a target whose
+instructions are all one length. A choice weighs `64 × cost × frequency + size` at `-O1` and above, the
+frequency 8 to the loop depth. Code that runs once is worth 64 bytes a unit of cost, so size never buys
+time there; it decides between code that costs the same.
+
+**A shared value is paid for once. Decided (Claude, 2026-12-23, D2367):** the cover
+(`opt/…/cover.sysl`) starts from the tree picks and holds, for every value, how many readings the picks
+make of it. For a value with a choice it takes the present choice's readings away, puts another's in, and
+compares what the whole code costs. A value read by nobody goes, with what it alone read, and one read
+elsewhere stays, so folding it saves nothing. In `add (sext total), (sext r)` with `sext r` needed anyway,
+folding `sext total` drops an instruction and folding `sext r` drops none. The values are gone over at most
+three times, readers before what they read, and a tie keeps the plainer form.
+
+**Addresses are priced as they are written. Decided (Claude, 2026-12-23, D2368, D2369):** a `ptr.add` is
+matched as the 64-bit `add` it is, and is written as a `ptr.add`. Where every reader of an address is a
+load or a store that has the form, the address is **folded**: written afresh at each, where selection
+takes it into the access, and computed nowhere, if that costs less than computing it once. An access over a symbol pays for
+the symbol's address each time, so that folds into one access and not into two.
 
 ## Rules as data, proved
 
@@ -867,9 +899,9 @@ poison where the original was merely unused. Two flags say what does not wrap:
   at a time and a parameter is a leaf, so it cannot see what a parameter costs or what it frees.
 - **Choosing the set of induction variables** is a per-loop search over the candidates (which
   parameters to keep, whether the exit test moves to a new one), costed by counting the nodes
-  extraction would write in the loop, with the target's address forms free (`Costs`: base plus
-  an offset — a constant one within the target's displacement range, D951 — base plus a value
-  scaled by the size read). It is greedy: the cheapest strictly cheaper
+  extraction would write in the loop, an address its loads and stores take costing what they cost more
+  through it (`Costs`, D2370: a base plus a constant within the target's displacement range, D951, plus
+  a register, or plus a register scaled by the size read), and nothing on AArch64. It is greedy: the cheapest strictly cheaper
   reading — one candidate, with or without an exit's test moved to it — until none is cheaper, to
   at most four parameters. For `load i32, (ptr.add %base, (shl %i, 2))` the graph then holds the
   scaled-index form, and on a target without it the pointer-bump form. LLVM's loop strength

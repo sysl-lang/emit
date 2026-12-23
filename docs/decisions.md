@@ -15644,3 +15644,102 @@ count as a proof. Those are asked of each power instead, which is every case, at
 and the checker refuses them.
 **Alternatives:** *Run the checker as the table is built* — the record could not be wrong, but every compile
 would pay for a proof whose answer never changes, and a mistake in the checker would show in no diff.
+
+## D2365. A rule gives a machine node for every way it binds, at most four a rule and sixteen a node
+*2026-12-23 · `optimizer.md` § Selection is extraction · D1290, D1291 · Decided (Claude, 2026-12-23, D2365)*
+
+**Question:** The matcher returned the first operand order of a commutative operation that bound, so
+extraction never saw the other. Which operand came first is the canonical order's doing (D1610–D1614), so a
+change to that order changed the code: `total += r` in `cmit/tests/c/list.c` got two instructions worse.
+**Decision:** The matcher lists every way a pattern binds: both orders of each commutative operation, at the
+root and nested, and every alternative of an operand's class. Each is a machine node. The bounds are 4 ways
+a rule at a node and 16 machine nodes a node, taken in table order. Two operands that are both registers the
+pattern reads once are not turned: it is the same instruction. A rule of a tuple is turned even then, since
+its other results name the registers by position (`subs` beside an `add`).
+**Alternatives:** *Tune the canonical order so the foldable operand comes second* — the best operand to fold
+depends on who else reads each, which no order on terms knows, and equality would pay for selection's wishes.
+*Let the rule author list the orders* — a derived rule has no author. *No bound* — the ways multiply with the
+depth of the pattern and the size of the classes; the deepest A64 pattern has three operations.
+
+## D2366. A price is a cost and a size, and size settles what cost leaves equal
+*2026-12-23 · `opt/select.sysl` `weighed`, `ir_own` · `backend/derive.sysl` `form_price` · supersedes the weights of D1293 and D1327 · Decided (Claude, 2026-12-23, D2366)*
+
+**Question:** Extraction weighed a machine node at twice its form's cost and the hand selector's code at three
+times, a bias to make rules win ties. Sizes were not used. How do cost and size trade at `-O1`?
+**Decision:** `Price(cost, size)`: the cost the form states and the bytes of its shortest encoding, or the
+description's `word_bytes`. A choice weighs `64 × cost × frequency + size`. One unit of cost run once is
+worth 64 bytes, more than any two forms of one operation differ by, so size only breaks ties of cost, and a
+loop makes cost weigh more and size no more. The hand selector's code for an operation is priced as the cheapest
+machine node for that operation alone, constants in registers included. On a tie the machine node is taken,
+unless it needs a constant in a register: the hand selector may have an immediate form no rule states
+(`cmp w1, #9`, `sub x1, x1, #1` for adding −1).
+**Alternatives:** *Compare cost, then size, as a pair* — the sum over a graph of pairs weighted by frequency
+is the same order until sizes pass 64 bytes, and one number is cheaper to add and undo. *Weigh size by
+frequency* — bytes are fetched once into the cache, however often they run. *Keep the 3 : 2 bias* — it hid real
+differences of one form behind a preference.
+
+## D2367. The cover counts a shared value once, by its readers
+*2026-12-23 · `opt/cover.sysl` · refines D259's rounds · Decided (Claude, 2026-12-23, D2367)*
+
+**Question:** D259's second and third rounds price what the last round needed at nothing. That says a value
+needed anyway is free to read, but not that a value stops being needed when its last reader folds it: once
+picked, a value looked free for ever, and a fold that would have removed it was never seen to pay.
+**Decision:** After one round of tree costs, the back session counts the readings of every value the picks
+make. Trying another choice takes the old one's readings away and adds the new one's, following each value
+that loses its last reading or gets its first, and answers exactly what the whole code costs more or less.
+The best choice stays, and undoing is the same step backwards. Readers are settled before what they read, at most three passes.
+This is the exact local area recovery of FPGA technology mapping, whose problem (cover a graph with
+patterns, shared nodes once) this is. A machine node of a tuple with a sibling picked is free (D1322).
+**Alternatives:** *Split the graph into trees at shared values* (Cranelift, BURS) — a shared value is then
+never folded, even where every reader would. *Solve it exactly* — NP-hard; the offline yardstick (D259)
+remains the measure. *More rounds of "needed is free"* — they converge on the first round's sharing.
+**Not solved:** a gain that needs two choices to change at once, neither paying alone, is not found.
+
+## D2368. A `ptr.add` is matched as the add that computes it
+*2026-12-23 · `opt/select.sysl` `matched_as`, `address_ir` · Decided (Claude, 2026-12-23, D2368)*
+
+**Decision:** The rules speak of integers, and a pointer in a register is one of the target's pointer width, so
+a `ptr.add` is offered every rule of `add.wrap`, its base a register operand of that width. A picked rule is
+written as a `ptr.add`, its base the pointer operand, so provenance is kept and the checks, the interpreters
+and the memory analysis read what they always read. Before, `ptr.add %p, (shl %i, 2)` as a value was a shift and an add
+by hand rules unless the two stood together with one reader.
+**Alternatives:** *Rules of their own for `ptr.add`* — the same forms derived twice. *Turn a `ptr.add` into
+`ptrtoint`, `add`, `inttoptr`* — it loses the provenance every later analysis lives on.
+
+## D2369. An address every reader folds is written at each, where that is cheaper than once
+*2026-12-23 · `opt/cover.sysl` `fold_price`, `fold_addresses` · `opt/graph.sysl` `emit` · Decided (Claude, 2026-12-23, D2369)*
+
+**Question:** The hand selector takes an address into a load or a store when the access is its one reader and
+stands in the same block. The graph shares equal addresses and hoists them, so an address two accesses use
+was computed, held in a register, and in `vec3` spilled: `ldr x0, [sp, #48]; str w22, [x0]` for a store to the frame.
+**Decision:** The cover knows which readings are a load's or a store's address. An address with no other
+reading, in a form the target has at that size, is **folded** if its form's price at every access is
+less than computing it once: elaboration writes it again before each access, unplaced, and the hand selector
+folds each copy as it always did. A frame object's address folds with a constant offset over it. A constant
+read in a register, a symbol's address above all, is paid for at every access, so one access folds it
+and two share it. One reading as a value computes the address, and every access then reads the register.
+**Alternatives:** *Machine nodes for loads and stores* — the right end, but memory operations are skeleton,
+with effects and an order; pricing their addresses gets the choice without moving them. *Fold wherever one
+access can* — the address is computed for the others anyway, and the fold saves nothing.
+
+## D2370. `Costs` holds the price of each address form, read from the description
+*2026-12-23 · `opt/recur.sysl` `Costs` · `backend/derive.sysl` `address_costs_of` · supersedes D1298's booleans · Decided (Claude, 2026-12-23, D2370)*
+
+**Decision:** `Costs.offset`, `indexed` and `scaled` are each the price of the cheapest load of that shape
+beyond the cheapest load of any, or `None`. The old `indexed` meant both a constant and a register offset; they
+are two forms, and bitty8 has the first alone. A shifted form whose amount may be 0 is an indexed form too, as A64's is.
+Where the offset is an immediate with a range, its reach is that range, bytes or units; where it names a
+predicate, the reach stays the stated one. The induction-variable choice charges an address the lesser of its
+accesses' extra cost and 1, and the inliner takes one as free only at cost 0.
+**Alternatives:** *Probe the predicate for its reach* — a predicate is a function of the value, and its samples
+are not its bounds. *Give the call figures to the description too* — they are the convention's, not a form's.
+
+## D2371. The mid session keeps counting one a node
+*2026-12-23 · `opt/graph.sysl` `extract` · D259, D344 · Decided (Claude, 2026-12-23, D2371)*
+
+**Decision:** D259 wants the target's prices in every session. The mid session extracts IR that the back session
+builds a graph from again, before legalisation gives it the target's widths, and every single-operation A64
+form costs 1, so the prices would change no choice today. It stays at one a node until a target states costs
+that differ (a divide's), which is when the choice it makes could be wrong for good.
+**Alternatives:** *Price it by the hand prices of the rules now* — a second path through the table with nothing
+to test it by.
