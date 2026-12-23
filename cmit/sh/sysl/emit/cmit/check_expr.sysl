@@ -474,7 +474,7 @@ impl Checker
                 self.err(e.span, "compound literal cannot be of variable-length array type")
                 return bad()
 
-            val t = self.initializer(ty, init, is_static)
+            val t = self.object_initializer(ty, init, is_static, false)
 
             EInfo(t, lvalue = true, stat = is_static)
         StmtExpr(_) -> self.stmt_expr(e)
@@ -521,16 +521,16 @@ impl Checker
 
         // The literal may stand in the initializer of a `constexpr` object, whose fold its own leaves
         // as it was.
-        val outer = (self.cx, self.cx_name, self.cx_at, self.cx_off, self.cx_bits, self.cx_src, self.cx_failed, self.cx_opaque, self.cx_leaves)
+        val outer = (self.cx, self.cx_name, self.cx_at, self.cx_off, self.cx_bits, self.cx_src, self.cx_failed, self.cx_opaque, self.cx_leaves, self.cx_unions)
 
         if folding then self.cx_begin("", e.span)
 
-        s.ty = self.initializer(s.ty, init, is_static)
+        s.ty = self.object_initializer(s.ty, init, is_static, false)
 
         if folding then
             self.cx_end(idx, true)
 
-            val (cx, name, at, off, bits, src, failed, opaque, leaves) = outer
+            val (cx, name, at, off, bits, src, failed, opaque, leaves, unions) = outer
 
             self.cx = cx
             self.cx_name = name
@@ -541,6 +541,7 @@ impl Checker
             self.cx_failed = failed
             self.cx_opaque = opaque
             self.cx_leaves = leaves
+            self.cx_unions = unions
 
         val reg = if is_register then self.register_use(true, e.span) else 0u32
 
@@ -1974,10 +1975,51 @@ impl Checker
 
     // -- initializers -----------------------------------------------------------------------------
 
+    // The whole initializer `init` of an object of type `ty`, `declared` or a compound literal, checked
+    // as `initializer` checks it. An initializer an expression in another one holds is its own.
+    object_initializer(*self, ty: CType, init: Init, is_static: bool, declared: bool) -> CType
+        val outer = (self.flex_ok, self.init_depth)
+
+        self.flex_ok = declared && is_static
+        self.init_depth = 0
+
+        val t = self.initializer(ty, init, is_static)
+
+        self.flex_ok = outer.0
+        self.init_depth = outer.1
+        t
+    end object_initializer
+
+    // The initializer `init` of a struct's member of type `ty`, `designated` by name or taken in order,
+    // checked for what a flexible array member allows. The object is made big enough for its elements,
+    // so it must be one declared, with static storage, and the member the struct's own: elsewhere its
+    // room is `sizeof`, which counts none. An empty list gives nothing and is taken anywhere. clang's
+    // words and places.
+    private check_flexible(*self, ty: CType, init: Init, designated: bool)
+        if !(ty.kind is TArray(_, None, None)) then return
+
+        val (empty, bare) = init.kind match
+            IList(items) -> (items.is_empty(), false)
+            IEmbed(_) -> (false, false)
+            IExpr(e) -> (false, !(e.kind is StrLit(_, _) && self.char_array_name(ty).is_some()))
+
+        if designated && bare then
+            self.err(init.span, "flexible array requires brace-enclosed initializer")
+        elif !empty && (!self.flex_ok || self.init_depth > 0) then
+            self.err(init.span, "initialization of flexible array member is not allowed")
+        elif !empty && self.cx then
+            self.cx_not_constant()
+        elif self.tables.target.pedantic_errors then
+            self.err(init.span, "flexible array initialization is a GNU extension")
+    end check_flexible
+
     // The initializer `init` checked against an object of type `ty`, whose storage is static when
     // `is_static`; answers the type completed by it (`int a[] = {1, 2}` is `int [2]`).
     initializer(*self, ty: CType, init: Init, is_static: bool) -> CType
         if is_error(ty) then return ty
+
+        // Braces replace all that an earlier initializer gave the object.
+        if self.cx && !(init.kind is IExpr(_)) then self.cx_restart(ty)
 
         init.kind match
             IExpr(e) ->
@@ -2209,6 +2251,11 @@ impl Checker
 
                     if k >= rec.members.len() || (rec.is_union && k > 0) then return 0
 
+                    // A designator that ended at the struct around has named no member of this one.
+                    self.check_flexible(rec.members[k].ty, item.init, false)
+
+                    if self.cx && rec.is_union then self.cx_enter_union(ty, id, k)
+
                     val at = self.cx_enter(rec.members[k].offset, rec.members[k].width.is_some())
 
                     // A member initialized by position is a use of it, at its initializer.
@@ -2225,6 +2272,11 @@ impl Checker
     // One subobject of type `ty` from the item at `*i`, which may begin a run of items whose braces
     // were left out; `lead` as `fill` takes it.
     private element(*self, ty: CType, items: Buf[InitItem], i: *usize, lead: bool, is_static: bool)
+        self.init_depth += 1
+        self.subobject(ty, items, i, lead, is_static)
+        self.init_depth -= 1
+
+    private subobject(*self, ty: CType, items: Buf[InitItem], i: *usize, lead: bool, is_static: bool)
         val item = items[*i]
 
         item.init.kind match
@@ -2275,7 +2327,7 @@ impl Checker
 
                 self.scalar_init(ty, e, is_static)
                 *i += 1
-    end element
+    end subobject
 
     // The designators of the item at `*i` from the `k`th on, applied within `ty`, and its initializer
     // to the subobject they reach — braces may be left out there too, the items after it taken
@@ -2321,8 +2373,11 @@ impl Checker
                     return 0
 
                 val at = self.cx_enter(u64(n) * self.tables.size_of(of).unwrap_or(0), false)
+                self.init_depth += 1
+
                 val _ = self.designate(of, items, i, k + 1, true, is_static)
 
+                self.init_depth -= 1
                 self.cx_leave(at)
 
                 if nested then
@@ -2346,9 +2401,21 @@ impl Checker
                     val direct = rec.members[m].name == name
 
                     if direct || self.tables.leads_to(rec.members[m], name) then
+                        if direct then
+                            if k + 1 == item.designators.len() then
+                                self.check_flexible(rec.members[m].ty, item.init, true)
+                            elif rec.members[m].ty.kind is TArray(_, None, None) && item.designators[k + 1] is At(x) then
+                                self.err(x.span, "designator into flexible array member subobject")
+
+                        if self.cx && rec.is_union then self.cx_enter_union(ty, id, m)
+
                         val at = self.cx_enter(rec.members[m].offset, rec.members[m].width.is_some())
+
+                        self.init_depth += 1
+
                         val _ = self.designate(rec.members[m].ty, items, i, if direct then k + 1 else k, true, is_static)
 
+                        self.init_depth -= 1
                         self.cx_leave(at)
 
                         if nested then

@@ -15117,3 +15117,50 @@ surrogate or a value past U+10FFFF with `EILSEQ` at the unit that cannot follow,
 `<stdatomic.h>`, `<stdint.h>`, `<float.h>` and `<uchar.h>` state `__STDC_VERSION_*_H__` as 202311L under C23
 only. `<stdint.h>`'s width macros are C23's alone, as `<limits.h>`'s are (D1705). Under C17 clang marks
 `ATOMIC_VAR_INIT` deprecated and warns at each use; cmit does not.
+
+## D2295. A static object is as big as its initializer makes its flexible array member
+*2026-12-23 · `cmit.md` § Functions, calls, globals*
+
+**Question:** `struct s { int A; char C[]; } t = { 4, "fo" };` is GNU C that real programs use. cmit gave the
+object `sizeof(struct s)` bytes and dropped the string without a word. How is it held?
+**Decision:** the global takes a layout of its own, the struct's with the member at the length given
+(`%struct.s.flex3`), and its size is the larger of `sizeof` and the member's end, rounded up to the struct's
+alignment. The C type, and so `sizeof` and assignment, are unchanged. The length is that of the furthest
+element the last initializer of the member reached, counting one given nothing (`{ { 1 }, {} }`), and a
+string's terminator; `#embed`'s bytes have none. Objects with one struct and length share a layout.
+**Alternatives:** *Keep the struct's layout and let pieces run past it* — the IR's verifier refuses it, rightly:
+the optimiser and the object writer take an object's size from its layout. *Complete the C type* — `sizeof t`
+would change, which GCC and clang both say it does not.
+**Where cmit differs from clang:** clang ends the object at the last element (7 bytes in the example), cmit at
+the next multiple of the alignment (8), since an IR layout's size is one. No program can tell.
+
+## D2296. Where a flexible array member may be given elements is clang's rule, in clang's words
+*2026-12-23 · `cmit.md` § Functions, calls, globals*
+
+**Decision:** only in an object declared with static storage, as a member of the object itself. Probed against
+clang 21, these are errors: elements in an automatic object, in any compound literal, or in a struct inside
+another object, an anonymous one included ("initialization of flexible array member is not allowed"); a
+designator going into the member, `.C[2] = 'c'` ("designator into flexible array member subobject"); `.v = 2`
+without braces ("flexible array requires brace-enclosed initializer"), though `{ 4, 1, 2 }` in order is
+taken; a `constexpr` object's. An empty list gives nothing and is taken anywhere. Under `-pedantic-errors` each
+one taken is "flexible array initialization is a GNU extension", with no warning otherwise (D2132).
+**Alternatives:** *Give an automatic object the room too, as its slot could have it* — neither compiler does, and
+a program relying on it would run only with cmit. *Fold a `constexpr` one* — clang refuses it, and the
+object's type says nothing of the length a constant subscript would be held to.
+**Where cmit differs from clang:** a refused designator draws the first of clang's two errors, at the
+index and not the bracket. A parenthesised string (`.C = ("ab")`) is a string, as everywhere in cmit. Excess
+elements stay an error, a wide string stays not lowered, and `{}` stays C23's.
+
+## D2297. A later initializer replaces its subobject whole, and only that
+*2026-12-23 · `cmit.md` § Functions, calls, globals*
+
+**Question:** §6.7.9p19 has a later initializer override an earlier one for the same subobject. cmit dropped
+too much in a static object (`{ .s = "abc", .s[1] = 'x' }` lost the string) and too little elsewhere:
+`{ .p.y = 1, .p = { 2 } }` kept the 1, in a static object, a local and a `constexpr` fold.
+**Decision:** the flattening does it, before static objects and locals part ways. A braced list, a string, a
+whole struct or a scalar first drops every leaf inside its subobject; a designator naming another member of
+a union drops the union's. A static object's run of bytes is split round a piece that overlaps part of it. The
+`constexpr` fold forgets its values by the same two rules. An expression replaced is not evaluated, which
+§6.7.9p23 allows and clang does; a list with braces left out replaces only the scalars it reaches (DR 413).
+**Alternatives:** *Zero the subobject again in a local* — a second `fill`, stores the optimiser must then remove,
+and a static object would still need its own rule.
