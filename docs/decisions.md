@@ -15644,6 +15644,7 @@ count as a proof. Those are asked of each power instead, which is every case, at
 and the checker refuses them.
 **Alternatives:** *Run the checker as the table is built* — the record could not be wrong, but every compile
 would pay for a proof whose answer never changes, and a mistake in the checker would show in no diff.
+
 ## D2285. A thread-local's address is a node of the back session, beside the constant
 *2026-12-22 · `optimizer.md` § Two placements of one engine · `opt/…/reach.sysl` · foundation item 15, C12 · supersedes D616*
 
@@ -15720,6 +15721,7 @@ dominator* — it may lie in the cycle, and the forest cannot say which nodes do
 serves every use. No place is lost, since each use keeps its own.
 **Alternatives:** *The fused places of every use* — a call shown at every line that reads the variable tells a
 profiler less than no line does.
+
 ## D2315. The address of a spilled argument's slot may stand among the `arg`s
 *2026-12-23 · `mir.md` § The verifier, for MIR (extends D139, D164)*
 
@@ -15752,6 +15754,7 @@ the better form, since both rules would follow from liveness, and a change to ev
 allocator, the interpreters and the text, for its own piece of work; *the shared checker, by the `arg` role* —
 A64 does not fill that role, which would also move its prologue below the `arg`s.
 **Revisit when:** the entry's arguments become its block parameters.
+
 ## D2190. The rule check runs every assignment on one machine
 *2026-12-23 · `backend/verify_rules.sysl`*
 
@@ -15798,3 +15801,61 @@ before and 131, 251 and 342 s after: the machine's load sets it, and the slowest
 instruction bound already rules out within a run; a tighter one would only fail on a busy machine.
 **Left:** the reference interpreter is now the larger part of the check (41% of the profile before this
 change), making its own buffers on each run.
+
+## D2305. An operand of a graph node is read only under its operation
+*2026-12-23 · `optimizer.md` § loops (D403)*
+
+**Question:** `argc--; while (argc < 2UL) argc++;` stopped the compiler at `-O1`: `starts_within`, asking
+whether a counter's start is one step past a known value, read the second operand of whatever node made
+the start before looking at its operation. An extension has one operand, and its second is `NONE`. Who
+keeps an absent operand from being read?
+**Decision:** the reader. A `GVal` is `op` over the first `n` of `a`, `b`, `c`, so a field means something
+only once the operation, or `n`, is known; code matches the operation first and reads operands inside the
+arm. `starts_within` now does. Every other read of a second or third operand in `opt` was checked and
+already does, by the operation or by `n`.
+**Alternatives:** *`const_in(NONE)` answers `NONE`* — the panic goes and the mistake stays, silent, in
+every later caller. *The start's shape decided by its operand count* — two operands do not make it an
+addition.
+**What it does not buy:** the loop above still has no trip count. Its test's start is `ext(n + 1)`, and
+that this is `ext(n) + 1` needs the step before the start not to wrap, which nothing records.
+
+## D2306. A constant's neighbour wraps at 64 bits as at every width
+*2026-12-23 · `optimizer.md` § loops (D403)*
+
+**Question:** the exits' constants are held as `i64`. One step back from `INT64_MIN`, or the unsigned
+neighbour of `INT64_MAX`, overflows it: a release build wrapped, a checked one stopped.
+**Decision:** those three sums are `+%` and `-%`. The wrapped number is the right one: as an unsigned
+neighbour it is exact, and as the value one step back it lies at the far end of the type, on the near
+side of no limit.
+
+## D2307. The fuzzer's `walk` loops
+*2026-12-23 · `interpreter.md` § The fuzzer (D1012, D1029)*
+
+**Question:** could the fuzzer have found D2305? No. Its loops all counted up by 1 from the constant 0 and
+tested `uge` on the counter itself.
+**Decision:** a family `walk`. Its counter starts as a constant, a sum, or an operation of one operand
+(`neg`, `abs`, `ext`, `trunc`); steps up by 1 to 3 or down by 1, by `add` or `sub`, wrapping or
+`poison.s`; and is tested by any comparison but `ne`, at the top or the bottom, itself or its next value,
+as it is, extended or cut, the bound on either side and constant or not. It ends by construction, within
+eleven arrivals: the start, the step and the bound are drawn from ranges in which every comparison is met.
+A `continue` from inside steps as the loop does, and a loop tested at its bottom takes none.
+**Alternatives:** *Any start and bound, with a second counter to stop the loop* — every loop then has two
+exits, and one of them is the shape the fuzzer already made.
+**What it found besides:** D2308, in three of the first twenty thousand seeds.
+**Cost:** a new family moves every seed to another program, so a seed named before this is not the
+program it was; every reduced case is kept as text (D1024).
+
+## D2308. A load runs where the program does not reach it only through an address that is never poison
+*2026-12-23 · `optimizer.md` § placement (D255, D464)*
+
+**Question:** a load in an arm of a loop was written before the loop because its address, a slot plus
+`x & 15`, is in range. Where `x` is poison and the arm is never taken the program is defined, and the load
+written before the loop is undefined behaviour. Is the range enough?
+**Decision:** no. `dereferenceable` also asks that the address is never poison: by its facts, or as one
+step from the start of its allocation by an offset that is never poison. That second form keeps
+`ptr.add.inbounds`, which gives poison only out of bounds, where the range already says it is not. Two such
+steps are not looked through: the first may leave the allocation and give poison, though the sum is inside.
+**Alternatives:** *Freeze the offset where the load is written* — a frozen `x & 15` need not be below 16
+where the mask itself is poison, so the range would have to be proved again on the frozen value.
+**Why:** a range and known bits are facts of a value where it is not poison (D1101). This is what LLVM means
+by "speculatable": dereferenceable and not undefined, two questions.
