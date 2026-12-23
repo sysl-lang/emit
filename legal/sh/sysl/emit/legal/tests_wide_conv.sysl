@@ -1,0 +1,486 @@
+module sh.sysl.emit.legal
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fmt
+import sysl.rand.{Rng, rng}
+import sh.sysl.emit.ir.*
+import sh.sysl.emit.interp.{run_text, default_options}
+
+// Conversions between a float and an integer of two limbs in an environment the runtime's routines do
+// not honour (D2425, D2426): `itof` through one limb, rounding in the mode in force and raising inexact
+// and overflow, and `ftoi` through one limb, raising invalid or inexact. Each result and each flag is
+// computed here from the integers, by a division of the magnitude at the rounding position, and both the
+// interpreter's conversion and the legalised code must give it.
+
+// -- what the conversions give, computed on integers -----------------------------------------------------
+
+// `x` as the interpreter writes an integer of `n` bits: in decimal, signed, up to 64 bits, else in
+// hexadecimal.
+private int_text(x: u256, n: u32) -> string
+    val v = x & ((u256(1) << u256(n)) - 1)
+
+    if n <= 64
+        val minus = (v >> u256(n - 1)) == 1
+
+        return if minus then s"-${u64((u256(1) << u256(n)) - v)}" else s"${u64(v)}"
+
+    val hi = u64(v >> 64)
+    val lo = u64(v & 0xffffffffffffffff)
+
+    if hi == 0 then s"0x${fmt.hex(lo)}" else s"0x${fmt.hex(hi)}${fmt.hex(lo, 16)}"
+
+// The bits of `v` below its leading zeros.
+private length(v: u256) -> u32
+    var n: u32 = 0
+
+    while n < 256 && (v >> u256(n)) != 0
+        n += 1
+
+    n
+
+// The format of `fb` bits: the bits of its significand, and its greatest exponent.
+private precision(fb: u32) -> (u32, u32) = if fb == 32 then (24, 127) else (53, 1023)
+
+// The float of `fb` bits that the integer of bits `x`, `n` wide, rounds to by rounding code `code` (0 to
+// nearest, 1 up, 2 down, 3 toward zero), and the flags raised.
+private rounded(x: u256, n: u32, signed: bool, fb: u32, code: u32) -> (u64, u32)
+    val minus = signed && ((x >> u256(n - 1)) & 1) == 1
+    val mag = if minus then (u256(1) << u256(n)) - x else x
+
+    if mag == 0 then return (0, 0)
+
+    val (p, emax) = precision(fb)
+    val len = length(mag)
+    val drop = if len > p then len - p else 0
+    val unit = u256(1) << u256(drop)
+    var q = mag / unit
+    val rest = mag % unit
+    val away = code match
+        0 -> 2 * rest > unit || (2 * rest == unit && q % 2 == 1)
+        1 -> rest != 0 && !minus
+        2 -> rest != 0 && minus
+        _ -> false
+    var e = len - 1
+
+    if away then q = q + 1
+
+    if q == u256(1) << u256(p)
+        q = q / 2
+        e += 1
+
+    val sign = if minus then u64(1) << u64(fb - 1) else 0
+
+    // Only a carry past the greatest exponent goes over, and only a mode that rounds away carries.
+    if e > emax then return (sign | (u64(2 * emax + 1) << u64(p - 1)), 20)
+
+    val whole = if len < p then q << u256(p - len) else q
+    val field = u64(e + emax) << u64(p - 1)
+
+    (sign | field | (u64(whole) - (u64(1) << u64(p - 1))), if rest != 0 then 16 else 0)
+end rounded
+
+// The integer of `n` bits that the float of bits `w` truncates to, `None` out of range or for a NaN; and
+// the flags raised.
+private truncated(w: u64, fb: u32, n: u32, signed: bool) -> (Option[u256], u32)
+    val (p, emax) = precision(fb)
+    val minus = (w >> u64(fb - 1)) == 1
+    val field = u32((w >> u64(p - 1)) & u64(2 * emax + 1))
+    val frac = w & ((u64(1) << u64(p - 1)) - 1)
+
+    if field > emax + 200 then return (None, 1)
+
+    val whole = u256(if field == 0 then frac else frac | (u64(1) << u64(p - 1)))
+    // The value is `whole · 2^(place − (emax + p − 1))`.
+    val place = if field == 0 then 1 else field
+    val zero_at = emax + p - 1
+    val down = if place < zero_at then zero_at - place else 0
+    val mag = if place >= zero_at then whole << u256(place - zero_at) else if down >= 64 then 0 else whole >> u256(down)
+    val lost = down > 0 && (if down >= 64 then whole != 0 else (whole & ((u256(1) << u256(down)) - 1)) != 0)
+    val most = if signed then (u256(1) << u256(n - 1)) - (if minus then 0 else 1) else if minus then 0 else (u256(1) << u256(n)) - 1
+
+    if mag > most then return (None, 1)
+
+    (Some(if minus && mag != 0 then (u256(1) << u256(n)) - mag else mag), if lost then 16 else 0)
+end truncated
+
+// -- the cases ------------------------------------------------------------------------------------------
+
+// The integers of `n` bits worth rounding: the ends; each power of two of a few places, the value a limb
+// ends at among them, with its neighbours; at either format's precision, ties and what lies beside them,
+// under an even and an odd significand and under one that carries; and 64 random ones of random lengths.
+private wide_ints(n: u32) -> Buf[u256]
+    val all = (u256(1) << u256(n)) - 1
+    var out: Buf[u256] = buf()
+    val add = (v: u256) ->
+        out.push(v & all)
+        out.push((all - (v & all) + 1) & all)
+
+    add(0)
+    add(all >> 1)
+    add((all >> 1) + 1)
+
+    for k in [0, 1, 23, 24, 25, 31, 32, 33, 52, 53, 54, 55, 62, 63, 64, 65, 66, 88, 100, 118, 126, 127]
+        if u32(k) < n
+            val b = u256(1) << u256(k)
+
+            for d in 0..<4
+                add(b + u256(d))
+                add(all + 1 + b - u256(d))
+
+            for p in [24, 53]
+                if k > p
+                    val unit = u256(1) << u256(k - p + 1)
+                    val half = unit / 2
+
+                    for base in [b, b + unit, 2 * b - unit]
+                        add(base + half)
+                        add(base + half - 1)
+                        add(base + half + 1)
+                        add(base + 1)
+
+    var g = rng(0x2425, 7)
+
+    for j in 0..<64
+        val v = (u256(g.next_u64()) << 64) | u256(g.next_u64())
+
+        add(v >> u256(g.below(128)))
+
+    out
+end wide_ints
+
+// The floats of `fb` bits worth truncating to `n` bits: zeros, infinities, NaNs quiet and signalling,
+// subnormals, and at the exponents where a fraction ends, a limb ends and the integer ends, each of a
+// few significands; of both signs.
+private wide_floats(fb: u32, n: u32) -> Buf[u64]
+    val (p, emax) = precision(fb)
+    val frac_top = (u64(1) << u64(p - 1)) - 1
+    val inf = u64(2 * emax + 1) << u64(p - 1)
+    var out: Buf[u64] = buf()
+    val add = (w: u64) ->
+        out.push(w)
+        out.push(w | (u64(1) << u64(fb - 1)))
+
+    for w in [0, 1, frac_top, inf - 1, inf, inf + 1, inf | (u64(1) << u64(p - 2)), inf | frac_top]
+        add(w)
+
+    var g = rng(0x2426, 7)
+
+    for k in [-30, -2, -1, 0, 1, i32(p) - 2, i32(p) - 1, i32(p), 30, 31, 32, 33, 62, 63, 64, 65, 66, 90, i32(n) - 2, i32(n) - 1, i32(n), i32(n) + 1]
+        if k <= i32(emax)
+            val field = u64(u32(k + i32(emax))) << u64(p - 1)
+
+            for f in [0, 1, u64(1) << u64(p - 2), frac_top - 1, frac_top, g.next_u64() & frac_top, g.next_u64() & frac_top]
+                add(field | f)
+
+    out
+end wide_floats
+
+// -- the checks -----------------------------------------------------------------------------------------
+
+// The lines of `got` that are not `want`'s, a few of them.
+private differing(got: string, want: Buf[string]) -> string
+    val lines = got.split("\n")
+
+    if lines.len != want.len() then return s"${lines.len} lines for ${want.len()} cases: ${lines[0]}"
+
+    var out = ""
+    var n = 0
+
+    for j in 0..<lines.len
+        if lines[j] != want[j]
+            n += 1
+
+            if n <= 5 then out = out + s"${lines[j]}, expected ${want[j]}\n"
+
+    if n == 0 then "" else s"${out}${n} of ${lines.len} differ"
+
+// `@main(%a, %m)`: `op` from `from` to the float `to` in the mode of code `%m`, its bits and its flags.
+private itof_text(op: string, from: string, fb: u32) -> string =
+    s"emit 1\nfunc @main(%a: ${from}, %m: i32) -> (i${fb}, i32) {\n    fenv.set.round %m\n    %r = ${op} f${fb}, %a  #2:5\n    %f = fenv.flags\n    %b = bitcast i${fb}, %r\n    ret %b, %f\n}\n"
+
+// `itof` of every case of `n` bits to `fb` bits in every mode, on bench `b`: what `rounded` says.
+private check_itof(b: Bench, n: u32, signed: bool, fb: u32)
+    var cases: Buf[string] = buf()
+    var want: Buf[string] = buf()
+
+    for x in wide_ints(n)
+        for code in 0..<u32(4)
+            val (bits, flags) = rounded(x, n, signed, fb, code)
+            val c = s"${int_text(x, n)}, ${code}"
+
+            cases.push(c)
+            want.push(s"${c}: ret i${fb} ${int_text(u256(bits), fb)}, i32 ${flags}")
+
+    assert_eq(differing(diff_on(b, itof_text(if signed then "itof.s.dyn.observe" else "itof.u.dyn.observe", s"i${n}", fb), cases.view()), want), "")
+
+// `ftoi` of every case of `fb` bits to `n` bits in `mode`, on bench `b`: what `truncated` says.
+private check_ftoi(b: Bench, fb: u32, n: u32, signed: bool, mode: string)
+    val op = s"ftoi.${if signed then "s" else "u"}.${mode}"
+    val text = s"emit 1\nfunc @main(%a: f${fb}) -> (i${n}, i32) {\n    %r = ${op}.dyn.observe i${n}, %a  #2:5\n    %f = fenv.flags\n    ret %r, %f\n}\n"
+    val all = (u256(1) << u256(n)) - 1
+    var cases: Buf[string] = buf()
+    var want: Buf[string] = buf()
+
+    for w in wide_floats(fb, n)
+        val (value, flags) = truncated(w, fb, n, signed)
+        val minus = (w >> u64(fb - 1)) == 1
+        val nan = (w << u64(65 - fb)) > (if fb == 32 then u64(0xff) << 56 else u64(0x7ff) << 53)
+        val c = s"0x${fmt.hex(w)}"
+        val got = value match
+            Some(v) -> s"ret i${n} ${int_text(v, n)}, i32 ${flags}"
+            None -> mode match
+                "trap" -> s"trap (conversion) at 2:5 in @main: ${op}"
+                "poison" -> s"ret poison i${n}, i32 1"
+                _ ->
+                    val end_at = if nan then 0 else if minus then (if signed then (all >> 1) + 1 else 0) else if signed then all >> 1 else all
+
+                    s"ret i${n} ${int_text(end_at, n)}, i32 1"
+
+        cases.push(c)
+        want.push(s"${c}: ${got}")
+
+    assert_eq(differing(diff_on(b, text, cases.view()), want), "")
+end check_ftoi
+
+// How a function that returns the `f64` of bits `w` ends.
+private f64_text(w: string) -> string = run_text(s"emit 1\nfunc @main() -> f64 {\n    ret f64 ${w}\n}\n", default_options()).text()
+
+private bench_of(t: LegalTable) -> Bench = Bench(t, "", 64)
+
+// A machine whose one register is 32 bits and holds `f32` and `f64`, its routines compiler-rt's for 64.
+private wide32_table() -> LegalTable
+    var t = wide64_table()
+    var regs: Buf[u32] = buf()
+    var names: Buf[string] = buf()
+
+    regs.push(32)
+
+    for x in ["__divdi3", "__udivdi3", "__moddi3", "__umoddi3"]
+        names.push(x)
+
+    t.name = "wide32"
+    t.regs = regs
+    t.rows = plain_rows(regs, 64, names, t.floats)
+    t.wide_convs = wide_int_convs([32, 64], [64], "c")
+    t
+
+// -- itof -----------------------------------------------------------------------------------------------
+
+@test(timeout: 1200)
+wide_itof_rounds_i128_in_every_mode()
+    for signed in [true, false]
+        for fb in [32, 64]
+            check_itof(bench_of(wide64_table()), 128, signed, u32(fb))
+
+@test(timeout: 1200)
+wide_itof_rounds_the_widths_between_in_every_mode()
+    for n in [65, 66, 100, 127]
+        for signed in [true, false]
+            check_itof(bench_of(wide64_table()), u32(n), signed, 64)
+
+    check_itof(bench_of(wide64_table()), 65, true, 32)
+    check_itof(bench_of(wide64_table()), 127, false, 32)
+
+// A 32-bit limb rounds to `f32` as a 64-bit one does.
+@test(timeout: 1200)
+wide_itof_through_a_32_bit_limb()
+    for (n, signed) in [(64, true), (64, false), (33, true), (33, false), (50, true)]
+        check_itof(bench_of(wide32_table()), u32(n), signed, 32)
+
+// The greatest `u128` goes over `f32`'s range exactly where the rounded value is 2^128, and nothing
+// signed or in `f64` does.
+@test
+wide_itof_overflows_f32_only_where_the_rounded_value_does()
+    val text = itof_text("itof.u.dyn.observe", "i128", 32)
+
+    assert_eq(diff_on(bench_of(wide64_table()), text, ["-1, 0", "-1, 1", "-1, 2", "-1, 3",
+            "0xffffff7fffffffffffffffffffffffff, 0", "0xffffff80000000000000000000000000, 0", "0xffffff00000000000000000000000001, 1", "0xffffff00000000000000000000000000, 1"]),
+        "-1, 0: ret i32 2139095040, i32 20\n-1, 1: ret i32 2139095040, i32 20\n-1, 2: ret i32 2139095039, i32 16\n-1, 3: ret i32 2139095039, i32 16\n" +
+        "0xffffff7fffffffffffffffffffffffff, 0: ret i32 2139095039, i32 16\n0xffffff80000000000000000000000000, 0: ret i32 2139095040, i32 20\n" +
+        "0xffffff00000000000000000000000001, 1: ret i32 2139095040, i32 20\n0xffffff00000000000000000000000000, 1: ret i32 2139095039, i32 0")
+
+// The conversion in the environment, exactly: no routine is called and nothing but the two operations
+// that round touches the environment.
+@test
+wide_itof_is_one_rounding_and_one_scaling()
+    assert_eq(legalised(conv("itof.s.dyn.observe", "i128", "f64")), "emit 1\n\nfunc @main(%a: i64 limb 0 of i128, %a.1: i64 limb 1 of i128) -> f64 {\n" +
+        "    %0 = shr.s.mod %a, i64 63  #2:5\n    %1 = cmp.eq %a.1, %0  #2:5\n    %2 = shr.s.mod %a.1, i64 63  #2:5\n    %3 = xor %a.1, %2  #2:5\n" +
+        "    %4 = clz %3  #2:5\n    %5 = sub.wrap %4, i64 1  #2:5\n    %6 = xor %5, i64 63  #2:5\n    %7 = shl.mod %a.1, %5  #2:5\n" +
+        "    %8 = shr.u.mod %a, i64 1  #2:5\n    %9 = shr.u.mod %8, %6  #2:5\n    %10 = or %7, %9  #2:5\n    %11 = shl.mod %a, %5  #2:5\n" +
+        "    %12 = cmp.ne %11, i64 0  #2:5\n    %13 = ext.u i64, %12  #2:5\n    %14 = or %10, %13  #2:5\n    %15 = select %1, %a, %14  #2:5\n" +
+        "    %16 = itof.s.dyn.observe f64, %15  #2:5\n    %17 = select %1, i64 64, %5  #2:5\n    %18 = shl.mod %17, i64 52  #2:5\n" +
+        "    %19 = sub.wrap i64 4895412794951729152, %18  #2:5\n    %20 = bitcast f64, %19  #2:5\n    %r = fmul.dyn.observe %16, %20  #2:5\n    ret %r\n}\n")
+    assert_eq(legalised(conv("itof.u.dyn.observe", "i128", "f32")), "emit 1\n\nfunc @main(%a: i64 limb 0 of i128, %a.1: i64 limb 1 of i128) -> f32 {\n" +
+        "    %0 = cmp.eq %a.1, i64 0  #2:5\n    %1 = or %a.1, i64 1  #2:5\n    %2 = clz %1  #2:5\n    %3 = xor %2, i64 63  #2:5\n    %4 = shl.mod %a.1, %2  #2:5\n" +
+        "    %5 = shr.u.mod %a, i64 1  #2:5\n    %6 = shr.u.mod %5, %3  #2:5\n    %7 = or %4, %6  #2:5\n    %8 = shl.mod %a, %2  #2:5\n    %9 = cmp.ne %8, i64 0  #2:5\n" +
+        "    %10 = ext.u i64, %9  #2:5\n    %11 = or %7, %10  #2:5\n    %12 = select %0, %a, %11  #2:5\n    %13 = itof.u.dyn.observe f32, %12  #2:5\n" +
+        "    %14 = select %0, i64 64, %2  #2:5\n    %15 = trunc.wrap i32, %14  #2:5\n    %16 = shl.mod %15, i32 23  #2:5\n    %17 = sub.wrap i32 1602224128, %16  #2:5\n" +
+        "    %18 = bitcast f32, %17  #2:5\n    %r = fmul.dyn.observe %13, %18  #2:5\n    ret %r\n}\n")
+
+// A poison operand is poison, and an assumption on the result holds for the scaled one.
+@test
+wide_itof_of_poison_and_under_an_assumption()
+    check_diff(conv("itof.s.dyn.observe", "i128", "f64"), [("poison", "ret poison f64"), ("5", "ret f64 5")])
+    check_diff(conv("itof.u.dyn.observe", "i65", "f32"), [("poison", "ret poison f32")])
+    check_diff(conv("itof.u.dyn.observe.ninf", "i128", "f32"), [("-1", "ret poison f32"), ("7", "ret f32 7")])
+
+// The flags raised before stay raised, and an unobserved conversion in the mode in force rounds by it.
+@test
+wide_itof_keeps_the_flags_raised_before()
+    val kept = "emit 1\nfunc @main(%a: i128) -> (f64, i32) {\n    fenv.set.flags i32 1\n    %r = itof.s.dyn.observe f64, %a  #2:5\n    %f = fenv.flags\n    ret %r, %f\n}\n"
+
+    check_diff(kept, [("5", "ret f64 5, i32 1"), ("0x20000000000001", "ret f64 9007199254740992, i32 17")])
+
+    val dyn = "emit 1\nfunc @main(%a: i128) -> f64 {\n    fenv.set.round i32 1\n    %r = itof.s.dyn f64, %a  #2:5\n    ret %r\n}\n"
+
+    check_diff(dyn, [("0x20000000000001", "ret f64 9007199254740994"), ("-9007199254740993", "ret f64 -9007199254740992")])
+
+// A static directed mode rounds as it says whatever mode is in force: set around the conversion where no
+// instruction names a mode, and named by both operations where one does, `rna` among them.
+@test
+wide_itof_in_a_static_mode()
+    // 2^100 + 1 and its negation, between 2^100 and the float next above it.
+    for (mode, above, below) in [("rup", "0x4630000000000001", "0xc630000000000000"), ("rdn", "0x4630000000000000", "0xc630000000000001"),
+            ("rtz", "0x4630000000000000", "0xc630000000000000")]
+        val text = conv(s"itof.s.${mode}", "i128", "f64")
+
+        check_diff(text, [("0x10000000000000000000000001", f64_text(above)), ("-1267650600228229401496703205377", f64_text(below))])
+
+        val l = legalised(text)
+
+        assert_eq(l.split("fenv.set.round").len, 3)
+        assert(l.contains("itof.s.dyn.ignore f64, ") && l.contains("fmul.dyn.ignore ") && !l.contains("call"))
+
+    var t = wide64_table()
+
+    t.static_rounding = true
+
+    val named = conv("itof.s.rna.observe", "i128", "f64")
+    val l = legalised_on(bench_of(t), named)
+
+    assert(l.contains("itof.s.rna.observe f64, ") && l.contains("fmul.rna.observe ") && !l.contains("fenv"))
+    // 2^100 + 2^47 lies halfway between two floats: `rna` takes the one away from zero, `rne` the even one.
+    check_diff_on(bench_of(t), named, [("0x10000000000000800000000000", f64_text("0x4630000000000001"))])
+    check_diff(conv("itof.s.observe", "i128", "f64"), [("0x10000000000000800000000000", f64_text("0x4630000000000000"))])
+
+// -- ftoi -----------------------------------------------------------------------------------------------
+
+@test(timeout: 1200)
+wide_ftoi_truncates_to_i128_and_raises()
+    for signed in [true, false]
+        for fb in [32, 64]
+            for mode in ["sat", "trap", "poison"]
+                check_ftoi(bench_of(wide64_table()), u32(fb), 128, signed, mode)
+
+@test(timeout: 1200)
+wide_ftoi_truncates_to_the_widths_between()
+    for n in [65, 66, 100, 127]
+        for signed in [true, false]
+            for fb in [32, 64]
+                check_ftoi(bench_of(wide64_table()), u32(fb), u32(n), signed, "sat")
+
+            check_ftoi(bench_of(wide64_table()), 64, u32(n), signed, "trap")
+
+// A 32-bit limb takes `f32` as a 64-bit one does.
+@test(timeout: 1200)
+wide_ftoi_through_a_32_bit_limb()
+    for (n, signed) in [(64, true), (64, false), (33, true), (33, false), (50, false)]
+        for mode in ["sat", "trap", "poison"]
+            check_ftoi(bench_of(wide32_table()), 32, u32(n), signed, mode)
+
+// The conversion observed, exactly: one `ftoi` raises every flag, and in `trap` mode a signed one more
+// raises the trap under the conversion's own name.
+@test
+wide_ftoi_is_one_conversion()
+    assert_eq(legalised(conv("ftoi.u.poison.observe", "f64", "i128")), "emit 1\n\nfunc @main(%a: f64) -> (i64 limb 0 of i128, i64 limb 1 of i128) {\n" +
+        "    %0 = bitcast i64, %a  #2:5\n    %1 = shr.u.mod %0, i64 63  #2:5\n    %2 = cmp.ne %1, i64 0  #2:5\n    %3 = and %0, i64 9223372036854775807  #2:5\n" +
+        "    %4 = select %2, i64 4607182418800017408, i64 5183643171103440896  #2:5\n    %5 = cmp.ult %3, %4  #2:5\n    %6 = cmp.uge %3, i64 4895412794951729152  #2:5\n" +
+        "    %7 = fabs %a  #2:5\n    %8 = select %6, f64 0, %7  #2:5\n    %9 = select %5, %8, %a  #2:5\n    %10 = ftoi.u.poison.rne.observe i64, %9  #2:5\n" +
+        "    %11 = shr.u.mod %3, i64 52  #2:5\n    %12 = sub.wrap %11, i64 1087  #2:5\n    %13 = shl.mod %3, i64 11  #2:5\n    %14 = or %13, i64 -9223372036854775808  #2:5\n" +
+        "    %15 = xor %12, i64 63  #2:5\n    %16 = shr.u.mod %14, %15  #2:5\n    %17 = shl.mod %3, i64 12  #2:5\n    %18 = shl.mod %17, %12  #2:5\n" +
+        "    %r = select %6, %18, %10  #2:5\n    %r.1 = select %6, %16, i64 0  #2:5\n    ret %r, %r.1\n}\n")
+    assert_eq(legalised(conv("ftoi.s.trap.observe", "f32", "i128")), "emit 1\n\nfunc @main(%a: f32) -> (i64 limb 0 of i128, i64 limb 1 of i128) {\n" +
+        "    %0 = bitcast i32, %a  #2:5\n    %1 = ext.u i64, %0  #2:5\n    %2 = shr.u.mod %1, i64 31  #2:5\n    %3 = cmp.ne %2, i64 0  #2:5\n    %4 = and %1, i64 2147483647  #2:5\n" +
+        "    %5 = add.wrap i64 2130706432, %2  #2:5\n    %6 = cmp.ult %4, %5  #2:5\n    %7 = cmp.uge %4, i64 1602224128  #2:5\n    %8 = select %6, f32 0, %a  #2:5\n" +
+        "    %9 = ftoi.s.trap.rne.observe i64, %8  #2:5\n    %10 = fabs %a  #2:5\n    %11 = select %7, f32 0, %10  #2:5\n    %12 = select %6, %11, %a  #2:5\n" +
+        "    %13 = ftoi.u.poison.rne.observe i64, %12  #2:5\n    %14 = shr.u.mod %4, i64 23  #2:5\n    %15 = sub.wrap %14, i64 191  #2:5\n    %16 = shl.mod %4, i64 40  #2:5\n" +
+        "    %17 = or %16, i64 -9223372036854775808  #2:5\n    %18 = xor %15, i64 63  #2:5\n    %19 = shr.u.mod %17, %18  #2:5\n    %20 = shl.mod %4, i64 41  #2:5\n" +
+        "    %21 = shl.mod %20, %15  #2:5\n    %22 = select %7, %21, %13  #2:5\n    %23 = select %7, %19, i64 0  #2:5\n    %24, %25 = sub.flag.u i64 0, %22  #2:5\n" +
+        "    %26, %27 = sub.flag.u i64 0, %23  #2:5\n    %28 = ext.u i64, %25  #2:5\n    %29, %30 = sub.flag.u %26, %28  #2:5\n    %31 = or %27, %30  #2:5\n" +
+        "    %r = select %3, %24, %22  #2:5\n    %r.1 = select %3, %29, %23  #2:5\n    ret %r, %r.1\n}\n")
+
+// Under `nnan` and `ninf` a NaN and an infinity give poison, not a trap, and a number out of range still
+// traps; a poison operand is poison.
+@test
+wide_ftoi_under_an_assumption()
+    for sign in ["s", "u"]
+        val trap = s"trap (conversion) at 2:5 in @main: ftoi.${sign}.trap"
+
+        check_diff(conv(s"ftoi.${sign}.trap.observe.nnan", "f64", "i128"), [("0x7ff8000000000000", "ret poison i128"), ("1e300", trap), ("0x7ff0000000000000", trap), ("3.5", "ret i128 0x3")])
+        check_diff(conv(s"ftoi.${sign}.trap.observe.ninf", "f64", "i128"), [("0x7ff0000000000000", "ret poison i128"), ("1e300", trap), ("0x7ff8000000000000", trap)])
+        check_diff(conv(s"ftoi.${sign}.sat.observe.nnan", "f32", "i128"), [("0x7fc00000", "ret poison i128"), ("4", "ret i128 0x4")])
+        check_diff(conv(s"ftoi.${sign}.sat.observe", "f64", "i128"), [("poison", "ret poison i128")])
+
+// The flags raised before stay raised.
+@test
+wide_ftoi_keeps_the_flags_raised_before()
+    val kept = "emit 1\nfunc @main(%a: f64) -> (i128, i32) {\n    fenv.set.flags i32 4\n    %r = ftoi.s.sat.observe i128, %a  #2:5\n    %f = fenv.flags\n    ret %r, %f\n}\n"
+
+    check_diff(kept, [("5", "ret i128 0x5, i32 4"), ("5.5", "ret i128 0x5, i32 20"), ("0x7ff8000000000000", "ret i128 0x0, i32 5"), ("1e30", "ret i128 0xc9f2c9cd04675000000000000, i32 4")])
+
+// -- where a routine is not needed, and where the conversion is still refused -----------------------------
+
+// A table with no routine converts two limbs in the default environment by the same code; one that has it
+// calls it there.
+@test
+wide_conversions_need_no_routine()
+    var t = wide64_table()
+
+    t.wide_convs = buf()
+
+    check_diff_on(bench_of(t), conv("itof.s", "i128", "f64"), [("-1", "ret f64 -1"), ("0x10000000000000801", "ret f64 18446744073709556000")])
+    check_diff_on(bench_of(t), conv("itof.u", "i65", "f32"), [("-1", "ret f32 3.689349e19")])
+    check_diff_on(bench_of(t), conv("ftoi.s.sat", "f64", "i128"), [("-1.5", "ret i128 0xffffffffffffffffffffffffffffffff"), ("18446744073709551616", "ret i128 0x10000000000000000")])
+    check_diff_on(bench_of(t), conv("ftoi.u.trap", "f32", "i65"), [("-1", "trap (conversion) at 2:5 in @main: ftoi.u.trap"), ("9", "ret i65 0x9")])
+    assert(!legalised_on(bench_of(t), conv("itof.s", "i128", "f64")).contains("call"))
+    assert(legalised(conv("itof.s", "i128", "f64")).contains("call @__floattidf("))
+    assert(legalised(conv("ftoi.s.sat", "f64", "i128")).contains("call @__fixdfti("))
+
+// An integer of more than two limbs, a limb too narrow for the float's significand, and a float no
+// register holds the bits of are refused by the routine they would call, or as having none.
+@test
+wide_conversions_past_one_limb_are_refused()
+    val refused = (t: LegalTable, text: string) -> legalise(parse_module(text, 64).unwrap(), t)
+    var wider = wide64_table()
+
+    wider.wide_convs = wide_int_convs([32, 64], [128, 256], "c")
+    assert_eq(refused(wider, conv("itof.u.rtz", "i129", "f64")),
+        "@main: itof: converts from i129 by `@__floatuni256df`, which rounds to nearest and raises no flag, in an environment that rounds otherwise")
+    assert_eq(refused(wider, conv("itof.s.observe", "i200", "f32")),
+        "@main: itof: converts from i200 by `@__floati256sf`, which rounds to nearest and raises no flag, in an environment that observes the flags")
+    assert_eq(refused(wider, conv("ftoi.s.sat.observe", "f64", "i129")),
+        "@main: ftoi: converts to i129 by `@__fixdfi256`, which raises no flag, in an environment that observes the flags")
+
+    assert_eq(refused(wide32_table(), conv("itof.s.observe", "i64", "f64")),
+        "@main: itof: converts from i64 by `@__floati64df`, which rounds to nearest and raises no flag, in an environment that observes the flags")
+    assert_eq(refused(wide32_table(), conv("ftoi.u.trap.observe", "f64", "i33")),
+        "@main: ftoi: converts to i33 by `@__fixunsdfi64`, which raises no flag, in an environment that observes the flags")
+
+    var t = wide64_table()
+
+    var names: Buf[string] = buf()
+
+    for x in ["__divti3", "__udivti3", "__modti3", "__umodti3"]
+        names.push(x)
+
+    t.regs = buf()
+    t.regs.push(64)
+    t.rows = plain_rows(t.regs, 128, names, t.floats)
+    assert_eq(refused(t, conv("itof.s.dyn", "i128", "f32")),
+        "@main: itof: converts from i128 by `@__floattisf`, which rounds to nearest and raises no flag, in an environment that rounds otherwise")
+    assert_eq(refused(t, conv("ftoi.s.sat.observe", "f32", "i65")),
+        "@main: ftoi: converts to i65 by `@__fixsfti`, which raises no flag, in an environment that observes the flags")
+    t.wide_convs = buf()
+    assert_eq(refused(t, conv("itof.s.observe", "i128", "f32")), "@main: itof: converts from i128, and wide64 has no runtime routine that converts from an integer that wide")
+    assert_eq(refused(t, conv("ftoi.s.sat.observe", "f32", "i128")), "@main: ftoi: converts to i128, and wide64 has no runtime routine that converts to an integer that wide")
