@@ -15755,9 +15755,9 @@ the promise made poison may become any value, and a wrong step shows as a differ
 each stored value the parameter or a load of it moved by `ptr.add`; found in the lowered IR, so no form of C
 expression is missed. Not said after `p = q`, with `p`'s address taken, `volatile` or `_Atomic`, or in a unit
 that reads or writes a bit-field. Units are never joined in the IR, so the unit is the whole a promise is
-read in. A pointer that is "based on" the parameter only by comparison or integer arithmetic is not derived, as
-in Clang and GCC.
-**Alternatives:** *Every `restrict` parameter*, as Clang does — `*p = 1; p = q; y = *p;` is defined C, and the
+read in. A pointer that is "based on" the parameter only by comparison or integer arithmetic is not derived, a
+deliberate difference from §6.7.3.1p3 that Clang 21 shares for `q + (p - q)`, by probe.
+**Alternatives:** *Every `restrict` parameter* — `*p = 1; p = q; y = *p;` is defined C, and the
 write would be on one side and the read on the other. *Bit-field stores of single bits* — no machine has them.
 
 ## D2339. Open: a promise on a region's parameter, for a block's `restrict` and for inlining
@@ -15770,5 +15770,5 @@ unrolling makes two and D2330's text needs no change but that word. An inlined b
 taking the callee's arguments, and a C block that declares `int *restrict p = e;` is one whose parameter is `e`.
 **What it needs:** partitions scoped to a region; what `flatten` and `rotate` do with the promise; and, for a
 file's or a member's `restrict`, whose lifetime C ties to the object that holds the pointer, a separate answer,
-which may be to ignore it for good, as Clang and GCC do.
+which may be to ignore it for good (a probe of Clang 21 at `-O2` shows it using neither).
 **Until then** each of them promises nothing, which is always sound.

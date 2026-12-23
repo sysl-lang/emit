@@ -209,7 +209,9 @@ said (`interp/…/alias.sysl`):
   clocks of § Threads.
 
 **The cost.** Nothing of it exists until a run calls a function with a `noalias` parameter: an access tests
-one empty field. Nothing is recorded while no such activation is in progress, but in a run of several threads
+one empty field, and a value is a word longer. A loop of loads and stores and one that moves a pointer through
+memory together retire 2.0 % more instructions than before, and 1.8 times as many with the first loop's
+parameter `noalias` as well. Nothing is recorded while no such activation is in progress, but in a run of several threads
 that may start one. The run may make 16,777,215 tags, the most a fragment holds (`Options.max_tags` sets
 fewer); a run that needs more is inconclusive: `the limit of N noalias tags was reached`.
 

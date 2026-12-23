@@ -664,6 +664,7 @@ nothing:
 `restrict` on a block's or a file's variable, a structure's member or a pointer inside another type is accepted
 and promises nothing (D2339), as leaving it out always may (§6.7.3p8).
 
-One difference from the letter of §6.7.3.1p3 is deliberate, and Clang and GCC share it: there a pointer is
-"based on" `p` if changing `p` would change it, which makes `(p == q) ? q : r` and `q + (p - q)` based on `p`.
-Here only what is computed from the pointer itself is.
+One difference from the letter of §6.7.3.1p3 is deliberate: there a pointer is "based on" `p` if changing `p`
+would change it, which makes `(p == q) ? q : r` and `q + (p - q)` based on `p`. Here only what is computed from
+the pointer itself is. Clang 21 compiles `q + (p - q)` as not based on `p` too. It also uses the promise of a
+parameter whose address is taken, which cmit leaves unsaid.
