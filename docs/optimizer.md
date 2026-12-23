@@ -337,7 +337,7 @@ and unions valid only in a scope, which are not needed.)*
 - **Rules read facts in their side conditions, and only read them** (D693): a variable's bits known 0
   under a mask, two variables with no bit in common, a comparison the facts decide, a variable never
   poison. Both tiers that prove such rules take a fact as "poison, or so", so the rule is tried on a poison input too.
-  Fifty-two rules read facts (D699); with the 88 before, the table has 140.
+  Fifty-two rules read facts (D699); with 127 others, the table has 179.
 - **A value its facts pin to one number is that number** (D695), and a comparison its operands'
   facts decide is its constant.
 - **Facts are proved, and used only where proved, as rules are** (D972, D1100–D1105). The transfer
@@ -462,7 +462,11 @@ What this buys, on the measured causes:
 - **Mid-end choices are made with target costs.** `x * 9` and `(x << 3) + x` are both in the
   graph; AArch64 takes the second as one `add` with a shifted operand, a target with a fast
   multiplier and no shifted add takes the first. LLVM canonicalises to one in InstCombine and each
-  back end undoes it if it knows how.
+  back end undoes it if it knows how. **Decided (Claude, 2026-12-23, D2431, D2432), as built:** a
+  product by 2ᵏ−1, 2ᵏ+1, 1−2ᵏ or −2ᵏ is offered as a shift and an addition, a subtraction or a
+  negation by rules marked **priced**: their right side is no simpler than their left, only another way
+  to compute it, so they are offered on legal IR where a target has machine rules, and nowhere else. The mid
+  session counts one a node (D2371), would never take them, and would spend its budget on them.
 
 **One selector at every level** (the row of `design.md` D6) is kept as one rule table and one
 matcher over a **value view**. At `-O0` the view is the IR itself: each value has exactly one
@@ -602,7 +606,7 @@ longer finishes, lower the width recorded for the rule or the fact as D701 does.
 with `(get-info :rlimit)` before and after a `check-sat`; the harness does that for every check
 (`driver/tests_solver.sysl`), and a test reads the largest from `solve`'s answer.
 
-**The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 74 of the table's 140 rules, so they
+**The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 107 of the table's 179 rules, so they
 fire at `i13`, `i100` and `i128` as at `i32`. Its normal form is a polynomial with integer
 coefficients whose unknowns are the rule's variables and the `and`s of them:
 
@@ -615,8 +619,9 @@ coefficients whose unknowns are the rule's variables and the `and`s of them:
   `~x + 1 = -x` and `(x & y) + (x | y) = x + y`, are then the same comparison. An operand of `and`,
   `or` or `xor` must be a bit function, which the form decides by trying each assignment of bits: a
   sum with carries is refused, and so is a literal other than 0 and -1.
-- **A shift is a multiplication only where its amount cannot reach the width**: by 0, or by `ctz C`
-  under the condition that `C` is a power of two. `x + x => x << 1` is refused, being wrong at `i1`.
+- **A shift is a multiplication only where its amount cannot reach the width**: by 0, or by `ctz P`
+  under the condition that `P`, a constant or a sum over one such as `C + 1`, is a power of two (D2432).
+  The condition must be on the very term the amount counts. `x + x => x << 1` is refused, being wrong at `i1`.
 - **`cmp` of two equal forms, and a `select` that is settled or whose arms are equal**, need no width.
 - **Poison is proved beside the value.** The form is what a side is where it is not poison. The right
   side may hold no `poison`-mode arithmetic, and a variable that can make it poison must always make
@@ -632,6 +637,13 @@ from 16 to 11 as an `unsigned _BitInt(128)`. At `_BitInt(13)`, `x * 8` signed go
 `x ^ (y - y)` compared with itself loses its subtraction, `xor`, comparison and branch in the IR. But
 C keeps such a value in 16 bits, and the `trunc (ext x)` that leaves between two operations hides
 `(x + 1) + 2` and `~~x` from these rules: those chains are what `i13` needs next.
+
+**Negation has one spelling (Decided (Claude, 2026-12-23, D2430)).** A program writes `0 - x` as often as
+`-x`, and `sub.m 0, x` is rewritten to `neg.m x` in every session, so that every later rule and machine
+pattern is stated once. A negated negation, a negated difference, a product by −1, and a negation added
+or subtracted are each one operation. The result keeps `poison.s` only where both operations of the left
+side had it; a `poison.u` or `poison.su` negation is not poison only for 0, so nothing is stated for those
+two beyond the spelling. The loop phase and the memory analysis read `neg` as they read `sub`.
 
 ### Why EMIT's modes make this cleaner than LLVM's history
 
@@ -682,8 +694,9 @@ alternative at once.
 and nothing else: a form writing one integer register (of the description's `int_classes`) from a pure
 expression over integer registers, ranged immediates and described predicates (`preds`, D1297) is a
 rule; every other form is listed with the reason. A toy target in `tests_derive.sysl` gets its rules
-with no A64 code. On AArch64 it derives 98 rules from 88 of the 967 forms: `add`/`sub`/`and`/`orr`/`eor`
-over registers with each shift of the second operand, and their immediates; `neg`, `mvn`, `mul`,
+with no A64 code. On AArch64 it derives 100 rules from 88 of the 983 forms: `add`/`sub`/`and`/`orr`/`eor`
+over registers with each shift the instruction has of the second operand (a rotated one is the logical
+operations' alone, D2434), and their immediates; `neg`, plain and shifted (D2433), `mvn`, `mul`,
 `madd`, `msub`, `smull`/`umull`, `sdiv`/`udiv`, the shifts and rotates by register and by immediate,
 `clz`, `rbit`, `rev`. Each passes D153's check before it is used, in the gate (D1299). **Spec change
 (2026-12-17):** the paragraph above promised level 0 the extended operands, `umulh`/`smulh`,
@@ -691,8 +704,8 @@ over registers with each shift of the second operand, and their immediates; `neg
 A64 describes no extended-operand form; `umulh`'s semantics computes at 128 bits, a width the legal
 graph never holds; `ubfx`'s computes on its immediates (`64 − width`), which no node is; `csel` and
 `cset` read the flags (level 1's fused setter and reader); and a load writes from memory. The
-paragraph's list is level 0 and level 1 together, and the share is 88 forms of 967, against the 90 %
-promised below for a new target's *instructions*: most of A64's 967 forms are loads, stores, atomics,
+paragraph's list is level 0 and level 1 together, and the share is 88 forms of 983, against the 90 %
+promised below for a new target's *instructions*: most of A64's 983 forms are loads, stores, atomics,
 floats and conditionals that level 0 does not reach. Counted by instruction, over the 15 bench
 programs and the 8 cmit test programs at `-O1` (2026-12-17), derived rules emitted 958 of the 3,843
 instructions selection made, 25 % (from 8 % in `printed/list.c` to 71 % in `smallarr.c`); the hand
@@ -862,8 +875,8 @@ after `promote` at `-O1`, ending the checked stage `StRewritten`:**
   one operation per entry to the loop. The picked values are visited in the order they are written
   from, users before operands (D1090), since what the loop phase picks for a value may be younger
   than the value's users;
-- rules as one term language (D342), 88 of them (140 with the rules that read facts, D699), each proved by the exhaustive tier in every
-  `sysl test` and by the solver tier at the widths it records (D343, D347), and 74 by the generic
+- rules as one term language (D342), 127 of them (179 with the rules that read facts, D699), each proved by the exhaustive tier in every
+  `sysl test` and by the solver tier at the widths it records (D343, D347), and 107 by the generic
   tier at every width (D2270);
 - the union audit in every checked compile and class consistency in the tests (D349); a test that
   every rule fires, and one that the table reversed writes the same number of operations.
