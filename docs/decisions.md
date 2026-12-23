@@ -15117,3 +15117,182 @@ surrogate or a value past U+10FFFF with `EILSEQ` at the unit that cannot follow,
 `<stdatomic.h>`, `<stdint.h>`, `<float.h>` and `<uchar.h>` state `__STDC_VERSION_*_H__` as 202311L under C23
 only. `<stdint.h>`'s width macros are C23's alone, as `<limits.h>`'s are (D1705). Under C17 clang marks
 `ATOMIC_VAR_INIT` deprecated and warns at each use; cmit does not.
+
+## D2235. A union defined again keeps its members' order because §6.2.7 says so
+*2026-12-23 · `c23.md` § 3.9 · corrects D1922's reason*
+
+**Question:** D1922 refuses a union redefined with its members in another order, and calls that clang's rule
+rather than the standard's. Is it right to keep it?
+**Decision:** keep the refusal; the reason was wrong. N3220 §6.2.7p1 asks it: the members of two structures
+correspond in order always, and those of two unions where both are declared in the same translation unit. The
+leave to reorder a union's members belongs only to separate translation units, which cmit never compares.
+**Alternatives:** *Accept any order* — against the clause, against clang, and the two definitions would give
+`{ 1 }` two meanings.
+**Why:** the standard's own rule.
+
+## D2236. Across scopes corresponding members need compatible types; in one scope the same type
+*2026-12-23 · `c23.md` § 3.9 · refines D1923*
+
+**Question:** D1923 compared members across scopes as D1922 compares them within one, so `int a[]` against
+`int a[3]` behind a pointer, or an enum against its underlying `int`, made two records incompatible. Which rule
+belongs where?
+**Decision:** §6.7.3.4p1 lets a tag be defined again in one scope only with the *same* types; §6.2.7p1 asks only
+*compatible* ones of two records from different scopes. The comparison carries which it is making. Across
+scopes an array of unknown size agrees with one of any size, and an enum with its compatible integer type.
+A differing requested alignment or bit-field width makes the records incompatible in both.
+**Alternatives:** *One rule for both* — wrong for one of them whichever is taken.
+**Why:** the two clauses say different things.
+
+## D2237. A `constexpr` object's bit-field members are constants, held to their width
+*2026-12-23 · `c23.md` § 3.3 · supersedes D1847 for bit-fields*
+
+**Question:** D1847 never folded a bit-field member, so `static_assert(v.f == 1)` was refused, which §6.6 allows.
+What does a bit-field's leaf hold?
+**Decision:** its bits, keyed by bit offset past every byte offset. A read of the same member folds. A read of
+anything that overlaps the bits is from memory. An initializer the width cannot hold is refused as one the type
+cannot hold is: "constexpr initializer evaluates to 9 which is not exactly representable in the 3 bits of a
+bit-field of type 'unsigned int'". clang 21 truncates the value without a word; §6.7.2p5 asks for the value to
+be unchanged.
+**Alternatives:** *Read from memory still* — refuses constant expressions clang and the standard take.
+**Why:** a named constant's member is a constant whatever its width.
+
+## D2238. An initializer that overrides replaces the whole object, and a union keeps the member initialized last
+*2026-12-23 · `c23.md` § 3.9*
+
+**Question:** what remains of `{ .s = { 1, 2, 3 }, .s = { 4 } }`'s first list, and of a union whose members are
+initialized one after another?
+**Decision:** nothing. A later braced list, string or record value zeroes the subobject before it is written,
+statically, automatically and in the folded `constexpr` value; entering another member of a union drops what the
+earlier one wrote. A second designator into the *same* union member adds to it. A read of a union member that is
+not the one initialized never folds: it is no constant expression, and the bytes come from memory. A later `{}`
+on a scalar or a bit-field makes it zero.
+**Alternatives:** none: §6.7.11p20 (C99 §6.7.8p19) says the later initializer overrides the whole subobject.
+**Why:** cmit gave `s` as `4 2 3` in every edition, where it is `4 0 0`.
+
+## D2239. `{}` initializes scalars and atomic objects, and no array of unknown size
+*2026-12-23 · `c23.md` § 3.9 · refines D1850*
+
+**Question:** which objects does C23's `{}` reach?
+**Decision:** every object of complete type, and a variable-length array: a scalar of any storage duration
+is zero (an automatic `int i = {};` had been left unset), and so is an `_Atomic` object. `int a[] = {}` and
+`(int[]){}` are refused, an empty list giving no size.
+**Where cmit differs from clang 21:** clang refuses `_Atomic int a = {};` ("illegal initializer type"), which
+§6.7.11p11 makes default initialization, and gives `(int[]){}` size zero, a GNU extension.
+**Alternatives:** *Refuse atomics as clang does* — no clause excepts them.
+**Why:** §6.7.11.
+
+## D2240. A string gives a `constexpr` array characters of the string's own type
+*2026-12-23 · `c23.md` § 3.3*
+
+**Question:** what values has `constexpr unsigned char s[] = "\xff";`?
+**Decision:** each character is a value of the literal's element type, converted to the array's element and held
+to D1840's exactness: `'\xff'` in a plain string is the `char` −1, which `unsigned char` does not represent, so
+it is refused; `u8"\xff"` for an `unsigned char` array is 255, and is taken. This is clang's reading.
+**Alternatives:** *Take the bytes* — accepts what §6.7.2p5 refuses and clang refuses.
+**Why:** the constraint is on the value, and the literal has a type.
+
+## D2241. A `for`'s first clause may declare anything from C23
+*2026-12-23 · `c23.md` § 2.8*
+
+**Question:** C99 §6.8.5p3 lets a `for` declare only objects of `auto` or `register` storage. C23?
+**Decision:** N3220 §6.8.6.4 has no such constraint, so a `typedef`, a `static`, an `extern` declaration, a tag
+and a function are taken there under C23. Earlier editions keep the refusal.
+**Alternatives:** *Refuse them in every edition* — against the text.
+**Why:** the constraint was removed.
+
+## D2242. `auto T = 1;` declares `T` where an outer `T` is a typedef name
+*2026-12-23 · `c23.md` § 3.4 · refines D1822*
+
+**Question:** after `auto`, is a typedef name the type or the name being declared?
+**Decision:** under C23, the name being declared where `=` follows it, attributes aside, and the type otherwise:
+`auto T = 2.5;` infers a `double` called `T`, and `auto T x = 1;` is an `int` called `x`. The storage class and
+qualifiers may stand on either side. Before C23 `T` is always the type.
+**Alternatives:** *A typedef name is always a type* — refuses a declaration clang and §6.7.10 take.
+**Why:** §6.7.10 lets the type specifier be absent, and a declaration needs a declarator.
+
+## D2243. The preprocessor's queries expand an operand that is not already one
+*2026-12-23 · `c23.md` § 3.8*
+
+**Question:** `__has_include(M)`, `__has_c_attribute(M)`, `__has_attribute(M)`, with `M` a macro?
+**Decision:** a `__has_include` operand that is neither `<…>` nor `"…"` is macro-expanded and read again, as
+§6.10.2p5 has it and as `#include` does; `__has_c_attribute` and `__has_attribute` expand their operand too, as
+clang does. `__has_builtin`, `__has_feature` and their kin read theirs as written. A macro whose replacement
+holds `__has_include(…)` answers in `#if`. `#line`'s digit sequence may hold separators (§6.4.4.2).
+**Where cmit differs from clang 21:** `#line 0'0` and a separated number past 2147483647 are refused as their
+unseparated spellings are.
+**Alternatives:** *Refuse a macro operand* — the clause names this form.
+**Why:** headers write `#if __has_include(CONFIG_H)`.
+
+## D2244. A universal character name in a literal may name a control character from C23
+*2026-12-23 · `c23.md` § 3.11*
+
+**Question:** C99 §6.4.3p2 forbids a universal character name below U+00A0 but for three. C23?
+**Decision:** N3220 keeps that only outside character constants and string literals, so `"\u0007"` is one byte
+under C23, in `#if` too, and stays refused before it. Surrogates and values past U+10FFFF stay refused
+everywhere.
+**Alternatives:** *Relax it in every edition* — C17 forbids it, and clang refuses it there.
+**Why:** the constraint was relaxed.
+
+## D2245. Where an attribute list may stand, and what each place takes
+*2026-12-23 · `c23.md` § 3.6 · refines D1860*
+
+**Decision:**
+- `[[…]];` is an attribute declaration at file scope as in a block; the standard attributes, none of which it
+  can hold, say so in the words a misplaced one has.
+- `struct [[…]] s` takes its list only where it declares the tag: with a member list, or alone before `;`
+  (§6.7.3.2). Anywhere else, "an attribute list cannot appear here".
+- A bit-field's list follows its name, before the width (§6.7.3.2's grammar); after it, the same refusal. A GNU
+  list still goes after.
+- `maybe_unused` is taken on a `case` or `default` label: §6.7.13.4 names labels, and does not say which.
+  clang 21 refuses it.
+- A message may be any string literal; an encoding prefix has no effect, and draws clang's warning.
+**Alternatives:** *Accept a list on any use of a tag* — a list there has no entity to appertain to, and clang
+refuses it.
+**Why:** the grammar's places, no fewer and no more.
+
+## D2246. An alignment specifier in a compound literal aligns the object
+*2026-12-23 · `c23.md` § 3.10*
+
+**Question:** cmit warned that `(alignas(16) int){1}`'s specifier was ignored, and before C23 refused it.
+**Decision:** §6.7.6p2 names a compound literal among the places an alignment specifier may stand, in C11 as in
+C23. The object, a slot or a global, takes the alignment, under a declaration's own constraints; with
+`register` it is refused: "'_Alignas' attribute cannot be applied to a compound literal with 'register' storage
+class". A cast or `sizeof` type name that begins with one is refused, "'_Alignas' cannot appear in a type name";
+one after the type keeps clang's warning there.
+**Where cmit differs from clang 21:** clang does not read a leading `alignas` there, and ignores a later one.
+**Alternatives:** *Ignore it as clang does* — an object under-aligned without an error.
+**Why:** a requested alignment is a promise to the code that relies on it.
+
+## D2247. A floating `constexpr` name cast to an integer type is an integer constant expression
+*2026-12-23 · `c23.md` § 3.3*
+
+**Question:** `constexpr double d = 3.0; int a[(int)d];`: §6.6p8 takes a floating constant as a cast's immediate
+operand, and a named constant of arithmetic type.
+**Decision:** the cast is an integer constant expression where its operand is a floating literal or a `constexpr`
+object's folded value. Arithmetic on either first (`(int)(d + 1)`) stays outside it.
+**Alternatives:** *Literals alone* — refuses a form the clause names.
+**Why:** §6.6p8.
+
+## D2248. Where the audit found cmit right and clang 21 different
+*2026-12-23 · `c23.md` § 2*
+
+**Decision:** cmit keeps its behaviour in each of these, besides the differences the decisions above name:
+- `auto T x = 1;`, `T` a typedef, is accepted in a block, `auto` with a type specifier being its storage class;
+- under `enum E : bool`, `(enum E)8` is 1, as conversion to `bool` is (§6.7.3.3);
+- in one scope a member redefined from an enum to its underlying `int` is refused (D2236);
+- `[[x::y([)])]]` is refused, its token list being unbalanced;
+- compound literals with storage classes, `<stdbit.h>`, `<threads.h>` and `<uchar.h>` exist.
+**Why:** each follows N3220's text.
+
+## D2249. `auto` beside `constexpr` asks for inference, so a type specifier is refused
+*2026-12-23 · `c23.md` § 3.4 · refines D1824*
+
+**Question:** D1824 refuses `static auto int x = 1;`, but `auto constexpr int x = 1;` was accepted. Is
+`constexpr` another storage class here?
+**Decision:** yes. "cannot combine with previous 'constexpr' declaration specifier", at the `auto`, in either
+order.
+**Where cmit differs from clang 21:** clang refuses `auto constexpr int` at the type specifier ("cannot combine
+with previous 'auto' declaration specifier") and accepts `constexpr auto int`, the same declaration.
+**Alternatives:** *Accept it as an automatic constant* — §6.7.2p4 lets `auto` stand along with another
+storage-class specifier only where the type is inferred.
+**Why:** §6.7.2p4.

@@ -410,6 +410,9 @@ impl Pp
         var n: u64 = 0
 
         for c in digits.text.bytes
+            // C23's digit separators count for nothing (§6.10.6p4).
+            if c == u8('\'') then continue
+
             if !is_digit(c) then
                 self.fail(digits.span, s"'#line' takes a line number in decimal digits alone, not '${digits.text}'")
                 return
@@ -432,7 +435,7 @@ impl Pp
                 self.fail(s.span, s"'#line' takes the file name in a string literal, not '${s.text}'")
                 return
 
-            decode_quoted(s.text) match
+            decode_quoted(s.text, c23 = self.target.std.at_least(CStd.C23)) match
                 Ok(b) -> file = Some(from_utf8_lossy(b.view()))
                 Err((m, _)) ->
                     self.fail(s.span, m)
@@ -951,32 +954,31 @@ impl Pp
             // built-in macros are, not only in a condition: the SDK's `XPC_ATTRIBUTE` pastes the
             // answer of `__has_attribute` into a macro's name (D764). One written any other way is left
             // for a condition to refuse.
-            if is_query(t.text) && stack.len() >= 3 && top(stack, 0).is_punct("(") && top(stack, 1).kind == Kind.Ident &&
-                    top(stack, 2).is_punct(")") then
-                stack.pop()
+            if is_query(t.text) && !stack.is_empty() && top(stack, 0).is_punct("(") then
+                var inner: Buf[Token] = buf()
+                var depth = 1
+                var k = 1
 
-                val value = query_value(t.text, stack.pop().unwrap().text)
+                while k < stack.len()
+                    val u = top(stack, k)
 
-                stack.pop()
-                out.push(Token(Kind.Number, query_number(value), t.span, t.bol, t.space, t.hide))
-                continue
+                    if u.is_punct("(") then depth += 1
+                    elif u.is_punct(")") then depth -= 1
 
-            // `__has_c_attribute(prefix::name)`: the name is two colons and an identifier longer.
-            if is_query(t.text) && stack.len() >= 6 && top(stack, 0).is_punct("(") && top(stack, 1).kind == Kind.Ident &&
-                    top(stack, 2).is_punct(":") && top(stack, 3).is_punct(":") && top(stack, 4).kind == Kind.Ident &&
-                    top(stack, 5).is_punct(")") then
-                stack.pop()
+                    if depth == 0 then break
 
-                val prefix = stack.pop().unwrap().text
+                    inner.push(u)
+                    k += 1
 
-                stack.pop()
-                stack.pop()
+                val asked = if depth == 0 then self.query_operand(t.text, inner) else None
 
-                val value = query_value(t.text, prefix + "::" + stack.pop().unwrap().text)
+                asked match
+                    Some(n) ->
+                        for _ in 0..k do stack.pop()
 
-                stack.pop()
-                out.push(Token(Kind.Number, query_number(value), t.span, t.bol, t.space, t.hide))
-                continue
+                        out.push(Token(Kind.Number, query_number(query_value(t.text, n)), t.span, t.bol, t.space, t.hide))
+                        continue
+                    None -> ()
 
             // `_Pragma` whose operand is not yet a string literal: the operand expanded first, as GCC
             // and clang expand it (the SDK's `__API_D_BEGIN` stringifies its pragma with a macro), which
@@ -1301,26 +1303,12 @@ impl Pp
             // `__has_include(name)` and `__has_include_next(name)` (C23 §6.10.1, clang's before it):
             // 1 when the file is found as `#include` or `#include_next` would find it.
             if t.is_ident("__has_include") || t.is_ident("__has_include_next") then
-                var close = i + 2
-
-                while close < line.len() && !line[close].is_punct(")")
-                    close += 1
-
-                if i + 1 >= line.len() || !line[i + 1].is_punct("(") || close >= line.len() || close == i + 2 then
-                    self.fail(t.span, s"'${t.text}' needs a file name in parentheses")
-                    return false
-
-                var inner: Buf[Token] = buf()
-
-                for k in i + 2..<close
-                    inner.push(line[k])
-
-                val yes = self.header_name(inner, t.text) match
-                    Some((path, quoted)) -> self.search(path, quoted, self.stack[self.stack.len() - 1], t.text == "__has_include_next").is_some()
+                val (yes, next) = self.has_include(line, i) match
+                    Some(a) -> a
                     None -> return false
 
                 pre.push(Token(Kind.Number, if yes then "1" else "0", t.span, false, t.space, ""))
-                i = close + 1
+                i = next
                 continue
 
             if t.is_ident("__has_embed") then
@@ -1359,8 +1347,8 @@ impl Pp
             self.fail(name.span, s"'#${name.text}' has no expression")
             return false
 
-        // A query is answered before expansion, so its operand is never a macro's, and again after it,
-        // where a macro's body held one.
+        // A query is answered before expansion, so that only one that expands its operand reads a
+        // macro there, and again after it, where a macro's body held one.
         val asked = self.answer_queries(pre) match
             Some(a) -> a
             None -> return false
@@ -1377,13 +1365,94 @@ impl Pp
         val queried = self.answer_queries(answered) match
             Some(a) -> a
             None -> return false
-        // A `__has_embed` a macro's body held.
-        val toks = self.answer_embeds(queried) match
+        // A `__has_embed` or a `__has_include` a macro's body held.
+        val embeds = self.answer_embeds(queried) match
+            Some(a) -> a
+            None -> return false
+        val toks = self.answer_includes(embeds) match
             Some(a) -> a
             None -> return false
 
         eval_condition(toks, name.span, &self.report, self.target)
     end eval_if
+
+    // The answer to the `__has_include` or `__has_include_next` at `toks[at]` and the index past its
+    // `)`, or `None` after a diagnostic. An operand that is neither `"…"` nor `<…>` is expanded first,
+    // and must then be one of them (C23 §6.10.2p5).
+    has_include(*self, toks: Buf[Token], at: usize) -> Option[(bool, usize)]
+        val t = toks[at]
+        val open = at + 1
+
+        if open >= toks.len() || !toks[open].is_punct("(") then
+            self.fail(t.span, s"'${t.text}' needs a file name in parentheses")
+            return None
+
+        // A `<…>` runs to its `>`, whatever parentheses the name holds.
+        var from = open + 1
+
+        if from < toks.len() && toks[from].is_punct("<") then
+            for k in from..<toks.len()
+                if toks[k].is_punct(">") then
+                    from = k
+                    break
+
+        val close = matching(toks, from, 1).unwrap_or(toks.len())
+
+        if close >= toks.len() || close == open + 1 then
+            self.fail(t.span, s"'${t.text}' needs a file name in parentheses")
+            return None
+
+        var inner: Buf[Token] = buf()
+
+        for k in open + 1..<close
+            inner.push(toks[k])
+
+        if inner[0].kind != Kind.Str && !inner[0].is_punct("<") then inner = self.expand(inner)
+
+        if inner.is_empty() then
+            self.fail(t.span, s"'${t.text}' needs a file name in parentheses")
+            return None
+
+        val (path, quoted) = self.header_name(inner, t.text)?
+
+        Some((self.search(path, quoted, self.stack[self.stack.len() - 1], t.text == "__has_include_next").is_some(), close + 1))
+    end has_include
+
+    // `toks` with each `__has_include(…)` and `__has_include_next(…)` replaced by its answer; `None`
+    // after a diagnostic.
+    answer_includes(*self, toks: Buf[Token]) -> Option[Buf[Token]]
+        var out: Buf[Token] = buf()
+        var i = 0
+
+        while i < toks.len()
+            val t = toks[i]
+
+            if !t.is_ident("__has_include") && !t.is_ident("__has_include_next") then
+                out.push(t)
+                i += 1
+                continue
+
+            val (yes, next) = self.has_include(toks, i)?
+
+            out.push(Token(Kind.Number, if yes then "1" else "0", t.span, false, t.space, ""))
+            i = next
+
+        Some(out)
+    end answer_includes
+
+    // The name the operand `inner` of the query `query` gives, `name` or `prefix::name`, or `None`. The
+    // operand of `__has_c_attribute` is expanded first (C23 §6.10.2p7), and clang expands
+    // `__has_attribute`'s too; the other queries' operands are read as written.
+    query_operand(*self, query: string, inner: Buf[Token]) -> Option[string]
+        val made = if query == "__has_c_attribute" || query == "__has_attribute" then self.expand(inner) else inner
+
+        if made.len() == 1 && made[0].kind == Kind.Ident then return Some(made[0].text)
+
+        if made.len() == 4 && made[0].kind == Kind.Ident && made[1].is_punct(":") && made[2].is_punct(":") && made[3].kind == Kind.Ident then
+            return Some(made[0].text + "::" + made[3].text)
+
+        None
+    end query_operand
 
     // `toks`, a condition's expanded tokens, with each `defined X` and `defined ( X )` a macro's body
     // made replaced by 1 or 0 (D763). C17 §6.10.1p4 leaves such a `defined` undefined; GCC and clang
@@ -1433,21 +1502,19 @@ impl Pp
                 i += 1
                 continue
 
-            // `prefix::name` is the name of a `__has_c_attribute` that is five tokens long.
-            val prefixed = i + 6 < toks.len() && toks[i + 1].is_punct("(") && toks[i + 2].kind == Kind.Ident && toks[i + 3].is_punct(":") &&
-                toks[i + 4].is_punct(":") && toks[i + 5].kind == Kind.Ident && toks[i + 6].is_punct(")")
+            val close = if i + 1 < toks.len() && toks[i + 1].is_punct("(") then matching(toks, i + 2, 1) else None
+            var inner: Buf[Token] = buf()
 
-            if prefixed then
-                out.push(Token(Kind.Number, query_number(query_value(t.text, toks[i + 2].text + "::" + toks[i + 5].text)), t.span, false, t.space, ""))
-                i += 7
-                continue
+            for k in i + 2..<close.unwrap_or(0)
+                inner.push(toks[k])
 
-            if i + 3 >= toks.len() || !toks[i + 1].is_punct("(") || toks[i + 2].kind != Kind.Ident || !toks[i + 3].is_punct(")") then
-                self.fail(t.span, s"'${t.text}' needs a name in parentheses")
-                return None
+            self.query_operand(t.text, inner) match
+                Some(asked) -> out.push(Token(Kind.Number, query_number(query_value(t.text, asked)), t.span, false, t.space, ""))
+                None ->
+                    self.fail(t.span, s"'${t.text}' needs a name in parentheses")
+                    return None
 
-            out.push(Token(Kind.Number, query_number(query_value(t.text, toks[i + 2].text)), t.span, false, t.space, ""))
-            i += 4
+            i = close.unwrap() + 1
 
         Some(out)
     end answer_queries
@@ -1467,6 +1534,21 @@ private val va_opt = "__VA_OPT__"
 
 // What the use of `__VA_OPT__` anywhere else is told.
 private val va_opt_misplaced = "__VA_OPT__ can only appear in the expansion of a variadic macro"
+
+// The index at or after `from` of the `)` that closes the last of `depth` open parentheses, or `None`.
+private matching(toks: Buf[Token], from: usize, depth: usize) -> Option[usize]
+    var open = depth
+
+    for k in from..<toks.len()
+        if toks[k].is_punct("(") then
+            open += 1
+        elif toks[k].is_punct(")") then
+            open -= 1
+
+            if open == 0 then return Some(k)
+
+    None
+end matching
 
 // The index of the `)` closing the `(` at `body[open]`, in a body `va_opt_ok` passed.
 private closing(body: Buf[Token], open: usize) -> usize

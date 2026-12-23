@@ -284,7 +284,7 @@ impl Checker
             TArray(of, _, _) -> if v.whole then self.refuse_decay(v.reg) else EInfo(ptr_to(of), addr = v.stat)
             TFunc(_, _, _, _) -> EInfo(ptr_to(v.ty), addr = true, sym = v.sym)
             _ -> EInfo(unqual(v.ty), value = v.value, addr = v.addr, bits = v.bits, sym = v.sym, is_null = v.is_null, fval = v.fval, arith = v.arith,
-                ival = v.ival)
+                ival = v.ival, cfold = v.cfold)
     end convert
 
     // The `reg` of a `register` object written at `at`, a compound literal or a variable.
@@ -464,7 +464,7 @@ impl Checker
         Member(base, name, arrow) -> self.member(base, name, arrow, e.span)
         Generic(control, assocs) -> self.generic(control, assocs, e)
         CompoundLit(tn, init) ->
-            if has_storage(tn.specs) then return self.stored_literal(tn, init, e)
+            if has_storage(tn.specs) || !tn.specs.aligns.is_empty() then return self.stored_literal(tn, init, e)
 
             val is_static = self.names.depth() == 0
             val ty = self.type_name_of(tn, e)
@@ -476,13 +476,23 @@ impl Checker
 
             val t = self.initializer(ty, init, is_static)
 
+            if self.unsized_literal(t, e.span) then return bad()
+
             EInfo(t, lvalue = true, stat = is_static)
         StmtExpr(_) -> self.stmt_expr(e)
         Bad -> bad()
 
-    // A compound literal with storage-class specifiers (C23 §6.5.3.6p3–p5, D1646): an unnamed object
-    // that `SC T x = init` would declare where the literal stands, so that declaration's constraints and
-    // constant-expression rules are its own.
+    // Refuses the type `t` of a compound literal at `at` that is still an array of unknown size: `{}`
+    // gives it no elements to count (C23 §6.7.11p3).
+    private unsized_literal(*self, t: CType, at: Span) -> bool
+        if !(t.kind is TArray(_, None, None)) || !self.tables.target.std.at_least(CStd.C23) then return false
+
+        self.err(at, s"the compound literal has the incomplete type '${self.show(t)}'")
+        true
+
+    // A compound literal with storage-class specifiers (C23 §6.5.3.6p3–p5, D1646) or an alignment
+    // specifier (§6.7.6p2): an unnamed object that `SC T x = init` would declare where the literal
+    // stands, so that declaration's constraints and constant-expression rules are its own.
     private stored_literal(*self, tn: TypeName, init: Init, e: Expr) -> EInfo
         val specs = tn.specs
         val file_scope = self.names.depth() == 0
@@ -503,6 +513,11 @@ impl Checker
 
         val is_static = file_scope || specs.storage == "static"
         val is_register = specs.storage == "register"
+
+        if is_register && !specs.aligns.is_empty() then
+            self.err(specs.aligns[0].span, "'_Alignas' attribute cannot be applied to a compound literal with 'register' storage class")
+
+        val req = self.alignment_requested(specs)
         val s: &Sym = Sym("", SymKind.Object, ty, 0, e.span, Linkage.NoLinkage, true, is_static, is_register, is_thread = thread)
         val idx = self.syms.len()
 
@@ -521,11 +536,15 @@ impl Checker
 
         // The literal may stand in the initializer of a `constexpr` object, whose fold its own leaves
         // as it was.
-        val outer = (self.cx, self.cx_name, self.cx_at, self.cx_off, self.cx_bits, self.cx_src, self.cx_failed, self.cx_opaque, self.cx_leaves)
+        val outer = (self.cx, self.cx_name, self.cx_at, self.cx_off, self.cx_field, self.cx_src, self.cx_failed, self.cx_opaque, self.cx_leaves)
+        val placed = (self.cx_high, self.cx_active)
 
         if folding then self.cx_begin("", e.span)
 
         s.ty = self.initializer(s.ty, init, is_static)
+        s.align = self.specified_alignment(req, s.ty)
+
+        val unsized = self.unsized_literal(s.ty, e.span)
 
         if folding then
             self.cx_end(idx, true)
@@ -536,11 +555,15 @@ impl Checker
             self.cx_name = name
             self.cx_at = at
             self.cx_off = off
-            self.cx_bits = bits
+            self.cx_field = bits
+            self.cx_high = placed.0
+            self.cx_active = placed.1
             self.cx_src = src
             self.cx_failed = failed
             self.cx_opaque = opaque
             self.cx_leaves = leaves
+
+        if unsized then return bad()
 
         val reg = if is_register then self.register_use(true, e.span) else 0u32
 
@@ -1279,8 +1302,10 @@ impl Checker
             if is_integer(v.ty) && v.value.is_some() then return self.int_result(t, v.value.unwrap(), v.arith)
 
             // A floating constant converted at once is an integer constant expression (§6.6p6); any
-            // other floating constant converted makes an arithmetic constant.
-            val immediate = self.selected(x).kind is FloatLit(_)
+            // other floating constant converted makes an arithmetic constant. A `constexpr` object's name,
+            // or a part of one, is a named constant or a compound literal constant, which a cast takes
+            // as it takes a literal (C23 §6.6p8).
+            val immediate = v.cfold || self.selected(x).kind is FloatLit(_)
 
             // A complex constant gives its real part's conversion and an imaginary one zero
             // (§6.3.1.7p2, §G.4.2p1), but as a `_Bool` each is 1 unless it compares equal to 0
@@ -1995,15 +2020,22 @@ impl Checker
             IList(items) ->
                 // An atomic object, a struct's or a scalar's, takes an expression, never a braced list,
                 // as clang has it: an atomic type is not an aggregate, nor a scalar a brace may
-                // surround. clang's words.
-                if is_atomic(ty) then
+                // surround. clang's words. `{}` surrounds nothing, and C23 gives it to an object of any
+                // type (§6.7.11p11), where clang refuses it still.
+                val c23 = self.tables.target.std.at_least(CStd.C23)
+
+                if is_atomic(ty) && !(c23 && items.is_empty()) then
                     self.err(init.span, s"illegal initializer type '${self.show(ty)}'")
                     return ty
+
+                if is_array(ty) || is_record(ty) then self.cx_clear(self.tables.size_of(ty).unwrap_or(0))
 
                 // `{}`, which C17 has not: GNU's empty struct or union takes it, its only initializer
                 // (D812); anything else needs an item.
                 if items.is_empty() then
-                    if !self.tables.is_empty_record(ty) && !self.tables.target.std.at_least(CStd.C23) then self.err(init.span, "an initializer list needs at least one item")
+                    if !self.tables.is_empty_record(ty) && !c23 then self.err(init.span, "an initializer list needs at least one item")
+
+                    if !is_array(ty) && !is_record(ty) then self.cx_zero(ty)
 
                     return ty
 
@@ -2080,7 +2112,7 @@ impl Checker
     end char_array_name
 
     // The integer type an element of a string literal of `enc` has.
-    private enc_kind(self, enc: StrEnc) -> IntKind = enc match
+    enc_kind(self, enc: StrEnc) -> IntKind = enc match
         Narrow -> Char
         Utf8 -> UChar
         Wide -> self.tables.target.wchar_type
@@ -2180,7 +2212,7 @@ impl Checker
                             Some(n) -> if idx >= n then return most
                             None -> ()
 
-                        val at = self.cx_enter(idx * self.tables.size_of(of).unwrap_or(0), false)
+                        val at = self.cx_enter(idx * self.tables.size_of(of).unwrap_or(0))
 
                         self.element(of, items, i, leading, is_static)
                         self.cx_leave(at)
@@ -2209,7 +2241,7 @@ impl Checker
 
                     if k >= rec.members.len() || (rec.is_union && k > 0) then return 0
 
-                    val at = self.cx_enter(rec.members[k].offset, rec.members[k].width.is_some())
+                    val at = self.cx_enter_member(id, k)
 
                     // A member initialized by position is a use of it, at its initializer.
                     self.use_deprecated(item.init.span, rec.members[k].name, rec.members[k].deprecated)
@@ -2320,7 +2352,7 @@ impl Checker
                     self.err(e.span, s"the designator [${n}] is outside '${self.show(ty)}'")
                     return 0
 
-                val at = self.cx_enter(u64(n) * self.tables.size_of(of).unwrap_or(0), false)
+                val at = self.cx_enter(u64(n) * self.tables.size_of(of).unwrap_or(0))
                 val _ = self.designate(of, items, i, k + 1, true, is_static)
 
                 self.cx_leave(at)
@@ -2346,7 +2378,7 @@ impl Checker
                     val direct = rec.members[m].name == name
 
                     if direct || self.tables.leads_to(rec.members[m], name) then
-                        val at = self.cx_enter(rec.members[m].offset, rec.members[m].width.is_some())
+                        val at = self.cx_enter_member(id, m)
                         val _ = self.designate(rec.members[m].ty, items, i, if direct then k + 1 else k, true, is_static)
 
                         self.cx_leave(at)
