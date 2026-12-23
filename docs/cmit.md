@@ -77,6 +77,17 @@ is `no macOS SDK was found: give --sysroot, set SDKROOT, or install the Command 
 (xcode-select --install)`. Both linkers link against it (D778). **Decided (Claude, 2026-12-16,
 D760–D789).**
 
+**`xcrun`'s answer is remembered** in `~/Library/Caches/cmit/macos-sdk`, with the state of every file it
+was decided from, and is used only while none of them has changed: updating or selecting another Xcode,
+adding an SDK, or another `$DEVELOPER_DIR` asks `xcrun` again. The file may be deleted at any time.
+**Decided (Claude, 2026-12-23, D2383).**
+
+**A header costs what is kept of it.** The preprocessor reads a file a token at a time and passes over a
+group no condition keeps without making tokens of it (D2380). A file that is one include guard is not
+entered again while its macro is defined, and each path is read once in a unit (D2382). Neither shows in
+the output: what is wrong with a file's text is reported first, wherever it is (D2381), and a guarded file
+that reported something is read again. **Decided (Claude, 2026-12-23, D2380–D2382).**
+
 **`<cmit>` keeps what a compiler supplies** (D776): the freestanding `stddef.h`, `stdarg.h`
 (Darwin's `va_list`, a `char *`, over cmit's `__builtin_va_*`, D220), `float.h`, `stdbool.h`,
 `stdalign.h`, `stdnoreturn.h`, `iso646.h` and `stdatomic.h` (§ Atomics); `limits.h` and `stdint.h`,

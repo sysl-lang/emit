@@ -79,6 +79,39 @@ struct Cond
     seen_else: bool
 end Cond
 
+// How far the file being read is an include guard and nothing else: `#ifndef X`, `#if !defined(X)` or
+// `#if !defined X` first, no `#else` or `#elif` of its own, and nothing after its `#endif`. Reading such
+// a file again while `X` is defined makes no token, defines no macro and reports nothing, so `enter`
+// passes it over without opening it, and it is not in the source set a second time.
+enum GuardShape
+    // Nothing but white space and comments has been read.
+    Before
+    // The guard's own group is being read.
+    Inside
+    // Its `#endif` has been read, and nothing after.
+    After
+    // The file is no guard.
+    Broken
+end GuardShape
+
+// The macro whose definition skips the group the directive `line` opens, or "" where it opens none that
+// one macro's definition skips.
+private guard_name(line: Buf[Token]) -> string
+    val n = line.len()
+
+    if n == 2 && line[0].is_ident("ifndef") && line[1].kind == Kind.Ident then return line[1].text
+
+    if n < 4 || !line[0].is_ident("if") || !line[1].is_punct("!") || !line[2].is_ident("defined") then return ""
+
+    if n == 4 && line[3].kind == Kind.Ident then return line[3].text
+
+    if n == 6 && line[3].is_punct("(") && line[4].kind == Kind.Ident && line[5].is_punct(")") then line[4].text else ""
+end guard_name
+
+// Whether the directive `line` turns a chain of conditionals to its next group.
+private turns_chain(line: Buf[Token]) -> bool =
+    !line.is_empty() && (line[0].is_ident("else") || line[0].is_ident("elif") || line[0].is_ident("elifdef") || line[0].is_ident("elifndef"))
+
 // What preprocessing a translation unit made: the tokens, every file read, and every diagnostic, with
 // the target it was preprocessed for, which the rest of the compiler reads.
 struct Preprocessed
@@ -118,6 +151,11 @@ struct Pp
     in_condition: bool = false
     // How many times `__COUNTER__` has been expanded in this unit (D833).
     counter: u64 = 0
+    // The text of each path looked for, `None` where no file was found: a header is opened once, and a
+    // directory without one asked once, however many files include it.
+    texts: Map[string, Option[string]] = map()
+    // The macro that guards each file read that has one, by its path (`GuardShape`).
+    guards: Map[string, string] = map()
 
     active(self) -> bool = self.conds.is_empty() || self.conds[self.conds.len() - 1].active
 
@@ -185,39 +223,48 @@ preprocess_text(name: string, text: string, target: Target = default_target()) -
 end preprocess_text
 
 impl Pp
-    // Every line of file `fi`.
+    // Every line of file `fi`, and the macro that keeps the file from being read again (`GuardShape`).
     run_file(*self, fi: usize)
-        val toks = lex(&self.sources, fi, &self.report, self.target.std)
+        val said = self.report.len()
         val conds_at = self.conds.len()
+        var lx = lexer(self.sources.files[fi], self.target.std, said)
+        var shape = GuardShape.Before
+        var guard = ""
         var run: Buf[Token] = buf()
-        var i = 0
 
         self.stack.push(fi)
 
-        while toks[i].kind != Kind.End
-            val t = toks[i]
+        loop
+            if !self.active() then lx.skip_group(&self.report)
+
+            val t = lx.next(&self.report)
+
+            if t.kind == Kind.End then break
 
             if t.bol && (t.is_punct("#") || t.is_punct("%:")) then
-                self.emit(run)
-                run = buf()
+                if !run.is_empty() then
+                    self.emit(run)
+                    run = buf()
 
-                var line: Buf[Token] = buf()
-                var j = i + 1
+                val line = lx.line(&self.report)
 
-                while !toks[j].bol
-                    line.push(toks[j])
-                    j += 1
+                if shape == GuardShape.Before then
+                    guard = guard_name(line)
+                    shape = if guard == "" then GuardShape.Broken else GuardShape.Inside
+                elif shape == GuardShape.After || (shape == GuardShape.Inside && self.conds.len() == conds_at + 1 && turns_chain(line)) then
+                    shape = GuardShape.Broken
 
                 self.directive(t, line, fi)
-                i = j
+
+                if shape == GuardShape.Inside && self.conds.len() == conds_at then shape = GuardShape.After
             else
+                if shape != GuardShape.Inside then shape = GuardShape.Broken
+
                 if self.active() then
                     if t.is_ident(va_args) then self.fail(t.span, va_args_misplaced)
                     if t.is_ident(va_opt) then self.fail(t.span, va_opt_misplaced)
 
                     run.push(t)
-
-                i += 1
 
         self.emit(run)
 
@@ -226,8 +273,29 @@ impl Pp
 
             self.fail(c.span, "this conditional has no '#endif' before the end of its file")
 
+        // A file that said something is read again, so that it says it again.
+        if shape == GuardShape.After && self.report.len() == said then self.guards.put(self.sources.name(fi), guard)
+
         self.stack.pop()
     end run_file
+
+    // Whether the file `path` has nothing to say when it is read now: its one conditional, around the
+    // whole of it, is kept only while a macro is not defined, and that macro is.
+    private guarded(self, path: string) -> bool = self.guards.get(path) match
+        Some(name) -> self.macros.has(name) || is_builtin(name)
+        None -> false
+
+    // The text of the file `path`, asked of the reader once in a unit.
+    private read(*self, path: string) -> Option[string]
+        self.texts.get(path) match
+            Some(known) -> return known
+            None -> ()
+
+        val text = self.reader.read(path)
+
+        self.texts.put(path, text)
+        text
+    end read
 
     // `run` expanded and appended to the output, each unterminated quote in it reported.
     emit(*self, run: Buf[Token])
@@ -909,7 +977,7 @@ impl Pp
     // path, its text, and the index of the directory it was found in.
     private search(*self, path: string, quoted: bool, fi: usize, next: bool) -> Option[(string, string, Option[usize])]
         if path.starts_with("/") then
-            return self.reader.read(path) match
+            return self.read(path) match
                 Some(text) -> Some((path, text, None))
                 None -> None
 
@@ -918,7 +986,7 @@ impl Pp
         if quoted && from.is_none() then
             val beside = normalize(path_join(parent(self.sources.name(fi)).unwrap_or(""), path))
 
-            self.reader.read(beside) match
+            self.read(beside) match
                 Some(text) -> return Some((beside, text, None))
                 None -> ()
 
@@ -929,7 +997,7 @@ impl Pp
         for k in first..<self.dirs.len()
             val p = normalize(path_join(self.dirs[k], path))
 
-            self.reader.read(p) match
+            self.read(p) match
                 Some(text) -> return Some((p, text, Some(k)))
                 None -> ()
 
@@ -962,6 +1030,8 @@ impl Pp
             self.report.add(d)
             return
 
+        if self.guarded(path) then return
+
         val fi = self.sources.add(path, text)
 
         dir match
@@ -975,13 +1045,8 @@ impl Pp
 
     // `input` with every macro in it expanded.
     expand(*self, input: Buf[Token]) -> Buf[Token]
-        var stack: Buf[Token] = buf()
+        var stack = Feed(input)
         var out: Buf[Token] = buf()
-        var k = input.len()
-
-        while k > 0
-            k -= 1
-            stack.push(input[k])
 
         loop
             val t = stack.pop() match
@@ -1698,8 +1763,32 @@ private is_feature_macro(name: string) -> bool = name match
 
 private plural(n: usize) -> string = if n == 1 then "" else "s"
 
-// The token `n` from the top of `stack`.
-private top(stack: Buf[Token], n: usize) -> Token = stack[stack.len() - 1 - n]
+// The tokens an expansion still has to read: those macros made, the next on top, and then those of
+// `run` from `at` on. A run is read where it is, so a token no macro touches is never put on a stack.
+struct Feed
+    run: Buf[Token]
+    at: usize = 0
+    made: Buf[Token] = buf()
+
+    len(self) -> usize = self.made.len() + (self.run.len() - self.at)
+
+    is_empty(self) -> bool = self.made.is_empty() && self.at >= self.run.len()
+
+    push(*self, t: Token) = self.made.push(t)
+
+    pop(*self) -> Option[Token]
+        if !self.made.is_empty() then return self.made.pop()
+
+        if self.at >= self.run.len() then return None
+
+        self.at += 1
+        Some(self.run[self.at - 1])
+    end pop
+end Feed
+
+// The token `n` past the next one `stack` has.
+private top(stack: Feed, n: usize) -> Token =
+    if n < stack.made.len() then stack.made[stack.made.len() - 1 - n] else stack.run[stack.at + n - stack.made.len()]
 
 // What a standard pragma becomes for the parser: an identifier no source can spell, this and then its
 // name and switch, `#pragma STDC FENV_ACCESS ON` (D550).
@@ -1732,11 +1821,11 @@ end destringize
 
 // Whether `( "…" )` is on top of `stack`, which makes a `_Pragma` before it the operator (C99
 // §6.10.9), dropped as `#pragma` is unless it is a standard pragma.
-private pragma_operator_follows(stack: Buf[Token]) -> bool =
+private pragma_operator_follows(stack: Feed) -> bool =
     stack.len() >= 3 && top(stack, 0).is_punct("(") && top(stack, 1).kind == Kind.Str && top(stack, 2).is_punct(")")
 
 // `toks` pushed onto `stack` so the first of them is read first.
-private push_all(stack: *Buf[Token], toks: Buf[Token])
+private push_all(stack: *Feed, toks: Buf[Token])
     var k = toks.len()
 
     while k > 0
@@ -1771,7 +1860,18 @@ end same_macro
 
 // -- hide sets ------------------------------------------------------------------------------------
 
-hidden(hide: string, name: string) -> bool = hide.contains(s"|${name}|")
+hidden(hide: string, name: string) -> bool
+    val b = hide.bytes
+    var start = 1
+
+    for i in 1..<b.len
+        if b[i] == u8('|') then
+            if b[start..<i] == name.bytes then return true
+
+            start = i + 1
+
+    false
+end hidden
 
 add_hide(hide: string, name: string) -> string =
     if hidden(hide, name) then hide elif hide == "" then s"|${name}|" else s"${hide}${name}|"
@@ -1785,7 +1885,7 @@ private hide_names(hide: string) -> Buf[string]
 
     while i < b.len
         if b[i] == u8('|') then
-            out.push(from_utf8_lossy(b[start..<i]))
+            out.push(hide[start..<i])
             start = i + 1
 
         i += 1
@@ -1794,6 +1894,8 @@ private hide_names(hide: string) -> Buf[string]
 end hide_names
 
 union_hide(a: string, b: string) -> string
+    if a == "" || a == b then return b
+
     var out = a
     val names = hide_names(b)
 
@@ -1804,6 +1906,8 @@ union_hide(a: string, b: string) -> string
 end union_hide
 
 intersect(a: string, b: string) -> string
+    if a == b then return a
+
     var out = ""
     val names = hide_names(a)
 

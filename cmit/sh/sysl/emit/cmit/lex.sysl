@@ -2,8 +2,8 @@ module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
 import sysl.text.{chars_of, from_utf8_lossy}
-import sh.sysl.parsing.{Report, Scanner, error, full_report, is_digit, is_ident_start, scanner, warning}
-import sh.sysl.parsing.Span
+import sh.sysl.parsing.{ByteSet, Diagnostic, Report, Scanner, Span, byte_set_of, byte_set_where, error, full_report, is_digit,
+    is_ident_cont, is_ident_start, scanner, warning}
 
 // C source text to preprocessing tokens (C99 §6.4).
 //
@@ -45,6 +45,10 @@ enum Kind
     End
 end Kind
 
+// The bytes `#embed` read.
+struct Resource
+    bytes: Buf[u8]
+
 // One preprocessing token.
 struct Token
     kind: Kind
@@ -59,99 +63,411 @@ struct Token
     // The macros that may not expand this token, each name between `|`s: `|f|g|`. Empty for a token
     // read from a file.
     hide: string
-    // The bytes of an `Embed` token.
-    data: Buf[u8] = buf()
+    // The bytes of an `Embed` token, and `None` on every other: a token is made for every word of every
+    // header, and an empty buffer would be an allocation in each.
+    data: Option[&Resource] = None
 
-    is_punct(self, p: string) -> bool = self.kind == Kind.Punct && self.text == p
+    // Both are asked of nearly every token, and nearly always answer no by the length alone.
+    is_punct(self, p: string) -> bool = self.kind == Kind.Punct && self.text.len == p.len && self.text == p
 
-    is_ident(self, name: string) -> bool = self.kind == Kind.Ident && self.text == name
+    is_ident(self, name: string) -> bool = self.kind == Kind.Ident && self.text.len == name.len && self.text == name
+
+    // The bytes an `Embed` token stands for; none for any other.
+    embedded(self) -> Buf[u8] = self.data match
+        Some(r) -> r.bytes
+        None -> buf()
 end Token
-
-// Every punctuator, the longer of two that share a prefix first, so the first match is the longest.
-private val puncts: []string = ["%:%:", "<<=", ">>=", "...", "->", "++", "--", "<<", ">>", "<=", ">=", "==",
-    "!=", "&&", "||", "*=", "/=", "%=", "+=", "-=", "&=", "^=", "|=", "##", "<:", ":>", "<%", "%>", "%:",
-    "[", "]", "{", "}", "(", ")", ".", "&", "*", "+", "-", "~", "!", "/", "%", "<", ">", "^", "|", "?",
-    ":", ";", "=", ",", "#"]
 
 // Every token of file `fi` of `sources`, read as the edition `std`, ending in an `End` token at the end
 // of the file. A block comment that never closes is reported to `report`.
-lex(sources: *Sources, fi: usize, report: *Report, std: CStd = CStd.C17) -> Buf[Token]
-    val f = sources.files[fi]
-    var comments: Buf[Span] = buf()
-    val toks = lex_with(f.spliced.bytes, f, report, &comments, std)
-
-    // Each trigraph `Sources.add` replaced is warned of, as clang does, but one in a comment.
-    var c = 0
-
-    for k in 0..<f.trigraphs.len()
-        val at = f.base + f.trigraphs[k]
-
-        while c < comments.len() && comments[c].end <= at
-            c += 1
-
-        if c < comments.len() && comments[c].start <= at then continue
-
-        val one: [1]u8 = [trigraph_at(f.text.bytes, f.trigraphs[k]).unwrap()]
-
-        report.add(warning(Span(at, at + 3), s"trigraph converted to '${from_utf8_lossy(one[0..<1])}' character"))
-
-    toks
-end lex
+lex(sources: *Sources, fi: usize, report: *Report, std: CStd = CStd.C17) -> Buf[Token] =
+    every_token(lexer(sources.files[fi], std, report.len()), report)
 
 // The tokens of `text`, which is no file: every span is empty and nothing is reported. The
 // preprocessor re-reads the result of `##` with it, and the tests read `clang -E`'s output with it.
 lex_text(text: string, std: CStd = CStd.C17) -> Buf[Token]
-    val f = SourceFile(text, text, 0, buf(), buf(), buf())
     var r = full_report()
-    var comments: Buf[Span] = buf()
 
-    lex_with(text.bytes, f, &r, &comments, std)
+    every_token(lexer(SourceFile(text, text, 0, buf(), buf(), buf(), true), std, 0), &r)
 end lex_text
 
-// The tokens of `bytes`, the text of `f` the lexer reads, as the edition `std`; the span of every
-// comment is added to `comments`, in order.
-private lex_with(bytes: []const u8, f: SourceFile, report: *Report, comments: *Buf[Span], std: CStd) -> Buf[Token]
+private every_token(from: Lexer, report: *Report) -> Buf[Token]
+    var lx = from
     var out: Buf[Token] = buf()
-    var s = scanner(bytes)
-    var bol = true
-    var space = false
 
     loop
-        val m = s.mark()
-        val c = s.peek() match
-            None -> break
-            Some(c) -> c
+        val t = lx.next(report)
 
-        if c == u8('\n') then
-            s.bump()
-            bol = true
-            space = false
-        elif c == u8(' ') || c == u8('\t') || c == u8('\r') || c == 11 || c == 12 then
-            s.bump()
-            space = true
-        elif c == u8('/') && s.peek_at(1) == Some(u8('/')) then
-            s.skip_to_line_end()
-            comments.push(f.span(m, s.offset))
-            space = true
-        elif c == u8('/') && s.peek_at(1) == Some(u8('*')) then
-            s.skip_block_comment("/*".bytes, "*/".bytes, false) match
-                Ok(_) -> ()
-                Err(sp) ->
-                    report.add(error(f.span(sp.start, sp.start + 2), "unterminated comment: this '/*' has no '*/'"))
-                    s.reset(bytes.len)
-            comments.push(f.span(m, s.offset))
-            space = true
+        out.push(t)
+
+        if t.kind == Kind.End then return out
+end every_token
+
+// The white space of a line.
+private val blanks: ByteSet = byte_set_of(" \t\r").with(11).with(12)
+
+// The ASCII characters of a name in every edition.
+private val name_bytes: ByteSet = byte_set_where(is_ident_cont)
+
+// Where the reading of a skipped line stops to look: the line's end, and what may begin a comment or a
+// literal.
+private val skip_stops: ByteSet = byte_set_of("\n/\"'")
+
+private val star: ByteSet = byte_set_of("*")
+
+// One file being read, a token at a time.
+//
+// **The preprocessor asks for each token as it comes to it**, so a group no condition keeps is passed
+// over by `skip_group` as lines and never made into tokens. A token's text is a view of the file's, and
+// a token of a file with no universal character name allocates nothing.
+//
+// **What is wrong with the text is reported where reading the whole file first would have reported it**:
+// before every diagnostic of the file's directives and macros, and of the files it includes. `at` is
+// that place in the report.
+struct Lexer
+    f: SourceFile
+    s: Scanner
+    std: CStd
+    // Where in the report the next diagnostic of the text goes.
+    at: usize
+    // Whether no token has been read of the current line, and whether white space came before the next.
+    bol: bool = true
+    space: bool = false
+    // How many of the file's splices and trigraphs the cursor has passed, and the bytes they removed.
+    splice: usize = 0
+    removed: usize = 0
+    // The span of each comment, kept only in a file that has trigraphs.
+    comments: Buf[Span] = buf()
+    // Whether the `End` token has been read.
+    ended: bool = false
+
+    // The next token; at the end of the file an `End` token, there and after.
+    next(*self, report: *Report) -> Token
+        loop
+            self.blank(report)
+
+            val c = self.s.peek() match
+                None -> return self.end_token(report)
+                Some(c) -> c
+
+            if c != u8('\n') then return self.token(c, report)
+
+            self.s.bump()
+            self.bol = true
+            self.space = false
+    end next
+
+    // The tokens left on the line, whose end the cursor is then on.
+    line(*self, report: *Report) -> Buf[Token]
+        var out: Buf[Token] = buf()
+
+        loop
+            self.blank(report)
+
+            val c = self.s.peek() match
+                None -> return out
+                Some(c) -> c
+
+            if c == u8('\n') then return out
+
+            out.push(self.token(c, report))
+    end line
+
+    // Passes over the lines of a group no condition keeps, up to the next line that begins with a
+    // directive of a conditional, or the end of the file. Only comments, literals and the `#` that
+    // begins a line are looked for in it. A file with a trigraph or a universal character name to
+    // report is left to be read as tokens, which is where they are reported.
+    skip_group(*self, report: *Report)
+        if self.f.ucns || !self.f.trigraphs.is_empty() then return
+
+        loop
+            self.blank(report)
+
+            val m = self.s.mark()
+            val c = self.s.peek() match
+                None -> return
+                Some(c) -> c
+
+            if c == u8('\n') then
+                self.s.bump()
+                self.bol = true
+                self.space = false
+                continue
+
+            if self.bol && (self.s.accept(u8('#')) || self.s.accept_seq("%:".bytes)) then
+                val before = self.space
+
+                self.blank(report)
+
+                val word = self.s.mark()
+
+                if self.conditional_word() then
+                    self.s.reset(m)
+                    self.space = before
+                    return
+
+                self.s.reset(word)
+
+            self.bol = false
+            self.skip_rest(report)
+    end skip_group
+
+    // Whether the name at the cursor is that of a directive that opens, turns or closes a conditional.
+    private conditional_word(*self) -> bool
+        val m = self.s.mark()
+
+        self.s.accept_while_set(name_bytes)
+
+        self.f.spliced[m..<self.s.offset] match
+            "if" | "ifdef" | "ifndef" | "elif" | "elifdef" | "elifndef" | "else" | "endif" -> true
+            _ -> false
+    end conditional_word
+
+    // Passes over what is left of a line, up to its end.
+    private skip_rest(*self, report: *Report)
+        val from = self.s.mark()
+
+        loop
+            self.s.skip_until_set(skip_stops)
+
+            val c = self.s.peek() match
+                None -> return
+                Some(c) -> c
+
+            if c == u8('\n') then return
+
+            if c == u8('/') then
+                val m = self.s.mark()
+
+                self.blank(report)
+
+                if self.s.offset == m then self.s.bump()
+            elif c == u8('\'') && self.std.at_least(CStd.C23) && self.s.offset > from && !blanks.has(self.s.src[self.s.offset - 1]) then
+                // It may be the digit separator of a number, which only reading the number tells: one
+                // may follow a digit, a letter, a `.` or an exponent's sign.
+                self.s.reset(from)
+                self.skip_tokens(report)
+                return
+            else
+                quoted(&self.s, c)
+    end skip_rest
+
+    // Passes over what is left of a line, a token at a time.
+    private skip_tokens(*self, report: *Report)
+        loop
+            self.blank(report)
+
+            val c = self.s.peek() match
+                None -> return
+                Some(c) -> c
+
+            if c == u8('\n') then return
+
+            token_at(&self.s, c, self.s.src, self.std)
+    end skip_tokens
+
+    // Passes over white space and comments, up to a token or the end of the line or the file.
+    private blank(*self, report: *Report)
+        loop
+            val c = self.s.peek() match
+                None -> return
+                Some(c) -> c
+            val m = self.s.mark()
+
+            if blanks.has(c) then
+                self.s.accept_while_set(blanks)
+                self.space = true
+                continue
+
+            if c != u8('/') then return
+
+            if self.s.peek_at(1) == Some(u8('/')) then
+                self.s.skip_to_line_end()
+            elif self.s.peek_at(1) == Some(u8('*')) then
+                if !self.closes_comment() then
+                    self.say(report, error(self.f.span(m, m + 2), "unterminated comment: this '/*' has no '*/'"))
+            else
+                return
+
+            self.space = true
+
+            if !self.f.trigraphs.is_empty() then self.comments.push(self.f.span(m, self.s.offset))
+    end blank
+
+    // Passes over the block comment at the cursor, or to the end of the file where it does not close.
+    private closes_comment(*self) -> bool
+        self.s.skip(2)
+
+        loop
+            self.s.skip_until_set(star)
+
+            if self.s.at_end() then return false
+
+            self.s.bump()
+
+            if self.s.accept(u8('/')) then return true
+    end closes_comment
+
+    // The token at the cursor, whose first byte is `c`.
+    private token(*self, c: u8, report: *Report) -> Token
+        val m = self.s.mark()
+        val punct = punct_at(self.s.src, m)
+        var kind = Kind.Punct
+        var text = punct
+
+        if punct != "" && !(c == u8('.') && self.s.peek_at(1).map((d) -> is_digit(d)).unwrap_or(false)) then
+            self.s.skip(punct.len)
         else
-            val kind = token_at(&s, c, bytes, std)
-            val text = if kind == Kind.Ident then ident_name(bytes[m..<s.offset], f, m, report, std) else from_utf8_lossy(s.text_from(m))
+            kind = token_at(&self.s, c, self.s.src, self.std)
+            text = if kind == Kind.Ident && self.f.ucns then self.ident_name(self.s.text_from(m), m, report) else self.f.spliced[m..<self.s.offset]
 
-            out.push(Token(kind, text, f.span(m, s.offset), bol, space, ""))
-            bol = false
-            space = false
+        val start = self.place(m)
+        val t = Token(kind, text, Span(start, self.place(self.s.offset)), self.bol, self.space, "")
 
-    out.push(Token(Kind.End, "", f.span(bytes.len, bytes.len), true, space, ""))
-    out
-end lex_with
+        self.bol = false
+        self.space = false
+        t
+    end token
+
+    // Where offset `o` of the text read is in the shared space. The places asked for only go up, so the
+    // splices are walked once in a file.
+    private place(*self, o: usize) -> usize
+        while self.splice < self.f.splice_at.len() && self.f.splice_at[self.splice] <= o
+            self.removed = self.f.splice_removed[self.splice]
+            self.splice += 1
+
+        self.f.base + o + self.removed
+    end place
+
+    private end_token(*self, report: *Report) -> Token
+        val n = self.s.src.len
+
+        if !self.ended then
+            self.ended = true
+            self.warn_of_trigraphs(report)
+
+        Token(Kind.End, "", self.f.span(n, n), true, self.space, "")
+    end end_token
+
+    // Each trigraph `Sources.add` replaced is warned of, as clang does, but one in a comment.
+    private warn_of_trigraphs(*self, report: *Report)
+        var c = 0
+
+        for k in 0..<self.f.trigraphs.len()
+            val at = self.f.base + self.f.trigraphs[k]
+
+            while c < self.comments.len() && self.comments[c].end <= at
+                c += 1
+
+            if c < self.comments.len() && self.comments[c].start <= at then continue
+
+            val one: [1]u8 = [trigraph_at(self.f.text.bytes, self.f.trigraphs[k]).unwrap()]
+
+            self.say(report, warning(Span(at, at + 3), s"trigraph converted to '${from_utf8_lossy(one[0..<1])}' character"))
+    end warn_of_trigraphs
+
+    // One diagnostic of the text, put in the report after the text's earlier ones.
+    private say(*self, report: *Report, d: Diagnostic)
+        report.items.insert(self.at, d)
+        self.at += 1
+    end say
+
+    // The name of the identifier spelled `b`, which starts at offset `m` of the text: each universal
+    // character name in it replaced by its character in UTF-8, so `caf\u00e9` and `café` are one name
+    // (C99 §6.4.2.1p3, §6.4.3), as clang's `-E` writes them. A universal character name that is not a
+    // character, or names one the edition's Annex D does not list for an identifier, or one that may
+    // not begin an identifier at the start, is reported to `report`.
+    private ident_name(*self, b: []const u8, m: usize, report: *Report) -> string
+        var out: Buf[u8] = buf()
+        var i = 0
+
+        while i < b.len
+            if !is_ucn_start(b, i) then
+                out.push(b[i])
+                i += 1
+                continue
+
+            val n = ucn_spelling(b, i).bytes.len
+            val at = self.f.span(m + i, m + i + n)
+
+            read_ucn(b, i, b.len) match
+                Err(why) -> self.say(report, error(at, why))
+                Ok((cp, _)) ->
+                    if self.std.at_least(CStd.C23) then
+                        c23_ucn_problem(cp, i == 0) match
+                            Some(why) -> self.say(report, error(at, why))
+                            None -> ()
+                    elif !annex_d_letter(cp, self.std) then
+                        val edition = if self.std.at_least(CStd.C11) then "C11" else "C99"
+
+                        self.say(report, error(at, s"'${ucn_spelling(b, i)}' names a character ${edition} does not allow in an identifier (Annex D)"))
+                    elif i == 0 && !annex_d_initial(cp, self.std) then
+                        self.say(report, error(at, s"an identifier cannot begin with '${ucn_spelling(b, i)}', ${annex_d_initial_name(self.std)}"))
+
+                    var enc: [4]u8
+
+                    out.extend(enc[0..<encode_utf8(char(cp), enc[0..<4])])
+
+            i += n
+
+        from_utf8_lossy(out.view())
+    end ident_name
+end Lexer
+
+// File `f`, to be read as the edition `std` from its beginning, what is wrong with its text reported
+// from place `at` of the report on.
+lexer(f: SourceFile, std: CStd, at: usize) -> Lexer = Lexer(f, scanner(f.spliced.bytes), std, at)
+
+// The punctuator at `b[i]` (C99 §6.4.6), the longest there is, digraphs included, or "" where none
+// begins. The answer is a literal, which is what lets a token hold it at no cost.
+punct_at(b: []const u8, i: usize) -> string
+    val d = if i + 1 < b.len then b[i + 1] else 0
+    val e = if i + 2 < b.len then b[i + 2] else 0
+    val eq = d == u8('=')
+
+    b[i] match
+        u8('(') -> "("
+        u8(')') -> ")"
+        u8(',') -> ","
+        u8(';') -> ";"
+        u8('{') -> "{"
+        u8('}') -> "}"
+        u8('[') -> "["
+        u8(']') -> "]"
+        u8('~') -> "~"
+        u8('?') -> "?"
+        u8('*') -> if eq then "*=" else "*"
+        u8('/') -> if eq then "/=" else "/"
+        u8('^') -> if eq then "^=" else "^"
+        u8('!') -> if eq then "!=" else "!"
+        u8('=') -> if eq then "==" else "="
+        u8('#') -> if d == u8('#') then "##" else "#"
+        u8(':') -> if d == u8('>') then ":>" else ":"
+        u8('+') -> if d == u8('+') then "++" elif eq then "+=" else "+"
+        u8('&') -> if d == u8('&') then "&&" elif eq then "&=" else "&"
+        u8('|') -> if d == u8('|') then "||" elif eq then "|=" else "|"
+        u8('-') -> if d == u8('>') then "->" elif d == u8('-') then "--" elif eq then "-=" else "-"
+        u8('.') -> if d == u8('.') && e == u8('.') then "..." else "."
+        u8('>') ->
+            if d == u8('>') then
+                if e == u8('=') then ">>=" else ">>"
+            elif eq then ">="
+            else ">"
+        u8('<') ->
+            if d == u8('<') then
+                if e == u8('=') then "<<=" else "<<"
+            elif eq then "<="
+            elif d == u8(':') then "<:"
+            elif d == u8('%') then "<%"
+            else "<"
+        u8('%') ->
+            if d == u8(':') then
+                if e == u8('%') && i + 3 < b.len && b[i + 3] == u8(':') then "%:%:" else "%:"
+            elif eq then "%="
+            elif d == u8('>') then "%>"
+            else "%"
+        _ -> ""
+end punct_at
 
 // Reads the token starting with byte `c` at the cursor, in `bytes`, as the edition `std`, and answers
 // its kind. A string or character constant may be prefixed `L`; from C11 on also `u` and `U`, and a
@@ -175,6 +491,9 @@ private token_at(s: *Scanner, c: u8, bytes: []const u8, std: CStd) -> Kind
 
     if ident_char(bytes, s.offset, true, std) > 0 then
         loop
+            // The ASCII letters and digits in a run; what is past them, a character at a time.
+            s.accept_while_set(name_bytes)
+
             val n = ident_char(bytes, s.offset, false, std)
 
             if n == 0 then break
@@ -189,8 +508,11 @@ private token_at(s: *Scanner, c: u8, bytes: []const u8, std: CStd) -> Kind
 
     if c == u8('\'') || c == u8('"') then return quoted(s, c)
 
-    for i in 0..<puncts.len
-        if s.accept_seq(puncts[i].bytes) then return Kind.Punct
+    val punct = punct_at(bytes, s.offset)
+
+    if punct != "" then
+        s.skip(punct.len)
+        return Kind.Punct
 
     s.next_char()
     Kind.Other
@@ -254,47 +576,6 @@ private ident_char(b: []const u8, i: usize, first: bool, std: CStd) -> usize
 
     if ok then cs.offset else 0
 end ident_char
-
-// The name of the identifier spelled `b`, which starts at offset `m` of `f`: each universal character
-// name in it replaced by its character in UTF-8, so `café` and `café` are one name (C99
-// §6.4.2.1p3, §6.4.3), as clang's `-E` writes them. A universal character name that is not a
-// character, or names one the edition `std`'s Annex D does not list for an identifier, or one that may
-// not begin an identifier at the start, is reported to `report`.
-private ident_name(b: []const u8, f: SourceFile, m: usize, report: *Report, std: CStd) -> string
-    var out: Buf[u8] = buf()
-    var i = 0
-
-    while i < b.len
-        if !is_ucn_start(b, i) then
-            out.push(b[i])
-            i += 1
-            continue
-
-        val n = ucn_spelling(b, i).bytes.len
-        val at = f.span(m + i, m + i + n)
-
-        read_ucn(b, i, b.len) match
-            Err(why) -> report.add(error(at, why))
-            Ok((cp, _)) ->
-                if std.at_least(CStd.C23) then
-                    c23_ucn_problem(cp, i == 0) match
-                        Some(why) -> report.add(error(at, why))
-                        None -> ()
-                elif !annex_d_letter(cp, std) then
-                    val edition = if std.at_least(CStd.C11) then "C11" else "C99"
-
-                    report.add(error(at, s"'${ucn_spelling(b, i)}' names a character ${edition} does not allow in an identifier (Annex D)"))
-                elif i == 0 && !annex_d_initial(cp, std) then
-                    report.add(error(at, s"an identifier cannot begin with '${ucn_spelling(b, i)}', ${annex_d_initial_name(std)}"))
-
-                var enc: [4]u8
-
-                out.extend(enc[0..<encode_utf8(char(cp), enc[0..<4])])
-
-        i += n
-
-    from_utf8_lossy(out.view())
-end ident_name
 
 // A character constant (`quote` is `'`) or a string literal (`"`) at the cursor, which is on the
 // opening quote. It ends at the closing quote, or is `Unterminated` at the end of the line.
