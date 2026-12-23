@@ -16590,8 +16590,9 @@ the limb is wider than the fraction by more than three bits.
 **Alternatives:** *Convert the halves and add* — it rounds twice, unless the low half is made sticky, and the high
 half's 64 bits do not fit the significand, so it takes three parts. *A routine in `builtins`* — it holds C for
 targets that link EMIT's own library, and a macOS program links none; the routine would also be compiled by cmit
-from C that needs the conversion's own environment. *Trust the platform's `__floattidf`* — no document promises
-its rounding or its flags. *Scale by adding to the exponent field* — it saves the `fmul` and loses the overflow.
+from C that needs the conversion's own environment. *Trust the platform's `__floattidf`* — measured
+with the corpus program `fenv_int128` built by Apple clang 21, libSystem's rounds to nearest in every mode and
+raises nothing, so clang's own answer under `FENV_ACCESS` is wrong wherever the integer is inexact. *Scale by adding to the exponent field* — it saves the `fmul` and loses the overflow.
 **Why:** any target with a 64-bit limb gets it from the operations it has, with nothing to link.
 
 ## D2426. `ftoi` to two limbs lets one conversion raise every flag
