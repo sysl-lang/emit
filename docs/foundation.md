@@ -308,7 +308,13 @@ strengthens the foundation, not by run-time speed.
     states a range, both read from the description; machine nodes are priced in cost and size
     (`Price`), every way a rule binds is offered, and the back session's cover counts a shared value once
     and decides which addresses are folded. Two things stay hand-stated: the call figures, which are the
-    convention's, and AArch64's offset reach, whose immediate names a predicate.
+    convention's, and AArch64's offset reach, whose immediate names a predicate. **Measured at `-O1`:**
+    no program of the bench, `cmit/tests/c` or the corpus selects more instructions or takes more code.
+    The bench goes from 1,882 selected instructions to 1,801 and from 8,684 bytes to 8,504, and retires
+    4.9 % fewer instructions (`interp` 18 %, `sort` 9 %, `vec3` 4 %); the corpus goes from 83,028 bytes
+    to 82,448. Compiling retires 1.1 % more. Run time against `clang -O2` is 1.75 from 1.78, `interp`
+    2.1 to 1.6. `queens`, `vec3` and `swap` stay about 3: what is left there is the shape of calls and
+    structs copied through memory, not the choice of instructions.
 13. **Design `noalias` (O2), then build it with its interpreter check.** Decide the model, then add
     the attribute, the UB item, the interpreter tags and alias rule 5.
 14. **Done (Claude, 2026-12-17, D1380–D1387).** **Validate the destructive passes.** In test builds, run each function before and after
