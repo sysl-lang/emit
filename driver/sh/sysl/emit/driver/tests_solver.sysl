@@ -6,7 +6,7 @@ import sysl.fs.{temp_dir, remove_dir_all, write_text}
 import sysl.text.{str_builder, split}
 import sysl.process.{capture}
 import sh.sysl.emit.ir.*
-import sh.sysl.emit.opt.{Rule, Term, XVar, XConst, XLit, XOp, CZero, CSame, rule, rule_if, rule_table, rule_queries, prove, SOLVER_HEADER, SOLVER_WIDTHS}
+import sh.sysl.emit.opt.{Rule, Term, XVar, XConst, XLit, XOp, CZero, CSame, rule, rule_if, rule_table, rule_queries, prove, prove_generic, SOLVER_HEADER, SOLVER_WIDTHS}
 
 // The solver tier of the optimiser's rule proofs (`docs/optimizer.md § What is proved`, D347): every
 // rule the table records as solver-proved is proved here by z3, at every assignment of the solver's
@@ -116,16 +116,28 @@ private three(op: Op, a: Term, b: Term, c: Term) -> Term
     ts.push(c)
     XOp(op, ts)
 
+// Whether `r` is a product by a constant power of two, which the solver settles within its time limit
+// to 32 bits, and past them only at each power (`solver_a_product_by_a_power_of_two_holds_at_each_power`).
+private by_power(r: Rule) -> bool = r.generic && r.name.ends_with(" if pow2 C")
+
 // Every rule is proved by the solver at every width it records, in one run of the solver.
 @test
 solver_every_recorded_proof_is_proved()
     val t = rule_table()
     var wide: Buf[Rule] = buf()
     var narrow: Buf[Rule] = buf()
+    var products: Buf[Rule] = buf()
     var out = ""
 
     for r in t
-        if r.solver == 64 then wide.push(r) else narrow.push(r)
+        if by_power(r) then products.push(r)
+        else if r.solver == 64 then wide.push(r)
+        else narrow.push(r)
+
+    for r in products
+        assert_eq(r.solver, 64)
+
+    assert_eq(verdicts(products, upto(32).view()).join(","), "proved,proved,proved,proved")
 
     val v = verdicts(wide, SOLVER_WIDTHS)
 
@@ -133,13 +145,98 @@ solver_every_recorded_proof_is_proved()
         if v[k] != "proved" then out = out + s"${if k < wide.len() then wide[k].name else ""}: ${v[k]}\n"
 
     assert_eq(out, "")
-    assert_eq(v.len(), 132)
+    assert_eq(v.len(), 128)
     assert_eq(narrow.len(), 8)
 
     for r in narrow
         assert_eq(r.solver, 32)
 
     assert_eq(verdicts(narrow, upto(32).view()).join(","), "proved,proved,proved,proved,proved,proved,proved,proved")
+
+// The generic tier's proofs name no width (D2270), and the solver, which knows nothing of them, finds
+// each rule so proved to hold at widths no other tier has. At 100 and 128 bits it gives up on a product
+// by an unknown power of two, so those four rules are asked of each power there.
+@test
+solver_a_rule_proved_at_every_width_holds_at_widths_no_tier_lists()
+    var generic: Buf[Rule] = buf()
+    var others: Buf[Rule] = buf()
+    var products = ""
+
+    for r in rule_table()
+        if r.generic
+            generic.push(r)
+
+            if by_power(r) then products = products + r.name + "\n" else others.push(r)
+
+    assert_eq(generic.len(), 74)
+    assert_eq(unproved(generic, [1, 13]), "")
+    assert_eq(others.len(), 70)
+    assert_eq(unproved(others, [1, 100, 128]), "")
+    assert_eq(products, "mul.wrap x, C => shl.mod x, ctz C if pow2 C\nmul.poison.s x, C => shl.mod x, ctz C if pow2 C\nmul.poison.u x, C => shl.mod x, ctz C if pow2 C\nmul.poison.su x, C => shl.mod x, ctz C if pow2 C\n")
+
+private val PAST_32: [3]u32 = [64, 100, 128]
+
+// A constant of `w` bits with one bit set is `1 << k` for one `k` below `w`, so a rule under that
+// condition is its instances at those: 64 of them at 64 bits, and 128 at 128.
+@test
+solver_a_product_by_a_power_of_two_holds_at_each_power()
+    for w in PAST_32
+        var each: Buf[Rule] = buf()
+
+        for r in rule_table()
+            if by_power(r)
+                for k in 0..<w
+                    each.push(Rule(s"${r.name}, C = 1 << ${k}", at_power(r.lhs, k), at_power(r.rhs, k), buf(), 1, 0, 0))
+
+        assert_eq(each.len(), 4 * usize(w))
+        assert_eq(unproved(each, [w]), "")
+
+    // The instance is of the power named: `x * 2^70` is no shift by 71.
+    var wrong: Buf[Rule] = buf()
+
+    wrong.push(rule("r", two(OpArith(ArMul, OvWrap), XVar(0), at_power(XConst(1), 70)), two(OpShift(ShShl, AmMod), XVar(0), XLit(71)), 1))
+    assert_eq(unproved(wrong, [100]), "r: sat\n")
+
+// `t` with constant variable 1 as `1 << k`.
+private at_power(t: Term, k: u32) -> Term = t match
+    XConst(1) -> two(OpShift(ShShl, AmMod), XLit(1), XLit(i64(k)))
+    XOp(op, ts) ->
+        var out: Buf[Term] = buf()
+
+        for x in ts
+            out.push(at_power(x, k))
+
+        XOp(op, out)
+    _ -> t
+
+// The rules of `rules` that the solver does not prove at some assignment of the widths `among`, a line
+// a rule with its answer.
+private unproved(rules: Buf[Rule], among: []const u32) -> string
+    val v = verdicts(rules, among)
+    var out = ""
+
+    for k in 0..<v.len()
+        if v[k] != "proved" then out = out + s"${if k < rules.len() then rules[k].name else ""}: ${v[k]}\n"
+
+    out
+
+// Rules every listed width accepts and another does not, which the generic tier must refuse: the
+// solver proves them at 8 to 64 bits and refutes them at 100, or at `i1`.
+@test
+solver_a_rule_true_at_the_listed_widths_alone_is_refused_by_the_generic_tier()
+    val add = OpArith(ArAdd, OvWrap)
+    val mul = OpArith(ArMul, OvWrap)
+    val wide = rule("x * 2^32 * 2^32 => 0", two(mul, two(mul, XVar(0), XLit(1 << 32)), XLit(1 << 32)), XLit(0), 1)
+    val one_bit = rule("x + x => shl.mod x, 1", two(add, XVar(0), XVar(0)), two(OpShift(ShShl, AmMod), XVar(0), XLit(1)), 1)
+    var both: Buf[Rule] = buf()
+
+    both.push(wide)
+    both.push(one_bit)
+    assert_eq(verdicts(both, [8, 16, 32, 64]).join(","), "proved,proved")
+    assert_eq(verdicts(both, [100]).join(","), "sat,proved")
+    assert_eq(verdicts(both, [1]).join(","), "proved,sat")
+    assert_eq(prove_generic(wide), "rule 'x * 2^32 * 2^32 => 0' is not proved at every width: the two sides have different normal forms")
+    assert_eq(prove_generic(one_bit), "rule 'x + x => shl.mod x, 1' is not proved at every width: the amount of `shl.mod` is not 0, nor `ctz` of a power of two under `shl`")
 
 // The solver refuses what the exhaustive tier refuses.
 @test
