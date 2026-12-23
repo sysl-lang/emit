@@ -1,5 +1,6 @@
 module sh.sysl.emit.opt
 
+import sysl.buf.Buf
 import sh.sysl.emit.ir.*
 
 // The canonical order of a commutative operation's operands (`docs/optimizer.md § The nodes`, D346,
@@ -9,38 +10,105 @@ import sh.sysl.emit.ir.*
 // so ordering two values is three comparisons and nothing recurses:
 //
 // - **class**: a constant ranks after every other value, so it goes second, where a target's
-//   immediate forms want it;
+//   immediate forms want it; and a constant that holds its bits ranks after one that is an address,
+//   which no immediate form takes (D1614);
 // - **height**: the longest path down to a leaf or a constant, so the shallower operand goes first;
 // - **ord**: a leaf's own value number in the function, which is where the program defines it; a
-//   constant's contents; a node's fingerprint, mixed from its operation, its type and its operands'
-//   ranks in their canonical order.
+//   constant's fingerprint, mixed from its contents; a node's, mixed from its operation, its type and
+//   its operands' ords in their canonical order.
 //
 // A union ranks as the value it refines, since it is the value recorded for that value's key — unless
 // what refines it is a constant, which extraction writes in its place, so it ranks as that constant
-// and still goes second. Two
-// values of one rank stand for one term (or collide in 64 bits), so either order writes the same
-// thing; only then are they ordered by graph value, which keeps one key for both orders.
+// and still goes second. A load moved out of its loop ranks as the leaf it was (D1612). Two values of
+// one rank stand for one term (or collide in 64 bits), so either order writes the same thing; only
+// then are they ordered by graph value, which keeps one key for both orders.
+//
+// The fingerprints decide what EMIT writes, so they are EMIT's own (D1613): the standard library's
+// `Hash` promises distinct values for distinct keys and may change which in any release.
 
 struct Rank derives Eq
-    // 1 for a constant, 0 for anything else.
+    // 0 for a value, 1 for a constant address, 2 for any other constant.
     cls: u8
     height: u32
     ord: u64
 
-// A fold step of a fingerprint: FNV's prime over the mixed word, as `derives Hash` folds fields.
-private mix(h: u64, x: u64) -> u64 = h *% 0x100000001b3 ^ hash_u64(x)
-
 private val SEED: u64 = 0xcbf29ce484222325
+
+// Fingerprint `h` with `x` mixed in; the order things are mixed in matters.
+mix(h: u64, x: u64) -> u64
+    val t = (h ^ x) *% 0x9e3779b97f4a7c15
+
+    t ^ t >> 32
+
+// `h` with each byte of `text` mixed in, and then its length.
+private mix_text(h: u64, text: string) -> u64
+    var out = h
+
+    for b in text.bytes
+        out = mix(out, u64(b))
+
+    mix(out, u64(text.len))
+
+private mix_words(h: u64, words: Buf[u64]) -> u64
+    var out = h
+
+    for w in words
+        out = mix(out, w)
+
+    out
+
+// `h` with everything `x` holds mixed in: an enum's variant by its name, so that a variant added or
+// moved changes no other's fingerprint, then its fields; a struct's fields; a number or an id as it is.
+fingerprint[T](h: u64, x: T) -> u64
+    var out = h
+
+    if const T::Kind == Kind.SimpleEnum
+        for const c in T::Variants
+            if x is c then out = mix_text(out, c.name)
+    elif const T::Kind == Kind.DataEnum
+        for const c in T::Variants
+            if x is c
+                out = mix_text(out, c.name)
+
+                val p = x.(c)
+
+                for const f in c::Fields
+                    out = fingerprint(out, p.(f))
+    elif const T::Kind == Kind.Struct
+        for const f in T::Fields
+            out = fingerprint(out, x.(f))
+    elif const T::Kind == Kind.Bool
+        out = mix(out, if x then 1 else 0)
+    else
+        out = mix(out, u64(x))
+
+    out
+end fingerprint
+
+// The rank of constant `c`.
+private rank_const(m: &Module, c: Const) -> Rank
+    val h = fingerprint(SEED, m.type_at(const_type(c)))
+
+    c match
+        CInt(_, words) -> Rank(2, 0, mix_words(mix_text(h, "int"), words))
+        CFloat(_, words) -> Rank(2, 0, mix_words(mix_text(h, "float"), words))
+        CNull(_) -> Rank(2, 0, mix_text(h, "null"))
+        CPoison(_) -> Rank(2, 0, mix_text(h, "poison"))
+        CAddr(_, sym, offset) -> Rank(1, 0, mix(fingerprint(h, sym), u64(offset)))
+
+// The rank of what value number `v` of the function names: a leaf, or a load moved out of its loop, whose
+// operation and address do not say which memory it reads (D1612).
+rank_leaf(v: u32) -> Rank = Rank(0, 0, u64(v))
 
 // The rank of `v`, just pushed onto `s`: its operands are already ranked.
 rank_new(s: *Session, v: GVal) -> Rank
-    if v.kind == K_CONST then return Rank(1, 0, s.m.const_at(ConstId(v.a)).hash())
+    if v.kind == K_CONST then return rank_const(s.m, s.m.const_at(ConstId(v.a)))
 
-    if v.kind == K_LEAF then return Rank(0, 0, u64(v.a))
+    if v.kind == K_LEAF then return rank_leaf(v.a)
 
-    if v.kind == K_UNION then return if s.rank[usize(v.b)].cls == 1 then s.rank[usize(v.b)] else s.rank[usize(v.a)]
+    if v.kind == K_UNION then return if s.rank[usize(v.b)].cls != 0 then s.rank[usize(v.b)] else s.rank[usize(v.a)]
 
-    var h = mix(mix(SEED, v.op.hash()), s.m.type_at(v.ty).hash())
+    var h = fingerprint(fingerprint(SEED, v.op), s.m.type_at(v.ty))
     var height = 0u32
 
     for k in 0..<v.n
@@ -55,7 +123,7 @@ rank_new(s: *Session, v: GVal) -> Rank
 
 // The rank of a leaf the session makes for itself in place of `like`: a recurrence's value in its loop,
 // which stands for the loop's own parameter `like` (D1610). It is a leaf, so it ranks with leaves, and
-// its ord is mixed from `like`'s rank, so it is never `like`'s nor a value number.
+// its ord is mixed from `like`'s ord, so it is never `like`'s nor a value number.
 rank_from(s: *Session, like: u32) -> Rank = Rank(0, 0, mix(SEED, s.rank[usize(like)].ord))
 
 // Whether a commutative operation over `x` of rank `p` and `y` of rank `q` writes `y` first (D1610).

@@ -15127,10 +15127,10 @@ landed (D1250), A64 output at `-O1`/`-O2` changed by swaps of commutative operan
 which session made a node first: the code depended on the graph's history, not on the program. What
 order is a function of the program alone?
 **Decision:** each graph value gets a **rank** when it is pushed, from its operands' ranks: a class
-(1 for a constant, 0 otherwise), a height (0 for a leaf or a constant, one more than the highest
-operand for a node), and an ord — a leaf's `ValueId`, a constant's contents hashed, a node's 64-bit
-fingerprint mixed (with `hash_u64` and FNV's prime, the fold `derives Hash` uses) from its operation,
-its type's contents and its operands' ords in key order. The operands' classes and heights are not
+(constants after every other value, D1614), a height (0 for a leaf or a constant, one more than the
+highest operand for a node), and an ord — a leaf's `ValueId`, a constant's 64-bit fingerprint mixed
+from its contents, a node's mixed (D1613) from its operation, its type's contents and its operands'
+ords in key order. The operands' classes and heights are not
 mixed in: they follow from the terms the ords stand for. A union ranks as the value it refines, or as
 the constant that refines it; a recurrence's leaf (`recur.sysl`) ranks by a mix of the loop
 parameter's ord. `canon_swaps` compares class, then height, then ord, and only where all three tie —
@@ -15173,3 +15173,36 @@ fall back to the graph value number. What does a moved load rank by?
 *Leave the tie* — D1610's claim that one rank is one term would be false.
 **Why:** the program defines the load's result, so its number is the program's; and a load has one
 rank whether or not it moves, so moving one does not swap the operands of what reads it.
+
+## D1613. The fingerprints that order operands are EMIT's own fold, not the library's `Hash`
+*2026-12-22 · `optimizer.md` § The nodes · `opt/…/canon.sysl` (`mix`, `fingerprint`)*
+
+**Question:** D1610's ords were first mixed with the standard library's `hash_u64` and the derived
+`Hash` of an operation, a type and a constant. sysl 0.22 changed both, and the same terms came out in
+another order: what EMIT wrote depended on the sysl release that built it. `Hash` allows that, since
+it promises distinct values for distinct keys and says nothing about which. What is a fingerprint
+made from?
+**Decision:** a generic fold of EMIT's own, `fingerprint`, which walks a value by compile-time
+reflection: an enum's variant by its name and then its fields, a struct's fields, a number or an id
+as it is. `mix` is a xor, a multiply by the golden ratio's 64 bits and a fold of the high half down. A
+test holds three results to exact numbers worked out apart from the code.
+**Alternatives:** *Keep `Hash`* — reproducible only within one sysl release. *A variant's position*,
+as `derives Hash` mixes — an operation added in the middle of `Op` would reorder operands everywhere.
+*The operation's printed word* (`op_word`) — it leaves out the mode, so `add.wrap` and `add.poison.s`
+of the same operands would tie. *A hand-written match over `Op`* — an operation's new field would be
+left out silently; reflection cannot miss one.
+**Why:** a compiler's output is a function of its input and its own source. The library's `Hash` stays
+where its values are not seen: the hash tables' keys.
+
+## D1614. Of two constants the address goes first
+*2026-12-22 · `optimizer.md` § The nodes · `opt/…/canon.sysl` (`rank_const`)*
+
+**Question:** a commutative operation over two constants usually folds; one over an address (`cmp.ne
+@g, ptr null` for a weak `@g`) does not, and ordering constants by contents alone wrote `null` first,
+where the target's compare with an immediate cannot take it. Which constant goes second?
+**Decision:** the class has three values: 0 for a value, 1 for a constant address, 2 for a constant
+that holds its bits (an integer, a float, `null`, poison). Within a class the fingerprint decides.
+**Alternatives:** *One class of constants* — an extra instruction for `null` whenever the
+fingerprints fall that way.
+**Why:** constants go second for the sake of immediate forms (D346); no immediate form takes an
+address, so the same reason puts the address first.

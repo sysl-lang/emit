@@ -119,18 +119,28 @@ in one **canonical order**, which is a function of the terms they stand for and 
 session made them. Each graph value gets a rank when it is made, from its operands' ranks, so the
 order costs three comparisons and nothing recurses:
 
-1. a constant goes second (D346), where a target's immediate forms want it;
+1. a constant goes second (D346), where a target's immediate forms want it, and of two constants the
+   one that is an address goes first, since no immediate form takes it (**D1614**);
 2. otherwise the shallower operand goes first: a leaf or a constant has height 0, a node one more
    than its highest operand;
 3. otherwise by an ord: a leaf's value number in the function (where the program defines it), a
    constant's contents, a node's 64-bit fingerprint mixed from its operation, its type's contents and
-   its operands' ranks in their canonical order. A union ranks as the value it refines.
+   its operands' ords in their canonical order. A union ranks as the value it refines, or as the
+   constant that refines it.
 
 Two values of one rank stand for one term (or collide in 64 bits), so either order writes the same
 thing; only then does the graph value number decide, which keeps one key for both orders. The written
 operation keeps the key's order, so `add %b, %a` is written `add %a, %b`, and the same term made by
 two sessions, or in two orders by one, is written alike. A pinned `trap`-mode operation's key takes
 the same order, so a commutative twin with its operands the other way round is redundant too.
+
+**Decided (Claude, 2026-12-22, D1612):** a load moved out of its loop ranks as the leaf it was, by the
+value number of its result: its operation and address do not say which memory it reads, and a load
+then has one rank whether or not it moves.
+
+**Decided (Claude, 2026-12-22, D1613):** the fingerprints are EMIT's own fold (`canon.sysl`'s
+`fingerprint`), over variants' names and fields' values, never the standard library's `Hash`: they
+decide what is written, so the sysl release EMIT is built with must not change them.
 
 When a rule rewrites node `A` to `B`, the session makes a **union node** `U = union(A, B)` and
 records `U` as the value for `A`'s key. Later users of that computation refer to `U` and may be
