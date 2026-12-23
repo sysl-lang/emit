@@ -16814,3 +16814,79 @@ words: an integer of more than two limbs, `f64` on a 32-bit limb, and a float wh
 taking up when a program is found to spend time in `__floattidf`. *Refuse a table with no routine still* — the
 code is there and asks for nothing.
 **Why:** the call is the smaller code wherever its contract is enough.
+
+## D2400. A bad byte is held in the source text as a private character of its own; D2328's side table is not built
+*2026-12-23 · `cmit/…/source_text.sysl`, `files.sysl`, `sysroot.sysl` · supersedes D2328's design*
+
+**Question:** how do a file's bytes that are not UTF-8 reach the literals, `-E` and the rest, when a sysl
+`string` must be UTF-8?
+**Decision:** by an exact mapping. `source_text` makes a file's bytes a `string` in which each byte `b` that
+belongs to no UTF-8 character is the character U+10FE00 + `b` (U+10FE80 to U+10FEFF, private use, plane 16).
+The four bytes of one of those characters written in the file are held the same way, one by one, so
+`source_bytes` gives back exactly what came in, for every input. `FileReader.read` answers source text. The
+bytes are restored where text leaves the front end: `decode_quoted` and `decode_units`, `-E` and `-dM`, and
+diagnostics (`shown_text`).
+**Why it beats D2328's table of repairs:** a side table has to be carried by hand through everything that makes
+a spelling from spellings (`#`, `##`, `__VA_OPT__`, `_Pragma`, macro comparison, `-E`), and a place that
+forgets loses the bytes silently, which is the fault being fixed. Here the bytes are in the spelling, so
+those places are right with no change, and two macros whose bodies differ in a bad byte differ. It also
+needs no change to the signature of `FileReader`, `Sources`, `SourceFile`, `Token`, `CTok` or the lexer. A
+character whose bytes a line splice separates is whole again once the bytes are read back.
+**Cost to a file that is UTF-8:** the validation the reader did already, and one `memchr` for the byte F4,
+with which every held character begins. The text is not copied. Over 200 MB the search took 4 to 9 ms, beside
+27 ms (ASCII) and 212 ms (accented text) for the validation: under 0.05 ms for each megabyte read.
+**Alternatives:** *D2328's table* — above. *U+FFFD and a flag on the file* — cannot tell a written U+FFFD from
+a bad byte, nor give the byte back. *Lone surrogates, as Python's `surrogateescape`* — no sysl `string` may
+hold one. *The private-use area of plane 0 (U+EF80–U+EFFF, as MirBSD's OPTU-8)* — icon fonts use it, so real
+files would be held needlessly. *A front end over `[]const u8`* — the best representation in the end, but it
+changes the type of every spelling in cmit for the sake of the rare file that is not UTF-8.
+
+## D2401. What is said of a bad byte in a literal: once a literal, at the byte in a string
+*2026-12-23 · `cmit/…/source_text.sysl` (`encoding_problem`), `ctoken.sysl`, `pp_if.sysl`, `check_attrs.sysl`*
+
+**Question:** what does each kind of literal say, and where?
+**Decision:** clang's words, severity and place. A plain literal keeps its bytes and is warned of; one with a
+prefix, or joined to one that has a prefix, is refused. In a string the place is the first bad byte, in a
+character constant the whole constant. The same holds in `#if`, in `#line`'s name and in the message of
+`deprecated` and `nodiscard`.
+**Where cmit differs from clang:** *Once a literal.* clang speaks once for each stretch between escapes, so
+`"\xff\n\xff"` in raw bytes draws two warnings there and one here: the second says nothing new. *A literal
+whose spelling is not what stands in the file* (made by `#`, or with a splice inside) is named whole, since
+an offset into the spelling is no offset into the file. *A wide `_Static_assert` message* is refused like any
+other wide literal, where clang ignores the prefix. *`__FILE__` after a `#line` with a bad byte* is not
+warned of again: cmit writes it with octal escapes, and its bytes are the same as clang's.
+
+## D2402. Outside a literal a bad byte is an error, told once for a word
+*2026-12-23 · `cmit/…/ctoken.sysl`, `lex.sysl`*
+
+**Question:** what is a bad byte in an identifier or between tokens?
+**Decision:** a token of its own that the parser refuses with clang's `source file is not valid UTF-8`. One
+written against an identifier takes the rest of the word with it, as a character C23 refuses there does,
+so `int a\xffb;` draws one error where clang adds `expected ';'`. Before,
+C17 took the byte for U+FFFD, which Annex D allows, and `a\xff` and `a\xfe` were one identifier.
+In a comment, a skipped group, a macro nobody expands or an ignored pragma it is silent, as in clang.
+
+## D2403. A name that must be text is refused when it is not UTF-8
+*2026-12-23 · `cmit/…/pp.sysl` (`search`), `pp_embed.sysl` (`resource`), `parse_decl.sysl`*
+
+**Question:** a header name, a section name and an assembler label become sysl strings. What of a bad byte?
+**Decision:** a header or resource name that is not UTF-8 names no file, so it is not found; it used to open
+the file named with U+FFFD in its place. A section name and an assembler label are refused (`a section's name
+must be UTF-8`, `an assembler label must be UTF-8`), also when an escape such as `\xff` wrote the byte: the
+IR, the linker and the object readers name both in UTF-8 text, and the name used to change silently.
+**Where cmit differs from clang:** clang keeps such a section or symbol name, and on a file system that allows
+one opens such a header. macOS's allows none.
+**Alternatives:** *Let the IR name symbols in bytes* — right for a linker that must read any object, and a
+change to every member; no C program has been seen to need it.
+
+## D2404. A diagnostic shows a bad byte as U+FFFD, and a column counts it as one
+*2026-12-23 · `cmit/…/source_text.sysl` (`shown_text`), `driver/…/cli.sysl` (`diagnostic_lines`)*
+
+**Question:** how is a bad byte shown, and what is the column of what follows it?
+**Decision:** one U+FFFD for each bad byte, put in as the diagnostics are rendered. The quoted line then has as
+many characters as the source text, so the caret stays where it belongs. A bad byte is one column, which is
+clang's count too, so the two agree on every column after one. (After a whole character past ASCII they
+differ as before: cmit counts characters and clang bytes.)
+**Alternatives:** *clang's `<FF>`* — it says which byte, but it is four columns wide where the text has one, so
+the renderer in `parsing` would have to know of it. *One U+FFFD for a truncated sequence, as
+`from_utf8_lossy` gives* — moves the caret.
