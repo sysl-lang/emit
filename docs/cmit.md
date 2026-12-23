@@ -237,6 +237,7 @@ cmit keeps C's structure where C has it:
 | `while`, `for`, `do … while` | a `loop` region holding a `block` region for the body; the canonical forms are below |
 | `switch` | a `block` region whose body is plain blocks: a `switch` terminator to one block per case, fall-through as a branch to the next, `break` as a `break` out of the region |
 | `return` | `ret` |
+| a `case` or `default` label inside an `if` or a loop of its `switch` | the same region, in which the statements are plain blocks too, but for a loop holding no such label, which keeps its regions |
 | `goto`, labels | the function's statements are lowered as **plain blocks throughout**, each label a block of its name; its expressions keep their `if` regions (`?:`, `&&`), which no jump enters or leaves |
 
 The IR's `continue` goes to the loop's head, but C's `continue` must still run a `for`'s step and a
@@ -267,10 +268,41 @@ Locals live in stack slots (above), so these loops carry no block arguments when
 
 A `goto` may jump into and out of loops, which no region may do, so a function that holds one is
 lowered as a flat control-flow graph; EMIT's `structurize` can rebuild regions from it where the
-graph is reducible. Every other function keeps its regions. A `case` label inside a statement nested
-in its `switch` (Duff's device) would jump into that statement's region, so a structured function
-refuses it as not yet lowered; a function of plain blocks takes it. Code after a terminator that
-nothing reaches is not lowered, unless a label inside it can reach it (D109).
+graph is reducible. Every other function keeps its regions.
+
+A `case` label inside a statement nested in its `switch` (Duff's device) jumps into the middle of that
+statement, which no region allows either, and takes the same plain blocks. How far they reach is the
+one difference: no such jump starts or ends outside the `switch`, so they stop at the `switch`'s own
+`block` region, and the function around it keeps its regions. **Decided (Claude, 2026-12-23, D2320):**
+
+```
+switch (n % 2) {            block 'switch {
+case 0:                         switch %r, ^none [0: ^c0, 1: ^c1]
+    do {                    ^c0:
+        a();                    br ^body
+case 1:                     ^body:
+        b();                    call @a()
+    } while (--n > 0);          br ^c1
+}                           ^c1:
+                                call @b()
+                                …            the test: br.if ^body, ^exit
+                            ^exit:
+                                break 'switch
+                            ^none:
+                                break 'switch
+                            }
+```
+
+Inside, a loop that holds a label of the `switch` is a test, a body, a step and an exit block, and its
+`break` and `continue` branch to the exit and the step. A loop that holds none is entered only at its
+start, and its `break` and `continue` end in it, so it is a `loop` region as anywhere else. An `if` is
+plain blocks whether it holds a label or not, since it may hold a `break` of a loop that is. A `break`
+of the `switch`, and a `continue` of a loop around it, leave by their regions. A `switch` inside starts
+again: its own labels decide its own shape.
+
+Code after a terminator is not lowered, since nothing reaches it, unless a label inside it can be
+jumped to: any label where the function has a `goto`, and otherwise a `case` of the `switch` around it
+(D109, D2321).
 
 A function whose end is reached returns: nothing from a `void` function or through `sret`, 0 from
 `main` (§5.1.2.2.3), and poison from any other, since using that value is undefined (§6.9.1p12).
@@ -616,8 +648,9 @@ not C23's names.
 ## Not lowered yet
 
 Each of these is refused at its place with `cmit cannot lower <what> yet` (D112):
-an integer converted to a pointer in a static initializer, a `case` label inside a nested
-statement of a structured function, and an atomic struct, union or complex number as a parameter or result (D507).
+an integer converted to a pointer in a static initializer, a jump out of a
+statement expression that is an operand of `&&`, `||` or `?:` where its target is a plain block (D832,
+D2322), and an atomic struct, union or complex number as a parameter or result (D507).
 `_Thread_local` is refused by the parser before lowering.
 
 ## Testing

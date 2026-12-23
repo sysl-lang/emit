@@ -16105,3 +16105,77 @@ with previous 'auto' declaration specifier") and accepts `constexpr auto int`, t
 **Alternatives:** *Accept it as an automatic constant* — §6.7.2p4 lets `auto` stand along with another
 storage-class specifier only where the type is inferred.
 **Why:** §6.7.2p4.
+
+## D2320. A `case` label inside a nested statement makes its `switch` plain blocks, and nothing else
+*2026-12-23 · `cmit.md` § Control flow; `cmit/…/lower_stmt.sysl` · Supersedes D109's refusal*
+
+**Spec change.**
+**Question:** how is a jump from a `switch` into the middle of a loop or an `if` (Duff's device) lowered,
+when no IR region can be entered but at its start?
+**Decision:** by the plain blocks a `goto` already has, over the smallest extent that holds every jump. No
+`case` jump starts or ends outside its `switch`, so the plain blocks are what the `switch`'s own `block`
+region holds, and the function around it keeps its regions. Inside, a loop with a label of the `switch` in
+it is a test, a body, a step and an exit block; a loop with none is still a `loop` region, since nothing
+enters it and its `break` and `continue` end in it; an `if` is plain blocks, since a `break` in it may branch
+to a plain loop's exit. A `break` of the `switch` and a `continue` of a loop around it leave by region. A
+`switch` with every label at its own level is lowered as it was, to the same IR. In a function with a
+`goto` nothing changes: it was plain blocks, labels and all.
+**Alternatives:** *The whole function as plain blocks, as for a `goto`* — D109 called it the obvious next step,
+and it is one line; but one Duff's device would cost every other loop of its function its regions, and
+bring D832's limit on statement expressions to code nowhere near the `switch`. A `goto`'s extent could be
+narrowed the same way, to the smallest statement holding it and its label; it is not done here, since it
+would change the IR of code that already compiles. *Keeping the loop's region and passing it the case to
+start at* — a second `switch` at the head of the body, run every round: slower code, and a different program
+from the one written, to keep a structure C did not have. *Peeling the first round into a copy after the
+`switch`* — duplicates the rest of the body for each label, and a label two loops down multiplies it. *A
+region with several entries in the IR* — every pass, the verifier and the interpreter would pay for it, and
+WebAssembly's experience is that a `structurize` pass where a target needs structure is the cheaper place.
+**Why:** one mechanism serves both jumps, and structure is lost only where the program has none.
+
+## D2321. What a jump cannot reach is not lowered among a `switch`'s plain blocks
+*2026-12-23 · `cmit.md` § Control flow; `cmit/…/lower_stmt.sysl`*
+
+**Question:** in a function with a `goto`, a statement after a terminator is lowered into a block of its own,
+since any label may lead to it. What of plain blocks in a function with none?
+**Decision:** the rule of any other `switch`: such a statement is lowered only when it holds a `case` or
+`default` label of the `switch` around it, its unreached start in a block nothing branches to. A label
+nothing goes to makes no block. `Lowerer.gotos` says the function has a `goto`, and `Lowerer.flat` that the
+statement at hand is plain blocks.
+**Alternatives:** *Lowering it all, as a function with a `goto` does* — dead code made to be removed.
+**Why:** the two questions, what shape and what is reached, have different answers here for the first time.
+
+## D2322. A jump out of an operand's region, to a loop a `case` label is in, is not lowered
+*2026-12-23 · `cmit.md` § Not lowered yet; `cmit/…/lower_stmt.sysl` · Narrows D832*
+
+**Decision:** D832's limit holds among these plain blocks for what it must: a `break` or `continue` in a
+GNU statement expression that is an operand of `&&`, `||` or `?:`, and that leaves a loop holding a `case`
+label, or a `switch` inside such a loop. It is refused at the jump as `a 'break' or 'continue' in a
+statement expression inside '&&', '||' or '?:' that leaves a loop or 'switch' in a 'switch' with a case label
+inside a nested statement`. A jump to a region (the `switch` itself, a loop around it, a loop inside with no
+label) and a label nothing goes to are lowered there, as they are outside.
+**Alternatives:** *Lowering `&&`, `||` and `?:` over such an operand to plain blocks, with a block argument for
+the value* — it would end D832's limit in both places and is the better design; it belongs to expression
+lowering, and is reported rather than done here.
+**Why:** it is a GNU extension's corner, not C, and the refusal names it.
+
+## D2323. Control reaches the end of a loop entered by a label in its body
+*2026-12-23 · `cmit/…/check_stmt.sysl` (C11 §6.7.4p8)*
+
+**Question:** when does a `_Noreturn` function's body reach its end, if a loop nothing falls into holds a
+`case` label, or a label a `goto` names?
+**Decision:** as clang has it. Such a loop is entered in its body, and its condition is asked once the body ends
+or continues; so `default: die(); while (m) { case 1: ; }` draws the warning. The check found control
+only where it fell into the loop, and so missed it, for a `goto` as for a `case`. A statement nothing falls into
+and no label enters reaches nothing, whatever `break` or `case` it holds, where the check took a dead `switch`'s
+`default` or a dead loop's `break` for a way out and warned of a function that does not return.
+**Why:** both are wrong answers about standard C, and clang has neither.
+
+## D2324. Where a nested label's rules differ from clang's
+*2026-12-23 · `c23.md` § 3.6 (D1872, D1874)*
+
+**Decision:** (1) a `[[fallthrough]];` at the end of an inner `switch`, followed by a label of the outer one, is
+refused (`fallthrough annotation does not directly precede switch label`): §6.7.13.6p2 asks for a label of the
+innermost enclosing `switch`. Clang follows control and takes it. (2) A repeated label is told in cmit's words
+(`the case value 1 is already in this 'switch'`, `a second 'default' in one 'switch'`), at clang's place.
+(3) GNU's `case 1 ... 3:` is still refused by the parser, at any depth.
+**Why:** recorded so the tests state which differences are deliberate.
