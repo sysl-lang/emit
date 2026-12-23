@@ -102,6 +102,8 @@ with what cmit does, not what clang does (D760):
 | `, ## __VA_ARGS__` | GNU's: the comma goes with empty arguments (D786) |
 | `__attribute__((…))` | read wherever GNU C puts it; `aligned`, `packed`, `noreturn`, `gnu_inline`, `section`, `internal_linkage` honoured, the rest ignored or refused, each with its reason (D766–D768, D773, D785) |
 | `#pragma pack` | as clang (D768) |
+| `#pragma push_macro("X")`, `#pragma pop_macro("X")` | as clang: the definition of `X`, or that it has none, saved and restored, the words after the pragma's name macro-expanded; a saved definition may be replaced without the redefinition error (D2300–D2303) |
+| `_Pragma("…")` | read as the directive it spells, `pack`, `once`, `push_macro`, `pop_macro` and `STDC` alike; in a macro argument it acts where the argument is put (D2304) |
 | `__asm("_name")` after a declarator | the symbol's name (D770); other assembly refused except the compiler barrier, a signal fence |
 | `_Nonnull` and the other nullability qualifiers, `__nullable` | change nothing (D771) |
 | `__inline`, `__restrict`, `__signed`, `__const`, `__volatile`, `__alignof`, `__thread`, `__typeof__`, `__extension__` | the keywords they spell (D769) |
