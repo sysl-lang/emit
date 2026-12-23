@@ -16266,6 +16266,7 @@ Both were wrong answers at every level.
 against zero, so `++` always leaves 1. Any other field still counts in its width, and its value widens by
 its sign at one bit too.
 **Why:** D106's argument is that conversion back keeps the low bits, which holds for every type but `_Bool`.
+
 ## D2395. A solver query is limited by z3's resource count, not by time
 *2026-12-23 · `opt/smt.sysl` `SOLVER_HEADER`, `FACT_CHECK_LIMIT`; `optimizer.md` § What is proved · D347, D701, D1102 · Decided (Claude, 2026-12-23, D2395)*
 
