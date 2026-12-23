@@ -16758,3 +16758,59 @@ taking the callee's arguments, and a C block that declares `int *restrict p = e;
 file's or a member's `restrict`, whose lifetime C ties to the object that holds the pointer, a separate answer,
 which may be to ignore it for good (a probe of Clang 21 at `-O2` shows it using neither).
 **Until then** each of them promises nothing, which is always sound.
+
+## D2425. `itof` from two limbs converts through one limb where the environment matters
+*2026-12-23 · `mir.md` § Legalisation; `legal/…/float.sysl` (`through_a_limb`, `limb_itof`, `wide_itof`) ·
+Decided (Claude, 2026-12-23, D2425)*
+
+**Question:** compiler-rt's `__floattidf` and its kin promise round-to-nearest and no flag, so an `itof` from
+65 to 128 bits that observes the environment, or rounds otherwise, was refused (D1783): under
+`FENV_ACCESS`, `double b = i;` for an `__int128` did not compile. What converts it?
+**Decision:** Code written in place from operations that already honour the environment. An integer that fits
+a signed or unsigned limb is taken as it is. Any other is shifted left until the top limb has no spare
+sign bit, and 1 is or'd into that limb when any bit under it is set (a sticky bit). One `itof` of the limb rounds, and
+one `fmul` by 2^(64 − shift) scales. There is one rounding: a rounding boundary is a multiple of two units of
+the limb, so an integer strictly between two limbs' values and the odd limb that stands for it lie on
+one side of every boundary, whatever the mode and the sign. The product is exact except
+from `u128` to `f32` when the limb rounded up to 2^64, where 2^128 overflows as the whole conversion
+does, with the same flags. The selects are branch-free. Conditions: the integer is at most two limbs, and a register has the float's width. The
+limb is then as wide as the float, and the float's sign and exponent fields are the room under the significand.
+**Alternatives:** *Convert the halves and add* — it rounds twice, unless the low half is made sticky, and the high
+half's 64 bits do not fit the significand, so it takes three parts. *A routine in `builtins`* — it holds C for
+targets that link EMIT's own library, and a macOS program links none; the routine would also be compiled by cmit
+from C that needs the conversion's own environment. *Trust the platform's `__floattidf`* — measured
+with the corpus program `fenv_int128` built by Apple clang 21, libSystem's rounds to nearest in every mode and
+raises nothing, so clang's own answer under `FENV_ACCESS` is wrong wherever the integer is inexact. *Scale by adding to the exponent field* — it saves the `fmul` and loses the overflow.
+**Why:** any target with a 64-bit limb gets it from the operations it has, with nothing to link.
+
+## D2426. `ftoi` to two limbs lets one conversion raise every flag
+*2026-12-23 · `mir.md` § Legalisation; `legal/…/float.sysl` (`limb_ftoi`, `wide_ftoi`, `sat_limbs`) ·
+Decided (Claude, 2026-12-23, D2426)*
+
+**Question:** `ftoi` to 65 to 128 bits calls `__fixdfti`, which raises no flag, around float comparisons, which
+raise invalid for a NaN. Observed, it must raise invalid alone out of range, inexact alone for a
+dropped fraction, and nothing else.
+**Decision:** One `ftoi` to an unsigned limb, in the operation's own environment, is the only thing that raises.
+Its operand is the magnitude when that is below 2^l; +0 for a larger magnitude in range, which has no fraction;
+and the original operand out of range, which no limb holds either. The integer of a magnitude from 2^l is its
+significand shifted by its exponent. Range, size and NaN are integer comparisons of the operand's bits, and
+the sign is applied to both limbs. `sat` picks the end by those same tests. `trap` to a signed
+integer makes one more `ftoi`, of the original's sign and given +0 in range, so the trap has the original's name.
+**Alternatives:** *Save the flags, call the routine, write them back with the right one added* (D549's shape for
+narrow integers) — two moves of the flag register each way, and the fraction still has to be found from the bits.
+*Scale by 2^−64 and convert each half* — the scaled half's fraction raises inexact for an integer operand.
+**Why:** the flags come from the instruction defined to raise them, and there is nothing to undo.
+
+## D2427. The routine stays in the default environment, and a table without one needs none
+*2026-12-23 · `legal/…/float.sysl` (`wide_itof`, `wide_ftoi`) · narrows D1783's refusal · Decided (Claude,
+2026-12-23, D2427)*
+
+**Question:** the code of D2425 and D2426 is right in the default environment too. Does it replace the routines?
+**Decision:** Not where the table names one: a call is a few instructions against about twenty in place, and
+the default environment is where nearly every such conversion stands, none of them hot. A table that
+names no routine now converts two limbs in place, where it was refused. What is left refused, in the same
+words: an integer of more than two limbs, `f64` on a 32-bit limb, and a float whose width no register has.
+**Alternatives:** *Always in place* — faster, larger, and it leaves `wide_convs` with nothing to do on A64; worth
+taking up when a program is found to spend time in `__floattidf`. *Refuse a table with no routine still* — the
+code is there and asks for nothing.
+**Why:** the call is the smaller code wherever its contract is enough.
