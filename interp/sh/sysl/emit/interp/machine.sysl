@@ -29,6 +29,13 @@ struct Options
     // gap (`run_func_with`): two runs that differ in it differ only in where those allocations land, so
     // an outcome that changes with it depends on an address, which no program is owed.
     pad: u64 = 0
+    // How a run of several threads is scheduled (`docs/interpreter.md § Threads`, D2251). The seed picks
+    // the thread that goes on at each operation another thread could notice: a `sync` one, a call out of
+    // the module, the end of a thread or of the run. Under `preempt` also at each memory access.
+    preempt: bool = false
+    // Each pick is a choice point instead (`choice.sysl`), the threads that can go on its alternatives in
+    // the order they were made, so `enumerate` runs every schedule.
+    all_schedules: bool = false
 
 // `@main`, `freeze` picking zero, a billion steps, ten thousand frames and 16 MiB of memory.
 default_options() -> Options = Options("main", false, 0, 1000000000, 10000, 16777216)
@@ -56,6 +63,53 @@ private struct Frame
     first: usize
     before: u64
     va: Buf[IVal] = buf()
+
+// The threads one run may make before it is inconclusive.
+val MAX_THREADS: usize = 256
+
+// The operations a thread runs before another is given its turn, so that one waiting for a plain variable
+// to change, which is a race, lets the thread that changes it reach the access.
+val SLICE: u32 = 4096
+
+// Darwin's `EDEADLK`, which `pthread_join` gives a thread that joins itself.
+private val DEADLK: u64 = 11
+
+// A thread of a run of several. Its frames are the machine's own while it runs, shared by reference; its
+// constants differ from another thread's in the addresses of the thread-local globals; its floating-point
+// environment is held here while another thread runs.
+private struct Thread
+    frames: Buf[Frame]
+    consts: Buf[IVal]
+    fround: u32
+    fflags: u32
+    // Whether the run was asked for it, by name: the run ends when every such thread has returned.
+    entry: bool
+    // Its copies of the thread-local globals, which end with it.
+    locals: Buf[u32]
+    done: bool = false
+    // What it returned, or gave `pthread_exit`.
+    vals: Buf[IVal] = buf()
+    // Whether it ended by `pthread_exit`.
+    left: bool = false
+    // Its handle's allocation as a provenance, or 0 before one is made.
+    handle: u32 = 0
+    // Why no thread may join or detach it, or "".
+    claimed: string = ""
+
+// What a run of several threads keeps, apart from the machine so that a run of one pays nothing for it.
+private struct Crew
+    // The threads, by number less one, and the one running.
+    threads: Buf[Thread]
+    // The seeded picks, apart from the values `freeze` picks, and whether one was made.
+    picks: Rng
+    scheduled: bool = false
+    now: u32 = 0
+    // The operations the running thread has done since it was last picked.
+    turn: u32 = 0
+    // Set by `pthread_exit`: the running thread ends with this operation, and gives `vals`.
+    leaving: bool = false
+    // Whether an operation ran that a machine may answer in a way no interleaving shows (`unshown`).
+    weakened: bool = false
 
 private struct Machine
     m: &Module
@@ -92,6 +146,9 @@ private struct Machine
     nans: Buf[NanSet] = buf()
     // The operation running, which a choice point names.
     here: InstId = InstId(0)
+    // Whether the run has had several threads, and what it keeps for them: nothing while it has one.
+    many: bool = false
+    team: Option[&Crew] = None
 
     // The width of a pointer.
     pb(self) -> u32 = self.mem.ptr_bits
@@ -153,10 +210,7 @@ private struct Machine
 
     // Where operation `i` of `fr` is: in the function its location says, which for inlined code is the
     // innermost function it was inlined from (D877), so a program says the same with and without inlining.
-    where(self, fr: Frame, i: InstId) -> Where
-        val n = fr.f.inst_at(i)
-
-        Where(fr.f.func_at_loc(n.loc), op_name(n.op), loc_text(self.m, fr.f, n.loc))
+    where(self, fr: Frame, i: InstId) -> Where = where_at(self.m, fr.f, i)
 
     private values(self, fr: Frame, ids: []const ValueId) -> Buf[IVal]
         var vs: Buf[IVal] = buf()
@@ -720,6 +774,9 @@ private struct Machine
             for b in 0..<n
                 a.poisoned[usize(b)] = false
 
+            // The zeros are the calling thread's writes; nothing has touched the bytes before them.
+            val _ = self.touched(self.start(k), n, true, "")
+
         one(self.start(k))
     end heap
 
@@ -756,9 +813,30 @@ private struct Machine
         val old = self.mem.at(p.prov - 1)
         val n = if old.size < self.mem.at(q.prov - 1).size then old.size else self.mem.at(q.prov - 1).size
 
-        self.mem.copy(q, p, n, 1, false, "@realloc's")
-        self.mem.kill(p.prov - 1, "@realloc freed it")
+        self.mem.copy(q, p, n, 1, false, "@realloc's") match
+            RVals(_) -> ()
+            r -> return r
+
+        val race = self.freed(p.prov - 1, "@realloc")
+
+        if race != "" then return RUb(4, race)
+
         one(q)
+
+    // Ends heap allocation `k` for host function `who`, or gives the race that makes: freeing memory is a
+    // write to all of it, so every access to it must happen before (D2256).
+    private freed(*self, k: u32, who: string) -> string
+        val race = self.touched(self.start(k), self.mem.at(k).size, true, who)
+
+        if race != "" then return race
+
+        self.mem.kill(k, s"${who} freed it")
+
+        self.mem.races match
+            Some(r) -> r.forget(k)
+            None -> ()
+
+        ""
 
     // `memcmp`: the difference of the first two bytes that differ, as unsigned bytes, or 0.
     private memcmp(self, a: IVal, b: IVal, n: u64) -> Res
@@ -832,8 +910,9 @@ private struct Machine
 
                 if bad != "" then return RUb(1, bad)
 
-                self.mem.kill(args[0].prov - 1, "@free freed it")
-                RVals(buf())
+                val race = self.freed(args[0].prov - 1, "@free")
+
+                if race != "" then RUb(4, race) else RVals(buf())
             "memcpy" -> self.mem.copy(args[0], args[1], length(args[2]), 1, false, "@memcpy's") match
                 RVals(_) -> one(args[0])
                 r -> r
@@ -855,14 +934,470 @@ private struct Machine
             // `fma` rounds once, as IEEE 754's fused multiply-add and libSystem's both do.
             "fma" -> self.float_op(OpFma(fp_strict()), args, 0)
             "fmaf" -> self.float_op(OpFma(fp_strict()), args, 0)
-            "__atomic_load" -> self.generic_atomic(g.name, args)
-            "__atomic_store" -> self.generic_atomic(g.name, args)
-            "__atomic_exchange" -> self.generic_atomic(g.name, args)
-            "__atomic_compare_exchange" -> self.generic_atomic(g.name, args)
-            _ -> self.strlen(args[0])
+            "__atomic_load" -> self.generic_call(g.name, args)
+            "__atomic_store" -> self.generic_call(g.name, args)
+            "__atomic_exchange" -> self.generic_call(g.name, args)
+            "__atomic_compare_exchange" -> self.generic_call(g.name, args)
+            "strlen" -> self.strlen(args[0])
+            _ -> self.pthread(g.name, args)
     end host
 
+    // -- threads (`docs/interpreter.md § Threads`) ---------------------------------------------------
+
+    // Lists the threads and starts recording accesses, when the run gets a use for either: thread 1 is
+    // the one running.
+    private go_many(*self)
+        if self.many then return
+
+        val fr = self.frames[self.frames.len() - 1]
+        val r: &Races = Races(self.m, buf(), buf(), buf(), buf(), buf(), 0, fr.f, self.here)
+
+        val _ = r.begin()
+
+        self.mem.races = Some(r)
+        self.many = true
+        self.team = Some(Crew(buf(), rng(self.opts.seed, 1)))
+        self.crew().threads.push(Thread(self.frames, self.consts, self.fround, self.fflags, true, buf()))
+
+    // What the run checks its accesses against, once `go_many` made it.
+    private races(self) -> &Races = self.mem.races.unwrap()
+
+    // The run's threads, once `go_many` listed them.
+    private crew(self) -> &Crew = self.team.unwrap()
+
+    // The race an access of `n` bytes at `p` by a host function makes, `role` naming the pointer, or "":
+    // `p` is known to reach them.
+    private touched(*self, p: IVal, n: u64, write: bool, role: string) -> string = self.mem.races match
+        Some(r) if n != 0 ->
+            val a = self.mem.at(p.prov - 1)
+            val race = r.access(p.prov - 1, a.name, addr_of(p) - a.base, n, write, false)
+
+            if race == "" || role == "" then race else s"${role}: ${race}"
+        _ -> ""
+
+    // A thread's constants and its copies of the thread-local globals, each made from its initialiser:
+    // the module's constants but for the addresses of those.
+    private own_consts(*self) -> Result[(Buf[IVal], Buf[u32]), End]
+        var locals: Buf[u32] = buf()
+        val copies: Buf[u32] = self.globals.copy()
+
+        for x in 0..<self.m.globals.len()
+            val g = self.m.globals[x]
+
+            if g.thread_local
+                val a = self.mem.at(self.globals[x])
+
+                self.mem.alloc(s"@${g.name} of thread ${self.crew().threads.len() + 1}", AkGlobal, a.size, u64(self.global_align(g)), 0) match
+                    Ok(k) ->
+                        copies[x] = k
+                        locals.push(k)
+                    Err(limit) -> return Err(EInconclusive(limit))
+
+                self.initialise(g, copies[x]) match
+                    Some(e) -> return Err(e)
+                    None -> ()
+
+        if locals.is_empty() then return Ok((self.consts, locals))
+
+        val consts = self.consts.copy()
+
+        for k in 0..<consts.len()
+            self.m.consts[k] match
+                CAddr(_, SymGlobal(g), off) -> consts[k] = self.mem.moved(self.start(copies[g.ix()]), u64.wrap(off))
+                _ -> ()
+
+        Ok((consts, locals))
+    end own_consts
+
+    // Makes a thread that starts by calling `f` with `args`, asked for by name if `entry`, its
+    // floating-point environment the running thread's (C17 § 7.6p2); its number less one.
+    private new_thread(*self, f: &Function, args: Buf[IVal], entry: bool) -> Result[u32, End]
+        if self.crew().threads.len() == MAX_THREADS then return Err(EInconclusive(s"the limit of ${MAX_THREADS} threads was reached"))
+
+        val (consts, locals) = self.own_consts()?
+        val mine = self.consts
+
+        // A frame takes its constants from the machine's.
+        self.consts = consts
+
+        val fr = self.new_frame(f, args)
+
+        self.consts = mine
+
+        val frames: Buf[Frame] = buf()
+
+        frames.push(fr?)
+        self.crew().threads.push(Thread(frames, consts, self.fround, self.fflags, entry, locals))
+        Ok(u32(self.crew().threads.len() - 1))
+    end new_thread
+
+    // Thread `t`'s handle: the address of an allocation of no bytes, made when it is first asked for.
+    private handle_of(*self, t: u32) -> Res
+        var th = self.crew().threads[usize(t)]
+
+        if th.handle == 0
+            self.mem.alloc(s"thread ${t + 1}", AkThread, 0, 16, 0) match
+                Ok(k) -> th.handle = k + 1
+                Err(limit) -> return RLimit(limit)
+
+            self.crew().threads[usize(t)] = th
+
+        one(self.start(th.handle - 1))
+
+    // The thread whose handle is `p`.
+    private thread_of(self, p: IVal) -> Option[u32]
+        if p.prov == 0 || self.mem.at(p.prov - 1).base != addr_of(p) then return None
+
+        for t in 0..<self.crew().threads.len()
+            if self.crew().threads[t].handle == p.prov then return Some(u32(t))
+
+        None
+
+    // The function a thread starts in, whose address `p` holds.
+    private start_routine(self, p: IVal) -> Result[&Function, Res]
+        for k in 0..<self.funcs.len()
+            if self.mem.at(self.funcs[k]).base == addr_of(p)
+                val g = self.m.funcs[k]
+
+                if sig_text(self.m, g.sig) != "(ptr) -> ptr" then return Err(RUb(6, s"@${g.name} is ${sig_text(self.m, g.sig)}, but a thread starts in a (ptr) -> ptr"))
+
+                if !g.is_defined() then return Err(RNotYet(s"@${g.name} has no body, and a thread cannot start in it"))
+
+                return Ok(g)
+
+        Err(RUb(6, s"the start routine ${if addr_of(p) == 0 then "is null" else s"${hex(addr_of(p))} is not a function"}"))
+
+    // pthread function `name` on `args` (D2252). A thread `pthread_join` waits for has ended when it runs,
+    // since a thread at a call that waits is not picked.
+    private pthread(*self, name: string, args: Buf[IVal]) -> Res
+        self.go_many()
+
+        val r = self.races()
+
+        name match
+            "pthread_self" -> return self.handle_of(self.crew().now)
+            "pthread_equal" -> return one(int_val(32, of_u64(32, if addr_of(args[0]) == addr_of(args[1]) then 1 else 0)))
+            "pthread_exit" ->
+                var th = self.crew().threads[usize(self.crew().now)]
+
+                th.vals = one_val(args[0])
+                th.left = true
+                self.crew().threads[usize(self.crew().now)] = th
+                self.crew().leaving = true
+
+                return RVals(buf())
+            "pthread_create" ->
+                if addr_of(args[1]) != 0 then return RNotYet("`@pthread_create` with attributes is not interpreted yet")
+
+                val f = self.start_routine(args[2]) match
+                    Ok(f) -> f
+                    Err(r) -> return r
+                val t = self.new_thread(f, one_val(args[3]), false) match
+                    Ok(t) -> t
+                    Err(EInconclusive(limit)) -> return RLimit(limit)
+                    Err(_) -> return RNotYet("a thread whose thread-local globals cannot be laid out")
+
+                val _ = r.fork()
+
+                // The handle is written once the thread may be running, so it is not ordered with the
+                // thread's own accesses, as POSIX leaves it.
+                val h = self.handle_of(t) match
+                    RVals(vs) -> vs[0]
+                    r -> return r
+
+                return self.mem.store(h, args[0], 1) match
+                    RVals(_) -> one(int_val(32, zeros(32)))
+                    r -> r
+            _ -> ()
+
+        val t = self.thread_of(args[0]) match
+            Some(t) -> t
+            None -> return RUb(7, s"@${name}'s argument is not a thread's handle")
+        var th = self.crew().threads[usize(t)]
+
+        if name == "pthread_join" && t == self.crew().now then return one(int_val(32, of_u64(32, DEADLK)))
+
+        if th.claimed != "" then return RUb(7, s"@${name} of thread ${t + 1}, which ${th.claimed}")
+
+        th.claimed = if name == "pthread_join" then "was joined already" else "was detached"
+        self.crew().threads[usize(t)] = th
+
+        if name == "pthread_join"
+            r.join(t)
+
+            if addr_of(args[1]) != 0
+                self.mem.store(if th.vals.len() == 1 && th.vals[0].ptr then th.vals[0] else poison_ptr(self.pb()), args[1], 1) match
+                    RVals(_) -> ()
+                    bad -> return bad
+
+        one(int_val(32, zeros(32)))
+    end pthread
+
+    // The operation thread `t` does next, and its frame.
+    private next_of(self, t: u32) -> (Frame, InstId)
+        val frames = self.crew().threads[usize(t)].frames
+        val fr = frames[frames.len() - 1]
+        val c = fr.cur[fr.cur.len() - 1]
+
+        (fr, fr.f.block_at(c.block).insts[usize(c.at)])
+
+    // The function without a body that operation `i` of `fr` calls, and the call's arguments.
+    private called_out(self, fr: Frame, i: InstId) -> Option[(&Function, []const ValueId)]
+        val ids = fr.f.args(i)
+        val (g, rest) = fr.f.inst_at(i).op match
+            OpCall(c) -> (self.m.func_at(c), ids)
+            OpTailCall(c) -> (self.m.func_at(c), ids)
+            OpCallIndirect(s) -> self.callee(fr.vals[ids[0].ix()], s) match
+                Ok(g) -> (g, ids[1..])
+                Err(_) -> return None
+            _ -> return None
+
+        if g.is_defined() then None else Some((g, rest))
+
+    // The thread that thread `t` waits for: the one it is about to join, while that one runs.
+    private waits_for(self, t: u32) -> Option[u32]
+        val (fr, i) = self.next_of(t)
+        val (g, ids) = self.called_out(fr, i)?
+
+        if g.name != "pthread_join" || ids.len != 2 then return None
+
+        val on = self.thread_of(fr.vals[ids[0].ix()])?
+
+        if on == t || self.crew().threads[usize(on)].done || self.crew().threads[usize(on)].claimed != "" then None else Some(on)
+
+    // Whether another thread could notice when the running one does its next operation, so that the
+    // schedule picks who goes on before it (`Options.preempt`).
+    private noticed(self) -> bool
+        val (fr, i) = self.next_of(self.crew().now)
+
+        fr.f.inst_at(i).op match
+            OpRet -> self.frames.len() == 1
+            OpTrap -> true
+            OpUnreachable -> true
+            OpCall(_) -> self.called_out(fr, i).is_some()
+            OpTailCall(_) -> self.called_out(fr, i).is_some()
+            OpCallIndirect(_) -> self.called_out(fr, i).is_some()
+            op ->
+                val e = desc(op).effects
+
+                e & EFF_SYNC != 0 || self.opts.preempt && e & (EFF_READS | EFF_WRITES) != 0
+
+    // Gives the machine to the thread that does the next operation, or the end of a run in which none can.
+    private schedule(*self) -> Option[End]
+        val r = self.races()
+
+        self.crew().turn += 1
+
+        if self.crew().turn > SLICE || self.crew().threads[usize(self.crew().now)].done || self.noticed()
+            var ready: Buf[u32] = buf()
+
+            for t in 0..<self.crew().threads.len()
+                if !self.crew().threads[t].done && self.waits_for(u32(t)).is_none() then ready.push(u32(t))
+
+            if ready.is_empty() then return Some(EInconclusive("deadlock: " + self.threads_text()))
+
+            var k: u32 = 0
+
+            if ready.len() > 1
+                if self.opts.all_schedules then k = self.choose(u32(ready.len()), false, () -> "a thread schedule")
+                else
+                    // One sampled point stands for the whole schedule.
+                    if !self.crew().scheduled
+                        val _ = self.choose(1, true, () -> "a thread schedule")
+
+                    self.crew().scheduled = true
+                    k = u32(self.crew().picks.below(u64(ready.len())))
+
+            self.crew().turn = 0
+            self.switch_to(ready[usize(k)])
+
+        val (fr, i) = self.next_of(self.crew().now)
+
+        r.cur = self.crew().now
+        r.f = fr.f
+        r.i = i
+        None
+    end schedule
+
+    // Makes thread `t` the running one.
+    private switch_to(*self, t: u32)
+        if t == self.crew().now then return
+
+        var old = self.crew().threads[usize(self.crew().now)]
+
+        old.fround = self.fround
+        old.fflags = self.fflags
+        self.crew().threads[usize(self.crew().now)] = old
+
+        val th = self.crew().threads[usize(t)]
+
+        self.crew().now = t
+        self.frames = th.frames
+        self.consts = th.consts
+        self.fround = th.fround
+        self.fflags = th.fflags
+
+    // Every thread that has not ended, with what it is at: `thread 1 at 3:5 in @main: call`, and `, which
+    // waits for thread 2` when it does.
+    private threads_text(self) -> string
+        var parts: Buf[string] = buf()
+
+        for t in 0..<self.crew().threads.len()
+            if self.crew().threads[t].done then continue
+
+            val (fr, i) = self.next_of(u32(t))
+            val waits = self.waits_for(u32(t)) match
+                Some(on) -> s", which waits for thread ${on + 1}"
+                None -> ""
+
+            parts.push(s"thread ${t + 1} ${where_text(self.where(fr, i))}${waits}")
+
+        parts.join("; ")
+
+    // How the run goes on after an operation of the running thread that ended as `e`: a return from its
+    // first function ends the thread. The run ends when every thread it was asked for has returned, with
+    // their results in the threads' order; or, one of them having called `pthread_exit`, when every
+    // thread has ended, with status 0.
+    private after(*self, e: Option[End]) -> Option[End]
+        val vs = e match
+            _ if self.crew().leaving -> self.crew().threads[usize(self.crew().now)].vals
+            Some(EReturned(vs)) -> vs
+            _ -> return e
+
+        self.crew().leaving = false
+
+        while !self.frames.is_empty()
+            self.release(self.frames[self.frames.len() - 1])
+            self.frames.truncate(self.frames.len() - 1)
+
+        var th = self.crew().threads[usize(self.crew().now)]
+
+        th.done = true
+        th.vals = vs
+        self.crew().threads[usize(self.crew().now)] = th
+
+        for k in th.locals
+            self.mem.kill(k, "its thread ended")
+
+        var all: Buf[IVal] = buf()
+        var returned = true
+        var ended = true
+
+        for t in self.crew().threads
+            if !t.done then ended = false
+
+            if t.entry
+                if !t.done || t.left then returned = false
+                else all.extend(t.vals.view())
+
+        if returned then Some(EReturned(all)) else if ended then Some(EExited(0)) else None
+    end after
+
     // -- atomics -----------------------------------------------------------------------------------
+
+    // `eval` of an operation in a run of several threads: an atomic access moves its bytes unrecorded,
+    // and is then recorded whole with what it synchronises with.
+    private eval_shared(*self, op: Op, args: Buf[IVal]) -> Res
+        val r = self.races()
+
+        op match
+            OpFence(o, signal) ->
+                if !signal then r.fence(o)
+
+                return RVals(buf())
+            OpLoadAtomic(_, _, _, _) -> ()
+            OpStoreAtomic(_, _, _) -> ()
+            OpRmw(_, _, _, _) -> ()
+            OpCmpxchg(_, _, _, _, _) -> ()
+            OpLoadAtomicPair(_, _, _, _) -> ()
+            OpStoreAtomicPair(_, _, _) -> ()
+            OpCmpxchgPair(_, _, _, _, _) -> ()
+            _ -> return self.eval(op, args)
+
+        r.paused = true
+
+        val res = self.eval(op, args)
+
+        r.paused = false
+
+        val vs = res match
+            RVals(vs) -> vs
+            _ -> return res
+        // A `cmpxchg` that stores nothing is a load of its failure ordering.
+        val stored = !vs.is_empty() && vs[vs.len() - 1].w[0] == 1
+        val (p, bits, kind, o) = op match
+            OpLoadAtomic(_, o, _, _) -> (args[0], vs[0].bits, AtLoad, o)
+            OpStoreAtomic(o, _, _) -> (args[1], args[0].bits, AtStore, o)
+            OpRmw(_, o, _, _) -> (args[0], args[1].bits, AtUpdate, o)
+            OpCmpxchg(ok, fail, _, _, _) -> (args[0], args[1].bits, if stored then AtUpdate else AtLoad, if stored then ok else fail)
+            OpLoadAtomicPair(_, o, _, _) -> (args[0], 2 * vs[0].bits, AtLoad, o)
+            OpStoreAtomicPair(o, _, _) -> (args[2], 2 * args[0].bits, AtStore, o)
+            OpCmpxchgPair(ok, fail, _, _, _) -> (args[0], 2 * args[1].bits, if stored then AtUpdate else AtLoad, if stored then ok else fail)
+            _ -> return res
+
+        op match
+            OpCmpxchg(_, _, true, _, _) -> self.unshown(() -> "a `cmpxchg.weak` failing spuriously")
+            OpCmpxchgPair(_, _, true, _, _) -> self.unshown(() -> "a `cmpxchg.weak` failing spuriously")
+            _ -> ()
+
+        val race = self.synced(p, store_bytes(bits), kind, o)
+
+        if race != "" then RUb(4, race) else res
+    end eval_shared
+
+    // The race an atomic access of `n` bytes at `p` makes, or "", after what it synchronises with.
+    private synced(*self, p: IVal, n: u64, kind: AtomicKind, o: Ordering) -> string
+        val a = self.mem.at(p.prov - 1)
+
+        if o != OrSeqCst then self.unshown(() -> s"what `${ordering_name(o)}` allows beyond an interleaving")
+
+        self.races().atomic(p.prov - 1, a.name, addr_of(p) - a.base, n, kind, o)
+
+    // Marks a run of several threads as having met something the machine may do that no interleaving does,
+    // so no set of its runs is complete (D2259): one sampled choice point, however often.
+    private unshown(*self, what: &Fn() -> string)
+        if self.crew().weakened then return
+
+        self.crew().weakened = true
+
+        val _ = self.choose(1, true, what)
+
+    // `generic_atomic`, and in a run of several threads the accesses it makes: an atomic one of the
+    // object, and plain ones of the caller's buffers, read before it and written after it.
+    private generic_call(*self, name: string, args: Buf[IVal]) -> Res
+        if !self.many then return self.generic_atomic(name, args)
+
+        val r = self.races()
+
+        r.paused = true
+
+        val res = self.generic_atomic(name, args)
+
+        r.paused = false
+
+        val vs = res match
+            RVals(vs) -> vs
+            _ -> return res
+        val n = length(args[0])
+
+        if n == 0 then return res
+
+        val o = c_ordering(args[args.len() - 1].w[0])
+        val equal = !vs.is_empty() && vs[0].w[0] == 1
+        val who = s"@${name}'s"
+        val race = name match
+            "__atomic_load" -> first_of([self.synced(args[1], n, AtLoad, o), self.touched(args[2], n, true, s"${who} destination")])
+            "__atomic_store" -> first_of([self.touched(args[2], n, false, s"${who} source"), self.synced(args[1], n, AtStore, o)])
+            "__atomic_exchange" ->
+                first_of([self.touched(args[2], n, false, s"${who} source"), self.synced(args[1], n, AtUpdate, o), self.touched(args[3], n, true, s"${who} destination")])
+            _ ->
+                val expected = self.touched(args[2], n, false, s"${who} expected value")
+
+                if equal then first_of([expected, self.touched(args[3], n, false, s"${who} source"), self.synced(args[1], n, AtUpdate, c_ordering(args[4].w[0]))])
+                else first_of([expected, self.synced(args[1], n, AtLoad, o), self.touched(args[2], n, true, s"${who} expected value")])
+
+        if race != "" then RUb(4, race) else res
+    end generic_call
 
     // The generic `__atomic_*` function `name` (`docs/interpreter.md § Calls out of the module`, D71)
     // on `args`: `n` bytes moved whole between the object and the caller's buffers, each call one
@@ -1044,8 +1579,8 @@ private struct Machine
             else one(ptr_val(self.pb(), self.low(args[1]), args[0].prov))
         OpLoad(t, align, _) -> self.load_of(op, t, args[0], align)
         OpStore(align, _) -> self.mem.store(args[0], args[1], align)
-        // One thread runs, so an atomic access is the plain access of its bytes and a fence orders
-        // nothing (`docs/interpreter.md § Threads`).
+        // Threads run one at a time, so an atomic access moves its bytes as a plain one does and a fence
+        // moves nothing; `eval_shared` adds what they synchronise (`docs/interpreter.md § Threads`).
         OpLoadAtomic(t, _, align, _) -> self.load_of(op, t, args[0], align)
         OpStoreAtomic(_, align, _) -> self.mem.store(args[0], args[1], align)
         OpRmw(k, _, align, _) -> self.rmw(k, args[0], args[1], align)
@@ -1193,7 +1728,7 @@ private struct Machine
             OpVaCopy -> return self.settle(fr, i, self.va_copy(args[0], args[1]))
             // An ended list holds poison, so reading or copying it again is caught.
             OpVaEnd -> return self.settle(fr, i, self.mem.store(poison_ptr(self.pb()), args[0], 1))
-            op -> return self.settle(fr, i, self.pend(op, args, self.eval(op, args)))
+            op -> return self.settle(fr, i, self.pend(op, args, if self.many then self.eval_shared(op, args) else self.eval(op, args)))
 
         None
     end step
@@ -1227,17 +1762,27 @@ private struct Machine
     // Runs until the program ends or a limit is reached.
     run(*self) -> End
         loop
+            if self.many
+                self.schedule() match
+                    Some(e) -> return e
+                    None -> ()
+
             val fr = self.frames[self.frames.len() - 1]
             val c = fr.cur[fr.cur.len() - 1]
             val i = fr.f.block_at(c.block).insts[usize(c.at)]
 
-            if self.steps == self.opts.max_steps then return EInconclusive(s"the step limit of ${self.opts.max_steps} operations was reached")
+            // Threads that wait for each other by spinning end here too, so each is named with its place.
+            if self.steps == self.opts.max_steps
+                return EInconclusive(s"the step limit of ${self.opts.max_steps} operations was reached${if self.many then ": " + self.threads_text() else ""}")
 
             self.steps += 1
 
-            self.step(fr, i) match
+            val e = self.step(fr, i)
+
+            (if self.many then self.after(e) else e) match
                 Some(e) -> return e
                 None -> ()
+    end run
 
     // The value of constant `c`: an integer, an `f32` or `f64`, a pointer, poison of any of them, or a
     // value of another type.
@@ -1272,22 +1817,16 @@ private struct Machine
     // the run's end if one cannot be.
     lay_out(*self) -> Option[End]
         for g in self.m.globals
-            // A layout global takes its layout's size and the stricter of the two alignments.
-            val (size, align) = g.layout match
-                Some(l) ->
-                    val ly = self.m.layout_at(l)
+            // A layout global takes its layout's size.
+            val size = g.layout match
+                Some(l) -> self.m.layout_at(l).size
+                None -> self.m.type_at(g.ty) match
+                    TInt(n) -> store_bytes(n)
+                    TFloat(f) -> store_bytes(float_bits(f))
+                    TPtr(_) -> store_bytes(self.pb())
+                    _ -> return Some(EError(s"@${g.name} is ${type_text(self.m, g.ty)}, which is not interpreted yet"))
 
-                    (ly.size, if u64(ly.align) > u64(g.align) then u64(ly.align) else u64(g.align))
-                None ->
-                    val n = self.m.type_at(g.ty) match
-                        TInt(n) -> store_bytes(n)
-                        TFloat(f) -> store_bytes(float_bits(f))
-                        TPtr(_) -> store_bytes(self.pb())
-                        _ -> return Some(EError(s"@${g.name} is ${type_text(self.m, g.ty)}, which is not interpreted yet"))
-
-                    (n, u64(g.align))
-
-            self.mem.alloc(s"@${g.name}", AkGlobal, size, align, 0) match
+            self.mem.alloc(s"@${g.name}", AkGlobal, size, self.global_align(g), 0) match
                 Ok(k) -> self.globals.push(k)
                 Err(limit) -> return Some(EInconclusive(limit))
 
@@ -1300,48 +1839,134 @@ private struct Machine
             self.consts.push(self.const_val(self.m.consts[k]))
 
         for x in 0..<self.m.globals.len()
-            val g = self.m.globals[x]
-            var a = self.mem.at(self.globals[x])
-
-            a.constant = g.constant
-
-            // A layout global's bytes are zero except where a piece writes.
-            g.pieces match
-                Some(ps) ->
-                    for j in 0..<a.size
-                        a.poisoned[usize(j)] = false
-
-                    for p in ps
-                        p.value match
-                            PvBytes(bs) ->
-                                for j in 0..<bs.len()
-                                    a.data[usize(p.offset) + j] = bs[j]
-                            PvConst(c) ->
-                                val n = self.const_bytes(self.m.const_at(c)) match
-                                    Some(n) -> n
-                                    None -> return Some(EError(s"@${g.name} holds a piece of ${type_text(self.m, const_type(self.m.const_at(c)))}, which is not interpreted yet"))
-                                val v = self.m.const_at(c) match
-                                    CFloat(_, ws) -> int_val(u32(n) * 8, ws)
-                                    _ -> self.consts[c.ix()]
-
-                                write_val(a, p.offset, v, n)
+            self.initialise(self.m.globals[x], self.globals[x]) match
+                Some(e) -> return Some(e)
                 None -> ()
-
-            g.init match
-                Some(c) ->
-                    // A float's bits are written as an integer's.
-                    val v = self.m.const_at(c) match
-                        CFloat(_, ws) -> int_val(u32(a.size) * 8, ws)
-                        _ -> self.consts[c.ix()]
-
-                    write_val(a, 0, v, a.size)
-                None -> if g.pieces.is_none() then a.external = true
-
-            self.mem.allocs[usize(self.globals[x])] = a
 
         None
     end lay_out
+
+    // The alignment of global `g`: a layout global's is the stricter of its own and its layout's.
+    private global_align(self, g: Global) -> u64 = g.layout match
+        Some(l) -> max(u64(self.m.layout_at(l).align), u64(g.align))
+        None -> u64(g.align)
+
+    // Writes global `g`'s initialiser to allocation `k`; the run's end if it cannot be.
+    private initialise(*self, g: Global, k: u32) -> Option[End]
+        var a = self.mem.at(k)
+
+        a.constant = g.constant
+
+        // A layout global's bytes are zero except where a piece writes.
+        g.pieces match
+            Some(ps) ->
+                for j in 0..<a.size
+                    a.poisoned[usize(j)] = false
+
+                for p in ps
+                    p.value match
+                        PvBytes(bs) ->
+                            for j in 0..<bs.len()
+                                a.data[usize(p.offset) + j] = bs[j]
+                        PvConst(c) ->
+                            val n = self.const_bytes(self.m.const_at(c)) match
+                                Some(n) -> n
+                                None -> return Some(EError(s"@${g.name} holds a piece of ${type_text(self.m, const_type(self.m.const_at(c)))}, which is not interpreted yet"))
+                            val v = self.m.const_at(c) match
+                                CFloat(_, ws) -> int_val(u32(n) * 8, ws)
+                                _ -> self.consts[c.ix()]
+
+                            write_val(a, p.offset, v, n)
+            None -> ()
+
+        g.init match
+            Some(c) ->
+                // A float's bits are written as an integer's.
+                val v = self.m.const_at(c) match
+                    CFloat(_, ws) -> int_val(u32(a.size) * 8, ws)
+                    _ -> self.consts[c.ix()]
+
+                write_val(a, 0, v, a.size)
+            None -> if g.pieces.is_none() then a.external = true
+
+        self.mem.allocs[usize(k)] = a
+        None
+    end initialise
+
+    // The values of `args`, thread `t`'s, each object one names made and added to `objects`; or the end of
+    // the run.
+    given(*self, t: usize, args: Buf[RunArg], objects: Buf[u32]) -> Result[Buf[IVal], End]
+        var vals: Buf[IVal] = buf()
+        // By argument, the allocation of the object it made, or `NO_OBJECT`.
+        var made: Buf[u32] = buf()
+        val whose = if t == 0 then "" else s"thread ${t + 1}'s "
+
+        for k in 0..<args.len()
+            made.push(NO_OBJECT)
+
+            args[k] match
+                RaValue(v) -> vals.push(v)
+                RaObject(bytes, align) ->
+                    val o = self.mem.alloc(s"the object of ${whose}argument ${k}", AkGlobal, u64(bytes.len()), u64(align), 0) match
+                        Ok(o) -> o
+                        Err(limit) -> return Err(EInconclusive(limit))
+                    val a = self.mem.at(o)
+
+                    for j in 0..<bytes.len()
+                        a.data[j] = bytes[j]
+                        a.poisoned[j] = false
+
+                    made[k] = o
+                    objects.push(o)
+                    vals.push(self.start(o))
+                RaAlias(index, offset) ->
+                    if usize(index) >= k || made[usize(index)] == NO_OBJECT then return Err(EError(s"${whose}argument ${k} names argument ${index}, which made no object before it"))
+
+                    vals.push(self.mem.moved(self.start(made[usize(index)]), offset))
+                RaGlobal(index, offset) ->
+                    if usize(index) >= self.m.globals.len() then return Err(EError(s"${whose}argument ${k} names global ${index}, and the module has ${self.m.globals.len()}"))
+
+                    vals.push(self.mem.moved(self.start(self.globals[usize(index)]), offset))
+
+        Ok(vals)
+    end given
+
+    // Starts the run's first functions, one a thread, each with its values.
+    begin(*self, fs: Buf[&Function], vals: Buf[Buf[IVal]]) -> Option[End]
+        self.new_frame(fs[0], vals[0]) match
+            Ok(fr) -> self.frames.push(fr)
+            Err(e) -> return Some(e)
+
+        for k in 1..<fs.len()
+            self.go_many()
+
+            self.new_thread(fs[k], vals[k], true) match
+                Ok(_) -> ()
+                Err(e) -> return Some(e)
+
+            val _ = self.races().begin()
+
+        // Which of several goes first is a pick too.
+        if self.many then self.crew().turn = SLICE
+
+        None
 end Machine
+
+// The first race of `races`, each "" when there was none.
+private first_of(races: []const string) -> string
+    for r in races
+        if r != "" then return r
+
+    ""
+
+// The ordering C's number `o` for a memory order names; `consume`, 1, is `acquire`.
+private c_ordering(o: u64) -> Ordering = o match
+    0 -> OrRelaxed
+    1 -> OrAcquire
+    2 -> OrAcquire
+    3 -> OrRelease
+    4 -> OrAcqRel
+    _ -> OrSeqCst
 
 // What `rmw.k` stores for old value `old` and operand `v`: `v` itself for `xchg`, the integer
 // operation of its name in `wrap` mode for the rest, `nand` as `not` of `and`, and the float operation
@@ -1415,6 +2040,12 @@ host_sig(name: string, pb: u32) -> string = name match
     "__udivti3" -> "(i128, i128) -> i128"
     "__modti3" -> "(i128, i128) -> i128"
     "__umodti3" -> "(i128, i128) -> i128"
+    "pthread_create" -> "(ptr, ptr, ptr, ptr) -> i32"
+    "pthread_join" -> "(ptr, ptr) -> i32"
+    "pthread_detach" -> "(ptr) -> i32"
+    "pthread_exit" -> "(ptr)"
+    "pthread_self" -> "() -> ptr"
+    "pthread_equal" -> "(ptr, ptr) -> i32"
     _ -> wide_conversion(name) match
         Some((true, _, f)) -> s"(i128) -> f${f}"
         Some((false, _, f)) -> s"(f${f}) -> i128"
@@ -1511,6 +2142,12 @@ private wide_divide(name: string, k: DivKind, args: Buf[IVal]) -> Res
         RVals(vs) -> two(int_val(64, of_u64(64, vs[0].w[0])), int_val(64, of_u64(64, vs[0].w[1])))
         _ -> r
 
+// Where operation `i` of `f` is, as `Machine.where` says it.
+where_at(m: &Module, f: &Function, i: InstId) -> Where
+    val n = f.inst_at(i)
+
+    Where(f.func_at_loc(n.loc), op_name(n.op), loc_text(m, f, n.loc))
+
 // Location `l` of `f`: `3:5`, `"f.c":3:5` when it names a file, or `nowhere`.
 loc_text(m: &Module, f: &Function, l: LocId) -> string
     if l == NOWHERE then return "nowhere"
@@ -1585,6 +2222,25 @@ struct Scripted
 // `run_func_with`, taking alternative `script[k]` at choice point `k`, and 0 past the script's end
 // (`choice.sysl`).
 run_scripted(m: &Module, name: string, args: Buf[RunArg], opts: Options, script: Buf[u32]) -> Scripted
+    val entries: Buf[ThreadEntry] = buf()
+
+    entries.push(ThreadEntry(name, args))
+    run_threads_scripted(m, entries, opts, script)
+
+// A function a run of several threads starts one in, and its arguments, as `run_func_with` takes them; a
+// `RaAlias` names an argument of the same function.
+struct ThreadEntry
+    name: string
+    args: Buf[RunArg]
+
+// Runs the functions `entries` names at once, a thread each, thread 1 the first, over the module's one
+// memory (`docs/interpreter.md § Threads`, D2250): they start together, so nothing orders one with
+// another but what they synchronise. The run returns when each has, with their results in order. A
+// `RaGlobal` naming a thread-local global means thread 1's copy.
+run_threads(m: &Module, entries: Buf[ThreadEntry], opts: Options) -> FuncRun = run_threads_scripted(m, entries, opts, buf()).run
+
+// The function `name` of `m`, which can be run with `args`; or why it cannot.
+private runnable(m: &Module, name: string, args: Buf[RunArg]) -> Result[&Function, string]
     var found: Option[&Function] = None
 
     for k in 0..<m.funcs.len()
@@ -1592,17 +2248,17 @@ run_scripted(m: &Module, name: string, args: Buf[RunArg], opts: Options, script:
 
     val f = found match
         Some(f) -> f
-        None -> return stopped_run(EError(s"there is no function @${name}"), buf())
+        None -> return Err(s"there is no function @${name}")
 
-    if !f.is_defined() then return stopped_run(EError(s"@${name} has no body"), buf())
+    if !f.is_defined() then return Err(s"@${name} has no body")
 
     val pb = m.ptr_bits
 
-    if pb == 0 || pb > 64 || pb % 8 != 0 then return stopped_run(EError(s"pointers of ${pb} bits are not interpreted"), buf())
+    if pb == 0 || pb > 64 || pb % 8 != 0 then return Err(s"pointers of ${pb} bits are not interpreted")
 
     val params = m.sig_at(f.sig).params
 
-    if params.len() != args.len() then return stopped_run(EError(s"@${name} takes ${params.len()} parameters, and ${args.len()} were given"), buf())
+    if params.len() != args.len() then return Err(s"@${name} takes ${params.len()} parameters, and ${args.len()} were given")
 
     for k in 0..<params.len()
         val (bits, ptr, fp) = m.type_at(params[k]) match
@@ -1610,15 +2266,29 @@ run_scripted(m: &Module, name: string, args: Buf[RunArg], opts: Options, script:
             TPtr(_) -> (pb, true, false)
             TFloat(F32) -> (u32(32), false, true)
             TFloat(F64) -> (u32(64), false, true)
-            _ -> return stopped_run(EError(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, which is not interpreted yet"), buf())
+            _ -> return Err(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, which is not interpreted yet")
         val (given, is_ptr, is_fp, text) = args[k] match
             RaValue(v) -> (v.bits, v.ptr, v.fp, arg_type(v))
             _ -> (pb, true, false, "ptr")
 
         if bits != given || ptr != is_ptr || fp != is_fp
-            return stopped_run(EError(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, and the argument is ${text}"), buf())
+            return Err(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, and the argument is ${text}")
 
-    var mc = Machine(m, opts, buf(), buf(), rng(opts.seed, 0), 0, buf(), new_memory(pb, opts.max_bytes), buf(), buf(), 0)
+    Ok(f)
+end runnable
+
+// `run_threads`, taking alternative `script[k]` at choice point `k`, and 0 past the script's end.
+run_threads_scripted(m: &Module, entries: Buf[ThreadEntry], opts: Options, script: Buf[u32]) -> Scripted
+    if entries.is_empty() then return stopped_run(EError("no function was given to run"), buf())
+
+    var fs: Buf[&Function] = buf()
+
+    for t in entries
+        runnable(m, t.name, t.args) match
+            Ok(f) -> fs.push(f)
+            Err(why) -> return stopped_run(EError(why), buf())
+
+    var mc = Machine(m, opts, buf(), buf(), rng(opts.seed, 0), 0, buf(), new_memory(m.ptr_bits, opts.max_bytes), buf(), buf(), 0)
 
     mc.script = script
 
@@ -1626,49 +2296,22 @@ run_scripted(m: &Module, name: string, args: Buf[RunArg], opts: Options, script:
         Some(e) -> return stopped_run(e, mc.mem.places())
         None -> ()
 
-    var vals: Buf[IVal] = buf()
-    // By argument, the allocation of the object it made, or `NO_OBJECT`.
-    var made: Buf[u32] = buf()
+    var vals: Buf[Buf[IVal]] = buf()
+    // The allocation of each object an argument made.
+    var objects: Buf[u32] = buf()
 
-    for k in 0..<args.len()
-        made.push(NO_OBJECT)
-
-        args[k] match
-            RaValue(v) -> vals.push(v)
-            RaObject(bytes, align) ->
-                val o = mc.mem.alloc(s"the object of argument ${k}", AkGlobal, u64(bytes.len()), u64(align), 0) match
-                    Ok(o) -> o
-                    Err(limit) -> return stopped_run(EInconclusive(limit), mc.mem.places())
-                var a = mc.mem.at(o)
-
-                for j in 0..<bytes.len()
-                    a.data[j] = bytes[j]
-                    a.poisoned[j] = false
-
-                mc.mem.allocs[usize(o)] = a
-                made[k] = o
-                vals.push(ptr_val(pb, a.base, o + 1))
-            RaAlias(index, offset) ->
-                if usize(index) >= k || made[usize(index)] == NO_OBJECT then return stopped_run(EError(s"argument ${k} names argument ${index}, which made no object before it"), mc.mem.places())
-
-                val o = made[usize(index)]
-
-                vals.push(ptr_val(pb, (mc.mem.at(o).base +% offset) & mc.mem.top(), o + 1))
-            RaGlobal(index, offset) ->
-                if usize(index) >= m.globals.len() then return stopped_run(EError(s"argument ${k} names global ${index}, and the module has ${m.globals.len()}"), mc.mem.places())
-
-                val g = mc.globals[usize(index)]
-
-                vals.push(ptr_val(pb, (mc.mem.at(g).base +% offset) & mc.mem.top(), g + 1))
-    end for
+    for t in 0..<entries.len()
+        mc.given(t, entries[t].args, objects) match
+            Ok(vs) -> vals.push(vs)
+            Err(e) -> return stopped_run(e, mc.mem.places())
 
     val before = u32(mc.mem.allocs.len())
 
     mc.mem.pad = opts.pad
 
-    mc.new_frame(f, vals) match
-        Ok(fr) -> mc.frames.push(fr)
-        Err(e) -> return stopped_run(e, mc.mem.places())
+    mc.begin(fs, vals) match
+        Some(e) -> return stopped_run(e, mc.mem.places())
+        None -> ()
 
     val e = mc.run()
     var images: Buf[MemImage] = buf()
@@ -1678,18 +2321,17 @@ run_scripted(m: &Module, name: string, args: Buf[RunArg], opts: Options, script:
 
         if !a.external then images.push(MemImage(a.name, a.data, a.poisoned, a.frag))
 
-    for o in made
-        if o != NO_OBJECT
-            val a = mc.mem.at(o)
+    for o in objects
+        val a = mc.mem.at(o)
 
-            images.push(MemImage(a.name, a.data, a.poisoned, a.frag))
+        images.push(MemImage(a.name, a.data, a.poisoned, a.frag))
 
     val run = FuncRun(Outcome(mc.out, e, mc.mem.places(), mc.choices), before, images)
 
     Scripted(run, mc.counts, mc.choices > u64(MAX_POINTS), mc.sampled)
-end run_scripted
+end run_threads_scripted
 
-// What `run_func_with` holds for an argument that made no object.
+// What `Machine.given` holds for an argument that made no object.
 private val NO_OBJECT: u32 = 0xffffffff
 
 // `emit run`: parses `text`, verifies it, and runs its entry function with no arguments.

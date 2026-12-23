@@ -139,8 +139,8 @@ threads, once flags and keys, and every function is `static inline` over libSyst
 declared by the SDK's `<pthread.h>`, which the header includes (D640, D780). Errors map to §7.26's answers per function (D642); `mtx_timedlock`, which
 Darwin's pthreads lack, tries and naps until the deadline (D643); results travel through a trampoline
 as the thread's `void *` (D644); `thrd_exit` in the first thread lets the others finish (D645). The
-reference interpreter refuses the first pthread call by name (D646), so threaded programs are tested
-natively. `__STDC_NO_THREADS__` is not defined (D647). **Decided (Claude, 2026-12-13, D640–D647).**
+reference interpreter runs the `thrd_*` functions but `thrd_sleep` and `thrd_yield` (D2252) and refuses the
+first other pthread call by name (D646), so programs with mutexes are tested natively. `__STDC_NO_THREADS__` is not defined (D647). **Decided (Claude, 2026-12-13, D640–D647).**
 
 ## Where lowering sits
 
