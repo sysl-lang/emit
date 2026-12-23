@@ -296,7 +296,7 @@ and unions valid only in a scope, which are not needed.)*
   (D700).
 - **Rules read facts in their side conditions, and only read them** (D693): a variable's bits known 0
   under a mask, two variables with no bit in common, a comparison the facts decide, a variable never
-  poison. Both proof tiers take a fact as "poison, or so", so the rule is tried on a poison input too.
+  poison. Both tiers that prove such rules take a fact as "poison, or so", so the rule is tried on a poison input too.
   Fifty-two rules read facts (D699); with the 88 before, the table has 140.
 - **A value its facts pin to one number is that number** (D695), and a comparison its operands'
   facts decide is its constant.
@@ -501,14 +501,36 @@ Three proof tiers, the same three as selection rules have (D153), and a rule sta
 |---|---|---|
 | exhaustive | every input, poison included, at every width from `i1` to `i8` (`i4` for rules of three or more variables), run through the interpreter's own operation semantics | those widths |
 | solver | both sides as bit-vector terms with a poison bit each, refinement checked by z3 on SMT-LIB written from the rule (**Decided (Claude, 2026-12-12, D347)**; this row said `sysl prove` through Why3, which would put a third statement of the semantics between the rule and the solver), at 1, 8, 16, 32 and 64 bits | those widths, up to the widest the rule records |
-| generic | a proof over integers modulo 2ᴺ with N a variable, for the rules that are ring or lattice identities | every width |
+| generic | the two sides brought to one normal form over the integers, by an argument that names no width, for the rules that are ring or bitwise identities (**Decided (Claude, 2026-12-22, D2270)**) | every width |
 
-**A rule fires only at a width it is proved for** (D343): every type a match touches is within the
-exhaustive tier, or every one is a solver width the rule records. That is every width legal IR has
-on current targets but 128; an `i13` or an `i100` before legalisation gets no rule until the generic
-tier exists. That costs little — odd widths are rare and are legalised to proved widths — and it
-means the proof and the use cannot drift apart. Both tiers run in every `sysl test`; the solver's
-needs `z3` on `PATH`.
+**A rule fires only at a width it is proved for** (D343): the generic tier proves it, or every type a
+match touches is within the exhaustive tier, or every one is a solver width the rule records. So the
+proof and the use cannot drift apart. All three tiers run in every `sysl test`; the solver's needs
+`z3` on `PATH`.
+
+**The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 74 of the table's 140 rules, so they
+fire at `i13`, `i100` and `i128` as at `i32`. Its normal form is a polynomial with integer
+coefficients whose unknowns are the rule's variables and the `and`s of them:
+
+- **An integer identity holds modulo every 2ᴺ**, which settles `add`, `sub`, `mul` and `neg`. A
+  coefficient is kept exactly, and one that does not fit 128 bits is refused: if it wrapped,
+  `x * 2³² * 2³²` would be 0, which it is at every width the solver lists and is not at 100.
+- **A bit function is the same function at each position**, so its word is a sum over positions of
+  2ʲ times an integer polynomial in the bits: `x | y` is `x + y - (x & y)`, `x ^ y` is
+  `x + y - 2(x & y)`, and `not x` is `-1 - x`. Bitwise identities, and mixed ones such as
+  `~x + 1 = -x` and `(x & y) + (x | y) = x + y`, are then the same comparison. An operand of `and`,
+  `or` or `xor` must be a bit function, which the form decides by trying each assignment of bits: a
+  sum with carries is refused, and so is a literal other than 0 and -1.
+- **A shift is a multiplication only where its amount cannot reach the width**: by 0, or by `ctz C`
+  under the condition that `C` is a power of two. `x + x => x << 1` is refused, being wrong at `i1`.
+- **`cmp` of two equal forms, and a `select` that is settled or whose arms are equal**, need no width.
+- **Poison is proved beside the value.** The form is what a side is where it is not poison. The right
+  side may hold no `poison`-mode arithmetic, and a variable that can make it poison must always make
+  the left side poison too. The two sides' types must agree by what the left side alone says.
+
+The other rules keep their listed widths: division and remainder, which are no ring operations; `ext`
+and `trunc` chains, whose types are of several widths; and the rules that read facts, which nothing
+keeps above 64 bits.
 
 ### Why EMIT's modes make this cleaner than LLVM's history
 
@@ -739,7 +761,8 @@ after `promote` at `-O1`, ending the checked stage `StRewritten`:**
   from, users before operands (D1090), since what the loop phase picks for a value may be younger
   than the value's users;
 - rules as one term language (D342), 88 of them (140 with the rules that read facts, D699), each proved by the exhaustive tier in every
-  `sysl test` and by the solver tier at the widths it records (D343, D347);
+  `sysl test` and by the solver tier at the widths it records (D343, D347), and 74 by the generic
+  tier at every width (D2270);
 - the union audit in every checked compile and class consistency in the tests (D349); a test that
   every rule fires, and one that the table reversed writes the same number of operations.
 
@@ -747,7 +770,7 @@ after `promote` at `-O1`, ending the checked stage `StRewritten`:**
 rules that read them (built since, D690–D700, § Facts); partitions of memory and version parameters at joins (built since, D460–D466,
 § (g)); signed division by a
 power of two (built since for a dividend known not negative, D699); dropping the dead arm of a branch on a constant (a skeleton change); a target's cost
-table and frequency beyond loop depth; the fuzzer; a generic-tier proof for odd widths. A global's
+table and frequency beyond loop depth; the fuzzer; a generic-tier proof for odd widths (built since, D2270). A global's
 address and a wide immediate are constants of the IR, not operations, so the selector still
 rebuilds them at each use inside a loop: that half of cause 2 is selection's, in (d).
 
@@ -833,7 +856,7 @@ poison where the original was merely unused. Two flags say what does not wrap:
 - **Hoisting** is elaboration's placement rule and needs nothing else, once `rotate` has given
   each loop a preheader that runs only when the body does.
 
-**What holds a loop union (D405).** A rule's union is proved by the two tiers; a recurrence union
+**What holds a loop union (D405).** A rule's union is proved by the rule's tiers; a recurrence union
 joins a node to a new leaf and cannot be. Its soundness is the induction over arrivals above, and
 it is checked twice, both times through the judgment the phase records when it makes the union
 (§ Correctness item 8). The audit, in every checked compile, holds the judgment to the records and
