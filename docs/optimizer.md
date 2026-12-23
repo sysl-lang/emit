@@ -280,8 +280,8 @@ nodes** — in the graph so they can be matched and merged, placed only where a 
 - **A `trap`-mode operation** stays at its skeleton position. A second identical one dominated by
   the first cannot trap, so it takes the first's value. A fact that proves it cannot trap (below)
   gives it a `poison`-mode alternative, which is pure and keeps the proved fact in its name. A
-  trap is never removed, introduced or moved across a `sync`, a call or a write to memory that may
-  escape.
+  trap is never removed, introduced or moved across a `sync` or a call. A store may move past one where the
+  run then stops, since memory is no part of how a trapping run ends (D14, D2449).
 - **`freeze`** may be merged, and is placed once, at a point dominating every use, never deeper in
   a loop nest than it was (`ir.md § Poison and freeze`). It is never rematerialised.
 - **A non-pointer load keeps `exposes`** until promotion or the alias analysis proves its bytes
@@ -373,6 +373,7 @@ conventional passes, a short fixed list, run in a fixed order before the build.
 | `sccp` | sparse conditional constant propagation: the one optimistic analysis, which an acyclic graph cannot do across a back edge | `-O1` |
 | `simplify-cfg` | removes unreachable blocks, merges straight-line blocks, turns a two-armed `if` of pure values into `select` when the arms are cheap | `-O1` |
 | `rotate` | rewrites a loop tested at the top into a guarded loop tested at the bottom, so the loop has a preheader that runs only when the body does | `-O1` |
+| `carry` | keeps a location a loop reads and writes at one address in a register round the loop (§ (c) Loops, D2445) | `-O1` |
 | `dse` | deletes a store whose version is overwritten before any read | `-O1` |
 | `unswitch`, `unroll`, `vectorise` | loop transformations that copy a body | `-O2`, later |
 
@@ -1006,6 +1007,60 @@ anything of higher degree (D402); trip counts for steps other than ±1 and for l
 a value, and exits of plain-block loops (D403); rotation of plain-block cycles and of tests with
 effects (D400); block layout that makes a rotated latch one branch.
 
+**Locations carried round a loop. Decided and built (Claude, 2026-12-23, D2445–D2453), in `opt/`'s
+`carry.sysl`.** The skeleton pass `carry` runs between `rotate` and `egraph`. For `*out += a[i]` through a
+`restrict` pointer it leaves
+
+```
+%0 = load i32, %out, align 4
+loop 'l (%i = i32 0, %1 = %0) {
+    …
+    %y = add.poison.s %1, %x
+    …
+    if %c {
+        store %y, %out, align 4
+        break 'l
+    }
+    continue 'l %j, %y
+}
+```
+
+It gives the location a stack slot, points the loop's accesses at the slot, and lets `promote` make the slot a
+parameter. What it decides is about memory alone:
+
+- **Which locations** (D2446): an address the loop does not change, of one type, where every other access of
+  the loop is apart by rules 1, 2, 3 or 5 below or both only read. Volatile and atomic accesses, fences, calls and
+  exposes block all but a slot whose address never escapes.
+- **The store after** (D2447) is made on each way out, only where the loop stored. If only some paths there did,
+  an `i1` beside the value says which, and the store is under an `if`. So a loop that stores nothing writes
+  nothing: the memory may be read-only or another thread's. A location this thread stored just before the loop needs no flag.
+- **The load before** (D2448) is made only where the loop may read first, and only where the bytes are known to be there
+  and the loop's own: an unescaped slot, an access that dominates the loop with nothing between that frees or orders, or
+  one every path from the loop's top reaches. A global is no such proof, since another thread may be writing it.
+- **Traps** (D2449) do not keep a location in memory, as memory is no part of how a trapping run ends.
+- **Registers** (D2450): the most worth first, into what the description's banks have left after what the loop
+  reads and carries already, and 4 spare; only the registers a call keeps, where the loop calls.
+- **The outermost loop first** (D2451). Against LLVM and GCC: D2452. What is left out: D2453.
+
+**Measured (`carry`):** instructions retired at `-O1` on M5 Pro, best of three, the base `970e039` and this step. The fifteen bench
+programs compile to the same object, byte for byte: nothing in them qualifies. Compiling them retires
+0.3 % more. Nine kernels written for the rule, in millions of instructions and bytes of code:
+
+| kernel | before | after | | bytes before | after |
+|:--|--:|--:|--:|--:|--:|
+| `sum` through `restrict` | 668 | 504 | −25 % | 268 | 268 |
+| `fields`: a count, a total, a least and a greatest in a struct | 1487 | 1159 | −22 % | 368 | 408 |
+| `nested`: a total round two loops, a row's round one | 1168 | 845 | −28 % | 356 | 356 |
+| `globals`: two `static` counters, one under a condition | 1610 | 1118 | −31 % | 316 | 316 |
+| `sometimes`: two stores under a condition, one with a flag | 1323 | 1282 | −3 % | 424 | 428 |
+| `many`: 32 fields of a struct | 749 | 602 | −20 % | 964 | 1008 |
+| `short`: one or two trips | 391 | 382 | −2 % | 288 | 288 |
+| `neg_hist`: a table indexed by the data | 1077 | 1077 | same object | 260 | 260 |
+| `neg_alias`: a pointer that may meet the array; a call in the loop | 790 | 790 | same object | 404 | 404 |
+
+The bytes `fields` and `many` gain are the stores after the loop. `many` carries what fits the registers and leaves
+the rest in memory.
+
 **Measured** (`bench.md`'s method, twelve kernels, M5 Pro, a machine doing other work): three runs of
 the merge base `629c381` and three of this step, alternated in one job so both saw the same load.
 Run time against clang -O2 at `-O1` is 1.71–1.73× against 1.75–1.78× before, a gain about the size
@@ -1206,8 +1261,8 @@ instructions to 455. Four kernels written for the rule (a scaled copy, a sum thr
 of three rows reached through a pointer to pointers) go from 264 to 261, and one run of each build on a machine
 doing other work takes 77 and 73 ms, 119 and 112, 76 and 70, and 146 and 76. The loads that leave the loop are the
 two fields of the scale, axpy's factor and the three row pointers. The sum is the same code in both builds,
-still loading and storing its total each time round, since no pass moves a store out of a loop; so its 7 ms
-is the measurement's error, and only the last kernel's gain is more than that.
+still loading and storing its total each time round, since no pass moved a store out of a loop when this was
+measured (`carry` does now, § (c)); so its 7 ms is the measurement's error, and only the last kernel's gain is more than that.
 
 **Not built, each sound to leave out:** rule 4, as the IR carries no classes; `nocapture`, so any address passed to a
 call escapes; partitions for `alloca`s; the recurrence facts and the scoped truths in rule 3, since
@@ -1303,7 +1358,7 @@ skeleton pass, each pinning rule and each budget has its own tests. On top of th
    sessions of earlier rounds and audits them too, each finding prefixed `round N:` (D1154).
 9. **The passes outside the e-graph are checked by translation validation** (D1380–D1387).
    **Decided (Claude, 2026-12-17, D1380):** every function a pass rewrites — `promote` with `split`'s
-   decisions, `rotate`, `inline` on the caller with its callees in the module, `constant-globals`,
+   decisions, `rotate`, `carry`, `inline` on the caller with its callees in the module, `constant-globals`,
    and the `egraph` and `back` sessions end to end — is run through the interpreter before and after
    on eight sampled arguments (boundary integers and floats, poison, seeded random values, fresh
    objects, an aliasing pointer, `null`, a writable global; D1381). The trace, the ending, the
