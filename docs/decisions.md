@@ -15117,3 +15117,36 @@ surrogate or a value past U+10FFFF with `EILSEQ` at the unit that cannot follow,
 `<stdatomic.h>`, `<stdint.h>`, `<float.h>` and `<uchar.h>` state `__STDC_VERSION_*_H__` as 202311L under C23
 only. `<stdint.h>`'s width macros are C23's alone, as `<limits.h>`'s are (D1705). Under C17 clang marks
 `ATOMIC_VAR_INIT` deprecated and warns at each use; cmit does not.
+
+## D2315. The address of a spilled argument's slot may stand among the `arg`s
+*2026-12-23 · `mir.md` § The verifier, for MIR (extends D139, D164)*
+
+**Question:** an argument that is spilled is stored beside its `arg`. Where the slot is further from `sp`
+than the store encodes (32760 bytes for a doubleword, 16380 for a word, and 256 below `x29` in a function
+whose `sp` moves) the frame pass builds its address in `x16` just before the store, so between two `arg`s,
+and the verifier refused the function. Is the order wrong, or the rule?
+**Decision:** the rule. What an `arg` must follow is nothing that writes its register, and `x16`, which
+allocation never hands out, carries no argument. The level now also accepts, among the `arg`s, a distance
+from `sp` or `x29` (`add.x sp + 32768`) and the rest of a distance added to one or subtracted from it. Both are
+the frame pass's alone, so a selected or allocated function is held to what D139 said: a slot's address
+still by name, and any other arithmetic, are refused as before.
+**Alternatives:** *Store the spilled arguments after the last `arg`* — each would keep its register until
+then, a pressure the spiller's plan did not count, and a copy of a later argument may already hold that
+register; *build one base for all of them before the first `arg`* — a special case in the frame pass,
+to save an addition a store in a frame of more than 16 KB, that this rule would have to admit all the same; *accept any operation* — loses the check
+on selection.
+**Why:** the code was right, and the run of it agrees with the IR's for every kind of argument.
+
+## D2316. The final checker holds each argument's register until its `arg`
+*2026-12-23 · `mir.md` § The verifier, for MIR (D370)*
+
+**Question:** D139 and D2315 list operations by kind, and a kind says nothing of the register written. What
+proves that none of them takes an argument that has not been read?
+**Decision:** the frame checker does (`final_arrivals`): `arg: x1 was written by `add.x` before the argument
+in it was read`. The checker of live values cannot: before its `arg` an argument is not a value, so a
+temporary that dies before the `arg` clashes with nothing.
+**Alternatives:** *Make the arguments the entry block's parameters*, live from the top in their registers —
+the better form, since both rules would follow from liveness, and a change to every target's selector, the
+allocator, the interpreters and the text, for its own piece of work; *the shared checker, by the `arg` role* —
+A64 does not fill that role, which would also move its prologue below the `arg`s.
+**Revisit when:** the entry's arguments become its block parameters.
