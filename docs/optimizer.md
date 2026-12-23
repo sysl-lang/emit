@@ -1134,6 +1134,15 @@ origin again from its operation and every value passed, and refuses a partition 
 out. The samples are not held to rule 5: two parameters may be sampled at one address, which the promise
 answers with poison, not by keeping them apart.
 
+**Measured (rule 5):** at `-O1` the fifteen bench programs and every corpus program that says no
+`restrict` compile to the same object, byte for byte, as before. `conform/corpus/restrict.c` goes from 458
+instructions to 455. Four kernels written for the rule (a scaled copy, a sum through a pointer, axpy, and a sum
+of three rows reached through a pointer to pointers) go from 264 to 261, and one run of each build on a machine
+doing other work takes 77 and 73 ms, 119 and 112, 76 and 70, and 146 and 76. The loads that leave the loop are the
+two fields of the scale, axpy's factor and the three row pointers. The sum is the same code in both builds,
+still loading and storing its total each time round, since no pass moves a store out of a loop; so its 7 ms
+is the measurement's error, and only the last kernel's gain is more than that.
+
 **Not built, each sound to leave out:** rule 4, as the IR carries no classes; `nocapture`, so any address passed to a
 call escapes; partitions for `alloca`s; the recurrence facts and the scoped truths in rule 3, since
 the walk runs during the build and the loop phase after it (D463); a walk through a join, and one
