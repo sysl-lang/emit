@@ -266,7 +266,7 @@ signed division check is `cmn b, 1` and `negs a` (which overflows exactly at the
 product's high half with `tst`. `popcnt` is counted in a SIMD register: `fmov`, `cnt v.8b`,
 `addv b` and `fmov` back, through the `s` view up to 32 bits and the `d` view at 64; a wider value is
 the sum of its 64-bit limbs' counts, which legalisation writes. **Decided (Claude, 2026-12-22,
-D2100):** this sequence.
+D2140):** this sequence.
 `copy` and `fill` of a constant length up to 64 bytes are inline, every load before every store;
 longer or unknown lengths call `memcpy`, `memmove` or `memset`. **Decided (Claude, 2026-12-10,
 D123):** the checked sequences and trap blocks. **Decided (Claude, 2026-12-10, D126):** `copy` and

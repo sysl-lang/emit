@@ -14608,7 +14608,7 @@ identifier"), refuses a third argument, and warns that the second is not the las
 it is neither expanded nor evaluated, so cmit takes anything there silently. An array parameter's outermost size
 is now evaluated on entry to a definition, as clang does (`int a[n++]`); cmit used to drop it.
 
-## D2100. A64 counts bits with `cnt` and `addv`, at the operand's own view
+## D2140. A64 counts bits with `cnt` and `addv`, at the operand's own view
 *2026-12-22 · `aarch64.md` § Data layout*
 
 **Question:** AArch64's scalar registers have no population count (before CSSC). How is `popcnt` selected?
@@ -14624,8 +14624,8 @@ split. `cnt v.16b` waits for vectors.
 **Why:** it is the shortest sequence on the baseline, and each step is an ordinary MIR form the allocator,
 the proofs and the encoder already understand.
 
-## D2101. The fuzzer writes `popcnt` under the back end's limits
+## D2141. The fuzzer writes `popcnt` under the back end's limits
 *2026-12-22 · `interpreter.md` § The fuzzer · supersedes D1013's `popcnt` clause*
 
-**Decision:** `Config.limits` no longer keeps `popcnt` out: selection compiles it (D2100).
+**Decision:** `Config.limits` no longer keeps `popcnt` out: selection compiles it (D2140).
 **Why:** D1013 names each limit so that it goes when the back end grows the feature.

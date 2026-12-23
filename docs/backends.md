@@ -794,7 +794,7 @@ A64.
   description-driven selector (`backend/select_desc.sysl`, D1510).
 - **Known failures** (D1557) are a machine's listed gaps, still run: a failure is counted apart, and a
   run that conforms, or an entry naming no program or path, fails the suite. A64 has none: `popcnt`
-  runs since selection counts in the SIMD registers (D2100), and `wide_args` since the convention
+  runs since selection counts in the SIMD registers (D2140), and `wide_args` since the convention
   places integers of 65 to 128 bits (D1761).
 
 ## Migrating the A64 member
