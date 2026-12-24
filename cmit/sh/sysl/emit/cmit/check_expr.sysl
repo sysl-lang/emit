@@ -1,7 +1,7 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
-import sysl.math.bigint.{BigInt, bit_length, div_rem, from_int, from_u64, shl, shr, to_u64}
+import sysl.math.bigint.{BigInt, bit_length, div_rem, from_int, from_real, from_u64, shl, shr, to_u64}
 import sysl.text.from_utf8_lossy
 import sh.sysl.parsing.Span
 
@@ -57,6 +57,11 @@ struct EInfo
     cobj: Option[usize] = None
     coff: u64 = 0
     cfold: bool = false
+    // Whether computing the constant it is meets something C leaves undefined — a value outside the range
+    // of its type, a left shift of a negative value: one more than the reason's index in
+    // `Checker.undefined`, or 0. The value is what the generated code would give; where a constant
+    // expression is required it is a constraint violation (§6.6p4).
+    undef: u32 = 0
 end EInfo
 
 einfo(ty: CType) -> EInfo = EInfo(ty)
@@ -191,6 +196,36 @@ private operand(e: Expr, k: usize) -> Option[Expr] = e.kind match
     Unary(op, x) -> if k == 0 && op != "&" && op != "++" && op != "--" then Some(x) else None
     _ -> None
 
+// The `undef` the operator `e` has from its operands (`v`): the first of those it evaluates that has one.
+// The right operand of `&&` or `||` its left one decides, and the arm of `?:` its condition does not
+// choose, are not evaluated (§6.6p3's note).
+private carried(e: Expr, v: Buf[EInfo]) -> u32 = e.kind match
+    Binary(op, _, _) ->
+        val decided = op == "&&" && truth(v[0]) == Some(false) || op == "||" && truth(v[0]) == Some(true)
+
+        if v[0].undef != 0 || decided then v[0].undef else v[1].undef
+    Cond(_, _, _) ->
+        if v[0].undef != 0 then
+            v[0].undef
+        else
+            truth(v[0]) match
+                Some(yes) -> if yes then v[1].undef else v[2].undef
+                None -> 0
+    Unary(_, _) -> v[0].undef
+    _ -> 0
+end carried
+
+// `r`, computed from a value whose `undef` is `u`: undefined for that reason if there is one, and as `r`
+// itself is if not.
+private undefined_as(r: EInfo, u: u32) -> EInfo
+    if u == 0 then return r
+
+    var out = r
+
+    out.undef = u
+    out
+end undefined_as
+
 // A node waiting for its operands: the values of those checked so far.
 private struct Pending
     e: Expr
@@ -241,8 +276,13 @@ impl Checker
         r
     end record
 
-    // The node `e` over its operands' values as checked (`v`).
-    private chained(*self, e: Expr, v: Buf[EInfo]) -> EInfo = e.kind match
+    // The node `e` over its operands' values as checked (`v`): undefined where an operand it evaluates is.
+    private chained(*self, e: Expr, v: Buf[EInfo]) -> EInfo
+        val r = self.operated(e, v)
+
+        undefined_as(r, carried(e, v))
+
+    private operated(*self, e: Expr, v: Buf[EInfo]) -> EInfo = e.kind match
         Binary(op, l, _) ->
             // The left operand of a comma is evaluated and its value discarded (§6.5.17p2).
             if op == "," then self.discarded(l)
@@ -288,8 +328,28 @@ impl Checker
             TArray(of, _, _) -> if v.whole then self.refuse_decay(v.reg) else EInfo(ptr_to(of), addr = v.stat)
             TFunc(_, _, _, _) -> EInfo(ptr_to(v.ty), addr = true, sym = v.sym)
             _ -> EInfo(unqual(v.ty), value = v.value, addr = v.addr, bits = v.bits, sym = v.sym, is_null = v.is_null, fval = v.fval, arith = v.arith,
-                ival = v.ival, cfold = v.cfold)
+                ival = v.ival, cfold = v.cfold, undef = v.undef)
     end convert
+
+    // `r`, a constant whose computation is undefined for the reason `why`.
+    @noinline
+    private undefined_by(*self, r: EInfo, why: string) -> EInfo
+        var out = r
+
+        self.undefined.push(why)
+        out.undef = u32(self.undefined.len())
+        out
+    end undefined_by
+
+    private outside(self, value: string, t: CType) -> string =
+        s"value ${value} is outside the range of representable values of type '${self.show(t)}'"
+
+    // Warns where `v`, written at `at`, is required to be a constant expression and its computation is
+    // undefined (§6.6p4); an error under `-pedantic-errors`. A header's are its own.
+    undefined_constant(*self, v: EInfo, at: Span)
+        if v.undef != 0 && !self.in_header(at) then
+            self.pedwarn(at, s"constant expression is undefined: ${self.undefined[usize(v.undef) - 1]}")
+    end undefined_constant
 
     // The `reg` of a `register` object written at `at`, a compound literal or a variable.
     @noinline
@@ -357,6 +417,8 @@ impl Checker
         if v.value.is_none() || v.arith then
             self.err(e.span, s"${what} must be an integer constant expression")
             return None
+
+        self.undefined_constant(v, e.span)
 
         Some((v.value.unwrap(), v.ty))
     end big_constant
@@ -834,7 +896,7 @@ impl Checker
             // The address of a `constexpr` object, or of a part of one, is the object's own.
             self.needs_memory(v)
 
-            return EInfo(ptr_to(v.ty), addr = v.stat)
+            return EInfo(ptr_to(v.ty), addr = v.stat, undef = v.undef)
 
         self.unary_of(op, self.rvalue(x), at)
     end unary
@@ -856,7 +918,8 @@ impl Checker
                 self.err(at, s"'*' cannot read through the pointer type '${self.show(v.ty)}'")
                 return bad()
 
-            return EInfo(t, lvalue = true)
+            // What an address constant points to has one again (`&*p`, §6.6p10).
+            return EInfo(t, lvalue = true, stat = v.addr)
 
         if op == "!" then
             if !is_scalar(v.ty) then
@@ -885,9 +948,9 @@ impl Checker
         val t = self.promoted(v)
 
         // The result is wrapped to `t` (`int_result`): `~` of an unsigned value is its complement in
-        // `t`'s width, and `-` of the most negative value is itself.
+        // `t`'s width, and `-` of the most negative value is itself, and undefined.
         v.value match
-            Some(n) -> self.int_result(t, if op == "-" then -n elif op == "~" then ~n else n, v.arith)
+            Some(n) -> self.in_range(t, if op == "-" then -n elif op == "~" then ~n else n, v.arith)
             None -> einfo(t)
     end unary_of
 
@@ -1036,17 +1099,36 @@ impl Checker
 
             val x = self.tables.target.wrap_value(k, a.value.unwrap())
             val n = usize(to_u64(c).unwrap())
+            val r = self.int_result(t, if op == "<<" then shl(x, n) else shr(x, n), arith)
 
-            return self.int_result(t, if op == "<<" then shl(x, n) else shr(x, n), arith)
+            // §6.5.8p4 leaves a left shift of a negative value undefined, and one whose value the type
+            // does not hold. As clang has it, a bit shifted into the sign's place is held: `1 << 31`.
+            if op == "<<" && self.tables.target.signed(k) then
+                if x.sign() < 0 then return self.undefined_by(r, s"left shift of negative value ${x}")
+
+                if shl(x, n) >= shl(from_int(1), usize(self.tables.target.bits(k))) then
+                    return self.undefined_by(r, "signed left shift discards bits")
+
+            return r
 
         val t = self.common_of(a, b)
 
         if a.value.is_none() || b.value.is_none() then return einfo(t)
 
         fold(self.tables.target, op, self.tables.int_kind(t), a.value.unwrap(), b.value.unwrap()) match
-            Some(n) -> self.int_result(t, n, arith)
+            Some(n) -> self.in_range(t, n, arith)
             None -> einfo(t)
     end binary
+
+    // The result `n` of an arithmetic operator in the integer type `t`, a constant: wrapped to `t`, which
+    // an unsigned type defines, and undefined where a signed one does not hold it (§6.5.1p5).
+    private in_range(*self, t: CType, n: BigInt, arith: bool) -> EInfo
+        val r = self.int_result(t, n, arith)
+
+        if r.value.unwrap() == n || !self.tables.target.signed(self.tables.int_kind(t)) then return r
+
+        self.undefined_by(r, self.outside(s"${n}", t))
+    end in_range
 
     // `p + n` or `p - n`: a pointer to a complete object type.
     private pointer_offset(*self, p: EInfo, n: EInfo, op: string, at: Span) -> EInfo
@@ -1263,7 +1345,10 @@ impl Checker
     private cast(*self, to: CType, x: Expr, at: Span) -> EInfo = self.cast_of(to, self.rvalue(x), x, at)
 
     // The checked operand `v` of the cast `(to)x` converted.
-    private cast_of(*self, to: CType, v: EInfo, x: Expr, at: Span) -> EInfo
+    @noinline
+    private cast_of(*self, to: CType, v: EInfo, x: Expr, at: Span) -> EInfo = undefined_as(self.converted_to(to, v, x, at), v.undef)
+
+    private converted_to(*self, to: CType, v: EInfo, x: Expr, at: Span) -> EInfo
         if is_error(to) || is_error(v.ty) then return bad()
 
         if is_void(to) then return einfo(t_void())
@@ -1318,7 +1403,14 @@ impl Checker
                 Some(f) ->
                     if k == Bool then return self.int_result(t, from_int(if truth(v).unwrap() then 1 else 0), !immediate)
 
-                    return self.int_result(t, value_of_float(self.tables.target, k, if is_imaginary(v.ty) then 0.0 else f), !immediate)
+                    val part = if is_imaginary(v.ty) then 0.0 else f
+                    val r = self.int_result(t, value_of_float(self.tables.target, k, part), !immediate)
+                    // The integral part must be a value of the type, an unsigned one too (§6.3.1.4p1).
+                    val held = from_real(part) match
+                        Some(n) -> self.tables.target.wrap_value(k, n) == n
+                        None -> false
+
+                    return if held then r else self.undefined_by(r, self.outside(f"${part}%e", t))
                 None -> ()
 
             return einfo(t)
@@ -1332,7 +1424,7 @@ impl Checker
 
         // A null constant of type `nullptr_t` is as much an address constant as the integer 0 is.
         EInfo(t, addr = v.addr || (is_integer(v.ty) && v.value.is_some() && !v.arith) || (is_nullptr(v.ty) && v.is_null), is_null = is_null)
-    end cast_of
+    end converted_to
 
     private size_of_value(*self, v: EInfo, at: Span) -> EInfo
         if is_error(v.ty) then return bad()
@@ -1958,7 +2050,7 @@ impl Checker
         // An element of a `constexpr` array at a constant index is a part of the object, and its folded
         // value is the element's.
         self.constexpr_element(raw, b) match
-            Some(r) -> return r
+            Some(r) -> return undefined_as(r, b.undef)
             None -> ()
 
         val a = self.convert(raw)
@@ -1979,7 +2071,8 @@ impl Checker
             return bad()
 
         // An element of an array member of a `register` object is a part of that object.
-        val r = EInfo(t, lvalue = true, stat = p.addr && n.value.is_some(), reg = if is_array(raw.ty) then raw.reg else 0u32)
+        val r = EInfo(t, lvalue = true, stat = p.addr && n.value.is_some(), reg = if is_array(raw.ty) then raw.reg else 0u32,
+            undef = if n.undef != 0 then n.undef else p.undef)
 
         n.value match
             Some(k) -> self.literal_element(r, if is_ptr(a.ty) then base else index, k)
@@ -2017,7 +2110,8 @@ impl Checker
                 self.use_deprecated(Span(at.end - name.len, at.end), name, m.deprecated)
 
                 val stat = if arrow then b.addr else b.stat
-                val r = EInfo(add_quals(m.ty, rt.q), lvalue = arrow || b.lvalue, stat = stat, bits = m.width, reg = if arrow then 0u32 else b.reg)
+                val r = EInfo(add_quals(m.ty, rt.q), lvalue = arrow || b.lvalue, stat = stat, bits = m.width, reg = if arrow then 0u32 else b.reg,
+                    undef = b.undef)
 
                 // A member of a `constexpr` object is a part of it, and a scalar one is the folded value.
                 return if arrow then r else self.constexpr_member(b, m, r)
@@ -2193,26 +2287,44 @@ impl Checker
             _ -> ty
     end string_init
 
-    private scalar_init(*self, ty: CType, e: Expr, is_static: bool)
-        val raw = self.sub_expr(e)
+    // The object or subobject `ty` initialized by the expression `e`: a scalar, or a struct or union whole.
+    private scalar_init(*self, ty: CType, e: Expr, is_static: bool) = self.init_value(ty, self.sub_expr(e), e, is_static)
 
-        self.cx_src = Some(raw.ty)
-        self.scalar_init_of(ty, self.convert(raw), e, is_static)
-        self.cx_src = None
+    // The same with `e` checked already: its value is `raw`, converted or not.
+    init_value(*self, ty: CType, raw: EInfo, e: Expr, is_static: bool)
+        val whole = is_record(ty) && !is_error(raw.ty) && self.tables.compatible_unqual(ty, raw.ty)
+        val folded = whole && self.cx_whole(raw)
+        var from = raw
 
-        // An aggregate the expression is a whole object of, in a `constexpr` object's initializer.
-        if self.cx && is_record(ty) && self.tables.compatible_unqual(ty, raw.ty) then self.cx_record(raw, ty)
-    end scalar_init
+        // A structure or union constant (§6.6p13) gives a static object its folded values, so nothing
+        // reads the constant's own object.
+        if folded && is_static then
+            from.cfold = true
+            self.copies.put(e.kind, (raw.cobj.unwrap(), raw.coff))
 
-    // The same for the value `v` of `e`, already checked and converted.
-    scalar_init_of(*self, ty: CType, v: EInfo, e: Expr, is_static: bool)
+        val v = self.convert(from)
+
         if !self.assignable(ty, v, "initialization", e.span) then return
 
-        // In a `constexpr` object's initializer each scalar is folded as the subobject's value.
-        if self.cx && is_scalar(unqual(ty)) then self.cx_scalar(ty, v, e)
+        // In a `constexpr` object's initializer each scalar is folded as the subobject's value, and an
+        // aggregate the expression is a whole object of takes that object's.
+        if self.cx then
+            if is_scalar(unqual(ty)) then
+                self.cx_src = Some(raw.ty)
+                self.cx_scalar(ty, v, e)
+                self.cx_src = None
+            elif whole then
+                self.cx_record(raw, ty, folded, is_static)
 
-        if is_static && !self.cx && !is_error(v.ty) && v.value.is_none() && v.fval.is_none() && !v.addr && !v.is_null then
+            return
+
+        if !is_static || is_error(v.ty) then return
+
+        if !folded && v.value.is_none() && v.fval.is_none() && !v.addr && !v.is_null then
             self.err(e.span, "the initializer of an object with static storage must be a constant")
+        else
+            self.undefined_constant(v, e.span)
+    end init_value
 
     // The subobjects of the aggregate `ty` from `items`, starting at `*i`: a braced list when `top`,
     // or the items a brace left out covers (§6.7.8p20), which end at a designator or when `ty` is
@@ -2310,13 +2422,9 @@ impl Checker
 
                 if is_record(ty) then
                     val raw = self.sub_expr(e)
-                    val v = self.convert(raw)
 
-                    if is_error(v.ty) || self.tables.compatible_unqual(ty, v.ty) then
-                        if is_static && !is_error(v.ty) then
-                            self.err(e.span, "the initializer of an object with static storage must be a constant")
-
-                        if self.cx && !is_error(v.ty) then self.cx_record(raw, ty)
+                    if is_error(raw.ty) || self.tables.compatible_unqual(ty, raw.ty) then
+                        self.init_value(ty, raw, e, is_static)
 
                         *i += 1
                         return
@@ -2438,8 +2546,9 @@ private array_int_kind(t: CType) -> Option[IntKind] = t.kind match
 
 private counted_args(n: usize) -> string = if n == 1 then "1 argument" else s"${n} arguments"
 
-// `a op b` folded in the integer type `k` of `target`, both operands converted to it and the result
-// wrapped to it (D1629): one folder for every integer type at every width, over `sysl.math.bigint`.
+// `a op b` folded in the integer type `k` of `target`, both operands converted to it (D1629): one folder
+// for every integer type at every width, over `sysl.math.bigint`. The answer is the integers' own,
+// which the caller wraps to `k` and compares (`in_range`).
 // Each operand is the integer it reads as in `k`, so the arithmetic is the integers' and the wrap
 // alone gives `k`'s modulus: `/` and `%` truncate toward zero (§6.5.5p6) and an unsigned type's
 // operands are never negative. `None` for a division by zero, which is not a constant, and for the
@@ -2453,7 +2562,7 @@ private fold(target: Target, op: string, k: IntKind, a: BigInt, b: BigInt) -> Op
 
     if divides && target.signed(k) && x == target.min_value(k) && y == from_int(-1) then return None
 
-    val r = op match
+    Some(op match
         "*" -> x * y
         "/" -> div_rem(x, y).0
         "%" -> div_rem(x, y).1
@@ -2461,7 +2570,5 @@ private fold(target: Target, op: string, k: IntKind, a: BigInt, b: BigInt) -> Op
         "-" -> x - y
         "&" -> x & y
         "|" -> x | y
-        _ -> x ^ y
-
-    Some(target.wrap_value(k, r))
+        _ -> x ^ y)
 end fold

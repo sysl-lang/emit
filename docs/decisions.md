@@ -16890,3 +16890,113 @@ differ as before: cmit counts characters and clang bytes.)
 **Alternatives:** *clang's `<FF>`* — it says which byte, but it is four columns wide where the text has one, so
 the renderer in `parsing` would have to know of it. *One U+FFFD for a truncated sequence, as
 `from_utf8_lossy` gives* — moves the caret.
+
+## D2405. A constant expression's value is in the range of its type wherever a constant is required, in every edition
+*2026-12-23 · `c23.md` § 3.3; `cmit/…/check_expr.sysl` `EInfo.undef`, `undefined_constant`*
+
+**Question:** `constexpr int x = 2147483647 + 1;` was accepted with the wrapped value. §6.6p4 is a constraint:
+"Each constant expression shall evaluate to a constant that is in the range of representable values for its
+type." C17's §6.6p4 has the same words. Where does cmit check it?
+**Decision:** the folder marks a value whose evaluated computation is undefined and carries the mark, with its
+reason, through every operator. It is read only where the grammar or a constraint requires a constant: a
+`constexpr` object refuses it; an enumerator, `static_assert`, a bit-field's width, `_Alignas`, an array's
+size, a designator, a `case` label and a static initializer keep the wrapped value and draw a pedantic warning,
+"constant expression is undefined: <reason>", an error under `-pedantic-errors` and silent in any
+header, whose text the program does not own. C17 does the same, without `constexpr`. `INT_MIN / -1` stays
+no constant at all, like a division by zero. The marked computations are signed `+ - *`, unary `-`, a left
+shift of a negative value or one that loses bits, and a floating value converted to an integer type that
+does not hold its whole part. An operand §6.6p3 leaves unevaluated marks nothing.
+**Alternatives:** *Every expression that folds* — wrong: `c ? INT_MAX + 1 : 0` need never be reached, so
+nothing is owed there. *An error everywhere* — clang only warns by default, and real headers hold `~0 << 4`.
+*`constexpr` alone* — leaves the constraint unchecked in the places C17 has it too.
+**Why:** a constraint owes a diagnostic, not a refusal; `constexpr` is where C23 made the value a promise, and
+where clang refuses.
+
+## D2406. Where cmit's range check differs from clang 21
+*2026-12-23 · `c23.md` § 3.3; `tests_c23_constants.sysl`*
+
+**Question:** clang diagnoses the same expressions with several different messages. Which does cmit follow?
+**Decision:** clang's reason, word for word but for how a floating value is printed (`1.000000e+10` for its
+`1.0E+10`), after cmit's own head. `1 << 31` is accepted, as clang has it in every edition, though §6.5.8p4
+leaves it undefined. The differences: clang puts a `constexpr` object's reason in a note, cmit in the error; clang
+warns of a `case` label even under `-pedantic-errors`, where cmit gives an error; and clang says nothing of
+`static int x = (int)1e10;`, where cmit warns, or of a static initializer `INT_MIN / -1`, which cmit refuses.
+**Alternatives:** *clang's silence for static initializers* — it follows from how clang folds them, not from a
+rule, and §6.6p4 draws no such line.
+**Why:** one rule for every constant is easier to state and to test than clang's four.
+
+## D2407. A structure or union constant initializes a static object from its folded values
+*2026-12-23 · `c23.md` § 3.3; `cmit/…/check_expr.sysl` `init_value`, `lower_init.sysl` `put_folded`*
+
+**Question:** `constexpr struct s v = {1, 2}; static struct s t = v;` was refused, as was `v` inside another
+initializer. §6.6p13 makes `v` a structure constant, which an initializer of static storage may be.
+**Decision:** the checker records, for each such initializer, the `constexpr` object and the offset the value
+starts at, and the lowering writes that object's folded scalars at the place initialized. It holds for a
+`constexpr` object, a member or element of one, and a `constexpr` compound literal, parenthesised or
+chosen by `_Generic`, whole or as a subobject a later designator may override. After `.in = v, .in.b = 7` the
+rest of `in` is still `v`'s, as §6.7.11's example 12 says; GCC 16 makes it zero in a static object, and clang
+21 cannot compile it. Any other expression of
+structure type stays refused in a static initializer, and a static or file-scope `constexpr` aggregate made
+from one is now refused as no constant. A union read through a member it was not initialized by is no
+constant (§6.6p16).
+**Alternatives:** *Copying at start-up* — C has no such step. *Accepting `const` objects, `?:`, a comma and
+`(struct s){1, 2}`*, as clang does for an extension — §6.6p18 permits other forms, but none is a constant
+the program can rely on elsewhere.
+**Why:** the values are already folded, so the copy costs no storage for `v` and no code.
+
+## D2408. An `#if` warns when its arithmetic overflows `intmax_t`
+*2026-12-23 · `c23.md` § 3.3; `cmit/…/pp_if.sysl` `in_range`, `overflowed`*
+
+**Question:** a controlling expression is an integer constant expression (§6.10.2), so D2405's constraint
+holds there. What does cmit say?
+**Decision:** clang's warning, "integer overflow in preprocessor expression", at the operator, for signed
+`+ - *`, unary `-`, `INTMAX_MIN / -1` and a left shift that does not shift back to its operand, in every
+edition. Operands that are not evaluated draw nothing. It stays a warning under `-pedantic-errors`, as in
+clang, and `-1 << 2` draws none, as in clang.
+**Why:** the value is used only to choose a group, so a warning meets the constraint and breaks no header.
+
+## D2409. `BOOL_MAX` is 1, under C23 only
+*2026-12-23 · `c23.md` § 3.16; `cmit/…/headers.sysl` `LIMITS_H`*
+
+**Question:** is `BOOL_MAX` required, and in which edition?
+**Decision:** yes, by C23. §5.2.5.3.2p2 gives every unsigned type with a `_WIDTH` macro a `_MAX` of 2^N − 1, of
+the type the promotions give, and `bool` has `BOOL_WIDTH`; §E.2 lists the name. It is `1`, an `int`. C17 does
+not reserve the name, so it stays the program's. Clang 21's header lacks it.
+**Why:** the text requires it, and `<limits.h>` is a freestanding header cmit claims in full.
+
+## D2410. `assert` is variadic under C23, and still takes one operand
+*2026-12-23 · `c23.md` § 3.16; `cmit/…/headers_hosted.sysl` `ASSERT_H`*
+
+**Question:** C23 defines `assert(...)`, so that a comma in a compound literal is no second argument. The SDK's
+macro takes one parameter. `assert()` and `assert(1, 1)` must still draw a diagnostic (§7.2.1, note 3).
+**Decision:** a wrapper reads the SDK's header, then under C23 on Darwin defines `assert` again over the SDK's
+`__assert_rtn`, so the message is unchanged. The operand also stands, unevaluated, in `sizeof` of a call to a
+function prototyped with one `_Bool`, which checks the count and the type and leaves nothing in the
+program. The header has no guard: each inclusion follows `NDEBUG` as it stands. It states
+`__STDC_VERSION_ASSERT_H__`.
+**Alternatives:** *`!(__VA_ARGS__)` alone* — `assert(1, 1)` becomes a comma expression and passes silently.
+*A builtin* — the prototype does the same with no compiler change.
+**Why:** it is the whole of §7.2 with the platform's own failure path.
+
+## D2411. cmit supplies `<fenv.h>`'s C23 additions
+*2026-12-23 · `c23.md` § 3.16; `cmit/…/headers_fenv.sysl` `FENV_H` · refines D1657*
+
+**Question:** libSystem has no `fegetmode`, `fesetmode`, `fesetexcept` or `fetestexceptflag`. D1657 leaves what
+libSystem lacks to libSystem. Does that cover these?
+**Decision:** no. `fenv.h` is cmit's own header whole, over the IR's environment operations, so nothing of it
+comes from libSystem. The four are `static inline` like the rest. `femode_t` holds `FPCR`'s rounding field, the
+one dynamic control mode the IR has, and `FE_DFL_MODE` points to one that rounds to nearest. `FE_DYNAMIC`
+is for `#pragma STDC FENV_ROUND`, which cmit refuses (D1650), so the header states no version (D1653).
+**Alternatives:** *All of `FPCR`* — flush-to-zero and the trap enables have no operation in the IR, and code
+compiled under D550's rules does not allow for them.
+**Why:** D1657 declines to write a second libc; these are a few lines over operations cmit already owns.
+
+## D2412. The `<tgmath.h>` additions wait for `<math.h>`'s
+*2026-12-23 · `c23.md` § 2 rows 49 and 71*
+
+**Question:** does cmit supply the type-generic macros for `roundeven`, `fmaximum`, `nextup` and their kin?
+**Decision:** no. Each macro only names functions libSystem does not have (D2166), so it could expand to nothing
+that links. Rows 49 and 71 stay one hosted-library gap under D1657.
+**Alternatives:** *cmit's own `<math.h>` functions* — a correctly rounded maths library inside the compiler,
+which D1657 already declined.
+**Why:** a macro that fails at the link is worse than a name that is not there.

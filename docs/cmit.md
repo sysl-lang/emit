@@ -95,9 +95,9 @@ which in a hosted unit read the SDK's first through `#include_next`, as clang's 
 SDK's with the classification macros as cmit's builtins over it (D777); `complex.h`, `tgmath.h`
 (§ Complex numbers) and `fenv.h` (§ Floating point), whole, since they lower to the IR's own
 operations where the SDK's call libSystem; and what Darwin lacks, `threads.h` (D780) and `uchar.h`
-(D779). `string.h`, `stdlib.h`, `time.h` and `wchar.h` are the SDK's with what C23 adds that
-libSystem lacks (§ The hosted library under C23). Every other header — `stdio.h`, `errno.h`,
-`assert.h`, `ctype.h`, `setjmp.h`, `signal.h`, `locale.h`, `unistd.h`, `pthread.h`, `sys/*.h`,
+(D779). `string.h`, `stdlib.h`, `time.h`, `wchar.h` and `assert.h` are the SDK's with what C23 adds
+that libSystem lacks (§ The hosted library under C23). Every other header — `stdio.h`, `errno.h`,
+`ctype.h`, `setjmp.h`, `signal.h`, `locale.h`, `unistd.h`, `pthread.h`, `sys/*.h`,
 `mach/*.h`, … — is the SDK's. The driver's tests preprocess, compile, link and run every C17 header
 and the common POSIX ones, link every function the SDK's `stdio.h`, `stdlib.h` and `string.h`
 declare, and hold a program using the platform's libc to what clang's build of it prints.
@@ -477,7 +477,7 @@ type and rounded to it.
   result is the interpreter's, which the tests hold equal (D191). **`CX_LIMITED_RANGE`** is parsed and
   placed, and Annex G's algorithms are kept in every state (D552).
 - **`<fenv.h>`** is cmit's own, `static inline` over the IR's environment operations, with Darwin's
-  values and layouts (D553); `FLT_ROUNDS` reads the mode in force (D554); `__STDC_IEC_559__` is
+  values and layouts (D553), and C23's `femode_t` and its functions (D2411); `FLT_ROUNDS` reads the mode in force (D554); `__STDC_IEC_559__` is
   defined (D557).
 - **A floating value converted to an integer type that cannot hold its truncation** — or an
   infinity, or a NaN — is undefined in C (§6.3.1.4p1). It is poison, as every other undefined
@@ -662,8 +662,8 @@ and `__STDC_NO_ATOMICS__` left undefined.
 
 ## The hosted library under C23
 
-On Darwin, cmit's wrappers over `<string.h>`, `<stdlib.h>`, `<time.h>` and `<wchar.h>` add, under
-C23 alone (`headers_hosted.sysl`, D1653, D2160–D2167):
+On Darwin, cmit's wrappers over `<string.h>`, `<stdlib.h>`, `<time.h>`, `<wchar.h>` and `<assert.h>`
+add, under C23 alone (`headers_hosted.sysl`, D1653, D2160–D2167, D2410):
 
 - `memset_explicit`, over `__builtin_memset_explicit`, whose fill is one volatile store a byte, so it
   stays when the object is never read again (D2161);
@@ -672,9 +672,10 @@ C23 alone (`headers_hosted.sysl`, D1653, D2160–D2167):
   clang's headers do not do (D2162);
 - `memalignment`, `free_sized`, `free_aligned_sized`, `strfromd`, `strfromf`, `strfroml` (-1 for a
   format §7.24.1.3 does not allow, D2163), `once_flag` and `call_once` (D2165);
-- `timespec_getres` for `TIME_UTC` (D2164), and `WCHAR_WIDTH`.
+- `timespec_getres` for `TIME_UTC` (D2164), and `WCHAR_WIDTH`;
+- `assert` with an ellipsis, which still takes one scalar operand (D2410).
 
-`<string.h>` and `<time.h>` state `__STDC_VERSION_*_H__`; `<stdlib.h>`, `<wchar.h>`, `<math.h>`,
+`<string.h>`, `<time.h>` and `<assert.h>` state `__STDC_VERSION_*_H__`; `<stdlib.h>`, `<wchar.h>`, `<math.h>`,
 `<stdio.h>` and `<inttypes.h>` do not (D2160).
 
 ### Known non-conformance: libSystem
