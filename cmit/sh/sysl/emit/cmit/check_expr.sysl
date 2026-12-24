@@ -66,11 +66,19 @@ struct EInfo
     // is the distance in bytes between two such, a constant only once the function is laid out (D2462).
     label: bool = false
     gap: bool = false
+    // A lane of a vector, whose address nothing takes; and a vector's lanes, each a constant of the lanes'
+    // type, when every one is known.
+    lane: bool = false
+    lanes: Option[Buf[EInfo]] = None
 end EInfo
 
 einfo(ty: CType) -> EInfo = EInfo(ty)
 
 private bad() -> EInfo = einfo(t_error())
+
+private is_union(tables: TypeTables, t: CType) -> bool = t.kind match
+    TRecord(id) -> tables.records[id].is_union
+    _ -> false
 
 // Whether a compound literal's type name carries storage-class specifiers of the literal's own.
 private has_storage(s: Specs) -> bool = s.storage == "static" || s.storage == "register" || s.thread_local || s.is_constexpr
@@ -348,7 +356,7 @@ impl Checker
             TArray(of, _, _) -> if v.whole then self.refuse_decay(v.reg) else EInfo(ptr_to(of), addr = v.stat)
             TFunc(_, _, _, _) -> EInfo(ptr_to(v.ty), addr = true, sym = v.sym)
             _ -> EInfo(unqual(v.ty), value = v.value, addr = v.addr, bits = v.bits, sym = v.sym, is_null = v.is_null, fval = v.fval, arith = v.arith,
-                ival = v.ival, cfold = v.cfold, undef = v.undef, label = v.label, gap = v.gap)
+                ival = v.ival, cfold = v.cfold, undef = v.undef, label = v.label, gap = v.gap, lanes = v.lanes)
     end convert
 
     // `r`, a constant whose computation is undefined for the reason `why`.
@@ -562,7 +570,9 @@ impl Checker
                 self.err(e.span, "compound literal cannot be of variable-length array type")
                 return bad()
 
-            EInfo(self.object_initializer(ty, init, is_static, false), lvalue = true, stat = is_static)
+            val t = self.object_initializer(ty, init, is_static, false)
+
+            EInfo(t, lvalue = true, stat = is_static, lanes = if is_vector(t) then self.lanes_given else None)
         StmtExpr(_) -> self.stmt_expr(e)
         LabelAddr(l, _) -> self.label_addr(l, e.span)
         Bad -> bad()
@@ -904,6 +914,10 @@ impl Checker
                 self.err(at, "'&' cannot take the address of a bit-field")
                 return bad()
 
+            if v.lane then
+                self.err(at, "address of vector element requested")
+                return bad()
+
             if v.reg != 0 then return self.refuse_address(v, at)
 
             // The address of a `constexpr` object, or of a part of one, is the object's own.
@@ -919,8 +933,10 @@ impl Checker
     end unary
 
     // `op v` for `op` one of `* ! - + ~`, the operand checked and converted.
-    private unary_of(*self, op: string, v: EInfo, at: Span) -> EInfo
+    unary_of(*self, op: string, v: EInfo, at: Span) -> EInfo
         if is_error(v.ty) then return bad()
+
+        if is_vector(v.ty) then return self.vector_unary(op, v, at)
 
         if op == "*" then
             if !is_ptr(v.ty) then
@@ -995,6 +1011,10 @@ impl Checker
 
         if is_ptr(v.ty) && !self.steps(pointee(v.ty), op, at) then return bad()
 
+        if is_vector(v.ty) then
+            self.err(at, s"cannot ${if op == "++" then "increment" else "decrement"} value of type ${self.tables.named(v.ty)}")
+            return bad()
+
         if !is_scalar(v.ty) || is_nullptr(v.ty) then
             self.err(at, s"'${op}' needs an integer or a pointer, not '${self.show(v.ty)}'")
             return bad()
@@ -1008,10 +1028,12 @@ impl Checker
     end incdec
 
     // `a op b`, the operands checked and converted.
-    private binary(*self, op: string, a: EInfo, b: EInfo, at: Span) -> EInfo
+    binary(*self, op: string, a: EInfo, b: EInfo, at: Span) -> EInfo
         if is_error(a.ty) || is_error(b.ty) then return bad()
 
         if op == "," then return bit_read(b.ty, b.bits)
+
+        if is_vector(a.ty) || is_vector(b.ty) then return self.vector_binary(op, a, b, at)
 
         if op == "&&" || op == "||" then
             if !is_scalar(a.ty) || !is_scalar(b.ty) then
@@ -1250,6 +1272,8 @@ impl Checker
 
         if op == "=" then
             self.assignable(t.ty, v, "assignment", at)
+        elif is_vector(t.ty) || is_vector(v.ty) then
+            return self.vector_assign(op, t, v, at)
         elif (op == "+=" || op == "-=") && is_ptr(t.ty) then
             if !is_integer(v.ty) then
                 self.err(at, s"'${op}' on a pointer needs an integer, not '${self.show(v.ty)}'")
@@ -1286,6 +1310,10 @@ impl Checker
         if is_error(t) || is_error(v.ty) then return ""
 
         if is_arithmetic(t) && is_arithmetic(v.ty) then return ""
+
+        // A vector takes one of its size, and no scalar.
+        if is_vector(t) || is_vector(v.ty) then
+            return if is_vector(t) && is_vector(v.ty) && self.tables.lax(t, v.ty) then "" else vector_mismatch(self.tables, to, v.ty, what)
 
         if t.kind is TInt(Bool) && is_ptr_like(v.ty) then return ""
 
@@ -1345,9 +1373,15 @@ impl Checker
     private conditional(*self, test: Expr, c: EInfo, y: EInfo, n: EInfo, at: Span) -> EInfo
         if is_error(c.ty) || is_error(y.ty) || is_error(n.ty) then return bad()
 
+        if is_vector(c.ty) then
+            self.err(test.span, s"used type ${self.tables.named(c.ty)} where arithmetic or pointer type is required")
+            return bad()
+
         if !is_scalar(c.ty) then
             self.err(test.span, s"the condition of '?:' has the type '${self.show(c.ty)}', which is not a scalar type")
             return bad()
+
+        if is_vector(y.ty) || is_vector(n.ty) then return self.vector_branches(y, n, at)
 
         if is_integer(y.ty) && is_integer(n.ty) then
             val t = self.common_of(y, n)
@@ -1414,6 +1448,9 @@ impl Checker
         if is_error(to) || is_error(v.ty) then return bad()
 
         if is_void(to) then return einfo(t_void())
+
+        // A union with a vector member takes a vector by the cast to a union.
+        if (is_vector(to) || is_vector(v.ty)) && !is_union(self.tables, to) then return self.vector_cast(to, v, at, x.span)
 
         if is_record(to) then return self.record_cast(to, v, x, at)
 
@@ -2140,6 +2177,10 @@ impl Checker
                 // "unqualified version", D501).
                 einfo(unqual(ret))
             _ ->
+                if is_vector(f.ty) then
+                    self.err(callee.span, s"called object type ${self.tables.named(f.ty)} is not a function or function pointer")
+                    return bad()
+
                 self.err(callee.span, s"'${self.show(f.ty)}' is not a function or a pointer to a function")
                 bad()
     end call
@@ -2160,6 +2201,15 @@ impl Checker
         val a = self.convert(raw)
 
         if is_error(a.ty) || is_error(b.ty) then return bad()
+
+        if is_vector(a.ty) then return self.vector_lane(raw, b, index.span)
+
+        // Unlike an array, a vector is no subscript.
+        if is_vector(b.ty) then
+            if is_ptr(a.ty) then self.err(index.span, "array subscript is not an integer")
+            else self.err(base.span, "subscripted value is not an array, pointer, or vector")
+
+            return bad()
 
         val p = if is_ptr(a.ty) then a else b
         val n = if is_ptr(a.ty) then b else a
@@ -2198,6 +2248,11 @@ impl Checker
 
         val rt = if arrow then pointee(b.ty) else b.ty
         val op = if arrow then "->" else "."
+
+        if is_vector(b.ty) || is_vector(rt) then
+            self.err(at, if arrow && is_vector(b.ty) then s"member reference type ${self.tables.named(b.ty)} is not a pointer"
+                else s"member reference base type ${self.tables.named(rt)} is not a structure or union")
+            return bad()
 
         if (arrow && !is_ptr(b.ty)) || !is_record(rt) then
             self.err(at, s"'${op}' needs ${if arrow then "a pointer to a struct or union" else "a struct or union"}, not '${self.show(b.ty)}'")
@@ -2311,6 +2366,8 @@ impl Checker
                 if items.is_empty() then
                     if !c23 then self.extension(init.span, "use of an empty initializer is a C23 extension")
 
+                    if is_vector(ty) then self.lanes_given = Some(self.padded(buf(), ty))
+
                     return ty.kind match
                         TArray(of, None, None) if self.init_depth == 0 ->
                             self.extension(init.span, "zero size arrays are an extension")
@@ -2321,6 +2378,10 @@ impl Checker
                     items[0].init.kind match
                         IExpr(e) -> if self.string_for(ty, e) then return self.string_init(ty, e)
                         _ -> ()
+
+                if is_vector(ty) then
+                    self.vector_initializer(ty, items, init.span, is_static)
+                    return ty
 
                 if !is_array(ty) && !is_record(ty) then
                     if !items[0].designators.is_empty() then
@@ -2446,7 +2507,7 @@ impl Checker
 
     // The same with `e` checked already: its value is `raw`, converted or not.
     init_value(*self, ty: CType, raw: EInfo, e: Expr, is_static: bool)
-        val whole = is_record(ty) && !is_error(raw.ty) && self.tables.compatible_unqual(ty, raw.ty)
+        val whole = (is_record(ty) || is_vector(ty)) && !is_error(raw.ty) && self.tables.compatible_unqual(ty, raw.ty)
         val folded = whole && self.cx_whole(raw)
         var from = raw
 
@@ -2460,6 +2521,18 @@ impl Checker
 
         if !self.assignable(ty, v, "initialization", e.span) then return
 
+        // A vector whose lanes are known is a constant, lane by lane, and nothing reads it from memory.
+        val known = if folded then None else self.relaned(v, ty)
+
+        known match
+            Some(ls) ->
+                if self.cx || is_static then self.vectors.put(e.kind, ls)
+
+                if self.cx then return self.cx_vector(ty, ls, e)
+
+                if is_static then return
+            None -> ()
+
         // In a `constexpr` object's initializer each scalar is folded as the subobject's value, and an
         // aggregate the expression is a whole object of takes that object's.
         if self.cx then
@@ -2467,7 +2540,7 @@ impl Checker
                 self.cx_src = Some(raw.ty)
                 self.cx_scalar(ty, v, e)
                 self.cx_src = None
-            elif whole then
+            elif whole || is_vector(ty) then
                 self.cx_record(raw, ty, folded, is_static)
 
             return
@@ -2580,6 +2653,10 @@ impl Checker
                 if is_atomic(ty) then
                     self.scalar_init(ty, e, is_static)
                     *i += 1
+                    return
+
+                if is_vector(ty) then
+                    self.vector_fill(ty, items, i, lead, is_static)
                     return
 
                 if is_record(ty) then

@@ -28,12 +28,26 @@ val MAX_STEPS: u64 = 10000000
 
 private val WORD: u128 = 0xffffffffffffffff
 
-// How many registers a boundary's buffers hold, by number: the general ones from 0, `v0`–`v31` from 64.
+// How many registers a boundary's buffers hold, by number: the general ones from 0, `v0`–`v31` from 64; and
+// how many words such a buffer has. Every buffer of values, by register or by id, is two halves of one
+// length: bits 0 to 63 of each, then bits 64 to 127, which only a `q` register has and which are 0 for
+// every other value (D2506).
 private val FILE: usize = 96
+private val WORDS: usize = 192
+
+// Writes `lo` and `hi` as the value at `at` of the buffer `vals`.
+private put_wide(vals: Buf[u64], at: usize, lo: u64, hi: u64)
+    vals[at] = lo
+    vals[at + vals.len() / 2] = hi
+
+// Writes a value of class `c` at `at`: a narrow view's write clears the rest of the register.
+private put_value(vals: Buf[u64], at: usize, c: RegClass, lo: u64, hi: u64) =
+    put_wide(vals, at, if class_bits(c) == 32 then lo & 0xffffffff else lo, if c == RcFpr128 then hi else 0)
 
 // How a run ended.
 enum MEnd
-    // `ret` from the entry: `x0`–`x7` as it left them, then `v0`–`v7` (their low 64 bits).
+    // `ret` from the entry: `x0`–`x7` as it left them, then the low 64 bits of `v0`–`v7`; and, where any of
+    // them is not zero, the high 64.
     MReturned(regs: Buf[u64])
     // `brk k` at a location of a function.
     MTrapped(kind: u16, func: string, loc: string)
@@ -41,22 +55,25 @@ enum MEnd
     MError(why: string)
 
 // `ret 45, 0, …`, `trap (overflow) at "t.c":8:11 in @sum_to`, `error: …`. The floating-point registers
-// follow the general ones where any of them came back other than zero: `ret 0, …, 0; v 0x3ff8000000000000, 0x0, …`.
+// follow the general ones where any of them came back other than zero: `ret 0, …, 0; v 0x3ff8000000000000, 0x0, …`,
+// and the high halves after those the same way: `; hi 0x1, 0x0, …`.
 mend_text(e: MEnd) -> string = e match
     MReturned(rs) ->
         var parts: Buf[string] = buf()
         var fp: Buf[string] = buf()
+        var hi: Buf[string] = buf()
         var any = false
 
         for k in 0..<rs.len()
             if k < 8
                 parts.push(s"${rs[k]}")
-            else
+            elif k < 16
                 fp.push(hex(rs[k]))
 
                 if rs[k] != 0 then any = true
+            else hi.push(hex(rs[k]))
 
-        "ret " + parts.join(", ") + (if any then "; v " + fp.join(", ") else "")
+        "ret " + parts.join(", ") + (if any || !hi.is_empty() then "; v " + fp.join(", ") else "") + (if hi.is_empty() then "" else "; hi " + hi.join(", "))
     MTrapped(k, f, l) -> s"trap (${brk_kind(k)}) at ${l} in @${f}"
     MError(why) -> "error: " + why
 
@@ -121,7 +138,7 @@ private struct Mach
             Some(f) -> return self.run(f, inr, in_area)
             None -> ()
 
-        var out: Buf[u64] = buf_filled(FILE, 0)
+        var out: Buf[u64] = buf_filled(WORDS, 0)
 
         // The C library's routines legalisation and a front end call for floats, in `v0` and `v1`.
         val v0 = usize(V0)
@@ -221,7 +238,8 @@ private struct Mach
     body(*self, f: &MFunc, inr: Buf[u64], in_area: u64, out_area: u64, slots: Buf[u64]) -> Result[Buf[u64], MEnd]
         // The values by id, or, once allocated, the 256 registers, which hold garbage until written.
         val rg = if self.alloc then self.regs_of(f) else buf()
-        var vals: Buf[u64] = if self.alloc then buf_filled(256, GARBAGE) else buf_filled(f.values.len(), 0)
+        var vals: Buf[u64] = if self.alloc then buf_filled(512, GARBAGE) else buf_filled(2 * f.values.len(), 0)
+        val half = vals.len() / 2
 
         // What the function was entered with: `x18` (the platform's, never written), `x19`–`x30`, `sp` and
         // `d8`–`d15` must be the same at its `ret`.
@@ -229,7 +247,7 @@ private struct Mach
 
         if self.framed
             for r in 0..<FILE
-                vals[r] = self.file[r]
+                put_wide(vals, r, self.file[r], self.file[FILE + r])
                 entered.push(self.file[r])
 
         // The lowest address `sp` may move to: a page below where it was on entry, and, after a probe, the
@@ -253,10 +271,17 @@ private struct Mach
                 for x in a
                     av.push(vals[loc(rg, self.alloc, x.ix())])
 
+                for x in a
+                    av.push(vals[half + loc(rg, self.alloc, x.ix())])
+
                 var out: Option[u64] = None
+                // The high half of `out`, which only an argument in a `q` register has.
+                var out_hi: u64 = 0
 
                 n.op match
-                    MArg(r) -> out = Some(if self.framed then vals[usize(r)] else inr[usize(r)])
+                    MArg(r) ->
+                        out = Some(if self.framed then vals[usize(r)] else inr[usize(r)])
+                        out_hi = if self.framed then vals[half + usize(r)] else inr[FILE + usize(r)]
                     MSubSp(bytes) ->
                         vals[31] = offset_addr(vals[31], -i64(bytes))
 
@@ -343,9 +368,9 @@ private struct Mach
 
                         if wb == WbPre then vals[31] = at
 
-                        vals[usize(ra)] = self.read(at, 8)
+                        put_wide(vals, usize(ra), self.read(at, 8), 0)
 
-                        if rb != NOREG then vals[usize(rb)] = self.read(at + 8, 8)
+                        if rb != NOREG then put_wide(vals, usize(rb), self.read(at + 8, 8), 0)
 
                         if wb == WbPost then vals[31] = offset_addr(vals[31], off)
                     MTlv(SymGlobal(g), off) ->
@@ -378,10 +403,10 @@ private struct Mach
                         next = Some(jump(f, i, u32((av[0] - home) / 4), vals, !self.alloc))
                     MCall(callee, regs, results, _) ->
                         val first = if callee == CeReg then 1 else 0
-                        val r9: Buf[u64] = buf_filled(FILE, 0)
+                        val r9: Buf[u64] = buf_filled(WORDS, 0)
 
                         for k in 0..<regs.len()
-                            r9[usize(regs[k])] = av[first + k]
+                            put_wide(r9, usize(regs[k]), av[first + k], av[a.len + first + k])
 
                         val name = callee match
                             CeFunc(g) -> self.mm.m.funcs[g.ix()].name
@@ -403,7 +428,7 @@ private struct Mach
 
                             // The callee finds the caller's registers, and `bl` leaves its return address in `x30`.
                             for r in 0..<FILE
-                                if r != 32 then self.file[r] = vals[r]
+                                if r != 32 then put_wide(self.file, r, vals[r], vals[half + r])
 
                             self.file[30] = 0x5f000000 + self.steps
 
@@ -417,6 +442,10 @@ private struct Mach
                             for r in A64T.call_clobbered(BANK_F)
                                 vals[usize(r)] = GARBAGE
 
+                            // Of `v8`–`v15` it keeps the low 64 bits alone.
+                            for r in 0..<32
+                                vals[half + usize(V0) + r] = GARBAGE
+
                         if self.framed
                             for r in 19..<32
                                 vals[r] = self.file[r]
@@ -426,9 +455,9 @@ private struct Mach
 
                         for k in 0..<results.len()
                             val res = n.result(u32(k))
-                            val v = got[usize(results[k])]
+                            val r = usize(results[k])
 
-                            vals[loc(rg, self.alloc, res.ix())] = if class_wide(f.type_of(res)) then v else v & 0xffffffff
+                            put_value(vals, loc(rg, self.alloc, res.ix()), f.type_of(res), got[r], got[FILE + r])
 
                         // A call leaves the flags unspecified.
                         flags = 0
@@ -442,12 +471,12 @@ private struct Mach
                                 if vals[usize(r)] != entered[usize(r)] then return Err(MError(s"@${f.name} returns with d${r - V0} not restored"))
 
                             for r in 0..<FILE
-                                if r != 32 then self.file[r] = vals[r]
+                                if r != 32 then put_wide(self.file, r, vals[r], vals[half + r])
 
-                        val ret: Buf[u64] = buf_filled(FILE, 0)
+                        val ret: Buf[u64] = buf_filled(WORDS, 0)
 
                         for k in 0..<regs.len()
-                            ret[usize(regs[k])] = av[k]
+                            put_wide(ret, usize(regs[k]), av[k], av[a.len + k])
 
                         return Ok(ret)
                     _ ->
@@ -461,7 +490,7 @@ private struct Mach
                     Some(v) ->
                         val res = n.result(0)
 
-                        vals[loc(rg, self.alloc, res.ix())] = if class_wide(f.type_of(res)) then v else v & 0xffffffff
+                        put_value(vals, loc(rg, self.alloc, res.ix()), f.type_of(res), v, out_hi)
                     None -> ()
 
             b = next match
@@ -585,11 +614,19 @@ end SemCtx
 impl SemHost for SemCtx
     sem_arg(*self, k: u32) -> u64 = self.av[usize(k)]
 
+    override sem_arg_hi(*self, k: u32) -> u64 = self.av[self.av.len() / 2 + usize(k)]
+
     sem_put(*self, k: u32, v: u64)
         val f = self.cur_f.unwrap()
         val res = f.inst_at(self.cur_i).result(k)
 
-        self.vals[loc(self.rg, self.alloc, res.ix())] = if class_wide(f.type_of(res)) then v else v & 0xffffffff
+        put_value(self.vals, loc(self.rg, self.alloc, res.ix()), f.type_of(res), v, 0)
+
+    override sem_put_hi(*self, k: u32, v: u64)
+        val f = self.cur_f.unwrap()
+        val res = f.inst_at(self.cur_i).result(k)
+
+        if f.type_of(res) == RcFpr128 then self.vals[self.vals.len() / 2 + loc(self.rg, self.alloc, res.ix())] = v
 
     sem_state(*self, i: u32) -> u64 = if i == 0 then u64(self.flags) else if i == 1 then self.fpcr else self.fpsr
 
@@ -725,11 +762,14 @@ private jump(f: &MFunc, i: InstId, k: u32, vals: Buf[u64], moves: bool) -> Block
     if !moves then return s.block
 
 
+    val half = vals.len() / 2
+
     for a in f.succ_args(s)
         got.push(vals[a.ix()])
+        got.push(vals[half + a.ix()])
 
     for j in 0..<blk.nparams
-        vals[blk.param(j).ix()] = got[usize(j)]
+        put_wide(vals, blk.param(j).ix(), got[2 * usize(j)], got[2 * usize(j) + 1])
 
     s.block
 
@@ -802,6 +842,9 @@ private run_with(mm: MirModule, regs: Buf[Buf[PReg]], alloc: bool, framed: bool,
     for r in 0..<FILE
         file.push(if r < 9 || (r >= usize(V0) && r < usize(V0) + 8) then inr[r] else GARBAGE)
 
+    for r in 0..<FILE
+        file.push(if r < usize(V0) then 0 else GARBAGE)
+
     file[31] = top
     file[30] = 0x5f000000
 
@@ -843,6 +886,15 @@ private run_with(mm: MirModule, regs: Buf[Buf[PReg]], alloc: bool, framed: bool,
                 for k in 0..<8
                     out.push(rs[usize(V0) + k])
 
+                var wide = false
+
+                for k in 0..<8
+                    if rs[FILE + usize(V0) + k] != 0 then wide = true
+
+                if wide
+                    for k in 0..<8
+                        out.push(rs[FILE + usize(V0) + k])
+
                 MReturned(out)
             Err(x) -> x
         None -> MError(s"there is no function @${name}")
@@ -855,7 +907,7 @@ end run_with
 // boundary — integers in `x0`–`x7`, floats in `v0`–`v7`, the rest on the stack; any other (a struct by
 // value or returned, which a test passes as the registers it travels in) goes in `x0`, `x1`, … as given.
 private placed_args(mm: MirModule, name: string, args: []const u64) -> (Buf[u64], Buf[u8])
-    var inr: Buf[u64] = buf_filled(FILE, 0)
+    var inr: Buf[u64] = buf_filled(WORDS, 0)
     var stack: Buf[u8] = buf()
     var plain = false
 

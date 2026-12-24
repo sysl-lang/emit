@@ -28,6 +28,9 @@ enum LeafKind
     LString(bytes: Buf[u8], enc: StrEnc, at: Span)
     // A struct or union an expression gives.
     LCopy(e: Expr)
+    // A vector, from the items written for its lanes.
+    LVector(items: Buf[InitItem], at: Span)
+end LeafKind
 
 struct Leaf
     offset: u64
@@ -380,6 +383,11 @@ impl Lowerer
                                 return
                         _ -> ()
 
+                // A vector is one value, however many items make it.
+                if is_vector(t)
+                    self.put_leaf(Leaf(off, t, LVector(items, init.span)), out)
+                    return
+
                 if !self.is_aggregate(t)
                     // A scalar's braces: its first item initializes it (§6.7.8p11), and `{}` leaves it zero.
                     if !items.is_empty() then self.init_obj(t, off, bf, items[0].init, out)
@@ -500,6 +508,19 @@ impl Lowerer
             elif done + 1 < path.len()
                 // `.a.b = v` or `[1].x = v`: the rest of the path goes on inside the subobject.
                 self.fill_list(sub, off + sub_off, items, k, false, done + 1, out)
+            elif is_vector(sub) && item.init.kind is IExpr(_) && !is_vector(self.type_of(expr_of(item.init)))
+                // Brace elision: the vector takes an item for each lane, up to one with a designator.
+                var taken: Buf[InitItem] = buf()
+
+                while *k < items.len() && u64(taken.len()) < lane_count(sub) && (taken.is_empty() || items[*k].designators.is_empty())
+                    taken.push(items[*k])
+                    *k += 1
+
+                val outer = self.range_fixed
+
+                self.range_fixed = self.range_path.len()
+                self.init_obj(sub, off + sub_off, None, Init(item.init.span, IList(taken)), out)
+                self.range_fixed = outer
             elif self.is_aggregate(sub) && !(item.init.kind is IList(_) || item.init.kind is IEmbed(_)) &&!self.whole(sub, expr_of(item.init))
                 // Brace elision: the subobject takes as many items as it has scalars.
                 val outer = self.range_fixed
@@ -589,7 +610,7 @@ impl Lowerer
 
         if !self.is_aggregate(t)
             // `{}` stores a zero (C23 §6.7.11p11).
-            if gives_nothing(init)
+            if !is_vector(t) && gives_nothing(init)
                 self.at(init.span.start)
 
                 if is_complex(t) then self.b.fill(addr, self.b.int(8, 0), self.size_value(t), self.align_of(t))
@@ -603,6 +624,8 @@ impl Lowerer
 
                     self.at(init.span.start)
                     self.store_v(LV(addr, t), self.conv_v(v, unqual(t), e.span), e.span)
+                IList(items) if is_vector(t) ->
+                    val _ = self.store(LV(addr, t), self.vec_of_items(t, items, init.span), init.span)
                 IList(items) -> if !items.is_empty() then self.initialize(addr, t, items[0].init)
                 // An `IEmbed` is kept only for an array.
                 IEmbed(_) -> ()
@@ -645,6 +668,12 @@ impl Lowerer
                     once match
                         Some(x) -> self.store_at(x, c, e.span)
                         None -> self.each_place(addr, leaf, (base: ir.ValueId, here: Leaf) -> self.store_at(self.leaf_lv(base, here), c, e.span))
+                LVector(items, span) ->
+                    val c = V(self.vec_of_items(leaf.ty, items, span), unqual(leaf.ty))
+
+                    once match
+                        Some(x) -> self.store_at(x, c, span)
+                        None -> self.each_place(addr, leaf, (base: ir.ValueId, here: Leaf) -> self.store_at(self.leaf_lv(base, here), c, span))
                 LCopy(e) ->
                     val v = self.rv(e)
 
@@ -909,7 +938,7 @@ impl Lowerer
         gl.align = align
 
         // `{}` gives a scalar what no initializer does: zero (C23 §6.7.11p11).
-        val given = if init.is_some() && gives_nothing(init.unwrap()) then None else init
+        val given = if init.is_some() && !is_vector(t) && gives_nothing(init.unwrap()) then None else init
 
         if is_complex(t)
             // A complex object's two parts, each a constant of its own.
@@ -924,6 +953,19 @@ impl Lowerer
                 None -> ()
 
             gl.pieces = Some(pieces)
+        elif is_vector(t)
+            val c = given match
+                Some(i) -> self.vec_init_const(t, i)
+                None -> self.vec_zero(t)
+
+            if self.is_padded_vector(t)
+                var pieces: Buf[ir.Piece] = buf()
+
+                if given.is_some() then pieces.push(ir.Piece(0, ir.PvConst(c)))
+
+                gl.pieces = Some(pieces)
+            else
+                gl.init = Some(c)
         elif self.is_aggregate(t)
             var pieces: Buf[ir.Piece] = buf()
 
@@ -997,6 +1039,7 @@ impl Lowerer
     zero_const(*self, t: CType) -> ir.ConstId =
         if is_ptr_like(t) then self.m.null_ptr(self.m.ptr())
         elif is_fp(t) then self.float_const(t, 0.0)
+        elif is_vector(t) then self.vec_zero(t)
         else self.m.const_int(self.mem_type(t, Span(0, 0)), 0)
 
     // Whether `e` is `nullptr`, or a cast or generic selection of it.
@@ -1011,6 +1054,8 @@ impl Lowerer
     // type rounded to nearest even, a floating value to another format rounded once, a floating
     // value to an integer type truncated toward zero — a null pointer, or an address constant.
     scalar_const(*self, t: CType, e: Expr) -> ir.ConstId
+        if is_vector(t) then return self.vec_const(t, e)
+
         // A real floating object takes the constant's real part and an imaginary one its imaginary
         // part, each converted to the object's format (§6.3.1.7, §G.4).
         if is_floating(t) || is_imaginary(t)
@@ -1267,6 +1312,12 @@ impl Lowerer
                             val c = self.scalar_const(leaf.ty, e)
 
                             self.put_span(&spans, leaf.offset, self.size_of(leaf.ty), ir.PvConst(c))
+                LVector(items, span) ->
+                    if self.splits(&spans, leaf.offset, self.size_of(leaf.ty), None)
+                        self.nyi(span, "a union copied whole and then given part of another member in a static initializer")
+                        continue
+
+                    self.put_span(&spans, leaf.offset, self.size_of(leaf.ty), ir.PvConst(self.vec_items_const(leaf.ty, items, span)))
                 LString(bytes, enc, _) ->
                     val n = self.string_len(leaf.ty, bytes, unit_size(enc))
                     var out: Buf[u8] = buf()
@@ -1411,6 +1462,12 @@ impl Lowerer
                                 self.image_const(&image, places, n, im, n, pointer)
                             else
                                 self.image_const(&image, places, 0, self.scalar_const(leaf.ty, e), self.size_of(leaf.ty), pointer)
+                LVector(items, span) ->
+                    if self.splits_copied(copied, lengths, places, self.size_of(leaf.ty), None)
+                        self.nyi(span, "a union copied whole and then given part of another member in a static initializer")
+                        continue
+
+                    self.image_const(&image, places, 0, self.vec_items_const(leaf.ty, items, span), self.size_of(leaf.ty), pointer)
                 LString(bytes, enc, _) ->
                     var out: Buf[u8] = buf()
 
@@ -1486,6 +1543,14 @@ impl Lowerer
             // assembler makes there.
             ir.CAddr(_, _, _) -> return self.image_point(image, places, skip, c, n, pointer)
             ir.CLabelDiff(_, _, _, _) -> return self.image_point(image, places, skip, c, n, pointer)
+            // A vector is its lanes, side by side, and what rounds its size up is zero.
+            ir.CVec(_, ls) ->
+                val each = n / next_power(u64(ls.len()))
+
+                for k in 0..<ls.len()
+                    self.image_const(image, places, skip + u64(k) * each, ls[k], each, pointer)
+
+                return
 
         self.image_bytes(image, places, skip, out, pointer)
     end image_const
@@ -1615,7 +1680,7 @@ private run_of(bs: Buf[u8], from: u64, n: u64) -> Buf[u8]
 end run_of
 
 // Whether a scalar's initializer is an empty list, `{}` or one in more braces.
-private gives_nothing(i: Init) -> bool = i.kind match
+gives_nothing(i: Init) -> bool = i.kind match
     IList(items) -> items.is_empty() || gives_nothing(items[0].init)
     _ -> false
 

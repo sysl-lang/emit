@@ -168,9 +168,10 @@ impl Lowerer
         BoolLit(_) -> true
         NullptrLit -> true
         Name(_) -> true
-        // A member or an element of a `constexpr` object the checker folded.
+        // A member or an element of a `constexpr` object the checker folded, or a lane of a constant vector,
+        // whose operators it computed.
         Member(_, _, _) -> true
-        Index(_, _) -> true
+        Index(b, _) -> !self.computed_vector(b)
         Call(_, _) -> true
         SizeofExpr(_) -> true
         SizeofType(_) -> true
@@ -218,7 +219,15 @@ impl Lowerer
 
             k == Bool || (v == v.trunc() && float_of_value(value_of_float(self.t, k, v), false) == v)
         Unary(op, x) -> if op == "!" && is_floating(unqual(self.type_of(x))) then self.exact_fold(x) else true
+        Index(b, _) -> !self.computed_vector(b)
         _ -> true
+
+    // Whether `e` is a vector no object holds, so an operator may have computed its lanes.
+    private computed_vector(self, e: Expr) -> bool = is_vector(self.type_of(e)) && !(e.kind match
+        Name(_) -> true
+        Member(_, _, _) -> true
+        Index(_, _) -> true
+        _ -> false)
 
     // Whether the floating C type `t` is binary32 on the target.
     single(self, t: CType) -> bool = self.t.single(float_kind(t))
@@ -323,6 +332,8 @@ impl Lowerer
     // (`complex_conv`).
     conv_v(*self, x: V, to: CType, at: Span) -> V
         if is_void(to) || x.v == NO_VALUE then return V(NO_VALUE, to)
+
+        if is_vector(to) || is_vector(x.ty) then return self.vec_conv(x, to, at)
 
         if is_complex(to) || is_imaginary(to) || is_complex(x.ty) || is_imaginary(x.ty) then return self.complex_conv(x, to, at)
 
@@ -511,7 +522,7 @@ impl Lowerer
                     None -> self.placeholder(ty)
             VaArg(ap, _) -> self.va_arg(ap, e)
             Call(callee, args) -> self.call(callee, args, e)
-            Index(_, _) -> self.load_value(self.lv(e), e.span)
+            Index(base, index) -> if is_vector(self.type_of(base)) then self.lane_value(base, index, e) else self.load_value(self.lv(e), e.span)
             Member(_, _, _) -> self.load_value(self.lv(e), e.span)
             CompoundLit(_, _) -> self.load_value(self.lv(e), e.span)
             Generic(_, _) -> self.rv(self.c.checker.selected(e))
@@ -636,6 +647,10 @@ impl Lowerer
     // is 0 or 1; a bit-precise value's container wrapped to its width, whatever the bits above it hold,
     // as clang leaves them unspecified in memory (D1628, D1741).
     load(*self, x: LV, at: Span) -> ir.ValueId
+        x.lane match
+            Some((t, i)) -> return self.b.extract(self.load(self.lane_owner(x, t), at), i)
+            None -> ()
+
         val mt = self.mem_type(x.ty, at)
         val v = self.read(mt, x.addr, self.lv_align(x), x)
 
@@ -678,6 +693,14 @@ impl Lowerer
     // Stores `v`, of `x`'s type, to `x`; the value the object then holds, which for a bit-field is `v`
     // wrapped to its width and read back.
     store(*self, x: LV, v: ir.ValueId, at: Span) -> ir.ValueId
+        x.lane match
+            Some((t, i)) ->
+                val whole = self.lane_owner(x, t)
+                val _ = self.store(whole, self.b.insert(self.load(whole, at), v, i), at)
+
+                return v
+            None -> ()
+
         x.bf match
             Some(bf) ->
                 val w = if self.m.int_bits(self.b.type_of(v)) == u32(bf.width) then v
@@ -784,7 +807,7 @@ impl Lowerer
                 if op != "*" then return LV(self.rv(e).v, ty)
 
                 LV(self.rv(p).v, ty)
-            Index(base, index) -> LV(self.element_addr(base, index, e, false), ty)
+            Index(base, index) -> if is_vector(self.type_of(base)) then self.lane_lv(base, index, e) else LV(self.element_addr(base, index, e, false), ty)
             Member(base, name, arrow) -> self.member(base, name, arrow, e)
             Generic(_, _) -> self.lv(self.c.checker.selected(e))
             CompoundLit(_, init) ->
@@ -1034,6 +1057,8 @@ impl Lowerer
 
         self.at(e.span.start)
 
+        if is_vector(v.ty) then return self.vec_unary(op, v)
+
         if op == "+" then return v
 
         // `fneg` flips the sign bit and nothing else: of a zero, an infinity and a NaN too; of each
@@ -1126,6 +1151,14 @@ impl Lowerer
 
             return self.rv(r)
 
+        // A comparison of vectors is a vector; every other operator on them is on the spine.
+        if is_vector(ty)
+            val a = self.rv(l)
+            val b = self.rv(r)
+
+            self.at(where)
+            return self.vec_binary(op, a, b, l, r, ty, e.span)
+
         if op == "&&" || op == "||" || is_comparison(op)
             val t = self.test(e, true)
 
@@ -1189,7 +1222,8 @@ impl Lowerer
                     else
                         self.at(where)
 
-                        acc = if is_shift(op) then self.shift(op, acc, b, node.span, where) else self.arith_of(op, acc, b, unqual(self.type_of(node)), node.span)
+                        acc = if is_vector(acc.ty) || is_vector(b.ty) then self.vec_binary(op, acc, b, l, r, unqual(self.type_of(node)), node.span)
+                            elif is_shift(op) then self.shift(op, acc, b, node.span, where) else self.arith_of(op, acc, b, unqual(self.type_of(node)), node.span)
                 _ -> ()
 
         acc
@@ -1404,7 +1438,8 @@ impl Lowerer
             if results.is_empty()
                 self.b.yields([])
             else
-                val r = self.conv_v(v, ty, e.span)
+                // A scalar beside a vector is a vector of itself, as an operator has it.
+                val r = if is_vector(ty) then V(self.vec_operand(v, arm.unwrap_or(c), ty, e.span), ty) else self.conv_v(v, ty, e.span)
 
                 if is_complex(ty) then self.b.yields([r.v, r.im]) else self.b.yields([r.v])
 
@@ -1456,7 +1491,8 @@ impl Lowerer
         self.at(where)
 
         val bop = base_op(op)
-        val res = if is_shift(op) then self.shift(bop, old, r, e.span, where) else self.arith_of(bop, old, r, t, e.span)
+        val res = if is_vector(t) then self.vec_binary(bop, old, r, target, value, t, e.span)
+            elif is_shift(op) then self.shift(bop, old, r, e.span, where) else self.arith_of(bop, old, r, t, e.span)
 
         self.store_v(x, self.conv_v(res, t, e.span), e.span)
     end assign
@@ -1545,6 +1581,17 @@ impl Lowerer
 
             self.b.va_arg_into(self.complex_layout(t), into, dst)
             return self.load_complex(LV(dst, t), e.span)
+
+        // A large vector's copy is where the list says.
+        if self.by_address(t)
+            val into = self.lv(ap).addr
+
+            self.at(e.span.start)
+
+            val dst = self.temp(t)
+
+            self.b.va_arg_into(self.vec_layout(t, e.span), into, dst)
+            return V(self.load(LV(dst, t), e.span), t)
 
         val pt = self.tables.arg_promoted(t)
 
@@ -1698,7 +1745,7 @@ impl Lowerer
         var ops: Buf[ir.ValueId] = buf()
         var dst = NO_VALUE
 
-        if is_record(ret)
+        if self.crosses_in_memory(ret)
             self.at(e.span.start)
             dst = self.temp(ret)
             ops.push(dst)
@@ -1731,6 +1778,13 @@ impl Lowerer
                 ops.push(self.transparent_arg(v, pt, first.unwrap(), args[i]))
 
                 val _ = regs.takes(self.tables, first.unwrap())
+            elif self.by_address(pt)
+                if proto && i >= params.len() then listed = true
+
+                val copy = self.temp(pt)
+                val _ = self.store(LV(copy, pt), self.conv(v, pt, args[i].span), args[i].span)
+
+                ops.push(copy)
             elif is_record(pt)
                 if proto && i >= params.len() then listed = true
 
@@ -1783,6 +1837,8 @@ impl Lowerer
         if is_void(ret) then return V(NO_VALUE, ret)
 
         if is_record(ret) then return V(dst, ret)
+
+        if self.by_address(ret) then return V(self.load(LV(dst, ret), e.span), unqual(ret))
 
         if is_complex(ret) then return V(self.b.result(inst, 0), ret, self.b.result(inst, 1))
 
