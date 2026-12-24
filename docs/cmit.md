@@ -800,7 +800,7 @@ written a part at a time.
 for them. **Decided (Claude, 2026-12-24, D2508).**
 
 **Where cmit differs from clang** (**Decided (Claude, 2026-12-24, D2509)**): an `_Atomic` vector is refused
-("an atomic vector type is not supported"), as are lanes of a `_BitInt` narrower than 8 bits and a vector of
+("_Atomic cannot be applied to vector type"), as are lanes of a `_BitInt` narrower than 8 bits and a vector of
 more than 65536 bytes, or of a negative size, which clang reads as a huge one; and a type is printed without
 the typedef it was written with.
 

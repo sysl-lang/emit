@@ -18298,7 +18298,8 @@ access is one access of the whole width, checked before any lane moves.
 
 **Question:** what the rules may do to a vector.
 **Choice:** equal operations are one node, and memory, promotion and placement treat a vector as any value. No
-rewrite rule is offered one: each is proved of one integer, and writes scalar literals.
+rewrite rule applies to one: each is proved of one integer, and writes scalar literals. No check of its own
+says so: a rule applies at the widths it is proved at, and a vector has none.
 **Alternatives:** *lift each rule to lanes* — sound for the elementwise ones, once literals are splats and the
 solver's proof is stated for a lane; it is work of its own.
 
