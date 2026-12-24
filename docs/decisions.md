@@ -17475,7 +17475,11 @@ between registers is the parallel copy of D136, whose cycles go through a free r
 register is free for a move from slot to slot, the block it enters is planned again to start with one fewer
 value in the registers a call destroys, then with one more parameter in memory: in the end there is
 nothing left to be in the way, so every function is allocated. A block is made on an edge only where the branch has other
-targets and something is to be done there.
+targets and something is to be done there. An argument for a register is reloaded before such a branch
+instead, sparing the block, where the edge is taken as often and a register is free; not one for a register
+a call keeps, whose copy would want the block anyway. Two things are left as they are, both rare: a slot
+that feeds a parameter in memory and one in a register is loaded twice, and an argument for a parameter
+nothing reads still counts as a read of it, so it may keep the two from sharing a slot.
 **Alternatives:** *reserve a scratch register* — A64 has `x16`, but a file of four cannot give one up, and D130
 assumes none. *Store any register to a slot and load it back round the copy* — two more memory operations on
 that edge each time, and a value defined twice, which the checker cannot follow. *`eor` swaps* (D136).
