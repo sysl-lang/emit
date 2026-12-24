@@ -1,0 +1,444 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.math.{max, min}
+import sh.sysl.emit.ir.{Func, Level, BlockId, InstId, ValueId, NOWHERE}
+
+// Constants out of loops (`docs/mir.md § Constants out of loops`, D2544). Selection makes a constant's
+// register where the constant is read: a global's address, a frame address, a number no instruction has room
+// for. In a loop that is the same few instructions on every trip. This pass, over selected MIR and before
+// allocation, makes such a constant once before the loop instead, where registers are left for it.
+//
+// It runs here, not in the optimiser, because only selection settles which constants need a register at all: an
+// immediate, a folded offset or a frame access needs none. And the register counts here are the allocator's
+// own (`Classes`), over the values it will place.
+//
+// A **constant** is an operation that has no effects, touches no machine state, has its one result in a register
+// of the allocator's choice, and reads nothing but constants: `adr @g`, `movz`, and a `movk` over a `movz`.
+// Such an operation gives the same value wherever it stands, so it may run where it did not before.
+//
+// Loops are taken outermost first, so a constant leaves as many as it can. Its home is the end of the nearest
+// block that dominates the loop's head and is in no loop the head is not in. From there to the loop's last
+// block the value takes a register, so it moves only where every point of that stretch has one to spare
+// beyond `HOIST_SPARE`, in the part of the file it would be allocated from (D132): it never makes the spiller
+// evict what the loop already holds.
+
+// Registers of each part a loop keeps free of hoisted constants: the copies fixed and tied operands and
+// edges get in allocation are not in the code yet.
+val HOIST_SPARE: u32 = 2
+
+// What a constant must save on each trip to be worth a register that a call keeps, which the function saves and
+// restores (D2544).
+val HOIST_ACROSS: u32 = 2
+
+// One constant: the operation, and the constants it reads, by index.
+private struct Constant[L: Level]
+    op: L::Op
+    ty: L::Ty
+    args: Buf[u32]
+    // The instructions making it takes, those of what it reads among them.
+    cost: u32
+
+private val NO_CONSTANT: u32 = 0xffffffff
+
+// A loop: its head, and whether each block is in it.
+struct LoopBody
+    head: usize
+    inside: Buf[bool]
+    size: usize
+
+// The natural loops of `cfg`, those of one head together, larger before smaller, so that a loop comes after
+// every loop around it.
+loops_of(cfg: Cfg) -> Buf[LoopBody]
+    var out: Buf[LoopBody] = buf()
+
+    for h in cfg.rpo
+        if cfg.depth[h] == 0 then continue
+
+        var inside: Buf[bool] = buf_filled(cfg.depth.len(), false)
+        var work: Buf[usize] = buf()
+
+        inside[h] = true
+
+        for p in cfg.preds[h]
+            if dominates(cfg.idom, cfg.rpo[0], h, p)
+                work.push(p)
+
+        if work.is_empty() then continue
+
+        var size: usize = 1
+
+        while !work.is_empty()
+            val x = work[work.len() - 1]
+
+            work.pop()
+
+            if inside[x] then continue
+
+            inside[x] = true
+            size += 1
+
+            for q in cfg.preds[x]
+                work.push(q)
+
+        out.push(LoopBody(h, inside, size))
+
+    out.sort_stable_by((a, b) -> a.size > b.size)
+    out
+end loops_of
+
+// Where what loop `l` reads may be made: the nearest block that dominates its head and is in no loop the head is
+// not in, or -1 where there is none, as the function's entry heads the loop.
+home_of(cfg: Cfg, loops: Buf[LoopBody], l: LoopBody) -> i64
+    var at = cfg.idom[l.head]
+    var moved = true
+
+    while moved && at >= 0
+        moved = false
+
+        for o in loops
+            if at >= 0 && o.inside[usize(at)] && !o.inside[l.head]
+                at = cfg.idom[o.head]
+                moved = true
+
+    at
+
+// The blocks a value made at the end of block `home` and read in loop `l` lives in, `home` apart: the loop's, and
+// those between.
+private stretch(cfg: Cfg, l: LoopBody, home: usize) -> Buf[bool]
+    var out = l.inside.copy()
+    var work: Buf[usize] = buf()
+
+    for p in cfg.preds[l.head]
+        if !l.inside[p] then work.push(p)
+
+    while !work.is_empty()
+        val x = work[work.len() - 1]
+
+        work.pop()
+
+        if x == home || out[x] then continue
+
+        out[x] = true
+
+        for q in cfg.preds[x]
+            work.push(q)
+
+    out
+
+// The most values of each part of the file block `b` holds at any point.
+private peak_of[L: Level](f: &Func[L], live: Live, cls: Classes, b: usize) -> Buf[u32]
+    var now: Buf[u32] = buf_filled(cls.parts.len(), 0)
+    var inn = live.live_out[b].copy()
+
+    for v in 0..<inn.len()
+        if inn[v] then now[cls.key(v)] += 1
+
+    var peak = now.copy()
+    val is = f.block_at(BlockId(u32(b))).insts
+    var k = is.len()
+
+    while k > 0
+        k -= 1
+
+        val n = f.inst_at(is[k])
+
+        // A result nothing reads takes a register at the operation all the same.
+        for r in 0..<n.nresults
+            val v = n.result(r).ix()
+
+            if !inn[v]
+                inn[v] = true
+                now[cls.key(v)] += 1
+
+        for p in 0..<now.len()
+            peak[p] = max(peak[p], now[p])
+
+        for r in 0..<n.nresults
+            val v = n.result(r).ix()
+
+            inn[v] = false
+            now[cls.key(v)] -= 1
+
+        for v in usesOf(f, is[k])
+            if !inn[v]
+                inn[v] = true
+                now[cls.key(v)] += 1
+
+        for p in 0..<now.len()
+            peak[p] = max(peak[p], now[p])
+
+    peak
+end peak_of
+
+private struct Hoister[T: Stages]
+    f: &Func[T::L]
+    cfg: Cfg
+    // The function's constants, each once; and by value, the one it is, or `NO_CONSTANT`.
+    all: Buf[Constant[T::L]]
+    of: Buf[u32]
+    // By value, what is read in its place, itself where nothing is.
+    now: Buf[ValueId]
+    moved: u32
+
+    // Whether operation `i` may be a constant, whatever it reads.
+    fixed_value(self, i: InstId) -> bool
+        val n = self.f.inst_at(i)
+
+        if n.nresults != 1 || n.succ_len != 0 || n.nregions != 0 || T::L.desc(n.op).effects != 0 then return false
+
+        if T.is_call(n.op) || T.calls_out(n.op) || T.is_copy(n.op) then return false
+
+        val st = T.state_ops(n.op)
+
+        if !st.uses.is_empty() || !st.sets.is_empty() || !st.clobbers.is_empty() then return false
+
+        val d = T.fixed_defs(n.op, 1)
+
+        d.is_empty() || d[0] == NOREG
+
+    // Finds the constants of the blocks in loops.
+    find(*self)
+        for b in self.cfg.rpo
+            if self.cfg.depth[b] == 0 then continue
+
+            for i in self.f.block_at(BlockId(u32(b))).insts
+                if !self.fixed_value(i) then continue
+
+                val n = self.f.inst_at(i)
+                var args: Buf[u32] = buf()
+                var cost = T.constant_cost(n.op)
+
+                for a in self.f.args(i)
+                    val c = self.of[a.ix()]
+
+                    args.push(c)
+
+                    if c != NO_CONSTANT then cost += self.all[usize(c)].cost
+
+                if args.contains(NO_CONSTANT) then continue
+
+                val v = n.result(0).ix()
+
+                self.of[v] = self.numbered(Constant[T::L](n.op, self.f.values[v].ty, args, cost))
+    end find
+
+    // The number of constant `c`, given it here if it is new.
+    numbered(*self, c: Constant[T::L]) -> u32
+        for k in 0..<self.all.len()
+            val x = self.all[k]
+
+            if x.op == c.op && x.ty == c.ty && x.args.view() == c.args.view() then return u32(k)
+
+        self.all.push(c)
+        u32(self.all.len() - 1)
+
+    // Marks the values operation `i` reads in a register of any number, which a constant kept in one serves as
+    // it stands. A read in a fixed register, or one tied to a result, takes a copy from wherever the value is,
+    // which is no less than making a constant there; and a constant's own operands go where it goes.
+    wanted(self, i: InstId, want: Buf[bool])
+        val n = self.f.inst_at(i)
+
+        if n.nresults == 1 && self.of[n.result(0).ix()] != NO_CONSTANT || T.is_copy(n.op) then return
+
+        val fixed = T.fixed_uses(n.op, n.args_len)
+        val tied = T.tied_use(n.op)
+        val args = self.f.args(i)
+
+        for k in 0..<args.len
+            if i32(k) != tied && (k >= fixed.len() || fixed[k] == NOREG) then want[args[k].ix()] = true
+
+    // Makes constant `c` at the end of the block being written; the value.
+    write(*self, at: BlockId, c: u32) -> ValueId
+        val x = self.all[usize(c)]
+        var args: Buf[ValueId] = buf()
+
+        for a in x.args
+            args.push(self.write(at, a))
+
+        val v = makeValue(self.f, at, x.op, args, x.ty, NOWHERE)
+
+        self.now.push(v)
+        self.of.push(NO_CONSTANT)
+        v
+
+    // Moves what loop `l` makes over and over before it, by what it saves, while `peaks` leaves room.
+    leave(*self, loops: Buf[LoopBody], l: LoopBody, want: Buf[bool], cls: Classes, peaks: Buf[Buf[u32]])
+        val home = home_of(self.cfg, loops, l)
+
+        if home < 0 then return
+
+        // What each constant costs a trip, more the deeper it is made.
+        var saves: Buf[u64] = buf_filled(self.all.len(), 0)
+        var found: Buf[u32] = buf()
+
+        for b in self.cfg.rpo
+            if !l.inside[b] then continue
+
+            for i in self.f.block_at(BlockId(u32(b))).insts
+                val n = self.f.inst_at(i)
+
+                if n.nresults != 1 then continue
+
+                val v = n.result(0).ix()
+
+                if v >= want.len() || !want[v] || self.of[v] == NO_CONSTANT then continue
+
+                val c = self.of[v]
+
+                if saves[usize(c)] == 0 then found.push(c)
+
+                saves[usize(c)] += u64(self.all[usize(c)].cost) << u64(3 * min(self.cfg.depth[b] - self.cfg.depth[l.head], 6))
+
+        if found.is_empty() then return
+
+        found.sort_stable_by((a, b) -> saves[usize(a)] > saves[usize(b)])
+
+        val lives = stretch(self.cfg, l, usize(home))
+        var calls = false
+
+        for b in 0..<lives.len()
+            if lives[b]
+                for i in self.f.block_at(BlockId(u32(b))).insts
+                    if T.is_call(self.f.inst_at(i).op) then calls = true
+
+        var made: Buf[ValueId] = buf_filled(self.all.len(), ValueId(NO_CONSTANT))
+        var any = false
+        val at = BlockId(u32(home))
+        val old = takeBlock(self.f, at)
+
+        for k in 0..<old.len() - 1
+            keep(self.f, at, old[k])
+
+        for c in found
+            val x = self.all[usize(c)]
+            val bank = usize(T.bank_of(x.ty)) * 2
+
+            if calls && (cls.parts[bank + 1].is_empty() || x.cost < HOIST_ACROSS) then continue
+
+            val key = if calls then bank + 1 else bank
+            var peak: u32 = 0
+
+            for b in 0..<lives.len()
+                if lives[b] then peak = max(peak, peaks[b][key])
+
+            if peak + 1 + HOIST_SPARE > cls.cap(key) then continue
+
+            for b in 0..<lives.len()
+                if lives[b] then peaks[b][key] += 1
+
+            made[usize(c)] = self.write(at, c)
+            any = true
+            self.moved += 1
+
+        keep(self.f, at, old[old.len() - 1])
+
+        if !any then return
+
+        for b in self.cfg.rpo
+            if !l.inside[b] then continue
+
+            for i in self.f.block_at(BlockId(u32(b))).insts
+                val n = self.f.inst_at(i)
+
+                if n.nresults != 1 then continue
+
+                val v = n.result(0).ix()
+                val c = self.of[v]
+
+                if c != NO_CONSTANT && made[usize(c)] != ValueId(NO_CONSTANT)
+                    self.now[v] = made[usize(c)]
+                    self.of[v] = NO_CONSTANT
+    end leave
+
+    // Every read of a constant that moved reads the one made for it, and what nothing reads any more goes.
+    settle(*self, was: Buf[u32])
+        for k in 0..<self.f.operands.len()
+            self.f.operands[k] = self.now[self.f.operands[k].ix()]
+
+        var reads: Buf[u32] = buf_filled(self.f.values.len(), 0)
+
+        for b in self.cfg.rpo
+            for i in self.f.block_at(BlockId(u32(b))).insts
+                for v in usesOf(self.f, i)
+                    reads[v] += 1
+
+        var r = self.cfg.rpo.len()
+
+        while r > 0
+            r -= 1
+
+            val at = BlockId(u32(self.cfg.rpo[r]))
+            val old = takeBlock(self.f, at)
+            var gone: Buf[bool] = buf_filled(old.len(), false)
+            var k = old.len()
+
+            while k > 0
+                k -= 1
+
+                val n = self.f.inst_at(old[k])
+
+                if n.nresults != 1 then continue
+
+                val v = n.result(0).ix()
+
+                if v < was.len() && was[v] != NO_CONSTANT && reads[v] == 0
+                    gone[k] = true
+                    self.f.drop_loc(n.loc)
+
+                    for a in self.f.args(old[k])
+                        reads[a.ix()] -= 1
+
+            for j in 0..<old.len()
+                if !gone[j] then keep(self.f, at, old[j])
+    end settle
+end Hoister
+
+// Moves the constants the loops of `f`, a flat function, make over and over before them, as far as there are
+// registers to hold them; how many moved.
+hoist[T: Stages](f: &Func[T::L]) -> u32
+    // A file with registers made of others is allocated a block at a time (D1571): nothing lives in a register
+    // from one block to the next.
+    if !f.is_defined() || f.regions.len() != 1 || has_units[T]() then return 0
+
+    val cfg = cfg_of(f)
+    val loops = loops_of(cfg)
+
+    if loops.is_empty() then return 0
+
+    var now: Buf[ValueId] = buf()
+
+    for v in 0..<f.values.len()
+        now.push(ValueId(u32(v)))
+
+    var h = Hoister[T](f, cfg, buf(), buf_filled(f.values.len(), NO_CONSTANT), now, 0)
+
+    h.find()
+
+    if h.all.is_empty() then return 0
+
+    var want: Buf[bool] = buf_filled(f.values.len(), false)
+
+    for b in cfg.rpo
+        for i in f.block_at(BlockId(u32(b))).insts
+            h.wanted(i, want)
+
+    val live = liveness(f, cfg)
+    val cls = classesOf[T](f, cfg, live) match
+        Ok(c) -> c
+        // The allocator says why.
+        Err(_) -> return 0
+    var peaks: Buf[Buf[u32]] = buf()
+
+    for b in 0..<f.blocks.len()
+        peaks.push(peak_of(f, live, cls, b))
+
+    val was = h.of.copy()
+
+    for l in loops
+        h.leave(loops, l, want, cls, peaks)
+
+    if h.moved != 0 then h.settle(was)
+
+    h.moved
+end hoist

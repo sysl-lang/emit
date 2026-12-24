@@ -279,6 +279,11 @@ are `/usr/bin/time -l`'s, in millions, the median of seven runs.
 | `vec3` | 60 | 62 | 64 | 152 | 140 | 148 | 304 | 296 | 272 |
 | geometric mean, or total | 1.49× | 1.37× | 1 | 1.90× | 1.61× | 1 | 6,900 | 6,924 | 7,656 |
 
+At equal levels (a separate set of five runs): `-O1` against `clang -O1` goes from 1.33× to 1.18× in cycles, where
+`queens` takes 0.42 times clang's, `matmul` and `strhash` as many, and `fib` (2.1×) and `bits` (1.9×) are the furthest behind.
+EMIT's `-O2` gives every one of these programs code of the same size and instruction count as its `-O1`, so `-O2` against `clang -O2`
+is the table's comparison.
+
 Compiling the fifteen takes 508 ms where it took 494, the best of five each, which is within the runs' spread.
 
 **Where a loop lands moves its cycles by up to a fifth.** `matmul` and `bits` read as slower above, though `matmul`'s
