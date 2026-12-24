@@ -445,6 +445,9 @@ running program (C17 §6.7.6.2):
   `continue`, and a `goto` — forward out of blocks, or back over the declaration in its own block,
   after which the declaration evaluates its size and allocates again. A `return` restores nothing.
   A `goto` into an array's scope is the checker's error, so each mark dominates its restores.
+- **An array with a `__builtin_alloca` in its scope has no mark**, since restoring one would free the
+  `alloca`'s storage too. It lasts until the function returns, as do the arrays declared before it in
+  the scopes around it (D2443). Arrays nested inside and beside it are still given back.
 - **A size that is not greater than zero** is undefined in C. Under `-fcheck` it traps where the
   size is written, and an index into the array is checked against the evaluated count (D48).
   Without `-fcheck` a size of zero is an array of no bytes and a negative one wraps to a count no
@@ -453,6 +456,38 @@ running program (C17 §6.7.6.2):
 The spec once said one `stack.save`/`stack.restore` pair around the declaring block (D65). A mark
 for each array replaces it, because a `goto` back to a label between two arrays of one block ends
 the second's life and not the first's (D320).
+
+## Bit builtins and alloca
+
+cmit has GCC's and clang's builtins that C programs use directly (`bit_builtins.sysl`), with Apple
+clang 21's types, folding and messages. `__has_builtin` answers 1 for each.
+
+| builtin | operand | value | IR |
+|---|---|---|---|
+| `__builtin_clz`, `ctz` (`l`, `ll`) | `unsigned`, `unsigned long`, `unsigned long long` | `int` | `clz`, `ctz` |
+| `__builtin_clzg(x[, z])`, `ctzg` | any unsigned integer type, `bool`, `unsigned __int128` and `unsigned _BitInt` among them; `z` an `int` after promotion | `int` | `clz`, `ctz`, `select` with `z` |
+| `__builtin_popcount` (`l`, `ll`), `popcountg(x)` | as above | `int` | `popcnt` |
+| `__builtin_parity` (`l`, `ll`) | unsigned | `int` | `popcnt`, `and` |
+| `__builtin_ffs` (`l`, `ll`) | `int`, `long`, `long long` | `int`; 0 for 0 | `ctz`, `select` |
+| `__builtin_clrsb` (`l`, `ll`) | `int`, `long`, `long long` | `int` | `shr.s`, `xor`, `clz` |
+| `__builtin_bswap16/32/64/128` | unsigned, exactly so wide | the operand's type | `bswap` |
+| `__builtin_bitreverse8/16/32/64` | the same | the same | `bitrev` |
+| `__builtin_rotateleft8/16/32/64(x, n)`, `rotateright` | the same, `n` too | the same | `rotl`, `rotr` |
+| `__builtin_alloca(n)` | `size_t` | `void *` | `alloca`, aligned to 16 |
+
+- **An operand converts as at a prototyped call**, so a wider value is truncated first. A generic
+  builtin does not promote its first operand: it counts at the operand's own width, and refuses a
+  signed one.
+- **A constant operand folds**, and the call is an integer constant expression (D2442).
+- **`clz` and `ctz` of zero, and `clzg` and `ctzg` of zero with no second argument, are undefined
+  behaviour** and not constant expressions: an `assume`, which the interpreter reports and the
+  optimiser reads as a fact, or a trap under `-fcheck`. **Decided (Claude, 2026-12-23, D2440):**.
+- **The exact widths do not follow `int`**: where `int` is 16 bits, `__builtin_bswap32` takes an
+  `unsigned long`. `bswap128` needs `__int128` (D2441).
+- **`__builtin_alloca`'s storage lasts until the function returns**, whatever block made it. A
+  variable-length array with a `__builtin_alloca` in its scope is therefore not given back when its
+  scope ends (§ Variable-length arrays, D2443). On macOS `<alloca.h>` and `<stdlib.h>` define
+  `alloca` as this builtin.
 
 ## Floating point
 
