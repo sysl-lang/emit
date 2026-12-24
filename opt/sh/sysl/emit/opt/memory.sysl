@@ -82,6 +82,14 @@ struct Hoist
     version: u32
     deref: bool
 
+// A call the session wrote before its loop (D2542): the operation, the flow node at whose end it is
+// written, its place in its own flow node, and the versions it found there.
+struct Move
+    inst: InstId
+    to: u32
+    index: u32
+    vers: Buf[u32]
+
 struct Memory
     // Allocations are keyed slots first, then globals: slot `s` is `s`, global `g` is `nslots + g`.
     nslots: u32
@@ -113,9 +121,26 @@ struct Memory
     // it reaches (0 for none of its own).
     origins: Origins
     promised: Buf[u32]
+    // Lists of numbers as one number each: a list is the list before its last, and that last.
+    tuples: Map[(u32, u32), u32] = map()
+    moves: Buf[Move] = buf()
 
     // Every partition, as a mask.
     all(self) -> u64 = if self.parts >= 64 then 0xffffffffffffffff else (u64(1) << u64(self.parts)) - 1
+
+    // The partitions a call or another thread may reach.
+    shared(self) -> u64 = 1 | self.globals
+
+    // The number of list `list` with `x` after it; the empty list is `NONE`.
+    tuple(*self, list: u32, x: u32) -> u32
+        self.tuples.get((list, x)) match
+            Some(t) -> return t
+            None -> ()
+
+        val t = u32(self.tuples.len())
+
+        self.tuples.put((list, x), t)
+        t
 
     // A new version of partition `p`.
     fresh(*self, p: u32, kind: u8, prev: u32, addr: u32, bytes: u64) -> u32
@@ -311,15 +336,16 @@ part_of_value(mem: &Memory, m: &Module, f: &Function, v: ValueId) -> u32
 // a call, an atomic, `stack.restore`, `ptr.expose` — writes partition 0 and every global's, which a
 // callee or another thread may name; a volatile access adds those to its own. No operation can
 // write a slot that never escaped, or what a confined `noalias` parameter reaches, except through its
-// address, so none of these touches one.
+// address, so none of these touches one. A call writes only where its callee's summary says it writes or
+// synchronises: what a callee exposes, as what a load does, changes no byte.
 writes_of(mem: &Memory, m: &Module, f: &Function, i: InstId) -> u64
     val x = f.inst_at(i)
     val e = m.inst_effects(f, i)
-    val load = x.op is OpLoad(_, _, _, _)
+    val reads = x.op is OpLoad(_, _, _, _) || x.op is OpCall(_)
 
-    if e & (EFF_WRITES | EFF_SYNC) == 0 && (e & EFF_EXPOSES == 0 || load) then return 0
+    if e & (EFF_WRITES | EFF_SYNC) == 0 && (e & EFF_EXPOSES == 0 || reads) then return 0
 
-    val shared = 1 | mem.globals
+    val shared = mem.shared()
 
     x.op match
         OpStore(_, volatile) -> bit(part_of_value(mem, m, f, f.arg(i, 1))) | (if volatile then shared else 0)
@@ -757,13 +783,18 @@ private lies_inside(s: *Session, v: u32, bytes: u64) -> bool
     lo >= 0 && hi + i128(bytes) <= i128(size)
 end lies_inside
 
-// Whether operation `i` may keep control from reaching what follows it: it may trap, or it may not
-// return.
-private stops(s: *Session, i: InstId) -> bool = s.m.inst_effects(s.f, i) & (EFF_TRAPS | EFF_CONTROL) != 0
+// Whether operation `i`, after the end of flow node `q`, may keep control from reaching what follows it: it
+// may trap, or it may not return. One written nowhere does neither, and a call moved to the end of `q` or
+// before it has returned by then.
+private stops(s: *Session, i: InstId, q: u32) -> bool
+    if s.moved[i.ix()] != NONE then return !s.dom.dominates(s.moved[i.ix()], q)
+
+    !s.dropped[i.ix()] && s.m.inst_effects(s.f, i) & (EFF_TRAPS | EFF_CONTROL) != 0
 
 // Whether leaving flow node `q` the program reaches operation `k` of node `n`: a chain of single
-// successors leads there, and nothing on it before that operation may trap or not return (D464).
-anticipated(s: *Session, q: u32, n: u32, k: u32) -> bool
+// successors leads there, and nothing on it before that operation may trap or not return (D464), or has an
+// effect of `never`.
+anticipated(s: *Session, q: u32, n: u32, k: u32, never: Effects = 0) -> bool
     var cur = q
     var steps: usize = 0
 
@@ -781,7 +812,7 @@ anticipated(s: *Session, q: u32, n: u32, k: u32) -> bool
         val upto = if cur == n then usize(k) else usize(node.last)
 
         for j in usize(node.first)..<upto
-            if j < is.len() && stops(s, is[j]) then return false
+            if j < is.len() && (stops(s, is[j], q) || s.m.inst_effects(s.f, is[j]) & never != 0) then return false
 
         if cur == n then return true
 end anticipated
@@ -816,6 +847,55 @@ hoist_target(s: *Session, i: InstId, n: u32, k: u32, p: u32, v: u32, addr: u32, 
     best
 end hoist_target
 
+// What call `i` may not be moved back past (D2542). One that may not return keeps its place among the
+// writes and the synchronising operations, which other threads see before it hangs; one that may trap keeps
+// it among the latter alone, as what memory held is no part of how a trap ends the run (D2449).
+private kept_after(s: *Session, i: InstId) -> Effects
+    val e = s.m.inst_effects(s.f, i)
+
+    if e & EFF_CONTROL != 0 then EFF_WRITES | EFF_SYNC else if e & EFF_TRAPS != 0 then EFF_SYNC else 0
+
+// Whether call `i`, which finds memory at the versions `ver`, finds what it reads as it is at the end of
+// flow node `q`.
+private reads_same(s: *Session, i: InstId, ver: Buf[u32], q: u32) -> bool
+    if s.m.inst_effects(s.f, i) & EFF_READS == 0 then return true
+
+    val out = s.mem.ver_out[usize(q)]
+
+    if out.is_empty() then return false
+
+    for p in 0..<s.mem.parts
+        if s.mem.shared() & bit(p) != 0 && out[usize(p)] != ver[usize(p)] then return false
+
+    true
+
+// The flow node at whose end call `i` of a function that only computes, operation `k` of node `n`, may be
+// written instead, or `NONE` (D2542): as `hoist_target` finds a load's, where the call finds what it reads
+// as it was, its arguments are computed, and the program comes to the call from there. A callee's body may
+// be undefined for its arguments, so no fact lets it run where the program would not have called it.
+call_target(s: *Session, i: InstId, n: u32, k: u32, ver: Buf[u32]) -> u32
+    val never = kept_after(s, i)
+    var l = s.forest.innermost[usize(n)]
+    var best = NONE
+
+    while l != NONE
+        val q = s.dom.idom[usize(s.forest.loops[usize(l)].head)]
+
+        if q == NONE || s.flow.succs[usize(q)].len() != 1 || !reads_same(s, i, ver, q) then break
+
+        var ready = true
+
+        for v in s.f.args(i)
+            if !s.dom.dominates(s.x.first[usize(s.gval(v))], q) then ready = false
+
+        if !ready || !anticipated(s, q, n, k, never) then break
+
+        best = q
+        l = s.forest.loops[usize(l)].parent
+
+    best
+end call_target
+
 // -- checking ------------------------------------------------------------------------------------------
 
 // Where the samples put allocations: each slot and each global at the start of a region of its own,
@@ -831,10 +911,18 @@ meets(a: u64, abytes: u64, b: u64, bbytes: u64, pw: u32) -> bool
 
     !(d >= u128(abytes) && d <= (u128(1) << u128(pw)) - u128(bbytes))
 
+// Whether picked value `a` is there to be read at the end of flow node `q`: written at or above it, or
+// defined there.
+private ready_at(s: *Session, a: u32, q: u32) -> bool =
+    if is_written(s.vals[usize(a)]) then s.place[usize(a)] != NONE && s.dom.dominates(s.place[usize(a)], q)
+    else s.dom.dominates(s.x.first[usize(a)], q)
+
 // Why what the session did with memory is not what it may do, or "" (D466): each step a walk took
 // past a write is taken again by the rules; each load moved out of its loop is written where its
 // partition is at the version it read, after its address, at a place the program reached it from or
-// with its bytes proved to lie in an allocation. Which `noalias` parameter each pointer is derived from is
+// with its bytes proved to lie in an allocation; each call moved out of its loop is of a function that only
+// computes, and is written after its arguments, where it finds what it reads as it did and where the program
+// came to it. Which `noalias` parameter each pointer is derived from is
 // held to the function again, and only one that no pointer lets out has a partition.
 memory_audit(s: *Session) -> string
     val mem = s.mem
@@ -860,11 +948,22 @@ memory_audit(s: *Session) -> string
         if s.place[usize(h.node)] != NONE && s.place[usize(h.node)] != h.to then return s"load g${h.node} is not written where its version is"
 
         val a = s.res[usize(addr)]
-        val ready = if is_written(s.vals[usize(a)]) then s.place[usize(a)] != NONE && s.dom.dominates(s.place[usize(a)], h.to) else s.dom.dominates(s.x.first[usize(a)], h.to)
 
-        if s.place[usize(h.node)] != NONE && !ready then return s"load g${h.node} is written before its address g${a}"
+        if s.place[usize(h.node)] != NONE && !ready_at(s, a, h.to) then return s"load g${h.node} is written before its address g${a}"
 
         if !(if h.deref then dereferenceable(s, addr, bytes) else anticipated(s, h.to, n, h.index)) then return s"load g${h.node} is written where the program did not reach it"
+
+    for c in mem.moves
+        val name = s"call ${u32(c.inst)}"
+
+        if s.m.inst_effects(s.f, c.inst) & ~EFF_COMPUTES != 0 then return s"${name} is moved, and its callee does more than compute"
+
+        if !reads_same(s, c.inst, c.vers, c.to) then return s"${name}: memory is not at the versions it reads where it is written"
+
+        for v in s.f.args(c.inst)
+            if !ready_at(s, s.res[usize(s.of[v.ix()])], c.to) then return s"${name} is written before its argument g${s.of[v.ix()]}"
+
+        if !anticipated(s, c.to, s.inst_node[c.inst.ix()], c.index, kept_after(s, c.inst)) then return s"${name} is written where the program did not come to it"
 
     ""
 end memory_audit

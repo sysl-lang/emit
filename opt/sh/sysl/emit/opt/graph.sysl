@@ -16,8 +16,9 @@ import sh.sysl.emit.interp.{IVal, int_val, poison_val, eval_int, RVals, same, op
 //   dominating twin makes redundant takes the twin's value: a load of the same address at the same
 //   version of its partition of memory or at one its walk past disjoint writes reaches, or of an
 //   address stored to there (`memory.sysl`); an identical `trap`-mode operation, which cannot trap
-//   where the first did not; a `freeze` of the same value. A load its loop does not change becomes
-//   a node written where the loop is entered.
+//   where the first did not; a `freeze` of the same value; a call of a function that only computes, by its
+//   summary (`summary.sysl`), with the same arguments. A load its loop does not change becomes a node
+//   written where the loop is entered, and such a call is written there itself.
 // - **Unions are directed.** `union(a, b)` says `b` refines `a`; it is the value recorded for `a`'s
 //   key and nothing else, so a user that asked for `b` in its own right is never given `a`.
 // - **The graph is acyclic by construction**: a value's operands were made before it.
@@ -48,8 +49,12 @@ struct Budget
     merged: usize = 2000
     frame: u64 = 256
     places: usize = 64
+    // Unrolling's: the most trips of a loop it copies, and the most operations in all of them (D2543).
+    trips: u32 = 16
+    copied: usize = 256
 
-budget_of(level: OptLevel) -> Budget = if level == O2 then Budget(8, 5, 16, 32, trials = 6, reach = 8, merged = 4000) else Budget(4, 3, 4, 16)
+budget_of(level: OptLevel) -> Budget =
+    if level == O2 then Budget(8, 5, 16, 32, trials = 6, reach = 8, merged = 4000, trips = 32, copied = 512) else Budget(4, 3, 4, 16)
 
 // The limits a session reached, as bits of `Session.capped`.
 val CAP_ALTERNATIVES: u32 = 1
@@ -287,6 +292,10 @@ struct Session
     // which is what writing it carries; by `InstId`, whether elaboration wrote the operation itself.
     wloc: Buf[LocId] = buf()
     wrote: Buf[bool] = buf()
+    // Calls written before their loop (D2542): by `InstId`, the flow node at whose end each is, or `NONE`; and
+    // by flow node, those written at its end, in the program's order. Each is `dropped` where it stood.
+    moved: Buf[u32] = buf()
+    moved_at: Buf[Buf[InstId]] = buf()
     // By graph value, its rank in the canonical order of commutative operands (`canon.sysl`, D1610).
     rank: Buf[Rank] = buf()
 
@@ -1116,6 +1125,10 @@ struct Session
     private redundant(*self, i: InstId, n: u32, k: u32, ver: Buf[u32]) -> bool
         val x = self.f.inst_at(i)
 
+        x.op match
+            OpCall(g) -> return self.call(i, n, k, g, ver)
+            _ -> ()
+
         if x.nresults == 1
             x.op match
                 OpLoad(t, align, volatile, indet) -> if !volatile then return self.load(i, n, k, t, align, indet, ver)
@@ -1143,6 +1156,71 @@ struct Session
         self.pins.put(key.unwrap(), u32(self.sites.len() - 1))
         false
     end redundant
+
+    // Call `i` of function `g`, operation `k` of flow node `n`, at the versions `ver` (D2542). Where `g` only
+    // computes (`EFF_COMPUTES`), a dominating call of it with the same arguments, which found what it reads
+    // as this one does, gave what this one would, and returned; its results stand for this one's. Any other
+    // whose arguments its loop does not change is made before the loop, where the program would have come to
+    // it anyway. Whether it is not written here.
+    private call(*self, i: InstId, n: u32, k: u32, g: FuncId, ver: Buf[u32]) -> bool
+        val x = self.f.inst_at(i)
+        val e = self.m.inst_effects(self.f, i)
+
+        if x.nresults == 0 || e & ~EFF_COMPUTES != 0 then return false
+
+        // All it is given, as one number.
+        var given = NONE
+
+        for v in self.f.args(i)
+            given = self.mem.tuple(given, self.gval(v))
+
+        if e & EFF_READS != 0
+            for p in 0..<self.mem.parts
+                if self.mem.shared() & (u64(1) << u64(p)) != 0 then given = self.mem.tuple(given, ver[usize(p)])
+
+        val at = self.pins.get(Key(x.op, given, 0, NONE)) match
+            Some(s) -> s
+            None -> NONE
+
+        if at != NONE
+            val (_, where) = self.sites[usize(at)]
+
+            if self.sees(n, where)
+                for j in 0..<x.nresults
+                    val (value, _) = self.sites[usize(at + j)]
+
+                    self.of[x.result(j).ix()] = value
+                    self.merge_loc(value, x.loc)
+
+                self.dropped[i.ix()] = true
+                self.merged += 1
+                return true
+
+        val q = call_target(self, i, n, k, ver)
+
+        if q != NONE
+            for v in self.f.args(i)
+                self.use(self.gval(v), q, 0)
+
+            // Its results are defined where it is written.
+            for j in 0..<x.nresults
+                val v = x.result(j)
+
+                self.of[v.ix()] = self.push(GVal(K_LEAF, self.f.type_of(v), OpNot, u32(v), q, NONE, 0, NOWHERE))
+
+            self.moved[i.ix()] = q
+            self.moved_at[usize(q)].push(i)
+            self.dropped[i.ix()] = true
+            self.mem.moves.push(Move(i, q, k, ver))
+
+        val first = u32(self.sites.len())
+
+        for j in 0..<x.nresults
+            self.sites.push((self.gval(x.result(j)), if q != NONE then q else n))
+
+        self.pins.put(Key(x.op, given, 0, NONE), first)
+        q != NONE
+    end call
 
     // Load `i` of type `t`, operation `k` of flow node `n`, at the versions `ver`. It looks for a site
     // of its address at its partition's version and at each older one its walk reaches past writes
@@ -1742,8 +1820,12 @@ struct Session
     private inst(*self, i: InstId, k: u32)
         val x = self.f.inst_at(i)
 
-        // The operation that ends a flow node: every value placed in the node is written before it.
+        // The operation that ends a flow node: every value placed in the node is written before it, and first
+        // the calls moved there, which one of those values may read.
         if k == self.flow.nodes[usize(self.node_at)].last
+            for c in self.moved_at[usize(self.node_at)]
+                self.plain(c, self.f.inst_at(c).op)
+
             for v in self.placed[usize(self.node_at)]
                 self.emit(v)
 
@@ -2318,6 +2400,11 @@ private one_session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: 
         buf_filled(f.insts.len(), false), buf())
 
     s.legal = legal
+    s.moved = buf_filled(f.insts.len(), NONE)
+
+    for _ in 0..<flow.len()
+        s.moved_at.push(buf())
+
     s.build_graph()
     s.make_reaches()
 

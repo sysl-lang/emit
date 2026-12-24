@@ -1,0 +1,179 @@
+module sh.sysl.emit.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{split}
+import sh.sysl.emit.ir.*
+
+// Unrolling (`unroll.sysl`, D2543): which loops are written a trip at a time, how they are written, and that
+// what the program does is what it did.
+
+private val HEAD = "emit 1\n\nglobal @gl : i32 = i32 5, align 4\n\ndecl @f(i32) -> i32 effects(control)\n\ndecl @g(i32, i32) -> i32 effects()\n\ndecl @e(i32) -> i32\n\n"
+
+// `inner` in a loop of `%o`, 0 to `%n`, of a function given `%n` and `%k`.
+private outer(inner: string) -> string =
+    HEAD + "func @main(%n: i32, %k: i32) -> i32 {\nloop 'o (%o = i32 0) {\n" + inner +
+        "%p = add.wrap %o, i32 1\n%d = cmp.sge %p, %n\nif %d {\nbreak 'o\n}\ncontinue 'o %p\n}\nret %k\n}\n"
+
+// A loop of `%i` from `from` to `to`, `step` at a time, that does `body`.
+private counting(from: string, to: string, step: string, body: string) -> string =
+    s"loop 'i (%i = i32 ${from}) {\n${body}%j = add.wrap %i, i32 ${step}\n%c = cmp.sgt %j, i32 ${to}\nif %c {\nbreak 'i\n}\ncontinue 'i %j\n}\n"
+
+// What the pass makes of `text`, validated.
+private unrolled(text: string) -> string
+    val m = parsed(text)
+    val v = verify_text(m)
+
+    if v != "" then return s"verify: ${v}"
+
+    unroll(m)
+    print_module(m)
+
+// How many calls of `@f` are in the function once `inner` in a loop is unrolled: 1 where it stood as it was.
+private made(inner: string) -> int = int.wrap(split(unrolled(outer(inner)), "call @f(").len) - 1
+
+private val CALL = "%x = call @f(%i)\n"
+
+@test
+unroll_writes_each_trip_before_the_loop()
+    assert_eq(unrolled(outer(counting("4", "5", "1", CALL))), HEAD + "func @main(%n: i32, %k: i32) -> i32 {\n" +
+        "    loop 'o (%o = i32 0) {\n        block 'i {\n            %x = call @f(i32 4)\n            %j = add.wrap i32 4, i32 1\n            %c = cmp.sgt %j, i32 5\n" +
+        "            if %c {\n                break 'i\n            }\n            %x.1 = call @f(%j)\n            %j.1 = add.wrap %j, i32 1\n            %c.1 = cmp.sgt %j.1, i32 5\n" +
+        "            if %c.1 {\n                break 'i\n            }\n            loop 'i.1 (%i = %j.1) {\n                %x.2 = call @f(%i)\n                %j.2 = add.wrap %i, i32 1\n" +
+        "                %c.2 = cmp.sgt %j.2, i32 5\n                if %c.2 {\n                    break 'i.1\n                }\n                continue 'i.1 %j.2\n            }\n            break 'i\n        }\n" +
+        "        %p = add.wrap %o, i32 1\n        %d = cmp.sge %p, %n\n        if %d {\n            break 'o\n        }\n        continue 'o %p\n    }\n    ret %k\n}\n")
+
+// The session finds that the last copy leaves: each call is made once, and no inner loop is left.
+@test
+unroll_leaves_each_call_before_the_loop_around()
+    val m = parsed(outer(counting("4", "6", "1", CALL)))
+
+    assert_eq(optimise(m, O1, (name: string) -> verify_text(m)), "")
+
+    val main = split(print_module(m), "func @main")[1]
+
+    assert(main.contains("    %x = call @f(i32 4)\n    %x.1 = call @f(i32 5)\n    %x.2 = call @f(i32 6)\n    loop 'o "))
+    assert(!main.contains("'i"))
+    assert_eq(int.wrap(split(main, "call @f(").len), 4)
+
+@test
+unroll_takes_as_many_trips_as_the_budget_says()
+    assert_eq(made(counting("4", "4", "1", CALL)), 2)
+    assert_eq(made(counting("1", "16", "1", CALL)), 17)
+    assert_eq(made(counting("1", "17", "1", CALL)), 1)
+    assert_eq(made(counting("0", "30", "2", CALL)), 17)
+    // One that never leaves.
+    assert_eq(made(counting("0", "2147483647", "0", CALL)), 1)
+    // Six operations a trip and as many more as there are here: 16 trips of 16 are 256, of 17 more.
+    var ten = ""
+
+    for k in 0..<10
+        ten = ten + s"%y${k} = add.wrap %i, i32 ${k}\n"
+
+    assert_eq(made(counting("1", "16", "1", CALL + ten)), 17)
+    assert_eq(made(counting("1", "16", "1", CALL + ten + "%z = add.wrap %i, i32 77\n")), 1)
+
+@test
+unroll_only_a_loop_whose_trips_are_known()
+    val bound = (to: string) -> made(s"loop 'i (%i = i32 0) {\n${CALL}%j = add.wrap %i, i32 1\n%c = cmp.sgt %j, ${to}\nif %c {\nbreak 'i\n}\ncontinue 'i %j\n}\n")
+
+    assert_eq(bound("i32 2"), 4)
+    assert_eq(bound("%k"), 1)
+    assert_eq(bound("poison i32"), 1)
+    // Counted by what another value comes to.
+    assert_eq(made("loop 'i (%i = i32 0, %m = i32 1) {\n" + CALL + "%j = add.wrap %i, i32 1\n%l = mul.wrap %m, i32 3\n%c = cmp.sgt %l, i32 20\nif %c {\nbreak 'i\n}\ncontinue 'i %j, %l\n}\n"), 4)
+
+@test
+unroll_only_a_loop_inside_another()
+    val alone = unrolled(HEAD + "func @main(%n: i32, %k: i32) -> i32 {\n" + counting("4", "5", "1", CALL) + "ret %k\n}\n")
+
+    assert_eq(int.wrap(split(alone, "call @f(").len), 2)
+
+@test
+unroll_only_a_loop_of_one_block_and_one_way_round()
+    // Left from an `if` that does something else too, the way out is not one the count sees.
+    assert_eq(made("loop 'i (%i = i32 0) {\n" + CALL + "%j = add.wrap %i, i32 1\n%c = cmp.sgt %j, i32 2\nif %c {\nbreak 'i\n} else {\nyield\n}\ncontinue 'i %j\n}\n"), 1)
+    // Gone round from inside an `if`.
+    assert_eq(made("loop 'i (%i = i32 0) {\n" + CALL + "%j = add.wrap %i, i32 1\n%c = cmp.sle %j, i32 2\nif %c {\ncontinue 'i %j\n}\nbreak 'i\n}\n"), 1)
+    // A second way out that no count settles is copied with the rest, but keeps the later calls in.
+    assert_eq(made(counting("4", "5", "1", CALL + "%q = cmp.eq %o, i32 7\nif %q {\nbreak 'i\n}\n")), 1)
+
+@test
+unroll_only_where_every_call_then_leaves()
+    // One given what the loop around changes, or that has effects, stays in; one that stays needs no copy.
+    assert_eq(made(counting("4", "5", "1", "%x = call @f(%o)\n")), 1)
+    assert_eq(made(counting("4", "5", "1", "%y = add.wrap %i, %o\n%x = call @f(%y)\n")), 1)
+    assert_eq(made(counting("4", "5", "1", CALL + "%z = call @e(%i)\n")), 1)
+    assert_eq(made(counting("4", "5", "1", "%z = call @e(%o)\n" + CALL)), 1)
+    // One the loop does not change leaves it without a copy.
+    assert_eq(made(counting("4", "5", "1", "%x = call @f(%k)\n")), 1)
+    // What is not the loops' beside what is.
+    val both = unrolled(outer(counting("4", "5", "1", "%x = call @g(%i, %k)\n")))
+
+    assert_eq(int.wrap(split(both, "call @g(").len), 4)
+    // A write before a call that may not return keeps it in, and so refuses the whole; after it the first
+    // trip's still stands before the second's call.
+    assert_eq(made(counting("4", "5", "1", "store %i, @gl, align 4\n" + CALL)), 1)
+    assert_eq(made(counting("4", "5", "1", CALL + "store %i, @gl, align 4\n")), 1)
+    assert_eq(int.wrap(split(unrolled(outer(counting("4", "5", "1", "%x = call @g(%i, %k)\nstore %x, @gl, align 4\n"))), "call @g(").len), 4)
+
+@test
+unroll_carries_results_and_parameters_across_copies()
+    val text = "emit 1\n\nfunc @sq(%x: i32) -> i32 inline.never effects() {\n%y = mul.wrap %x, %x\nret %y\n}\n\n" +
+        "func @main(%n: i32) -> i32 {\n%r = loop 'o (%o = i32 0, %s = i32 0) -> i32 {\n" +
+        "%t = loop 'i (%i = i32 4, %u = %s, %v = %o) -> i32 {\n%x = call @sq(%i)\n%w = add.wrap %u, %x\n%w2 = xor %w, %v\n%j = add.wrap %i, i32 3\n%c = cmp.sge %j, i32 13\nif %c {\nbreak 'i %w2\n}\ncontinue 'i %j, %w2, %u\n}\n" +
+        "%p = add.wrap %o, i32 1\n%d = cmp.sge %p, %n\nif %d {\nbreak 'o %t\n}\ncontinue 'o %p, %t\n}\nret %r\n}\n"
+    val m = parsed(text)
+
+    unroll(m)
+    assert_eq(verify_text(m), "")
+    assert_eq(int.wrap(split(print_module(m), "call @sq(").len), 5)
+
+    val args: []const []const i64 =[[0], [1], [2], [7], [-3]]
+
+    assert(!agree(print_module(m), args).contains("≠"))
+    assert_eq(agree(print_module(m), args), agree(text, args))
+
+// Loops beside each other and one inside another: each is judged by itself.
+@test
+unroll_takes_each_loop_it_can()
+    val two = counting("4", "5", "1", CALL) + "loop 'h (%i.9 = i32 1) {\n%x.9 = call @f(%i.9)\n%j.9 = add.wrap %i.9, i32 1\n%c.9 = cmp.sgt %j.9, i32 3\nif %c.9 {\nbreak 'h\n}\ncontinue 'h %j.9\n}\n"
+    val m = parsed(outer(two))
+    val pm = manager(m)
+
+    assert_eq(run_pass(pm, "unroll"), "")
+    assert_eq(int.wrap(pm.unrolled), 2)
+    assert_eq(int.wrap(split(print_module(m), "call @f(").len), 8)
+
+// A function that has no such loop is not written again.
+@test
+unroll_writes_nothing_where_it_takes_nothing()
+    val m = parsed(outer(counting("4", "5", "1", "%x = add.wrap %i, i32 1\n")))
+    val before = print_module(m)
+    val pm = manager(m)
+
+    assert_eq(run_pass(pm, "unroll"), "")
+    assert_eq(int.wrap(pm.unrolled), 0)
+    assert_eq(print_module(m), before)
+
+// A copy that forgot what the trip before it carried is refused.
+@test
+validate_a_wrong_unrolling_is_refused()
+    val text = "emit 1\n\nfunc @sq(%x: i32) -> i32 inline.never effects() {\nret %x\n}\n\nfunc @main(%n: i32) -> i32 {\n%r = loop 'o (%o = i32 0, %s = i32 0) -> i32 {\n" +
+        "%t = loop 'i (%i = i32 1, %u = %s) -> i32 {\n%x = call @sq(%i)\n%w = add.wrap %u, %x\n%j = add.wrap %i, i32 1\n%c = cmp.sgt %j, i32 2\nif %c {\nbreak 'i %w\n}\ncontinue 'i %j, %w\n}\n" +
+        "%p = add.wrap %o, i32 1\n%d = cmp.sge %p, %n\nif %d {\nbreak 'o %t\n}\ncontinue 'o %p, %t\n}\nret %r\n}\n"
+    val m = parsed(text)
+    val pm = manager(m)
+
+    pm.validation = Validation(true, Some((p: string, g: &Function) ->
+        var seen = 0
+
+        if g.name == "main"
+            for k in 0..<g.insts.len()
+                if g.insts[k].op is OpCall(_)
+                    seen += 1
+
+                    if seen == 2 then g.operands[usize(g.insts[k].args_at)] = g.arg(InstId(0), 0)
+
+        g))
+    assert(run_pass(pm, "unroll").starts_with("internal error (a bug in EMIT, not in the program): the pass 'unroll' changed what @main does: on sample 0, (i32 0), it gave ret i32 3 before and ret i32 "))

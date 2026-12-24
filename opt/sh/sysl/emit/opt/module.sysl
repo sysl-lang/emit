@@ -35,9 +35,11 @@ struct ModuleReport
     // was (D2468).
     trials: usize = 0
     absorbed: usize = 0
+    // Functions whose summary was found to say less than they had declared, counted at each of the two times.
+    summarised: usize = 0
 
 // Module `m`'s module phase at `level`, in place: removal at every level; above `-O0`, constant globals,
-// removal again, known indirect calls written direct (D2181), inlining (D870) with the target's `costs`
+// removal again, known indirect calls written direct (D2181), summaries (D2541, and again at the end), inlining (D870) with the target's `costs`
 // and the rule table `rules`, each session audited when `verify`, removal of what inlining left
 // unreached, absorption of each function one call names (D2468), and removal of those. With `verify`, `validation` checks each step's rewrites by running them (D1380). A refused
 // check stops the phase, and the report holds it.
@@ -62,6 +64,9 @@ module_phase(m: &Module, level: OptLevel, costs: Costs = unit_costs(), verify: b
 
     if de != "" then return r
 
+    // What each call may do, for the optimiser the inliner asks (D2541).
+    r.summarised = summarise(m)
+
     val (refused, ir) = inline_calls(m, level, costs, verify, rules, v)
 
     r.inlined = ir.sites
@@ -77,6 +82,9 @@ module_phase(m: &Module, level: OptLevel, costs: Costs = unit_costs(), verify: b
     r.refused = ae
 
     if ae == "" then pruned(m, &r, v)
+
+    // Again, over the bodies inlining left: a read of what is now the function's own memory is no effect.
+    if r.refused == "" then r.summarised += summarise(m)
 
     r
 
@@ -530,18 +538,23 @@ private reverse_postorder(f: &Function, r: RegionId) -> Buf[BlockId]
     order
 end reverse_postorder
 
-// A function written again with each load `folds` names replaced by its constant.
+// A function written again with each load `folds` names replaced by its constant, and the first `trips` trips
+// of `loop` operation `peel` written before it (D2543).
 private struct Folder
     m: &Module
     f: &Function
     g: &Function
     folds: Buf[u32]
+    peel: u32
+    trips: u32
     // By original `ValueId`, `BlockId` and `RegionId`, what each became.
     vals: Buf[u32]
     blocks: Buf[u32]
     regions: Buf[u32]
     // The block being written.
     at: BlockId
+    // The calls the copied trips' own block holds.
+    copied: Buf[InstId] = buf()
 
     value(*self, v: ValueId) -> ValueId
         if self.vals[v.ix()] != NONE then return ValueId(self.vals[v.ix()])
@@ -567,6 +580,55 @@ private struct Folder
         if name != "" then self.g.name_value(to, name)
 
         self.vals[v.ix()] = u32(to)
+
+    // `loop` operation `i`, whose body is one block ending in its `continue`: a `block` holding the body
+    // `trips` times, each on what the one before carried on with, then the loop itself on what the last did.
+    // Leaving the loop from a copy is leaving the block, with the same values.
+    private peeled(*self, i: InstId)
+        val x = self.f.inst_at(i)
+        val r = x.region(0)
+        val at = self.at
+        val label = self.f.region_at(r).label
+        val body = self.f.block_at(self.f.region_at(r).entry())
+        var given = self.values(self.f.args(i))
+        var ts: Buf[TypeId] = buf()
+        var results: Buf[ValueId] = buf()
+
+        for k in 0..<x.nresults
+            ts.push(self.f.type_of(x.result(k)))
+
+        val whole = self.g.inst(at, OpBlock, [], ts.view(), [], 1, label, x.loc)
+        val out = self.g.inst_at(whole).region(0)
+        val into = self.g.block(out, [], "")
+
+        self.regions[r.ix()] = u32(out)
+        self.at = into
+
+        for _ in 0..<self.trips
+            for k in 0..<body.nparams
+                self.vals[body.param(k).ix()] = u32(given[usize(k)])
+
+            for j in body.insts
+                if self.f.inst_at(j).op == OpContinue(r)
+                    given = self.values(self.f.args(j))
+                else
+                    self.inst(j)
+
+                    if self.f.inst_at(j).op is OpCall(_) then self.copied.push(InstId(u32(self.g.insts.len() - 1)))
+
+        val rest = self.g.inst(into, OpLoop, given.view(), ts.view(), [], 1, label, x.loc)
+
+        self.region(r, self.g.inst_at(rest).region(0))
+
+        for k in 0..<x.nresults
+            results.push(self.g.inst_at(rest).result(k))
+
+        self.g.inst(into, OpBreak(out), results.view(), [], [], 0, "", x.loc)
+        self.at = at
+
+        for k in 0..<x.nresults
+            self.bind(x.result(k), self.g.inst_at(whole).result(k))
+    end peeled
 
     // Original region `sr` written into `dr`: its blocks a path reaches, each made first so a branch may
     // name one written after it, then their operations in reverse postorder, so every operand is
@@ -616,6 +678,10 @@ private struct Folder
             self.g.drop_loc(x.loc)
             return
 
+        if u32(i) == self.peel
+            self.peeled(i)
+            return
+
         val op = x.op match
             OpBreak(r) -> OpBreak(RegionId(self.regions[r.ix()]))
             OpContinue(r) -> OpContinue(RegionId(self.regions[r.ix()]))
@@ -651,16 +717,24 @@ end Folder
 
 // `f` written again, every load `folds` names (by operation, a `ConstId` or `NONE`) replaced by that
 // constant; what no path from its entry reaches is not written.
-folded_copy(m: &Module, f: &Function, folds: Buf[u32]) -> &Function
-    val g = new_function(f.name, f.sig, f.linkage, m.sig_at(f.sig).params.view())
+folded_copy(m: &Module, f: &Function, folds: Buf[u32]) -> &Function = copied_with(m, f, folds, NONE, 0).0
+
+// `f` written again with the first `trips` trips of `loop` operation `i` written before it, and the calls the
+// copies hold outside any `if` or loop of the body (D2543). The loop's body is one block that ends in its
+// `continue`.
+peeled_copy(m: &Module, f: &Function, i: InstId, trips: u32) -> (&Function, Buf[InstId]) =
+    copied_with(m, f, buf_filled(f.insts.len(), NONE), u32(i), trips)
+
+private copied_with(m: &Module, f: &Function, folds: Buf[u32], peel: u32, trips: u32) -> (&Function, Buf[InstId])
+    val g =new_function(f.name, f.sig, f.linkage, m.sig_at(f.sig).params.view())
 
     g.inherit(f)
 
     for s in f.slots
         g.slot(s.name, s.size, s.align)
 
-    var p = Folder(m, f, g, folds, buf_filled(f.values.len(), NONE), buf_filled(f.blocks.len(), NONE), buf_filled(f.regions.len(), NONE), g.entry())
+    var p = Folder(m, f, g, folds, peel, trips, buf_filled(f.values.len(), NONE), buf_filled(f.blocks.len(), NONE), buf_filled(f.regions.len(), NONE), g.entry())
 
     p.region(f.body(), g.body())
-    g
-end folded_copy
+    (g, p.copied)
+end copied_with
