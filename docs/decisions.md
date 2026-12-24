@@ -17402,3 +17402,102 @@ unknown one is warned of. Before an expression statement, a GNU list is refused,
 expression may follow it.
 **Alternatives:** *keep warning "ignored here" and take any statement* — programs cmit accepted would not
 compile with clang.
+
+## D2490. A record is laid out by one walk that has clang's rules, Microsoft's among them
+*2026-12-24 · `cmit/…/layout.sysl` · `cmit.md` § Headers · Decided (Claude, 2026-12-24, D2490)*
+
+**Question:** `#pragma ms_struct on` and `__attribute__((ms_struct))` changed nothing in cmit, so a record
+under either had a layout that was not clang's. Where do the Microsoft rules go?
+**Decision:** `Layout` places every member of every record: the platform's rules, `ms_struct`'s, and
+Bitty8's dense ones. Under `ms_struct` a bit-field takes a storage unit of its declared type's size and
+shares the one before it only where that has the same size and room; its alignment is its type's size,
+unnamed or not; a zero-width field ends a unit and is nothing after a member that is no bit-field; a union's
+bit-field takes a whole unit and asks for no alignment. The attribute is of one record; the pragma of every
+record whose keyword stands where it is on. A type's size is its bit-field's alignment there, and every
+integer type cmit has, `_BitInt` up to its 128 bits, has a power of 2; a wider one would need a rule.
+**Alternatives:** *a second layout function for Microsoft's rules* — the two differ in bit-fields alone, and
+`packed`, `aligned` and the cap would be written twice.
+**Why:** a layout is an ABI: one place that decides it can be compared whole with clang's, and is, by
+random records.
+
+## D2491. `#pragma pack` caps every alignment a member asks for; a forward declaration's attributes hold
+*2026-12-24 · `cmit/…/layout.sysl` (`member_alignment`), `check.sysl` · supersedes part of D768*
+
+**Question:** does `#pragma pack(1)` lower a member's `_Alignas(8)`? And what of `struct
+__attribute__((packed)) s;` before `s` is defined?
+**Decision:** both as clang. The cap outranks a member's `_Alignas` and `aligned`, which D768 kept; the
+record's own `aligned` is no member's and stays. `packed`, `aligned` and `ms_struct` on a declaration of a
+record not yet defined, `struct __attribute__((packed)) s *p;` too, hold for its definition in the same
+scope, together with the definition's own; after the definition they are warned of.
+**Alternatives:** *keep an explicit alignment above the cap* — GCC and clang agree on capping, and cmit's
+records differed in size from both.
+
+## D2492. No pragma or attribute that changes a program is ignored
+*2026-12-24 · `cmit/…/pp_pragma.sysl`, `dialect.sysl` (`attr_use`, `has_scoped`) · amends D766, D767*
+
+**Question:** which pragmas and attributes that clang honours did cmit drop, silently or with a warning,
+though the program then means something else?
+**Decision:** every pragma and attribute clang 21 documents was put to clang and sorted by one test: would
+dropping it change what a correct program does, or how it links with one clang made? If not it is ignored or
+warned of as clang's own unknown ones are. If so it is built, or refused by name.
+*Built:* `#pragma pack` whole (labels, `pack(0)`, macro-expanded words, clang's diagnostics); `#pragma align`
+and `#pragma options align` with `natural`, `native`, `power`, `packed` and `reset`, on `pack`'s stack, as clang
+has them; `ms_struct` (D2490); `#pragma weak f`, `weak` and `weak_import` (D2493); `#pragma message`, `GCC warning`
+and `GCC error`, the last of which fails a build.
+*Refused pragmas:* `align=mac68k`, in clang's words; `weak a = b`; `redefine_extname`; `clang section` with a
+name; `clang attribute push` of an attribute that is honoured or refused; `clang fp exceptions(maytrap|strict)`
+and `eval_method(double|extended)`; `float_control(except, on)`; `clang module`; `STDC FENV_ROUND` but for
+`FE_DYNAMIC`, and `STDC FENV_DEC_ROUND`, which D1650 and D1651 refuse and the code only warned of.
+*Refused attributes, new:* the calling conventions arm64 has beside its own (`preserve_most`, `preserve_all`,
+`preserve_none`, `swiftcall`, `swiftasynccall`, `aarch64_vector_pcs`, `aarch64_sve_pcs`) and Swift's parameter
+kinds; `address_space` and OpenCL's; `ifunc`, `clang_builtin_alias`; `target_version`, `cpu_dispatch`,
+`cpu_specific`; `matrix_type`, `neon_polyvector_type`, `arm_sve_vector_bits`; `naked`; `musttail`; `common`,
+`selectany`; `pass_dynamic_object_size`. `constructor`, `destructor`, `cleanup`, `alias`, `weakref`,
+`vector_size`, `mode`, `used`, `may_alias` and the rest of D766 are refused as before.
+*Ignored, meaning unchanged:* hints to an optimiser (`GCC optimize`, `clang loop`, `unroll`, `clang optimize`,
+`target`, `target_clones`, whose default version is the function); diagnostics (`GCC diagnostic`, `poison`,
+`system_header`, `clang deprecated`, `error` and `warning`, thread-safety, ownership and handle notes, the
+`counted_by` family); hardening and instrumentation (sanitizers, xray, `patchable_function_entry`,
+`zero_call_used_regs`, control-flow integrity); notes for Objective-C and Swift; `visibility`, which decides
+what a dynamic library exports.
+*Scoped names:* inside `[[ ]]` GCC's attributes are `gnu::` and clang's own `clang::`. cmit took either prefix
+for any name, so `[[clang::packed]]`, which clang warns of and ignores, packed a record; `has_scoped` says
+which prefix each has.
+**Alternatives:** *warn of all of them* — a warning is read by nobody in a build of ten thousand lines, and
+the program runs. *Refuse every unknown one* — headers are full of notes that ask for nothing.
+**Why:** wrong code with no error is the one result a compiler must not give.
+
+## D2493. Weak symbols are the IR's `weak` linkage, on a definition and on a reference
+*2026-12-24 · `cmit/…/check_attrs.sysl` (`make_weak`, `weak_name`), `lower.sysl` (`func_named`), `obj/…/assemble.sysl` · `ir.md` § Modules · amends D766*
+
+**Question:** `weak` was refused, though the IR, the optimiser, the object writer and the linker have weak
+linkage. What does C's `weak` become?
+**Decision:** a function or object with external linkage that any declaration, or a `#pragma weak` anywhere in
+the unit, makes weak has the linkage `weak`, defined here or not; a weak `inline` definition is emitted.
+`weak_import` asks it of a reference alone, and on a definition is clang's warning. The object's reference to
+a weak `decl` or `extern` global is a weak one, which `obj` wrote as an ordinary one, so its address may be
+null at run time and no pass takes it for non-null. A `static` one is clang's error.
+**Found beside it:** a function whose address an initializer took before its definition was given internal
+linkage, and no other unit could call it. A function's linkage is now read from its symbol whoever asks first.
+**Alternatives:** *a pragma that only marks the declarations after it* — the pragma is
+of the name, and GCC takes it before or after.
+
+## D2494. Where cmit differs from clang on these, and what an alias would cost
+*2026-12-24 · `cmit.md` § Headers*
+
+**Question:** where is cmit not clang here, on purpose?
+**Decision:** seven places. (1) `gcc_struct` is unknown to clang, which warns and keeps its layout; cmit does too,
+but beside `ms_struct` it is an error, since GCC would lay the record out by its own rules. (2) `#pragma
+ms_struct` inside a member list is an error in clang; cmit takes it from the next `struct` keyword, as both
+take `#pragma pack`. (3) clang warns of a `#pragma pack(push)` left open at the end of the unit; cmit does not.
+(4) `availability(introduced=…)` past the deployment target makes clang's reference weak; cmit's is ordinary
+(`__has_feature(attribute_availability)` is 0, so the SDK leaves it out). (5) `redefine_extname`, `clang section`
+and the rest that clang does and D2492 refuses. (6) `STDC FENV_ROUND`, which clang ignores on arm64 with a
+warning. (7) `#pragma weak f` after `f`'s definition: clang has written the symbol by then and leaves it
+strong; cmit makes it weak, as GCC does.
+**An alias**, for `#pragma weak a = b` and for `alias` on a target that has it, is a second name at a definition's
+address. It needs an `alias @a = @b weak` item in the IR (module, printer, parser, verifier: the target defined
+here and no alias itself), reachability that keeps `@b` for `@a` and an `@a` no pass takes for distinct from
+`@b`, a second symbol at one place in `obj`, `ld` and `objdump`, and the interpreter's name lookup: about 300
+lines and their tests over seven members. No suite program needs it, and Mach-O refuses the attribute in
+clang, so it waits for a program.

@@ -883,7 +883,9 @@ global @zero : %pair = {}, align 8
   every byte no piece names is zero, so `{}` is all zeros. A bit-field's bits are bytes like any
   others. **Decided (Claude, 2026-12-10, D104).**
 - **Linkage**: `export`, `internal` (the default), `weak`, `common`; imports are `decl`s, and an
-  imported global is `global @errno_val : i32, extern`.
+  imported global is `global @errno_val : i32, extern`. A `decl` or an `extern` global that is `weak`
+  may be left undefined by the link, and its address is then null: no pass takes it for non-null, and
+  the object's reference to it is a weak one. **Decided (Claude, 2026-12-24, D2493).**
 - **`thread_local`** on a global gives each thread its own copy (C's `_Thread_local`). Its address,
   `@name`, is the current thread's copy, so it is not a link-time constant: it may appear as an operand
   of an operation, alone or as `ptr.add(@name, k)`, and never in a global's initialiser or pieces,
