@@ -241,7 +241,9 @@ The selection rules cover, among others:
 | `add`, `sub` with a shifted or extended operand | the shifted/extended register forms (`add x0, x1, w2, sxtw #3`) |
 | `sub` from 0 | `neg`, and `negs` where the flags are read: `sub` from the zero register, with its operand shifted where a shift feeds it (`neg w0, w1, lsl #3`); never rotated (D2433, D2434) |
 | `neg` of a `mul` | `mneg`; of a product of two extended words, `smnegl` and `umnegl` (D2475) |
-| `neg` of two registers (`i65` to `i128`) | `negs`, then `ngc` for the upper one, which reads the borrow from the flags (D2476); three registers and more chain their borrows through registers |
+| `add`, `sub`, `neg` wider than a register | `adds`, `adcs`, …, `adc`; `subs`, `sbcs`, …, `sbc`; `negs`, `ngcs`, …, `ngc` (§ Carry chains) |
+| an order of integers wider than a register | `cmp`, then `sbcs` into the zero register for each further limb, and one condition |
+| equality of integers wider than a register, to 8 registers | `cmp`, then `ccmp …, #0, eq` for each further one; beyond, `eor` and `orr` |
 | `mul` + `add` | `madd`, `msub`; `mul` by a power of two is a shift, by 2ᵏ+1 `add x0, x1, x1, lsl #k`, by 1−2ᵏ the same `sub`, by −2ᵏ `neg` shifted, by 2ᵏ−1 `lsl` and `sub` (D2432) |
 | `add.trap.s` | `adds` + `b.vs` to a trap block (checked: clang's `__builtin_add_overflow` + trap) |
 | `add.trap.u` | `adds` + `b.cs`; `sub` uses `b.cc` |
@@ -337,6 +339,25 @@ environment. The MIR interpreter holds `FPCR` and `FPSR`, rounds by `FPCR.RMode`
 `contract` does not yet fuse a multiply and an add, the rounding operations (`frint*`) have no IR
 operation yet, and `fcmp` against zero does not use the immediate form. `f16`, `bf16` and `f128` are
 refused by legalisation (D361).
+
+### Carry chains
+
+`add.carry`, `sub.borrow` and `cmp.borrow` (`ir.md` § Carry chains) read C. The carry between two links is
+a value, which the link that makes it puts in a register with `cset`, as any flag is. A link that takes it
+asks one question: was the instruction that made it the last in this block to write C?
+
+- If so the link reads C, and the `cset` is taken back if the link is its only reader.
+- If the carry is a comparison that waits for its reader, and leaves the carry in C itself (`ult` for a
+  borrow, `uge` for an add's carry), the comparison is emitted there.
+- Otherwise C is set from the register: `cmp w, #1` for an add, `negs w` for a subtraction, whose C is
+  the absence of a borrow.
+
+So whatever comes between two links costs instructions and never the answer. After selection the state
+verifier (`mir.md`, "Machine state is values") refuses any later pass that puts a write of the flags between a link and the
+setter it reads. A link's operands are made before its carry is set. `0 + 0 + c` is `cset`.
+
+**Decided (Claude, 2026-12-24, D2538; equality D2539):** as above; it supersedes D2476, which matched
+`ngc` alone.
 
 **Global addresses**:
 

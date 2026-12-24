@@ -18255,3 +18255,72 @@ makes assignment sure; relaxing them is a change of allocator, not of a count. *
 optimiser* — `Costs` is what keeps the optimiser target-independent (D276).
 **Revisit when:** values read from outside the loop that live across a call are counted apart from the
 rest: `room` counts them against the destroyed registers, which carries too little rather than too much.
+
+## D2536. A carry is an ordinary `i1`, and a link of a chain is an IR operation that takes one
+*2026-12-24 · `ir/ops.sysl` (`OpCarry`, `OpCmpBorrow`), `interp/eval.sysl` · `ir.md` § Carry chains*
+
+**Question:** a target adds with a carry in one instruction, which reads the flags. How does the carry travel
+from one limb to the next, when any pass may put an instruction that writes the flags between them?
+**Choice:** as a value. `add.carry.M`, `sub.borrow.M` and `cmp.borrow.C` take the carry as a third operand
+of type `i1`, and `flag.u` gives the next one. Nothing in the IR says "flags", so every pass treats a
+link as it treats an add, the interpreter runs it, and no pass can break one. Only selection knows
+where the carry is, and it has the register to go back to (D2538): something between two links costs instructions,
+never the answer. A chain of any length is the same operation again. A target with an `adc` (x86-64, Bitty8, the
+48K) lists a table row and writes one rule; one without (RISC-V) lists nothing and gets the two adds as
+before.
+**Alternatives:** *match the written-out shape* (two adds, an `or` of two carries) — D2476 did so for `ngc`;
+five operations a limb, any of which another rule or the optimiser may change, after which the match
+fails silently. *One glued group of instructions* — LLVM's glue: every pass must know of it, one that
+does not miscompiles, and the operands must all be ready before the first link. *One MIR operation for the
+whole chain, expanded at encoding* — safe, but its operands grow with the width (a 256-bit add holds 8 registers
+at once, where links read them two at a time), and it hides the instructions from the rule checker,
+the allocator and the cost model. *Flags as an allocated class* — one register that no instruction can
+move or spill, so each clobber needs a rule of its own for saving it; D1184 already does this repair for
+state values, after selection.
+**Above LLVM:** `UADDO_CARRY` exists only in its selection graph, so its optimiser sees the written-out shape
+and the backend must find the chain again. Here it is in the IR, with a meaning the interpreter runs.
+
+## D2537. Whether a chain is links or written out is a row of the legality table
+*2026-12-24 · `legal/table.sysl` (`FmCarry`), `legal/expand.sysl` · `mir.md` § Legalisation*
+
+**Question:** which targets get links, and what does legalisation do with one where there is none?
+**Choice:** a row, `add with a carry`, of the widths a register does it at. Where it covers the limb, a wide
+`add`, `sub`, `neg`, order and the sums of a product are links; elsewhere they are written out as they
+were, and so is a link given in the IR. A chain starts above the bottom limbs that add 0. A link is not folded
+by the optimiser as the written-out shape was, so an order leaves out limbs known to be equal when it is
+made, and ends in the unsigned order below equal top ones. `gt` and `le` exchange the operands, since after a subtraction of several limbs Z tells only of the top one.
+**Alternatives:** *always links, each target's selector writing them out* — the same expansion once a target.
+
+## D2538. A64 reads the carry from C where the last write of C made it, and sets C again elsewhere
+*2026-12-24 · `a64/carry.sysl` · `aarch64.md` § Carry chains; supersedes D2476*
+
+**Question:** when may `adc` read the flags, and what does it do when it may not?
+**Choice:** when the last instruction of the block to write C is the one that made this carry, which selection looks up
+in what it has emitted. Then the `cset` of the carry is taken back if nobody else reads it. Else
+C is set from the register: `cmp w, #1` or `negs w`. A waiting comparison that leaves the carry in C is emitted
+in place. The question is about the instructions emitted, not the IR's order, so an operand that takes
+instructions of its own cannot fool it; and the state verifier (D1181) checks the outcome again. A carry
+goes only to `adc` and a borrow only to `sbc`, since C has the opposite sense in the two.
+**Alternatives:** *look at the IR between the two links* — it does not say what each operation will be selected
+as. *Invert C with `cfinv`* for a carry of the other kind — it needs FEAT_FlagM, and no chain mixes kinds.
+
+## D2539. Equality of up to eight registers is `cmp` and `ccmp`
+*2026-12-24 · `a64/carry.sysl` (`same_all`)*
+
+**Question:** wide `eq` is an `or` of differences compared with 0. What is it on A64?
+**Choice:** `cmp` of the first pair and `ccmp …, #0, eq` for each other, which holds Z only while all before
+were equal: one instruction a limb in place of two. It applies to any `or` tree with a difference in it, whoever
+wrote it, to eight limbs: all of them are in registers at once before the first `cmp`, and sixteen fit.
+Beyond, `eor` and `orr` take two at a time. An `or` with no difference stays an `or`.
+**Alternatives:** *load each pair between the comparisons* — loads write no flags, but the selector would have to
+prove that of every operand.
+
+## D2540. A wide operation in a `poison` mode gives the wrapped value
+*2026-12-24 · `legal/expand.sysl` (`add_sub`, `x_mul`, `x_abs`, `by_mode`)*
+
+**Question:** a wide `add.poison.s` (every C `__int128` add) computed whether it overflowed, to give poison there.
+So did `mul.poison.s`, whose overflow takes the product of twice the width: a signed 128-bit
+multiply-accumulate was 186 instructions with it, and is 22 without.
+**Choice:** a wide `add`, `sub`, `neg`, `mul` or `abs` in a `poison` mode gives the wrapped value and computes nothing
+more. Poison may be refined to any value, and a register holds none. This holds on every table.
+**Alternatives:** *keep the poison for later passes* — none after the type step uses it.

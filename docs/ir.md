@@ -343,6 +343,31 @@ which let a `trap` mode give poison.
 
 All of these apply elementwise to vectors (see Vectors).
 
+#### Carry chains
+
+A number of several limbs is added limb by limb, each with the carry of the one below. The carry is an
+ordinary `i1` value:
+
+| operation | meaning |
+|---|---|
+| `add.carry.M %a, %b, %c` | a + b + c, for an `i1` `%c`, in mode M |
+| `sub.borrow.M %a, %b, %c` | a − b − c, in mode M |
+| `cmp.borrow.C %a, %b, %c` | whether a and b + c, neither wrapped, are in the order C: `slt`, `sge`, `ult` or `uge` |
+
+```
+%lo, %c = add.flag.u %a0, %b0
+%hi     = add.carry.wrap %a1, %b1, %c
+```
+
+The mode judges the whole result, the carry included, once: `flag.u` gives the carry out, which is the
+carry in of the next limb, and `flag.s` at the top limb is the signed overflow of the whole number. A
+borrow is `i1` 1 where one was taken, whatever a target's flag says. A comparison starts with `cmp.ult` of
+the bottom limbs, goes on with `cmp.borrow.ult`, and ends with the order wanted. `gt` and `le` are not
+among its conditions: with the operands exchanged they are `lt` and `ge`, and no one subtraction gives
+them otherwise.
+
+**Decided (Claude, 2026-12-24, D2536):** the carry is a value and the links are operations, above.
+
 ### Vectors
 
 Every integer, float and pointer operation above applies to vectors of matching shape, lane by lane:

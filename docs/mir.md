@@ -116,6 +116,16 @@ float formats the table lists; a vector, and a float format the table does not l
 name (`the pass legalises integers, pointers, f32 and f64; f128 is outside it`) until their rows of
 the table exist.
 
+**Carry chains.** A table row, `add with a carry`, lists the widths at which a register adds and subtracts
+with a carry in. Where it lists the limb's, a wide `add`, `sub`, `neg` and order, and the sums inside a
+wide product, are links (`ir.md` § Carry chains): `add.flag.u`, then `add.carry.flag.u` for each further
+limb, the top one in the operation's own mode, so its overflow is that link's. Bottom limbs that add 0
+pass through and the chain starts above them. An order's equal limbs (one value, or both 0) are no link,
+and at the top they end the chain below them, in the unsigned order: two zero-extended values compare as
+their low limbs do. Where the row does not list it, each link is written out: two adds,
+and an `or` of their carries. A wide operation in a `poison` mode gives the wrapped value, which is one of
+the values poison may be, and computes no overflow. **Decided (Claude, 2026-12-24, D2537, D2540).**
+
 **Softening.** A table may instead list float formats it computes in software (`soft.formats`: 32 and
 64 on Bitty8 and the 48K, 32 alone on Bitty8 under `-mdouble=32`). A step of its own, `soften`, runs
 before the type step and rewrites every function so that a value of such a format is the integer of
