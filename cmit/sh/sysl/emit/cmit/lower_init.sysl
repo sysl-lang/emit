@@ -160,6 +160,8 @@ struct Leaves
     end: u64 = 0
     // Whether anything has been given to the elements of a designator range.
     ranged: bool = false
+    // The object's own record, where it is a struct or union.
+    root: Option[usize] = None
 
     reach(*self, end: u64)
         self.end = max(self.end, end)
@@ -258,6 +260,10 @@ impl Lowerer
     leaves(*self, t: CType, init: Init) -> Leaves
         var out = Leaves()
 
+        t.kind match
+            TRecord(id) -> out.root = Some(id)
+            _ -> ()
+
         self.range_path = buf()
         self.range_fixed = 0
         self.init_obj(t, 0, None, init, &out)
@@ -341,7 +347,17 @@ impl Lowerer
     // dropped, since a union holds one, so the bytes of this one its initializer leaves out are zero. One
     // no member of was entered holds nothing, or a copy whose other parts stay.
     private enter_union(self, t: CType, id: usize, off: u64, pos: u64, out: *Leaves)
-        val d = self.drop_at(off, self.size_of(t), out)
+        // The object itself, when it is a union with flexible array members, is as large as the elements
+        // given to one: another member replaces those past the union's own size too.
+        val open = self.tables.records[id].flexible && out.root == Some(id)
+        val d = self.drop_at(off, if open then max(self.size_of(t), 1) else self.size_of(t), out)
+
+        if open && out.end > d.n
+            val held = out.unions.held(off, id, d.n)
+
+            if held.is_some() && held != Some(pos)
+                self.drop_inside(t, self.drop_at(off, out.end - off, out), None, out)
+                out.end = off
 
         for other in out.unions.release(d, id, pos)
             self.drop_inside(t, other, None, out)
@@ -371,8 +387,9 @@ impl Lowerer
             // Only a character array keeps one: its bytes go in as a string literal's do, one blob.
             IEmbed(data) -> self.put_string(t, off, data, StrEnc.Narrow, data.len(), init.span, out)
             IList(items) ->
-                // A string in braces initializes a character array whole (§6.7.9p14).
-                if is_array(t) && items.len() == 1 && items[0].designators.is_empty()
+                // A string in braces initializes a character array whole (§6.7.9p14); GNU C drops what
+                // follows it.
+                if is_array(t) && !items.is_empty() && items[0].designators.is_empty()
                     items[0].init.kind match
                         IExpr(e) ->
                             if self.whole(t, e)
@@ -392,8 +409,15 @@ impl Lowerer
     end init_obj
 
     // An expression initializing `t`: a string literal a character array's bytes, a struct of the
-    // object's type a copy, and anything else a scalar.
+    // object's type a copy, and anything else a scalar. One the checker found to stand for a list, or for a
+    // value of a union's member, is that (D2513).
     init_expr(*self, t: CType, off: u64, bf: Option[BitField], e: Expr, out: *Leaves)
+        self.c.checker.inits.placed.get(e.kind) match
+            // An atomic object is initialized as its own type is; no access is made.
+            Some(PlList(init)) -> return self.init_obj(if is_atomic(t) then unqual(t) else t, off, None, init, out)
+            Some(PlMember(k, value)) -> return self.init_member(if is_atomic(t) then unqual(t) else t, off, k, value, out)
+            None -> ()
+
         if is_array(t)
             e.kind match
                 StrLit(bytes, enc) ->
@@ -407,6 +431,26 @@ impl Lowerer
             return
 
         self.put_leaf(Leaf(off, t, LScalar(e), bf), out)
+
+    // The member numbered `k` of the union `t` at `off` given the value of `e`, as a cast to the union
+    // gives it.
+    private init_member(*self, t: CType, off: u64, k: usize, e: Expr, out: *Leaves)
+        val id = t.kind match
+            TRecord(id) -> id
+            _ -> return
+        val ms = self.tables.records[id].members
+        var pos: u64 = 0
+
+        // Its position among the members an initializer counts (`init_members`).
+        for i in 0..<k
+            if ms[i].width.is_none() || ms[i].name != "" then pos += 1
+
+        self.enter_union(t, id, off, pos, out)
+
+        val (sub, at, bf) = self.position(t, pos).unwrap()
+
+        self.init_expr(sub, off + at, bf, e, out)
+    end init_member
 
     // Whether the expression `e` initializes the aggregate `t` whole, rather than its first scalar: a
     // string for a character array, a struct or union for one.
@@ -471,14 +515,12 @@ impl Lowerer
                 pos = p
                 through = via
 
+            // More items than the aggregate takes: in braces the checker warned, and GNU C drops them all.
+            if done >= path.len() && pos > 0 && self.is_union(t) then return
+
             val (sub, sub_off, sub_bf) = self.position(t, pos) match
                 Some(x) -> x
-                None ->
-                    if !braced then return
-
-                    // More items than the aggregate takes: the checker warned.
-                    *k += 1
-                    continue
+                None -> return
 
             t.kind match
                 TRecord(id) -> if self.tables.records[id].is_union then self.enter_union(t, id, off, pos, out)
@@ -521,10 +563,10 @@ impl Lowerer
                 None -> self.size_of(sub)))
             pos += 1
 
-            // An elided union takes one item; a braced one more only through designators, since the
-            // checker refuses excess items.
+            // An elided union takes one item; a braced one more only through designators.
             if self.is_union(t) && !braced then return
     end fill_items
+
     // The position a designator names in `t`: an element's index, or a member's among `init_members`.
     // A member found only through an anonymous member names that member's position, and `true`: the
     // designator goes on inside it.
@@ -929,11 +971,11 @@ impl Lowerer
 
             init match
                 Some(i) ->
-                    val (given, end) = self.pieces_of(t, i)
+                    val (given, end, held) = self.pieces_of(t, i)
 
                     pieces = given
 
-                    self.flexible_layout(t, end) match
+                    self.flexible_layout(t, end, held) match
                         Some(l) -> gl.layout = Some(l)
                         None -> ()
                 None -> ()
@@ -942,9 +984,14 @@ impl Lowerer
         else
             val ty = self.mem_type(t, Span(0, 0))
 
-            gl.init = Some(given match
+            val c = given match
                 Some(i) -> self.scalar_const(t, scalar_init(i))
-                None -> self.zero_const(t))
+                None -> self.zero_const(t)
+
+            gl.init = Some(c)
+
+            // A pointer that is a number is held as one: the IR has no pointer constant into nothing.
+            if is_ptr_like(t) then gl.ty = ir.const_type(self.m.consts[c.ix()])
 
         self.m.globals[g.ix()] = gl
     end fill_global
@@ -952,15 +999,20 @@ impl Lowerer
     // The layout of a static object of the struct `t` whose initializer reached byte `end`, when it gives
     // its flexible array member elements: `t`'s own with that many in the member, `struct.s.flex3`, its
     // size `end` rounded up to the alignment, which is no less than `t`'s, whose size is the member's
-    // offset rounded so. `None` when `t`'s own layout holds the object.
-    private flexible_layout(*self, t: CType, end: u64) -> Option[ir.LayoutId]
-        val rec = t.kind match
-            TRecord(id) -> self.tables.records[id]
+    // offset rounded so. `None` when `t`'s own layout holds the object. A union's is `union.u.flex1.3`, for
+    // three elements of its second member, the one it holds (`held`): as large as they are, beside which
+    // the other members lie as they did.
+    private flexible_layout(*self, t: CType, end: u64, held: Option[u64]) -> Option[ir.LayoutId]
+        val id = t.kind match
+            TRecord(id) -> id
             _ -> return None
+        val rec = self.tables.records[id]
+        val ms = self.init_members(id)
 
-        if rec.members.is_empty() then return None
+        if ms.is_empty() || (rec.is_union && (held.is_none() || end <= rec.size)) then return None
 
-        val m = rec.members[rec.members.len() - 1]
+        val k = held.unwrap_or(u64(ms.len()) - 1)
+        val m = ms[usize(k)]
         val of = m.ty.kind match
             TArray(of, None, None) -> of
             _ -> return None
@@ -970,7 +1022,7 @@ impl Lowerer
         val at = Span(0, 0)
         val n = (end - m.offset) / self.size_of(of)
         val base = self.m.layouts[self.layout_of(t, at).ix()]
-        val key = s"${base.name}.flex${n}"
+        val key = if rec.is_union then s"${base.name}.flex${k}.${n}" else s"${base.name}.flex${n}"
 
         self.array_layouts.get(key) match
             Some(l) -> return Some(l)
@@ -981,7 +1033,7 @@ impl Lowerer
         // The member's own field, of no elements, is the last at the greatest offset.
         base.shape match
             ir.ShStruct(fs) ->
-                for i in 0..<fs.len() - 1
+                for i in 0..<fs.len() - (if rec.is_union then 0 else 1)
                     fields.push(fs[i])
             ir.ShArray(_, _) -> ()
 
@@ -999,12 +1051,43 @@ impl Lowerer
         elif is_fp(t) then self.float_const(t, 0.0)
         else self.m.const_int(self.mem_type(t, Span(0, 0)), 0)
 
-    // Whether `e` is `nullptr`, or a cast or generic selection of it.
+    // Whether `e` is `nullptr`, or a cast, compound literal, generic selection or constant `?:` of it.
     nullptr_valued(*self, e: Expr) -> bool = e.kind match
         NullptrLit -> true
         Cast(_, x) -> is_nullptr(self.type_of(x)) && self.nullptr_valued(x)
-        Generic(_, _) -> self.nullptr_valued(self.c.checker.selected(e))
-        _ -> false
+        CompoundLit(_, init) -> is_nullptr(self.type_of(e)) && (gives_nothing(init) || self.nullptr_valued(scalar_init(init)))
+        _ -> self.c.checker.chosen.get(e.kind) match
+            Some(x) -> self.nullptr_valued(x)
+            None -> false
+
+    // The number the pointer constant `e` is, where it points into no object: `(int *)8`,
+    // `&((struct s *)0)->m`, a null pointer constant.
+    private known_address(*self, e: Expr) -> Option[BigInt]
+        self.c.checker.inits.addresses.get(e.kind) match
+            Some(n) -> return Some(n)
+            None -> ()
+
+        self.c.typed_of(e) match
+            Some(t) -> if t.nullp then return Some(from_int(0))
+            None -> ()
+
+        // An integer converted to a pointer by being its initializer.
+        self.big_of(e) match
+            Some(n) -> return Some(self.t.wrap_value(self.t.size_type, n))
+            None -> ()
+
+        if self.nullptr_valued(e) then return Some(from_int(0))
+
+        e.kind match
+            Cast(_, x) -> if is_ptr_like(self.type_of(x)) then self.known_address(x) else None
+            CompoundLit(_, init) ->
+                if !is_ptr_like(self.type_of(e)) then None
+                elif gives_nothing(init) then Some(from_int(0))
+                else self.known_address(scalar_init(init))
+            _ -> self.c.checker.chosen.get(e.kind) match
+                Some(x) -> if is_ptr_like(self.type_of(e)) then self.known_address(x) else None
+                None -> None
+    end known_address
 
     // The constant the expression `e` gives a static object of scalar type `t` (§6.6): an arithmetic
     // constant converted to `t` as the running program would convert it — an integer to a floating
@@ -1022,14 +1105,16 @@ impl Lowerer
 
         if is_integer(t) && self.bits_of(t) > 64 then return self.wide_static(t, e)
 
-        // `nullptr`, alone or cast, is the null pointer, or false for a `bool`.
-        if self.nullptr_valued(e)
-            if self.tables.is_bool(t) then return self.m.const_int(self.mem_type(t, Span(0, 0)), 0)
+        // A pointer into no object is the integer it is in a pointer's width (D2514), or the null pointer:
+        // `nullptr`, alone or cast, and a `constexpr` pointer object or a part of one (D1846) among them. A
+        // `bool` asks whether it is null.
+        if is_ptr_like(t) || (self.tables.is_bool(t) && is_ptr_like(self.type_of(e)))
+            self.known_address(e) match
+                Some(n) ->
+                    if !is_ptr_like(t) then return self.m.const_int(self.mem_type(t, Span(0, 0)), if n.is_zero() then 0 else 1)
 
-            if is_ptr_like(t) then return self.m.null_ptr(self.m.ptr())
-
-        // A `constexpr` pointer object, or a part of one, is the null pointer (D1846).
-        if is_ptr_like(t) && self.null_of(e) then return self.m.null_ptr(self.m.ptr())
+                    return if n.is_zero() then self.m.null_ptr(self.m.ptr()) else self.wide_const(self.m.int(self.m.ptr_bits), n)
+                None -> ()
 
         self.int_of_floating(t, e) match
             Some(n) -> return self.m.const_int(self.mem_type(t, Span(0, 0)), n)
@@ -1041,14 +1126,8 @@ impl Lowerer
                 Some(n) -> return self.m.const_int(self.mem_type(t, Span(0, 0)), if n.is_zero() then 0 else 1)
                 None -> ()
 
-        self.value_of(e).or_else(() -> self.cast_integer(e)) match
+        self.value_of(e) match
             Some(v) ->
-                if is_ptr_like(t)
-                    if v == 0 then return self.m.null_ptr(self.m.ptr())
-
-                    self.nyi(e.span, "an integer converted to a pointer in a static initializer")
-                    return self.m.null_ptr(self.m.ptr())
-
                 val k = self.tables.int_kind(t)
                 val w = if self.tables.is_bool(t) then (if v != 0 then 1 else 0) else self.t.wrap(k, v)
 
@@ -1124,11 +1203,6 @@ impl Lowerer
         ir.CLabelDiff(t, self.fid, k(to), k(from))
     end gap_const
 
-    // The integer constant a pointer constant is cast from, as `(int *)8` is.
-    cast_integer(self, e: Expr) -> Option[i64] = e.kind match
-        Cast(_, x) -> self.value_of(x).or_else(() -> self.cast_integer(x))
-        _ -> None
-
     // The address constant `e` is (§6.6p9): the symbol it points into and the offset.
     address_const(*self, e: Expr) -> Option[(ir.Sym, i64)]
         val ty = self.type_of(e)
@@ -1141,7 +1215,12 @@ impl Lowerer
             Unary(op, x) -> if op == "&" then return self.lvalue_const(x)
             Binary(op, _, _) ->
                 if op == "+" || op == "-" then return self.address_offset_chain(e)
-            Generic(_, _) -> return self.address_const(self.c.checker.selected(e))
+            Generic(_, _) | Cond(_, _, _) | CondOmitted(_, _, _) ->
+                return self.c.checker.chosen.get(e.kind) match
+                    Some(x) -> self.address_const(x)
+                    None -> None
+            // A pointer's literal, which only a static initializer takes the value of, is what it is given.
+            CompoundLit(_, init) -> if is_ptr(ty) then return self.address_const(scalar_init(init))
             LabelAddr(l, _) -> return Some((self.label_sym(l), 0))
             _ -> ()
 
@@ -1234,14 +1313,19 @@ impl Lowerer
     // The leaves are taken in order of offset, so that a piece meets others at the end of the list
     // alone. Two that overlap keep their order: one of them is a part of the other, given after it,
     // since an initializer of the whole drops the parts given before.
-    pieces_of(*self, t: CType, init: Init) -> (Buf[ir.Piece], u64)
+    //
+    // For a union the third answer is the position of the member it was left holding.
+    pieces_of(*self, t: CType, init: Init) -> (Buf[ir.Piece], u64, Option[u64])
         var spans: Buf[(u64, u64, ir.PieceVal)] = buf()
         val leaves = self.leaves(t, init)
         val given = leaves.standing()
+        val held = t.kind match
+            TRecord(id) -> if self.tables.records[id].is_union then leaves.unions.held(0, id, max(self.size_of(t), 1)) else None
+            _ -> None
 
         // A leaf in many places has no one offset: those of an initializer with one are written into an
         // image of the object's bytes, in the order given.
-        if leaves.ranged then return (self.ranged_pieces(given), leaves.end)
+        if leaves.ranged then return (self.ranged_pieces(given), leaves.end, held)
 
         given.sort_stable_by((a, b) -> a.offset < b.offset)
 
@@ -1285,7 +1369,7 @@ impl Lowerer
         for (off, _, v) in spans
             pieces.push(ir.Piece(off, v))
 
-        (pieces, leaves.end)
+        (pieces, leaves.end, held)
     end pieces_of
 
     // What the bit-field `bf` of type `ty` holds, given the constant `e`: a floating constant is truncated
@@ -1615,7 +1699,7 @@ private run_of(bs: Buf[u8], from: u64, n: u64) -> Buf[u8]
 end run_of
 
 // Whether a scalar's initializer is an empty list, `{}` or one in more braces.
-private gives_nothing(i: Init) -> bool = i.kind match
+gives_nothing(i: Init) -> bool = i.kind match
     IList(items) -> items.is_empty() || gives_nothing(items[0].init)
     _ -> false
 

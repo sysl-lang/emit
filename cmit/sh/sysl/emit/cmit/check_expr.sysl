@@ -66,6 +66,10 @@ struct EInfo
     // is the distance in bytes between two such, a constant only once the function is laid out (D2462).
     label: bool = false
     gap: bool = false
+    // Where the object an lvalue designates is, or the value of a pointer, when it is a number known here:
+    // an address made from an integer constant, as `(T *)0` is and `((T *)0)->m` and `&((T *)0)->m` go on
+    // from. An unsigned integer of a pointer's width (D2514).
+    place: Option[BigInt] = None
 end EInfo
 
 einfo(ty: CType) -> EInfo = EInfo(ty)
@@ -186,10 +190,34 @@ private truth(v: EInfo) -> Option[bool]
         Some(x) -> return Some(x != 0.0 || v.ival.unwrap_or(0.0) != 0.0)
         None -> ()
 
+    if v.place.is_some() then return Some(!v.place.unwrap().is_zero())
+
     v.value match
         Some(n) -> Some(!n.is_zero())
         None -> None
 end truth
+
+// Whether what the constant operand `v` says of its truth makes an arithmetic constant and not an integer
+// constant expression.
+private folded_only(v: EInfo) -> bool = v.arith || v.fval.is_some() || v.place.is_some()
+
+// The number the pointer `v` is, where it is known; a null pointer constant's is 0.
+private place_of(v: EInfo) -> Option[BigInt] = if v.place.is_none() && v.is_null then Some(from_int(0)) else v.place
+
+// `r`, the value of a `?:` with the arms `y` and `n`: a pointer is the address constant the arm is that a
+// constant condition, `test`, chooses.
+private picked(r: EInfo, test: Option[bool], y: EInfo, n: EInfo) -> EInfo
+    if !is_ptr(r.ty) then return r
+
+    val s = test match
+        Some(x) -> if x then y else n
+        None -> return r
+    var out = r
+
+    out.addr = s.addr || s.is_null
+    out.place = place_of(s)
+    out
+end picked
 
 // Operand `k` of a binary operator, an assignment, a conditional or a prefix `* ! - + ~`, counting in
 // the order they are checked; `None` past the last, and for every other node.
@@ -285,6 +313,9 @@ impl Checker
     private record(*self, e: Expr, r: EInfo) -> EInfo
         self.nodes.put(e.kind, self.typed.len())
         self.typed.push(Typed(e.span, r.ty, r.value, r.sym, r.fval, r.ival, r.is_null && (is_ptr(r.ty) || is_nullptr(r.ty)), r.gap))
+
+        if r.place.is_some() && !r.lvalue && is_ptr(r.ty) then self.inits.addresses.put(e.kind, r.place.unwrap())
+
         r
     end record
 
@@ -301,11 +332,27 @@ impl Checker
 
             self.binary(op, self.convert(v[0]), self.convert(v[1]), e.span)
         Assign(op, _, _) -> self.assign(op, v[0], self.convert(v[1]), e.span)
-        Cond(test, _, _) -> self.conditional(test, self.convert(v[0]), self.convert(v[1]), self.convert(v[2]), e.span)
-        CondOmitted(test, _, _) ->
+        Cond(test, yes, no) ->
             val c = self.convert(v[0])
 
-            self.conditional(test, c, c, self.convert(v[1]), e.span)
+            truth(c) match
+                Some(x) -> self.chosen.put(e.kind, if x then yes else no)
+                None -> ()
+
+            val y = self.convert(v[1])
+            val n = self.convert(v[2])
+
+            picked(self.conditional(test, c, y, n, e.span), truth(c), y, n)
+        CondOmitted(test, no, _) ->
+            val c = self.convert(v[0])
+
+            truth(c) match
+                Some(x) -> self.chosen.put(e.kind, if x then test else no)
+                None -> ()
+
+            val n = self.convert(v[1])
+
+            picked(self.conditional(test, c, c, n, e.span), truth(c), c, n)
         Unary(op, x) ->
             val r = self.unary_of(op, self.convert(v[0]), e.span)
 
@@ -345,11 +392,21 @@ impl Checker
         if !v.cfold then self.needs_memory(v)
 
         v.ty.kind match
-            TArray(of, _, _) -> if v.whole then self.refuse_decay(v.reg) else EInfo(ptr_to(of), addr = v.stat)
-            TFunc(_, _, _, _) -> EInfo(ptr_to(v.ty), addr = true, sym = v.sym)
+            TArray(of, _, _) -> if v.whole then self.refuse_decay(v.reg) else EInfo(ptr_to(of), addr = v.stat, place = v.place)
+            TFunc(_, _, _, _) -> EInfo(ptr_to(v.ty), addr = true, sym = v.sym, place = v.place)
             _ -> EInfo(unqual(v.ty), value = v.value, addr = v.addr, bits = v.bits, sym = v.sym, is_null = v.is_null, fval = v.fval, arith = v.arith,
-                ival = v.ival, cfold = v.cfold, undef = v.undef, label = v.label, gap = v.gap)
+                ival = v.ival, cfold = v.cfold, undef = v.undef, label = v.label, gap = v.gap, place = if v.lvalue then None else v.place)
     end convert
+
+    // `n` as an address: the integer a pointer holds of it.
+    private address(self, n: BigInt) -> BigInt = self.tables.target.wrap_value(self.tables.target.size_type, n)
+
+    // The address `n` strides of `stride` bytes past `place`, where each is known.
+    private moved(self, place: Option[BigInt], n: Option[BigInt], stride: u64) -> Option[BigInt]
+        if place.is_none() || n.is_none() then return None
+
+        Some(self.address(place.unwrap() + n.unwrap() * from_u64(stride)))
+    end moved
 
     // `r`, a constant whose computation is undefined for the reason `why`.
     @noinline
@@ -409,8 +466,8 @@ impl Checker
 
     // The same with its type, which tells an `unsigned long long` past `LLONG_MAX` from a negative
     // value (`Target.wrap`).
-    typed_constant(*self, e: Expr, what: string) -> Option[(i64, CType)]
-        val (n, ty) = self.big_constant(e, what) match
+    typed_constant(*self, e: Expr, what: string, strict: bool = false) -> Option[(i64, CType)]
+        val (n, ty) = self.big_constant(e, what, strict) match
             Some(c) -> c
             None -> return None
 
@@ -424,8 +481,9 @@ impl Checker
     end typed_constant
 
     // The value of the integer constant expression `e` at any width, with its type, or `None` after a
-    // diagnostic naming it as `what`.
-    big_constant(*self, e: Expr, what: string) -> Option[(BigInt, CType)]
+    // diagnostic naming it as `what`. Any other arithmetic constant of an integer type is taken for one,
+    // as clang takes it (D2515), except where `strict`: an alignment, which clang wants exact too.
+    big_constant(*self, e: Expr, what: string, strict: bool = false) -> Option[(BigInt, CType)]
         val v = self.rvalue(e)
 
         if is_error(v.ty) then return None
@@ -434,9 +492,12 @@ impl Checker
             self.err(e.span, s"${what} has the type '${self.show(v.ty)}', which is not an integer type")
             return None
 
-        if v.value.is_none() || v.arith then
+        if v.value.is_none() || (v.arith && strict) then
             self.err(e.span, s"${what} must be an integer constant expression")
             return None
+
+        if v.arith then
+            self.extension(e.span, "expression is not an integer constant expression; folding it to a constant is a GNU extension")
 
         self.undefined_constant(v, e.span)
 
@@ -554,7 +615,8 @@ impl Checker
         CompoundLit(tn, init) ->
             if has_storage(tn.specs) || !tn.specs.aligns.is_empty() then return self.stored_literal(tn, init, e)
 
-            val is_static = self.names.depth() == 0
+            val file_scope = self.names.depth() == 0
+            val is_static = file_scope || self.inits.static_literals.get(e.kind).is_some()
             val ty = self.type_name_of(tn, e)
 
             // §6.5.2.5p1; clang's text.
@@ -562,10 +624,81 @@ impl Checker
                 self.err(e.span, "compound literal cannot be of variable-length array type")
                 return bad()
 
-            EInfo(self.object_initializer(ty, init, is_static, false), lvalue = true, stat = is_static)
+            self.inits.given = None
+
+            val whole = EInfo(self.object_initializer(ty, init, is_static, false), lvalue = true, stat = file_scope)
+
+            if is_static && is_scalar(ty) then self.literal_value(whole, init) else whole
         StmtExpr(_) -> self.stmt_expr(e)
         LabelAddr(l, _) -> self.label_addr(l, e.span)
         Bad -> bad()
+
+    // The scalar compound literal `lit`, whose initializer `init` must be constant, with the value that gives
+    // it: an arithmetic constant, as clang folds one, or an address constant (D2513). A refused initializer
+    // has given none, and nothing more is said of the literal.
+    private literal_value(*self, lit: EInfo, init: Init) -> EInfo
+        val t = unqual_deep(lit.ty)
+        val v = if gives_nothing(init) then self.int_value(t_int(), 0) else self.inits.given match
+            Some(v) -> v
+            None -> return bad()
+        var r = lit
+
+        self.inits.loose = true
+
+        // Whatever it was given, `nullptr` or nothing, its value is the null pointer.
+        if is_nullptr(t) then
+            r.is_null = true
+            return r
+
+        val c = undefined_as(self.converted_to(t, v, Expr(init.span, ExprKind.Bad), init.span), v.undef)
+
+        r.value = c.value
+        r.arith = c.value.is_some()
+        r.fval = c.fval
+        r.ival = c.ival
+        r.addr = c.addr
+        r.undef = c.undef
+        r
+    end literal_value
+
+    // The initializer expression `e` checked, one of a static object where `is_static`: the compound literals
+    // that are its value, or an operand of it, then have constant initializers too, in a function as well.
+    init_expr(*self, e: Expr, is_static: bool) -> EInfo
+        self.inits.loose = false
+
+        if is_static && self.names.depth() > 0 then
+            // A chain of operators may be longer than the host stack is deep.
+            var rest: Buf[Expr] = buf()
+
+            rest.push(e)
+
+            while !rest.is_empty()
+                val x = rest[rest.len() - 1]
+
+                rest.truncate(rest.len() - 1)
+
+                x.kind match
+                    CompoundLit(_, _) -> self.inits.static_literals.put(x.kind, true)
+                    Cast(_, y) -> rest.push(y)
+                    Unary(op, y) -> if op != "&" && op != "*" && op != "++" && op != "--" then rest.push(y)
+                    Binary(op, l, r) ->
+                        if op != "," then
+                            rest.push(l)
+                            rest.push(r)
+                    Cond(c, y, n) ->
+                        rest.push(c)
+                        rest.push(y)
+                        rest.push(n)
+                    CondOmitted(c, n, _) ->
+                        rest.push(c)
+                        rest.push(n)
+                    Generic(_, assocs) ->
+                        for a in assocs
+                            rest.push(a.value)
+                    _ -> ()
+
+        self.sub_expr(e)
+    end init_expr
 
     // A compound literal with storage-class specifiers (C23 §6.5.3.6p3–p5, D1646) or an alignment
     // specifier (§6.7.6p2): an unnamed object that `SC T x = init` would declare where the literal
@@ -750,6 +883,19 @@ impl Checker
                 _ -> return at
     end selected
 
+    // The expression whose value `e` has: `e`, or the one a generic selection chose or a constant condition
+    // chooses, and so on through any that chooses another.
+    standing(self, e: Expr) -> Expr
+        var at = e
+
+        loop
+            at = at.kind match
+                Generic(_, _) | Cond(_, _, _) | CondOmitted(_, _, _) -> self.chosen.get(at.kind) match
+                    Some(x) -> x
+                    None -> return at
+                _ -> return at
+    end standing
+
     // The type a type name names.
     // Its attributes declare nothing (`type_name_attributes`).
     type_name(*self, tn: TypeName) -> CType
@@ -894,7 +1040,7 @@ impl Checker
 
             if is_error(v.ty) then return bad()
 
-            if is_func(v.ty) then return EInfo(ptr_to(v.ty), addr = true)
+            if is_func(v.ty) then return EInfo(ptr_to(v.ty), addr = true, place = v.place)
 
             if !v.lvalue then
                 self.err(at, "'&' needs an lvalue")
@@ -913,7 +1059,7 @@ impl Checker
                 Some(i) -> self.syms[i].addressed = true
                 None -> ()
 
-            return EInfo(ptr_to(v.ty), addr = v.stat, undef = v.undef)
+            return EInfo(ptr_to(v.ty), addr = v.stat, undef = v.undef, place = v.place)
 
         self.unary_of(op, self.rvalue(x), at)
     end unary
@@ -929,10 +1075,10 @@ impl Checker
 
             val t = pointee(v.ty)
 
-            if is_func(t) then return EInfo(t, stat = true)
+            if is_func(t) then return EInfo(t, stat = true, place = v.place)
 
             // What an address constant points to has one again (`&*p`, §6.6p10).
-            return EInfo(t, lvalue = true, stat = v.addr)
+            return EInfo(t, lvalue = true, stat = v.addr, place = v.place)
 
         if op == "!" then
             if !is_scalar(v.ty) then
@@ -940,7 +1086,7 @@ impl Checker
                 return bad()
 
             return truth(v) match
-                Some(x) -> self.int_result(t_int(), from_int(if x then 0 else 1), v.arith || v.fval.is_some())
+                Some(x) -> self.int_result(t_int(), from_int(if x then 0 else 1), folded_only(v))
                 None -> einfo(t_int())
 
         // `-` and `+` keep a floating operand's type; `-` flips its sign, a NaN's too, and each
@@ -1018,7 +1164,7 @@ impl Checker
                 self.err(at, s"'${op}' needs scalars, not '${self.show(a.ty)}' and '${self.show(b.ty)}'")
                 return bad()
 
-            val arith = a.arith || b.arith || a.fval.is_some() || b.fval.is_some()
+            val arith = folded_only(a) || folded_only(b)
 
             return (truth(a), truth(b)) match
                 (Some(x), Some(y)) -> self.flag(if op == "&&" then x && y else x || y, arith)
@@ -1069,6 +1215,14 @@ impl Checker
 
                 // Only bytes: a count of anything larger is a division no object file can say.
                 val bytes = is_void(pa) || self.tables.size_of(pa) == Some(u64(1))
+                val apart = self.tables.stride(pa).unwrap_or(0)
+
+                if place_of(a).is_some() && place_of(b).is_some() && apart > 0 then
+                    val k = self.tables.target.ptrdiff_type
+                    val d = self.tables.target.wrap_value(k, place_of(a).unwrap() - place_of(b).unwrap())
+
+                    self.inits.loose = true
+                    return self.int_result(t_int_of(k), div_rem(d, from_u64(apart)).0, true)
 
                 return EInfo(t_int_of(self.tables.target.ptrdiff_type), gap = a.label && b.label && bytes)
 
@@ -1182,8 +1336,22 @@ impl Checker
     private pointer_offset(*self, p: EInfo, n: EInfo, op: string, at: Span) -> EInfo
         if !self.steps(pointee(p.ty), op, at) then return bad()
 
-        EInfo(p.ty, addr = p.addr && n.value.is_some())
+        val by = n.value match
+            Some(x) -> Some(if op == "-" then -x else x)
+            None -> None
+
+        EInfo(p.ty, addr = p.addr && n.value.is_some(), place = self.moved(p.place, by, self.tables.stride(pointee(p.ty)).unwrap_or(0)))
     end pointer_offset
+
+    // The `int` a comparison of the pointers `a` and `b` gives, a constant where both are known numbers.
+    private compared(*self, op: string, a: EInfo, b: EInfo) -> EInfo
+        val t = t_int_of(self.tables.target.size_type)
+
+        if (a.place.is_none() && b.place.is_none()) || place_of(a).is_none() || place_of(b).is_none() then return einfo(t_int())
+
+        self.inits.loose = true
+        self.fold_compare(op, self.tables.target.size_type, EInfo(t, value = place_of(a), arith = true), EInfo(t, value = place_of(b), arith = true))
+    end compared
 
     private fold_compare(self, op: string, k: IntKind, a: EInfo, b: EInfo) -> EInfo
         if a.value.is_none() || b.value.is_none() then return einfo(t_int())
@@ -1215,11 +1383,11 @@ impl Checker
                     self.err(at, s"'${op}' between pointers to functions")
                     return bad()
 
-                return einfo(t_int())
+                return self.compared(op, a, b)
 
-            if equality && ((is_void(pa) && !is_func(pb)) || (is_void(pb) && !is_func(pa))) then return einfo(t_int())
+            if equality && ((is_void(pa) && !is_func(pb)) || (is_void(pb) && !is_func(pa))) then return self.compared(op, a, b)
 
-            if equality && (a.is_null || b.is_null) then return einfo(t_int())
+            if equality && (a.is_null || b.is_null) then return self.compared(op, a, b)
 
             if equality && void_and_function(pa, pb) then
                 self.extension(at, s"equality comparison between function pointer and void pointer ('${self.show(a.ty)}' and '${self.show(b.ty)}')")
@@ -1229,7 +1397,7 @@ impl Checker
             return bad()
 
         if equality && ((is_ptr(a.ty) && (b.is_null || is_nullptr(b.ty))) || (is_ptr(b.ty) && (a.is_null || is_nullptr(a.ty)))) then
-            return einfo(t_int())
+            return self.compared(op, a, b)
 
         // §6.5.9p2: `nullptr_t` against `nullptr_t` or a null pointer constant. Every value of the type
         // is null, so two constants compare equal.
@@ -1355,7 +1523,7 @@ impl Checker
             if truth(c).is_some() && y.value.is_some() && n.value.is_some() then
                 val v = if truth(c).unwrap() then y.value.unwrap() else n.value.unwrap()
 
-                return self.int_result(t, v, c.arith || c.fval.is_some() || y.arith || n.arith)
+                return self.int_result(t, v, folded_only(c) || y.arith || n.arith)
 
             return einfo(t)
 
@@ -1477,6 +1645,13 @@ impl Checker
                     return if held then r else self.undefined_by(r, self.outside(f"${part}%e", t))
                 None -> ()
 
+            // The address a pointer is, where it is a number: zero-extended to a wider type, as clang has it.
+            if is_ptr(v.ty) && v.place.is_some() then
+                val n = v.place.unwrap()
+
+                self.inits.loose = true
+                return self.int_result(t, if k == Bool then from_int(if n.is_zero() then 0 else 1) else n, true)
+
             val kept = self.keeps_label(v, t)
 
             return EInfo(t, label = kept && v.label, gap = kept && v.gap)
@@ -1488,9 +1663,12 @@ impl Checker
 
         val is_null = v.is_null && is_void(pointee(t)) && !pointee(t).q.any()
 
-        // A null constant of type `nullptr_t` is as much an address constant as the integer 0 is.
-        EInfo(t, addr = v.addr || (is_integer(v.ty) && v.value.is_some() && !v.arith) || (is_nullptr(v.ty) && v.is_null), is_null = is_null,
-            label = v.label)
+        // An integer constant, one only by folding too, makes an address constant; the implementation says
+        // which (§6.3.2.3p5): the integer in a pointer's width. A null constant of type `nullptr_t` is as
+        // much one as the integer 0 is.
+        val place = if is_integer(v.ty) && v.value.is_some() then Some(self.address(v.value.unwrap())) else place_of(v)
+
+        EInfo(t, addr = v.addr || place.is_some(), is_null = is_null, label = v.label, place = place)
     end converted_to
 
     // The cast `(to)x` to a struct or union, neither of which C lets a cast name (§6.5.4p2) and GNU C
@@ -1522,6 +1700,7 @@ impl Checker
             if (m.width.is_none() || m.name != "") && !is_atomic(m.ty) && self.tables.same_type(unqual(m.ty), unqual(v.ty)) then
                 self.extension(at, "cast to union type is a GNU extension")
                 self.cast_members.put(x.kind, k)
+                self.inits.cast_values.put(x.kind, v)
                 return einfo(t)
 
         self.err(at, s"cast to union type from type '${self.show(v.ty)}' not present in union")
@@ -2184,7 +2363,7 @@ impl Checker
 
         // An element of an array member of a `register` object is a part of that object.
         val r = EInfo(t, lvalue = true, stat = p.addr && n.value.is_some(), reg = if is_array(raw.ty) then raw.reg else 0u32,
-            undef = if n.undef != 0 then n.undef else p.undef)
+            undef = if n.undef != 0 then n.undef else p.undef, place = self.moved(p.place, n.value, self.tables.stride(t).unwrap_or(0)))
 
         n.value match
             Some(k) -> self.literal_element(r, if is_ptr(a.ty) then base else index, k)
@@ -2223,7 +2402,7 @@ impl Checker
 
                 val stat = if arrow then b.addr else b.stat
                 val r = EInfo(add_quals(m.ty, rt.q), lvalue = arrow || b.lvalue, stat = stat, bits = m.width, reg = if arrow then 0u32 else b.reg,
-                    undef = b.undef)
+                    undef = b.undef, place = self.moved(b.place, Some(from_u64(m.offset)), 1))
 
                 // A member of a `constexpr` object is a part of it, and a scalar one is the folded value.
                 return if arrow then r else self.constexpr_member(b, m, r)
@@ -2286,9 +2465,15 @@ impl Checker
                 if is_array(ty) then
                     if self.string_for(ty, e) then return self.string_init(ty, e)
 
-                    val _ = self.expr(e)
+                    val raw = self.init_expr(e, is_static)
 
-                    self.err(init.span, s"the array type '${self.show(ty)}' needs a braced initializer")
+                    if !self.cx then
+                        self.array_literal(ty, raw, e, init.span) match
+                            Some(t) -> return t
+                            None -> ()
+
+                    if !is_error(raw.ty) then self.err(init.span, s"the array type '${self.show(ty)}' needs a braced initializer")
+
                     return ty
 
                 self.scalar_init(ty, e, is_static)
@@ -2317,9 +2502,14 @@ impl Checker
                             CType(TArray(of, Some(0), None), ty.q)
                         _ -> ty
 
-                if self.char_array_name(ty).is_some() && items.len() == 1 && items[0].designators.is_empty() then
+                if self.char_array_name(ty).is_some() && items[0].designators.is_empty() then
                     items[0].init.kind match
-                        IExpr(e) -> if self.string_for(ty, e) then return self.string_init(ty, e)
+                        IExpr(e) ->
+                            if self.string_for(ty, e) then
+                                val t = self.string_init(ty, e)
+
+                                self.excess(items, 1, "char array")
+                                return t
                         _ -> ()
 
                 if !is_array(ty) && !is_record(ty) then
@@ -2327,9 +2517,16 @@ impl Checker
                         self.err(init.span, s"a designator in the initializer of the scalar type '${self.show(ty)}'")
                         return ty
 
-                    if items.len() > 1 then self.err(init.span, s"excess elements in the initializer of '${self.show(ty)}'")
+                    // To clang `{ re, im }` gives a complex object both its parts: dropping the second would
+                    // give it another value in silence.
+                    if is_complex(ty) && items.len() == 2 then
+                        self.err(init.span, s"excess elements in the initializer of '${self.show(ty)}'")
+                        return ty
 
-                    return self.initializer(ty, items[0].init, is_static)
+                    val t = self.initializer(ty, items[0].init, is_static)
+
+                    self.excess(items, 1, "scalar")
+                    return t
 
                 if !self.tables.is_complete(ty) && !(ty.kind is TArray(_, None, None)) then
                     self.err(init.span, s"the initializer of the incomplete type '${self.show(ty)}'")
@@ -2338,12 +2535,66 @@ impl Checker
                 var i: usize = 0
                 val n = self.fill(ty, items, &i, true, 0, false, is_static)
 
-                if i < items.len() then self.err(init.span, s"excess elements in the initializer of '${self.show(ty)}'")
+                self.excess(items, i, if is_array(ty) then "array" else if self.is_union(ty) then "union" else "struct")
 
                 ty.kind match
                     TArray(of, None, None) -> CType(TArray(of, Some(n), None), ty.q)
                     _ -> ty
     end initializer
+
+    private is_union(self, t: CType) -> bool = t.kind match
+        TRecord(id) -> self.tables.records[id].is_union
+        _ -> false
+
+    // The items of a braced list from the one numbered `from` on, which its object, of the kind `what`, has
+    // no room for. GNU C drops them all with a warning, one with a designator that would have fitted among
+    // them, and evaluates none; they are checked still. clang's words (D2517).
+    private excess(*self, items: Buf[InitItem], from: usize, what: string)
+        if from >= items.len() then return
+
+        val given = self.inits.given
+
+        self.pedwarn(items[from].init.span, s"excess elements in ${what} initializer")
+
+        for i in from..<items.len()
+            self.dropped(items[i].init)
+
+        self.inits.given = given
+    end excess
+
+    private dropped(*self, init: Init)
+        init.kind match
+            IExpr(e) ->
+                val _ = self.sub_expr(e)
+            IList(items) ->
+                for item in items
+                    self.dropped(item.init)
+            IEmbed(_) -> ()
+
+    // The array `ty` initialized by the expression `e`, of value `raw`, where that is a compound literal:
+    // GNU C gives the array the literal's own list, where the two are arrays of one type, the object's
+    // length left to the literal if it has none (D2513). Answers the array's type, or `None` where `e` is
+    // no literal.
+    private array_literal(*self, ty: CType, raw: EInfo, e: Expr, at: Span) -> Option[CType]
+        val init = plain_literal(self.selected(e)) match
+            Some(i) -> i
+            None -> return None
+        val (of, len) = ty.kind match
+            TArray(of, len, None) -> (of, len)
+            _ -> return None
+        val (from, n) = raw.ty.kind match
+            TArray(of, n, None) -> (of, n)
+            _ -> return None
+
+        if !self.tables.same_type(of, from) || (len.is_some() && len != n) then
+            self.err(at, s"cannot initialize array of type '${self.show(ty)}' with array of type '${self.show(raw.ty)}'")
+            return Some(ty)
+
+        self.extension(at, s"initialization of an array of type '${self.show(ty)}' from a compound literal of type '${self.show(raw.ty)}' is a GNU extension")
+        self.inits.placed.put(e.kind, Placed.PlList(init))
+
+        Some(CType(TArray(of, n, None), ty.q))
+    end array_literal
 
     // Whether `e` is a string literal that initializes the array `ty` (§6.7.8p14-15): a narrow one a
     // character array, a wide one an array of `wchar_t`, a `u` one of `char16_t` and a `U` one of
@@ -2435,18 +2686,19 @@ impl Checker
         ty.kind match
             TArray(of, None, None) -> CType(TArray(of, Some(n + 1), None), ty.q)
             TArray(_, Some(len), _) ->
-                if n > len then self.err(e.span, s"the string of ${n} characters is too long for '${self.show(ty)}'")
+                // GNU C keeps the characters there is room for (D2517).
+                if n > len then self.pedwarn(e.span, "initializer-string for char array is too long")
 
                 ty
             _ -> ty
     end string_init
 
     // The object or subobject `ty` initialized by the expression `e`: a scalar, or a struct or union whole.
-    private scalar_init(*self, ty: CType, e: Expr, is_static: bool) = self.init_value(ty, self.sub_expr(e), e, is_static)
+    private scalar_init(*self, ty: CType, e: Expr, is_static: bool) = self.init_value(ty, self.init_expr(e, is_static), e, is_static)
 
     // The same with `e` checked already: its value is `raw`, converted or not.
     init_value(*self, ty: CType, raw: EInfo, e: Expr, is_static: bool)
-        val whole = is_record(ty) && !is_error(raw.ty) && self.tables.compatible_unqual(ty, raw.ty)
+        val whole = is_record(ty) && !is_error(raw.ty) && self.tables.compatible_unqual(unqual(ty), raw.ty)
         val folded = whole && self.cx_whole(raw)
         var from = raw
 
@@ -2463,7 +2715,9 @@ impl Checker
         // In a `constexpr` object's initializer each scalar is folded as the subobject's value, and an
         // aggregate the expression is a whole object of takes that object's.
         if self.cx then
-            if is_scalar(unqual(ty)) then
+            if is_scalar(unqual(ty)) && self.inits.loose && !is_error(v.ty) then
+                self.cx_not_constant()
+            elif is_scalar(unqual(ty)) then
                 self.cx_src = Some(raw.ty)
                 self.cx_scalar(ty, v, e)
                 self.cx_src = None
@@ -2474,11 +2728,44 @@ impl Checker
 
         if !is_static || is_error(v.ty) then return
 
+        if whole && !folded && self.place_whole(e, is_static) then return
+
+        self.inits.given = Some(v)
+
         if !folded && v.value.is_none() && v.fval.is_none() && !v.addr && !v.is_null && !(v.gap && self.holds_gap(v, unqual(ty))) then
             self.err(e.span, "the initializer of an object with static storage must be a constant")
+            self.inits.given = None
         else
             self.undefined_constant(v, e.span)
     end init_value
+
+    // A static object or subobject, a struct or union, initialized whole by the expression `e`: whether
+    // that is a compound literal, whose list the object is then initialized by, as GCC says it does, or a
+    // cast to a union, whose operand its member is. Either may stand in a cast to its own type, and be what
+    // a generic selection or a constant condition chooses (D2513).
+    private place_whole(*self, e: Expr, is_static: bool) -> bool
+        var x = self.standing(e)
+
+        loop
+            x.kind match
+                Cast(_, y) ->
+                    self.cast_members.get(y.kind) match
+                        Some(k) ->
+                            val v = self.inits.cast_values.get(y.kind).unwrap()
+
+                            self.inits.placed.put(e.kind, Placed.PlMember(k, y))
+                            self.init_value(v.ty, v, y, is_static)
+                            return true
+                        None -> x = self.standing(y)
+                _ -> break
+
+        val init = plain_literal(x) match
+            Some(i) -> i
+            None -> return false
+
+        self.inits.placed.put(e.kind, Placed.PlList(init))
+        true
+    end place_whole
 
     // The subobjects of the aggregate `ty` from `items`, starting at `*i`: a braced list when `top`,
     // or the items a brace left out covers (§6.7.8p20), which end at a designator or when `ty` is
@@ -2583,7 +2870,7 @@ impl Checker
                     return
 
                 if is_record(ty) then
-                    val raw = self.sub_expr(e)
+                    val raw = self.init_expr(e, is_static)
 
                     if is_error(raw.ty) || self.tables.compatible_unqual(ty, raw.ty) then
                         self.init_value(ty, raw, e, is_static)
@@ -2772,6 +3059,11 @@ impl Checker
         u64(b)
     end designate_range
 end Checker
+
+// The initializer of `e`, a compound literal that says nothing of its own storage or alignment.
+private plain_literal(e: Expr) -> Option[Init] = e.kind match
+    CompoundLit(tn, init) -> if has_storage(tn.specs) || !tn.specs.aligns.is_empty() then None else Some(init)
+    _ -> None
 
 private is_char_array(t: CType) -> bool = t.kind match
     TArray(of, _, _) -> of.kind match

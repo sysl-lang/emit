@@ -18099,7 +18099,8 @@ and a warning on every use of an accepted feature is noise. *Refuse in strict mo
 GCC do not; `gnu17` and `c17` read the same.
 **Where cmit differs from clang:** under `-pedantic-errors` a struct holding, through an anonymous struct, one
 with a flexible array is let pass, as are `&p[2]` of a `void *` beyond the arithmetic it is told of, and a
-stray `;`. `__extension__` does not quiet it. An item too many is an error, not a warning.
+stray `;`. `__extension__` does not quiet it. An item too many is an error, not a warning (until D2517, which
+settles the struct with a flexible array as well).
 
 ## D2496. A cast to a struct or union is a value of that type, made without converting
 *2026-12-24 · `cmit/…/check_expr.sysl` (`record_cast`), `lower_expr.sysl`, `lower.sysl` (`crosses_as_nothing`), `backend/…/cc_classify.sysl`*
@@ -18116,7 +18117,7 @@ float aggregate; AAPCS64 as clang reads it passes it in general registers.
 result the same at every level. *Convert to the first member that would take it by assignment* — GCC and clang
 do not, and which member is written would turn on a conversion the reader cannot see.
 **Where cmit differs from clang:** `static union u g = (union u)1;` is refused, as a constant expression has
-no such cast.
+no such cast (until D2513).
 
 ## D2497. `void *` and a pointer to a function convert to each other as `void *` and an object pointer do
 *2026-12-24 · `cmit/…/types.sysl` (`crosses`), `check_expr.sysl`*
@@ -18255,3 +18256,70 @@ makes assignment sure; relaxing them is a change of allocator, not of a count. *
 optimiser* — `Costs` is what keeps the optimiser target-independent (D276).
 **Revisit when:** values read from outside the loop that live across a call are counted apart from the
 rest: `room` counts them against the destroyed registers, which carries too little rather than too much.
+
+## D2513. A compound literal that initializes a static object whole is its own list there
+*2026-12-24 · `cmit/…/check_expr.sysl` (`place_whole`, `array_literal`, `literal_value`), `lower_init.sysl` (`init_expr`, `init_member`) · `cmit.md` § Compound literals · Decided (Claude, 2026-12-24, D2513) · supersedes D2496's refusal of a static union cast*
+
+**Question:** clang and GCC take `static struct s x = (struct s){1, 2};`, a part of an object so given,
+`int a[] = (int[]){1, 2}` and `static union u g = (union u)1;`. How are they folded?
+**Choice:** they are not folded: the initializer is read as if the literal's list stood there, which is GCC's
+documented meaning. The checker checks the literal as a static one and records, by the expression, that the
+object takes its list or, for the cast, that a member takes the operand. Lowering walks that list with the
+leaves of any other. Parentheses, a cast to the same type, `_Generic` and a `?:` of a constant condition are
+looked through. A scalar's literal has the value it was given. An array may be initialized by a literal of its
+own type with either storage; the element type must match, qualifiers aside at the top.
+**Alternatives:** *an evaluator of aggregate values* — `constexpr` objects have one, and it would be asked for
+objects of any size to give back the list it began with. *Copy from the literal's global* — a constant cannot
+read one, and the literal would remain in the object file.
+**Why:** a range keeps one leaf for all its elements (D2420) with no more work, and what is refused is refused at
+the item that is not constant.
+**Where cmit differs from clang:** `(0, lit)`, `*&lit` and `lit.member` are refused, as GCC refuses them; so is
+an ordinary literal in a `constexpr` object, which C23 does not allow. An array's literal may have side effects.
+`(union u)9` into a bit-field member keeps the field's bits, where clang writes the whole operand.
+
+## D2514. A pointer that points into no object is a number the checker knows
+*2026-12-24 · `cmit/…/check_expr.sysl` (`EInfo.place`), `check.sysl` (`addresses`), `lower_init.sysl` (`known_address`) · `cmit.md` § Functions, calls, globals · Decided (Claude, 2026-12-24, D2514)*
+
+**Question:** `(long)&((T *)0)->m` is an array size, an enumerator and a static initializer in programs older
+than `offsetof`; `(void *)-1` is a static initializer in most libraries. What are they to the checker?
+**Choice:** a pointer value made from an integer constant carries its address, an unsigned integer of a pointer's
+width, through `->`, `[]`, `&`, `*`, arithmetic, casts and comparisons, for as long as nothing is read. Cast to an
+integer it is an arithmetic constant. In a static object it is an integer constant as wide as a pointer.
+**Alternatives:** *recognise the `offsetof` idiom by shape* — each spelling would be a case. *Leave it to the
+optimiser* — a size and an enumerator are wanted before there is any IR.
+**Why:** the same few rules answer `offsetof`'s idiom, `(T *)8 - (T *)0` and `&((T *)0)->m == 0`. The addresses are
+kept in a table of their own, which the checker holds by reference: few expressions have one, and lowering
+copies the record of a node, and the checker's own fields, at each level of a nested expression.
+
+## D2515. An arithmetic constant where C wants an integer constant expression is folded
+*2026-12-24 · `cmit/…/check_expr.sysl` (`typed_constant`, `big_constant`) · `cmit.md` § Headers · Decided (Claude, 2026-12-24, D2515) · supersedes D2326's refusals in `_Static_assert`, a case label, an enumerator and a bit-field's width*
+
+**Question:** `enum { E = (int)(1.5 + 2) }`, a bit-field's width, a `case` or an array size from D2514's idiom: C
+calls these no integer constant expressions, and clang takes them.
+**Choice:** as clang: the value is used, and `-pedantic-errors` refuses it as an extension. An array's size is
+D2495's folded variable-length array, with that warning. `_Alignas` and `aligned` stay exact, as clang's do, and
+so does everything a `constexpr` object is initialized with.
+**Alternatives:** *refuse all but the address idiom* — the value is as certain in every one of them.
+
+## D2516. GNU's designators from before C99 are read as C99's
+*2026-12-24 · `cmit/…/parse_decl.sysl` (`parse_init_list`) · `cmit.md` § Headers · Decided (Claude, 2026-12-24, D2516)*
+
+**Question:** are `{ b: 2 }` and `{ [1] 5 }` read?
+**Choice:** yes, with clang's two warnings, as `.b = 2` and `[1] = 5`; the tree holds the C99 form, so nothing after
+the parser knows of them. `=` may be left out after one array designator alone, and never after a member's.
+**Alternatives:** *keep the spelling in the tree* — only the printer could show it.
+
+## D2517. What an object has no room for is dropped, and a flexible array may stand where clang lets it
+*2026-12-24 · `cmit/…/check_expr.sysl` (`excess`), `check.sysl` (`holds_flexible`), `lower_init.sysl` (`enter_union`, `flexible_layout`) · `cmit.md` § Headers · Decided (Claude, 2026-12-24, D2517) · supersedes D2495's refusal of an item too many*
+
+**Question:** an item too many, `char s[2] = "abc"`, `int d[]` in a union and a struct with a flexible array inside
+another record: C forbids each and clang builds each.
+**Choice:** the first excess item draws clang's warning, once a list; the items are checked and never evaluated.
+A string gives the characters there is room for. A union may have flexible members, and one initialized with
+static storage is as large as the member initialized last needs. A record with a flexible array may be a union's
+member, a struct's last, or an array's element in silence, and a struct's earlier member with a warning.
+**Alternatives:** *evaluate a dropped item, as GCC does for its effects* — clang does not, and the warning says it is
+excess. *Size a union by its largest initialized member* — the bytes past the last one given are never set.
+**Where cmit differs from clang:** `double _Complex z = {1, 2}` is refused, where clang takes the two as its parts;
+`int x = { {1, 2}, 3 }` draws no word about its braces; and for an anonymous struct alone with a flexible array
+only the nesting is told under `-pedantic-errors`.

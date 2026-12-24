@@ -133,7 +133,12 @@ with what cmit does, not what clang does (D760):
 | a typedef repeated as the same type under C99 | clang's warning, but where either is in a header (D2495) |
 | a struct or union with no members, or of unnamed bit-fields alone; a flexible array as the only member | size 0 and alignment 1; the bytes of its bit-fields; size 0. A record that holds no value is not passed or returned on Darwin arm64 and copying one of size 0 moves nothing (D813, D2496). An item is never passed into one by brace elision |
 | an array of size 0, `int a[0]`, `int a[] = {}` | anywhere an array may be; as a member it has its element's alignment and starts the next bit-field afresh. As the last member it is used as a flexible one, and `-fcheck` does not hold an index to it (D2495) |
-| `(struct s)x`, `(union u)x` | a struct or union cast to its own type is its value; a union is cast to from the type of one of its named members, the first of that very type holding the value and the other bytes zero, and from no other type (D2496) |
+| `(struct s)x`, `(union u)x` | a struct or union cast to its own type is its value; a union is cast to from the type of one of its named members, the first of that very type holding the value and the other bytes zero, and from no other type (D2496). In a static initializer it initializes that member (D2513) |
+| a compound literal as a static object's initializer, or a part's; an array initialized by one, `int a[] = (int[]){1, 2}` | the object is initialized by the literal's own list (D2513), § Compound literals |
+| an arithmetic constant that is no integer constant expression, `(int)(1.5 + 2)`, `(long)&((T *)0)->m`, where C wants one | folded, with clang's extension warning where it gives one; alignments are not folded (D2514, D2515) |
+| `{ b: 2 }`, `{ [1] 5 }` | `{ .b = 2 }`, `{ [1] = 5 }`, with clang's warnings (D2516) |
+| more items than the object has room for; `char s[2] = "abc"` | checked and dropped, with clang's warning at the first; the string's characters that fit (D2517) |
+| `int d[]` as a member of a union; a struct with a flexible array inside a struct, a union or an array | silent, but where another member follows it in a struct, which clang warns of and cmit does (D2517) |
 | `void *` to and from a pointer to a function | implicitly, wherever an assignment's conversion is made, in `==` and `!=`, and in a static initializer; the two arms of `?:` give `void *` with clang's warning (D2497) |
 | arithmetic on `void *` and on a pointer to a function; `sizeof` and `_Alignof` of either | the step is one byte, and `sizeof` is 1; the alignment is 1 and 4. `*p` of a `void *` is warned of and reads nothing. Two pointers to elements of size 0 differ by 0, with clang's warning (D2498) |
 | `x ?: y` | `x ? x : y` with `x` evaluated once (D2499) |
@@ -470,8 +475,9 @@ A function whose end is reached returns: nothing from a `void` function or throu
   today the parser refuses it (`'_Thread_local' is not supported yet`, § Not lowered yet), so no
   global cmit makes is one.
 - Static initialisers are IR constants: integers, floats, string bytes, `null`, and address-plus-offset
-  (`&arr[3]`, `&s.f`). An aggregate's are its layout's pieces, the bits of the bit-fields sharing
-  bytes gathered into one run of bytes. A local aggregate's bytes are zeroed by `fill` and each
+  (`&arr[3]`, `&s.f`). An address in no object, `(int *)8` or `&((T *)0)->m`, is an integer of a
+  pointer's width, folded by the checker (D2514). An aggregate's are its layout's pieces, the bits of the
+  bit-fields sharing bytes gathered into one run of bytes. A local aggregate's bytes are zeroed by `fill` and each
   initialized scalar stored. The two are made from the same leaves, one for each scalar, string or
   copied struct.
 - A later initializer replaces what an earlier one gave the same subobject (§6.7.8p19), and no more:
@@ -481,7 +487,8 @@ A function whose end is reached returns: nothing from a `void` function or throu
   (D2297). A `constexpr` object folds by the same rules.
 - A flexible array member may be given elements where the object is declared with static storage
   (GNU C, D2295): the object's layout is the struct's with the member at that length,
-  `%struct.s.flex3`, while `sizeof` stays the struct's. Everywhere else, that is an automatic object, a
+  `%struct.s.flex3`, while `sizeof` stays the struct's. A union's flexible member is given them the same
+  way, the member initialized last deciding the size (D2517). Everywhere else, that is an automatic object, a
   compound literal, a struct inside another object, elements are refused (`initialization of flexible
   array member is not allowed`), and so is a `constexpr` object's (D2296).
 - String literals are `constant` globals with `internal` linkage, one per distinct literal, named
@@ -498,7 +505,16 @@ A compound literal in a function is an unnamed slot (`lit`, `lit.1`, …) of the
 where the literal is evaluated, so each pass of a loop sets it again; its value is that of an
 lvalue of its type. At file scope it is an internal global (`lit`, `lit.1`, …) with the initializer's
 pieces, and its address is an address constant. C23's storage classes (`c23.md` § 3.10) make a
-literal in a function such a global too when it is `static` or `static thread_local`. A designator naming a member found only through an
+literal in a function such a global too when it is `static` or `static thread_local`.
+
+**Decided (Claude, 2026-12-24, D2513):** a compound literal that is the whole value of a static object,
+or of a part of one, makes no object: what it would have been copied to is initialized by the literal's
+list in its place, so its items must be constant and are reported where they stand. The same holds
+through parentheses, a cast to its own type, `_Generic` and a `?:` with a constant condition. A scalar's
+literal is its value. An array takes the list of a literal of its own type, in automatic storage as well.
+In a range the list is one set of leaves over the range's boxes, whatever the range's length.
+
+A designator naming a member found only through an
 anonymous struct or union designates that anonymous member and goes on inside it; the items after
 it fill the rest of that member and then what follows it.
 
@@ -860,8 +876,7 @@ not C23's names.
 ## Not lowered yet
 
 Each of these is refused at its place with `cmit cannot lower <what> yet` (D112):
-an integer converted to a pointer in a static initializer, a jump out of a
-statement expression that is an operand of `&&`, `||` or `?:` where its target is a plain block (D832,
+a jump out of a statement expression that is an operand of `&&`, `||` or `?:` where its target is a plain block (D832,
 D2322), and an atomic struct, union or complex number as a parameter or result (D507).
 `_Thread_local` is refused by the parser before lowering.
 
