@@ -280,8 +280,8 @@ nodes** — in the graph so they can be matched and merged, placed only where a 
 - **A `trap`-mode operation** stays at its skeleton position. A second identical one dominated by
   the first cannot trap, so it takes the first's value. A fact that proves it cannot trap (below)
   gives it a `poison`-mode alternative, which is pure and keeps the proved fact in its name. A
-  trap is never removed, introduced or moved across a `sync`, a call or a write to memory that may
-  escape.
+  trap is never removed, introduced or moved across a `sync` or a call. A store may move past one where the
+  run then stops, since memory is no part of how a trapping run ends (D14, D2449).
 - **`freeze`** may be merged, and is placed once, at a point dominating every use, never deeper in
   a loop nest than it was (`ir.md § Poison and freeze`). It is never rematerialised.
 - **A non-pointer load keeps `exposes`** until promotion or the alias analysis proves its bytes
@@ -337,7 +337,7 @@ and unions valid only in a scope, which are not needed.)*
 - **Rules read facts in their side conditions, and only read them** (D693): a variable's bits known 0
   under a mask, two variables with no bit in common, a comparison the facts decide, a variable never
   poison. Both tiers that prove such rules take a fact as "poison, or so", so the rule is tried on a poison input too.
-  Fifty-two rules read facts (D699); with the 88 before, the table has 140.
+  Fifty-two rules read facts (D699); with 127 others, the table has 179.
 - **A value its facts pin to one number is that number** (D695), and a comparison its operands'
   facts decide is its constant.
 - **Facts are proved, and used only where proved, as rules are** (D972, D1100–D1105). The transfer
@@ -373,6 +373,7 @@ conventional passes, a short fixed list, run in a fixed order before the build.
 | `sccp` | sparse conditional constant propagation: the one optimistic analysis, which an acyclic graph cannot do across a back edge | `-O1` |
 | `simplify-cfg` | removes unreachable blocks, merges straight-line blocks, turns a two-armed `if` of pure values into `select` when the arms are cheap | `-O1` |
 | `rotate` | rewrites a loop tested at the top into a guarded loop tested at the bottom, so the loop has a preheader that runs only when the body does | `-O1` |
+| `carry` | keeps a location a loop reads and writes at one address in a register round the loop (§ (c) Loops, D2445) | `-O1` |
 | `dse` | deletes a store whose version is overwritten before any read | `-O1` |
 | `unswitch`, `unroll`, `vectorise` | loop transformations that copy a body | `-O2`, later |
 
@@ -462,7 +463,11 @@ What this buys, on the measured causes:
 - **Mid-end choices are made with target costs.** `x * 9` and `(x << 3) + x` are both in the
   graph; AArch64 takes the second as one `add` with a shifted operand, a target with a fast
   multiplier and no shifted add takes the first. LLVM canonicalises to one in InstCombine and each
-  back end undoes it if it knows how.
+  back end undoes it if it knows how. **Decided (Claude, 2026-12-23, D2431, D2432), as built:** a
+  product by 2ᵏ−1, 2ᵏ+1, 1−2ᵏ or −2ᵏ is offered as a shift and an addition, a subtraction or a
+  negation by rules marked **priced**: their right side is no simpler than their left, only another way
+  to compute it, so they are offered on legal IR where a target has machine rules, and nowhere else. The mid
+  session counts one a node (D2371), would never take them, and would spend its budget on them.
 
 **One selector at every level** (the row of `design.md` D6) is kept as one rule table and one
 matcher over a **value view**. At `-O0` the view is the IR itself: each value has exactly one
@@ -602,7 +607,7 @@ longer finishes, lower the width recorded for the rule or the fact as D701 does.
 with `(get-info :rlimit)` before and after a `check-sat`; the harness does that for every check
 (`driver/tests_solver.sysl`), and a test reads the largest from `solve`'s answer.
 
-**The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 74 of the table's 140 rules, so they
+**The generic tier** (`opt/generic.sysl`, D2270–D2273) proves 107 of the table's 179 rules, so they
 fire at `i13`, `i100` and `i128` as at `i32`. Its normal form is a polynomial with integer
 coefficients whose unknowns are the rule's variables and the `and`s of them:
 
@@ -615,8 +620,9 @@ coefficients whose unknowns are the rule's variables and the `and`s of them:
   `~x + 1 = -x` and `(x & y) + (x | y) = x + y`, are then the same comparison. An operand of `and`,
   `or` or `xor` must be a bit function, which the form decides by trying each assignment of bits: a
   sum with carries is refused, and so is a literal other than 0 and -1.
-- **A shift is a multiplication only where its amount cannot reach the width**: by 0, or by `ctz C`
-  under the condition that `C` is a power of two. `x + x => x << 1` is refused, being wrong at `i1`.
+- **A shift is a multiplication only where its amount cannot reach the width**: by 0, or by `ctz P`
+  under the condition that `P`, a constant or a sum over one such as `C + 1`, is a power of two (D2432).
+  The condition must be on the very term the amount counts. `x + x => x << 1` is refused, being wrong at `i1`.
 - **`cmp` of two equal forms, and a `select` that is settled or whose arms are equal**, need no width.
 - **Poison is proved beside the value.** The form is what a side is where it is not poison. The right
   side may hold no `poison`-mode arithmetic, and a variable that can make it poison must always make
@@ -632,6 +638,13 @@ from 16 to 11 as an `unsigned _BitInt(128)`. At `_BitInt(13)`, `x * 8` signed go
 `x ^ (y - y)` compared with itself loses its subtraction, `xor`, comparison and branch in the IR. But
 C keeps such a value in 16 bits, and the `trunc (ext x)` that leaves between two operations hides
 `(x + 1) + 2` and `~~x` from these rules: those chains are what `i13` needs next.
+
+**Negation has one spelling (Decided (Claude, 2026-12-23, D2430)).** A program writes `0 - x` as often as
+`-x`, and `sub.m 0, x` is rewritten to `neg.m x` in every session, so that every later rule and machine
+pattern is stated once. A negated negation, a negated difference, a product by −1, and a negation added
+or subtracted are each one operation. The result keeps `poison.s` only where both operations of the left
+side had it; a `poison.u` or `poison.su` negation is not poison only for 0, so nothing is stated for those
+two beyond the spelling. The loop phase and the memory analysis read `neg` as they read `sub`.
 
 ### Why EMIT's modes make this cleaner than LLVM's history
 
@@ -682,8 +695,9 @@ alternative at once.
 and nothing else: a form writing one integer register (of the description's `int_classes`) from a pure
 expression over integer registers, ranged immediates and described predicates (`preds`, D1297) is a
 rule; every other form is listed with the reason. A toy target in `tests_derive.sysl` gets its rules
-with no A64 code. On AArch64 it derives 98 rules from 88 of the 967 forms: `add`/`sub`/`and`/`orr`/`eor`
-over registers with each shift of the second operand, and their immediates; `neg`, `mvn`, `mul`,
+with no A64 code. On AArch64 it derives 100 rules from 88 of the 983 forms: `add`/`sub`/`and`/`orr`/`eor`
+over registers with each shift the instruction has of the second operand (a rotated one is the logical
+operations' alone, D2434), and their immediates; `neg`, plain and shifted (D2433), `mvn`, `mul`,
 `madd`, `msub`, `smull`/`umull`, `sdiv`/`udiv`, the shifts and rotates by register and by immediate,
 `clz`, `rbit`, `rev`. Each passes D153's check before it is used, in the gate (D1299). **Spec change
 (2026-12-17):** the paragraph above promised level 0 the extended operands, `umulh`/`smulh`,
@@ -691,8 +705,8 @@ over registers with each shift of the second operand, and their immediates; `neg
 A64 describes no extended-operand form; `umulh`'s semantics computes at 128 bits, a width the legal
 graph never holds; `ubfx`'s computes on its immediates (`64 − width`), which no node is; `csel` and
 `cset` read the flags (level 1's fused setter and reader); and a load writes from memory. The
-paragraph's list is level 0 and level 1 together, and the share is 88 forms of 967, against the 90 %
-promised below for a new target's *instructions*: most of A64's 967 forms are loads, stores, atomics,
+paragraph's list is level 0 and level 1 together, and the share is 88 forms of 983, against the 90 %
+promised below for a new target's *instructions*: most of A64's 983 forms are loads, stores, atomics,
 floats and conditionals that level 0 does not reach. Counted by instruction, over the 15 bench
 programs and the 8 cmit test programs at `-O1` (2026-12-17), derived rules emitted 958 of the 3,843
 instructions selection made, 25 % (from 8 % in `printed/list.c` to 71 % in `smallarr.c`); the hand
@@ -862,8 +876,8 @@ after `promote` at `-O1`, ending the checked stage `StRewritten`:**
   one operation per entry to the loop. The picked values are visited in the order they are written
   from, users before operands (D1090), since what the loop phase picks for a value may be younger
   than the value's users;
-- rules as one term language (D342), 88 of them (140 with the rules that read facts, D699), each proved by the exhaustive tier in every
-  `sysl test` and by the solver tier at the widths it records (D343, D347), and 74 by the generic
+- rules as one term language (D342), 127 of them (179 with the rules that read facts, D699), each proved by the exhaustive tier in every
+  `sysl test` and by the solver tier at the widths it records (D343, D347), and 107 by the generic
   tier at every width (D2270);
 - the union audit in every checked compile and class consistency in the tests (D349); a test that
   every rule fires, and one that the table reversed writes the same number of operations.
@@ -1005,6 +1019,60 @@ D690–D700), and scoped unions (D401; not needed, D697); a recurrence whose ste
 anything of higher degree (D402); trip counts for steps other than ±1 and for loose tests against
 a value, and exits of plain-block loops (D403); rotation of plain-block cycles and of tests with
 effects (D400); block layout that makes a rotated latch one branch.
+
+**Locations carried round a loop. Decided and built (Claude, 2026-12-23, D2445–D2453), in `opt/`'s
+`carry.sysl`.** The skeleton pass `carry` runs between `rotate` and `egraph`. For `*out += a[i]` through a
+`restrict` pointer it leaves
+
+```
+%0 = load i32, %out, align 4
+loop 'l (%i = i32 0, %1 = %0) {
+    …
+    %y = add.poison.s %1, %x
+    …
+    if %c {
+        store %y, %out, align 4
+        break 'l
+    }
+    continue 'l %j, %y
+}
+```
+
+It gives the location a stack slot, points the loop's accesses at the slot, and lets `promote` make the slot a
+parameter. What it decides is about memory alone:
+
+- **Which locations** (D2446): an address the loop does not change, of one type, where every other access of
+  the loop is apart by rules 1, 2, 3 or 5 below or both only read. Volatile and atomic accesses, fences, calls and
+  exposes block all but a slot whose address never escapes.
+- **The store after** (D2447) is made on each way out, only where the loop stored. If only some paths there did,
+  an `i1` beside the value says which, and the store is under an `if`. So a loop that stores nothing writes
+  nothing: the memory may be read-only or another thread's. A location this thread stored just before the loop needs no flag.
+- **The load before** (D2448) is made only where the loop may read first, and only where the bytes are known to be there
+  and the loop's own: an unescaped slot, an access that dominates the loop with nothing between that frees or orders, or
+  one every path from the loop's top reaches. A global is no such proof, since another thread may be writing it.
+- **Traps** (D2449) do not keep a location in memory, as memory is no part of how a trapping run ends.
+- **Registers** (D2450): the most worth first, into what the description's banks have left after what the loop
+  reads and carries already, and 4 spare; only the registers a call keeps, where the loop calls.
+- **The outermost loop first** (D2451). Against LLVM and GCC: D2452. What is left out: D2453.
+
+**Measured (`carry`):** instructions retired at `-O1` on M5 Pro, best of three, the base `970e039` and this step. The fifteen bench
+programs compile to the same object, byte for byte: nothing in them qualifies. Compiling them retires
+0.3 % more. Nine kernels written for the rule, in millions of instructions and bytes of code:
+
+| kernel | before | after | | bytes before | after |
+|:--|--:|--:|--:|--:|--:|
+| `sum` through `restrict` | 668 | 504 | −25 % | 268 | 268 |
+| `fields`: a count, a total, a least and a greatest in a struct | 1487 | 1159 | −22 % | 368 | 408 |
+| `nested`: a total round two loops, a row's round one | 1168 | 845 | −28 % | 356 | 356 |
+| `globals`: two `static` counters, one under a condition | 1610 | 1118 | −31 % | 316 | 316 |
+| `sometimes`: two stores under a condition, one with a flag | 1323 | 1282 | −3 % | 424 | 428 |
+| `many`: 32 fields of a struct | 749 | 602 | −20 % | 964 | 1008 |
+| `short`: one or two trips | 391 | 382 | −2 % | 288 | 288 |
+| `neg_hist`: a table indexed by the data | 1077 | 1077 | same object | 260 | 260 |
+| `neg_alias`: a pointer that may meet the array; a call in the loop | 790 | 790 | same object | 404 | 404 |
+
+The bytes `fields` and `many` gain are the stores after the loop. `many` carries what fits the registers and leaves
+the rest in memory.
 
 **Measured** (`bench.md`'s method, twelve kernels, M5 Pro, a machine doing other work): three runs of
 the merge base `629c381` and three of this step, alternated in one job so both saw the same load.
@@ -1164,13 +1232,15 @@ otherwise may:
 4. **Different alias classes** (`!class`), which the front end stated. EMIT invents none, and a
    class is a field of the operation, checked by the verifier like any other, so a pass cannot
    drop it.
-5. **`noalias`.** One pointer is derived from a `noalias` parameter and the other is not.
+5. **`noalias`.** One pointer is derived from a `noalias` parameter and the other is not
+   (`ir.md § The noalias promise`, D2330).
 
 A call's reads and writes are its callee's summary. These five are also what partitions memory
-for D254. Rule 5 needs the promise stated exactly, which `ir.md` does not yet do; **proposed IR
-change**: *during the activation, every byte written through a pointer derived from a `noalias`
-parameter is accessed only through pointers derived from that parameter; bytes that are only read
-are unconstrained* (C's `restrict`, and what rustc needs).
+for D254. **Rule 5 is not symmetric in time.** The other four say two accesses never meet. This one says
+that where they do, a read after the other side's write is poison and a write after it is undefined, while
+a write after the other side's *read* is defined. So a load may move back past such a write, and two such
+writes may be exchanged, but a load may not move forward past such a write. Everything the session does with
+memory moves loads back; dependence analysis, when it comes, must keep the read-then-write pair.
 
 Dependence between loop iterations is alias analysis applied to recurrences: two accesses
 `{a, +, s}` and `{b, +, s}` of one base are independent across iterations when the distance
@@ -1184,8 +1254,30 @@ linear offsets and range facts; redundant loads and store-to-load forwarding pas
 loads moved to a loop's entry; the audit of every judgment and every moved load, and the samples
 that hold rules 1 and 3 to evaluated addresses.
 
-**Not built, each sound to leave out:** rule 4, as the IR carries no classes, and rule 5, which
-waits for its IR change and an interpreter check (D465); `nocapture`, so any address passed to a
+**Built (D2336, D2337), in `origin.sysl` and `memory.sysl`:** which `noalias` parameter each pointer is
+derived from, the least fixed point over the operations that keep provenance and the values blocks and
+regions pass: one parameter, none, *far* (from memory, a call or an address, so from none but one that got
+out) or *any* (from one on some paths only). It is used twice. A parameter that is never let out (stored,
+exposed, given to a call) and never mixed with another pointer is **confined**, and what it reaches is a
+partition of its own, which no call, no other thread and no other pointer writes, so its loads go past
+calls, joins and loops as an unescaped slot's do. A load does not leave a loop past an operation that may
+not return, as before: the promise says who writes the bytes, not that they are there. For the others, and
+past the budget's count of partitions, rule 5 is a step of the walk, where one address's origin is a
+parameter and the other's is another, none, or far with the parameter never let out. The audit finds every
+origin again from its operation and every value passed, and refuses a partition for a parameter that gets
+out. The samples are not held to rule 5: two parameters may be sampled at one address, which the promise
+answers with poison, not by keeping them apart.
+
+**Measured (rule 5):** at `-O1` the fifteen bench programs and every corpus program that says no
+`restrict` compile to the same object, byte for byte, as before. `conform/corpus/restrict.c` goes from 458
+instructions to 455. Four kernels written for the rule (a scaled copy, a sum through a pointer, axpy, and a sum
+of three rows reached through a pointer to pointers) go from 264 to 261, and one run of each build on a machine
+doing other work takes 77 and 73 ms, 119 and 112, 76 and 70, and 146 and 76. The loads that leave the loop are the
+two fields of the scale, axpy's factor and the three row pointers. The sum is the same code in both builds,
+still loading and storing its total each time round, since no pass moved a store out of a loop when this was
+measured (`carry` does now, § (c)); so its 7 ms is the measurement's error, and only the last kernel's gain is more than that.
+
+**Not built, each sound to leave out:** rule 4, as the IR carries no classes; `nocapture`, so any address passed to a
 call escapes; partitions for `alloca`s; the recurrence facts and the scoped truths in rule 3, since
 the walk runs during the build and the loop phase after it (D463); a walk through a join, and one
 longer than 16 steps; moving a load out of a loop whose partition the loop writes at offsets apart
@@ -1279,7 +1371,7 @@ skeleton pass, each pinning rule and each budget has its own tests. On top of th
    sessions of earlier rounds and audits them too, each finding prefixed `round N:` (D1154).
 9. **The passes outside the e-graph are checked by translation validation** (D1380–D1387).
    **Decided (Claude, 2026-12-17, D1380):** every function a pass rewrites — `promote` with `split`'s
-   decisions, `rotate`, `inline` on the caller with its callees in the module, `constant-globals`,
+   decisions, `rotate`, `carry`, `inline` on the caller with its callees in the module, `constant-globals`,
    and the `egraph` and `back` sessions end to end — is run through the interpreter before and after
    on eight sampled arguments (boundary integers and floats, poison, seeded random values, fresh
    objects, an aliasing pointer, `null`, a writable global; D1381). The trace, the ending, the
@@ -1407,7 +1499,8 @@ form's cost and its size, and the growth budget; the graph and the rules are the
    undefined behaviour when `%c` is false or poison, and sits in the skeleton so that it scopes
    its fact by dominance; elaboration drops it. A front end uses it for what its language
    promises and the IR cannot otherwise say.
-2. **The exact `noalias` promise** (D265), replacing the one-line statement.
+2. **The exact `noalias` promise** (D265), replacing the one-line statement. **Done (Claude, 2026-12-23,
+   D2330).**
 3. **`weights` on `br.if`, `switch` and `if`, and a function entry count** (D269), with PGO.
 4. **A rematerialisation recipe on MIR values** (D276), in `mir.md`.
 5. **Foreseen, undecided:** an independence promise on `loop`, with (f).

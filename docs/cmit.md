@@ -77,6 +77,17 @@ is `no macOS SDK was found: give --sysroot, set SDKROOT, or install the Command 
 (xcode-select --install)`. Both linkers link against it (D778). **Decided (Claude, 2026-12-16,
 D760–D789).**
 
+**`xcrun`'s answer is remembered** in `~/Library/Caches/cmit/macos-sdk`, with the state of every file it
+was decided from, and is used only while none of them has changed: updating or selecting another Xcode,
+adding an SDK, or another `$DEVELOPER_DIR` asks `xcrun` again. The file may be deleted at any time.
+**Decided (Claude, 2026-12-23, D2383).**
+
+**A header costs what is kept of it.** The preprocessor reads a file a token at a time and passes over a
+group no condition keeps without making tokens of it (D2380). A file that is one include guard is not
+entered again while its macro is defined, and each path is read once in a unit (D2382). Neither shows in
+the output: what is wrong with a file's text is reported first, wherever it is (D2381), and a guarded file
+that reported something is read again. **Decided (Claude, 2026-12-23, D2380–D2382).**
+
 **`<cmit>` keeps what a compiler supplies** (D776): the freestanding `stddef.h`, `stdarg.h`
 (Darwin's `va_list`, a `char *`, over cmit's `__builtin_va_*`, D220), `float.h`, `stdbool.h`,
 `stdalign.h`, `stdnoreturn.h`, `iso646.h` and `stdatomic.h` (§ Atomics); `limits.h` and `stdint.h`,
@@ -84,9 +95,9 @@ which in a hosted unit read the SDK's first through `#include_next`, as clang's 
 SDK's with the classification macros as cmit's builtins over it (D777); `complex.h`, `tgmath.h`
 (§ Complex numbers) and `fenv.h` (§ Floating point), whole, since they lower to the IR's own
 operations where the SDK's call libSystem; and what Darwin lacks, `threads.h` (D780) and `uchar.h`
-(D779). `string.h`, `stdlib.h`, `time.h` and `wchar.h` are the SDK's with what C23 adds that
-libSystem lacks (§ The hosted library under C23). Every other header — `stdio.h`, `errno.h`,
-`assert.h`, `ctype.h`, `setjmp.h`, `signal.h`, `locale.h`, `unistd.h`, `pthread.h`, `sys/*.h`,
+(D779). `string.h`, `stdlib.h`, `time.h`, `wchar.h` and `assert.h` are the SDK's with what C23 adds
+that libSystem lacks (§ The hosted library under C23). Every other header — `stdio.h`, `errno.h`,
+`ctype.h`, `setjmp.h`, `signal.h`, `locale.h`, `unistd.h`, `pthread.h`, `sys/*.h`,
 `mach/*.h`, … — is the SDK's. The driver's tests preprocess, compile, link and run every C17 header
 and the common POSIX ones, link every function the SDK's `stdio.h`, `stdlib.h` and `string.h`
 declare, and hold a program using the platform's libc to what clang's build of it prints.
@@ -145,6 +156,30 @@ Darwin's pthreads lack, tries and naps until the deadline (D643); results travel
 as the thread's `void *` (D644); `thrd_exit` in the first thread lets the others finish (D645). The
 reference interpreter runs the `thrd_*` functions but `thrd_sleep` and `thrd_yield` (D2252) and refuses the
 first other pthread call by name (D646), so programs with mutexes are tested natively. `__STDC_NO_THREADS__` is not defined (D647). **Decided (Claude, 2026-12-13, D640–D647).**
+
+## Source files that are not UTF-8
+
+C source is UTF-8, and a file that is not entirely UTF-8 loses none of its bytes. The reader makes
+**source text** of a file (`source_text.sysl`): a `string` in which each byte that belongs to no UTF-8
+character is one private-use character, U+10FE00 plus the byte. A file that holds one of those
+characters itself has its four bytes held the same way, so the mapping is exact both ways, and every
+other valid file is its own source text, unchanged and uncopied. Tokens, macro bodies, `#` and `##`
+carry source text without knowing it. The bytes come back where text leaves the front end: in a
+literal's value, in what `-E` writes, and in a diagnostic, which shows each as U+FFFD.
+
+| Where the byte is | What cmit does |
+|---|---|
+| a string or character literal with no prefix | keeps it; warns `illegal character encoding in string literal` (or `character literal`), once a literal |
+| a literal with `L`, `u`, `U` or `u8`, or joined to one | refuses it in the same words |
+| an identifier, or between tokens | refuses it: `source file is not valid UTF-8` |
+| a comment, a skipped group, an unused macro or an ignored pragma | nothing |
+| a file name in `#include`, `#embed` or `__has_include` | names no file |
+| a `section` name or an assembler label | refuses it: the IR names both in UTF-8 |
+| the data of `#embed` | keeps it; it is data |
+
+A column counts a bad byte as one, as clang's do.
+
+**Decided (Claude, 2026-12-23, D2400–D2404).**
 
 ## Where lowering sits
 
@@ -358,8 +393,19 @@ A function whose end is reached returns: nothing from a `void` function or throu
   global cmit makes is one.
 - Static initialisers are IR constants: integers, floats, string bytes, `null`, and address-plus-offset
   (`&arr[3]`, `&s.f`). An aggregate's are its layout's pieces, the bits of the bit-fields sharing
-  bytes gathered into one run of bytes; a later initializer replaces one it overlaps (§6.7.8p19).
-  A local aggregate's bytes are zeroed by `fill` and each initialized scalar stored.
+  bytes gathered into one run of bytes. A local aggregate's bytes are zeroed by `fill` and each
+  initialized scalar stored. The two are made from the same leaves, one for each scalar, string or
+  copied struct.
+- A later initializer replaces what an earlier one gave the same subobject (§6.7.8p19), and no more:
+  `.s[1] = 'x'` after `.s = "abc"` keeps the string's other characters. A braced list, a string or a
+  whole struct replaces all of the subobject, so what it leaves out is zero, and a designator naming
+  another member of a union drops what the first was given. An initializer replaced is not evaluated
+  (D2297). A `constexpr` object folds by the same rules.
+- A flexible array member may be given elements where the object is declared with static storage
+  (GNU C, D2295): the object's layout is the struct's with the member at that length,
+  `%struct.s.flex3`, while `sizeof` stays the struct's. Everywhere else, that is an automatic object, a
+  compound literal, a struct inside another object, elements are refused (`initialization of flexible
+  array member is not allowed`), and so is a `constexpr` object's (D2296).
 - String literals are `constant` globals with `internal` linkage, one per distinct literal, named
   `str.K`; a block-scope `static` is an internal global named `f.x` after its function.
 - Every operation carries the location of the expression or statement it came from: an operator's
@@ -389,13 +435,16 @@ value is past its last matches nothing, with a warning; one that shares a value 
 an error naming the least shared value. Values are converted to the controlling expression's promoted
 type, as a single label's are.
 
-A designator range is **one initializer leaf, repeated** (D2420). Its expression is evaluated once,
-as GCC has it, and the items after it go on from the range's last element. In automatic storage the
-leaf is stored by a loop over its elements; in static storage its bytes are worked out once and
-written into the object's image, and a zero costs nothing where nothing else was written. Since
-repeated leaves lie apart, in an initializer with a range no earlier leaf is removed: a later
-initializer writes over it, or zeroes it first, and both lowerings write the leaves in order. A
-`constexpr` object's fold keeps a value for each element that is not zero.
+A designator range is **one initializer leaf for all its elements** (D2420): a box, its lowest
+offset and each range as a count and a stride. Its expression is evaluated once, as GCC has it, and
+the items after it go on from the range's last element. A later initializer of some of those elements
+cuts them out of the box, as it drops a leaf outside any range, and the leaf stays for the rest; one
+all of whose elements are given again is not evaluated. The unions of a range's elements are held as
+boxes too, so their cost does not grow with the range either. In automatic storage a leaf is stored by
+a loop over each range of each of its boxes; in static storage an initializer with a range has its
+bytes worked out once a leaf and written into an image of the object, where a zero costs nothing if
+nothing else was written. A `constexpr` object's fold keeps a value for each element that is not
+zero.
 
 ## Variable-length arrays
 
@@ -461,7 +510,7 @@ type and rounded to it.
   result is the interpreter's, which the tests hold equal (D191). **`CX_LIMITED_RANGE`** is parsed and
   placed, and Annex G's algorithms are kept in every state (D552).
 - **`<fenv.h>`** is cmit's own, `static inline` over the IR's environment operations, with Darwin's
-  values and layouts (D553); `FLT_ROUNDS` reads the mode in force (D554); `__STDC_IEC_559__` is
+  values and layouts (D553), and C23's `femode_t` and its functions (D2411); `FLT_ROUNDS` reads the mode in force (D554); `__STDC_IEC_559__` is
   defined (D557).
 - **A floating value converted to an integer type that cannot hold its truncation** — or an
   infinity, or a NaN — is undefined in C (§6.3.1.4p1). It is poison, as every other undefined
@@ -646,8 +695,8 @@ and `__STDC_NO_ATOMICS__` left undefined.
 
 ## The hosted library under C23
 
-On Darwin, cmit's wrappers over `<string.h>`, `<stdlib.h>`, `<time.h>` and `<wchar.h>` add, under
-C23 alone (`headers_hosted.sysl`, D1653, D2160–D2167):
+On Darwin, cmit's wrappers over `<string.h>`, `<stdlib.h>`, `<time.h>`, `<wchar.h>` and `<assert.h>`
+add, under C23 alone (`headers_hosted.sysl`, D1653, D2160–D2167, D2410):
 
 - `memset_explicit`, over `__builtin_memset_explicit`, whose fill is one volatile store a byte, so it
   stays when the object is never read again (D2161);
@@ -656,9 +705,10 @@ C23 alone (`headers_hosted.sysl`, D1653, D2160–D2167):
   clang's headers do not do (D2162);
 - `memalignment`, `free_sized`, `free_aligned_sized`, `strfromd`, `strfromf`, `strfroml` (-1 for a
   format §7.24.1.3 does not allow, D2163), `once_flag` and `call_once` (D2165);
-- `timespec_getres` for `TIME_UTC` (D2164), and `WCHAR_WIDTH`.
+- `timespec_getres` for `TIME_UTC` (D2164), and `WCHAR_WIDTH`;
+- `assert` with an ellipsis, which still takes one scalar operand (D2410).
 
-`<string.h>` and `<time.h>` state `__STDC_VERSION_*_H__`; `<stdlib.h>`, `<wchar.h>`, `<math.h>`,
+`<string.h>`, `<time.h>` and `<assert.h>` state `__STDC_VERSION_*_H__`; `<stdlib.h>`, `<wchar.h>`, `<math.h>`,
 `<stdio.h>` and `<inttypes.h>` do not (D2160).
 
 ### Known non-conformance: libSystem
@@ -724,3 +774,30 @@ D2322), and an atomic struct, union or complex number as a parameter or result (
    `i` against 10 and traps), as UBSan's `-fsanitize=array-bounds` does. Nothing that needs
    allocation sizes at run time: full bounds checking is the interpreter's job, which checks every
    access exactly.
+
+### restrict
+
+**Decided (Claude, 2026-12-23, D2338).** A parameter whose own type is a `restrict`-qualified pointer in the
+function's **definition** (`int *restrict p`, `int a[restrict n]`, a typedef of one; no declaration's
+qualifier counts, §6.7.6.3p15) is `noalias` (`ir.md § The noalias promise`). C's rule (§6.7.3.1p4) binds any two
+accesses to an object modified while the function runs, and the IR's an access and the last write before it, so a
+program C defines keeps the IR's promise, with three exceptions, and a parameter any of them touches says
+nothing:
+
+- **given another pointer.** After `p = q`, C's `p` reaches what `q` points to, and the IR's promise is of the
+  pointer that came in. `p++`, `--p`, `p += n`, `p = p + n` and `p = &p[n]` move it along its own array and
+  keep the promise; every other assignment loses it;
+- **its address taken**, or `volatile` or `_Atomic`;
+- **in a unit that reads or writes a bit-field**, in any function. Two adjacent bit-fields are two objects to C,
+  and a store to either writes the bytes they share;
+- **in a unit that stores to a union's member and settles the bytes past it** (D2220), in any function. C counts
+  no access to those bytes, so in `*q = 5; p->c = 1;` the pointer `q` may point at one of them, and the code
+  for the second store writes it. A store to a member as long as the union, with no padding, settles nothing.
+
+`restrict` on a block's or a file's variable, a structure's member or a pointer inside another type is accepted
+and promises nothing (D2339), as leaving it out always may (§6.7.3p8).
+
+One difference from the letter of §6.7.3.1p3 is deliberate: there a pointer is "based on" `p` if changing `p`
+would change it, which makes `(p == q) ? q : r` and `q + (p - q)` based on `p`. Here only what is computed from
+the pointer itself is. Clang 21 compiles `q + (p - q)` as not based on `p` too. It also uses the promise of a
+parameter whose address is taken, which cmit leaves unsaid.

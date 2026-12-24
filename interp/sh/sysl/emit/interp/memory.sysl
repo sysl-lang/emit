@@ -43,7 +43,8 @@ struct Alloc
     // A mark's count of its activation's `alloca`s when it was taken.
     depth: usize
     // Each byte's value, whether it is poison, and its provenance fragment: 0, or the stored pointer's
-    // provenance shifted up 8 bits over the byte's index in the pointer.
+    // provenance shifted up 8 bits over the byte's index in the pointer, and its `noalias` tag, shifted up
+    // 40, over both (`frag_of`).
     data: Buf[u8]
     poisoned: Buf[bool]
     frag: Buf[u64]
@@ -83,6 +84,8 @@ struct Memory
     pad: u64 = 0
     // What a run of several threads checks its accesses against (`race.sysl`); none in a run of one.
     races: Option[&Races] = None
+    // What a run that has given a `noalias` parameter a tag checks its accesses against (`alias.sysl`).
+    aliases: Option[&Aliases] = None
 
     // The highest address.
     top(self) -> u64 = if self.ptr_bits >= 64 then ~u64(0) else (u64(1) << u64(self.ptr_bits)) - 1
@@ -139,6 +142,18 @@ struct Memory
         self.allocs[usize(k)] = a
         self.used -= a.size
 
+        self.aliases match
+            Some(al) -> al.forget(k)
+            None -> ()
+
+    // Exposes the allocation of provenance `prov`, and the `noalias` tag `tag` of the pointer that had it.
+    expose_ptr(*self, prov: u32, tag: u32)
+        self.expose(prov - 1)
+
+        self.aliases match
+            Some(al) -> al.expose(tag)
+            None -> ()
+
     expose(*self, k: u32)
         var a = self.allocs[usize(k)]
 
@@ -159,7 +174,8 @@ struct Memory
         0
 
     // An access of `n` bytes, `n` at least 1, through `p` at alignment `align`, a write if `write`. In a
-    // run of several threads it is recorded, and one that races is undefined behaviour (item 4).
+    // run of several threads it is recorded, and one that races is undefined behaviour (item 4). A write
+    // that breaks a `noalias` promise is item 7, and `hidden` says which bytes of a read one hides.
     // `role` names the pointer in a report (`its source`), or is "" for a load's or store's address.
     check(self, p: IVal, n: u64, align: u32, write: bool, role: string) -> Access
         val pre = if role == "" then "" else s"${role}: "
@@ -197,8 +213,33 @@ struct Memory
                     if race != "" then return ABad(4, pre + race)
             None -> ()
 
+        self.aliases match
+            Some(al) ->
+                val broken = al.access(k, a.name, u64(off), n, p.tag, write)
+
+                if broken != "" then return ABad(7, pre + broken)
+            None -> ()
+
         AOk(k, u64(off))
     end check
+
+    // Which bytes of the read checked last a `noalias` promise hides, so that they read as poison; empty
+    // when it hides none.
+    hidden(self) -> Buf[bool] = self.aliases match
+        Some(al) -> al.hid
+        None -> buf()
+
+    // Whether it hides one of the `n` bytes from byte `from` of that read.
+    hides(self, from: u64, n: u64) -> bool = self.aliases match
+        Some(al) if !al.hid.is_empty() ->
+            for j in from..<from + n
+                if al.hid[usize(j)] then return true
+
+            false
+        _ -> false
+
+    // `v`, read from the `n` bytes from byte `from` of that read: poison when it hides one of them.
+    seen_val(self, v: IVal, from: u64, n: u64) -> IVal = if self.hides(from, n) then poison_like(v) else v
 
     // `load` of a value of `bits` bits, a pointer if `ptr`, through `p` at alignment `align`. Read as
     // an integer, a pointer's bytes give no provenance but expose the allocation of every fragment
@@ -210,18 +251,19 @@ struct Memory
             AOk(k, off) ->
                 if !ptr then self.expose_fragments(k, off, n)
 
-                one(read_val(self.at(k), off, bits, n, ptr))
+                one(self.seen_val(read_val(self.at(k), off, bits, n, ptr), 0, n))
             ABad(item, detail) -> RUb(item, detail)
             ANotYet(what) -> RNotYet(what)
 
-    // Exposes the allocation of each pointer fragment among `n` bytes of allocation `k` from `off`.
+    // Exposes the allocation of each pointer fragment among the `n` bytes of allocation `k` from `off` that
+    // were checked last, but for those a promise hides from the read, which it learns nothing of.
     expose_fragments(*self, k: u32, off: u64, n: u64)
         val a = self.at(k)
 
         for j in 0..<n
             val f = a.frag[usize(off + j)]
 
-            if f != 0 then self.expose(u32(f >> 8) - 1)
+            if f != 0 && !self.hides(j, 1) then self.expose_ptr(frag_prov(f), frag_tag(f))
 
     // `store` of `v` through `p` at alignment `align`.
     store(self, v: IVal, p: IVal, align: u32) -> Res
@@ -245,6 +287,8 @@ struct Memory
             AOk(k, off) -> (k, off)
             ABad(item, detail) -> return RUb(item, detail)
             ANotYet(what) -> return RNotYet(what)
+        // Bytes a promise hides are copied as poison, and nothing else of them is.
+        val hid = self.hidden()
         val (kd, od) = self.check(dst, n, align, true, s"${who} destination") match
             AOk(k, off) -> (k, off)
             ABad(item, detail) -> return RUb(item, detail)
@@ -260,6 +304,12 @@ struct Memory
         var frag: Buf[u64] = buf()
 
         for k in 0..<n
+            if !hid.is_empty() && hid[usize(k)]
+                data.push(0)
+                poisoned.push(true)
+                frag.push(0)
+                continue
+
             data.push(s.data[usize(os + k)])
             poisoned.push(s.poisoned[usize(os + k)])
             frag.push(s.frag[usize(os + k)])
@@ -300,12 +350,12 @@ struct Memory
             ANotYet(what) -> return Err(RNotYet(what))
         val a = self.at(k)
 
-        if a.poisoned[usize(off)] then return Err(RUb(3, s"${role} reads a poison byte at offset ${off} of ${a.name}"))
+        if a.poisoned[usize(off)] || self.hides(0, 1) then return Err(RUb(3, s"${role} reads a poison byte at offset ${off} of ${a.name}"))
 
         Ok(a.data[usize(off)])
 
-    // `p` moved `d` bytes on, provenance kept.
-    moved(self, p: IVal, d: u64) -> IVal = IVal(p.bits, false, of_u64(p.bits, (addr_of(p) +% d) & self.top()), true, p.prov, false)
+    // `p` moved `d` bytes on, provenance and tag kept.
+    moved(self, p: IVal, d: u64) -> IVal = IVal(p.bits, false, of_u64(p.bits, (addr_of(p) +% d) & self.top()), true, p.prov, false, 0, p.tag)
 end Memory
 
 // A memory for pointers `ptr_bits` wide holding at most `limit` bytes.
@@ -325,22 +375,35 @@ to_u64(w: Buf[u64]) -> Option[u64]
 
     Some(w[0])
 
+// The most `noalias` tags a run may make: what the bits a fragment has over its provenance hold.
+val MAX_TAGS: u32 = 0xffffff
+
+// The fragment byte 0 of pointer `v` leaves in memory: 0 for a pointer with no provenance, whose tag says
+// nothing. Byte `k`'s is `k` more.
+frag_of(v: IVal) -> u64 = if v.ptr && !v.poison && v.prov != 0 then (u64(v.tag) << 40) | (u64(v.prov) << 8) else 0
+
+// The provenance and the tag a fragment holds.
+frag_prov(f: u64) -> u32 = u32((f >> 8) & 0xffffffff)
+frag_tag(f: u64) -> u32 = u32(f >> 40)
+
 // Writes `v` to `n` bytes of allocation `a` from offset `off`, least significant first: its bits,
 // poison in every byte if it is poison, and for a pointer with provenance a fragment in each byte.
 write_val(a: Alloc, off: u64, v: IVal, n: u64)
+    val f = frag_of(v)
+
     for k in 0..<n
         val i = usize(off + k)
 
         a.data[i] = u8((v.w[usize(k / 8)] >> (8 * (k % 8))) & 255)
         a.poisoned[i] = v.poison
-        a.frag[i] = if v.ptr && !v.poison && v.prov != 0 then (u64(v.prov) << 8) | k else 0
+        a.frag[i] = if f != 0 then f | k else 0
 
 // Reads a value of `bits` bits from `n` bytes of allocation `a` at offset `off`: poison if any byte
-// is; a pointer, if `ptr`, keeps its provenance only when every byte is the fragment of one pointer,
-// in order.
+// is; a pointer, if `ptr`, keeps its provenance and its tag only when every byte is the fragment of one
+// pointer, in order.
 read_val(a: Alloc, off: u64, bits: u32, n: u64, ptr: bool) -> IVal
     val w = zeros(bits)
-    val prov = u32(a.frag[usize(off)] >> 8)
+    val f = a.frag[usize(off)] & ~u64(255)
     var whole = true
 
     for k in 0..<n
@@ -350,9 +413,11 @@ read_val(a: Alloc, off: u64, bits: u32, n: u64, ptr: bool) -> IVal
 
         w[usize(k / 8)] = w[usize(k / 8)] | (u64(a.data[i]) << (8 * (k % 8)))
 
-        if a.frag[i] != (u64(prov) << 8) | k then whole = false
+        if a.frag[i] != f | k then whole = false
 
     mask_top(w, bits)
 
-    if ptr then IVal(bits, false, w, true, if whole then prov else 0, false) else int_val(bits, w)
+    if !ptr then int_val(bits, w)
+    else if whole then IVal(bits, false, w, true, frag_prov(f), false, 0, frag_tag(f))
+    else IVal(bits, false, w, true, 0, false)
 end read_val

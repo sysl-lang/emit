@@ -1,6 +1,7 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
 import sysl.path.normalize
 import sysl.text.from_utf8_lossy
 import sh.sysl.parsing.{SourceSet, Span, source_of, source_set}
@@ -30,7 +31,8 @@ import sh.sysl.parsing.{SourceSet, Span, source_of, source_set}
 // while quoting the text as it is.
 
 // What the preprocessor reads `#include`d files through: a path to its text, or `None` where there is
-// no such file. A program reads the disk; a test hands over a table of in-memory files.
+// no such file. A program reads the disk; a test hands over a table of in-memory files. The text is the
+// file's source text (`source_text`), which holds every byte of it, UTF-8 or not.
 //
 // `bytes` is what `#embed` reads a resource through: the file as it is, whatever it holds, its first
 // `limit` bytes when there is one.
@@ -53,11 +55,14 @@ end first_bytes
 struct MemoryFiles
     names: Buf[string]
     texts: Buf[string]
-    // The binary files, which `read` does not see.
+    // The files given as bytes, which need not be UTF-8.
     blob_names: Buf[string] = buf()
     blobs: Buf[Buf[u8]] = buf()
+    // The index of the first file whose name, normalized, is each key: every file the disk is asked for
+    // is looked for here first, so a lookup costs a hash and not a walk of the names.
+    at: Map[string, usize] = map()
 
-    // One more binary file.
+    // One more file, of any bytes.
     add_bytes(*self, name: string, data: Buf[u8])
         self.blob_names.push(name)
         self.blobs.push(data)
@@ -70,6 +75,10 @@ struct MemoryFiles
                 self.texts[i] = text
                 return
 
+        val key = normalize(name)
+
+        if !self.at.has(key) then self.at.put(key, self.names.len())
+
         self.names.push(name)
         self.texts.push(text)
     end add
@@ -79,8 +88,12 @@ impl FileReader for MemoryFiles
     read(self, path: string) -> Option[string]
         val want = normalize(path)
 
-        for i in 0..<self.names.len()
-            if normalize(self.names[i]) == want then return Some(self.texts[i])
+        self.at.get(want) match
+            Some(i) -> return Some(source_text_of(self.texts[i]))
+            None -> ()
+
+        for i in 0..<self.blob_names.len()
+            if normalize(self.blob_names[i]) == want then return Some(source_text(self.blobs[i].view()))
 
         None
     end read
@@ -91,9 +104,10 @@ impl FileReader for MemoryFiles
         for i in 0..<self.blob_names.len()
             if normalize(self.blob_names[i]) == want then return Some(first_bytes(self.blobs[i].view(), limit))
 
-        self.read(path) match
-            Some(t) -> Some(first_bytes(t.bytes, limit))
-            None -> None
+        for i in 0..<self.names.len()
+            if normalize(self.names[i]) == want then return Some(first_bytes(self.texts[i].bytes, limit))
+
+        None
     end bytes
 
 // An empty table of files.
@@ -101,7 +115,7 @@ memory_files() -> MemoryFiles = MemoryFiles(buf(), buf())
 
 // One file of a translation unit, as the lexer reads it.
 struct SourceFile
-    // The text as written, kept alive for the `SourceSet`'s `Source` to borrow.
+    // The source text as written, kept alive for the `SourceSet`'s `Source` to borrow.
     text: string
     // The text with every trigraph replaced and every backslash-newline taken out, which is what the
     // lexer reads.
@@ -114,17 +128,25 @@ struct SourceFile
     splice_removed: Buf[usize]
     // The offset in `text` of every trigraph, in order.
     trigraphs: Buf[usize]
+    // Whether `spliced` may hold a universal character name: a `\` before a `u` or a `U`. Where it is
+    // false there is none, and an identifier's spelling is its name.
+    ucns: bool
 
     // The offset in the written text of offset `o` of the spliced text.
     original(self, o: usize) -> usize
-        var removed = 0
-        var i = 0
+        // The splices at or before `o`, by binary search.
+        var lo = 0
+        var hi = self.splice_at.len()
 
-        while i < self.splice_at.len() && self.splice_at[i] <= o
-            removed = self.splice_removed[i]
-            i += 1
+        while lo < hi
+            val mid = (lo + hi) / 2
 
-        o + removed
+            if self.splice_at[mid] <= o then
+                lo = mid + 1
+            else
+                hi = mid
+
+        if lo == 0 then o else o + self.splice_removed[lo - 1]
     end original
 
     // A span of the shared space over spliced offsets `start..<end`.
@@ -147,7 +169,7 @@ struct Sources
         Some(i) -> (self.files[i].base, self.files[i].base + self.files[i].text.len)
         None -> (0, 0)
 
-    // A file added to the space; the answer is its index.
+    // The file `name`, whose source text is `text`, added to the space; the answer is its index.
     add(*self, name: string, text: string) -> usize
         var spliced: Buf[u8] = buf()
         var at: Buf[usize] = buf()
@@ -158,12 +180,20 @@ struct Sources
         var total = 0
         var i = 0
         var run = 0
+        var ucns = false
 
         while i < bytes.len
+            // Every other byte is neither part of a splice nor the start of a trigraph.
+            if bytes[i] != u8('\\') && bytes[i] != u8('?') then
+                i += 1
+                continue
+
             val tri = if self.trigraphs then trigraph_at(bytes, i) else None
             val width: usize = if tri.is_some() then 3 else 1
             val c = tri.unwrap_or(bytes[i])
             val newline = if c == u8('\\') then newline_at(bytes, i + width) else 0
+
+            if c == u8('\\') && newline == 0 then ucns = ucns || may_name(bytes, i + width)
 
             if tri.is_none() && newline == 0 then
                 i += 1
@@ -186,16 +216,22 @@ struct Sources
             i += width + newline
             run = i
 
-        spliced.extend(bytes[run..<bytes.len])
+        // A text with nothing to take out is read as it is, sharing its storage.
+        var read = text
 
-        val i = self.set.add(source_of(name, text))
+        if !at.is_empty() then
+            spliced.extend(bytes[run..<bytes.len])
+            read = from_utf8_lossy(spliced.view())
 
-        self.files.push(SourceFile(text, from_utf8_lossy(spliced.view()), self.set.base(i), at, removed, trigraphs))
+        val i = self.set.add(source_of(source_text_of(name), text))
+
+        self.files.push(SourceFile(text, read, self.set.base(i), at, removed, trigraphs, ucns))
         i
     end add
 
-    // The path file `i` was read by, which is what `__FILE__` and a diagnostic name.
-    name(self, i: usize) -> string = self.set.at(i).name
+    // The path file `i` was read by, which is what `__FILE__` and a diagnostic name. The set holds it as
+    // source text, as it does a name `#line` gives.
+    name(self, i: usize) -> string = shown_text(self.set.at(i).name)
 
     // `name:line:col` of `offset`, the name and line presumed (`SourceSet.presumed`); `?` with no files.
     where(self, offset: usize) -> string =
@@ -217,6 +253,12 @@ end trigraph_at
 // The third characters of the nine trigraphs, and beside each what it stands for.
 private val trigraph_lasts = "=(/)'<!>-"
 private val trigraph_stands_for = "#[\\]^{|}~"
+
+// Whether the `\` whose next byte is `b[i]` may begin a universal character name once splices are taken
+// out and trigraphs replaced: before a `u` or a `U`, or before another `\` or a `?`, which may be a
+// splice or a trigraph with one of them behind it.
+private may_name(b: []const u8, i: usize) -> bool =
+    i < b.len && (b[i] == u8('u') || b[i] == u8('U') || b[i] == u8('\\') || b[i] == u8('?'))
 
 // How many bytes the line end at `b[i]` takes — 1 for `\n`, 2 for `\r\n` — or 0 where none is.
 private newline_at(b: []const u8, i: usize) -> usize =

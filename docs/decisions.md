@@ -15118,6 +15118,75 @@ surrogate or a value past U+10FFFF with `EILSEQ` at the unit that cannot follow,
 only. `<stdint.h>`'s width macros are C23's alone, as `<limits.h>`'s are (D1705). Under C17 clang marks
 `ATOMIC_VAR_INIT` deprecated and warns at each use; cmit does not.
 
+## D2295. A static object is as big as its initializer makes its flexible array member
+*2026-12-23 · `cmit.md` § Functions, calls, globals*
+
+**Question:** `struct s { int A; char C[]; } t = { 4, "fo" };` is GNU C that real programs use. cmit gave the
+object `sizeof(struct s)` bytes and dropped the string without a word. How is it held?
+**Decision:** the global takes a layout of its own, the struct's with the member at the length given
+(`%struct.s.flex3`), and its size is the member's end rounded up to the struct's alignment, never less than
+`sizeof`. The C type, and so `sizeof` and assignment, are unchanged. The length is that of the furthest
+element the last initializer of the member reached, counting one given nothing (`{ { 1 }, {} }`), and a
+string's terminator; `#embed`'s bytes have none. Objects with one struct and length share a layout.
+**Alternatives:** *Keep the struct's layout and let pieces run past it* — the IR's verifier refuses it, rightly:
+the optimiser and the object writer take an object's size from its layout. *Complete the C type* — `sizeof t`
+would change, which GCC and clang both say it does not.
+**Where cmit differs from clang:** clang ends the object at the last element (7 bytes in the example), cmit at
+the next multiple of the alignment (8), since an IR layout's size is one. No program can tell.
+
+## D2296. Where a flexible array member may be given elements is clang's rule, in clang's words
+*2026-12-23 · `cmit.md` § Functions, calls, globals*
+
+**Decision:** only in an object declared with static storage, as a member of the object itself. Probed against
+clang 21, these are errors: elements in an automatic object, in any compound literal, or in a struct inside
+another object, an anonymous one included ("initialization of flexible array member is not allowed"); a
+designator going into the member, `.C[2] = 'c'` ("designator into flexible array member subobject"); `.v = 2`
+without braces ("flexible array requires brace-enclosed initializer"), though `{ 4, 1, 2 }` in order is
+taken; a `constexpr` object's. An empty list gives nothing and is taken anywhere. Under `-pedantic-errors` each
+one taken is "flexible array initialization is a GNU extension", with no warning otherwise (D2132).
+**Alternatives:** *Give an automatic object the room too, as its slot could have it* — neither compiler does, and
+a program relying on it would run only with cmit. *Fold a `constexpr` one* — clang refuses it, and the
+object's type says nothing of the length a constant subscript would be held to.
+**Where cmit differs from clang:** a refused designator draws the first of clang's two errors, at the
+index and not the bracket. Excess elements stay an error, and `{}` stays C23's. `.C = ("ab")` is taken, and
+clang asks for braces there. Parentheses round a string mean nothing to cmit, whose tree does not keep them,
+and nothing to clang in `char d[] = ("ab")` or in `{ 4, ("ab") }`; refusing one place of three would protect
+no program. A string of any kind counts its elements, terminator included: `u"h\U0001F600"` is four of
+`char16_t`.
+
+## D2297. A later initializer replaces its subobject whole, and only that
+*2026-12-23 · `cmit.md` § Functions, calls, globals*
+
+**Question:** §6.7.9p19 has a later initializer override an earlier one for the same subobject. cmit dropped
+too much in a static object (`{ .s = "abc", .s[1] = 'x' }` lost the string) and too little elsewhere:
+`{ .p.y = 1, .p = { 2 } }` kept the 1, in a static object, a local and a `constexpr` fold.
+**Decision:** the flattening does it, before static objects and locals part ways. A braced list, a string, a
+whole struct or a scalar first drops every leaf inside its subobject; a designator naming another member of
+a union drops the union's. A static object's run of bytes is split round a piece that overlaps part of it. The
+`constexpr` fold forgets its values by the same two rules. An expression replaced is not evaluated, which
+§6.7.9p23 allows and clang does; a list with braces left out replaces only the scalars it reaches (DR 413).
+A union copied whole and then given in part (`.u = k, .u.s.a = 7`) keeps the copy's other bytes. In a
+`constexpr` object such a union is read from memory and never folded, since the copy does not say which
+member it holds; clang refuses the initializer.
+**Alternatives:** *Zero the subobject again in a local* — a second `fill`, stores the optimiser must then remove,
+and a static object would still need its own rule.
+
+## D2298. What an initializer gave is found by where it is
+*2026-12-23 · `cmit/…/places.sysl` · follows D2297*
+
+**Question:** each designator out of order asks what was given before in its own bytes, and looking through
+all of it made 20,000 of them, last to first, take 6 seconds for `int`s and over a minute for two-member
+structures. A static object's pieces were quadratic too, each one put into a list copied whole.
+**Decision:** the leaves are indexed by their offset in blocks of 64 bytes, so a subobject's are found from the
+blocks it covers, or from those that hold anything where that is fewer; the member each union holds is found
+the same way. A dropped leaf is marked and passed over at the end, which keeps the order the rest were
+written in. A static object's leaves are sorted by offset before they become pieces, so each piece meets
+only the last ones. The flattening and the `constexpr` fold share the index. The same sources now take 0.2
+and 0.5 seconds.
+**Alternatives:** *A sorted list* — an element put at the front moves all the others. *An ordered map* — sysl's
+library has none, and a tree gives an order nothing here needs. *Resolving the overlaps in one pass at the
+end* — which member a union holds must be known while the initializer is walked.
+
 ## D2180. A64 branches with `bl` to a function whose address a `call.indirect` names
 *2026-12-22 · `aarch64.md` § The calling convention; `a64/…/calls.sysl` (`known_callee`) · follows D2112*
 
@@ -16571,26 +16640,28 @@ that differ (a divide's), which is when the choice it makes could be wrong for g
 **Alternatives:** *Price it by the hand prices of the rules now* — a second path through the table with nothing
 to test it by.
 
-## D2420. A designator range is one initializer leaf repeated, evaluated once
-*2026-12-23 · `cmit` `lower_init.sysl`, `check_expr.sysl` · `cmit.md` § GNU's ranges · Decided (Claude, 2026-12-23, D2420)*
+## D2420. A designator range is one initializer leaf over a box of elements, evaluated once
+*2026-12-23 · `cmit` `places.sysl`, `lower_init.sysl`, `check_expr.sysl` · `cmit.md` § GNU's ranges · Decided (Claude, 2026-12-23, D2420)*
 
 **Question:** what `[lo ... hi] = value` costs, in the compiler and in the program.
-**Decision:** flattening keeps one leaf per scalar of the designated item with its ranges (count and stride
-for each), not one per element. The value is evaluated once, then stored by a loop over each range; in static
-storage its bytes are written into a chunked image at every element, and zeros nothing else wrote cost
-nothing. In an initializer with a range no leaf is removed: a later initializer of the same subobject is
-written after it, with a zeroing leaf first where it gives the whole subobject again, and both lowerings keep
-the order. The items after a range go on from its last element, as clang has them. An expression with effects
-is GCC's (once for all elements); clang 21 refuses it ("cannot compile this GNU array range designator
-extension yet").
+**Decision:** flattening keeps one leaf per scalar of the designated item, in a `Box`: the lowest offset and
+each range as a count and a stride. The value is evaluated once, then stored by a loop over each range; in
+static storage its bytes are written into a chunked image at every element, and zeros nothing else wrote cost
+nothing. A later initializer drops what it replaces as it does without a range (D2298): the elements it gives
+again are cut out of the box, leaving at most two boxes for each range, which share the leaf and its one
+value. `Places` keeps numbers over stretches of bytes, so a box is found by any part of it, and `UnionsHeld`
+keeps a union's member over a box. The items after a range go on from its last element, as clang has them. An
+expression with effects is GCC's (once for all elements); clang 21 refuses it ("cannot compile this GNU array
+range designator extension yet").
 **Alternatives:** *Expand to one item per element* — the compiler's memory and the code grow with the range.
-*Split repeated leaves where a later initializer overlaps them* — boxes to subtract in several dimensions, and
-a value shared between the pieces to evaluate once; writing in order needs neither. *A repeat piece in the IR*
-(`PvRepeat`) — a nonzero static range would then cost nothing either; it changes the IR, the verifier, the
-interpreter and every object writer, and the object file holds the bytes all the same. *Copy the first element
-to the rest* — reads the object back, which a `volatile` one must not see.
-**Limits:** a `constexpr` object's fold, and a union inside a range, still keep one entry per element (the fold
-only for elements that are not zero).
+*Remove no leaf where there is a range, and write over, zeroing first* — a second mechanism beside D2298's,
+which also evaluates what is wholly replaced. *A repeat piece in the IR* (`PvRepeat`) — a nonzero static
+range would then cost nothing either; it changes the IR, the verifier, the interpreter and every object
+writer, and the object file holds the bytes all the same. *Copy the first element to the rest* — reads the
+object back, which a `volatile` one must not see.
+**Limits:** a `constexpr` object's fold keeps one entry per element that is not zero, and one per element for
+a union in a range. Boxes are found by the stretch from their lowest element to their highest, so many boxes
+over one stretch are all looked at by each later initializer inside it.
 
 ## D2421. A `case` range is one unsigned comparison, never expanded
 *2026-12-23 · `cmit` `lower_stmt.sysl` `switch_stmt` · `cmit.md` § GNU's ranges · Decided (Claude, 2026-12-23, D2421)*
@@ -16617,3 +16688,645 @@ designator range is refused. The differences:
   at each bad bound), and "the designator range [5 ... 3] is empty" at the `...`.
 - `1...3` is one preprocessing number, refused as "'1...3' is not a valid floating constant".
 
+## D2380. The preprocessor reads a file a token at a time, and passes over a skipped group as lines
+*2026-12-23 · `cmit.md` § Headers · Decided (Claude, 2026-12-23, D2380)*
+
+**Decision:** `Lexer` makes each token when the preprocessor comes to it, and in a group no condition keeps
+`skip_group` looks only for comments, literals and a `#` that begins a line. Most of a system header is such
+groups, and reading them as tokens was the largest cost of `#include <stdio.h>`. A `'` that may be a digit
+separator (C23) sends the rest of its line through the lexer, which alone can tell; a file with a trigraph
+or a universal character name to report is read whole, since that is where they are reported.
+**Alternatives:** *Lex the file first and skip tokens*, as cmit did — simpler, and the skipped tokens are
+nearly all of the work. *Lex skipped groups only for their directives' names, ignoring literals* — `"/*"`
+would open a comment.
+
+## D2381. What is wrong with a file's text is still reported before what its directives say
+*2026-12-23 · `cmit.md` § Headers · Decided (Claude, 2026-12-23, D2381)*
+
+**Decision:** The lexer remembers where in the report its file began and inserts each diagnostic of the text
+there. Reading a token at a time would otherwise mix them with the directives' and the included files', and
+the order of cmit's output would have changed with its speed.
+**Alternatives:** *Report in the order of reading*, as clang does — arguably better, and a change of output
+to be decided for itself, not as a side effect.
+
+## D2382. A guarded header is not entered again, and a path is asked of the reader once in a unit
+*2026-12-23 · `cmit.md` § Headers · Decided (Claude, 2026-12-23, D2382)*
+
+**Decision:** A file that is one `#ifndef X` (or `#if !defined X`, `#if !defined(X)`) group with nothing but
+white space and comments around it, no `#else` or `#elif` of its own and nothing reported while it was read
+is remembered with `X`, and passed over while `X` is defined. The macro is looked at each time, so `#undef X`
+reads the file again. Every path's text is remembered, a missing file's absence too, since a search of three
+directories misses in two.
+**Alternatives:** *Treat a guard as `#pragma once`* — wrong after `#undef`, which `<assert.h>`-like headers
+and X-macro files rely on. *Remember the guard and keep the diagnostics* — the second reading of a faulty
+header would be silent where it now speaks.
+
+## D2383. The SDK `xcrun` names is remembered with the state of everything it was decided from
+*2026-12-23 · `cmit.md` § Headers · D778 · Decided (Claude, 2026-12-23, D2383)*
+
+**Decision:** `~/Library/Caches/cmit/macos-sdk` holds the answer and, for each file that decides it, where it
+leads if it is a link and the device, inode, size and times of what is there: the `xcrun` on `$PATH`,
+`$DEVELOPER_DIR`, `xcode-select`'s link, the developer directories chosen from without one, and the
+answer's own directory, its parent and its settings file. The answer is used while all of that is unchanged, and `xcrun` is asked otherwise. Nothing is kept that
+`xcrun` refused, or that it answered while the tools were changing. A cache that cannot be written costs only
+the asking.
+**Alternatives:** *Keep the answer for a time* — stale within it, and slow after. *`xcselect_host_sdk_path`*,
+Apple's own function for it — quick, but on a machine with Xcode and the Command Line Tools and no selection
+it names the tools' SDK where `xcrun`, and so clang, names Xcode's. *Work out the SDK as `xcrun` does* — a
+private copy of rules Apple does not publish.
+
+## D2384. A token holds a buffer only when it has bytes to hold
+*2026-12-23 · Decided (Claude, 2026-12-23, D2384)*
+
+**Decision:** `Token.data` and `CTok.payload` are each an `Option` of a reference, `None` but on a resource, a
+string literal and an attribute list. An empty `Buf` is an allocation, and there were three for every token
+of every header. The parser holds a `CTok` in each frame of a nested expression, so it is one word for all of
+it: the token is smaller than it was, and so is what a thousand nested casts take of the stack. A token's text
+is a view of its file's.
+**Alternatives:** *One shared empty buffer* — a push through one token would show in all of them. *An
+`Option[Buf]` for each* — two words apiece, with which the test of a thousand prefix operators and casts in
+a row overflowed the stack.
+
+## D2330. `noalias` binds a byte's last write and the access after it; a write across it is undefined, a read is poison
+*2026-12-23 · `ir.md` § The noalias promise; item 7 · closes O2 · supersedes D265's sentence and D465 · Decided (Claude, 2026-12-23, D2330)*
+
+**Question:** what exactly does `noalias` on a parameter promise (`foundation.md`, item 13)?
+**Decision:** each activation tells pointers derived from the pointer it received from all others. While it
+lasts, an access to a byte whose last write was made during it, from the other side, is a broken promise: a
+write is undefined behaviour, item 7; a read reads the byte as poison. Reads are not recorded, so nothing a
+read did makes a later access wrong. Freeing is no access.
+**Alternatives:** *D265's sentence* ("every byte written through a derived pointer is accessed only through
+derived pointers") — it is about the whole activation, so it cannot be checked at the operation that breaks it;
+it says nothing of a byte the function reads through the parameter and the other side writes; and it makes a
+moved load undefined. *C's rule word for word* — the same faults, and "based on" is defined by a thought
+experiment, not by the program's operations. *Undefined for reads too* — then moving a load out of a branch,
+which D464 does and every optimiser wants, can make a defined program undefined: the hole LLVM has. *A flag on
+moved loads that lets them break the promise* — every pass that moves a load must remember it, and the first
+that forgets miscompiles. *Poison for writes too* — a store has no result to be poison, and giving the byte
+poison would make the exchange of two stores observable.
+**Why:** each use the optimiser makes is one step of this text, and the interpreter checks the same text at
+the operation. The price is a load that may not move later past the other side's write, which EMIT never does.
+**Why LLVM's form went wrong:** the promise was a sentence about "memory locations accessed via the pointer"
+with no operational meaning, so no tool could find a violation and passes disagreed about it. A violation is
+undefined for reads, though passes speculate loads. It sits on declarations and call sites, where nothing keeps
+it. Inlining turns it into scope metadata, which was wrong for years when the inlined body was in a loop and was
+duplicated (the two iterations shared one scope). Rust turned it off and on as each was found.
+
+## D2331. Tags as in Stacked and Tree Borrows, without their record of reads
+*2026-12-23 · `ir.md` § The noalias promise; `foundation.md` § the literature table · Decided (Claude, 2026-12-23, D2331)*
+
+**Decision:** a pointer carries which activation's parameter it is derived from, as those models' pointers
+carry a borrow. There is no per-byte stack or tree of permissions: a byte has its last write and no more.
+**Alternatives:** *Tree Borrows* — it is the best model of Rust's references, which also promise about reads
+and outside calls. For that it records reads: a read by an outsider freezes a borrow, and a later write through
+it is undefined. A load the program never needed then changes what is defined, so moving a load needs proof that
+the other side will not write. It has retags, two-phase borrows and a tree per location, all to express a
+language's rules that a front end can check on its own IR. *Stacked Borrows* — the same, and stricter.
+**Why:** the IR needs the part that optimisations use. C, Fortran (D974: a modified dummy argument is not
+reached through another name) and Rust's `&mut` all forbid more than this, so each may emit it.
+
+## D2332. The promise belongs to a definition's body, not to its signature
+*2026-12-23 · `ir.md` § The noalias promise; `ir/func.sysl` `Function.noalias` · Decided (Claude, 2026-12-23, D2332)*
+
+**Decision:** `noalias` is a list of parameters on the function, printed after the parameter's type. A signature,
+a call and a `decl` do not have it: the parser refuses it there by name.
+**Alternatives:** *A `PAttr`, as `sext` and `byval` are* — those say how a value travels, and a caller must agree
+(item 6). A caller has nothing to agree to here, and a signature that differs by a promise would make calls
+through pointers, and two units' declarations, disagree about nothing. *On declarations too*, as LLVM does — it
+would let a caller keep a load across a call given the pointer, but that follows from what the callee writes, a
+summary D265 already wants, not from who else may write.
+
+## D2333. Inlining drops the callee's promise
+*2026-12-23 · `ir.md` § The noalias promise; `opt/inline.sysl` · Decided (Claude, 2026-12-23, D2333)*
+
+**Decision:** the spliced body has no promise; the caller keeps its own. The inliner needs no code for it, as
+the promise is the callee's function's and only its body is copied.
+**Alternatives:** *Scopes on the accesses*, LLVM's `alias.scope` — an access's metadata outlives the activation it
+spoke of, which is how unrolling miscompiled. *Leaving a function with a promise uninlined* — it costs more than
+it keeps. *A promise on a `block` region's parameter* — the right form, an activation in the structured IR; D2339.
+**Why:** dropping a promise only removes undefined behaviour and poison. Inlining is callees first with
+optimised bodies (D266), so what the promise allowed inside the callee has been done by then.
+
+## D2334. Casts, exposure and threads
+*2026-12-23 · `ir.md` § The noalias promise; `interp/alias.sysl` · Decided (Claude, 2026-12-23, D2334)*
+
+**Decision:** a pointer made by `ptr.from_exposed` may stand for one derived from any parameter exposed before
+the cast and is held to nothing about those; of any other it is not derived. So an optimiser that sees no
+derived pointer exposed, stored or passed knows that none was made of an address. Another thread's write is
+before an activation only if it happens before its start.
+**Alternatives:** *Resolve the cast to one tag* — which one is a choice, and each choice would be a behaviour to
+enumerate. *Casts as outsiders always* — a round trip through an integer, defined in C, would break the promise.
+*"During" by the interpreter's clock* — a write seen done by a relaxed read outside the activation and acquired
+inside it would be before it, and a load moved above the acquire could read the value of before the write. No
+order but happens-before exists between threads.
+
+## D2335. The interpreter keeps a tag in the pointer and the last write of each byte, made on first use
+*2026-12-23 · `interpreter.md` § The noalias promise · Decided (Claude, 2026-12-23, D2335)*
+
+**Decision:** a pointer value has a 32-bit tag and a stored fragment a 24-bit one, above its provenance. The table
+of tags and writes is made by the first call of a function with a promise, or by a second thread in a module
+that has such a function. A dead tag is left out of a new tag's parents, so a pointer handed down and back in a
+loop keeps a short history. A run past 16,777,215 tags is inconclusive. A read's report is kept
+(`Outcome.hidden`) and named by a later decision on poison.
+**Alternatives:** *Shadow state for every run* — a cost to every program for a promise few make. *Tag the
+allocation, not the pointer* — cannot tell two pointers to one object apart, which is the whole question.
+
+## D2336. A confined parameter's bytes are a partition; for the rest rule 5 is a step of the walk
+*2026-12-23 · `optimizer.md` § (g); `opt/origin.sysl` · Decided (Claude, 2026-12-23, D2336)*
+
+**Decision:** one forward fixed point gives every pointer its origin. A parameter never stored, exposed, passed on
+or mixed with another pointer has a partition of its own, so its loads pass calls, joins and loops at no cost a
+load. Otherwise rule 5 steps past one write at a time, as rules 1–3 do. Returning the pointer lets nothing out: the
+promise ends there.
+**Alternatives:** *Rule 5 in the walk alone* — the walk stops at joins and calls, where the promise is worth most.
+*Partitions alone* — a parameter given to any call would lose everything.
+
+## D2337. The audit derives origins again; the samples leave rule 5 out
+*2026-12-23 · `optimizer.md` § (g); D466 · Decided (Claude, 2026-12-23, D2337)*
+
+**Decision:** `memory_audit` holds every value's origin to its operation and to every value passed to it, finds
+again which parameters get out, and refuses a partition for one that does. The class samples skip rule 5, as they
+do rule 2. The pass validator runs a function before and after on objects given twice (`RaAlias`), where a read
+the promise made poison may become any value, and a wrong step shows as a difference.
+**Alternatives:** *Sample two `noalias` parameters apart* — it would hide the case the promise is about.
+
+## D2338. cmit says `noalias` for a `restrict` parameter that is only moved, in a unit that touches no more than C says
+*2026-12-23 · `cmit.md` § restrict · Decided (Claude, 2026-12-23, D2338)*
+
+**Decision:** the definition's own qualifier decides. Said for a parameter whose slot is only loaded and stored,
+each stored value the parameter or a load of it moved by `ptr.add`; found in the lowered IR, so no form of C
+expression is missed. Not said after `p = q`, with `p`'s address taken, `volatile` or `_Atomic`, or in a unit
+that reads or writes a bit-field or settles the bytes past a union's member (D2220): both touch bytes C does not
+count as accessed, which another pointer may own. Units are never joined in the IR, so the unit is the whole a promise is
+read in. A pointer that is "based on" the parameter only by comparison or integer arithmetic is not derived, a
+deliberate difference from §6.7.3.1p3 that Clang 21 shares for `q + (p - q)`, by probe.
+**Alternatives:** *Every `restrict` parameter* — `*p = 1; p = q; y = *p;` is defined C, and the
+write would be on one side and the read on the other. *Bit-field stores of single bits* — no machine has them.
+
+## D2339. Open: a promise on a region's parameter, for a block's `restrict` and for inlining
+*2026-12-23 · `cmit.md` § restrict · Open (Claude, 2026-12-23, D2339)*
+
+**Question:** should `restrict` on a block's pointer, a file's and a structure's member mean something, and should
+an inlined callee's promise survive?
+**Proposed:** `noalias` on the parameter of a `block` region: its activation is one execution of the region, so
+unrolling makes two and D2330's text needs no change but that word. An inlined body would be such a region,
+taking the callee's arguments, and a C block that declares `int *restrict p = e;` is one whose parameter is `e`.
+**What it needs:** partitions scoped to a region; what `flatten` and `rotate` do with the promise; and, for a
+file's or a member's `restrict`, whose lifetime C ties to the object that holds the pointer, a separate answer,
+which may be to ignore it for good (a probe of Clang 21 at `-O2` shows it using neither).
+**Until then** each of them promises nothing, which is always sound.
+
+## D2425. `itof` from two limbs converts through one limb where the environment matters
+*2026-12-23 · `mir.md` § Legalisation; `legal/…/float.sysl` (`through_a_limb`, `limb_itof`, `wide_itof`) ·
+Decided (Claude, 2026-12-23, D2425)*
+
+**Question:** compiler-rt's `__floattidf` and its kin promise round-to-nearest and no flag, so an `itof` from
+65 to 128 bits that observes the environment, or rounds otherwise, was refused (D1783): under
+`FENV_ACCESS`, `double b = i;` for an `__int128` did not compile. What converts it?
+**Decision:** Code written in place from operations that already honour the environment. An integer that fits
+a signed or unsigned limb is taken as it is. Any other is shifted left until the top limb has no spare
+sign bit, and 1 is or'd into that limb when any bit under it is set (a sticky bit). One `itof` of the limb rounds, and
+one `fmul` by 2^(64 − shift) scales. There is one rounding: a rounding boundary is a multiple of two units of
+the limb, so an integer strictly between two limbs' values and the odd limb that stands for it lie on
+one side of every boundary, whatever the mode and the sign. The product is exact except
+from `u128` to `f32` when the limb rounded up to 2^64, where 2^128 overflows as the whole conversion
+does, with the same flags. The selects are branch-free. Conditions: the integer is at most two limbs, and a register has the float's width. The
+limb is then as wide as the float, and the float's sign and exponent fields are the room under the significand.
+**Alternatives:** *Convert the halves and add* — it rounds twice, unless the low half is made sticky, and the high
+half's 64 bits do not fit the significand, so it takes three parts. *A routine in `builtins`* — it holds C for
+targets that link EMIT's own library, and a macOS program links none; the routine would also be compiled by cmit
+from C that needs the conversion's own environment. *Trust the platform's `__floattidf`* — measured
+with the corpus program `fenv_int128` built by Apple clang 21, libSystem's rounds to nearest in every mode and
+raises nothing, so clang's own answer under `FENV_ACCESS` is wrong wherever the integer is inexact. *Scale by adding to the exponent field* — it saves the `fmul` and loses the overflow.
+**Why:** any target with a 64-bit limb gets it from the operations it has, with nothing to link.
+
+## D2426. `ftoi` to two limbs lets one conversion raise every flag
+*2026-12-23 · `mir.md` § Legalisation; `legal/…/float.sysl` (`limb_ftoi`, `wide_ftoi`, `sat_limbs`) ·
+Decided (Claude, 2026-12-23, D2426)*
+
+**Question:** `ftoi` to 65 to 128 bits calls `__fixdfti`, which raises no flag, around float comparisons, which
+raise invalid for a NaN. Observed, it must raise invalid alone out of range, inexact alone for a
+dropped fraction, and nothing else.
+**Decision:** One `ftoi` to an unsigned limb, in the operation's own environment, is the only thing that raises.
+Its operand is the magnitude when that is below 2^l; +0 for a larger magnitude in range, which has no fraction;
+and the original operand out of range, which no limb holds either. The integer of a magnitude from 2^l is its
+significand shifted by its exponent. Range, size and NaN are integer comparisons of the operand's bits, and
+the sign is applied to both limbs. `sat` picks the end by those same tests. `trap` to a signed
+integer makes one more `ftoi`, of the original's sign and given +0 in range, so the trap has the original's name.
+**Alternatives:** *Save the flags, call the routine, write them back with the right one added* (D549's shape for
+narrow integers) — two moves of the flag register each way, and the fraction still has to be found from the bits.
+*Scale by 2^−64 and convert each half* — the scaled half's fraction raises inexact for an integer operand.
+**Why:** the flags come from the instruction defined to raise them, and there is nothing to undo.
+
+## D2427. The routine stays in the default environment, and a table without one needs none
+*2026-12-23 · `legal/…/float.sysl` (`wide_itof`, `wide_ftoi`) · narrows D1783's refusal · Decided (Claude,
+2026-12-23, D2427)*
+
+**Question:** the code of D2425 and D2426 is right in the default environment too. Does it replace the routines?
+**Decision:** Not where the table names one: a call is a few instructions against about twenty in place, and
+the default environment is where nearly every such conversion stands, none of them hot. A table that
+names no routine now converts two limbs in place, where it was refused. What is left refused, in the same
+words: an integer of more than two limbs, `f64` on a 32-bit limb, and a float whose width no register has.
+**Alternatives:** *Always in place* — faster, larger, and it leaves `wide_convs` with nothing to do on A64; worth
+taking up when a program is found to spend time in `__floattidf`. *Refuse a table with no routine still* — the
+code is there and asks for nothing.
+**Why:** the call is the smaller code wherever its contract is enough.
+
+## D2400. A bad byte is held in the source text as a private character of its own; D2328's side table is not built
+*2026-12-23 · `cmit/…/source_text.sysl`, `files.sysl`, `sysroot.sysl` · supersedes D2328's design*
+
+**Question:** how do a file's bytes that are not UTF-8 reach the literals, `-E` and the rest, when a sysl
+`string` must be UTF-8?
+**Decision:** by an exact mapping. `source_text` makes a file's bytes a `string` in which each byte `b` that
+belongs to no UTF-8 character is the character U+10FE00 + `b` (U+10FE80 to U+10FEFF, private use, plane 16).
+The four bytes of one of those characters written in the file are held the same way, one by one, so
+`source_bytes` gives back exactly what came in, for every input. `FileReader.read` answers source text. The
+bytes are restored where text leaves the front end: `decode_quoted` and `decode_units`, `-E` and `-dM`, and
+diagnostics (`shown_text`).
+**Why it beats D2328's table of repairs:** a side table has to be carried by hand through everything that makes
+a spelling from spellings (`#`, `##`, `__VA_OPT__`, `_Pragma`, macro comparison, `-E`), and a place that
+forgets loses the bytes silently, which is the fault being fixed. Here the bytes are in the spelling, so
+those places are right with no change, and two macros whose bodies differ in a bad byte differ. It also
+needs no change to the signature of `FileReader`, `Sources`, `SourceFile`, `Token`, `CTok` or the lexer. A
+character whose bytes a line splice separates is whole again once the bytes are read back.
+**Cost to a file that is UTF-8:** the validation the reader did already, and one `memchr` for the byte F4,
+with which every held character begins. The text is not copied. Over 200 MB the search took 4 to 9 ms, beside
+27 ms (ASCII) and 212 ms (accented text) for the validation: under 0.05 ms for each megabyte read.
+**Alternatives:** *D2328's table* — above. *U+FFFD and a flag on the file* — cannot tell a written U+FFFD from
+a bad byte, nor give the byte back. *Lone surrogates, as Python's `surrogateescape`* — no sysl `string` may
+hold one. *The private-use area of plane 0 (U+EF80–U+EFFF, as MirBSD's OPTU-8)* — icon fonts use it, so real
+files would be held needlessly. *A front end over `[]const u8`* — the best representation in the end, but it
+changes the type of every spelling in cmit for the sake of the rare file that is not UTF-8.
+
+## D2401. What is said of a bad byte in a literal: once a literal, at the byte in a string
+*2026-12-23 · `cmit/…/source_text.sysl` (`encoding_problem`), `ctoken.sysl`, `pp_if.sysl`, `check_attrs.sysl`*
+
+**Question:** what does each kind of literal say, and where?
+**Decision:** clang's words, severity and place. A plain literal keeps its bytes and is warned of; one with a
+prefix, or joined to one that has a prefix, is refused. In a string the place is the first bad byte, in a
+character constant the whole constant. The same holds in `#if`, in `#line`'s name and in the message of
+`deprecated` and `nodiscard`.
+**Where cmit differs from clang:** *Once a literal.* clang speaks once for each stretch between escapes, so
+`"\xff\n\xff"` in raw bytes draws two warnings there and one here: the second says nothing new. *A literal
+whose spelling is not what stands in the file* (made by `#`, or with a splice inside) is named whole, since
+an offset into the spelling is no offset into the file. *A wide `_Static_assert` message* is refused like any
+other wide literal, where clang ignores the prefix. *`__FILE__` after a `#line` with a bad byte* is not
+warned of again: cmit writes it with octal escapes, and its bytes are the same as clang's.
+
+## D2402. Outside a literal a bad byte is an error, told once for a word
+*2026-12-23 · `cmit/…/ctoken.sysl`, `lex.sysl`*
+
+**Question:** what is a bad byte in an identifier or between tokens?
+**Decision:** a token of its own that the parser refuses with clang's `source file is not valid UTF-8`. One
+written against an identifier takes the rest of the word with it, as a character C23 refuses there does,
+so `int a\xffb;` draws one error where clang adds `expected ';'`. Before,
+C17 took the byte for U+FFFD, which Annex D allows, and `a\xff` and `a\xfe` were one identifier.
+In a comment, a skipped group, a macro nobody expands or an ignored pragma it is silent, as in clang.
+
+## D2403. A name that must be text is refused when it is not UTF-8
+*2026-12-23 · `cmit/…/pp.sysl` (`search`), `pp_embed.sysl` (`resource`), `parse_decl.sysl`*
+
+**Question:** a header name, a section name and an assembler label become sysl strings. What of a bad byte?
+**Decision:** a header or resource name that is not UTF-8 names no file, so it is not found; it used to open
+the file named with U+FFFD in its place. A section name and an assembler label are refused (`a section's name
+must be UTF-8`, `an assembler label must be UTF-8`), also when an escape such as `\xff` wrote the byte: the
+IR, the linker and the object readers name both in UTF-8 text, and the name used to change silently.
+**Where cmit differs from clang:** clang keeps such a section or symbol name, and on a file system that allows
+one opens such a header. macOS's allows none.
+**Alternatives:** *Let the IR name symbols in bytes* — right for a linker that must read any object, and a
+change to every member; no C program has been seen to need it.
+
+## D2404. A diagnostic shows a bad byte as U+FFFD, and a column counts it as one
+*2026-12-23 · `cmit/…/source_text.sysl` (`shown_text`), `driver/…/cli.sysl` (`diagnostic_lines`)*
+
+**Question:** how is a bad byte shown, and what is the column of what follows it?
+**Decision:** one U+FFFD for each bad byte, put in as the diagnostics are rendered. The quoted line then has as
+many characters as the source text, so the caret stays where it belongs. A bad byte is one column, which is
+clang's count too, so the two agree on every column after one. (After a whole character past ASCII they
+differ as before: cmit counts characters and clang bytes.)
+**Alternatives:** *clang's `<FF>`* — it says which byte, but it is four columns wide where the text has one, so
+the renderer in `parsing` would have to know of it. *One U+FFFD for a truncated sequence, as
+`from_utf8_lossy` gives* — moves the caret.
+
+## D2405. A constant expression's value is in the range of its type wherever a constant is required, in every edition
+*2026-12-23 · `c23.md` § 3.3; `cmit/…/check_expr.sysl` `EInfo.undef`, `undefined_constant`*
+
+**Question:** `constexpr int x = 2147483647 + 1;` was accepted with the wrapped value. §6.6p4 is a constraint:
+"Each constant expression shall evaluate to a constant that is in the range of representable values for its
+type." C17's §6.6p4 has the same words. Where does cmit check it?
+**Decision:** the folder marks a value whose evaluated computation is undefined and carries the mark, with its
+reason, through every operator. It is read only where the grammar or a constraint requires a constant: a
+`constexpr` object refuses it; an enumerator, `static_assert`, a bit-field's width, `_Alignas`, an array's
+size, a designator, a `case` label and a static initializer keep the wrapped value and draw a pedantic warning,
+"constant expression is undefined: <reason>", an error under `-pedantic-errors` and silent in any
+header, whose text the program does not own. C17 does the same, without `constexpr`. `INT_MIN / -1` stays
+no constant at all, like a division by zero. The marked computations are signed `+ - *`, unary `-`, a left
+shift of a negative value or one that loses bits, and a floating value converted to an integer type that
+does not hold its whole part. An operand §6.6p3 leaves unevaluated marks nothing.
+**Alternatives:** *Every expression that folds* — wrong: `c ? INT_MAX + 1 : 0` need never be reached, so
+nothing is owed there. *An error everywhere* — clang only warns by default, and real headers hold `~0 << 4`.
+*`constexpr` alone* — leaves the constraint unchecked in the places C17 has it too.
+**Why:** a constraint owes a diagnostic, not a refusal; `constexpr` is where C23 made the value a promise, and
+where clang refuses.
+
+## D2406. Where cmit's range check differs from clang 21
+*2026-12-23 · `c23.md` § 3.3; `tests_c23_constants.sysl`*
+
+**Question:** clang diagnoses the same expressions with several different messages. Which does cmit follow?
+**Decision:** clang's reason, word for word but for how a floating value is printed (`1.000000e+10` for its
+`1.0E+10`), after cmit's own head. `1 << 31` is accepted, as clang has it in every edition, though §6.5.8p4
+leaves it undefined. The differences: clang puts a `constexpr` object's reason in a note, cmit in the error; clang
+warns of a `case` label even under `-pedantic-errors`, where cmit gives an error; and clang says nothing of
+`static int x = (int)1e10;`, where cmit warns, or of a static initializer `INT_MIN / -1`, which cmit refuses.
+**Alternatives:** *clang's silence for static initializers* — it follows from how clang folds them, not from a
+rule, and §6.6p4 draws no such line.
+**Why:** one rule for every constant is easier to state and to test than clang's four.
+
+## D2407. A structure or union constant initializes a static object from its folded values
+*2026-12-23 · `c23.md` § 3.3; `cmit/…/check_expr.sysl` `init_value`, `lower_init.sysl` `put_folded`*
+
+**Question:** `constexpr struct s v = {1, 2}; static struct s t = v;` was refused, as was `v` inside another
+initializer. §6.6p13 makes `v` a structure constant, which an initializer of static storage may be.
+**Decision:** the checker records, for each such initializer, the `constexpr` object and the offset the value
+starts at, and the lowering writes that object's folded scalars at the place initialized. It holds for a
+`constexpr` object, a member or element of one, and a `constexpr` compound literal, parenthesised or
+chosen by `_Generic`, whole or as a subobject a later designator may override. After `.in = v, .in.b = 7` the
+rest of `in` is still `v`'s, as §6.7.11's example 12 says; GCC 16 makes it zero in a static object, and clang
+21 cannot compile it. Any other expression of
+structure type stays refused in a static initializer, and a static or file-scope `constexpr` aggregate made
+from one is now refused as no constant. A union read through a member it was not initialized by is no
+constant (§6.6p16). A static union copied whole and then given a smaller part of another member
+(`.u = v, .u.h.p = 7` over a `float`) is refused, as clang refuses it: the copy's other bytes stay, as they
+do in an automatic object (D2297), and are no value a constant is of.
+**Alternatives:** *Copying at start-up* — C has no such step. *Accepting `const` objects, `?:`, a comma and
+`(struct s){1, 2}`*, as clang does for an extension — §6.6p18 permits other forms, but none is a constant
+the program can rely on elsewhere.
+**Why:** the values are already folded, so the copy costs no storage for `v` and no code.
+
+## D2408. An `#if` warns when its arithmetic overflows `intmax_t`
+*2026-12-23 · `c23.md` § 3.3; `cmit/…/pp_if.sysl` `in_range`, `overflowed`*
+
+**Question:** a controlling expression is an integer constant expression (§6.10.2), so D2405's constraint
+holds there. What does cmit say?
+**Decision:** clang's warning, "integer overflow in preprocessor expression", at the operator, for signed
+`+ - *`, unary `-`, `INTMAX_MIN / -1` and a left shift that does not shift back to its operand, in every
+edition. Operands that are not evaluated draw nothing. It stays a warning under `-pedantic-errors`, as in
+clang, and `-1 << 2` draws none, as in clang.
+**Why:** the value is used only to choose a group, so a warning meets the constraint and breaks no header.
+
+## D2409. `BOOL_MAX` is 1, under C23 only
+*2026-12-23 · `c23.md` § 3.16; `cmit/…/headers.sysl` `LIMITS_H`*
+
+**Question:** is `BOOL_MAX` required, and in which edition?
+**Decision:** yes, by C23. §5.2.5.3.2p2 gives every unsigned type with a `_WIDTH` macro a `_MAX` of 2^N − 1, of
+the type the promotions give, and `bool` has `BOOL_WIDTH`; §E.2 lists the name. It is `1`, an `int`. C17 does
+not reserve the name, so it stays the program's. Clang 21's header lacks it.
+**Why:** the text requires it, and `<limits.h>` is a freestanding header cmit claims in full.
+
+## D2410. `assert` is variadic under C23, and still takes one operand
+*2026-12-23 · `c23.md` § 3.16; `cmit/…/headers_hosted.sysl` `ASSERT_H`*
+
+**Question:** C23 defines `assert(...)`, so that a comma in a compound literal is no second argument. The SDK's
+macro takes one parameter. `assert()` and `assert(1, 1)` must still draw a diagnostic (§7.2.1, note 3).
+**Decision:** a wrapper reads the SDK's header, then under C23 on Darwin defines `assert` again over the SDK's
+`__assert_rtn`, so the message is unchanged. The operand also stands, unevaluated, in `sizeof` of a call to a
+function prototyped with one `_Bool`, which checks the count and the type and leaves nothing in the
+program. The header has no guard: each inclusion follows `NDEBUG` as it stands. It states
+`__STDC_VERSION_ASSERT_H__`.
+**Alternatives:** *`!(__VA_ARGS__)` alone* — `assert(1, 1)` becomes a comma expression and passes silently.
+*A builtin* — the prototype does the same with no compiler change.
+**Why:** it is the whole of §7.2 with the platform's own failure path.
+
+## D2411. cmit supplies `<fenv.h>`'s C23 additions
+*2026-12-23 · `c23.md` § 3.16; `cmit/…/headers_fenv.sysl` `FENV_H` · refines D1657*
+
+**Question:** libSystem has no `fegetmode`, `fesetmode`, `fesetexcept` or `fetestexceptflag`. D1657 leaves what
+libSystem lacks to libSystem. Does that cover these?
+**Decision:** no. `fenv.h` is cmit's own header whole, over the IR's environment operations, so nothing of it
+comes from libSystem. The four are `static inline` like the rest. `femode_t` holds `FPCR`'s rounding field, the
+one dynamic control mode the IR has, and `FE_DFL_MODE` points to one that rounds to nearest. `FE_DYNAMIC`
+is for `#pragma STDC FENV_ROUND`, which cmit refuses (D1650), so the header states no version (D1653).
+**Alternatives:** *All of `FPCR`* — flush-to-zero and the trap enables have no operation in the IR, and code
+compiled under D550's rules does not allow for them.
+**Why:** D1657 declines to write a second libc; these are a few lines over operations cmit already owns.
+
+## D2412. The `<tgmath.h>` additions wait for `<math.h>`'s
+*2026-12-23 · `c23.md` § 2 rows 49 and 71*
+
+**Question:** does cmit supply the type-generic macros for `roundeven`, `fmaximum`, `nextup` and their kin?
+**Decision:** no. Each macro only names functions libSystem does not have (D2166), so it could expand to nothing
+that links. Rows 49 and 71 stay one hosted-library gap under D1657.
+**Alternatives:** *cmit's own `<math.h>` functions* — a correctly rounded maths library inside the compiler,
+which D1657 already declined.
+**Why:** a macro that fails at the link is worse than a name that is not there.
+
+## D2430. Negation has one spelling: `sub.m 0, x` becomes `neg.m x`
+*2026-12-23 · `opt/rules.sysl` `negations` · `opt/recur.sysl` `derived` · `opt/memory.sysl` `lin_of` · Decided (Claude, 2026-12-23, D2430)*
+
+**Question:** cmit writes `-x` as `neg` and `0 - x`, `0u - x` as `sub` from 0, so half the negations of a
+program met no rule of `neg`, and on A64 made a 0 in a register first (`queens`, `crc32`).
+**Decision:** One rule, in every session, gives a negation the operation that says so. Beside it: a product
+by −1, `-(-x)`, `-(x - y)`, `x - (-y)` and `x + (-y)` are each one operation, in `wrap` and `poison.s`. The
+right side keeps `poison.s` only where both operations of the left side have it, because each then
+computes nothing the left does not (`x - y` fits and is not the minimum, so `y - x` fits); otherwise it wraps.
+The rules that wrap hold at every width by the generic tier, the others by the solver.
+Unsigned negations get the spelling and no more: `neg.poison.u x` is poison but at 0. `neg` has no `su` mode,
+so `sub.poison.su 0, x` becomes `neg.wrap x`. The loop phase and the memory analysis read `neg`, since
+they no longer see the `sub`.
+**Alternatives:** *Spell it `sub 0, x`* — a constant operand on every negation, and the derivation already
+turns a form's `0 - x` into `neg` (D1290). *Match both on each target* — every later rule twice.
+*Only in the back session* — the mid session would still miss `-(a - b)` in half its spellings.
+
+## D2431. A rule may be priced: offered only where a target's prices choose
+*2026-12-23 · `opt/rules.sysl` `Rule.priced` · `opt/graph.sysl` `offered` · Decided (Claude, 2026-12-23, D2431)*
+
+**Question:** `x * 9` and `x + (x << 3)` are equal and neither is simpler. Where is the second offered?
+**Decision:** A rule says that its right side is only another way to compute the left. Such a rule is offered
+on legal IR in a session with machine rules, whose prices come from the description, and nowhere else. The mid session counts one a
+node (D2371), so it would refuse every one and spend its few alternatives a value on them, hiding rules that
+simplify. A target without a legal `mul` has lowered it before this session, so it never sees them.
+The same test looks at a rule's root operation before it matches, which saves a match a rule a node.
+**Alternatives:** *A hard rewrite in A64's selector* — right for one target, invisible to the graph, and it
+loses `madd`. *A machine rule of A64 for each constant shape* — `add x, x, lsl #k` is already derived;
+what was missing is the equality, which holds on every target. *A second table* — the solver, the audit
+and the order test would each need to know of it.
+
+## D2432. A product by a constant next to a power of two is offered as a shift and one operation
+*2026-12-23 · `opt/rules.sysl` `products` · `opt/generic.sysl` `power_of` · Decided (Claude, 2026-12-23, D2432)*
+
+**Decision:** Four priced rules in each of the four modes: 2ᵏ−1 is `(x << k) - x`, 2ᵏ+1 is `x + (x << k)`,
+1−2ᵏ is `x - (x << k)`, −2ᵏ is `-(x << k)`. The right side always wraps: `8x - x` may leave the signed range on
+its way to a `7x` that fits, and nothing after selection reads a mode. On A64 the last three are one
+instruction for two. 2ᵏ−1 is two for two and as many bytes; the price is a tie, which goes to the refined side,
+an `lsl` and a `sub` for a `mov` and a `mul`, and no program retires more for it. `x * 31 + y` stays `mov` and
+`madd`, two against three. The amount is written `ctz` of the power, so the generic tier proves each rule at
+every width: it now takes `x << ctz P` as `x·P` for any term `P` over constants that the condition says is a power of two.
+z3 checks the same at 1, 8 and 16 bits for an unknown constant and at 32, 64, 100 and 128 for each power, there against the
+product that wraps, which implies the rule in every mode. At 32 bits it gives up on 2ᵏ−1 with the constant unknown.
+**Not offered:** −(2ᵏ+1), and products of two shifted operations (`x * 45`): on A64 the first is two
+instructions either way, and the second is a tie at best until a multiply's cost says otherwise. The
+description states a cost of 1 for `mul` as for all; stating its latency is a decision for all of its forms at once.
+**Not solved:** the mid session folds `(x * 100) * 3` to `x * 300`, one product for one, and keeps only that, so where `x * 100`
+is needed too the back session cannot see that `* 3` of it was one instruction. And legalisation widens an
+`i16` constant with zeros, so `x * -4` at 16 bits is `* 65532` when these rules look. Neither is worse than before.
+**Measured, D2430–D2433:** of the fifteen bench programs at `-O1`, `crc32` retires 6.8 % fewer instructions,
+`collatz` 3.5 %, `queens` 2.2 % and `swap` 1.8 %, the others the same within 0.2 % of noise; those four are 4 to 8
+bytes smaller, and none grows. At `-O0`, `crc32` 3.6 % and `queens` 1.5 %. No corpus program takes more code at any level.
+Compiling the bench at `-O1` retires 0.9 % less, 39 more rules included: the test of the root operation
+pays for them. Of eleven kernels, `clang -O2` is shorter in two: `-(a * b)` (`mneg`) and a 128-bit negation (`negs`, `ngc`).
+**Alternatives:** *Keep the mode where it survives* (2ᵏ+1) — a fact nobody reads, and a solver-only proof.
+
+## D2433. `neg` takes a shifted operand, as a form of A64's description
+*2026-12-23 · `a64/ops.sysl` `MNeg` · `describe.sysl`, `semantics.sysl`, `select.sysl` `alu` · Decided (Claude, 2026-12-23, D2433)*
+
+**Question:** `neg w0, w1, lsl #3` is `sub w0, wzr, w1, lsl #3`. A form of its own, or the zero register as an
+operand of the forms there are?
+**Decision:** `MNeg` gets the shift and amount `MAlu` has. Its rules are then derived like any other's:
+`neg.wrap (shl.mod %0, #1)` and the plain one at amount 0. The hand selector writes `sub` and `subs` from a constant 0 as `neg` and
+`negs`, which gives `-O0`, the trapping and flagged modes, and the low limb of a wide negation the same.
+**Alternatives:** *The derivation specialises every register operand of every form to a zero register* — it
+would also find `mneg` (`-(a * b)`) and `ngc`, and it doubles or triples the rules for a handful that are ever picked,
+with an operand kind the MIR does not have. Worth doing when a second such form is wanted.
+
+## D2434. An arithmetic form with a rotated operand computes nothing
+*2026-12-23 · `a64/semantics.sysl` `NO_ROTATE` · Decided (Claude, 2026-12-23, D2434)*
+
+**Question:** `MAlu`'s shift is any of four, but `add`, `sub`, `cmp` and `neg` have no `ror`: the encoding is
+unallocated. The description gave those forms a meaning, so rules were derived from them and
+`a + rotr(b, 5)` at `-O1` picked one, which the MIR check and the encoder then refused.
+**Decision:** The semantics of such a form is that there is no such instruction, so no rule is derived from
+it, and the reason stands in the list of refusals.
+**Alternatives:** *Split the shift kinds into two enums* — cleaner, and it changes every constructor of the
+logical and arithmetic forms alike; the refusal is one line a form and is tested.
+
+## D2445. A location a loop reads and writes at one address is carried in a register, by a pass that gives it a slot
+*2026-12-23 · `opt/carry.sysl` · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-23, D2445)*
+
+**Question:** `for (…) *out += a[i];` loads and stores `*out` each time round. The e-graph session hoists a
+load out of a loop that does not write its partition (D464), and nothing moves a store. Where does that belong?
+**Decision:** a skeleton pass, `carry`, between `rotate` and `egraph`. It writes no SSA of its own: a carried
+location is given a fresh stack slot, loaded into before the loop, the loop's accesses are pointed at the
+slot, and the slot is stored back on the ways out. Then `promote` runs on the function, which makes the slot a
+parameter of the loop, a result of each `if` and `block` it crosses, and `poison` where nothing was stored. The
+pipeline has a stage of its own for it (`StCarried`, "the carried IR"), and translation validation runs over both
+rewrites, the slots and then the values.
+**Alternatives:** *In the session, a memory partition as a loop parameter* — the partition's version at the
+loop's head is that parameter already, but its value is not known until the latch is built, and the graph is
+acyclic: the session would have to build the loop twice. *A pass that writes the parameters itself* — it
+would repeat `promote`'s joins, regions and exits. *After the session* — the addresses computed in the loop and
+the reloads it leaves would need a second session to clean up.
+**Why:** all that is new is a decision about memory, and it is the only part that has to be proved.
+
+## D2446. Which locations: every access of the loop that may touch its bytes is a plain one of just that place and type
+*2026-12-23 · `opt/carry.sysl` (`spot`, `apart`, `touches`, `block`) · Decided (Claude, 2026-12-23, D2446)*
+
+**Question:** which locations may leave memory for the length of a loop?
+**Decision:** a location is an address the loop does not change (a slot, a global, a value from outside, or the
+same pure operations over such values, 8 deep; never a `freeze`, which chooses anew) with a constant offset and a
+type. It is carried when nothing else in the loop may touch a byte of it:
+- another access is apart by rules 1, 2, 3 and 5 of § Alias analysis, or both only read. One of another
+  size or type at the same bytes is another access, so it blocks;
+- a volatile or atomic access, a fence, a call, `ptr.expose` and `stack.save`/`restore` block every location but
+  one in a slot whose address never escapes. A call blocks a location of a `noalias` parameter too: it may not
+  come back (`exit`, `longjmp`), and what runs then reads memory.
+**The noalias promise is not symmetric in time**, so the two motions were checked apart. Loads only move back,
+which it allows past anything. A store moves forward past the other side's accesses: past a read, which
+was poison already, since the store came before it; past a write, which was undefined.
+**A location only read is carried too**, beside stores the session's partitions cannot tell from it.
+**Why:** the general form is one question about each pair of accesses, with no case for a sum or a counter.
+
+## D2447. After the loop only what the loop stored is stored, under a flag where some path did not
+*2026-12-23 · `opt/carry.sysl` (`stored`, `carry`) · Decided (Claude, 2026-12-23, D2447)*
+
+**Question:** a loop left before its store, or whose store is under a condition, must not write: the memory may
+be read-only, and another thread may be writing it (C11 5.1.2.4 forbids inventing a store).
+**Decision:** two bits a location, *stored on every path here* and *stored on some*, over the loop's blocks. At a
+way out where every path stored, the store is bare. Where none did there is none. Where some did, an `i1` beside
+the value says whether this run was one, and the store is under an `if` on it. The ways out are `break` of
+this loop or one outside it, `continue` of one outside, `ret` and `tail call`; the function's own slots are not
+stored at the last two, where they die. `trap` and `unreachable` store nothing (D2449).
+**One exception, and why it is none:** where this thread stored just the location before the loop, on every path,
+with nothing since that orders threads, may free or writes those bytes otherwise, no flag is kept and what was
+loaded is written back. A thread that could tell that second write from none raced with the first one.
+`*out = 0; for (…) if (…) *out += …;` is that shape.
+**What follows:** a value the loop did not store is never written back otherwise, so padding, bytes that are
+partly poison and read-only memory need no rule. This does not depend on how a load of indeterminate bytes is spelled.
+**Alternatives:** *Only where a store is certain* (LLVM's rule) — loses every conditional accumulator. *Always write
+back* — wrong, as above.
+
+## D2448. Before the loop a location is loaded only where the loop may read it first, and only where that is known to be safe
+*2026-12-23 · `opt/carry.sysl` (`read_first`, `readable`) · Decided (Claude, 2026-12-23, D2448)*
+
+**Question:** when may the load go where it always runs?
+**Decision:** none is made where every load of the loop follows a store of it. Otherwise one of three must hold:
+- the bytes lie in a slot of this function whose address never escapes;
+- an access of all the bytes comes before the loop on every path, with nothing between that may free
+  memory, order threads or not return;
+- every path from the loop's top reaches an access of the location before it may trap, leave, call or go
+  round. `rotate` has put the loop behind its guard, so a `for` that runs no trip does not come here.
+**A global is not enough.** Its bytes are there, but a load the program does not make can race with another
+thread's store, and a race is undefined in EMIT's IR. LLVM may do it because a racing load there gives
+`undef`. D464 (b) hoists such loads of globals in the session; whether it should is a question for that decision.
+**The alignment** stated is the least of the loop's accesses and of the one that proved the bytes.
+
+## D2449. An operation that may trap does not keep a location in memory
+*2026-12-23 · `opt/carry.sysl` (`touches`, `comes_to`) · narrows D255 · Decided (Claude, 2026-12-23, D2449)*
+
+**Question:** `*out += a[i]` with a checked addition can stop between two stores. D255 said a trap is never moved
+across a write that may escape. Is the store before it owed?
+**Decision:** no. A trap ends the run, and memory is no part of how a run ends (D14); the interpreter's
+comparison says the same. The trap itself stays where it was, as often as it was. It does end the search of
+D2448: a load is not moved before a trap that would have kept the program from reading.
+**Why:** otherwise checked arithmetic, which EMIT has in place of undefined overflow, would lose this in every loop
+that needs it. A program that reads memory after a trap does so in a signal handler or a debugger, neither of which the
+IR promises anything.
+
+## D2450. What is worth a register, and how many there are, from the description
+*2026-12-23 · `opt/recur.sysl` `Costs` (`regs`, `kept_regs`, `floats`, `kept_floats`) · `backend/derive.sysl`
+`address_costs_of` · `opt/carry.sysl` (`often`, `room`, `visit`) · Decided (Claude, 2026-12-23, D2450)*
+
+**Question:** each carried location takes a register for the whole loop. How many, and which?
+**Decision:** the description's banks say how many registers there are and how many a call keeps. What the loop
+has left is that number (the kept ones where the loop makes a call), less the values it reads from outside, its own
+parameters, and 4 for what its body computes. The locations go in the order of the accesses they save: a
+block counts 8 times for each loop around it and half for each condition. One is carried when that is more than
+its load, its store and its flag cost, it fits in what is left, and it is stored on at most 8 ways out.
+**Alternatives:** *No limit, and let the allocator spill* (LLVM and GCC) — a spilled carried value costs the
+load and store it was to save, and the values it pushed out besides. *A pressure model over the
+body* — the body's temporaries are the scheduler's and the session's to change; 4 is a guess that says so.
+**Caps** beside these: 256 accesses a loop, 64 locations, 32 dominators and 256 blocks looked back over.
+
+## D2451. The outermost loop first
+*2026-12-23 · `opt/carry.sysl` (`carry_func`) · Decided (Claude, 2026-12-23, D2451)*
+
+**Decision:** the loops are taken from the outside in, and an access that is carried is no access to the loops
+inside. A total kept in a nest of loops is loaded and stored once for the nest; where the outer loop has a
+call or changes the address, the inner loop is asked next.
+**Alternatives:** *From the inside out* (LLVM) — each level then carries what the one inside left, one load and store
+at a time, for the same end and more work.
+
+## D2452. Against LLVM's promotion in LICM and GCC's store motion
+*2026-12-23 · Decided (Claude, 2026-12-23, D2452)*
+
+**LLVM** (`promoteLoopAccessesToScalars`) wants a store certain to run, or memory no other thread sees; and memory
+it may load. With neither, it hoists the load alone and leaves the store. An operation that may throw blocks it, and it
+does not count registers.
+**GCC** (`tree-ssa-loop-im.cc`, `execute_sm`) keeps the flag of D2447 (`_lsm_flag`), and does not count registers either.
+**Better here:** the flag, with the store under it, as GCC; its absence where the location was just
+stored; a limit from the target's description; checked arithmetic is no barrier; and the pass is validated by
+running both functions, down to memory that must not be written.
+**Simpler here:** one pass that makes slots, with `promote` for the rest, where LLVM drives an SSA updater
+over exit blocks it must first split. A `break` in the IR is an operation, so the way out has a place to put a store.
+**Worse here:** ranges and scalar evolution tell LLVM more pairs of accesses apart (D2453).
+
+## D2453. Not carried, each sound to leave out
+*2026-12-23 · Open (Claude, 2026-12-23, D2453)*
+
+- A cycle of plain blocks, which is every loop of a C function that has a `goto`: it has no one operation it is
+  entered by. `rotate` leaves the same ones (D400).
+- A location beside an access of the same object at an address the loop changes, such as a header field beside
+  its table: ranges of the index would tell them apart.
+- A load behind a test that itself reads (`while (*s) *out += *s++`), unless the location was touched before
+  the loop.
+- A location reached through a pointer the loop loads again. Where that pointer's own location is carried, a
+  second round would see it.
