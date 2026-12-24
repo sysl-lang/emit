@@ -18361,3 +18361,14 @@ program of the suites has one. Lanes of a `_BitInt` under 8 bits are refused: cl
 layout. A negative size, which clang reads as an enormous one, and a vector of more than 65536 bytes are refused as
 "vector size too large". And types print without the typedef they were written with, as all of cmit's do.
 **Alternatives:** *follow clang in each* — the first two are the ones that would cost.
+
+## D2510. The rule check runs vector rules on whole registers
+*2026-12-24 · `backend/verify_rules.sysl`, `a64/rule_check.sysl`*
+
+**Question:** how selection's vector rules are proved, when the check of D153 held 64 bits a value.
+**Choice:** the check's machine and the MIR interpreter keep each value as two 64-bit halves, and a form's
+meaning reads and writes the upper one by calls of its own (`sem_arg_hi`, `sem_put_hi`), which the forms of 64
+bits and less never make. A vector template takes two `i64` and builds its registers of them, so the values
+tried are the boundary ones there already were, at every lane.
+**Alternatives:** *128-bit words throughout* — every scalar form's meaning would mask, and the check, which is
+22 million runs, would pay for it. *Leave vectors to the differential tests* — they try shapes, and prove no rule.

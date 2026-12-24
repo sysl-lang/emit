@@ -44,6 +44,15 @@ private put_wide(vals: Buf[u64], at: usize, lo: u64, hi: u64)
 private put_value(vals: Buf[u64], at: usize, c: RegClass, lo: u64, hi: u64) =
     put_wide(vals, at, if class_bits(c) == 32 then lo & 0xffffffff else lo, if c == RcFpr128 then hi else 0)
 
+// A boundary's buffer with the values of `av` from `first` on in `regs`, in order.
+private by_register(regs: Buf[PReg], av: Buf[u64], first: usize) -> Buf[u64]
+    val out: Buf[u64] = buf_filled(WORDS, 0)
+
+    for k in 0..<regs.len()
+        put_wide(out, usize(regs[k]), av[first + k], av[av.len() / 2 + first + k])
+
+    out
+
 // How a run ended.
 enum MEnd
     // `ret` from the entry: `x0`–`x7` as it left them, then the low 64 bits of `v0`–`v7`; and, where any of
@@ -133,11 +142,14 @@ private struct Mach
 
     // Calls the function or routine `name` with the argument registers as `inr` holds them by number, its
     // stack arguments at `in_area`; answers the result registers the same way.
-    call(*self, name: string, inr: Buf[u64], in_area: u64) -> Result[Buf[u64], MEnd]
-        self.find(name) match
-            Some(f) -> return self.run(f, inr, in_area)
-            None -> ()
+    // A deep recursion of the program is one of `call`, `run` and `body` here, so what they need not keep
+    // across a call is done in functions of its own, whose locals the recursion does not hold.
+    call(*self, name: string, inr: Buf[u64], in_area: u64) -> Result[Buf[u64], MEnd] = self.find(name) match
+        Some(f) -> self.run(f, inr, in_area)
+        None -> self.routine(name, inr)
 
+    // `call` of a routine no function of the module is: the C library's that code calls, or an error.
+    routine(*self, name: string, inr: Buf[u64]) -> Result[Buf[u64], MEnd]
         var out: Buf[u64] = buf_filled(WORDS, 0)
 
         // The C library's routines legalisation and a front end call for floats, in `v0` and `v1`.
@@ -190,7 +202,31 @@ private struct Mach
 
         out[0] = inr[0]
         Ok(out)
-    end call
+    end routine
+
+    // Leaves the registers `vals` holds in the file, for the function that runs next.
+    leave_regs(*self, vals: Buf[u64])
+        for r in 0..<FILE
+            if r != 32 then put_wide(self.file, r, vals[r], vals[vals.len() / 2 + r])
+
+    // What a call leaves in the registers `vals`: `x0`–`x17`, `v0`–`v7`, `v16`–`v31` and the high halves of
+    // `v8`–`v15` unspecified, and the rest, where frames are run, as the callee left them.
+    clobber(self, vals: Buf[u64])
+        for r in A64T.call_clobbered(BANK_G)
+            vals[usize(r)] = GARBAGE
+
+        for r in A64T.call_clobbered(BANK_F)
+            vals[usize(r)] = GARBAGE
+
+        for r in 0..<32
+            vals[vals.len() / 2 + usize(V0) + r] = GARBAGE
+
+        if self.framed
+            for r in 19..<32
+                vals[r] = self.file[r]
+
+            for r in A64T.callee_saved(BANK_F)
+                vals[usize(r)] = self.file[usize(r)]
 
     // Why `x29` is not the running function's frame record, or "": at a call it must sit at the top of the
     // frame, 16 bytes below `sp` as the function was entered (`entered`), and hold the caller's `x29` and
@@ -403,10 +439,7 @@ private struct Mach
                         next = Some(jump(f, i, u32((av[0] - home) / 4), vals, !self.alloc))
                     MCall(callee, regs, results, _) ->
                         val first = if callee == CeReg then 1 else 0
-                        val r9: Buf[u64] = buf_filled(WORDS, 0)
-
-                        for k in 0..<regs.len()
-                            put_wide(r9, usize(regs[k]), av[first + k], av[a.len + first + k])
+                        val r9 = by_register(regs, av, first)
 
                         val name = callee match
                             CeFunc(g) -> self.mm.m.funcs[g.ix()].name
@@ -427,31 +460,12 @@ private struct Mach
                             if bad != "" then return Err(MError(s"@${f.name}: calls with " + bad))
 
                             // The callee finds the caller's registers, and `bl` leaves its return address in `x30`.
-                            for r in 0..<FILE
-                                if r != 32 then put_wide(self.file, r, vals[r], vals[half + r])
-
+                            self.leave_regs(vals)
                             self.file[30] = 0x5f000000 + self.steps
 
                         val got = self.call(name, r9, out_area)?
 
-                        // A call leaves `x0`–`x17`, `v0`–`v7` and `v16`–`v31` unspecified.
-                        if self.alloc
-                            for r in A64T.call_clobbered(BANK_G)
-                                vals[usize(r)] = GARBAGE
-
-                            for r in A64T.call_clobbered(BANK_F)
-                                vals[usize(r)] = GARBAGE
-
-                            // Of `v8`–`v15` it keeps the low 64 bits alone.
-                            for r in 0..<32
-                                vals[half + usize(V0) + r] = GARBAGE
-
-                        if self.framed
-                            for r in 19..<32
-                                vals[r] = self.file[r]
-
-                            for r in A64T.callee_saved(BANK_F)
-                                vals[usize(r)] = self.file[usize(r)]
+                        if self.alloc then self.clobber(vals)
 
                         for k in 0..<results.len()
                             val res = n.result(u32(k))
@@ -470,15 +484,9 @@ private struct Mach
                             for r in A64T.callee_saved(BANK_F)
                                 if vals[usize(r)] != entered[usize(r)] then return Err(MError(s"@${f.name} returns with d${r - V0} not restored"))
 
-                            for r in 0..<FILE
-                                if r != 32 then put_wide(self.file, r, vals[r], vals[half + r])
+                            self.leave_regs(vals)
 
-                        val ret: Buf[u64] = buf_filled(WORDS, 0)
-
-                        for k in 0..<regs.len()
-                            put_wide(ret, usize(regs[k]), av[k], av[a.len + k])
-
-                        return Ok(ret)
+                        return Ok(by_register(regs, av, 0))
                     _ ->
                         val r = sem_step(self.sem, flags, f, i, av, vals, rg, in_area, out_area, slots)?
 
