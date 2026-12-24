@@ -223,6 +223,11 @@ struct Checker
     // The member of a transparent union each argument converted to initializes, by the argument's
     // identity (D814); an argument of the union's own type has none.
     transparent: Map[&ExprKind, usize] = map()
+    // The member each cast to a union type gives its value to, by the operand's identity (D2496).
+    cast_members: Map[&ExprKind, usize] = map()
+    // The operands of `&` and `sizeof`, by identity: a `*p` among them reads nothing, so one through a
+    // `void *` is not warned of.
+    unread: Map[&ExprKind, bool] = map()
     // The items of each `__builtin_os_log_format` buffer, by the identity of the call's first argument
     // (D816).
     os_logs: Map[&ExprKind, Buf[OsLogItem]] = map()
@@ -393,6 +398,12 @@ impl Checker
     // A warning of an extension: an error under `-pedantic-errors` (D2132).
     pedwarn(*self, at: Span, message: string)
         if self.tables.target.pedantic_errors then self.err(at, message) else self.warn(at, message)
+
+    // A use of GNU C, or of a later edition's C, that clang takes in every edition and speaks of under
+    // `-pedantic` alone (D2495): read in silence, an error under `-pedantic-errors`, and in a header never
+    // spoken of.
+    extension(*self, at: Span, message: string)
+        if self.tables.target.pedantic_errors && !self.in_header(at) then self.err(at, message)
 
     // Whether `s` is in a header rather than the unit's own file (`main_range`).
     in_header(self, s: Span) -> bool = s.start < self.main_range.0 || s.start >= self.main_range.1
@@ -721,6 +732,8 @@ impl Checker
         var too_large = false
         // Whether a zero-width bit-field has come since the last bit-field.
         var parted = false
+        // Whether an unnamed bit-field is among the members, of any width.
+        var unnamed_bits = false
 
         self.anonymous = false
         rec.defining = true
@@ -803,7 +816,7 @@ impl Checker
                     if !anonymous && named < 2 then
                         val last = names[names.len() - 1]
 
-                        self.err(last.span, s"the flexible array member '${last.name}' is the struct's only named member")
+                        self.extension(last.span, s"flexible array member '${last.name}' in otherwise empty struct is a GNU extension")
 
                 continue
 
@@ -850,7 +863,10 @@ impl Checker
                     self.err(dd.span, "fields must have a constant size: 'variable length array in structure' extension will never be supported")
                     continue
 
-                val flexible = !rec.is_union && last && (named > 0 || anonymous) && dd.ty.kind is TArray(_, None, None)
+                val flexible = !rec.is_union && last && dd.ty.kind is TArray(_, None, None)
+
+                if flexible && named == 0 && !anonymous then
+                    self.extension(dd.span, s"flexible array member '${dd.name}' in otherwise empty struct is a GNU extension")
 
                 if !flexible && !self.tables.is_complete(dd.ty) then
                     self.err(dd.span, s"member '${dd.name}' has the incomplete type '${self.show(dd.ty)}'")
@@ -873,7 +889,7 @@ impl Checker
                         if width.is_none() then continue
                     None -> ()
 
-                if dd.name != "" then named += 1
+                if dd.name != "" then named += 1 else unnamed_bits = true
 
                 val sz = self.tables.size_of(dd.ty).unwrap_or(0)
                 val natural = self.tables.align_of(dd.ty)
@@ -943,19 +959,12 @@ impl Checker
             return
 
         // A record with no member at all — a `_Static_assert` is none (C11 §6.7.2.1p1 lists it beside
-        // them) — is GNU's empty one in a header: size 0, alignment 1 (D812). The unit's own file is
-        // held to C17, whose grammar has no such record.
-        var any = false
+        // them) — is GNU's empty one: size 0, alignment 1 (D812, D2495). So is one of unnamed bit-fields
+        // alone, whose size is what they take. An anonymous member is one, whatever it holds.
+        if named == 0 && !members.iter().any((m) -> is_anonymous(m)) then
+            val kind = if rec.is_union then "union" else "struct"
 
-        for md in ms
-            if md.assertion.is_none() then any = true
-
-        val kind = if rec.is_union then "union" else "struct"
-
-        if !any then
-            if !self.in_header(at) then self.err(at, s"a ${kind} needs at least one member")
-        elif named == 0 then
-            self.err(at, s"a ${kind} needs at least one named member")
+            self.extension(at, if unnamed_bits then s"${kind} without named members is a GNU extension" else s"empty ${kind} is a GNU extension")
 
         rec.size = align_up(if rec.is_union then size else (bits + 7) / 8, align)
 
@@ -1104,10 +1113,10 @@ impl Checker
             None -> ()
     end redefine_enum
 
-    // The enumerators of the enum `id` before C23: each an `int`, but that a header may give one `int`
-    // does not hold, as clang lets a system header (the SDK's `IPC_OTYPE_UNKNOWN = ~0u` and
-    // `DISPATCH_WALLTIME_NOW = ~1ull`). Then the enum's compatible type is the first that holds them all
-    // (`enum_kind`), and every enumerator has it, as clang's have (D2208).
+    // The enumerators of the enum `id` before C23: each an `int`, but that GNU C may give one a value
+    // `int` does not hold (the SDK's `IPC_OTYPE_UNKNOWN = ~0u` and `DISPATCH_WALLTIME_NOW = ~1ull`).
+    // Then the enum's compatible type is the first that holds them all (`enum_kind`), and every
+    // enumerator has it, as clang's have (D2208, D2495).
     private int_enumerators(*self, id: usize, es: Buf[Enumerator])
         val info = self.tables.enums[id]
         var next = from_int(0)
@@ -1125,12 +1134,17 @@ impl Checker
                 None -> ()
 
             if !self.holds(IInt, next) then
-                if !self.in_header(es[i].span) then
-                    self.err(es[i].span, s"the value of enumerator '${es[i].name}' (${next}) does not fit 'int'")
-                    next = from_int(0)
-                elif !self.holds(LLong, next) && !self.holds(ULLong, next) then
+                if !self.holds(LLong, next) && !self.holds(ULLong, next) then
                     self.err(es[i].span, s"the value of enumerator '${es[i].name}' (${next}) does not fit in 64 bits")
                     next = from_int(0)
+                else
+                    val way = if next.sign() < 0 then "small" else "large"
+
+                    es[i].value match
+                        Some(e) ->
+                            self.extension(e.span, s"enumerator value which exceeds the range of 'int' is a C23 extension (${next} is too ${way})")
+                        None ->
+                            self.extension(es[i].span, s"incremented enumerator value which exceeds the range of 'int' is a C23 extension (${next} is too ${way})")
 
             if next < lo then lo = next
 
@@ -1255,14 +1269,13 @@ impl Checker
     end wider_kind
 
     // `enum tag : under`, with its enumerators `items` when it is a definition: C23's enum with a fixed
-    // underlying type (§6.7.3.3, D810), before C23 read in a header only. It is complete from its first
+    // underlying type (§6.7.3.3, D810), read in every edition (D2495). It is complete from its first
     // declaration; `enum tag : under;` alone declares it, every declaration names the same type, and
     // each enumerator's value must be one that type holds. The enumerators have the enum's own type.
     private fixed_enum_type(*self, tag: string, items: Option[Buf[Enumerator]], under: TypeName, at: Span, alone: bool) -> CType
         val c23 = self.tables.target.std.at_least(CStd.C23)
 
-        if !c23 && !self.in_header(under.span) then
-            self.err(under.span, "an enum with a fixed underlying type is C23, which cmit reads only in a header")
+        if !c23 then self.extension(under.span, "enumeration types with a fixed underlying type are a C23 extension")
 
         val k = self.underlying_type(under)
 
@@ -1462,9 +1475,9 @@ impl Checker
                             return self.derive(inner, t_error(), is_param, out)
 
                         // A size that is not an integer constant expression makes a variable-length
-                        // array (§6.7.5.2p4), but an arithmetic constant greater than zero is taken as
-                        // its value, as clang folds it (`folded`: warned of at file scope).
-                        val folded = v.arith && v.value.is_some() && v.value.unwrap() > from_int(0)
+                        // array (§6.7.5.2p4), but an arithmetic constant that is not negative is taken
+                        // as its value, as clang folds it (`folded`: warned of at file scope).
+                        val folded = v.arith && v.value.is_some() && v.value.unwrap() >= from_int(0)
 
                         if folded then out.folded = true
 
@@ -1480,11 +1493,13 @@ impl Checker
                             Some(n) ->
                                 self.undefined_constant(v, e.span)
 
-                                // A header may write GNU's zero-length array, as the SDK's
-                                // `struct netfs_status` ends in one; the unit's own file may not (D787).
-                                if n < from_int(0) || n.is_zero() && !self.in_header(e.span) then
-                                    self.err(e.span, s"the size of an array must be greater than zero, not ${n}")
+                                if n < from_int(0) then
+                                    self.err(e.span, s"the size of an array is negative: ${n}")
                                     return self.derive(inner, t_error(), is_param, out)
+
+                                // GNU's array of no elements, as the SDK's `struct netfs_status` ends in
+                                // one (D787, D2495).
+                                if n.is_zero() then self.extension(e.span, "zero size arrays are an extension")
 
                                 // Divided, not multiplied: a count times a 64-bit size can overflow.
                                 if n > from_u64(self.object_limit() / max(self.tables.size_of(t).unwrap_or(1), 1)) then
@@ -2346,19 +2361,16 @@ impl Checker
                     if o.kind == SymKind.Typedef && s.kind == SymKind.Typedef then
                         // From C11 a typedef may be redefined as the same type, unless it is variably
                         // modified (§6.7p3); clang's texts, the earlier type the latest definition's.
-                        // Under C99 a header may still repeat one as the same type — cmit's own and the
-                        // platform's both name `size_t` and `int64_t` — as clang lets a system header
-                        // (D782); the unit's own file may not.
-                        if !self.tables.target.std.at_least(CStd.C11) && self.in_header(s.span) && !is_error(o.ty) && !is_error(s.ty) && !is_vm(s.ty) &&
-                                self.tables.same_type(o.ty, s.ty) then
-                            o.ty = s.ty
-                        elif !self.tables.target.std.at_least(CStd.C11) then
-                            self.err(s.span, s"redefinition of the typedef '${s.name}'")
-                        elif is_vm(s.ty) || is_vm(o.ty) then
+                        // Under C99 clang warns of one so redefined, but not where either is in a header:
+                        // cmit's own and the platform's both name `size_t` and `int64_t` (D782, D2495).
+                        if is_vm(s.ty) || is_vm(o.ty) then
                             self.err(s.span, s"redefinition of typedef for variably-modified type '${self.show(s.ty)}'")
                         elif !is_error(o.ty) && !is_error(s.ty) && !self.tables.same_type(o.ty, s.ty) then
                             self.err(s.span, s"typedef redefinition with different types ('${self.show(s.ty)}' vs '${self.show(o.ty)}')")
                         else
+                            if !self.tables.target.std.at_least(CStd.C11) && !self.in_header(s.span) && !self.in_header(o.span) then
+                                self.pedwarn(s.span, s"redefinition of typedef '${s.name}' is a C11 feature")
+
                             o.ty = s.ty
                     else
                         self.err(s.span, s"'${s.name}' is already declared in this scope")

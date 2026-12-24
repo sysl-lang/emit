@@ -37,7 +37,7 @@ arm64` (D37, D185). **Decided (Claude, 2026-12-11, D186–D190).**
 | `-fno-builtin[-<name>]`, `-f[no-]strict-aliasing`, `-ffp-contract=off\|on\|fast\|fast-honor-pragmas` | accepted, no effect: each asks for what cmit already does (D2125); every other `-f` word is refused |
 | `-Werror`, `-Wno-error` | a warning fails its unit and is printed as `error:`, the last counting (D2124) |
 | `-W<name>`, `-Wno-<name>`, `-pedantic` | accepted, no effect: cmit's warnings are a fixed set, always on; `-Werror=<name>`, `-Wa,`, `-Wp,` refused (D2124) |
-| `-pedantic-errors` | the warnings clang counts as extensions are errors (D2132) |
+| `-pedantic-errors` | the warnings clang counts as extensions are errors (D2132), and so, in the unit's own file, are the extensions of § Headers that cmit reads in silence without it (D2495) |
 | `-w` | no warning printed or fatal, `-Werror` and `-pedantic-errors` included (D2133) |
 | `-ansi` | `-std=c89`, refused as it is (D2134) |
 | `-fPIC`, `-fpic`, `-fPIE`, `-fpie`, `-fno-` forms | accepted, no effect on Darwin, whose code is always position independent; refused on Bitty8 (D2135) |
@@ -125,7 +125,14 @@ with what cmit does, not what clang does (D760):
 | `__builtin_expect`, `__builtin_constant_p`, `__builtin_bswap*`, `__builtin_fabs*`, `__builtin_trap`, `__builtin_unreachable` | the IR's operations (D765) |
 | `__builtin_os_log_format`, `__builtin_os_log_format_buffer_size` | clang's buffer, byte for byte; the size an integer constant expression; a format clang would warn of refused (D816) |
 | `transparent_union` | a parameter takes any member's type and every argument is passed as the first member, as clang passes it; the members checked as GCC checks them (D814, D815) |
-| in a header only: a repeated typedef under C99, an enumerator past `int`, a zero-length array, an enum with a fixed underlying type, an empty struct or union | accepted as clang accepts them in a system header; refused in the unit's own file (D782, D787, D810, D812). An enum with a value past `int` has the first of clang's types that holds them all, up to 64 bits, and so has each enumerator (D2208). A fixed enum is C23's, a `bool` one converting as `bool` does, unlike clang (D811); an empty record has size 0 and is not passed on Darwin arm64 (D813) |
+| an enumerator past `int`, an enum with a fixed underlying type and `{}` before C23 | read in every file, in silence; **Decided (Claude, 2026-12-24, D2495):** one rule for every extension: what clang reads in silence cmit does, what clang warns of by default cmit warns of, and `-pedantic-errors` makes each an error in clang's words, in the unit's own file and never in a header. An enum with a value past `int` has the first of clang's types that holds them all, up to 64 bits, and so has each enumerator (D2208). A fixed enum is C23's, a `bool` one converting as `bool` does, unlike clang (D811) |
+| a typedef repeated as the same type under C99 | clang's warning, but where either is in a header (D2495) |
+| a struct or union with no members, or of unnamed bit-fields alone; a flexible array as the only member | size 0 and alignment 1; the bytes of its bit-fields; size 0. A record that holds no value is not passed or returned on Darwin arm64 and copying one of size 0 moves nothing (D813, D2496). An item is never passed into one by brace elision |
+| an array of size 0, `int a[0]`, `int a[] = {}` | anywhere an array may be; as a member it has its element's alignment and starts the next bit-field afresh. As the last member it is used as a flexible one, and `-fcheck` does not hold an index to it (D2495) |
+| `(struct s)x`, `(union u)x` | a struct or union cast to its own type is its value; a union is cast to from the type of one of its named members, the first of that very type holding the value and the other bytes zero, and from no other type (D2496) |
+| `void *` to and from a pointer to a function | implicitly, wherever an assignment's conversion is made, in `==` and `!=`, and in a static initializer; the two arms of `?:` give `void *` with clang's warning (D2497) |
+| arithmetic on `void *` and on a pointer to a function; `sizeof` and `_Alignof` of either | the step is one byte, and `sizeof` is 1; the alignment is 1 and 4. `*p` of a `void *` is warned of and reads nothing. Two pointers to elements of size 0 differ by 0, with clang's warning (D2498) |
+| `x ?: y` | `x ? x : y` with `x` evaluated once (D2499) |
 | blocks (`^`) | not read: `__BLOCKS__` is never defined and a `^` declarator is refused (D817) |
 | `({ … })`, GNU's statement expression | in any file, inside a function: its value the last expression statement's, lvalue-converted; `break`, `continue`, `goto` and `return` leave it; nothing jumps into it; never a constant expression (D830–D832) |
 | `__label__` | refused: a label's scope is its function (D839) |
@@ -144,8 +151,8 @@ needs `bool` from `<dispatch/dispatch.h>`, which it includes only under `__BLOCK
 in `__TEXT,__oslogstring,cstring_literals` under a `__COUNTER__`-made label, and passes
 `&__dso_handle`, which EMIT's linker defines as the executable's header (D838).
 
-**Decided (Claude, 2026-12-16, D810–D817, D830–D839):** fixed enums and empty records are read in a
-header, transparent unions, the os_log builtins, statement expressions and named sections anywhere,
+**Decided (Claude, 2026-12-16, D810–D817, D830–D839):** fixed enums, empty records,
+transparent unions, the os_log builtins, statement expressions and named sections are read anywhere,
 blocks nowhere; each entry in `decisions.md` says where EMIT differs from clang and why.
 
 `time.h` is the SDK's. **`threads.h` (§7.26) is cmit's own, as libSystem has none**: each type is

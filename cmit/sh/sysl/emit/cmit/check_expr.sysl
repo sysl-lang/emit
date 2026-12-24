@@ -193,6 +193,7 @@ private operand(e: Expr, k: usize) -> Option[Expr] = e.kind match
     Binary(_, l, r) -> if k == 0 then Some(l) elif k == 1 then Some(r) else None
     Assign(_, t, v) -> if k == 0 then Some(t) elif k == 1 then Some(v) else None
     Cond(c, y, n) -> if k == 0 then Some(c) elif k == 1 then Some(y) elif k == 2 then Some(n) else None
+    CondOmitted(c, n, _) -> if k == 0 then Some(c) elif k == 1 then Some(n) else None
     Unary(op, x) -> if k == 0 && op != "&" && op != "++" && op != "--" then Some(x) else None
     _ -> None
 
@@ -211,6 +212,7 @@ private carried(e: Expr, v: Buf[EInfo]) -> u32 = e.kind match
             truth(v[0]) match
                 Some(yes) -> if yes then v[1].undef else v[2].undef
                 None -> 0
+    CondOmitted(_, _, _) -> if v[0].undef != 0 || truth(v[0]) != Some(false) then v[0].undef else v[1].undef
     Unary(_, _) -> v[0].undef
     _ -> 0
 end carried
@@ -263,6 +265,12 @@ impl Checker
 
                 operand(p.e, p.done.len()) match
                     Some(x) ->
+                        // Told between the operands it stands between, so that chained ones are told in order.
+                        p.e.kind match
+                            CondOmitted(_, _, colon) ->
+                                self.extension(colon, "use of GNU ?: conditional expression extension, omitting middle operand")
+                            _ -> ()
+
                         pending.push(p)
                         at = x
                         break
@@ -290,8 +298,16 @@ impl Checker
             self.binary(op, self.convert(v[0]), self.convert(v[1]), e.span)
         Assign(op, _, _) -> self.assign(op, v[0], self.convert(v[1]), e.span)
         Cond(test, _, _) -> self.conditional(test, self.convert(v[0]), self.convert(v[1]), self.convert(v[2]), e.span)
+        CondOmitted(test, _, _) ->
+            val c = self.convert(v[0])
+
+            self.conditional(test, c, c, self.convert(v[1]), e.span)
         Unary(op, x) ->
             val r = self.unary_of(op, self.convert(v[0]), e.span)
+
+            // Clang's warning, which it has neither for `&*p` nor for `sizeof *p`.
+            if op == "*" && is_void(r.ty) && self.unread.get(e.kind).is_none() then
+                self.pedwarn(e.span, s"ISO C does not allow indirection on operand of type '${self.show(self.convert(v[0]).ty)}'")
 
             if op == "*" then self.literal_element(r, x, from_int(0)) else r
         _ -> bad()
@@ -515,9 +531,11 @@ impl Checker
         // `expr` walks these itself, and a prefix operator but `& ++ --`.
         Binary(_, _, _) -> bad()
         Assign(_, _, _) -> bad()
-        Cond(_, _, _) -> bad()
+        Cond(_, _, _) | CondOmitted(_, _, _) -> bad()
         Cast(tn, x) -> self.cast(self.type_name_of(tn, e), x, e.span)
-        SizeofExpr(x) -> self.size_of_value(self.expr(x), e.span)
+        SizeofExpr(x) ->
+            self.unread.put(x.kind, true)
+            self.size_of_value(self.expr(x), e.span)
         SizeofType(tn) -> self.size_of_value(einfo(self.type_name_of(tn, e)), e.span)
         // Never evaluated, so a variable-length array's sizes are not (C11 §6.5.3.4p3).
         AlignofType(tn) -> self.alignment_of(self.type_name(tn), "_Alignof", e.span) match
@@ -540,21 +558,9 @@ impl Checker
                 self.err(e.span, "compound literal cannot be of variable-length array type")
                 return bad()
 
-            val t = self.object_initializer(ty, init, is_static, false)
-
-            if self.unsized_literal(t, e.span) then return bad()
-
-            EInfo(t, lvalue = true, stat = is_static)
+            EInfo(self.object_initializer(ty, init, is_static, false), lvalue = true, stat = is_static)
         StmtExpr(_) -> self.stmt_expr(e)
         Bad -> bad()
-
-    // Refuses the type `t` of a compound literal at `at` that is still an array of unknown size: `{}`
-    // gives it no elements to count (C23 §6.7.11p3).
-    private unsized_literal(*self, t: CType, at: Span) -> bool
-        if !(t.kind is TArray(_, None, None)) || !self.tables.target.std.at_least(CStd.C23) then return false
-
-        self.err(at, s"the compound literal has the incomplete type '${self.show(t)}'")
-        true
 
     // A compound literal with storage-class specifiers (C23 §6.5.3.6p3–p5, D1646) or an alignment
     // specifier (§6.7.6p2): an unnamed object that `SC T x = init` would declare where the literal
@@ -610,8 +616,6 @@ impl Checker
         s.ty = self.object_initializer(s.ty, init, is_static, false)
         s.align = self.specified_alignment(req, s.ty)
 
-        val unsized = self.unsized_literal(s.ty, e.span)
-
         if folding then
             self.cx_end(idx, true)
 
@@ -628,8 +632,6 @@ impl Checker
             self.cx_leaves = given.0
             self.cx_places = given.1
             self.cx_unions = given.2
-
-        if unsized then return bad()
 
         val reg = if is_register then self.register_use(true, e.span) else 0u32
 
@@ -879,6 +881,8 @@ impl Checker
         if op == "++" || op == "--" then return self.incdec(op, x, true, at)
 
         if op == "&" then
+            self.unread.put(x.kind, true)
+
             val v = self.expr(x)
 
             if is_error(v.ty) then return bad()
@@ -915,10 +919,6 @@ impl Checker
             val t = pointee(v.ty)
 
             if is_func(t) then return EInfo(t, stat = true)
-
-            if is_void(t) then
-                self.err(at, s"'*' cannot read through the pointer type '${self.show(v.ty)}'")
-                return bad()
 
             // What an address constant points to has one again (`&*p`, §6.6p10).
             return EInfo(t, lvalue = true, stat = v.addr)
@@ -982,9 +982,7 @@ impl Checker
 
         if !self.modifiable(v, op, at) then return bad()
 
-        if is_ptr(v.ty) && !self.tables.is_complete(pointee(v.ty)) then
-            self.err(at, s"'${op}' on a pointer to the incomplete type '${self.show(pointee(v.ty))}'")
-            return bad()
+        if is_ptr(v.ty) && !self.steps(pointee(v.ty), op, at) then return bad()
 
         if !is_scalar(v.ty) || is_nullptr(v.ty) then
             self.err(at, s"'${op}' needs an integer or a pointer, not '${self.show(v.ty)}'")
@@ -1044,15 +1042,19 @@ impl Checker
                     self.err(at, s"'-' between pointers to incompatible types '${self.show(a.ty)}' and '${self.show(b.ty)}'")
                     return bad()
 
-                if !self.tables.is_complete(pa) then
+                if !self.tables.steps(pa) then
                     self.err(at, s"'-' between pointers to the incomplete type '${self.show(pa)}'")
                     return bad()
 
-                // A difference counts elements, so it divides by their size: GNU's empty struct and a
-                // header's zero-length array have none (D813), and GCC refuses the same.
+                if is_void(pa) then
+                    self.extension(at, "arithmetic on pointers to void is a GNU extension")
+                elif is_func(pa) then
+                    self.extension(at, s"arithmetic on pointers to the function type '${self.show(pa)}' is a GNU extension")
+
+                // A difference counts elements, so it divides by their size, and GNU's empty struct and
+                // array of no elements have none: clang's warning, and the difference is 0 (D2498).
                 if self.tables.size_of(pa) == Some(u64(0)) then
-                    self.err(at, s"'-' between pointers to '${self.show(pa)}', whose size is 0: there is no count of elements between them")
-                    return bad()
+                    self.warn(at, s"subtraction of pointers to type '${self.show(unqual(pa))}' of zero size has undefined behavior")
 
                 return einfo(t_int_of(self.tables.target.ptrdiff_type))
 
@@ -1132,13 +1134,24 @@ impl Checker
         self.undefined_by(r, self.outside(s"${n}", t))
     end in_range
 
-    // `p + n` or `p - n`: a pointer to a complete object type.
-    private pointer_offset(*self, p: EInfo, n: EInfo, op: string, at: Span) -> EInfo
-        val to = pointee(p.ty)
-
-        if !self.tables.is_complete(to) then
+    // Whether `op` may move a pointer to `to`: over a complete object type, or, as GNU C has it, over
+    // `void` or a function, whose stride is 1 (`TypeTables.stride`). Reports why not.
+    private steps(*self, to: CType, op: string, at: Span) -> bool
+        if !self.tables.steps(to) then
             self.err(at, s"'${op}' on a pointer to the incomplete type '${self.show(to)}'")
-            return bad()
+            return false
+
+        if is_void(to) then
+            self.extension(at, "arithmetic on a pointer to void is a GNU extension")
+        elif is_func(to) then
+            self.extension(at, s"arithmetic on a pointer to the function type '${self.show(to)}' is a GNU extension")
+
+        true
+    end steps
+
+    // `p + n` or `p - n`.
+    private pointer_offset(*self, p: EInfo, n: EInfo, op: string, at: Span) -> EInfo
+        if !self.steps(pointee(p.ty), op, at) then return bad()
 
         EInfo(p.ty, addr = p.addr && n.value.is_some())
     end pointer_offset
@@ -1179,6 +1192,10 @@ impl Checker
 
             if equality && (a.is_null || b.is_null) then return einfo(t_int())
 
+            if equality && void_and_function(pa, pb) then
+                self.extension(at, s"equality comparison between function pointer and void pointer ('${self.show(a.ty)}' and '${self.show(b.ty)}')")
+                return einfo(t_int())
+
             self.err(at, s"'${op}' between pointers to incompatible types '${self.show(a.ty)}' and '${self.show(b.ty)}'")
             return bad()
 
@@ -1207,8 +1224,8 @@ impl Checker
         elif (op == "+=" || op == "-=") && is_ptr(t.ty) then
             if !is_integer(v.ty) then
                 self.err(at, s"'${op}' on a pointer needs an integer, not '${self.show(v.ty)}'")
-            elif !self.tables.is_complete(pointee(t.ty)) then
-                self.err(at, s"'${op}' on a pointer to the incomplete type '${self.show(pointee(t.ty))}'")
+            else
+                val _ = self.steps(pointee(t.ty), op, at)
         elif (op == "+=" || op == "-=" || op == "*=" || op == "/=") && is_arithmetic(t.ty) && is_arithmetic(v.ty) then
             ()
         elif !is_integer(t.ty) || !is_integer(v.ty) then
@@ -1222,7 +1239,11 @@ impl Checker
     assignable(*self, to: CType, v: EInfo, what: string, at: Span) -> bool
         val problem = self.assign_problem(to, v, what)
 
-        if problem == "" then return true
+        if problem == "" then
+            if !v.is_null && crosses(to, v.ty) then
+                self.extension(at, s"${what} of '${self.show(to)}' from '${self.show(v.ty)}' converts between void pointer and function pointer")
+
+            return true
 
         self.err(at, problem)
         false
@@ -1250,6 +1271,10 @@ impl Checker
             if is_ptr(v.ty) then
                 val lp = pointee(t)
                 val rp = pointee(v.ty)
+
+                // GNU C converts between the two, and clang looks at no qualifier on the way (D2497).
+                if void_and_function(lp, rp) then return ""
+
                 val fits = self.tables.compatible_unqual(pointed_uncv(lp), pointed_uncv(rp)) || (is_void(lp) && !is_func(rp)) ||
                     (is_void(rp) && !is_func(lp))
 
@@ -1265,7 +1290,8 @@ impl Checker
     // Argument `v`, written as `arg`, for a parameter of type `to` in a call with a prototype: as by
     // assignment (§6.5.2.2p7), or, for a transparent union (D814) the argument's type is not, to the
     // first member it may be assigned to — a pointer member takes a null pointer constant or a `void *`
-    // first — which `transparent` records for the lowering, as clang chooses it.
+    // first — which `transparent` records for the lowering, as clang chooses it. A function pointer does
+    // not go to a `void *` member: the union may have one of its own type further on.
     private argument(*self, to: CType, v: EInfo, arg: Expr, what: string)
         if self.tables.transparent_first(to).is_none() || is_error(v.ty) || self.tables.compatible_unqual(unqual(to), v.ty) then
             val _ = self.assignable(to, v, what, arg.span)
@@ -1279,7 +1305,7 @@ impl Checker
         for k in 0..<members.len()
             val m = members[k].ty
 
-            if (is_ptr(m) && null_or_void) || self.assign_problem(m, v, what) == "" then
+            if (is_ptr(m) && null_or_void) || (!crosses(m, v.ty) && self.assign_problem(m, v, what) == "") then
                 self.transparent.put(arg.kind, k)
                 return
 
@@ -1338,6 +1364,11 @@ impl Checker
 
             if (is_void(py) && !is_func(pn)) || (is_void(pn) && !is_func(py)) then return einfo(ptr_to(CType(TVoid, q)))
 
+            // Clang warns of these two, and gives them a `void *` without the qualifiers of either.
+            if void_and_function(py, pn) then
+                self.pedwarn(at, s"pointer type mismatch ('${self.show(y.ty)}' and '${self.show(n.ty)}')")
+                return einfo(ptr_to(t_void()))
+
         self.err(at, s"the branches of '?:' have incompatible types '${self.show(y.ty)}' and '${self.show(n.ty)}'")
         bad()
     end conditional
@@ -1354,6 +1385,8 @@ impl Checker
         if is_error(to) || is_error(v.ty) then return bad()
 
         if is_void(to) then return einfo(t_void())
+
+        if is_record(to) then return self.record_cast(to, v, x, at)
 
         if !is_scalar(to) then
             self.err(at, s"a cast to the type '${self.show(to)}', which is not a scalar type")
@@ -1428,12 +1461,48 @@ impl Checker
         EInfo(t, addr = v.addr || (is_integer(v.ty) && v.value.is_some() && !v.arith) || (is_nullptr(v.ty) && v.is_null), is_null = is_null)
     end converted_to
 
+    // The cast `(to)x` to a struct or union, neither of which C lets a cast name (§6.5.4p2) and GNU C
+    // does twice over: to the value's own type, which changes nothing, and to a union with a member of
+    // the value's type, which makes a union whose first such member holds it (D2496). The member is
+    // one of the union's own, not one of an anonymous member's, and its type the value's but for
+    // qualifiers: nothing is converted.
+    private record_cast(*self, to: CType, v: EInfo, x: Expr, at: Span) -> EInfo
+        val t = unqual(to)
+        val rec = t.kind match
+            TRecord(id) -> self.tables.records[id]
+            _ -> return bad()
+
+        if !rec.complete then
+            self.err(at, s"cast to incomplete type '${self.show(to)}'")
+            return bad()
+
+        if self.tables.same_type(t, unqual(v.ty)) then
+            self.extension(at, s"C99 forbids casting nonscalar type '${self.show(to)}' to the same type")
+            return einfo(t)
+
+        if !rec.is_union then
+            self.err(at, s"a cast to the type '${self.show(to)}', which is not a scalar type")
+            return bad()
+
+        for k in 0..<rec.members.len()
+            val m = rec.members[k]
+
+            if (m.width.is_none() || m.name != "") && !is_atomic(m.ty) && self.tables.same_type(unqual(m.ty), unqual(v.ty)) then
+                self.extension(at, "cast to union type is a GNU extension")
+                self.cast_members.put(x.kind, k)
+                return einfo(t)
+
+        self.err(at, s"cast to union type from type '${self.show(v.ty)}' not present in union")
+        bad()
+    end record_cast
+
     private size_of_value(*self, v: EInfo, at: Span) -> EInfo
         if is_error(v.ty) then return bad()
 
-        if is_func(v.ty) then
-            self.err(at, s"'sizeof' of the function type '${self.show(v.ty)}'")
-            return bad()
+        // GNU C counts 1 for either.
+        if is_void(v.ty) || is_func(v.ty) then
+            self.extension(at, s"invalid application of 'sizeof' to a ${if is_void(v.ty) then "void" else "function"} type")
+            return self.int_value(t_int_of(self.tables.target.size_type), 1)
 
         if v.bits.is_some() && v.lvalue then
             self.err(at, "'sizeof' of a bit-field")
@@ -1452,13 +1521,14 @@ impl Checker
 
     // The alignment of the type `t` that the operator `op` (`_Alignof`, or `_Alignas` of a type) asks
     // for, or `None` after a diagnostic at `at`: `t` must be a complete object type (C11 §6.5.3.4p1),
-    // an array of one giving its element's (p3).
+    // an array of one giving its element's (p3). GNU C counts 1 for `void`, and clang 4 for a function
+    // on every target.
     alignment_of(*self, t: CType, op: string, at: Span) -> Option[u64]
         if is_error(t) then return None
 
-        if is_func(t) then
-            self.err(at, s"'${op}' of the function type '${self.show(t)}'")
-            return None
+        if is_void(t) || is_func(t) then
+            self.extension(at, s"invalid application of 'alignof' to a ${if is_void(t) then "void" else "function"} type")
+            return Some(if is_void(t) then 1 else 4)
 
         if !self.tables.is_complete(t) then
             self.err(at, s"'${op}' of the incomplete type '${self.show(t)}'")
@@ -2066,7 +2136,15 @@ impl Checker
 
         val t = pointee(p.ty)
 
-        if !self.tables.is_complete(t) then
+        // Clang takes a subscript of a `void *`, a `void` lvalue as `*p` is, but none of a function
+        // pointer, though it takes the sum the subscript stands for.
+        if is_func(t) then
+            self.err(at, s"subscript of pointer to function type '${self.show(t)}'")
+            return bad()
+
+        if is_void(t) then
+            self.extension(at, "subscript of a pointer to void is a GNU extension")
+        elif !self.tables.is_complete(t) then
             self.err(at, s"'[ ]' on a pointer to the incomplete type '${self.show(t)}'")
             return bad()
 
@@ -2193,12 +2271,17 @@ impl Checker
                     self.err(init.span, s"illegal initializer type '${self.show(ty)}'")
                     return ty
 
-                // `{}`, which C17 has not: GNU's empty struct or union takes it, its only initializer
-                // (D812); anything else needs an item.
+                // `{}`, C23's and GNU's before it (D812, D2495). It gives an array of unknown size no
+                // elements to count, which makes it an array of size 0; a flexible member keeps the size
+                // it has.
                 if items.is_empty() then
-                    if !self.tables.is_empty_record(ty) && !c23 then self.err(init.span, "an initializer list needs at least one item")
+                    if !c23 then self.extension(init.span, "use of an empty initializer is a C23 extension")
 
-                    return ty
+                    return ty.kind match
+                        TArray(of, None, None) if self.init_depth == 0 ->
+                            self.extension(init.span, "zero size arrays are an extension")
+                            CType(TArray(of, Some(0), None), ty.q)
+                        _ -> ty
 
                 if self.char_array_name(ty).is_some() && items.len() == 1 && items[0].designators.is_empty() then
                     items[0].init.kind match
@@ -2474,17 +2557,16 @@ impl Checker
                         *i += 1
                         return
 
-                    // An empty struct or union holds nothing an item could go to: the item is not
-                    // passed on to the next member, as clang refuses it too (D812).
-                    if self.tables.is_empty_record(ty) then
-                        self.err(e.span, s"an initializer for '${self.show(ty)}', which has no members, needs braces of its own: '{}'")
-                        *i += 1
-                        return
+                // An empty struct or union, or an array of size 0, holds nothing an item could go to: the
+                // item is not passed on to the next member, as clang refuses it too (D812, D2495).
+                if self.tables.takes_no_item(ty) then
+                    val of = if is_array(ty) then "elements" else "members"
 
-                    val _ = self.fill(ty, items, i, false, 0, lead, is_static)
+                    self.err(e.span, s"an initializer for '${self.show(ty)}', which has no ${of}, needs braces of its own: '{}'")
+                    *i += 1
                     return
 
-                if is_array(ty) then
+                if is_record(ty) || is_array(ty) then
                     val _ = self.fill(ty, items, i, false, 0, lead, is_static)
                     return
 

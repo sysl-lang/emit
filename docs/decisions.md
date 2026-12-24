@@ -17402,3 +17402,72 @@ unknown one is warned of. Before an expression statement, a GNU list is refused,
 expression may follow it.
 **Alternatives:** *keep warning "ignored here" and take any statement* — programs cmit accepted would not
 compile with clang.
+
+## D2495. An extension is read wherever it stands, and `-pedantic-errors` is what refuses it
+*2026-12-24 · `cmit/…/check.sysl` (`extension`), `check_expr.sysl` · supersedes D782's, D787's, D810's and D812's restriction to a header; refines D2132*
+
+**Question:** cmit read an empty struct, an array of size 0, an enumerator past `int`, a fixed underlying type
+and a repeated typedef under C99 in a header only. Does the restriction still earn its place?
+**Choice:** no. One rule replaces the list: a GNU extension, or a later edition's feature, is read the same in
+every file. What clang 21 reads in silence cmit does; what clang warns of by default cmit warns of; and under
+`-pedantic-errors` each is an error in clang's words, in the unit's own file and never in a header, which is
+where clang looks away too. `{}` before C23 and `int a[] = {}` follow it. `int a[0]` as a last member is used
+as a flexible array, so `-fcheck` holds no index to a size of 0.
+**Why:** the restriction made a program's meaning depend on which file a declaration was in, and turned away
+programs clang and GCC build. The standard's own answer is a flag a user asks for, not a default.
+**Alternatives:** *keep the list* — each new header or suite adds to it. *Warn by default* — clang does not,
+and a warning on every use of an accepted feature is noise. *Refuse in strict modes (`-std=c17`)* — clang and
+GCC do not; `gnu17` and `c17` read the same.
+**Where cmit differs from clang:** under `-pedantic-errors` a struct holding, through an anonymous struct, one
+with a flexible array is let pass, as are `&p[2]` of a `void *` beyond the arithmetic it is told of, and a
+stray `;`. `__extension__` does not quiet it. An item too many is an error, not a warning.
+
+## D2496. A cast to a struct or union is a value of that type, made without converting
+*2026-12-24 · `cmit/…/check_expr.sysl` (`record_cast`), `lower_expr.sysl`, `lower.sysl` (`crosses_as_nothing`), `backend/…/cc_classify.sysl`*
+
+**Question:** what are `(struct s)x` and `(union u)x`, and what crosses a call when a record holds no value?
+**Choice:** the first is `x`, its type without qualifiers. The second is GNU's: the first named member whose
+type is the operand's own, qualifiers aside, holds it. Nothing is converted to fit, so `(union u)1L` needs a
+`long` member, and neither an anonymous struct's member nor an atomic one is offered. The union's other bytes
+are zero. A record with nothing but empty records, arrays of them and unnamed bit-fields is passed and
+returned as nothing even where it has bytes, as clang does; one of size 0 is copied by no operation.
+**Bug fixed with it:** a struct of floats ending in `float d[]` or `float d[0]` was classified a homogeneous
+float aggregate; AAPCS64 as clang reads it passes it in general registers.
+**Alternatives:** *leave the union's other bytes undefined, as clang may* — a zero costs one fill and makes the
+result the same at every level. *Convert to the first member that would take it by assignment* — GCC and clang
+do not, and which member is written would turn on a conversion the reader cannot see.
+**Where cmit differs from clang:** `static union u g = (union u)1;` is refused, as a constant expression has
+no such cast.
+
+## D2497. `void *` and a pointer to a function convert to each other as `void *` and an object pointer do
+*2026-12-24 · `cmit/…/types.sysl` (`crosses`), `check_expr.sysl`*
+
+**Question:** C gives no conversion between them; POSIX's `dlsym` and much C rely on one.
+**Choice:** clang's: implicit in initialization, assignment, argument, `return` and `==`/`!=`, silent, an
+extension under `-pedantic-errors`; no qualifier of the `void` is looked at. As the arms of `?:` they give a
+plain `void *` with "pointer type mismatch". A transparent union's `void *` member does not take a function
+pointer this way.
+**Alternatives:** *require a cast* — the refusal catches nothing on a target with one address space.
+**Where cmit differs from clang:** `<` between the two is refused; clang warns.
+
+## D2498. A step of a pointer to `void` or to a function is one byte; two pointers to elements of size 0 differ by 0
+*2026-12-24 · `cmit/…/types.sysl` (`stride`), `lower_expr.sysl` · supersedes D812's refusal of the difference*
+
+**Question:** what do `p + 1`, `p - q` and `sizeof` mean where the pointed-to type has no size, or size 0?
+**Choice:** GNU's 1 for `void` and for a function type, of alignment 1 and 4. A step from a function's address
+is a plain `ptr.add`: a function is no allocation with bytes, so `ptr.add.inbounds` would be poison. For elements of size 0 a step
+moves nowhere, and the difference, which C would have divide by 0, is the constant 0, both operands evaluated,
+with clang's warning that it is undefined.
+**Alternatives:** *emit the division, as clang does* — it gives 0 on AArch64, traps on another machine and is
+undefined to an optimiser; the same 0 as a defined answer costs less. *Refuse it, as D812 did* — clang warns.
+
+## D2499. `x ?: y` is a node of its own, its test's value used twice and evaluated once
+*2026-12-24 · `cmit/…/ast.sysl` (`CondOmitted`), `parse_expr.sysl`, `lower_expr.sysl`*
+
+**Question:** how is a conditional with no middle operand carried?
+**Choice:** as its own tree node, `CondOmitted(test, other)`. The checker types it as `x ? x : y`; the lowering
+evaluates `x` to a value, tests that value, and converts it to the result's type in the arm that keeps it. It
+folds where `x ? x : y` would. Only the last operand can be a discarded `nodiscard` call, since the first is
+used as the test.
+**Alternatives:** *rewrite it to `x ? x : y` in the parser* — `x` would be evaluated twice. *A hidden
+temporary* — a place no source names, for the optimiser to remove again.
