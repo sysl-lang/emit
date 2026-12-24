@@ -253,3 +253,37 @@ loop's start from the outer counter, which the cost now counts (D952). `bytes` i
 end-pointer test (`strb`, `cmp`, `b.eq`, `add`, `b`). The end pointer `p + (n - 1)` is worked out once
 before the loop, and those three instructions are the 8 bytes. That trades bytes for time, and the
 loop phase takes it by its cost model.
+
+## What loops do over and over — 2026-12-24
+
+Calls that only compute out of loops (D2541–D2543, D2546), constants out of loops (D2544), an `if` that picks as a
+`csel` (D2545) and branches past empty blocks (D2547), against the base `71868ef`. Cycles and retired instructions
+are `/usr/bin/time -l`'s, in millions, the median of seven runs.
+
+| program | cycles before | after | clang -O2 | instructions before | after | clang -O2 | size before | after | clang -O2 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bits` | 546 | 583 | 290 | 2211 | 2110 | 1117 | 408 | 400 | 252 |
+| `bytes` | 467 | 446 | 224 | 2375 | 1995 | 377 | 676 | 660 | 1052 |
+| `collatz` | 633 | 571 | 428 | 1208 | 1212 | 944 | 248 | 240 | 196 |
+| `crc32` | 921 | 921 | 704 | 2159 | 1608 | 820 | 488 | 464 | 612 |
+| `fib` | 379 | 377 | 201 | 1166 | 1166 | 889 | 256 | 252 | 256 |
+| `interp` | 653 | 583 | 429 | 5269 | 4427 | 2792 | 640 | 620 | 540 |
+| `matmul` | 419 | 464 | 260 | 2688 | 2664 | 992 | 472 | 460 | 540 |
+| `queens` | 407 | 144 | 120 | 769 | 261 | 230 | 436 | 656 | 612 |
+| `sieve` | 689 | 555 | 349 | 3255 | 2229 | 1066 | 380 | 324 | 964 |
+| `smallarr` | 117 | 122 | 90 | 204 | 202 | 123 | 360 | 356 | 268 |
+| `sort` | 656 | 657 | 600 | 762 | 736 | 713 | 784 | 772 | 652 |
+| `strhash` | 754 | 764 | 761 | 2485 | 2066 | 1725 | 476 | 452 | 372 |
+| `swap` | 47 | 47 | 43 | 167 | 165 | 108 | 384 | 380 | 280 |
+| `trees` | 800 | 795 | 669 | 3167 | 3166 | 2390 | 588 | 592 | 788 |
+| `vec3` | 60 | 62 | 64 | 152 | 140 | 148 | 304 | 296 | 272 |
+| geometric mean, or total | 1.49× | 1.37× | 1 | 1.90× | 1.61× | 1 | 6,900 | 6,924 | 7,656 |
+
+Compiling the fifteen takes 508 ms where it took 494, the best of five each, which is within the runs' spread.
+
+**Where a loop lands moves its cycles by up to a fifth.** `matmul` and `bits` read as slower above, though `matmul`'s
+inner loop is the same eight instructions. Linked after 0 to 15 words of padding, the least of three runs at each
+place, `matmul` took 398 to 495 before and 397 to 513 after, with medians of 476 and 473; `bits`' medians are 546 and
+553, `smallarr`'s 113 and 112, `vec3`'s 56 and 56. So a difference of one placement says little on this
+processor, and a claim of a few percent needs the sweep. The fast places of `matmul` are those where its loop begins four bytes
+past a multiple of eight, in both builds; what in the loop wants that is not established.

@@ -18333,3 +18333,31 @@ fault* — needs the fact that a pointer may be read, which nothing gives yet.
 **Why:** four operations is LLVM's own bound without a profile; a branch guessed right waits for neither side, so
 more would lose where branches are regular.
 **Revisit when:** a profile says how often a branch is guessed wrong.
+
+## D2546. A call that leaves its loop is not replaced by its body
+*2026-12-24 · `optimizer.md` § (e) · `opt/inline.sysl` (`calls_leave`)*
+
+**Question:** D2465's trial compares what the caller costs written down, with calls and with bodies. Unrolling
+(D2543) writes `queens`' call ten times before its loop, so the body looked the cheaper; inlined, it ran in every round.
+**Choice:** a trial first sees where the calls went. A function that only computes and is not one straight block keeps
+its call where the optimiser, given the call, puts it in fewer loops. Absorption (D2468) asks the same of a function
+whose one call is in a loop. The operations of one straight block leave as well as the call does, so it is
+inlined as before.
+**Alternatives:** *Weigh the trial's cost by loop depth* — changes every other answer the trial gives, whose
+promise is that code does not grow. *Move whole pure loops out of loops* — the better end, since body and call would then
+do equally well; the graph holds operations, not regions.
+**Revisit when:** a region that only computes can be moved.
+
+## D2547. Final code branches past the blocks that only jump
+*2026-12-24 · `mir.md` § Branches past empty blocks · `backend/straight.sysl`*
+
+**Question:** nearly every loop ended in two branches, `b.gt exit` and `b head`: allocation needs a block on the way back
+to put moves in, and when it puts none there the block is a jump. The encoder (D175) already inverts a
+branch whose taken side is next, but here the next block was the empty one.
+**Choice:** at `-O1` and above, after framing, a shared pass points each branch at an empty block's target,
+passing on what the block passed, and takes the block out of the body. The checkers of final code run after it.
+**Alternatives:** *In the encoder* — each target's own, and D175 keeps decisions out of it. *Never make the block* —
+whether it needs moves is known only once registers are. *A placement pass* (LLVM's) — still wanted, for loops whose way back
+does hold moves; it is a question of order, and this one is not.
+**Why:** the code is never longer: a branch that ends in neither neighbour is two branches either way.
+**Revisit when:** block placement exists.

@@ -1,6 +1,7 @@
 module sh.sysl.emit.opt
 
 import sysl.buf.{Buf, buf, buf_filled}
+import sysl.math.max
 import sh.sysl.emit.ir.*
 
 // The module phase's inliner (`docs/optimizer.md § (e)`, D266, D870–D879).
@@ -24,7 +25,8 @@ import sh.sysl.emit.ir.*
 // the struct's memory, the arithmetic a constant argument decides — only the optimiser can say. So the
 // calls it refuses, where an argument gives the optimiser something to work on, are asked of it: the
 // caller is optimised with the calls and with the bodies, and the bodies stay when the caller, less the
-// callees it was the only caller of, costs no more with them. The code never grows by the model's count.
+// callees it was the only caller of, costs no more with them. The code never grows by the model's count. A
+// function that only computes is not one of them where its call, left a call, leaves a loop (D2546).
 //
 // **Absorption** (D2468, D2469). After that walk and a removal, a function one call names and nothing else is
 // written where its call is: its body moves, and the call and the frame go. It is last so that a small
@@ -414,11 +416,11 @@ inline_calls(m: &Module, level: OptLevel, costs: Costs, verify: bool, rules: Buf
                         any = true
 
             // The rest that are worth the asking are tried (D2465).
-            val asked = candidates(m, k, edges[k], take, bodies, costs_of, comp, callers, costs, pm.budget)
+            var asked = candidates(m, k, edges[k], take, bodies, costs_of, comp, callers, costs, pm.budget)
 
             if !asked.is_empty()
                 val recursive = comps[usize(comp[k])].len() > 1 || edges[k].contains(f)
-                val (won, body, refused) = tried(pm, k, level, globals, take, any, bodies, asked, callers, recursive, &report)
+                val (won, body, refused) = tried(pm, k, level, globals, take, any, bodies, &asked, callers, recursive, &report)
 
                 if refused != "" then return (refused, report)
 
@@ -532,18 +534,29 @@ end tells
 // them when the caller optimised with them costs no more than it does with the calls, the callees that
 // go with their last call taken off; else the first half of them, and so on for `budget.trials` trials.
 // A body that would leave more of its own memory in `k`'s frame than D2469 allows is refused with them.
-// With them, what the optimiser made of `k` with those bodies in it, and the audit's refusal, or "".
-private tried(pm: &Manager, k: usize, level: OptLevel, globals: Buf[bool], take: Buf[bool], any: bool, bodies: Buf[Option[&Function]], asked: Buf[u32],
+// With them, what the optimiser made of `k` with those bodies in it, and the audit's refusal, or "". One whose
+// calls leave a loop while they are calls (D2546) is taken out of `asked` first.
+private tried(pm: &Manager, k: usize, level: OptLevel, globals: Buf[bool], take: Buf[bool], any: bool, bodies: Buf[Option[&Function]], asked: *Buf[u32],
     callers: Callers, recursive: bool, report: *InlineReport) -> (usize, &Function, string)
     val m = pm.m
     val own = m.funcs[k]
-    val (plain, before, held, wrong) = measured(pm, k, if any then inlined_into(m, own, take, bodies, pm.budget.places).0 else own, level, globals)
+    val start = if any then inlined_into(m, own, take, bodies, pm.budget.places).0 else own
+    val (plain, before, held, wrong) = measured(pm, k, start, level, globals)
 
     if wrong != "" then return (0, plain, wrong)
+
+    var left: Buf[u32] = buf()
+
+    for g in *asked
+        if !calls_leave(bodies[usize(g)].unwrap(), start, plain, g) then left.push(g)
+
+    *asked = left
 
     var n = asked.len()
 
     for _ in 0..<pm.budget.trials
+        if n == 0 then break
+
         var more = take.copy()
         var gone: u64 = 0
 
@@ -566,10 +579,38 @@ private tried(pm: &Manager, k: usize, level: OptLevel, globals: Buf[bool], take:
 
         n = n / 2
 
-        if n == 0 then break
-
     (0, plain, "")
 end tried
+
+// How many loops of `f` the call of function `g` in the most of them is in.
+private depth_of_calls(f: &Function, g: u32) -> u32
+    val flow = flow_of(f)
+    val forest = loop_forest(flow, dominators(flow))
+    var most: u32 = 0
+
+    for b in f.blocks
+        for i in b.insts
+            if f.inst_at(i).op == OpCall(FuncId(g)) && f.inst_at(i).nresults != 0
+                val at = forest.innermost[usize(defined_in(f, flow, f.inst_at(i).result(0)))]
+
+                if at != NONE then most = max(most, forest.loops[usize(at)].depth)
+
+    most
+
+// Whether a call of `callee` can leave a loop its body would stay in: it only computes, and not in one straight
+// block, whose operations would leave as the call does.
+private worth_moving(callee: &Function) -> bool =
+    callee.effects & ~EFF_COMPUTES == 0 && (callee.regions.len() != 1 || callee.blocks.len() != 1)
+
+// Whether function `g`, whose body is `callee`, is called in fewer loops in `body` than in `f`, which it was
+// optimised from (D2546). Such a call runs once where a body in its place would run every time round, so what the
+// two cost written down does not compare them.
+private calls_leave(callee: &Function, f: &Function, body: &Function, g: u32) -> bool
+    if !worth_moving(callee) then return false
+
+    val before = depth_of_calls(f, g)
+
+    before != 0 && depth_of_calls(body, g) < before
 
 // Function `k` when it is `f` optimised at `level`, what that costs, the bytes of its frame its own
 // memory takes, and the audit's refusal, or ""; the module is left as it was. The sessions are audited
@@ -603,10 +644,11 @@ private sole(callers: Callers, j: usize) -> bool = callers.goes[j] && callers.ca
 // Every function of `m` one call names and nothing else, written where that call is (D2468), callees
 // first, in place, as `inline_calls` left them and `prune` after it: how many were, and the refusal of a check of EMIT's own work, or "".
 // Left alone: what D875 never inlines, an edge inside a component, a body that would take its caller past
-// the budget of `level` in operations, and one that would leave more memory in its caller's frame than
-// D2469 allows.
-absorb_calls(m: &Module, level: OptLevel, costs: Costs, validation: Validation = validation_off()) -> (string, usize)
+// the budget of `level` in operations, one that would leave more memory in its caller's frame than
+// D2469 allows, and one whose call the optimiser takes out of a loop (D2546).
+absorb_calls(m: &Module, level: OptLevel, costs: Costs, validation: Validation = validation_off(), rules: Buf[Rule] = rule_table()) -> (string, usize)
     val n = m.funcs.len()
+    val globals = escaped_globals(m)
     val (comps, comp) = components(call_edges(m, true))
     val edges = call_edges(m, false)
     val callers = callers_of(m)
@@ -619,6 +661,7 @@ absorb_calls(m: &Module, level: OptLevel, costs: Costs, validation: Validation =
     pm.costs = costs
     pm.budget = budget_of(level)
     pm.validation = validation
+    pm.rules = rules
 
     for members in comps
         for f in members
@@ -626,6 +669,8 @@ absorb_calls(m: &Module, level: OptLevel, costs: Costs, validation: Validation =
             val recursive = members.len() > 1 || edges[k].contains(f)
             var size = m.funcs[k].insts.len()
             var any = false
+            // The caller optimised with its calls, made when one of them is in a loop.
+            var plain: Option[&Function] = None
 
             for g in edges[k]
                 val j = usize(g)
@@ -635,6 +680,16 @@ absorb_calls(m: &Module, level: OptLevel, costs: Costs, validation: Validation =
                 val more = m.funcs[j].insts.len()
 
                 if size + more > pm.budget.merged || !frame_takes(pm, j, if recursive then 0 else pm.budget.frame) then continue
+
+                if worth_moving(m.funcs[j]) && depth_of_calls(m.funcs[k], g) != 0
+                    if plain.is_none()
+                        val (body, _, _, wrong) = measured(pm, k, m.funcs[k], level, globals)
+
+                        if wrong != "" then return (wrong, absorbed)
+
+                        plain = Some(body)
+
+                    if calls_leave(m.funcs[j], m.funcs[k], plain.unwrap(), g) then continue
 
                 take[j] = true
                 bodies[j] = Some(m.funcs[j])

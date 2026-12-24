@@ -1027,7 +1027,7 @@ families of recurrences sharing one parameter; dropped parameters; the audit and
 D690–D700), and scoped unions (D401; not needed, D697); a recurrence whose step is computed in the loop, an unsigned count down, and
 anything of higher degree (D402); trip counts for steps other than ±1 and for loose tests against
 a value, and exits of plain-block loops (D403); rotation of plain-block cycles and of tests with
-effects (D400); block layout that makes a rotated latch one branch.
+effects (D400); a rotated latch that holds moves as one branch, which is block placement (one that holds none is, D2547).
 
 **Calls that differ only from trip to trip. Decided and built (Claude, 2026-12-24, D2543), in `opt/`'s
 `unroll.sysl`.** The skeleton pass `unroll` runs between `carry` and `egraph`. A counted loop inside another, whose body does
@@ -1222,7 +1222,8 @@ caller's frame, or any in a caller that recurses (D2469). A function that calls 
 its callees have; a call has its callee's. A `weak` definition and a declaration keep what they declare. A call
 that only computes (it may read, trap or not return, and does nothing else) is then a node of the session's graph: an equal
 call before it gives its result, and it leaves a loop that is certain to reach it. Parameter promises and the
-partitions a function touches are not built.
+partitions a function touches are not built. The trial of D2465 and the absorption of D2468 leave such a call a call where it
+leaves a loop its body would have stayed in (D2546).
 
 **Decided (Claude, 2026-12-24, D2545):** an `if` whose sides only work out a few cheap integers is a `select` for each of
 its results (`opt/choice.sysl`), on a target that has one.
@@ -1441,7 +1442,7 @@ Each claim has a test that can refute it. They go into `bench.md` as they become
 What EMIT will not match soon, stated plainly:
 
 - **Auto-vectorisation.** LLVM's vectorisers encode fifteen years of cases: interleaving,
-  epilogue loops, runtime alias checks, if-conversion, per-CPU costs. On kernels where they fire,
+  epilogue loops, runtime alias checks, if-conversion of loop bodies, per-CPU costs. On kernels where they fire,
   EMIT stays behind until (f), and for some time after.
 - **Tuned heuristics at scale.** Inlining, unrolling and layout decisions tuned over millions of
   lines of real code. Trial inlining is better founded but unproven on large programs.

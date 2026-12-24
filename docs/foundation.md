@@ -375,11 +375,12 @@ strengthens the foundation, not by run-time speed.
     (12 csmith programs cost 1.45 times as much, 1.16 times their `-O0`).
     Over the bench, `-O1` against `clang -O2` goes from 2.20 to 1.90 in instructions and from 1.76 to 1.52 in cycles.
     `bytes` and `strhash` retire 6 and 7 % more, in the same cycles: with a function's body in its caller, a pointer parameter is a
-    global's address, which the loop makes again each round. *Left, each its own item:* **(a)** move a call of a function that only
-    computes and always returns out of a loop, which needs D267's effect summaries (`queens`); **(b)** make a global's address once,
-    before the loop, as item 15 does a thread-local's (`bytes`, `strhash`); **(c)** `csel` for a two-way swap, and a loop's
-    closing moves with one copy fewer (`swap`); **(d)** drop an extension of a value whose upper bits are known,
-    at selection; **(e)** two 32-bit values in one register, which is SLP vectorisation in miniature.
+    global's address, which the loop makes again each round. *Left, each its own item:* **(a)** *done (D2541–D2543, D2546):* a call
+    of a function that only computes leaves a loop that is certain to reach it (`queens`); **(b)** *done (D2544):* a global's
+    address, and any constant that needs a register, is made once before the loop (`bytes`, `strhash`); **(c)** `csel` for a
+    two-way choice, *done for up to two results (D2545)*; a loop's closing moves with one copy fewer (`swap`); **(d)** drop an
+    extension of a value whose upper bits are known, at selection; **(e)** two 32-bit values in one register, which is SLP
+    vectorisation in miniature.
 
 ### Where EMIT stands against each peer, by design
 
