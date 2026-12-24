@@ -17071,3 +17071,82 @@ that links. Rows 49 and 71 stay one hosted-library gap under D1657.
 **Alternatives:** *cmit's own `<math.h>` functions* — a correctly rounded maths library inside the compiler,
 which D1657 already declined.
 **Why:** a macro that fails at the link is worse than a name that is not there.
+
+## D2430. Negation has one spelling: `sub.m 0, x` becomes `neg.m x`
+*2026-12-23 · `opt/rules.sysl` `negations` · `opt/recur.sysl` `derived` · `opt/memory.sysl` `lin_of` · Decided (Claude, 2026-12-23, D2430)*
+
+**Question:** cmit writes `-x` as `neg` and `0 - x`, `0u - x` as `sub` from 0, so half the negations of a
+program met no rule of `neg`, and on A64 made a 0 in a register first (`queens`, `crc32`).
+**Decision:** One rule, in every session, gives a negation the operation that says so. Beside it: a product
+by −1, `-(-x)`, `-(x - y)`, `x - (-y)` and `x + (-y)` are each one operation, in `wrap` and `poison.s`. The
+right side keeps `poison.s` only where both operations of the left side have it, because each then
+computes nothing the left does not (`x - y` fits and is not the minimum, so `y - x` fits); otherwise it wraps.
+The rules that wrap hold at every width by the generic tier, the others by the solver.
+Unsigned negations get the spelling and no more: `neg.poison.u x` is poison but at 0. `neg` has no `su` mode,
+so `sub.poison.su 0, x` becomes `neg.wrap x`. The loop phase and the memory analysis read `neg`, since
+they no longer see the `sub`.
+**Alternatives:** *Spell it `sub 0, x`* — a constant operand on every negation, and the derivation already
+turns a form's `0 - x` into `neg` (D1290). *Match both on each target* — every later rule twice.
+*Only in the back session* — the mid session would still miss `-(a - b)` in half its spellings.
+
+## D2431. A rule may be priced: offered only where a target's prices choose
+*2026-12-23 · `opt/rules.sysl` `Rule.priced` · `opt/graph.sysl` `offered` · Decided (Claude, 2026-12-23, D2431)*
+
+**Question:** `x * 9` and `x + (x << 3)` are equal and neither is simpler. Where is the second offered?
+**Decision:** A rule says that its right side is only another way to compute the left. Such a rule is offered
+on legal IR in a session with machine rules, whose prices come from the description, and nowhere else. The mid session counts one a
+node (D2371), so it would refuse every one and spend its few alternatives a value on them, hiding rules that
+simplify. A target without a legal `mul` has lowered it before this session, so it never sees them.
+The same test looks at a rule's root operation before it matches, which saves a match a rule a node.
+**Alternatives:** *A hard rewrite in A64's selector* — right for one target, invisible to the graph, and it
+loses `madd`. *A machine rule of A64 for each constant shape* — `add x, x, lsl #k` is already derived;
+what was missing is the equality, which holds on every target. *A second table* — the solver, the audit
+and the order test would each need to know of it.
+
+## D2432. A product by a constant next to a power of two is offered as a shift and one operation
+*2026-12-23 · `opt/rules.sysl` `products` · `opt/generic.sysl` `power_of` · Decided (Claude, 2026-12-23, D2432)*
+
+**Decision:** Four priced rules in each of the four modes: 2ᵏ−1 is `(x << k) - x`, 2ᵏ+1 is `x + (x << k)`,
+1−2ᵏ is `x - (x << k)`, −2ᵏ is `-(x << k)`. The right side always wraps: `8x - x` may leave the signed range on
+its way to a `7x` that fits, and nothing after selection reads a mode. On A64 the last three are one
+instruction for two. 2ᵏ−1 is two for two and as many bytes; the price is a tie, which goes to the refined side,
+an `lsl` and a `sub` for a `mov` and a `mul`, and no program retires more for it. `x * 31 + y` stays `mov` and
+`madd`, two against three. The amount is written `ctz` of the power, so the generic tier proves each rule at
+every width: it now takes `x << ctz P` as `x·P` for any term `P` over constants that the condition says is a power of two.
+z3 checks the same at 1, 8 and 16 bits for an unknown constant and at 32, 64, 100 and 128 for each power, there against the
+product that wraps, which implies the rule in every mode. At 32 bits it gives up on 2ᵏ−1 with the constant unknown.
+**Not offered:** −(2ᵏ+1), and products of two shifted operations (`x * 45`): on A64 the first is two
+instructions either way, and the second is a tie at best until a multiply's cost says otherwise. The
+description states a cost of 1 for `mul` as for all; stating its latency is a decision for all of its forms at once.
+**Not solved:** the mid session folds `(x * 100) * 3` to `x * 300`, one product for one, and keeps only that, so where `x * 100`
+is needed too the back session cannot see that `* 3` of it was one instruction. And legalisation widens an
+`i16` constant with zeros, so `x * -4` at 16 bits is `* 65532` when these rules look. Neither is worse than before.
+**Measured, D2430–D2433:** of the fifteen bench programs at `-O1`, `crc32` retires 6.8 % fewer instructions,
+`collatz` 3.5 %, `queens` 2.2 % and `swap` 1.8 %, the others the same within 0.2 % of noise; those four are 4 to 8
+bytes smaller, and none grows. At `-O0`, `crc32` 3.6 % and `queens` 1.5 %. No corpus program takes more code at any level.
+Compiling the bench at `-O1` retires 0.9 % less, 39 more rules included: the test of the root operation
+pays for them. Of eleven kernels, `clang -O2` is shorter in two: `-(a * b)` (`mneg`) and a 128-bit negation (`negs`, `ngc`).
+**Alternatives:** *Keep the mode where it survives* (2ᵏ+1) — a fact nobody reads, and a solver-only proof.
+
+## D2433. `neg` takes a shifted operand, as a form of A64's description
+*2026-12-23 · `a64/ops.sysl` `MNeg` · `describe.sysl`, `semantics.sysl`, `select.sysl` `alu` · Decided (Claude, 2026-12-23, D2433)*
+
+**Question:** `neg w0, w1, lsl #3` is `sub w0, wzr, w1, lsl #3`. A form of its own, or the zero register as an
+operand of the forms there are?
+**Decision:** `MNeg` gets the shift and amount `MAlu` has. Its rules are then derived like any other's:
+`neg.wrap (shl.mod %0, #1)` and the plain one at amount 0. The hand selector writes `sub` and `subs` from a constant 0 as `neg` and
+`negs`, which gives `-O0`, the trapping and flagged modes, and the low limb of a wide negation the same.
+**Alternatives:** *The derivation specialises every register operand of every form to a zero register* — it
+would also find `mneg` (`-(a * b)`) and `ngc`, and it doubles or triples the rules for a handful that are ever picked,
+with an operand kind the MIR does not have. Worth doing when a second such form is wanted.
+
+## D2434. An arithmetic form with a rotated operand computes nothing
+*2026-12-23 · `a64/semantics.sysl` `NO_ROTATE` · Decided (Claude, 2026-12-23, D2434)*
+
+**Question:** `MAlu`'s shift is any of four, but `add`, `sub`, `cmp` and `neg` have no `ror`: the encoding is
+unallocated. The description gave those forms a meaning, so rules were derived from them and
+`a + rotr(b, 5)` at `-O1` picked one, which the MIR check and the encoder then refused.
+**Decision:** The semantics of such a form is that there is no such instruction, so no rule is derived from
+it, and the reason stands in the list of refusals.
+**Alternatives:** *Split the shift kinds into two enums* — cleaner, and it changes every constructor of the
+logical and arithmetic forms alike; the refusal is one line a form and is tested.
