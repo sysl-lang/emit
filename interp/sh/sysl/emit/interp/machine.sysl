@@ -158,6 +158,8 @@ private struct Machine
     // label `k` is `LABEL_STEP * k` bytes into it.
     labels: Buf[u32] = buf()
     labels_of: Map[&Function, u32] = map()
+    // Whether what runs is a function an `init` or a `fini` names, alone: no other thread goes on meanwhile.
+    around: bool = false
 
     // The width of a pointer.
     pb(self) -> u32 = self.mem.ptr_bits
@@ -672,7 +674,7 @@ private struct Machine
 
         for k in 0..<self.funcs.len()
             if self.mem.at(self.funcs[k]).base == addr_of(p)
-                val g = self.m.funcs[k]
+                val g = self.m.func_called(FuncId(u32(k)))
 
                 // The call's signature may list arguments after the `...` of the function's (D420).
                 if !self.m.sig_reaches(s, g.sig) then return Err(RUb(6, s"@${g.name} is ${sig_text(self.m, g.sig)}, but the call says ${sig_text(self.m, s)}"))
@@ -1026,7 +1028,7 @@ private struct Machine
         for x in 0..<self.m.globals.len()
             val g = self.m.globals[x]
 
-            if g.thread_local
+            if g.thread_local && g.alias.is_none()
                 val a = self.mem.at(self.globals[x])
 
                 self.mem.alloc(s"@${g.name} of thread ${self.crew().threads.len() + 1}", AkGlobal, a.size, u64(self.global_align(g)), 0) match
@@ -1045,7 +1047,7 @@ private struct Machine
 
         for k in 0..<consts.len()
             self.m.consts[k] match
-                CAddr(_, SymGlobal(g), off) -> consts[k] = self.mem.moved(self.start(copies[g.ix()]), u64.wrap(off))
+                CAddr(_, SymGlobal(g), off) -> consts[k] = self.mem.moved(self.start(copies[self.m.aliased_global(g).ix()]), u64.wrap(off))
                 _ -> ()
 
         Ok((consts, locals))
@@ -1099,7 +1101,7 @@ private struct Machine
     private start_routine(self, p: IVal) -> Result[&Function, Res]
         for k in 0..<self.funcs.len()
             if self.mem.at(self.funcs[k]).base == addr_of(p)
-                val g = self.m.funcs[k]
+                val g = self.m.func_called(FuncId(u32(k)))
 
                 if sig_text(self.m, g.sig) != "(ptr) -> ptr" then return Err(RUb(6, s"@${g.name} is ${sig_text(self.m, g.sig)}, but a thread starts in a (ptr) -> ptr"))
 
@@ -1112,6 +1114,8 @@ private struct Machine
     // pthread function `name` on `args` (D2252). A thread `pthread_join` waits for has ended when it runs,
     // since a thread at a call that waits is not picked.
     private pthread(*self, name: string, args: Buf[IVal]) -> Res
+        if self.around then return RNotYet(s"@${name} is called by a function run before or after the program")
+
         self.go_many()
 
         val r = self.races()
@@ -1187,8 +1191,8 @@ private struct Machine
     private called_out(self, fr: Frame, i: InstId) -> Option[(&Function, []const ValueId)]
         val ids = fr.f.args(i)
         val (g, rest) = fr.f.inst_at(i).op match
-            OpCall(c) -> (self.m.func_at(c), ids)
-            OpTailCall(c) -> (self.m.func_at(c), ids)
+            OpCall(c) -> (self.m.func_called(c), ids)
+            OpTailCall(c) -> (self.m.func_called(c), ids)
             OpCallIndirect(s) -> self.callee(fr.vals[ids[0].ix()], s) match
                 Ok(g) -> (g, ids[1..])
                 Err(_) -> return None
@@ -1869,8 +1873,8 @@ private struct Machine
             OpRet -> return self.give_back(args)
             OpTrap -> return Some(ETrapped("trap", self.where(fr, i)))
             OpUnreachable -> return Some(EUndefined(5, "reached", self.where(fr, i)))
-            OpCall(callee) -> return self.call(fr, i, self.m.func_at(callee), args, false)
-            OpTailCall(callee) -> return self.call(fr, i, self.m.func_at(callee), args, true)
+            OpCall(callee) -> return self.call(fr, i, self.m.func_called(callee), args, false)
+            OpTailCall(callee) -> return self.call(fr, i, self.m.func_called(callee), args, true)
             OpCallIndirect(s) ->
                 var rest: Buf[IVal] = buf()
 
@@ -1918,14 +1922,14 @@ private struct Machine
         OpContinue(_) -> true
         OpLoop -> true
         OpRet -> self.frames.len() > 1
-        OpCall(g) -> self.m.func_at(g).is_defined() && !self.m.sig_at(self.m.func_at(g).sig).variadic
-        OpTailCall(g) -> self.m.func_at(g).is_defined() && !self.m.sig_at(self.m.func_at(g).sig).variadic
+        OpCall(g) -> self.m.func_called(g).is_defined() && !self.m.sig_at(self.m.func_at(g).sig).variadic
+        OpTailCall(g) -> self.m.func_called(g).is_defined() && !self.m.sig_at(self.m.func_at(g).sig).variadic
         _ -> false
 
     // Runs until the program ends or a limit is reached.
     run(*self) -> End
         loop
-            if self.many
+            if self.many && !self.around
                 self.schedule() match
                     Some(e) -> return e
                     None -> ()
@@ -1942,7 +1946,7 @@ private struct Machine
 
             val e = self.step(fr, i)
 
-            (if self.many then self.after(e) else e) match
+            (if self.many && !self.around then self.after(e) else e) match
                 Some(e) -> return e
                 None -> ()
     end run
@@ -2013,9 +2017,14 @@ private struct Machine
         Err(if addr == 0 then "its label is null" else s"${hex(addr)} is not a label of @${fr.f.name}")
 
     // Lays out every global, then every function's address and its labels', and writes the globals'
-    // initialisers; the run's end if one cannot be.
+    // initialisers; the run's end if one cannot be. An alias is laid out nowhere: the module is the whole
+    // program, so its place is its target's.
     lay_out(*self) -> Option[End]
         for g in self.m.globals
+            if g.alias.is_some()
+                self.globals.push(NO_OBJECT)
+                continue
+
             // A layout global takes its layout's size.
             val size = g.layout match
                 Some(l) -> self.m.layout_at(l).size
@@ -2030,9 +2039,19 @@ private struct Machine
                 Err(limit) -> return Some(EInconclusive(limit))
 
         for f in self.m.funcs
+            if f.alias.is_some()
+                self.funcs.push(NO_OBJECT)
+                continue
+
             self.mem.alloc(s"@${f.name}", AkFunc, 0, 4, 0) match
                 Ok(k) -> self.funcs.push(k)
                 Err(limit) -> return Some(EInconclusive(limit))
+
+        for x in 0..<self.globals.len()
+            self.globals[x] = self.globals[self.m.aliased_global(GlobalId(u32(x))).ix()]
+
+        for x in 0..<self.funcs.len()
+            self.funcs[x] = self.funcs[self.m.aliased_func(FuncId(u32(x))).ix()]
 
         val counts = self.label_counts()
 
@@ -2051,6 +2070,8 @@ private struct Machine
             self.consts.push(self.const_val(self.m.consts[k]))
 
         for x in 0..<self.m.globals.len()
+            if self.m.globals[x].alias.is_some() then continue
+
             self.initialise(self.m.globals[x], self.globals[x]) match
                 Some(e) -> return Some(e)
                 None -> ()
@@ -2173,6 +2194,46 @@ private struct Machine
         // Which of several goes first is a pick too.
         if self.many then self.crew().turn = SLICE
 
+        None
+
+    // Runs the function hook `h` names, before the program or after it (`docs/ir.md § Functions run around
+    // the program`), and what ended the run where it did not simply return. The calls the program was in
+    // when it called `exit` stay as they are: what they hold may still be reached.
+    run_hook(*self, h: Hook) -> Option[End]
+        val f = self.m.func_at(h.f)
+        val who = s"@${f.name}, which `${hook_name(h.time)}` names,"
+        val n = self.m.sig_at(f.sig).params.len()
+
+        if n > 0 then return Some(EError(s"${who} takes ${n} parameter${if n == 1 then "" else "s"}, and what the platform passes it is not interpreted"))
+
+        self.frames = buf()
+
+        self.new_frame(f, buf()) match
+            Ok(fr) -> self.frames.push(fr)
+            Err(e) -> return Some(e)
+
+        self.around = true
+
+        val e = self.run()
+
+        self.around = false
+
+        e match
+            EReturned(_) -> None
+            EExited(_) -> Some(EError(s"${who} calls `exit`, which is not interpreted there"))
+            _ -> Some(e)
+    end run_hook
+
+    // Every hook of time `t` in the order it runs in: what ended the run, where one did.
+    run_hooks(*self, t: HookTime) -> Option[End]
+        val hs = self.m.hooks_at(t)
+
+        for k in 0..<hs.len()
+            val e = self.run_hook(hs[if t == HkInit then k else hs.len() - 1 - k])
+
+            if e.is_some() then return e
+
+        self.frames = buf()
         None
 end Machine
 
@@ -2402,6 +2463,15 @@ run_func(m: &Module, name: string, args: Buf[IVal], opts: Options) -> Outcome
 
     run_func_with(m, name, given, opts).outcome
 
+// Runs the verified module `m` as a program whose entry function is `name`, which takes nothing: what each
+// `init` names, the function, and, when it returned or called `exit`, what each `fini` does. The outcome is
+// the entry function's, unless one of the others ended the run.
+run_program(m: &Module, name: string, opts: Options) -> Outcome
+    val entries: Buf[ThreadEntry] = buf()
+
+    entries.push(ThreadEntry(name, buf()))
+    run_threads_scripted(m, entries, opts, buf(), true).run.outcome
+
 // An argument of `run_func_with`: a value; the address of an object the run makes before the call,
 // holding `bytes`, every one defined, at alignment `align`; the address `offset` bytes into the object
 // an earlier argument, `index`, made; or the address `offset` bytes into global `index` of the module.
@@ -2470,7 +2540,7 @@ private runnable(m: &Module, name: string, args: Buf[RunArg]) -> Result[&Functio
     var found: Option[&Function] = None
 
     for k in 0..<m.funcs.len()
-        if m.funcs[k].name == name then found = Some(m.funcs[k])
+        if m.funcs[k].name == name then found = Some(m.func_called(FuncId(u32(k))))
 
     val f = found match
         Some(f) -> f
@@ -2503,8 +2573,9 @@ private runnable(m: &Module, name: string, args: Buf[RunArg]) -> Result[&Functio
     Ok(f)
 end runnable
 
-// `run_threads`, taking alternative `script[k]` at choice point `k`, and 0 past the script's end.
-run_threads_scripted(m: &Module, entries: Buf[ThreadEntry], opts: Options, script: Buf[u32]) -> Scripted
+// `run_threads`, taking alternative `script[k]` at choice point `k`, and 0 past the script's end; with
+// `program`, the module's `init`s run before the functions and its `fini`s after.
+run_threads_scripted(m: &Module, entries: Buf[ThreadEntry], opts: Options, script: Buf[u32], program: bool = false) -> Scripted
     if entries.is_empty() then return stopped_run(EError("no function was given to run"), buf())
 
     var fs: Buf[&Function] = buf()
@@ -2535,14 +2606,25 @@ run_threads_scripted(m: &Module, entries: Buf[ThreadEntry], opts: Options, scrip
 
     mc.mem.pad = opts.pad
 
-    mc.begin(fs, vals) match
-        Some(e) -> return stopped_run(e, mc.mem.places())
-        None -> ()
+    var e = EReturned(buf())
+    val early = if program then mc.run_hooks(HkInit) else None
 
-    val e = mc.run()
+    early match
+        Some(x) -> e = x
+        None ->
+            mc.begin(fs, vals) match
+                Some(e) -> return stopped_run(e, mc.mem.places())
+                None -> ()
+
+            e = mc.run()
+
+            if program && (e is EReturned(_) || e is EExited(_)) then e = mc.run_hooks(HkFini).unwrap_or(e)
+
     var images: Buf[MemImage] = buf()
 
     for x in 0..<m.globals.len()
+        if m.globals[x].alias.is_some() then continue
+
         val a = mc.mem.at(mc.globals[x])
 
         if !a.external then images.push(mc.image(a))
@@ -2568,11 +2650,11 @@ private val NO_OBJECT: u32 = 0xffffffff
 // How far apart two labels of a function that follow each other are: the least an A64 instruction takes.
 private val LABEL_STEP: u64 = 4
 
-// `emit run`: parses `text`, verifies it, and runs its entry function with no arguments.
+// `emit run`: parses `text`, verifies it, and runs it as a program (`run_program`).
 run_text(text: string, opts: Options) -> Outcome = parse_module(text, 64) match
     Err(d) -> Outcome(buf(), EError(s"the text does not parse: ${d.message}"), buf())
     Ok(m) ->
         val errors = verify_text(m)
 
         if errors != "" then Outcome(buf(), EError(s"the module does not verify: ${errors}"), buf())
-        else run_func(m, opts.entry, buf(), opts)
+        else run_program(m, opts.entry, opts)
