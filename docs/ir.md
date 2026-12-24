@@ -381,6 +381,17 @@ significant bit) or by widening its lanes.
 ordered float reductions by default. **Decided (Claude, 2026-12-10, D16):** `<n x i1>` is the mask,
 and a vector of lanes narrower than a byte has no memory form. Scalable vectors are D11 (Types).
 
+A **vector constant** is written with its type and its lanes, `<4 x i32> [1, 2, _, 4]`, a poison lane as
+`_`; it is an operand anywhere a value is, and a global's piece. One whose every lane is poison is the
+constant `poison`, so equal constants are one. **Decided (Claude, 2026-12-24, D2500).** A shuffle's mask is
+such a constant of `i32` lanes, held in the operation and not as an operand. **Decided (Claude, 2026-12-24,
+D2501).** `va.arg` reads a vector as the target's C passes one after the `...`; lanes that are not whole
+bytes are refused there as in memory. **Decided (Claude, 2026-12-24, D2502).**
+
+Built: the elementwise operations, `vec.splat`, `vec.extract`, `vec.insert`, `vec.shuffle`, `bitcast`, and
+plain `load` and `store`. The reductions, the masked `vec.load` and `vec.store`, `vec.gather` and
+`vec.scatter` are specified and not built: no front end makes them.
+
 ### Floating point
 
 `fadd` `fsub` `fmul` `fdiv` `frem` `fma` `fneg` `fabs` `fsqrt` `fmin` `fmax` `fminnum` `fmaxnum`,

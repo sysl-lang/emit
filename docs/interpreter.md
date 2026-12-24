@@ -97,7 +97,7 @@ into a loop.
 | `f32`, `f64` | its IEEE bits in an integer's words, a poison flag and a float mark; arithmetic in the format's own precision, rounding in the operation's mode and raising its flags (D542, D544); a NaN result by the rule above |
 | `f16`, `bf16`, `f128` | not interpreted: an operation reading or making one is refused by name |
 | `ptr` | an address, a provenance (an allocation, or none, or "wildcard over the exposed set" for `ptr.from_exposed` before it is resolved), and a poison flag |
-| vector | one of the above per lane |
+| vector | one of the above per lane, each with its own poison flag. An operation is done a lane at a time from lane 0, each as the scalar operation of its lanes; the first that traps or is undefined ends the run. **Decided (Claude, 2026-12-24, D2503)** |
 
 Poison is exact: an operation's result is poison by the IR's rules and no others, and `select`
 and `freeze` follow their own. `freeze` of poison picks zero, or a seeded random value under
@@ -106,7 +106,7 @@ is drawn from `sysl.rand`'s generator seeded with `--seed`, a 64-bit draw per wo
 word first, cut to the width.
 
 **Decided (Claude, 2026-12-10, D82):** an integer is its words, as a constant's, and one poison flag;
-a poison value's words are zero. A value of a type not interpreted (`f16`, `bf16`, `f128` and vectors)
+a poison value's words are zero. A value of a type not interpreted (`f16`, `bf16` and `f128`)
 has width 0, and an operation reading one is refused by name. **Decided (Claude, 2026-12-11,
 D300–D304):** an `f32` or `f64` is its bits in the same words with a float mark, so every operation
 that only moves a value keeps a NaN's payload; the rounding operations are the host's own arithmetic
@@ -194,7 +194,7 @@ and each piece is then written: a byte string's bytes at its offset, a constant 
 pattern, a pointer constant as pointer fragments with the provenance of its target, which may be a
 global defined later or a function. A poison constant leaves its bytes poison. A constant layout
 global is read-only as any constant global is; an `extern` one, with no pieces, has no bytes. A
-piece of a type not interpreted yet (a vector) ends the run as an error naming the global.
+vector is written lane by lane, a poison lane's bytes poison (D2503).
 
 ## The noalias promise
 

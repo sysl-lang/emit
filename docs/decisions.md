@@ -18255,3 +18255,106 @@ makes assignment sure; relaxing them is a change of allocator, not of a count. *
 optimiser* — `Costs` is what keeps the optimiser target-independent (D276).
 **Revisit when:** values read from outside the loop that live across a call are counted apart from the
 rest: `room` counts them against the destroyed registers, which carries too little rather than too much.
+
+## D2500. A vector constant is one constant, holding its lanes' constants
+*2026-12-24 · `ir/module.sysl` (`CVec`), `docs/ir.md` § Vectors*
+
+**Question:** `ir.md` specified vector operations and no way to write a constant vector.
+**Choice:** `<4 x i32> [1, 2, _, 4]`, a constant like any other: an operand, a global's piece. Its lanes are
+constants of the lane type, so an address may be one. One whose lanes are all poison is `poison` of the
+vector type, so that equal constants have one id.
+**Alternatives:** *build each from `vec.insert`* — then a constant is no constant, and a global can hold none.
+*The bits as one wide integer* — it has no poison lane and no address.
+
+## D2501. A shuffle's mask is a constant the operation holds, and a lane past the last is poison
+*2026-12-24 · `ir/ops.sysl` (`OpVecShuffle`), `docs/ir.md` § Vectors*
+
+**Question:** where `vec.shuffle`'s mask lives, and what a lane index out of range means.
+**Choice:** the mask is a vector constant in the operation, checked by the verifier, never an operand; a poison
+lane in it gives a poison lane. `vec.extract` and `vec.insert` take any index value, and one past the last
+lane gives poison and touches nothing.
+**Alternatives:** *a mask operand* — what a table lookup instruction takes is another operation with another
+cost, and every pass would have to ask which one it has.
+
+## D2502. `va.arg` reads a vector
+*2026-12-24 · `ir/verify.sysl`, `docs/ir.md` § Vectors*
+
+**Question:** whether a vector after the `...` is a value or bytes the front end places.
+**Choice:** a value: `va.arg <4 x i32>`, placed by the target's convention as every other argument is. Lanes
+that are not whole bytes are refused, as in memory.
+**Alternatives:** *the front end reads the list's bytes* — it would hold a second copy of the convention.
+
+## D2503. The interpreter does a vector operation as its scalar one, lane by lane
+*2026-12-24 · `interp/value.sysl`, `machine.sysl`*
+
+**Question:** how vectors run in the oracle.
+**Choice:** a vector value is its lanes, each a whole value with its own poison and provenance, and an operation
+runs the scalar one on each lane from lane 0; the first that traps or is undefined ends the run. A memory
+access is one access of the whole width, checked before any lane moves.
+**Alternatives:** *packed bits* — quicker, and a second definition of each operation to keep equal to the first.
+
+## D2504. The optimiser numbers vector operations and offers them no rule
+*2026-12-24 · `opt/graph.sysl`*
+
+**Question:** what the rules may do to a vector.
+**Choice:** equal operations are one node, and memory, promotion and placement treat a vector as any value. No
+rewrite rule is offered one: each is proved of one integer, and writes scalar literals.
+**Alternatives:** *lift each rule to lanes* — sound for the elementwise ones, once literals are splats and the
+solver's proof is stated for a lane; it is work of its own.
+
+## D2505. Vectors are legalised first, to whole registers, masks and carriers, or to scalars
+*2026-12-24 · `legal/vector.sysl`, `docs/mir.md` § Vectors*
+
+**Question:** what a target must hold for `<n x T>` of any `n` and `T` to compile.
+**Choice:** one step before every other, driven by the width of the target's one vector register. What it
+leaves is a register of exactly that width, a mask of as many lanes, and a carrier of 32 or 64 bits that only
+moves; everything an instruction does not do is done to the vector's own lanes as scalars, which the steps
+after it legalise as they do any scalar. A target with no register states nothing and gets correct code.
+**Alternatives:** *LLVM's per-type actions* (promote, widen, split, scalarise, each chosen by type and by
+operation) — dozens of combinations, each a place to be wrong. *64-bit registers as a second shape* — twice
+the instruction forms for nothing: a NEON operation costs the same at either width. *Pad with a neutral
+value, as `mir.md` asked* — it makes a padding lane's result right for the traps thought of; doing
+only the lanes there are needs no such argument.
+
+## D2506. A64's vectors live in a `q` class, and a call keeps none
+*2026-12-24 · `a64/regs.sysl`, `vector.sysl`, `backend/desc.sysl` (`saved_bits`)*
+
+**Question:** a callee keeps the low 64 bits of `v8`–`v15`, so a register file whose kept registers are either
+kept or not is wrong for a 128-bit value.
+**Choice:** a bank states how many bits a call keeps of a register. A value wider than that is, across a call, in memory
+while it runs, by the mechanism of D2487, and a frame saves only those bits. A mask is a register of
+all-ones and all-zeros lanes, which the comparisons give and `bsl` reads.
+**Alternatives:** *a register file with the upper halves as units of their own* — LLVM's way for some targets;
+exact, and two units on every vector write. *Spill each half apart* — no use saves a load.
+
+## D2507. How a vector crosses a call, and the homogeneous vector aggregate
+*2026-12-24 · `legal/vector.sysl` (`vec_pass`), `backend/cc_classify.sysl`, `docs/aarch64.md` § The calling convention*
+
+**Question:** what clang does on Darwin with vectors that are not the standard's short vectors.
+**Choice:** clang's rules, by its output, for every size and count of lanes, as `aarch64.md`'s table lists. The
+vector step turns each into the integers, floats and vectors of 8 and 16 bytes the convention knows, so the
+odd cases are one function and the classifier has no case for them. An HVA is one to four vectors of one size,
+8 or 16, whatever their lanes: AAPCS64 compares the containers.
+**Alternatives:** *the front end places them* — every front end would.
+
+## D2508. GNU's vector types are one IR vector each
+*2026-12-24 · `cmit/check_vector.sysl`, `lower_vector.sysl`, `docs/cmit.md` § Vectors*
+
+**Question:** what `vector_size` means in cmit.
+**Choice:** what clang 21 makes of it in C, its lax conversions between vectors of the same bytes and its
+refusals in its words. Each operator is one IR operation on whole vectors; a signed lane wraps, since clang
+emits its vector arithmetic without `nsw`. Constant vectors are folded in the checker, so a static object and
+a `constexpr` one may be made of them.
+**Alternatives:** *signed overflow undefined, as for `int`* — GNU documents vector arithmetic as wrapping only
+for unsigned lanes, but no compiler uses the difference, and programs lean on it. *Lower to scalars* — the
+legaliser does that where it must.
+
+## D2509. Where vectors differ from clang
+*2026-12-24 · `cmit/check_vector.sysl`, `docs/cmit.md` § Vectors*
+
+**Question:** which of clang's behaviours cmit does not follow.
+**Choice:** four. An `_Atomic` vector is refused: clang makes a library call or a wide atomic of it, and no
+program of the suites has one. Lanes of a `_BitInt` under 8 bits are refused: clang packs them, an unsettled
+layout. A negative size, which clang reads as an enormous one, and a vector of more than 65536 bytes are refused as
+"vector size too large". And types print without the typedef they were written with, as all of cmit's do.
+**Alternatives:** *follow clang in each* — the first two are the ones that would cost.
