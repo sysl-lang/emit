@@ -1,7 +1,7 @@
 module sh.sysl.emit.a64
 
-import sysl.buf.{Buf, buf}
-import sh.sysl.emit.ir.{Module, Sym, SymGlobal, SymFunc, BlockId}
+import sysl.buf.{Buf, buf, buf_filled}
+import sh.sysl.emit.ir.{Module, Sym, SymGlobal, SymFunc, SymLabel, BlockId}
 import sh.sysl.emit.backend.{NOREG, Field, fl, encode_pattern, signed_field}
 
 // AArch64's machine-code encoder (`docs/aarch64.md § Encoding`, D171–D178): final MIR in, a text
@@ -82,6 +82,7 @@ val P_CB: string = "s011010xiiiiiiiiiiiiiiiiiiittttt"
 val P_TB: string = "b011011xjjjjjiiiiiiiiiiiiiittttt"
 val P_RET: string = "1101011001011111000000nnnnn00000"
 val P_BLR: string = "1101011000111111000000nnnnn00000"
+val P_BR: string = "1101011000011111000000nnnnn00000"
 val P_BRK: string = "11010100001iiiiiiiiiiiiiiii00000"
 // `adrp`, its page left for a fixup.
 val P_ADRP: string = "1ll10000hhhhhhhhhhhhhhhhhhhddddd"
@@ -147,6 +148,8 @@ struct FuncCode derives Eq
     name: string
     at: u32
     size: u32
+    // Where each of its labels is, in bytes from its start.
+    labels: Buf[u32] = buf()
 
 // A module's code: its bytes, the fixups in them by ascending offset, and each defined function's place.
 struct TextSection
@@ -212,11 +215,14 @@ struct Body
     pieces: Buf[Piece]
     starts: Buf[u32]
     names: Buf[string]
+    // The piece each of the function's labels is at, by number.
+    labels: Buf[u32] = buf()
 
-// A function's resolved code, its fixups at section offsets.
+// A function's resolved code, its fixups at section offsets, and its labels in bytes from its start.
 struct Resolved
     words: Buf[u32]
     fixups: Buf[Fixup]
+    labels: Buf[u32] = buf()
 
 // The offset of every piece and, last, the end, with the branches `long` marks taking two words.
 private offsets(b: Body, long: Buf[bool]) -> Buf[i64]
@@ -281,7 +287,12 @@ resolve(b: Body, at: u32) -> Result[Resolved, string]
 
                 words.push(if kind == BkB then place_branch(b.name, b.names[usize(t)], block_at(b, offs, t) - from, word)? else br_place(kind, word, block_at(b, offs, t) - from))
 
-    Ok(Resolved(words, fixups))
+    var labels: Buf[u32] = buf()
+
+    for p in b.labels
+        labels.push(u32(offs[usize(p)]))
+
+    Ok(Resolved(words, fixups, labels))
 end resolve
 
 // `b` word `w` reaching `d` bytes to block `to` of function `f`, or the refusal: a function of more than
@@ -719,6 +730,8 @@ encode_op(op: MOp, d: []const PReg, u: []const PReg, wide: bool, ext: bool, out:
             FrFp -> add_imm(out, SzX, off < 0, d0s(d)?, 29, u64(if off < 0 then -off else off))
             _ -> Err("the frame object has no distance from sp")
         MAdr(sym, off) -> address(out, sym, off, ext, d)
+        MAdrLabel(f, k, off) -> address(out, SymLabel(f, k), off, false, d)
+        MBrLabel -> word(out, P_BR, [fl("n", uz(u, 0)?)])
         MTlv(sym, off) -> tlv_address(out, sym, off, d)
         MLdar(a, rcpc) -> word(out, if rcpc then P_LDAPR else P_LDAR, [fl("z", atomic_size(a)), fl("n", us(u, 0)?), fl("t", d0z(d)?)])
         MStlr(a) -> word(out, P_STLR, [fl("z", atomic_size(a)), fl("n", us(u, 1)?), fl("t", uz(u, 0)?)])
@@ -852,6 +865,18 @@ cond_branch(out: Buf[Piece], k: BrKind, w: u32, p: u32, taken: u32, fall: u32)
 private is_ext(m: &Module, sym: Sym) -> bool = sym match
     SymGlobal(g) -> g.ix() < m.globals.len() && m.globals[g.ix()].is_extern()
     SymFunc(f) -> f.ix() < m.funcs.len() && !m.funcs[f.ix()].is_defined()
+    SymLabel(_, _) -> false
+
+private val W_NOP: u32 = 0xd503201f
+
+// The longest dispatch a jump is given a copy of, in pieces. A dispatch is the `br` and whatever the
+// allocator had to reload before it; a program that computes more there than this is not threading.
+val DISPATCH_PIECES: usize = 32
+
+// Block `b` of `f` when it is a dispatch: it ends in the function's `br.label`.
+private is_dispatch(f: &MFunc, b: BlockId) -> bool = f.last(b) match
+    Some(i) -> f.inst_at(i).op == MBrLabel
+    None -> false
 
 // Function `f`'s code in pieces, its blocks in the order of its body, `reg` the register of each value.
 body_of(m: &Module, f: &MFunc, reg: Buf[PReg]) -> Result[Body, string]
@@ -865,55 +890,146 @@ body_of(m: &Module, f: &MFunc, reg: Buf[PReg]) -> Result[Body, string]
         place[order[p].ix()] = u32(p)
 
     var body = Body(f.name, buf(), buf(), buf())
+    val dispatch = dispatch_of(m, f, reg, place)?
+    // The piece the last label written is at.
+    var last: Option[u32] = None
+
+    if dispatch.is_some() then body.labels = buf_filled(dispatch.unwrap().labels.len(), 0)
 
     for p in 0..<order.len()
         val blk = f.block_at(order[p])
 
+        // Each label is an address of its own (D2458), so where two would be one place, a `nop` parts them:
+        // before a block that is several labels, and after one that has no code.
+        if dispatch.is_some()
+            for k in 0..<dispatch.unwrap().labels.len()
+                if dispatch.unwrap().labels[k] != u32(p) then continue
+
+                if last == Some(u32(body.pieces.len())) then body.pieces.push(PcWord(W_NOP))
+
+                last = Some(u32(body.pieces.len()))
+                body.labels[k] = u32(body.pieces.len())
+
         body.starts.push(u32(body.pieces.len()))
         body.names.push(if blk.name == "" then s"${p}" else blk.name)
 
-        for i in blk.insts
-            val n = f.inst_at(i)
-            var d: Buf[PReg] = buf()
-            var u: Buf[PReg] = buf()
+        // Every jump to it has its copy.
+        if dispatch.is_some() && dispatch.unwrap().at == u32(p) && dispatch.unwrap().dropped then continue
 
-            for k in 0..<n.nresults
-                d.push(reg[n.result(k).ix()])
-
-            for v in f.args(i)
-                u.push(reg[v.ix()])
-
-            var succs: Buf[u32] = buf()
-
-            for s in 0..<n.succ_len
-                succs.push(place[f.succ(i, s).block.ix()])
-
-            val wide = d.len() > 0 && class_wide(f.type_of(n.result(0)))
-            val ext = n.op match
-                MAdr(sym, _) -> is_ext(m, sym)
-                _ -> false
-
-            inst_pieces(n.op, d.view(), u.view(), wide, ext, u32(p), succs, body.pieces) match
-                Err(e) -> return Err("@" + f.name + ": " + mword(n.op) + ": " + e)
-                Ok(_) -> ()
+        block_pieces(m, f, reg, order[p], place, u32(p), dispatch, body.pieces)?
 
     Ok(body)
 end body_of
 
+// The block of a function that goes to its labels: its place in the layout, its code, the place of each
+// label, and whether each jump to it is given the code itself, and then whether it has none left of its own.
+private struct Dispatch
+    at: u32
+    pieces: Buf[Piece]
+    labels: Buf[u32]
+    copied: bool
+    dropped: bool
+
+// `f`'s dispatch, or none. A front end writes one, which every computed jump of the program goes to, so
+// that the graph has an edge a jump and one a label and not their product; and here each jump gets its
+// `br` back (D2456), at every level, because a processor predicts each from what followed it before.
+private dispatch_of(m: &Module, f: &MFunc, reg: Buf[PReg], place: Buf[u32]) -> Result[Option[Dispatch], string]
+    val order = f.regions[0].blocks
+
+    for p in 0..<order.len()
+        if !is_dispatch(f, order[p]) then continue
+
+        val i = f.last(order[p]).unwrap()
+        var d = Dispatch(u32(p), buf(), buf(), false, false)
+
+        for k in 0..<f.inst_at(i).succ_len
+            d.labels.push(place[f.succ(i, k).block.ix()])
+
+        block_pieces(m, f, reg, order[p], place, u32(p), None, d.pieces)?
+        d.copied = d.pieces.len() <= DISPATCH_PIECES
+        // The entry is where the function starts, and a label that is the dispatch itself is a place.
+        d.dropped = d.copied && p > 0 && !d.labels.contains(u32(p))
+
+        return Ok(Some(d))
+
+    Ok(None)
+end dispatch_of
+
+// The pieces of block `b` of `f`, at layout place `p`, a jump to `dispatch` given its code.
+private block_pieces(m: &Module, f: &MFunc, reg: Buf[PReg], b: BlockId, place: Buf[u32], p: u32, dispatch: Option[Dispatch], out: Buf[Piece]) -> Result[unit, string]
+    for i in f.block_at(b).insts
+        val n = f.inst_at(i)
+        var d: Buf[PReg] = buf()
+        var u: Buf[PReg] = buf()
+
+        for k in 0..<n.nresults
+            d.push(reg[n.result(k).ix()])
+
+        for v in f.args(i)
+            u.push(reg[v.ix()])
+
+        var succs: Buf[u32] = buf()
+
+        for s in 0..<n.succ_len
+            succs.push(place[f.succ(i, s).block.ix()])
+
+        val wide = d.len() > 0 && class_wide(f.type_of(n.result(0)))
+        val ext = n.op match
+            MAdr(sym, _) -> is_ext(m, sym)
+            _ -> false
+
+        inst_pieces(n.op, d.view(), u.view(), wide, ext, p, succs, dispatch, out) match
+            Err(e) -> return Err("@" + f.name + ": " + mword(n.op) + ": " + e)
+            Ok(_) -> ()
+    end for
+
+    Ok(())
+end block_pieces
+
 // The pieces of operation `op` at layout place `p`, its successors at the places `succs` holds.
-private inst_pieces(op: MOp, d: []const PReg, u: []const PReg, wide: bool, ext: bool, p: u32, succs: Buf[u32], out: Buf[Piece]) -> Result[unit, string]
+private inst_pieces(op: MOp, d: []const PReg, u: []const PReg, wide: bool, ext: bool, p: u32, succs: Buf[u32], dispatch: Option[Dispatch], out: Buf[Piece]) -> Result[unit, string]
     op match
         MB ->
-            if succs[0] != p + 1 then out.push(PcBranch(BkB, 0x14000000, succs[0]))
-
+            jump_pieces(out, p, succs[0], dispatch)
             Ok(())
         MBcond(c) ->
-            cond_branch(out, BkBcond, encode_pattern(P_BCOND, [fl("i", 0), fl("c", cond_code(c))])?, p, succs[0], succs[1])
+            cond_pieces(out, BkBcond, encode_pattern(P_BCOND, [fl("i", 0), fl("c", cond_code(c))])?, p, succs[0], succs[1], dispatch)
             Ok(())
         MCb(nz, sz) ->
-            cond_branch(out, BkCb, encode_pattern(P_CB, [fl("s", sf(sz)), fl("x", if nz then 1 else 0), fl("i", 0), fl("t", uz(u, 0)?)])?, p, succs[0], succs[1])
+            cond_pieces(out, BkCb, encode_pattern(P_CB, [fl("s", sf(sz)), fl("x", if nz then 1 else 0), fl("i", 0), fl("t", uz(u, 0)?)])?, p, succs[0], succs[1], dispatch)
             Ok(())
         _ -> encode_op(op, d, u, wide, ext, out)
+
+// The place code falling out of the block at place `p` reaches: the next, or the one after a dispatch that
+// has no code of its own.
+private falls_to(p: u32, dispatch: Option[Dispatch]) -> u32 = dispatch match
+    Some(x) -> if x.dropped && x.at == p + 1 then p + 2 else p + 1
+    None -> p + 1
+
+// Whether a jump to place `t` is a copy of the code of `dispatch`.
+private copies(dispatch: Option[Dispatch], t: u32) -> bool = dispatch match
+    Some(x) -> x.copied && x.at == t
+    None -> false
+
+// A jump from the block at place `p` to place `t`: nothing when it falls there, the dispatch's own code when
+// that is where it goes, else a `b`.
+private jump_pieces(out: Buf[Piece], p: u32, t: u32, dispatch: Option[Dispatch])
+    if copies(dispatch, t) then out.extend(dispatch.unwrap().pieces.view())
+    else if t != falls_to(p, dispatch) then out.push(PcBranch(BkB, 0x14000000, t))
+
+// A conditional branch as `cond_branch` writes it, a side that goes to the dispatch having the dispatch's
+// code after the branch to the other.
+private cond_pieces(out: Buf[Piece], k: BrKind, w: u32, p: u32, taken: u32, fall: u32, dispatch: Option[Dispatch])
+    if copies(dispatch, fall)
+        if !copies(dispatch, taken) then out.push(PcBranch(k, w, taken))
+
+        jump_pieces(out, p, fall, dispatch)
+    elif copies(dispatch, taken)
+        out.push(PcBranch(k, br_invert(k, w), fall))
+        jump_pieces(out, p, taken, dispatch)
+    else
+        cond_branch(out, k, w, falls_to(p, dispatch) - 1, taken, fall)
+end cond_pieces
 
 // The module's text section: each defined function's code, one after the other at 4-byte alignment.
 encode_module(fm: FinalModule) -> Result[TextSection, string]
@@ -936,6 +1052,6 @@ encode_module(fm: FinalModule) -> Result[TextSection, string]
             bytes.push(u8(w >> 24))
 
         fixups.extend(r.fixups.view())
-        funcs.push(FuncCode(f.name, at, u32(bytes.len()) - at))
+        funcs.push(FuncCode(f.name, at, u32(bytes.len()) - at, r.labels))
 
     Ok(TextSection(bytes, fixups, funcs))

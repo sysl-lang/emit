@@ -147,7 +147,9 @@ a `flag` mode gives a poison value and a poison flag (`ir.md § Integer arithmet
 and small integers reach nothing; in an address space smaller than 2²⁰ bytes the floor is a
 sixteenth of it, `0x1000` at 16 bits, so a 16-bit target's module still runs (**Decided (Claude,
 2026-12-17, D1216)**). Globals are laid out first, in the module's order, then a
-zero-byte allocation for each function's address; slots when their call starts; `alloca`s, heap
+zero-byte allocation for each function's address, then one for each function whose labels are named or
+gone to, an address four bytes on for each label (D2455): nothing may be read there, and `br.label` compares
+the address it is given with them; slots when their call starts; `alloca`s, heap
 allocations and marks when made. Each allocation leaves 16 bytes free before it and sits at a
 multiple of its alignment that is **never a multiple of twice it**, so an access stating more
 alignment than its allocation promises is misaligned from its first byte, whatever the run. A dead
@@ -229,7 +231,7 @@ and every one is built except item 7's reserved promises, `nonnull` and `readonl
 | 3 poison at a decision | every branch condition, selector, address, callee, length, `alloca` size, mark, host function argument, and byte a host function decides on |
 | 4 data race | in a run of several threads, every access against the earlier ones of the same bytes, by a vector clock per thread; both accesses are named (§ Threads) |
 | 5 `unreachable` | reaching it |
-| 6 a call that does not match its callee | the call's signature against the callee's |
+| 6 a call that does not match its callee, or a jump to no label | the call's signature against the callee's; the address `br.label` is given against its function's labels |
 | 7 a broken promise | `assume`; the ranges of a `copy` and a `memcpy` against each other; a runtime division's zero divisor and MIN / −1; every write against the last write of each byte and the `noalias` parameters in force (§ The noalias promise). `nonnull` and `readonly` are reserved (`ir.md` § Reserved promises and attributes, D970), so nothing checks them |
 | 8 poison in a trap mode | every operand of a `trap`-mode operation, a division's dividend and divisor included, before any overflow or zero check; the report names the first poison operand (`add.trap.s: operand 1 is poison`) |
 
@@ -463,7 +465,7 @@ EMIT can run it, holds every run to this interpreter's, and shrinks a program th
   - `if`, `loop` and `block` nested to a depth, loops carrying counters of one family (D1029),
     loops that start, step and are tested every way the loop phase reads (D2307), escapes by `break`
     and `continue`;
-  - diamonds, switches and loops of plain blocks;
+  - diamonds, switches, jumps to labels (one a function, D2455) and loops of plain blocks;
   - floats observed through their bits with NaN made one (D1015);
   - `trap` and `unreachable` in arms never taken.
 

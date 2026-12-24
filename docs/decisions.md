@@ -17402,3 +17402,120 @@ unknown one is warned of. Before an expression statement, a GNU list is refused,
 expression may follow it.
 **Alternatives:** *keep warning "ignored here" and take any statement* — programs cmit accepted would not
 compile with clang.
+
+## D2455. A computed jump is an operation, and a label is one of its targets
+*2026-12-23 · `ir/` `OpBrLabel`, `SymLabel`, `labels.sysl` · `ir.md § Labels as values` · Decided (Claude, 2026-12-23,
+D2455)*
+
+**Question:** GNU C's `&&label` and `goto *p` need the address of code inside a function as data. The IR has
+structured regions, and its blocks are free to be split, merged and moved. What is the jump, and what is
+the address of?
+**Decision:** a terminator, `br.label %p [0: ^a, 1: ^b]`, and a constant, `label(@f, k)`, that names the k-th
+target of `@f`'s one `br.label`. The address is of a way out of the jump, not of a block. Its targets take
+arguments like any branch's. An address that is no label of the function is undefined (item 6).
+**Alternatives:**
+- *LLVM's `indirectbr` and `blockaddress`* — the address names a block. So a block whose address is taken
+  can't be removed, merged or duplicated freely, a copied function keeps addresses into the first, edges into it
+  can't be split, and a pass that forgets this leaves an address of nothing (LLVM writes `inttoptr (i32 1)`).
+  Naming the edge has none of it: a pass that keeps a branch's targets in order, which every pass must, has kept
+  every address.
+- *An index and a jump table* — `&&l` as a small number, `goto *p` as a `switch` with its tail copied. It needs
+  no address of code, but each dispatch pays a load and an `add` more, a direct-threaded program (addresses in
+  the code itself) is no longer one, and `&&a + (t[i])` over a table of distances means nothing.
+- *One operation for each `goto *`* — N jumps by M labels are N × M edges, each with its arguments; CPython has
+  hundreds of each, and this shape is what made LLVM slow and then made it merge them.
+- *A tail call to a function for each label* — what clang's `musttail` interpreters do by hand. The locals
+  would have to become parameters; a front end can't do it for C as written.
+**Why:** it is the one form in which the rest of the compiler needs no rule about labels but that a branch's targets
+are in order.
+
+## D2456. Each jump to the dispatch is given the dispatch's code, as it is encoded
+*2026-12-23 · `a64/encode.sysl` (`dispatch_of`, `jump_pieces`, `DISPATCH_PIECES`) · `mir.md § Encoding and fixups` ·
+Decided (Claude, 2026-12-23, D2456)*
+
+**Question:** one `br.label` in a function, and one `br` for each `goto *`: who makes the copies?
+**Decision:** the encoder. A jump to the block that ends in `br.label`, by `b`, by either side of a condition, or
+by falling in, is written as that block's code, at every level, when it is at most 32 instructions.
+**Alternatives:** *Tail duplication before or after allocation* (LLVM) — LLVM merges every `indirectbr` and splits them
+again in its tail duplicator, by a heuristic with a limit on predecessors. When that limit came in with LLVM 19,
+CPython's interpreter lost its separate dispatches, and speed with them, with no word from the compiler.
+Copies before allocation bring back the N × M edges. *In the front end* — the same edges, for every pass.
+**Why:** after allocation the copy is only bytes: its registers are settled and no analysis sees it. The promise is
+about the shape of the code a programmer asked for, so it holds at `-O0` too, and is a rule and not a heuristic.
+The limit is there for a front end that puts work in the block; cmit's holds moves and the `br`.
+
+## D2457. The distance between two labels is a constant of initialisers
+*2026-12-23 · `ir/` `CLabelDiff` · `obj/assemble.sysl` (`fill_gaps`) · Decided (Claude, 2026-12-23, D2457)*
+
+**Question:** the GCC manual's position-independent table, `static const int t[] = { &&a - &&a, &&b - &&a };`.
+**Decision:** `iN label.diff(@f, j, k)`, both labels of one function, in an initialiser only, written into the
+data when the object is assembled, and refused there if it does not fit `iN`. A load of one is not folded.
+**Alternatives:** *`ptr.diff` of any two addresses* (D12's form) — it needs a pair of relocations, and for two labels
+of one function there is nothing to relocate; it is still to be built for the rest. *A constant in code too* — an
+operand whose size is not known until the code around it is encoded, for something no program needs.
+
+## D2458. Every label has an address of its own
+*2026-12-23 · `a64/encode.sysl` · `obj/assemble.sysl` (`label_offset`) · Decided (Claude, 2026-12-23, D2458)*
+
+**Question:** `a: b:` puts two labels at one place. Are `&&a` and `&&b` equal?
+**Decision:** no. Labels are distinct, as objects are, and the encoder parts two that meet with a `nop`. In a
+function left with no `br.label`, label k is k + 1 bytes into it: nothing goes there.
+**Alternatives:** *Equal when they meet* (LLVM, GCC) — equality then depends on what the optimiser merged, so a
+program that compares labels (`if (op == &&halt)`) may change its meaning with the level. The manual warns of it.
+**Why:** `cmp.eq` of two different labels can be folded, the interpreter and the machine agree, and the price is
+4 bytes where two labels truly meet.
+
+## D2459. A function with a `br.label` is not inlined
+*2026-12-23 · `opt/inline.sysl` (`inlinable`) · Decided (Claude, 2026-12-23, D2459)*
+
+**Decision:** a copy would have labels of its own while the tables name the first function's, so it is
+refused, `inline.always` included. A function whose labels are only named is inlined: the names still mean its own.
+**Alternatives:** *Copy the tables with the body* — a `static` table is one object, whose address the program may hold.
+LLVM and GCC refuse the same.
+
+## D2460. `&&label` and `goto *e` in cmit
+*2026-12-23 · `cmit/check_stmt.sysl` (`computed_gotos`), `cmit/lower_stmt.sysl` (`goto_star`, `finish_dispatch`) ·
+`cmit.md § Labels as values` · Decided (Claude, 2026-12-23, D2460)*
+
+**Decision:** a function with either is lowered as plain blocks, as one with a `goto` is. Its labels are numbered in the
+order they are taken; each `goto *` jumps to one block with the address as its parameter. What clang refuses
+is refused in its words. A jump out of a variable-length array's scope gives the array back: at the jump where the
+labels are all at one depth, and otherwise in a block before each label, which reads the mark it needs from a slot.
+**Alternatives:** *Leave the arrays until the function returns* (clang and GCC, whose stack grows by an array at each
+such jump) — a loop that leaves an array's scope by `goto *` then runs out of stack.
+
+## D2461. Arithmetic on `void *` steps by a byte
+*2026-12-23 · `cmit/check_expr.sysl` (`steps`), `cmit/lower.sysl` (`size_of`) · Decided (Claude, 2026-12-23, D2461)*
+
+**Question:** `&&a - &&b` and `goto *(&&a + t[i])`, the manual's own examples, are arithmetic on `void *`, which cmit
+refused as ISO C does.
+**Decision:** `+`, `-`, their assignments, `++`, `--` and the difference of two take `void` as one byte, for every
+`void *`. `p[i]`, `*p`, `sizeof(void)` and arithmetic on a function pointer stay refused.
+**Alternatives:** *Only on a label's address* — the type is `void *` once it is in a variable, so the rule could not be
+stated about types. *All of GNU's rule* — `sizeof(void)` as 1 hides a mistake, and nothing here needs it.
+**Why:** every compiler of C on this platform takes it, and real programs use it.
+
+## D2462. Which differences are constants in C
+*2026-12-23 · `cmit/check_expr.sysl` (`EInfo.gap`), `cmit/lower_init.sysl` (`gap_const`) · Decided (Claude, 2026-12-23,
+D2462)*
+
+**Decision:** in a static initializer, a difference of two labels of the function, between pointers to a type of one
+byte or integers as wide as a pointer, cast or not, into an integer object no wider than a pointer. It is no integer
+constant expression, and an operator on it is refused, as clang refuses it.
+**Alternatives:** *A difference of `int *` too* — clang takes it and writes the bytes undivided, which is not what the
+operator means at run time.
+
+## D2463. What a dispatch computes for its labels goes down to them
+*2026-12-24 · `a64/labels.sysl` (`sink_dispatch`) · `mir.md § Encoding and fixups` · Decided (Claude, 2026-12-24, D2463)*
+
+**Question:** D345 writes a value used on two paths once, above them. Under a `br.label` that is the dispatch: in a
+17-instruction interpreter each jump computed `sp - 4`, `sp - 8`, `pc + 2` and three more that few labels read, and in a
+large one the dispatch would pass D2456's limit and every jump would share one `br` again.
+**Decision:** as a function with a `br.label` is selected, a value the dispatch makes from its operands alone and does
+not read is computed at the start of each block the dispatch immediately dominates and under which it is read. Loads, flag
+setters and arguments stay, and so does everything where the dispatch touches the floating-point environment.
+**Alternatives:** *Raise the limit* — each jump then does every label's work. *In the optimiser's placement* — the
+better place in the end, for D345 costs a `switch` with many ways the same; but a node is written once there,
+two sessions would each have to do it, and it changes the code of programs that have no label. It is worth an item of
+its own, measured on `bench/programs/interp.c`. *Not sharing values across labels in the graph* — loses the sharing
+inside one label's code, and the hoisting of what is the same on every turn.

@@ -129,6 +129,8 @@ with what cmit does, not what clang does (D760):
 | blocks (`^`) | not read: `__BLOCKS__` is never defined and a `^` declarator is refused (D817) |
 | `({ … })`, GNU's statement expression | in any file, inside a function: its value the last expression statement's, lvalue-converted; `break`, `continue`, `goto` and `return` leave it; nothing jumps into it; never a constant expression (D830–D832) |
 | `__label__` | refused: a label's scope is its function (D839) |
+| `&&label` and `goto *e`, GNU's labels as values | in any file; § Labels as values (D2460, D2462) |
+| arithmetic on `void *` | `+`, `-`, `+=`, `-=`, `++`, `--` and a difference step by one byte; `p[i]`, `*p`, `sizeof(void)` and arithmetic on a function pointer stay refused (D2461) |
 | `__COUNTER__` | 0, then one more at each expansion in the unit (D833) |
 | `section("segment,section[,type]")` | an object of static storage duration placed there, the type `regular` or `cstring_literals`; on a function, a local, or in a section EMIT fills itself, refused (D834) |
 | `internal_linkage` | `static`, on the first declaration (D835) |
@@ -303,7 +305,7 @@ cmit keeps C's structure where C has it:
 | `switch` | a `block` region whose body is plain blocks: a `switch` terminator to one block per case, fall-through as a branch to the next, `break` as a `break` out of the region |
 | `return` | `ret` |
 | a `case` or `default` label inside an `if` or a loop of its `switch` | the same region, in which the statements are plain blocks too, but for a loop holding no such label, which keeps its regions |
-| `goto`, labels | the function's statements are lowered as **plain blocks throughout**, each label a block of its name; its expressions keep their `if` regions (`?:`, `&&`), which no jump enters or leaves |
+| `goto`, `goto *e`, `&&label`, labels | the function's statements are lowered as **plain blocks throughout**, each label a block of its name; its expressions keep their `if` regions (`?:`, `&&`), which no jump enters or leaves |
 
 The IR's `continue` goes to the loop's head, but C's `continue` must still run a `for`'s step and a
 `do`'s test. So the C body sits in a `block` region of its own, `'body`. A C `continue` is a `break`
@@ -368,6 +370,35 @@ again: its own labels decide its own shape.
 Code after a terminator is not lowered, since nothing reaches it, unless a label inside it can be
 jumped to: any label where the function has a `goto`, and otherwise a `case` of the `switch` around it
 (D109, D2321).
+
+### Labels as values
+
+`&&label` is a `void *`, the constant `label(@f, k)`, where the labels a function takes are numbered in the
+order they are first taken. Each `goto *e` jumps to one block, `^dispatch(%p: ptr)`, which holds the
+function's one `br.label`; the back end gives each jump there a `br` of its own (`ir.md § Labels as
+values`, D2455, D2456). `goto *&&l` is `goto l`, as in clang.
+
+- **Checked** as clang checks it. The label must be the function's own; the operand converts to `const void *`
+  as an assignment would; a `goto *` in a function that takes no label is refused; and one that could reach
+  a label in the scope of a variable-length array it is outside of, or inside a statement expression it is
+  outside of, is refused at the `goto`, whatever its operand's value would be.
+- **Arrays.** A jump out of a variable-length array's scope gives its storage back. Where every label
+  taken is in the scope of as many arrays, the jump does it before it goes. Where they differ, each jump leaves the marks
+  in slots, and each label is reached through a block of its own, `^to.<label>`, that restores the one it needs.
+- **In a static initializer**, `&&l`, `&&l + n`, and the difference of two labels of the function, `&&a - &&b`,
+  into any integer type no wider than a pointer. The difference may be of `void *`, `char *` or integers as
+  wide as a pointer, and may be cast. It is a constant only by itself: nothing is computed from one, and it is no
+  integer constant expression. A distance too large for its object is refused when the object is assembled.
+
+**Not as clang:** two labels at one place have different addresses (D2458). `(int *)&&a - (int *)&&b` in a static
+initializer is refused, where clang writes the distance undivided. `&&a == &&b`, `&&a ? x : y`, and `&&a` as a
+`bool` or an integer in a static initializer are refused, as they are for the address of an object. Nothing
+warns of a label's address that is returned.
+
+**Decided (Claude, 2026-12-23, D2460):** the lowering. **Decided (Claude, 2026-12-23, D2461):** arithmetic
+on `void *`. **Decided (Claude, 2026-12-23, D2462):** differences.
+
+### The end of a function
 
 A function whose end is reached returns: nothing from a `void` function or through `sret`, 0 from
 `main` (§5.1.2.2.3), and poison from any other, since using that value is undefined (§6.9.1p12).

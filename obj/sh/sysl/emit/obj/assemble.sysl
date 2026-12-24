@@ -3,8 +3,8 @@ module sh.sysl.emit.obj
 import sysl.buf.{Buf, buf, buf_filled}
 import sysl.math.max
 import sysl.slices.align_up
-import sh.sysl.emit.ir.{Module, Global, Sym, SymGlobal, SymFunc, Const, CInt, CFloat, CNull, CPoison, CAddr, PvBytes, PvConst,
-                        Linkage, LkInternal, LkExport, LkWeak, LkCommon}
+import sh.sysl.emit.ir.{Module, Global, Sym, SymGlobal, SymFunc, SymLabel, FuncId, Const, CInt, CFloat, CNull, CPoison, CAddr, CLabelDiff,
+                        PvBytes, PvConst, Linkage, LkInternal, LkExport, LkWeak, LkCommon}
 
 // A module's object (D179, D184): the code a target encoded, its functions' places and its references,
 // with the module's globals laid out as data. Written once for every target and format: the target gives
@@ -28,6 +28,9 @@ struct FuncPlace derives Eq
     name: string
     at: u64
     size: u64
+    // Where each of its labels is, in bytes from its start (D2458); none for a function whose code goes
+    // to no label.
+    labels: Buf[u32] = buf()
 
 // A module's code as a target encoded it.
 struct Code
@@ -43,14 +46,27 @@ struct DataPtr derives Eq
     to: Sym
     addend: i64
 
+// The distance between two labels of a function in a global's bytes (D2457): at `at`, `bytes` bytes of the
+// place of label `to` of `f` less that of its label `from`.
+struct LabelGap derives Eq
+    at: u64
+    bytes: u32
+    f: FuncId
+    to: u32
+    from: u32
+
 // One global's bytes, the pointers in them, the section kind they choose, and its size. A global of the
 // zero section carries no bytes, only its size (D201): its section is zero-fill and writes none, so a
-// large array of zeros costs nothing to assemble.
+// large array of zeros costs nothing to assemble. `gaps` are bytes known once the code is, zero here.
 struct GlobalData
     bytes: Buf[u8]
     ptrs: Buf[DataPtr]
     kind: SecKind
     size: u64
+    gaps: Buf[LabelGap] = buf()
+
+    // Whether every byte is zero and stays so.
+    is_zero(self) -> bool = self.ptrs.is_empty() && self.gaps.is_empty() && self.bytes.all((x) -> x == 0)
 
 private bind_of(l: Linkage) -> Bind = l match
     LkInternal -> BdLocal
@@ -58,7 +74,35 @@ private bind_of(l: Linkage) -> Bind = l match
     LkWeak -> BdWeak
     LkCommon -> BdGlobal
 
-// Constant `c`'s bytes at `at` of `out`, little-endian; an address leaves zeros and a pointer.
+// How far label `k` is from the start of `labels`' function. Where no code goes to a label it is no place in
+// the code, and its address only has to be its own.
+private label_offset(labels: Buf[u32], k: u32) -> i64 = if usize(k) < labels.len() then i64(labels[usize(k)]) else i64(k) + 1
+
+// Where function `f` of `m` has its labels in `code`.
+private labels_of(m: &Module, code: Code, f: FuncId) -> Buf[u32]
+    for p in code.funcs
+        if p.name == m.func_at(f).name then return p.labels
+
+    buf()
+
+// Writes the gaps of `d`, global `name`'s bytes, from where `code` has its labels; or why one does not fit.
+private fill_gaps(m: &Module, code: Code, name: string, d: GlobalData) -> Result[unit, string]
+    for g in d.gaps
+        val labels = labels_of(m, code, g.f)
+        val n = label_offset(labels, g.to) - label_offset(labels, g.from)
+        val bits = i64(g.bytes) * 8
+
+        if bits < 64 && (n >= i64(1) << (bits - 1) || n < -(i64(1) << (bits - 1)))
+            return Err(s"@${name}: labels ${g.to} and ${g.from} of @${m.func_at(g.f).name} are ${n} bytes apart, which does not fit ${bits} bits")
+
+        for j in 0..<g.bytes
+            d.bytes[usize(g.at + u64(j))] = u8(u64.wrap(n >> i64(if j < 8 then 8 * j else 63)) & 0xff)
+
+    Ok(())
+end fill_gaps
+
+// Constant `c`'s bytes at `at` of `out`, little-endian; an address leaves zeros and a pointer, and a
+// distance between labels zeros and a gap.
 private put_const(m: &Module, out: GlobalData, at: u64, c: Const)
     c match
         CInt(t, w) ->
@@ -70,6 +114,7 @@ private put_const(m: &Module, out: GlobalData, at: u64, c: Const)
         CNull(_) -> ()
         CPoison(_) -> ()
         CAddr(_, s, off) -> out.ptrs.push(DataPtr(at, s, off))
+        CLabelDiff(t, f, to, from) -> out.gaps.push(LabelGap(at, u32(m.store_size(t)), f, to, from))
 
 // Whether `b` is one C string: at least its NUL, which is its last byte and its only one.
 private is_cstring(b: Buf[u8]) -> bool
@@ -125,16 +170,16 @@ end global_data
 private data_kind(constant: bool, may_merge: bool, d: GlobalData) -> SecKind
     if constant
         if d.ptrs.len() > 0 then return SkConstRel
-        if may_merge && is_cstring(d.bytes) then return SkCString
+        if may_merge && d.gaps.is_empty() && is_cstring(d.bytes) then return SkCString
 
         return SkConst
 
-    if d.ptrs.len() == 0 && d.bytes.all((x) -> x == 0) then SkZero else SkData
+    if d.is_zero() then SkZero else SkData
 
 // A thread-local's image (D617): zeros, or bytes, a constant one too, as clang puts a `const
 // _Thread_local` in `__thread_data`: each thread's copy is made from the image, so nothing is shared to
 // keep read-only.
-private tls_kind(d: GlobalData) -> SecKind = if d.ptrs.len() == 0 && d.bytes.all((x) -> x == 0) then SkTZero else SkTData
+private tls_kind(d: GlobalData) -> SecKind = if d.is_zero() then SkTZero else SkTData
 
 // The order sections are made in: code, then read-only data, then writable, then the thread-local images.
 private val KINDS: [8]SecKind = [SkText, SkCString, SkConst, SkConstRel, SkData, SkZero, SkTData, SkTZero]
@@ -147,7 +192,10 @@ assemble(m: &Module, code: Code, pointer: RelocType) -> Result[Object, string]
     var datas: Buf[GlobalData] = buf()
 
     for k in 0..<m.globals.len()
-        datas.push(global_data(m, k))
+        val d = global_data(m, k)
+
+        fill_gaps(m, code, m.globals[k].name, d)?
+        datas.push(d)
 
     for kind in KINDS
         var used = kind == SkText
@@ -217,7 +265,7 @@ assemble(m: &Module, code: Code, pointer: RelocType) -> Result[Object, string]
         if g.linkage == LkCommon
             if g.thread_local then return Err(s"@${g.name}: a thread-local global cannot be common")
 
-            if d.ptrs.len() > 0 || !d.bytes.all((x) -> x == 0) then return Err(s"@${g.name}: a common global starts as zeros")
+            if !d.is_zero() then return Err(s"@${g.name}: a common global starts as zeros")
 
             define(o, Symbol(g.name, DfCommon(d.size, al), BdGlobal))?
             continue
@@ -238,7 +286,7 @@ assemble(m: &Module, code: Code, pointer: RelocType) -> Result[Object, string]
         define(o, Symbol(g.name, DfSection(u32(s), at, d.size), bind_of(g.linkage), tls = g.thread_local))?
 
     for r in code.refs
-        o.sections[text].relocs.push(Reloc(r.at, symbol_for(m, o, r.to), r.rel, r.addend))
+        o.sections[text].relocs.push(Reloc(r.at, symbol_for(m, o, r.to), r.rel, r.addend + into_symbol(m, code, r.to)))
 
     for k in 0..<m.globals.len()
         val g = m.globals[k]
@@ -248,7 +296,7 @@ assemble(m: &Module, code: Code, pointer: RelocType) -> Result[Object, string]
         val s = home_of(o, sec, g.section, datas[k].kind)
 
         for p in datas[k].ptrs
-            o.sections[s].relocs.push(Reloc(place[k] + p.at, symbol_for(m, o, RtSym(p.to)), pointer, p.addend))
+            o.sections[s].relocs.push(Reloc(place[k] + p.at, symbol_for(m, o, RtSym(p.to)), pointer, p.addend + into_symbol(m, code, RtSym(p.to))))
 
     Ok(o)
 end assemble
@@ -275,10 +323,16 @@ private define(o: Object, s: Symbol) -> Result[unit, string]
             o.symbols.push(s)
             Ok(())
 
-// The C name `to` refers to.
+// How far into the symbol `symbol_for` gives it `to` is: a label is a place in its function.
+private into_symbol(m: &Module, code: Code, to: RefTo) -> i64 = to match
+    RtSym(SymLabel(f, k)) -> label_offset(labels_of(m, code, f), k)
+    _ -> 0
+
+// The C name `to` refers to; a label has none of its own, and is its function's.
 private ref_name(m: &Module, to: RefTo) -> string = to match
     RtSym(SymGlobal(g)) -> m.globals[g.ix()].name
     RtSym(SymFunc(f)) -> m.funcs[f.ix()].name
+    RtSym(SymLabel(f, _)) -> m.funcs[f.ix()].name
     RtName(n) -> n
 
 // The symbol `to` refers to: the object's own of its name, or a new undefined one, thread-local when the

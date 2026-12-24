@@ -92,13 +92,14 @@ A value is one of:
 - a **block parameter**,
 - a **result** of an operation,
 - a **constant**: an integer, float or vector literal, `null`, `poison T`, the address of a global
-  (`@name`), or a constant expression over those (`ptr.add(@table, i64 16)`, parenthesised so it
-  reads as one operand).
+  (`@name`) or of a function's label (`label(@f, 2)`, § Labels as values), or a constant expression over
+  those (`ptr.add(@table, i64 16)`, parenthesised so it reads as one operand).
 
 A constant expression is a **relocation form**, something an object file can express, and nothing
 else: `ptr.add(@g, k)` with a constant integer `k`, anywhere a constant may be; and, in a global's
 initialiser only, an address difference `ptr.diff(@a, @b)`, optionally `+ k`, stored as an integer
-of a width the target can relocate (C's `&a - &b` in static data, a relative jump table).
+of a width the target can relocate (C's `&a - &b` in static data, a relative jump table), or the
+distance between two labels of one function, `i32 label.diff(@f, 1, 0)`, which needs no relocation.
 Arithmetic, comparisons, casts and divisions are never constant expressions: a front end folds them
 or computes them in code.
 
@@ -164,7 +165,8 @@ only a weak-memory outcome leads to it does not reach (`interpreter.md` § Threa
    ordered by happens-before (the C11 model), unless both are atomic and of exactly the same bytes.
    Freeing memory is a write to all of it (D2256).
 5. Reaching `unreachable`.
-6. A call whose signature does not match the callee's definition.
+6. A call whose signature does not match the callee's definition, or a `br.label` to an address that is
+   not one of its function's labels (D2455).
 7. Breaking a promise the IR states: an `assume` whose condition is false, a `copy` (or `memcpy`) whose
    source and destination overlap, a runtime division (`__divti3` and its kin) given a zero divisor
    or the signed MIN / −1 (D95), a **write** to a byte whose last write is on the other side of a
@@ -797,6 +799,7 @@ Terminators end every plain block:
 | `br ^b(%x, …)` | jump, passing block arguments |
 | `br.if %c, ^t(…), ^f(…)` | two-way branch on an `i1` |
 | `switch %v, ^default(…) [0: ^a(…), 7: ^b(…)]` | multi-way branch |
+| `br.label %p [0: ^a(…), 1: ^b(…)]` | jump to the label whose address is `%p` (§ Labels as values) |
 | `ret %v, …` | return |
 | `tail call …` | a **guaranteed** tail call: the callee replaces the caller's frame and returns to the caller's caller (below) |
 | `trap` | trap, always |
@@ -809,6 +812,42 @@ having no result, and a pass may delete it (dropping a promise is always sound) 
 earlier. The optimiser reads it as a condition known from the next operation on in everything the
 `assume` dominates, and then drops it, so the condition is never computed for the promise alone;
 legalisation drops any that reach it (`optimizer.md § Facts`). **Decided (Claude, 2026-12-13, D696).**
+
+#### Labels as values
+
+GNU C's `&&label` and `goto *p`, with which threaded interpreters are written, need a code address that
+is data and a jump to it.
+
+- **`br.label %p [0: ^a(…), 1: ^b(…)]`** takes a pointer and goes to the target whose label's address it
+  is. The targets are numbered from 0 in order, each with arguments of its own, and two may name one
+  block. It is a decision, so a poison `%p` is item 3 of § Undefined behaviour, and an address that is
+  not one of the function's labels is item 6.
+- **`label(@f, k)`** is the address of label `k` of `@f`: a constant `ptr`, in code and in initialisers,
+  in any function. `ptr.add` of one is a constant too.
+- **`iN label.diff(@f, j, k)`** is label `j`'s address less label `k`'s, in a global's initialiser only.
+  It is settled when the function's code is laid out, so it needs no relocation; one that does not fit
+  `iN` as a signed number is refused then.
+
+**A label is a target of the `br.label`, not a block.** `label(@f, 2)` names the function and the third
+way out of its jump, so a pass may split, merge, replace or move the block that way leads to, as with any
+other branch, and no address goes stale. What it may not do is renumber the targets.
+
+**A function has at most one `br.label`**, so each label is one place; the verifier refuses a second. A
+front end with several computed jumps gives them one block holding the `br.label`, with the address as
+its parameter, so N jumps to M labels are N + M edges and not N × M. That costs no speed: the back end
+gives each jump to that block its own copy of it (`mir.md § Encoding and fixups`).
+
+**Every label's address is distinct** and is no other object's, and reaches no memory. Naming one label more than
+the `br.label` has is refused. A function with none may still have its labels named (a jump that nothing
+reached was deleted): they are addresses, distinct from each other and from the function's own, that nothing
+goes to. A function is reached by whatever reaches one of its labels from outside it. One with a `br.label` is not
+inlined, since a second copy of it would have a second set of labels, and a `static` table only one.
+
+**Decided (Claude, 2026-12-23, D2455):** the operation, the constant, and labels as targets.
+**Decided (Claude, 2026-12-23, D2457):** the difference. **Decided (Claude, 2026-12-23, D2458):** distinct
+addresses. **Decided (Claude, 2026-12-23, D2459):** no inlining.
+
+#### Regions
 
 **Structured regions** sit beside plain blocks. Each is an operation, so it may appear anywhere in a
 block's operation list, and it produces results:

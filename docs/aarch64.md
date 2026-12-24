@@ -267,6 +267,8 @@ The selection rules cover, among others:
 | `fence` | `dmb ish` (`dmb ishld` for `acquire`) |
 | `fence.signal` | nothing |
 | `switch` | a compare tree, or a bounds check and a jump table; a switch that only maps values to constants becomes a table lookup in the optimiser, before selection |
+| `br.label` | `br`, in a copy of its block at each jump there (D2456) |
+| `label(@f, k)` | `adr.label`: `adrp` and `add` of `@f`'s symbol, with the label's offset as the addend |
 | `trap` | `brk #1` (checked) |
 
 **Trap blocks**: every trapping check branches to a cold block at the end of the function holding
