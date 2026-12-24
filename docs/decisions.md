@@ -16612,6 +16612,8 @@ instruction for two. 2ᵏ−1 is two for two and as many bytes; the price is a t
 an `lsl` and a `sub` for a `mov` and a `mul`, and no program retires more for it. `x * 31 + y` stays `mov` and
 `madd`, two against three. The amount is written `ctz` of the power, so the generic tier proves each rule at
 every width: it now takes `x << ctz P` as `x·P` for any term `P` over constants that the condition says is a power of two.
+z3 checks the same at 1, 8 and 16 bits for an unknown constant and at 32, 64, 100 and 128 for each power, there against the
+product that wraps, which implies the rule in every mode. At 32 bits it gives up on 2ᵏ−1 with the constant unknown.
 **Not offered:** −(2ᵏ+1), and products of two shifted operations (`x * 45`): on A64 the first is two
 instructions either way, and the second is a tie at best until a multiply's cost says otherwise. The
 description states a cost of 1 for `mul` as for all; stating its latency is a decision for all of its forms at once.
