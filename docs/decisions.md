@@ -16890,3 +16890,60 @@ differ as before: cmit counts characters and clang bytes.)
 **Alternatives:** *clang's `<FF>`* — it says which byte, but it is four columns wide where the text has one, so
 the renderer in `parsing` would have to know of it. *One U+FFFD for a truncated sequence, as
 `from_utf8_lossy` gives* — moves the caret.
+
+## D2440. `clz` and `ctz` of zero are undefined behaviour in cmit: an `assume`, or a trap under `-fcheck`
+
+**Date:** 2026-12-23. **Question:** GCC and clang leave `__builtin_clz(0)` and `__builtin_ctz(0)`
+(and `clzg(0)`, `ctzg(0)` with no second argument) undefined. EMIT's `clz` and `ctz` give the width
+for zero. What does cmit do? **Choice:** undefined behaviour, as C programs are told. Lowering emits
+`assume (x != 0)` before the count, so the interpreter reports the program (item 7 of the IR's list)
+and the optimiser may use the fact; the compare is never computed for its own sake. Under `-fcheck` it
+is a trap at the call, as every arithmetic undefined behaviour is. The call is not a constant
+expression, as in clang. **Alternatives:** *Define the width*, the IR's and AArch64's answer: a
+program relying on it would pass under cmit and fail elsewhere, unreported. *A poison result*: the
+interpreter reports it only where the value later decides something. **Reason:** the brief's
+requirement that the interpreter report it, and D696's `assume`, which costs nothing in the code.
+
+## D2441. The fixed-width forms are exactly so wide on every target, and `bswap128` is GCC's
+
+**Date:** 2026-12-23. **Question:** which types do `bswap`, `bitreverse` and the rotates take, and
+which forms exist? **Choice:** the unsigned type exactly N bits wide: `unsigned char`, `unsigned
+short`, `unsigned int` (`unsigned long` where `int` is 16 bits), `unsigned long long`. This fixes
+`__builtin_bswap32`, which took an `unsigned int` and so swapped two bytes on Bitty8. Apple clang 21
+has no `__builtin_bswap128`; cmit has GCC's, on a target with `__int128`, and refuses it elsewhere with
+"__int128 is not supported on this target". Messages are clang's: its argument counts, "passing 'T' to
+parameter of incompatible type 'U'" and the pointer-to-integer conversion, which clang makes an error
+by default. The `l` and `ll` forms take `long` and `long long` at the target's widths.
+
+## D2442. The generic counts take clang's operand types, and constants fold
+
+**Date:** 2026-12-23. `__builtin_clzg`, `ctzg` and `popcountg` take any unsigned integer type at its
+own width, with no promotion: `bool` (one bit wide), the standard types, `unsigned __int128`, any
+`unsigned _BitInt`, and an enumeration whose type is unsigned; a signed type, plain `char` where it is
+signed among them, is refused with clang's "1st argument must be a scalar unsigned integer type (was
+'T')". The second argument of `clzg` and `ctzg` is an `int` after promotion, evaluated whether or not
+it is the answer. A call whose operands are integer constant expressions is one. `__has_builtin`
+answers 1 for every name on every target; it does not ask about `__int128` (D2441).
+
+## D2443. A variable-length array with a `__builtin_alloca` in its scope is not given back at its end
+
+**Date:** 2026-12-23. **Question:** `alloca`'s storage lasts until the function returns, but cmit ends
+a variable-length array's life by `stack.restore` (D320), which frees every `alloca` made since its
+mark. **Choice:** an array whose scope holds a `__builtin_alloca` call after its declaration takes no
+mark; its storage lasts until the function returns, and so does that of the arrays around it, declared
+before it. Arrays nested in it and beside it are still given back. This is GCC's documented rule ("as
+soon as the array name's scope ends, unless you also use `alloca` in this scope"). Apple clang 21
+restores the stack all the same, so a later block overwrites the `alloca`'s storage; cmit does not
+copy that. The cost is stack growth in a loop that declares such an array and calls `alloca` in its
+scope. **Alternatives:** *Refuse the mix*: it is valid C with GCC. *Copy clang*: silent corruption.
+*A second stack for `alloca`*: needs a runtime. The IR needed nothing new: its `alloca` already has
+the function's lifetime, and the inliner brackets an inlined callee's in `stack.save` and
+`stack.restore`, so a callee's storage still ends with it.
+
+## D2444. Only the builtin's own name is `alloca`
+
+**Date:** 2026-12-23. `__builtin_alloca` is the builtin, aligned to 16 where the target aligns at all,
+as clang aligns it. `alloca` is it through the SDK's `<alloca.h>` macro. A program that declares
+`alloca` itself and includes no header calls a function of that name, which libSystem does not have,
+and fails to link; clang treats that declaration as the builtin. cmit ships no `<alloca.h>` for a
+libc-less target, as `alloca` is no part of C.
