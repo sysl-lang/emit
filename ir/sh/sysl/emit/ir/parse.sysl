@@ -350,6 +350,17 @@ private struct Header
     inline_at: Option[Span] = None
     // The parameters that are `noalias`, by index, ascending.
     noalias: Buf[u32] = buf()
+    // Where the name of the function it is an alias of is, a token's index, and where `alias` was written.
+    alias: Option[(usize, Span)] = None
+
+// What a module's item says of a symbol it names, which may be defined below it.
+private enum NameUse
+    // It is what this function is an alias of.
+    NuFunc(f: FuncId)
+    // It is what this global is an alias of.
+    NuGlobal(g: GlobalId)
+    // It is the function hook `k` runs.
+    NuHook(k: usize)
 
 private struct Parser
     toks: Buf[Token]
@@ -376,6 +387,9 @@ private struct Parser
     pending: Buf[(InstId, Span)]
     scopes: Buf[Scope]
     layouts: Map[string, LayoutId] = map()
+    // The aliases and hooks whose symbol is read once every global and function is known: what each is,
+    // and the index of the token naming it.
+    later_names: Buf[(NameUse, usize)] = buf()
 
     // -- tokens ----------------------------------------------------------------------------------
 
@@ -771,6 +785,8 @@ private struct Parser
             else if w == "used"
                 h.used = Some(self.span())
                 self.pos += 1
+            else if w == "alias"
+                h.alias = Some(self.alias_name()?)
             else if w == "inline.always" || w == "inline.never"
                 val asked = if w == "inline.always" then InlAlways else InlNever
 
@@ -797,6 +813,18 @@ private struct Parser
 
         Ok(h)
     end header
+
+    // `alias @name`, at its word: the index of the name's token, which is read when every symbol is known,
+    // and where the word is.
+    private alias_name(*self) -> Result[(usize, Span), Diagnostic]
+        val sp = self.span()
+
+        self.pos += 1
+
+        val at = self.pos
+
+        self.name(u8('@'), "the global or function it is an alias of")?
+        Ok((at, sp))
 
     // Whether a parameter of type `t`, whose type and attribute were read, is `noalias`. Only a `func`'s may
     // be (`named`): a `decl` (`attributes`) and an indirect call's signature have no body to keep a promise.
@@ -1072,6 +1100,7 @@ private struct Parser
         var external = false
         var thread = false
         var used: Option[Span] = None
+        var alias: Option[(usize, Span)] = None
         var section = ""
         var linkage = LkInternal
 
@@ -1085,6 +1114,8 @@ private struct Parser
             else if self.word() == "used"
                 used = Some(self.span())
                 self.pos += 1
+            else if self.word() == "alias"
+                alias = Some(self.alias_name()?)
             else if self.accept_word("section")
                 self.tok() match
                     TkStr(x) -> section = x
@@ -1096,13 +1127,22 @@ private struct Parser
             else
                 linkage = self.linkage() match
                     Some(l) -> l
-                    None -> return Err(self.fail("`constant`, `extern`, `thread_local`, `used`, `section` or a linkage"))
+                    None -> return Err(self.fail("`constant`, `extern`, `alias`, `thread_local`, `used`, `section` or a linkage"))
 
-        if external == (init_at != 0)
-            return Err(error(sp, if external then "an `extern` global has no initialiser" else "a global with no initialiser is `extern`"))
+        alias match
+            Some((_, at)) ->
+                if external then return Err(error(at, "an `extern` global is defined elsewhere, and an `alias` here"))
+
+                if init_at != 0 then return Err(error(at, "an `alias` is a name for another global, so it has no initialiser"))
+            None ->
+                if external == (init_at != 0)
+                    return Err(error(sp, if external then "an `extern` global has no initialiser" else "a global with no initialiser is `extern` or an `alias`"))
 
         used match
-            Some(at) -> if external then return Err(error(at, "an `extern` global is defined elsewhere, so only its definition can be `used`"))
+            Some(at) ->
+                if external then return Err(error(at, "an `extern` global is defined elsewhere, so only its definition can be `used`"))
+
+                if alias.is_some() then return Err(error(at, "an `alias` is a name for another global, and that global is what can be `used`"))
             None -> ()
 
         val g = t match
@@ -1119,8 +1159,61 @@ private struct Parser
 
         if init_at != 0 then inits.push((g, init_at))
 
+        alias match
+            Some((at, _)) -> self.later_names.push((NuGlobal(g), at))
+            None -> ()
+
         Ok(())
     end global
+
+    // `init @f` or `fini @f`, its word taken, with `, priority N` when it is not the last.
+    private hook(*self, time: HookTime) -> Result[unit, Diagnostic]
+        val at = self.pos
+
+        self.name(u8('@'), "the function to run")?
+
+        var priority = HOOK_LAST
+
+        if self.accept_punct(",")
+            self.expect_word("priority")?
+
+            val sp = self.span()
+
+            priority = self.small("a priority")?
+
+            if priority > HOOK_LAST then return Err(error(sp, s"a priority is 0 to ${HOOK_LAST}"))
+
+        self.later_names.push((NuHook(self.m.hooks.len()), at))
+        self.m.hooks.push(Hook(time, FuncId(0), priority))
+        Ok(())
+    end hook
+
+    // Reads the names of `later_names`, every global and function being known.
+    private named_later(*self) -> Result[unit, Diagnostic]
+        for (use, at) in self.later_names
+            self.pos = at
+
+            val sp = self.span()
+            val s = self.symbol()?
+
+            (use, s) match
+                (NuFunc(f), SymFunc(to)) -> self.m.func_at(f).alias = Some(to)
+                (NuGlobal(g), SymGlobal(to)) ->
+                    var x = self.m.globals[g.ix()]
+
+                    x.alias = Some(to)
+                    self.m.globals[g.ix()] = x
+                (NuHook(k), SymFunc(f)) ->
+                    var h = self.m.hooks[k]
+
+                    h.f = f
+                    self.m.hooks[k] = h
+                (NuFunc(_), _) -> return Err(error(sp, "a function is an alias of a function, and this is a global"))
+                (NuGlobal(_), _) -> return Err(error(sp, "a global is an alias of a global, and this is a function"))
+                (NuHook(_), _) -> return Err(error(sp, "only a function is run, and this is a global"))
+
+        Ok(())
+    end named_later
 
     // A `decl` or `func` header; a `func`'s body is skipped and its start returned.
     private function(*self, defined: bool) -> Result[(FuncId, Buf[(string, Span)], usize), Diagnostic]
@@ -1138,8 +1231,16 @@ private struct Parser
             Some(at) -> if !defined then return Err(error(at, s"a `decl` has no body to inline, so it is not `${inlining_name(h.inline)}`"))
             None -> ()
 
+        h.alias match
+            Some((_, at)) -> if defined then return Err(error(at, "an `alias` is a name for another function, so it is a `decl`"))
+            None -> ()
+
         val id = self.m.func(name, self.sig_of(h), h.linkage)
         val f = self.m.func_at(id)
+
+        h.alias match
+            Some((at, _)) -> self.later_names.push((NuFunc(id), at))
+            None -> ()
 
         f.effects = h.effects
         f.file = h.file
@@ -1172,7 +1273,7 @@ private struct Parser
         while self.tok() != TkEnd
             val w = self.word()
 
-            if w == "layout" || w == "global" || w == "decl" || w == "func" then self.own_line()?
+            if w == "layout" || w == "global" || w == "decl" || w == "func" || w == "init" || w == "fini" then self.own_line()?
 
             if self.accept_word("layout")
                 self.layout_item()?
@@ -1182,8 +1283,14 @@ private struct Parser
                 self.function(false)?
             else if self.accept_word("func")
                 bodies.push(self.function(true)?)
+            else if self.accept_word("init")
+                self.hook(HkInit)?
+            else if self.accept_word("fini")
+                self.hook(HkFini)?
             else
-                return Err(self.fail("`layout`, `global`, `decl` or `func`"))
+                return Err(self.fail("`layout`, `global`, `init`, `fini`, `decl` or `func`"))
+
+        self.named_later()?
 
         for (g, at) in inits
             self.pos = at
