@@ -17282,3 +17282,54 @@ over exit blocks it must first split. A `break` in the IR is an operation, so th
   the loop.
 - A location reached through a pointer the loop loads again. Where that pointer's own location is carried, a
   second round would see it.
+
+## D2475. A negated product is `mneg`, `smnegl` or `umnegl`, as forms of A64's description
+*2026-12-23 · `a64/ops.sysl` `MMneg`, `MMnegl` · `describe.sysl`, `semantics.sysl`, `encode.sysl` · Decided (Claude, 2026-12-23, D2475)*
+
+**Question:** `-(a * b)` was `mul` and `neg`.
+**Decision:** Three forms whose meaning is the negated product, so their rules are derived from the description
+as `msub`'s are, and the back session picks them by price. `smnegl` and `umnegl` are the negation of `smull`'s
+and `umull`'s product. `-O0` and the checked negations are unchanged: `mul`, then `neg` or `negs`, whose flags
+the trap reads.
+**Alternatives:** *The zero register as the addend of `msub`* — the MIR has no operand for it (D2433).
+**Not offered:** `(-a) * b`, which nothing rewrites to `-(a * b)`; clang writes `mneg` for it too.
+
+## D2476. The upper register of a two-register negation is `ngc`, chosen by the selector from the flags
+*2026-12-23 · `a64/select.sysl` `negate_borrowing` · `ops.sysl` `MNgc` · Decided (Claude, 2026-12-23, D2476)*
+
+**Question:** A negation of `i65` to `i128` was `negs`, `cset`, `neg`, `uxtw`, `sub`. `ngc` is `sbc` from the zero
+register, and reads the C flag, which no derived rule can: a rule's value is a function of its operands.
+**Decision:** `MNgc` is a form of the description (`ngc`, `ngcs`), and the hand selector chooses it, ahead of any
+pick, where it selects `sub (neg y), (ext.u f)`, wrapping, `f` the borrow of a `sub.flag.u` or `neg.flag.u`, `f`
+and its extension read nowhere else, and the `subs` or `negs` that made `f` is still the last instruction of the
+block to write C. The `cset` made for `f` is then removed. Anything that writes the flags between — a comparison, a
+call, a trap block's split — leaves the borrow in its register as before. It is what legalisation writes for the
+upper register in every mode, so `-O0` and the checked modes have it too. `ngcs` is described, encoded and
+printed, and nothing selects it: a signed wide negation's overflow is computed from the values.
+**Alternatives:** *A `sub with borrow` operation in the IR* — a flag value in the IR, for one target's benefit.
+*A pass over MIR that matches `cset`, `neg`, `sub`* — the same match after the values that show it is a borrow
+are gone. *Derive rules that read the flags* — a level-1 rule over two instructions' state; worth building when
+`adc` and `sbc` are wanted.
+**Not done:** `adc` and `sbc` for a general wide `add` and `sub`, which are still `cset` and two instructions
+where clang has `adds`/`adc` and `subs`/`sbc`. The match is this one with a second operand, plus `add`'s carry;
+the three- and four-register chains need the legaliser to hand the selector a carry it does not `or` together.
+That is an item of its own. Three registers and more therefore have no `ngc`.
+
+## D2477. A64 widens a narrow constant of a wrapping `add`, `sub` or `mul` with its sign
+*2026-12-23 · `legal/table.sysl` `signed_constants` · `legal/promote.sysl` `signed_constant` · Decided (Claude, 2026-12-23, D2477)*
+
+**Question:** `mul.wrap x, i16 -4` was `* 65532` at 32 bits, next to no power of two, so D2432 did not see it,
+and `add.wrap x, i16 -1` made 65535 in a register.
+**Decision:** The bits of a promoted operand above its width are unspecified (D96), so a constant's extension is
+free where the operation reads the low bits alone, and the target says which it wants. A64 takes the sign: a
+negative constant is one `movn`, an `add` of it a `sub` of an immediate, and a product by −2ᵏ or 1−2ᵏ one
+instruction. It is the constant's extension that is wrong, not the rule's match: at 32 bits 65532 and −4 are
+different numbers, and a rule that took one for the other would have to know which bits are read.
+**Alternatives:** *Sign-extend on every target* — on Bitty8 and the 48K a constant with its high byte set can
+cost more than the narrow one, and neither was measured. *Sign-extend always in promotion* (LLVM asks the target,
+`isSExtCheaperThanZExt`, as this does). The checked modes, the logical operations and comparisons keep the
+extension they had, each of which is read.
+
+**Measured, D2475–D2477:** the fifteen bench programs and the 61 C programs of the corpus at `-O0`, `-O1` and `-O2`, `__text` of
+each object against `9ce93af`'s: none is larger; `int128`, `fenv_int128`, `c23_bitint_128`, `c23_fsheaders`,
+`arrays` and `negate_scale` are 4 to 60 bytes smaller.

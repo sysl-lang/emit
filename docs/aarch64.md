@@ -240,6 +240,8 @@ The selection rules cover, among others:
 | a constant | `movz` + up to three `movk`, or `movn`, or `orr` with a logical immediate — whichever is shortest |
 | `add`, `sub` with a shifted or extended operand | the shifted/extended register forms (`add x0, x1, w2, sxtw #3`) |
 | `sub` from 0 | `neg`, and `negs` where the flags are read: `sub` from the zero register, with its operand shifted where a shift feeds it (`neg w0, w1, lsl #3`); never rotated (D2433, D2434) |
+| `neg` of a `mul` | `mneg`; of a product of two extended words, `smnegl` and `umnegl` (D2475) |
+| `neg` of two registers (`i65` to `i128`) | `negs`, then `ngc` for the upper one, which reads the borrow from the flags (D2476); three registers and more chain their borrows through registers |
 | `mul` + `add` | `madd`, `msub`; `mul` by a power of two is a shift, by 2ᵏ+1 `add x0, x1, x1, lsl #k`, by 1−2ᵏ the same `sub`, by −2ᵏ `neg` shifted, by 2ᵏ−1 `lsl` and `sub` (D2432) |
 | `add.trap.s` | `adds` + `b.vs` to a trap block (checked: clang's `__builtin_add_overflow` + trap) |
 | `add.trap.u` | `adds` + `b.cs`; `sub` uses `b.cc` |
