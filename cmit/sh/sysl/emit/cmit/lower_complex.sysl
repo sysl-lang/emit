@@ -1,6 +1,7 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
+import sysl.math.bigint.{BigInt, from_int}
 import sh.sysl.parsing.Span
 import sh.sysl.emit.ir as ir
 
@@ -19,16 +20,21 @@ import sh.sysl.emit.ir as ir
 // four multiplications in line, and when both parts come out NaN — which no finite operands give
 // unless a product overflowed — the unit's own `__cmit_cmul` computes §G.5.1's answer; the quotient
 // is a call of `__cmit_cdiv` (`complex_rt.sysl`, D442).
+//
+// **A complex integer, GNU's, is two values too**, integers (D2529). Its arithmetic is in line and wraps
+// (D2530). At a call it is no pair of registers but the struct of its parts, as clang passes it:
+// `byval`, `sret`, and after the dots listed (D2531).
 
 impl Lowerer
     // -- types and constants ----------------------------------------------------------------------
 
     // The layout of an object of the complex type `t`: its two parts, the real one first. One for
-    // each format, `complex.f32` and `complex.f64`, at the parts' own alignment: an atomic complex
-    // number's stricter one is its global's or its member's, never the shared layout's.
+    // each format, `complex.f32`, `complex.f64` and `complex.i32` among them, at the parts' own
+    // alignment: an atomic complex number's stricter one is its global's or its member's, never the
+    // shared layout's.
     complex_layout(*self, t0: CType) -> ir.LayoutId
         val t = unqual(t0)
-        val ft = self.value_type(t, Span(0, 0))
+        val ft = self.mem_type(part_type(t), Span(0, 0))
         val name = s"complex.${ir.type_text(self.m, ft)}"
 
         self.array_layouts.get(name) match
@@ -66,12 +72,36 @@ impl Lowerer
                 None
         None -> None
 
+    // The parts of the constant `e` when its type is a complex integer's and the checker folded it.
+    zvalue_of(self, e: Expr) -> Option[Cz] = self.c.typed_of(e) match
+        Some(t) ->
+            if !is_complex_int(t.ty) then return None
+
+            (t.value, t.ivalue) match
+                (Some(x), Some(y)) -> Some(Cz(x, y))
+                _ -> None
+        None -> None
+
+    // The arithmetic constant `e` as a complex integer whose parts are of kind `k`, as the checker
+    // converts one.
+    const_int_parts(self, e: Expr, k: IntKind) -> Option[Cz]
+        val t = self.c.typed_of(e) match
+            Some(t) -> t
+            None -> return None
+
+        self.c.checker.as_complex_int(EInfo(t.ty, value = t.value, fval = t.fval, ival = t.ival, ivalue = t.ivalue), k)
+    end const_int_parts
+
     // The arithmetic constant `e` as a complex value in the format of the floating type `k`, as the
     // checker converts one (`Checker.as_complex`): an integer or a real value has a zero imaginary
     // part, an imaginary one a zero real part.
     const_parts(self, e: Expr, k: FloatKind) -> Option[Cx]
         val et = self.type_of(e)
         val (from, to) = (self.single(et), self.t.single(k))
+
+        self.zvalue_of(e) match
+            Some(c) -> return Some(Cx(float_of_value(c.re, to), float_of_value(c.im, to)))
+            None -> ()
 
         self.cvalue_of(e) match
             Some(c) -> return Some(Cx(convert_float_value(from, to, c.re), convert_float_value(from, to, c.im)))
@@ -86,10 +116,17 @@ impl Lowerer
             None -> None
     end const_parts
 
-    // The value the floating constant `e` — real, imaginary or complex — gives a static object of
-    // the integer type `t`: its real part truncated toward zero (an imaginary constant's is zero), or,
-    // for `_Bool`, 1 unless every part is zero. `None` when `e` is no floating constant.
+    // The value the floating or complex constant `e` gives a static object of the integer type `t`: its
+    // real part truncated toward zero (an imaginary constant's is zero), or, for `_Bool`, 1 unless
+    // every part is zero. `None` when `e` is no such constant.
     int_of_floating(self, t: CType, e: Expr) -> Option[i64]
+        if is_integer(t) then
+            self.zvalue_of(e) match
+                Some(c) ->
+                    return Some(if self.tables.is_bool(t) then (if c.re.is_zero() && c.im.is_zero() then 0 else 1)
+                        else low64(self.t.wrap_value(self.tables.int_kind(t), c.re)))
+                None -> ()
+
         if !is_fp(self.type_of(e)) || !is_integer(t) then return None
 
         self.const_parts(e, float_kind(self.type_of(e))) match
@@ -102,12 +139,27 @@ impl Lowerer
     complex_consts(*self, t: CType, e: Expr) -> (ir.ConstId, ir.ConstId)
         val pt = part_type(t)
 
-        self.const_parts(e, float_kind(t)) match
-            Some(c) -> (self.float_const(pt, c.re), self.float_const(pt, c.im))
-            None ->
-                self.nyi(e.span, "this static initializer")
-                (self.float_const(pt, 0.0), self.float_const(pt, 0.0))
+        if is_complex_int(t) then
+            self.const_int_parts(e, self.tables.int_kind(pt)) match
+                Some(c) -> return (self.part_const(pt, c.re), self.part_const(pt, c.im))
+                None -> ()
+        else
+            self.const_parts(e, float_kind(t)) match
+                Some(c) -> return (self.float_const(pt, c.re), self.float_const(pt, c.im))
+                None -> ()
+
+        self.nyi(e.span, "this static initializer")
+        (self.zero_const(pt), self.zero_const(pt))
     end complex_consts
+
+    // The integer `n` as a constant of the type a complex integer's part of type `pt` has in memory.
+    part_const(*self, pt: CType, n: BigInt) -> ir.ConstId = self.wide_const(self.mem_type(pt, Span(0, 0)), n)
+
+    // The constant `c` as a value of the complex integer type `t`.
+    complex_int_constant(*self, t: CType, c: Cz) -> V
+        val ty = self.value_type(t, Span(0, 0))
+
+        V(self.b.constant(self.wide_const(ty, c.re)), t, self.b.constant(self.wide_const(ty, c.im)))
 
     // The constant `c` as a value of the complex or imaginary type `t`.
     complex_constant(*self, t: CType, c: Cx) -> V
@@ -120,18 +172,18 @@ impl Lowerer
     // The real part of the arithmetic value `x` as a value of a real type, when it has one: a
     // complex number's, or a real value itself.
     re_part(self, x: V) -> Option[V] = x.ty.kind match
-        TComplex(k) -> Some(V(x.v, t_float_of(k)))
+        TComplex(_) | TComplexInt(_) -> Some(V(x.v, part_type(x.ty)))
         TImaginary(_) -> None
         _ -> Some(V(x.v, x.ty))
 
     // The imaginary part of `x` as a value of a real type, when it has one: a complex number's, or
     // an imaginary value's one value.
     im_part(self, x: V) -> Option[V] = x.ty.kind match
-        TComplex(k) -> Some(V(x.im, t_float_of(k)))
+        TComplex(_) | TComplexInt(_) -> Some(V(x.im, part_type(x.ty)))
         TImaginary(k) -> Some(V(x.v, t_float_of(k)))
         _ -> None
 
-    // The part `p` converted to the real floating type `pt`, when there is one.
+    // The part `p` converted to the type `pt` of a part, when there is one.
     part_in(*self, p: Option[V], pt: CType, at: Span) -> Option[ir.ValueId] = p match
         Some(v) -> Some(self.scalar_conv(v, pt, at))
         None -> None
@@ -139,9 +191,9 @@ impl Lowerer
     // The part `p`, or a positive zero of `pt` where the operand had none (§6.3.1.7p1, §G.4).
     part_or_zero(*self, p: Option[ir.ValueId], pt: CType) -> ir.ValueId = p match
         Some(v) -> v
-        None -> self.float_value(pt, 0.0)
+        None -> if is_integer(pt) then self.int_value(pt, 0) else self.float_value(pt, 0.0)
 
-    // The value of the floating type `t` whose parts are `re` and `im`: a complex type takes both,
+    // The value of the floating or complex type `t` whose parts are `re` and `im`: a complex type takes both,
     // an imaginary type the imaginary one, a real type the real one.
     of_parts(*self, t: CType, re: Option[ir.ValueId], im: Option[ir.ValueId]) -> V
         val pt = part_type(t)
@@ -156,22 +208,58 @@ impl Lowerer
     // The complex object `x` loaded: its real part, and its imaginary part one part's size on.
     load_complex(*self, x: LV, at: Span) -> V
         val pt = part_type(x.ty)
-        val ft = self.value_type(pt, at)
-        val re = self.read(ft, x.addr, self.align_of(x.ty), x)
-        val im = self.read(ft, self.offset(x.addr, self.size_of(pt)), self.align_of(x.ty), x)
+        val mt = self.mem_type(pt, at)
+        val re = self.read(mt, x.addr, self.lv_align(x), x)
+        val im = self.read(mt, self.offset(x.addr, self.size_of(pt)), self.lv_align(x), x)
 
-        V(re, unqual(x.ty), im)
+        V(self.from_container(pt, re, at), unqual(x.ty), self.from_container(pt, im, at))
     end load_complex
+
+    // Where the part of the lvalue `p` that `__real__ p` or `__imag__ p` (`op`) names is: the first or
+    // the second of a complex number's two, as aligned as they are, or the whole of any other object.
+    part_lv(*self, op: string, p: Expr) -> LV
+        val x = self.lv(p)
+
+        if !is_fp(x.ty) && !is_complex_int(x.ty) || is_floating(x.ty) then return x
+
+        val pt = part_type(x.ty)
+        val n = if op == "__imag__" && is_complex(x.ty) then self.size_of(pt) else 0
+
+        LV(self.offset(x.addr, n), CType(pt.kind, x.ty.q), None, x.align, x.certain)
+    end part_lv
+
+    // The value of `__real__ x` or `__imag__ x` (`op`), `e` the whole expression. One part of an object
+    // is read alone; any other operand is evaluated, and the part it does not have is a zero.
+    part_value(*self, op: string, x: Expr, e: Expr) -> V
+        val ty = unqual(self.type_of(e))
+
+        if is_complex(self.type_of(x)) && self.is_place(x) then return self.load_value(self.part_lv(op, x), e.span)
+
+        val v = self.rv(x)
+
+        self.at(e.span.start)
+
+        (if op == "__real__" then self.re_part(v) else self.im_part(v)) match
+            Some(p) -> V(self.scalar_conv(p, ty, e.span), ty)
+            None -> V(self.part_or_zero(None, ty), ty)
+    end part_value
+
+    // Whether the expression `x` names an object, or a part of one.
+    private is_place(self, x: Expr) -> bool = x.kind match
+        Name(_) | Index(_, _) | Member(_, _, _) | CompoundLit(_, _) -> true
+        Unary(op, y) -> op == "*" || is_part_op(op) && self.is_place(y)
+        Generic(_, _) -> self.is_place(self.c.checker.selected(x))
+        _ -> false
 
     // Stores `v`, of `x`'s type, to `x`, and gives the value it then holds: a complex number's two
     // parts, any other value as `stored` has it.
     store_v(*self, x: LV, v: V, at: Span) -> V
         if !is_complex(x.ty) then return self.stored(x, v.v, at)
 
-        val n = self.size_of(part_type(x.ty))
+        val pt = part_type(x.ty)
 
-        self.b.store(v.v, x.addr, self.align_of(x.ty), x.ty.q.is_volatile)
-        self.b.store(v.im, self.offset(x.addr, n), self.align_of(x.ty), x.ty.q.is_volatile)
+        self.b.store(self.to_container(pt, v.v, at), x.addr, self.lv_align(x), x.ty.q.is_volatile)
+        self.b.store(self.to_container(pt, v.im, at), self.offset(x.addr, self.size_of(pt)), self.lv_align(x), x.ty.q.is_volatile)
         V(v.v, unqual(x.ty), v.im)
     end store_v
 
@@ -215,7 +303,8 @@ impl Lowerer
         for p in [self.re_part(v), self.im_part(v)]
             p match
                 Some(x) ->
-                    val c = self.b.fcmp(if want then ir.FpUne else ir.FpOeq, env, x.v, self.float_value(x.ty, 0.0))
+                    val c = if is_integer(x.ty) then self.b.cmp(if want then ir.CcNe else ir.CcEq, x.v, self.int_value(x.ty, 0))
+                        else self.b.fcmp(if want then ir.FpUne else ir.FpOeq, env, x.v, self.float_value(x.ty, 0.0))
 
                     t = if t == NO_VALUE then c else self.b.bit(if want then ir.BwOr else ir.BwAnd, t, c)
                 None -> ()
@@ -228,7 +317,8 @@ impl Lowerer
     // both parts are; a NaN part makes them unequal.
     complex_equal(*self, a: V, b: V, equal: bool, at: Span) -> ir.ValueId
         val env = self.fenv()
-        val pt = t_float_of(self.tables.common_kind(a.ty, b.ty))
+        val ct = self.tables.common(a.ty, b.ty)
+        val pt = part_type(ct)
         var t = NO_VALUE
 
         for (p, q) in [(self.re_part(a), self.re_part(b)), (self.im_part(a), self.im_part(b))]
@@ -236,7 +326,8 @@ impl Lowerer
 
             val x = self.part_or_zero(self.part_in(p, pt, at), pt)
             val y = self.part_or_zero(self.part_in(q, pt, at), pt)
-            val c = self.b.fcmp(if equal then ir.FpOeq else ir.FpUne, env, x, y)
+            val c = if is_complex_int(ct) then self.b.cmp(if equal then ir.CcEq else ir.CcNe, x, y)
+                else self.b.fcmp(if equal then ir.FpOeq else ir.FpUne, env, x, y)
 
             t = if t == NO_VALUE then c else self.b.bit(if equal then ir.BwAnd else ir.BwOr, t, c)
 
@@ -283,6 +374,58 @@ impl Lowerer
         (None, Some(q)) -> Some(if op == "-" then self.fneg(q) else q)
         (None, None) -> None
 
+    // `a op b` for `+ - * /` in the complex integer type `rt`, each operand's real part and, where it is
+    // complex, its imaginary one converted to the parts' type (D2530). `+ - *` wrap, a signed type's too.
+    // A quotient by an integer is each part's own. One by a complex integer is the exact quotient, each
+    // part truncated toward zero and wrapped: its products and sums are made at a width that holds them,
+    // twice the type's, and two bits more for an unsigned type, whose difference has a sign. At twice the
+    // width only `c² + d²` and `ac + bd` can reach one past the largest value, where both parts of the
+    // divisor are the type's least: the divisor then reads as the least value, and the quotient is still
+    // right, a dividend that reached it too giving 1 and any smaller one 0. A division by zero is
+    // undefined, and a trap under `-fcheck`, as an integer's is.
+    private complex_int_arith(*self, op: string, rt: CType, a: (ir.ValueId, Option[ir.ValueId]), b: (ir.ValueId, Option[ir.ValueId])) -> V
+        val pt = part_type(rt)
+        val w = ir.OvWrap
+        val zero = self.int_value(pt, 0)
+
+        if op == "+" || op == "-"
+            val sum = (x: ir.ValueId, y: ir.ValueId) -> if op == "+" then self.b.add(w, x, y) else self.b.sub(w, x, y)
+            val im = (a.1, b.1) match
+                (Some(x), Some(y)) -> sum(x, y)
+                (Some(x), None) -> x
+                (None, Some(y)) -> if op == "+" then y else self.b.neg(w, y)
+                (None, None) -> zero
+
+            return V(sum(a.0, b.0), rt, im)
+
+        if op == "*"
+            return (a.1, b.1) match
+                (Some(ai), Some(bi)) ->
+                    val re = self.b.sub(w, self.b.mul(w, a.0, b.0), self.b.mul(w, ai, bi))
+
+                    V(re, rt, self.b.add(w, self.b.mul(w, a.0, bi), self.b.mul(w, ai, b.0)))
+                (Some(ai), None) -> V(self.b.mul(w, a.0, b.0), rt, self.b.mul(w, ai, b.0))
+                (None, Some(bi)) -> V(self.b.mul(w, a.0, b.0), rt, self.b.mul(w, a.0, bi))
+                (None, None) -> V(self.b.mul(w, a.0, b.0), rt, zero)
+
+        val ai = a.1.unwrap_or(zero)
+
+        if b.1.is_none() then return V(self.arith("/", a.0, b.0, pt), rt, self.arith("/", ai, b.0, pt))
+
+        val signed = self.signed(pt)
+        val bits = self.bits_of(pt)
+        val n = if signed then bits * 2 else bits * 2 + 2
+        val wide = (x: ir.ValueId) -> self.b.ext(signed, self.m.int(n), x)
+        val (p, q, c, d) = (wide(a.0), wide(ai), wide(b.0), wide(b.1.unwrap()))
+        val dm = if self.opts.check then ir.DmTrap else ir.DmPoison
+        val den = self.b.add(w, self.b.mul(w, c, c), self.b.mul(w, d, d))
+        val re = self.b.div(ir.DvDivS, dm, self.b.add(w, self.b.mul(w, p, c), self.b.mul(w, q, d)), den)
+        val im = self.b.div(ir.DvDivS, dm, self.b.sub(w, self.b.mul(w, q, c), self.b.mul(w, p, d)), den)
+        val back = self.m.int(bits)
+
+        V(self.b.trunc(ir.TrWrap, back, re), rt, self.b.trunc(ir.TrWrap, back, im))
+    end complex_int_arith
+
     // `a op b` for `+ - * /`, one of them complex or imaginary, as `fold_complex` folds it
     // (`check_complex.sysl`): each operand's parts converted to the common real type, and only the
     // parts it has taking part (§G.5). The result is of the common type for `+ -` and of
@@ -294,6 +437,8 @@ impl Lowerer
         val ai = self.part_in(self.im_part(a), pt, at)
         val br = self.part_in(self.re_part(b), pt, at)
         val bi = self.part_in(self.im_part(b), pt, at)
+
+        if is_complex_int(rt) then return self.complex_int_arith(op, rt, (ar.unwrap(), ai), (br.unwrap(), bi))
 
         if op == "+" || op == "-" then return self.of_parts(rt, self.sum_part(op, ar, br), self.sum_part(op, ai, bi))
 

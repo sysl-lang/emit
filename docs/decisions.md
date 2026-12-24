@@ -18255,3 +18255,99 @@ makes assignment sure; relaxing them is a change of allocator, not of a count. *
 optimiser* — `Costs` is what keeps the optimiser target-independent (D276).
 **Revisit when:** values read from outside the loop that live across a call are counted apart from the
 rest: `room` counts them against the destroyed registers, which carries too little rather than too much.
+
+## D2529. `1.0i` is a complex number; `I` alone is imaginary
+*2026-12-24 · `cmit.md` § GNU's complex extensions · Decided (Claude, 2026-12-24, D2529) · supersedes part of D440 and D444*
+
+**Question:** cmit has Annex G's imaginary types, which GCC and clang lack. What type has GNU's `1.0i`?
+And which other types does `_Complex` go with?
+**Decision:** the constant's own `_Complex` type, `double _Complex` for `1.0i` and `int _Complex` for `2i`,
+with a zero real part. `I` stays `float _Imaginary`. `_Complex` goes with every integer type clang takes,
+`char` to `long long`; alone it is `double _Complex`, with clang's warning.
+**Alternatives:** *an imaginary type for the suffix* — `x + 1.0i * y` would be exact, but `sizeof`,
+`_Generic`, `__real__` and a product with an infinity would answer otherwise than in the compilers the
+constant comes from. *Refuse the lone `_Complex`*, as §6.7.2p2 does — clang and GCC take it.
+**Why:** the suffix is GNU's and only programs written for GNU's compilers hold it, so its meaning is
+theirs; `I` is the standard's, which leaves the choice of its type to the implementation.
+
+## D2530. A complex integer's quotient is the exact one
+*2026-12-24 · `cmit.md` § GNU's complex extensions · Decided (Claude, 2026-12-24, D2530) · supersedes D443 for complex operands*
+
+**Question:** what do `+ - * /`, `~`, `++` and `--` give for complex integers?
+**Decision:** the element type is clang's: two complex operands meet with no promotion, a real integer
+is promoted first. Sums, products and negation wrap in the element. **A quotient is the exact one**, each
+part truncated toward zero, then wrapped; a real divisor divides each part. `~z` is the conjugate, and `++`
+and `--` step the real part, for floating complex numbers too.
+**Alternatives:** *form the quotient's products in the element type*, as clang and GCC do — then
+`(100 - 100i) / (3 + 7i)` in `signed char` is `1 + 0i`, where the quotient is `-6 - 17i`; every unsigned
+quotient whose imaginary part is negative is wrong; and a divisor of 16 in `unsigned char` divides by zero.
+*Refuse `/`* — clang takes it.
+**Why:** the results agree wherever clang's products fit. Where they do not, for a signed `int` or wider
+the overflow has no meaning to match, and for the rest the answer clang gives is no quotient of
+anything. The cost is one wider multiplication, and a 128-bit division for `long`.
+**Revisit when:** a program is found that depends on the wrapped products.
+
+## D2531. A complex integer crosses a call as the struct of its parts; `__real__` and `__imag__` name them
+*2026-12-24 · `cmit.md` § GNU's complex extensions · Decided (Claude, 2026-12-24, D2531)*
+
+**Question:** how is a complex integer passed, and what are GNU's two part operators?
+**Decision:** `byval` and `sret` of `%complex.iN`, which the target passes as any struct: general registers
+up to sixteen bytes. Checked against clang's objects both ways, for every element type, in registers, on
+the stack and through `...`. `__real__` and `__imag__` take any arithmetic operand and give its part with
+the element's own type, unpromoted: a place when the operand is one. `__real__` of a real object is the
+object; `__imag__` of one is a zero and no place.
+**Alternatives:** *two scalar parameters*, as a floating complex number has (D441) — two `int`s would then
+take two registers where the convention packs them into one.
+**Why:** AAPCS64 has no integer complex type, and clang, the platform's compiler, passes the struct.
+
+## D2532. `{ re, im }` and `__builtin_complex`
+*2026-12-24 · `cmit.md` § GNU's complex extensions · Decided (Claude, 2026-12-24, D2532) · supersedes D444's refusal of both*
+
+**Question:** D444 left clang's two-part initializer and GNU's `__builtin_complex` out, `CMPLX` needing
+neither. Are they taken now?
+**Decision:** both. A braced list of exactly two items initializes the two parts, each as an object of the
+element type; a list of one keeps the standard's meaning. A third item and a designator are errors.
+`__builtin_complex` takes two values of one real floating type.
+**Why:** clang's headers and the programs written for it use them, and each is exact where `x + y * 1.0i` is
+not.
+
+## D2533. The classification builtins read bits, raise nothing and are constants
+*2026-12-24 · `cmit.md` § Floating point · Decided (Claude, 2026-12-24, D2533)*
+
+**Question:** how are `__builtin_issignaling`, `issubnormal`, `iszero`, `isinf_sign` and `isfpclass` computed,
+and may a comparison serve?
+**Decision:** by integer tests of the value's bits. Under `FENV_ACCESS ON` the older ones (`isnan`, `isinf`,
+`isfinite`, `isnormal`, `fpclassify`) are computed so too; elsewhere they keep their comparisons. With a
+constant argument each is an integer constant expression, as clang has it. `isfpclass`'s mask is a constant
+from 0 to 1023.
+**Alternatives:** *comparisons everywhere* — `x == 0` of a signaling NaN raises invalid, which IEC 60559
+says a classification never does. *Bits everywhere* — the optimiser and the back end know the comparisons,
+and with the pragma off nobody can see the flag.
+**Why:** a classification is a question about a format, not an operation on a number.
+
+## D2534. `?:` with one `void` side is `void`
+*2026-12-24 · `cmit.md` § GNU's complex extensions · Decided (Claude, 2026-12-24, D2534)*
+
+**Question:** §6.5.15p3 wants both sides `void` or neither. Is `c ? f() : (void)0` taken?
+**Decision:** yes, `x ?: (void)0` too: the result is `void` and the other side's value is dropped.
+`-pedantic-errors` says "C99 forbids conditional expressions with only one void side".
+**Why:** GCC and clang take it silently, and macros that end in `(void)0` depend on it.
+
+## D2535. Where the complex extensions differ from clang on purpose
+*2026-12-24 · `cmit.md` § GNU's complex extensions · Decided (Claude, 2026-12-24, D2535)*
+
+**Question:** clang 21 has some answers for these extensions that follow no rule. Which are kept?
+**Decision:** none of these:
+- clang drops the qualifiers of `__real__ z`, so it lets a program assign to a part of a `const` object;
+  cmit keeps them and refuses.
+- clang takes `constexpr _Complex int z = 1.5` and truncates; cmit refuses it as it refuses
+  `constexpr int n = 1.5` (§6.7.2p6).
+- clang's pedantic text "complex integer types are a GNU extension" is missing for `_Complex unsigned` and
+  `_Complex signed` without `int`; cmit says it of every one.
+- clang warns of a second `_Complex` and ignores it; cmit refuses it, as any repeated specifier.
+- clang takes `{ {1, 2} }` for a complex object as `{ 1 }`, with a warning of the excess; cmit refuses the
+  excess, as in any scalar's initializer.
+- The quotients of D2530.
+
+**Why:** each of clang's answers either accepts what the same rule refuses for a real type or leaves a
+diagnostic out; no program that builds with cmit means something else for it but the quotients.
