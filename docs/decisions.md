@@ -17150,3 +17150,135 @@ unallocated. The description gave those forms a meaning, so rules were derived f
 it, and the reason stands in the list of refusals.
 **Alternatives:** *Split the shift kinds into two enums* — cleaner, and it changes every constructor of the
 logical and arithmetic forms alike; the refusal is one line a form and is tested.
+
+## D2445. A location a loop reads and writes at one address is carried in a register, by a pass that gives it a slot
+*2026-12-23 · `opt/carry.sysl` · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-23, D2445)*
+
+**Question:** `for (…) *out += a[i];` loads and stores `*out` each time round. The e-graph session hoists a
+load out of a loop that does not write its partition (D464), and nothing moves a store. Where does that belong?
+**Decision:** a skeleton pass, `carry`, between `rotate` and `egraph`. It writes no SSA of its own: a carried
+location is given a fresh stack slot, loaded into before the loop, the loop's accesses are pointed at the
+slot, and the slot is stored back on the ways out. Then `promote` runs on the function, which makes the slot a
+parameter of the loop, a result of each `if` and `block` it crosses, and `poison` where nothing was stored. The
+pipeline has a stage of its own for it (`StCarried`, "the carried IR"), and translation validation runs over both
+rewrites, the slots and then the values.
+**Alternatives:** *In the session, a memory partition as a loop parameter* — the partition's version at the
+loop's head is that parameter already, but its value is not known until the latch is built, and the graph is
+acyclic: the session would have to build the loop twice. *A pass that writes the parameters itself* — it
+would repeat `promote`'s joins, regions and exits. *After the session* — the addresses computed in the loop and
+the reloads it leaves would need a second session to clean up.
+**Why:** all that is new is a decision about memory, and it is the only part that has to be proved.
+
+## D2446. Which locations: every access of the loop that may touch its bytes is a plain one of just that place and type
+*2026-12-23 · `opt/carry.sysl` (`spot`, `apart`, `touches`, `block`) · Decided (Claude, 2026-12-23, D2446)*
+
+**Question:** which locations may leave memory for the length of a loop?
+**Decision:** a location is an address the loop does not change (a slot, a global, a value from outside, or the
+same pure operations over such values, 8 deep; never a `freeze`, which chooses anew) with a constant offset and a
+type. It is carried when nothing else in the loop may touch a byte of it:
+- another access is apart by rules 1, 2, 3 and 5 of § Alias analysis, or both only read. One of another
+  size or type at the same bytes is another access, so it blocks;
+- a volatile or atomic access, a fence, a call, `ptr.expose` and `stack.save`/`restore` block every location but
+  one in a slot whose address never escapes. A call blocks a location of a `noalias` parameter too: it may not
+  come back (`exit`, `longjmp`), and what runs then reads memory.
+**The noalias promise is not symmetric in time**, so the two motions were checked apart. Loads only move back,
+which it allows past anything. A store moves forward past the other side's accesses: past a read, which
+was poison already, since the store came before it; past a write, which was undefined.
+**A location only read is carried too**, beside stores the session's partitions cannot tell from it.
+**Why:** the general form is one question about each pair of accesses, with no case for a sum or a counter.
+
+## D2447. After the loop only what the loop stored is stored, under a flag where some path did not
+*2026-12-23 · `opt/carry.sysl` (`stored`, `carry`) · Decided (Claude, 2026-12-23, D2447)*
+
+**Question:** a loop left before its store, or whose store is under a condition, must not write: the memory may
+be read-only, and another thread may be writing it (C11 5.1.2.4 forbids inventing a store).
+**Decision:** two bits a location, *stored on every path here* and *stored on some*, over the loop's blocks. At a
+way out where every path stored, the store is bare. Where none did there is none. Where some did, an `i1` beside
+the value says whether this run was one, and the store is under an `if` on it. The ways out are `break` of
+this loop or one outside it, `continue` of one outside, `ret` and `tail call`; the function's own slots are not
+stored at the last two, where they die. `trap` and `unreachable` store nothing (D2449).
+**One exception, and why it is none:** where this thread stored just the location before the loop, on every path,
+with nothing since that orders threads, may free or writes those bytes otherwise, no flag is kept and what was
+loaded is written back. A thread that could tell that second write from none raced with the first one.
+`*out = 0; for (…) if (…) *out += …;` is that shape.
+**What follows:** a value the loop did not store is never written back otherwise, so padding, bytes that are
+partly poison and read-only memory need no rule. This does not depend on how a load of indeterminate bytes is spelled.
+**Alternatives:** *Only where a store is certain* (LLVM's rule) — loses every conditional accumulator. *Always write
+back* — wrong, as above.
+
+## D2448. Before the loop a location is loaded only where the loop may read it first, and only where that is known to be safe
+*2026-12-23 · `opt/carry.sysl` (`read_first`, `readable`) · Decided (Claude, 2026-12-23, D2448)*
+
+**Question:** when may the load go where it always runs?
+**Decision:** none is made where every load of the loop follows a store of it. Otherwise one of three must hold:
+- the bytes lie in a slot of this function whose address never escapes;
+- an access of all the bytes comes before the loop on every path, with nothing between that may free
+  memory, order threads or not return;
+- every path from the loop's top reaches an access of the location before it may trap, leave, call or go
+  round. `rotate` has put the loop behind its guard, so a `for` that runs no trip does not come here.
+**A global is not enough.** Its bytes are there, but a load the program does not make can race with another
+thread's store, and a race is undefined in EMIT's IR. LLVM may do it because a racing load there gives
+`undef`. D464 (b) hoists such loads of globals in the session; whether it should is a question for that decision.
+**The alignment** stated is the least of the loop's accesses and of the one that proved the bytes.
+
+## D2449. An operation that may trap does not keep a location in memory
+*2026-12-23 · `opt/carry.sysl` (`touches`, `comes_to`) · narrows D255 · Decided (Claude, 2026-12-23, D2449)*
+
+**Question:** `*out += a[i]` with a checked addition can stop between two stores. D255 said a trap is never moved
+across a write that may escape. Is the store before it owed?
+**Decision:** no. A trap ends the run, and memory is no part of how a run ends (D14); the interpreter's
+comparison says the same. The trap itself stays where it was, as often as it was. It does end the search of
+D2448: a load is not moved before a trap that would have kept the program from reading.
+**Why:** otherwise checked arithmetic, which EMIT has in place of undefined overflow, would lose this in every loop
+that needs it. A program that reads memory after a trap does so in a signal handler or a debugger, neither of which the
+IR promises anything.
+
+## D2450. What is worth a register, and how many there are, from the description
+*2026-12-23 · `opt/recur.sysl` `Costs` (`regs`, `kept_regs`, `floats`, `kept_floats`) · `backend/derive.sysl`
+`address_costs_of` · `opt/carry.sysl` (`often`, `room`, `visit`) · Decided (Claude, 2026-12-23, D2450)*
+
+**Question:** each carried location takes a register for the whole loop. How many, and which?
+**Decision:** the description's banks say how many registers there are and how many a call keeps. What the loop
+has left is that number (the kept ones where the loop makes a call), less the values it reads from outside, its own
+parameters, and 4 for what its body computes. The locations go in the order of the accesses they save: a
+block counts 8 times for each loop around it and half for each condition. One is carried when that is more than
+its load, its store and its flag cost, it fits in what is left, and it is stored on at most 8 ways out.
+**Alternatives:** *No limit, and let the allocator spill* (LLVM and GCC) — a spilled carried value costs the
+load and store it was to save, and the values it pushed out besides. *A pressure model over the
+body* — the body's temporaries are the scheduler's and the session's to change; 4 is a guess that says so.
+**Caps** beside these: 256 accesses a loop, 64 locations, 32 dominators and 256 blocks looked back over.
+
+## D2451. The outermost loop first
+*2026-12-23 · `opt/carry.sysl` (`carry_func`) · Decided (Claude, 2026-12-23, D2451)*
+
+**Decision:** the loops are taken from the outside in, and an access that is carried is no access to the loops
+inside. A total kept in a nest of loops is loaded and stored once for the nest; where the outer loop has a
+call or changes the address, the inner loop is asked next.
+**Alternatives:** *From the inside out* (LLVM) — each level then carries what the one inside left, one load and store
+at a time, for the same end and more work.
+
+## D2452. Against LLVM's promotion in LICM and GCC's store motion
+*2026-12-23 · Decided (Claude, 2026-12-23, D2452)*
+
+**LLVM** (`promoteLoopAccessesToScalars`) wants a store certain to run, or memory no other thread sees; and memory
+it may load. With neither, it hoists the load alone and leaves the store. An operation that may throw blocks it, and it
+does not count registers.
+**GCC** (`tree-ssa-loop-im.cc`, `execute_sm`) keeps the flag of D2447 (`_lsm_flag`), and does not count registers either.
+**Better here:** the flag, with the store under it, as GCC; its absence where the location was just
+stored; a limit from the target's description; checked arithmetic is no barrier; and the pass is validated by
+running both functions, down to memory that must not be written.
+**Simpler here:** one pass that makes slots, with `promote` for the rest, where LLVM drives an SSA updater
+over exit blocks it must first split. A `break` in the IR is an operation, so the way out has a place to put a store.
+**Worse here:** ranges and scalar evolution tell LLVM more pairs of accesses apart (D2453).
+
+## D2453. Not carried, each sound to leave out
+*2026-12-23 · Open (Claude, 2026-12-23, D2453)*
+
+- A cycle of plain blocks, which is every loop of a C function that has a `goto`: it has no one operation it is
+  entered by. `rotate` leaves the same ones (D400).
+- A location beside an access of the same object at an address the loop changes, such as a header field beside
+  its table: ranges of the index would tell them apart.
+- A load behind a test that itself reads (`while (*s) *out += *s++`), unless the location was touched before
+  the loop.
+- A location reached through a pointer the loop loads again. Where that pointer's own location is carried, a
+  second round would see it.
