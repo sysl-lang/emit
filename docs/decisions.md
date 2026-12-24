@@ -18255,3 +18255,104 @@ makes assignment sure; relaxing them is a change of allocator, not of a count. *
 optimiser* — `Costs` is what keeps the optimiser target-independent (D276).
 **Revisit when:** values read from outside the loop that live across a call are counted apart from the
 rest: `room` counts them against the destroyed registers, which carries too little rather than too much.
+
+## D2519. A function run around the program is an item of the module, `init @f` or `fini @f`
+*2026-12-24 · `ir.md` § Functions run around the program, `toolchain.md` § Functions run around the program · `backend/hooks.sysl`, `obj/assemble.sysl`, `ld/link.sysl`*
+
+**Question:** how does the IR say that the platform calls a function before or after the program?
+**Choice:** two items, each naming a function and a priority. `init`s run by ascending priority and in the
+module's order within one; `fini`s in exactly the opposite order. They are roots of reachability. What they
+become is the target's: `Stages.ready_hooks` makes each `fini` of a Darwin module a `__cxa_atexit` call in an
+`init` of its priority, `obj` writes the `init`s as a section of kind `init`, and a target that runs neither
+refuses both by name.
+**Alternatives:** *LLVM's `llvm.global_ctors`*, an appending global of a reserved name — every pass that
+handles globals must know it is not data, and its element layout is a convention no verifier states. *A
+section on a pointer global the front end makes* — each front end then knows each object format, and the
+optimiser must be told to keep it. *Lower destructors in cmit* — every front end would write it again, and
+ELF, which has `.fini_array`, would inherit Darwin's way. *A flag on the function* — a function may be named
+twice, and order within a priority would be the order of the functions, which passes change.
+**Priorities do not cross objects on Mach-O:** its section has no place for one, so clang, Apple's linker and
+EMIT's run one object's functions, then the next's. ELF's `.init_array.N` will carry them.
+
+## D2520. An alias is a declaration that names what it is
+*2026-12-24 · `ir.md` § Aliases · `ir/verify.sysl`, `obj/assemble.sysl` (`define_aliases`) · supersedes the `alias @a = @b weak` item D2494 sketched*
+
+**Question:** D2494 gave an alias an item of its own. Is that its best form?
+**Choice:** no: `alias @b` is a clause of a `decl` or of a `global` without an initialiser. References keep
+one kind of name for a function and one for a global, and an alias has no body and no initialiser for a pass
+to conclude from, so code that has never heard of aliases treats it as something defined elsewhere, which is
+right for a weak one and safe for the rest. The target is a definition here and no alias itself. In an
+object it is a second symbol at one place.
+**Alternatives:** *a third kind of symbol* (LLVM's `GlobalAlias`) — every match on a symbol gains an arm, and
+"look through the alias" is a step that is forgotten: LLVM's history has miscompiles of just that. *An alias
+of any constant address, `@b + 8`* — no C construct asks for it, and ELF and Mach-O disagree on what it
+means to a linker that splits sections. *Chains* — each name's own alias of the one definition says the same
+with no cycle to look for.
+
+## D2521. An alias is resolved only where no link can change what it names
+*2026-12-24 · `optimizer.md` § (e) · `opt/aliases.sysl`, `opt/module.sysl`, `opt/memory.sysl`*
+
+**Question:** when may a use of `@a`, an alias of `@b`, be written as a use of `@b`?
+**Choice:** above `-O0`, where neither is `weak`. A weak `@a` may be another object's. A weak `@b` may be
+replaced while `@a` still names this module's `@b`, so writing the one for the other changes the program;
+D2182's rule, that a weak body is relied on through no name, then holds of both names. Everywhere else an
+alias's address is an unknown pointer: it may be any global's whose address escapes, and an alias counts as
+an escape of its target, so an internal global with an alias is never taken for unwritten.
+**Alternatives:** *resolve `@a` of a weak `@b` to this module's body by a private copy* — sound, and a second
+copy of code nothing has asked for. *Give the memory analysis the pair* — it could then tell `@a` from a third
+global, a gain no program here shows.
+
+## D2522. To the interpreter the module is the whole program
+*2026-12-24 · `interpreter.md` § The whole program · `interp/machine.sysl` (`run_program`), `conform/paths.sysl`*
+
+**Question:** what is a weak alias, and when do hooks run, where there is no link and no loader?
+**Choice:** an alias is its target, whatever its linkage, since no other object exists to replace it.
+`run_program` runs the `init`s, the entry function and the `fini`s, also after `exit`; `run_func`, which
+tests and translation validation use, runs one function alone.
+**Alternatives:** *a weak alias as an unknown function* — every program using one would be an error, and the
+corpus could not hold cmit to the native program. *Hooks before every `run_func`* — a function is then
+compared under state it did not ask for.
+**Not modelled:** a hook with parameters, `exit` within one, and a thread's functions within one, each an
+error in words.
+
+## D2523. `constructor` and `destructor` are clang's, on the function's own definition
+*2026-12-24 · `cmit/check_attrs.sysl` (`hook_priority`, `make_hook`), `lower.sysl` (`hooks`)*
+
+**Question:** what do `__attribute__((constructor(n)))`, `destructor` and their `[[gnu::…]]` spellings do?
+**Choice:** what clang 21 does. Any declaration up to the definition may ask; the last one that does gives the
+priority, and of two on one declaration the first. Without an argument, with `()`, or past 65535 it is 65535.
+An argument is an integer constant of 32 bits, `-1` among them; a bad one is an error in clang's words. On
+anything but a function it is a warning and does nothing, as is one after the definition. A function only
+declared, or an inline one not emitted, is run by nobody. `__has_attribute` and `__has_c_attribute` are 1.
+**Alternatives:** *refuse 0 to 100*, which GCC warns are the implementation's — clang is silent on Darwin, whose
+C library uses none. *An attribute after the definition honoured*, as D2493 has it of `weak` — clang and GCC
+both leave the function unlisted, and a constructor that runs under one compiler alone is worse than a warning.
+
+## D2524. `#pragma weak a = b` defines a weak alias wherever it stands; `alias` is refused as clang refuses it
+*2026-12-24 · `cmit/pp_pragma.sysl`, `check_attrs.sysl` (`weak_alias`), `lower.sysl` (`alias`) · amends D2492, supersedes D2494's last paragraph*
+
+**Question:** what does the pragma mean, and where may it stand?
+**Choice:** at the end of the unit `b` must be a function or object it defines, and `a` becomes a weak symbol
+at `b`'s address, of `a`'s own declared type where it has one, which must be compatible, and of `b`'s where it
+has none. The order of the pragma, `a`'s declaration and `b`'s definition is free, which is how GCC has the
+pragma. A `b` only declared, a cycle, an `a` that is defined, internal, of another kind or of another type
+are errors; a `b` never declared leaves `a` an ordinary reference, with clang's warning. No comparison of
+`&a` with another address is folded. `__attribute__((alias("b")))` is clang's `aliases are not supported on
+darwin`: Mach-O could hold one, and a program that asks for it has a branch for Darwin already.
+**Alternatives:** *clang's order rules* — see D2525. *Accept `alias` on Darwin* — portable code tests for the
+refusal, and one compiler's extra is a program the others turn away.
+
+## D2525. Where cmit's weak alias differs from clang 21's, on purpose
+*2026-12-24 · `cmit/check_attrs.sysl` (`weak_alias`) · `driver/tests_link_attrs.sysl`*
+
+**Question:** clang 21's `#pragma weak a = b` on arm64 Darwin has gaps. Which does cmit keep?
+**Choice:** none of four. (1) Clang writes `_a` as a symbol of its object alone, so no other object links with
+it and nothing overrides it, which is all the pragma is for; cmit writes a weak external definition
+(`nm -m`: `weak external`), which Apple's linker and EMIT's both coalesce with a strong one. (2) With `a`
+declared before `b` is defined, clang makes two `a`s and calls every use ambiguous; cmit takes any order. (3)
+With `a` defined before the pragma clang drops the pragma in silence; cmit says `redefinition of 'a'`, as both
+do when the definition follows. (4) An alias of an alias leaves clang's symbol undefined; cmit's names the one
+definition, and warns, as clang words it for `alias`, that overriding the middle name will not move it. And in
+C an undeclared `a` that the unit itself uses is undeclared, as for GCC, where clang declares it by the pragma.
+**Alternatives:** *match each* — a program that works under clang works here; the four are where clang's
+answer is a link error or a silent loss.

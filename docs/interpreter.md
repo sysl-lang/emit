@@ -459,6 +459,16 @@ answers the outcome, the count of allocations made before the call, and the fina
 provenance of every global and object. `Options.pad` moves each allocation the run makes, which is
 how translation validation finds an outcome that depends on where an allocation lands (D1382).
 
+### The whole program
+
+**Decided (Claude, 2026-12-24, D2522).** The interpreter's module is the whole program: nothing is linked to
+it. So an alias (`ir.md § Aliases`) is its target, `weak` or not, one function and one object under two
+names. `run_program` runs a program as the platform would: the module's `init`s in their order, the entry
+function, then its `fini`s, whether the entry returned or something called `exit`. `run_func` runs one
+function and no hook. A run that does not end well runs no more hooks. A hook runs on one thread, and one
+that takes parameters, or calls `exit` or a thread's functions, is an error naming it: what the platform
+passes it, and what a second `exit` does, are not modelled.
+
 ## The fuzzer
 
 `fuzz/` (`emit-fuzz`) is D272 item 6. It generates valid IR from a seed, runs each program wherever

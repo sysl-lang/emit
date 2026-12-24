@@ -83,7 +83,7 @@ Every one of tags 1–8 is present, even empty.
 
 | offset | field |
 |---|---|
-| 0 | u8 kind: 0 text, 1 const, 2 const.rel, 3 cstring, 4 data, 5 zero, 6 tdata, 7 tzero (D618) |
+| 0 | u8 kind: 0 text, 1 const, 2 const.rel, 3 cstring, 4 data, 5 zero, 6 tdata, 7 tzero (D618), 8 init (D2519) |
 | 1 | u8 alignment, log₂ of bytes, at most 28 (D79's limit) |
 | 2 | u16 flags, 0 |
 | 4 | u32 name (strings offset): the kind's name, or a named section's (D834) |
@@ -100,12 +100,12 @@ per object (D180). A section may be empty.
 `segment,section` for kind `data` or `segment,section,cstring_literals` for kind `cstring` —
 that one spelling, each part 1 to 16 bytes, not a section EMIT fills itself (`__TEXT,__text`,
 `__TEXT,__const`, `__TEXT,__cstring`, `__TEXT,__stubs`, `__DATA,__const`, `__DATA,__data`,
-`__DATA,__bss`, the three thread-local sections, `__DATA_CONST,__const`, `__DATA_CONST,__got`) and in
-neither `__PAGEZERO` nor `__LINKEDIT`. Each name appears at most once. Mach-O writes it as that
-segment and section, `S_CSTRING_LITERALS` for strings, `S_REGULAR` otherwise. The linker makes one
-output section of each `segment,section` its inputs name, of one type, after its own: read-only in
-`__TEXT` and for strings, writable otherwise; a segment that is none of its own follows `__DATA`,
-read-write. The format's version is unchanged: an older reader refuses such a name.
+`__DATA,__bss`, the three thread-local sections, `__DATA_CONST,__const`, `__DATA_CONST,__got`,
+`__mod_init_func` in either segment) and in neither `__PAGEZERO` nor `__LINKEDIT`. Each name appears at
+most once. Mach-O writes it as that segment and section, `S_CSTRING_LITERALS` for strings, `S_REGULAR`
+otherwise. The linker makes one output section of each `segment,section` its inputs name, of one type,
+after its own: read-only in `__TEXT` and for strings, writable otherwise; a segment that is none of its
+own follows `__DATA`, read-write. The format's version is unchanged: an older reader refuses such a name.
 
 ### Symbols (32 bytes)
 
@@ -124,7 +124,8 @@ read-write. The format's version is unchanged: an older reader refuses such a na
 Names are C names; a format adds its own prefix (Mach-O's `_`) when it writes one. A defined symbol
 lies inside its section (a symbol at the very end, with size 0, is allowed); a local is never
 undefined or common; a common symbol has a size and a power-of-two alignment up to 2²⁸; no two
-non-local symbols share a name. An absolute symbol has no size and is never thread-local.
+non-local symbols share a name. An absolute symbol has no size and is never thread-local. Two symbols may
+be of one place, each with its own binding: that is all an alias (`ir.md § Aliases`) is in an object.
 
 **Decided (Claude, 2026-12-17, D1131):** an absolute symbol is a definition of its own, `DfAbs(value)`.
 The small machines' formats and memory maps have it. The Mach-O writer and the Mach-O linker refuse it.
@@ -351,7 +352,7 @@ bitty8 8345dde.
 |---|---|---|
 | `__PAGEZERO` | — (4 GiB, no file) | none |
 | `__TEXT` | header and load commands, `__text`, `__stubs`, `__const`, `__cstring`, then named ones | r-x |
-| `__DATA_CONST` | `__got`, `__const`, then named ones | rw-, `SG_READ_ONLY` after fixups |
+| `__DATA_CONST` | `__got`, `__const`, `__mod_init_func`, then named ones | rw-, `SG_READ_ONLY` after fixups |
 | `__DATA` | `__data`, named ones, the thread-locals, `__bss` | rw- |
 | any other a named section asks for | its named sections, in the order first met | rw- |
 | `__LINKEDIT` | chained fixups, exports trie, symbols, strings, signature | r-- |
@@ -398,6 +399,35 @@ D618, D619)**, superseding D571 for thread-locals.
 
 **Decided (Claude, 2026-12-12, D571):** a weak undefined symbol that nothing defines is address 0, which
 a GOT entry or a pointer may hold and a pc-relative reference refuses.
+
+## Functions run around the program
+
+The IR says `init @f, priority N` and `fini @f, priority N` (`ir.md § Functions run around the program`),
+and the module's order of them. **Decided (Claude, 2026-12-24, D2519):** a section of kind `init` holds the
+addresses of the functions the platform calls before the program, a pointer each, in the order they run.
+`obj` writes it from the module's `init`s, already sorted, so nothing but the module's order is left to a
+linker, which puts the objects' sections one after another in the order of the objects. Neither EMIT's
+linker nor Apple's sorts priorities across objects.
+
+| format | an `init` | a `fini` |
+|---|---|---|
+| Mach-O, and EMIT's own for it | `__DATA,__mod_init_func`, type `S_MOD_INIT_FUNC_POINTERS`; in an executable `__DATA_CONST,__mod_init_func` | an `init` that registers it, below |
+| ELF, when it is written | `.init_array.N`, `.init_array` for the last priority | `.fini_array.N`, `.fini_array` |
+| `.b8o`, `.k48o` | refused: nothing runs them | refused |
+
+**On Mach-O a `fini` becomes a registration.** Clang 21 writes no `__mod_term_func` there, and
+neither does EMIT: the back end's `register_finis` (`backend/…/hooks.sysl`) gives each priority that has `fini`s
+one function, `__GLOBAL_init_N`, run after that priority's `init`s, which calls `__cxa_atexit(@f, null,
+@__dso_handle)` for each in the module's order. The C library runs what was registered in the opposite
+order, which is the IR's order for `fini`s. It is done before the module is optimised, so the functions it
+makes are compiled as any other.
+
+**ELF needs no registration.** The loader runs `.fini_array` from its end to its start, so `.fini_array.N`
+sorted by its linker script and written in the module's order gives the same order, and the priorities then
+hold between objects too, which ELF programs count on.
+
+A target says which it does by `Stages.ready_hooks`; one that says nothing refuses either item, in the words
+`@f runs before the program, and nothing on this target runs it`.
 
 ## The dumper
 

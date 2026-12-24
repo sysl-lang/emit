@@ -1185,6 +1185,12 @@ functions so changed are written again (D675), then removal runs once more. One 
 every front end, where clang must emit `static inline` functions lazily and LLVM's GlobalDCE runs
 only in the optimising pipeline.
 
+**Decided (Claude, 2026-12-24, D2519, D2521):** a function an `init` or `fini` names is a root. An alias is a
+declaration, so no pass knows its body or its storage: `module_phase` keeps its target while it is
+reached, takes the target's address for escaped (another name may write it), and above `-O0` first writes the
+target for each alias of which neither is `weak` (`opt/aliases.sysl`). A `weak` alias, and an alias of a `weak`
+definition, stay as they are, so no body the link may replace is relied on through either name.
+
 **Decided (Claude, 2026-12-16, D870–D880):** `-O1`'s inlining is `inline_calls` (`opt/inline.sysl`),
 run by `module_phase` above `-O0` after the constant globals and before the last removal. The
 components come from Tarjan's algorithm over direct calls, a `tail call` included, and are walked
