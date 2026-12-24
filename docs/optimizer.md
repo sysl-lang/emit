@@ -1129,7 +1129,8 @@ benefit, and a growth budget for the unit.
   before its callers', so what is inlined is the callee's **optimised** body, and its size is
   known, not estimated.
 - A callee whose extracted cost is no more than the call sequence it replaces is always inlined,
-  as is `inline.always`; `inline.never` and a recursive SCC's own edges never are. That is all of
+  as is `inline.always`; `inline.never`, a body with a `br.label` (D2459) and a recursive SCC's own edges
+  never are. That is all of
   `-O1`'s inlining.
 - At `-O2`, every other site is judged by **trial**: inline into a copy of the caller, run the mid
   session, and compare the extractor's cost before and after. The benefit is the cost saved,

@@ -1,6 +1,7 @@
 module sh.sysl.emit.interp
 
-import sysl.buf.{Buf, buf}
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
 import sysl.math.{min, max}
 import sysl.rand.{Rng, rng}
 import sysl.slices.align_up
@@ -153,6 +154,10 @@ private struct Machine
     // Whether the run has had several threads, and what it keeps for them: nothing while it has one.
     many: bool = false
     team: Option[&Crew] = None
+    // The allocation of each function's labels, by `FuncId` (`NO_OBJECT` for one with none) and by function:
+    // label `k` is `LABEL_STEP * k` bytes into it.
+    labels: Buf[u32] = buf()
+    labels_of: Map[&Function, u32] = map()
 
     // The width of a pointer.
     pb(self) -> u32 = self.mem.ptr_bits
@@ -1759,6 +1764,12 @@ private struct Machine
                     if k == 0 && same(args[0].w, args[c].w) then k = u32(c)
 
                 self.jump(fr, i, k)
+            OpBrLabel ->
+                if args[0].poison then return Some(EUndefined(3, "its label is poison", self.where(fr, i)))
+
+                self.label_at(fr, args[0], n.succ_len) match
+                    Ok(k) -> self.jump(fr, i, k)
+                    Err(e) -> return Some(EUndefined(6, e, self.where(fr, i)))
             OpRet -> return self.give_back(args)
             OpTrap -> return Some(ETrapped("trap", self.where(fr, i)))
             OpUnreachable -> return Some(EUndefined(5, "reached", self.where(fr, i)))
@@ -1856,11 +1867,16 @@ private struct Machine
             TFloat(F64) -> float_val(64, ws)
             _ -> OTHER_VAL
         CAddr(_, sym, off) ->
-            val k = sym match
-                SymGlobal(g) -> self.globals[g.ix()]
-                SymFunc(f) -> self.funcs[f.ix()]
+            val (k, at) = sym match
+                SymGlobal(g) -> (self.globals[g.ix()], u64(0))
+                SymFunc(f) -> (self.funcs[f.ix()], u64(0))
+                SymLabel(f, n) -> (self.labels[f.ix()], u64(n) * LABEL_STEP)
 
-            self.mem.moved(self.start(k), u64.wrap(off))
+            self.mem.moved(self.start(k), at +% u64.wrap(off))
+        CLabelDiff(t, _, to, from) ->
+            val n = self.m.int_bits(t)
+
+            int_val(n, int_words(n, (i64(to) - i64(from)) * i64(LABEL_STEP)))
 
     // The bytes constant `c` fills in memory, or none for a type not interpreted yet.
     private const_bytes(self, c: Const) -> Option[u64] = self.m.type_at(const_type(c)) match
@@ -1869,8 +1885,39 @@ private struct Machine
         TPtr(_) -> Some(store_bytes(self.pb()))
         _ -> None
 
-    // Lays out every global, then every function's address, and writes the globals' initialisers;
-    // the run's end if one cannot be.
+    // By function, how many labels it has: its `br.label`'s, or, where it has none, as many as the
+    // module's constants name.
+    private label_counts(self) -> Buf[u64]
+        val out: Buf[u64] = buf_filled(self.m.funcs.len(), 0)
+
+        for x in 0..<out.len()
+            val f = self.m.funcs[x]
+
+            label_jump(f) match
+                Some(i) -> out[x] = u64(f.inst_at(i).succ_len)
+                None -> ()
+
+        for c in self.m.consts
+            c match
+                CAddr(_, SymLabel(f, k), _) -> out[f.ix()] = max(out[f.ix()], u64(k) + 1)
+                CLabelDiff(_, f, to, from) -> out[f.ix()] = max(out[f.ix()], u64(max(to, from)) + 1)
+                _ -> ()
+
+        out
+    end label_counts
+
+    // The label of `fr`'s function whose address `p` holds, of the `n` its `br.label` goes to. Code is not
+    // memory, so provenance is not consulted.
+    private label_at(self, fr: Frame, p: IVal, n: u32) -> Result[u32, string]
+        val addr = addr_of(p)
+        val base = self.mem.at(self.labels_of.get(fr.f).unwrap()).base
+
+        if addr >= base && addr < base + u64(n) * LABEL_STEP && (addr - base) % LABEL_STEP == 0 then return Ok(u32((addr - base) / LABEL_STEP))
+
+        Err(if addr == 0 then "its label is null" else s"${hex(addr)} is not a label of @${fr.f.name}")
+
+    // Lays out every global, then every function's address and its labels', and writes the globals'
+    // initialisers; the run's end if one cannot be.
     lay_out(*self) -> Option[End]
         for g in self.m.globals
             // A layout global takes its layout's size.
@@ -1889,6 +1936,19 @@ private struct Machine
         for f in self.m.funcs
             self.mem.alloc(s"@${f.name}", AkFunc, 0, 4, 0) match
                 Ok(k) -> self.funcs.push(k)
+                Err(limit) -> return Some(EInconclusive(limit))
+
+        val counts = self.label_counts()
+
+        for x in 0..<counts.len()
+            if counts[x] == 0
+                self.labels.push(NO_OBJECT)
+                continue
+
+            self.mem.alloc(s"the labels of @${self.m.funcs[x].name}", AkLabels, counts[x] * LABEL_STEP, 4, 0) match
+                Ok(k) ->
+                    self.labels.push(k)
+                    self.labels_of.put(self.m.funcs[x], k)
                 Err(limit) -> return Some(EInconclusive(limit))
 
         for k in 0..<self.m.consts.len()
@@ -2406,6 +2466,9 @@ end run_threads_scripted
 
 // What `Machine.given` holds for an argument that made no object.
 private val NO_OBJECT: u32 = 0xffffffff
+
+// How far apart two labels of a function that follow each other are: the least an A64 instruction takes.
+private val LABEL_STEP: u64 = 4
 
 // `emit run`: parses `text`, verifies it, and runs its entry function with no arguments.
 run_text(text: string, opts: Options) -> Outcome = parse_module(text, 64) match

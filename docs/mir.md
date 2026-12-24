@@ -515,6 +515,21 @@ range is **relaxed** (on AArch64, `b.cond` beyond ±1 MiB becomes an inverted `b
 and relaxation repeats until no branch moves. Fixups against symbols become relocations in the object
 file.
 
+**A jump to the block that ends in `br.label` is given that block's code** (`ir.md § Labels as values`)
+when it is at most 32 instructions: a `br`, each side of a conditional branch, and falling into it. Each
+computed jump of the source then ends in an indirect branch of its own, which a branch predictor
+keeps a history for. It is done as the code is written, at every level, after allocation: one block before
+that keeps the flow graph small and gives every pass one dispatch to work on, and the copies need nothing
+but bytes, for the block's registers are already settled. The block itself is written only where
+something still arrives at it: the function's entry, or a label of its own.
+
+**Two labels at one place are parted by a `nop`**, so that their addresses differ. Each function's labels are
+recorded as offsets into it, and a reference to one becomes its function's symbol plus the offset: no
+symbol splits a function in two.
+
+**Decided (Claude, 2026-12-23, D2456):** the copies, at encoding. **Decided (Claude, 2026-12-23, D2458):**
+the `nop`s and offsets.
+
 The output is a target-neutral **object model**: sections (name, kind, alignment, bytes), symbols
 (name, section, offset, binding, kind), relocations (section, offset, kind, symbol, addend). A
 format writer turns it into Mach-O or ELF; nothing above the writer knows which.

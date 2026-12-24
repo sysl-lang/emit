@@ -117,6 +117,11 @@ impl Lowerer
         self.vlas = buf()
         self.label_vlas = map()
 
+        self.fid = fid
+        self.taken = self.c.checker.taken_labels.get(name).unwrap_or(buf())
+        self.dispatch = None
+        self.star_marks = map()
+
         if self.gotos then self.scan_labels(f.body, 0)
 
         var k: u32 = 0
@@ -249,6 +254,7 @@ impl Lowerer
             else
                 self.b.ret([self.b.poison(self.wire_type(ret, f.span))])
 
+        self.finish_dispatch()
         self.b.f.noalias = kept_promises(self.b.f, restricted)
     end function
 
@@ -418,15 +424,8 @@ impl Lowerer
                 self.at(s.span.start)
                 self.leave_scope(depth)
             Switch(v, body) -> self.switch_stmt(v, body, s)
-            Goto(l) ->
-                if self.expr_regions > 0 then return self.nyi(s.span, LEAVES_EXPR_REGION)
-
-                self.at(s.span.start)
-                // Out of the scope of every array the label is not in the scope of, back over a
-                // declaration too, which then allocates afresh (§6.2.4p7).
-                self.restore_to(self.label_vlas.get(l).unwrap_or(self.vlas.len()))
-                self.b.br(self.label_block(l), [])
-                self.open = false
+            Goto(l) -> self.goto_label(l, s)
+            GotoStar(e) -> self.goto_star(e, s)
             Continue -> self.jump(false, s)
             Break -> self.jump(true, s)
             Return(v) -> self.return_stmt(v, s)
@@ -453,6 +452,96 @@ impl Lowerer
 
         self.flat = flat
     end loop_of
+
+    // `goto l;`, the statement `s`.
+    private goto_label(*self, l: string, s: Stmt)
+        if self.expr_regions > 0 then return self.nyi(s.span, LEAVES_EXPR_REGION)
+
+        self.at(s.span.start)
+        // Out of the scope of every array the label is not in the scope of, back over a
+        // declaration too, which then allocates afresh (§6.2.4p7).
+        self.restore_to(self.arrays_at(l))
+        self.b.br(self.label_block(l), [])
+        self.open = false
+    end goto_label
+
+    // How many variable-length arrays label `l` is in the scope of.
+    private arrays_at(self, l: string) -> usize = self.label_vlas.get(l).unwrap_or(self.vlas.len())
+
+    // GNU's `goto *e;`, the statement `s` (D2460): to the function's dispatch, which takes the address.
+    // `goto *&&l;` is `goto l;`.
+    private goto_star(*self, e: Expr, s: Stmt)
+        e.kind match
+            LabelAddr(l, _) -> return self.goto_label(l, s)
+            _ -> ()
+
+        if self.expr_regions > 0 then return self.nyi(s.span, LEAVES_EXPR_REGION)
+
+        val p = self.conv(self.rv(e), ptr_to(t_void()), e.span)
+
+        self.at(s.span.start)
+        self.leave_arrays()
+
+        if self.dispatch.is_none() then self.dispatch = Some(self.b.f.block(self.b.f.body(), [self.m.ptr()], "dispatch"))
+
+        self.b.br(self.dispatch.unwrap(), [p])
+        self.open = false
+    end goto_star
+
+    // A `goto *` leaves the scope of every array its label is not in the scope of. Where every label it may
+    // go to is in the scope of as many, they are given back here; else the place the stack goes back to for
+    // each number of them is left in a slot, and the label's own way in reads it (`finish_dispatch`), since
+    // no mark here is one the dispatch, which every `goto *` reaches, can see.
+    private leave_arrays(*self)
+        var depths: Buf[usize] = buf()
+
+        for l in self.taken
+            val d = self.arrays_at(l)
+
+            if !contains(depths.view(), d) then depths.push(d)
+
+        if depths.len() < 2
+            for d in depths
+                self.restore_to(d)
+
+            return
+
+        for d in depths
+            val mark = if d < self.vlas.len() then self.vlas[d] else self.b.stack_save()
+
+            if self.star_marks.get(d).is_none()
+                self.star_marks.put(d, self.b.f.slot(self.slot_name("mark"), u64(self.m.ptr_bits / 8), self.m.ptr_bits / 8))
+
+            self.b.store(mark, self.b.addr(self.star_marks.get(d).unwrap()), self.m.ptr_bits / 8, false)
+    end leave_arrays
+
+    // The dispatch's one operation, once every label of the function has its block: `br.label` to each
+    // label whose address is taken, by its number.
+    private finish_dispatch(*self)
+        val d = self.dispatch match
+            Some(b) -> b
+            None -> return
+        var targets: Buf[(ir.BlockId, []const ir.ValueId)] = buf()
+
+        for l in self.taken
+            val blk = self.label_block(l)
+
+            self.star_marks.get(self.arrays_at(l)) match
+                Some(slot) ->
+                    val way = self.b.f.block(self.b.f.body(), [], s"to.${l}")
+
+                    self.b.at(way)
+                    self.b.stack_restore(self.b.load(self.m.ptr(), self.b.addr(slot), self.m.ptr_bits / 8, false))
+                    self.b.br(blk, [])
+                    targets.push((way, []))
+                None -> targets.push((blk, []))
+
+        self.b.at(d)
+        self.b.br_label(self.b.f.block_at(d).param(0), targets.view())
+    end finish_dispatch
+
+    // The number of label `l` among those whose addresses the function takes, as a constant address names it.
+    label_sym(self, l: string) -> ir.Sym = ir.SymLabel(self.fid, u32(self.taken.position((x) -> x == l).unwrap_or(0)))
 
     // The label `l` of statement `s` reached: in a function with a `goto`, its block, which what came
     // before falls into. False where it is refused (D832).

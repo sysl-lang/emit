@@ -1,0 +1,205 @@
+module sh.sysl.emit.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+import sh.sysl.emit.interp.{run_func, default_options, IVal, int_val}
+
+// Labels as values through the optimiser (`docs/ir.md § Labels as values`, D2455, D2459): what names a
+// label keeps its function, no function with one is inlined, a distance between labels stays in the data,
+// and a program that goes to labels runs as it did at every level.
+
+private phased(text: string, level: OptLevel) -> string
+    val m = parsed(text)
+    val before = verify_text(m)
+
+    if before != "" then return s"verify before: ${before}"
+
+    val r = module_phase(m, level)
+
+    if r.refused != "" then return s"refused: ${r.refused}"
+
+    val v = verify_text(m)
+
+    if v != "" then return s"verify: ${v}\n${print_module(m)}"
+
+    print_module(m)
+
+// `text` through the module phase and every pass at `level`, each checked, printed; or what was refused.
+private through(text: string, level: OptLevel) -> string
+    val m = parsed(text)
+    val r = module_phase(m, level)
+
+    if r.refused != "" then return s"refused: ${r.refused}"
+
+    val e = optimise(m, level, _ -> "")
+
+    if e != "" then return s"refused: ${e}"
+
+    val v = verify_text(m)
+
+    if v != "" then s"verify: ${v}\n${print_module(m)}" else print_module(m)
+
+private runs(text: string) -> string = run_func(parsed(text), "main", buf(), default_options()).text()
+
+private val JUMP = "    br.label %p [0: ^a, 1: ^b]\n^a:\n    ret i32 1\n^b:\n    ret i32 2\n}\n"
+
+// -- the module phase ---------------------------------------------------------------------------------
+
+// A function only a label of which is named is reached, in a table and by a distance.
+@test
+labels_a_function_a_label_names_is_kept()
+    val f = "func @f(%p: ptr) -> i32 {\n" + JUMP
+    val table = "emit 1\n\nglobal @t : ptr = label(@f, 1), align 8, export\n\n" + f
+    val gap = "emit 1\n\nglobal @d : i32 = i32 label.diff(@f, 1, 0), align 4, export\n\n" + f
+
+    assert_eq(phased(table, O0), table)
+    assert_eq(phased(gap, O0), gap)
+
+// A function that only its own label names is reached by nothing.
+@test
+labels_a_functions_own_label_does_not_keep_it()
+    assert_eq(phased("emit 1\n\nfunc @f() -> ptr {\n    ret label(@f, 0)\n}\n\nfunc @main() -> i32 export {\n    ret i32 0\n}\n", O0), "emit 1\n\nfunc @main() -> i32 export {\n    ret i32 0\n}\n")
+
+// The functions are numbered again when one goes, and what names a label follows.
+@test
+labels_a_label_follows_its_functions_new_number()
+    val f = "func @f(%p: ptr) -> i32 export {\n" + JUMP
+    val dead = "func @dead() -> i32 {\n    ret i32 1\n}\n\n"
+    val globals = "emit 1\n\nglobal @t : ptr = label(@f, 1), align 8, export\nglobal @d : i32 = i32 label.diff(@f, 1, 0), align 4, export\n\n"
+
+    assert_eq(phased(globals + dead + f, O0), globals + f)
+
+// A dead table takes the label constants with it, and what is left still verifies.
+@test
+labels_a_dead_table_is_removed_with_its_function()
+    assert_eq(phased("emit 1\n\nglobal @t : ptr = label(@f, 1), align 8\nglobal @d : i32 = i32 label.diff(@f, 1, 0), align 4\n\nfunc @f(%p: ptr) -> i32 {\n" + JUMP + "\nfunc @main() -> i32 export {\n    ret i32 0\n}\n", O0), "emit 1\n\nfunc @main() -> i32 export {\n    ret i32 0\n}\n")
+
+// A load of a constant table's label is the label; a load of a distance stays a load, since code may not
+// hold one.
+@test
+labels_a_constant_tables_label_is_folded_and_a_distance_is_not()
+    val f = "\nfunc @f(%p: ptr) -> i32 {\n" + JUMP
+    val label = phased("emit 1\n\nglobal @t : ptr = label(@f, 1), align 8, constant\n\nfunc @main() -> ptr export {\n    %l = load ptr, @t, align 8\n    ret %l\n}\n" + f, O1)
+    val gap = phased("emit 1\n\nglobal @d : i32 = i32 label.diff(@f, 1, 0), align 4, constant\n\nfunc @main() -> i32 export {\n    %l = load i32, @d, align 4\n    ret %l\n}\n" + f, O1)
+
+    assert(label.contains("ret label(@f, 1)"))
+    assert(gap.contains("%l = load i32, @d, align 4"))
+    assert(gap.contains("i32 label.diff(@f, 1, 0)"))
+
+// -- the inliner --------------------------------------------------------------------------------------
+
+@test
+labels_a_function_with_a_br_label_is_not_inlined()
+    val m = parsed("emit 1\n\nfunc @f(%p: ptr) -> i32 inline.always {\n" + JUMP + "\nfunc @g() -> i32 {\n    ret i32 1\n}\n")
+
+    assert(!inlinable(m, m.funcs[0]))
+    assert(inlinable(m, m.funcs[1]))
+
+    val text = "emit 1\n\nfunc @main() -> i32 export {\n    %r = call @f(label(@f, 1))\n    ret %r\n}\n\nfunc @f(%p: ptr) -> i32 {\n" + JUMP
+
+    assert_eq(runs(text), "ret i32 2")
+    assert(phased(text, O2).contains("call @f(label(@f, 1))"))
+
+// One with no `br.label` is, though its label is named: its address is only an address.
+@test
+labels_a_function_whose_label_is_only_named_is_inlined()
+    val text = "emit 1\n\nfunc @main() -> i1 export {\n    %a = call @f()\n    %r = cmp.eq %a, label(@f, 0)\n    ret %r\n}\n\nfunc @f() -> ptr {\n    ret label(@f, 0)\n}\n"
+
+    assert_eq(runs(text), "ret i1 1")
+    assert(!phased(text, O1).contains("call @f"))
+
+// -- the function passes ------------------------------------------------------------------------------
+
+// A threaded loop: a table in memory, a counter and a sum in slots, three labels.
+private val THREAD = raw"""
+    emit 1
+
+    layout %t = array 3 x ptr size 24 align 8
+
+    global @t : %t = { 0: label(@main, 0), 8: label(@main, 1), 16: label(@main, 2) }, align 8, constant
+
+    func @main(%x: i32) -> i32 export {
+        slot $i : 4 align 4
+        slot $n : 4 align 4
+
+        %pi = addr $i
+        %pn = addr $n
+        store i32 0, %pi, align 4
+        store %x, %pn, align 4
+        br ^next
+    ^next:
+        %i = load i32, %pi, align 4
+        %j = add.wrap %i, i32 1
+        store %j, %pi, align 4
+        %big = cmp.sgt %i, i32 5
+        %k = rem.u.poison %i, i32 2
+        %sel = select %big, i32 2, %k
+        %w = ext.u i64, %sel
+        %o = mul.wrap %w, i64 8
+        %e = ptr.add @t, %o
+        %l = load ptr, %e, align 8
+        br ^go(%l)
+    ^go(%p: ptr):
+        br.label %p [0: ^add, 1: ^twice, 2: ^out]
+    ^add:
+        %a = load i32, %pn, align 4
+        %b = add.wrap %a, i32 3
+        store %b, %pn, align 4
+        br ^next
+    ^twice:
+        %c = load i32, %pn, align 4
+        %d = add.wrap %c, %c
+        store %d, %pn, align 4
+        br ^next
+    ^out:
+        %r = load i32, %pn, align 4
+        ret %r
+    }
+    """
+
+@test
+labels_a_threaded_loop_runs_the_same_at_every_level()
+    for x in [i64(0), 1, -7, 1000000]
+        var args: Buf[IVal] = buf()
+
+        args.push(int_val(32, int_words(32, x)))
+
+        val want = run_func(parsed(THREAD), "main", args, default_options()).text()
+
+        for level in [O0, O1, O2]
+            val out = through(THREAD, level)
+
+            assert_eq(run_func(parsed(out), "main", args, default_options()).text(), want)
+
+// The slots become values carried round the loop through the dispatch, and the one `br.label` stays one
+// with its labels in their order.
+@test
+labels_values_are_carried_through_a_br_label()
+    for level in [O1, O2]
+        val out = through(THREAD, level)
+
+        assert(!out.contains("slot"))
+        assert_eq(out.split("br.label").len(), 2)
+        assert(out.contains("[0: ^"))
+        assert(out.contains(", 1: ^"))
+        assert(out.contains(", 2: ^"))
+
+// Code only a label reaches is live, and its label's number does not move when another's code is the same.
+@test
+labels_code_only_a_label_reaches_is_kept()
+    val text = "emit 1\n\nfunc @main() -> i32 export {\n    br.label label(@main, 2) [0: ^a, 1: ^a, 2: ^b]\n^a:\n    ret i32 1\n^b:\n    ret i32 2\n}\n"
+
+    for level in [O0, O1, O2]
+        assert_eq(runs(through(text, level)), "ret i32 2")
+
+// A `br.label` nothing reaches goes, and the label it had is still an address.
+@test
+labels_an_unreachable_br_label_is_removed()
+    val text = "emit 1\n\nfunc @main() -> i1 export {\n    %r = cmp.eq label(@main, 0), ptr null\n    ret %r\n^x:\n    br.label label(@main, 0) [0: ^x]\n}\n"
+
+    for level in [O1, O2]
+        val out = through(text, level)
+
+        assert(!out.contains("br.label"))
+        assert_eq(runs(out), "ret i1 0")

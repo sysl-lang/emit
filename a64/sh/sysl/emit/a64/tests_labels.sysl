@@ -1,0 +1,383 @@
+module sh.sysl.emit.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{parse_module, new_func, SigId, FuncId, LkInternal, NOWHERE, SymLabel, SymFunc, BlockId, ValueId}
+import sh.sysl.emit.backend.NOREG
+import sh.sysl.emit.obj.{DfSection, SkText}
+import sh.sysl.emit.opt.{O0, O1, O2, OptLevel}
+
+// Labels as values on AArch64 (D2455–D2459): `br.label` selected as one `br`, a label's address as `adrp`
+// and `add` into its function's symbol, the MIR interpreter agreeing with the IR's at every stage, and the
+// encoder giving every jump to the dispatch the dispatch's own code.
+
+// -- selection --------------------------------------------------------------------------------------
+
+@test
+labels_a_br_label_is_a_br_with_its_targets_in_order()
+    assert_eq(selected(raw"""
+        emit 1
+
+        func @main(%p: ptr, %x: i32) -> i32 {
+            br.label %p [0: ^a, 1: ^b(%x), 2: ^a]
+        ^a:
+            ret i32 1
+        ^b(%y: i32):
+            ret %y
+        }
+        """), raw"""
+        mir 1 aarch64 selected
+
+        func @main {
+            %p:gpr64 = arg x0
+            %x:gpr32 = arg w1
+            br.label %p [0: ^a, 1: ^b(%x), 2: ^a]
+        ^a:
+            %0:gpr32 = movz.w 0x1
+            ret w0: %0
+        ^b(%y:gpr32):
+            ret w0: %y
+        }
+        """)
+
+@test
+labels_an_address_is_one_operation_its_offset_in_it()
+    assert_eq(body("emit 1\nfunc @main() -> (ptr, ptr) {\n    ret label(@main, 1), ptr.add(label(@main, 0), i64 -8)\n}\n"),
+        "%0:gpr64 = adr.label @main, 1\n%1:gpr64 = adr.label @main, 0 - 8\nret x0: %0, x1: %1")
+
+// -- the level --------------------------------------------------------------------------------------
+
+private with_op(o: MOp, uses: u32, blocks: u32) -> string
+    val f = new_func[A64]("t", SigId(0), LkInternal, [])
+    var args: Buf[ValueId] = buf()
+    var succs: Buf[(BlockId, []const ValueId)] = buf()
+    val e = f.entry()
+
+    for _ in 0..<uses
+        args.push(f.inst_at(f.inst(e, MMovz(SzX, 0, 0), [], [RcGpr64], [], 0, "", NOWHERE)).result(0))
+
+    for _ in 0..<blocks
+        val b = f.block(f.body(), [], "")
+
+        f.inst(b, MBrk(1), [], [], [], 0, "", NOWHERE)
+        succs.push((b, []))
+
+    if o == MBrLabel then f.inst(e, o, args.view(), [], succs.view(), 0, "", NOWHERE)
+    else
+        f.inst(e, o, args.view(), [RcGpr64], [], 0, "", NOWHERE)
+        f.inst(e, MBrk(1), [], [], [], 0, "", NOWHERE)
+
+    verify_mir(parse_module("emit 1\nfunc @t() {\n    ret\n}\ndecl @u() effects()\n", 64).unwrap(), f)
+end with_op
+
+@test
+labels_a_br_label_has_as_many_targets_as_labels()
+    assert_eq(with_op(MBrLabel, 1, 1), "")
+    assert_eq(with_op(MBrLabel, 1, 3), "")
+    assert_eq(with_op(MBrLabel, 1, 0), "@t: br.label: has no label to go to")
+
+@test
+labels_an_address_names_a_function_defined_here()
+    assert_eq(with_op(MAdrLabel(FuncId(0), 3, 0), 0, 0), "")
+    assert_eq(with_op(MAdrLabel(FuncId(1), 3, 0), 0, 0), "@t: adr.label: names label 3 of @u, which is not defined here")
+    assert_eq(with_op(MAdrLabel(FuncId(2), 0, 0), 0, 0), "@t: adr.label: names function 2, which does not exist")
+    assert_eq(with_op(MAdr(SymLabel(FuncId(0), 1), 0), 0, 0), "@t: adr: names label 1 of function 0, whose address `adr.label` gives")
+    assert_eq(with_op(MTlv(SymLabel(FuncId(0), 1), 0), 0, 0), "@t: tlv: names a label of function 0, which is not a thread-local global")
+
+// -- running ----------------------------------------------------------------------------------------
+
+// A threaded program: a table of five addresses, code of bytes, and a value that lives round every jump.
+private val THREAD = raw"""
+    emit 1
+
+    layout %t = array 4 x ptr size 32 align 8
+    layout %c = array 8 x i8 size 8 align 1
+    global @t : %t = { 0: label(@main, 0), 8: label(@main, 1), 16: label(@main, 2), 24: label(@main, 3) }, align 8, constant
+    global @c : %c = { 0: "\00\01\00\02\01\00\03\03" }, align 1, constant
+
+    func @main(%x: i32) -> i32 {
+        br ^fetch(i64 0, %x)
+    ^add:
+        %a = add.wrap %n, i32 7
+        br ^fetch(%j, %a)
+    ^twice:
+        %b = add.wrap %n, %n
+        br ^fetch(%j, %b)
+    ^negate:
+        %d = sub.wrap i32 0, %n
+        %neg = cmp.slt %d, i32 0
+        br.if %neg, ^fetch(%j, %n), ^fetch(%j, %d)
+    ^stop:
+        ret %n
+    ^fetch(%i: i64, %n: i32):
+        %pc = ptr.add @c, %i
+        %op = load i8, %pc, align 1
+        %w = ext.u i64, %op
+        %o = mul.wrap %w, i64 8
+        %e = ptr.add @t, %o
+        %l = load ptr, %e, align 8
+        %j = add.wrap %i, i64 1
+        br.label %l [0: ^add, 1: ^twice, 2: ^negate, 3: ^stop]
+    }
+    """
+
+@test
+labels_a_threaded_program_runs_the_same_at_every_stage()
+    val cases = singles(32)
+    var views: Buf[[]const u64] = buf()
+
+    for c in cases
+        views.push(c.view())
+
+    val got = differ(THREAD, views.view())
+
+    assert(!got.contains("≠"))
+    assert(got.starts_with("ret i32 49"))
+    assert_eq(differ_alloc(THREAD, views.view()), got)
+    assert_eq(differ_final(THREAD, views.view()), got)
+
+// The machine goes to no address that is not a label's, as the IR's run ends undefined there.
+@test
+labels_the_machine_refuses_an_address_that_is_no_label()
+    val mm = compile_text("emit 1\nfunc @main(%p: ptr) -> i32 {\n    br.label %p [0: ^a, 1: ^b]\n^a:\n    ret i32 1\n^b:\n    ret i32 2\n}\n")
+    val at = (p: u64) -> mend_text(run_mir(mm, "main", [p]))
+
+    assert(at(LABEL_BASE).contains("1"))
+    assert_eq(at(LABEL_BASE + 8), "error: @main: goes to 0x4000000000000008, which is not one of its labels")
+    assert_eq(at(LABEL_BASE + 2), "error: @main: goes to 0x4000000000000002, which is not one of its labels")
+    assert_eq(at(LABEL_BASE - 4), "error: @main: goes to 0x3ffffffffffffffc, which is not one of its labels")
+    assert_eq(at(0), "error: @main: goes to 0x0, which is not one of its labels")
+
+// -- encoding ---------------------------------------------------------------------------------------
+
+// The words of `text`'s one function, and its labels in bytes.
+private encoded(text: string) -> (Buf[u32], Buf[u32])
+    val t = encode_module(final_module(text).unwrap()).unwrap()
+    var ws: Buf[u32] = buf()
+
+    for k in 0..<t.bytes.len() / 4
+        ws.push(u32(t.bytes[4 * k]) | u32(t.bytes[4 * k + 1]) << 8 | u32(t.bytes[4 * k + 2]) << 16 | u32(t.bytes[4 * k + 3]) << 24)
+
+    (ws, t.funcs[0].labels)
+
+private hx(w: u32) -> string
+    var out = ""
+
+    for k in 0..<8
+        val nib = usize((w >> u32(28 - 4 * k)) & 15)
+
+        out = out + "0123456789abcdef"[nib..<nib + 1]
+
+    out
+
+private hexes(ws: Buf[u32]) -> string
+    var out = ""
+
+    for w in ws
+        out = out + (if out == "" then "" else " ") + hx(w)
+
+    out
+
+// How many of `ws` are a `br` through a register, and how many an unconditional `b`.
+private jumps(ws: Buf[u32]) -> (u32, u32)
+    var br: u32 = 0
+    var b: u32 = 0
+
+    for w in ws
+        if w & 0xfffffc1f == 0xd61f0000 then br += 1
+
+        if w >> 26 == 5 then b += 1
+
+    (br, b)
+
+@test
+labels_a_br_encodes_its_register()
+    val enc = (r: PReg) -> do_encode(r)
+
+    assert_eq(enc(0), "d61f0000")
+    assert_eq(enc(16), "d61f0200")
+    assert_eq(enc(30), "d61f03c0")
+    assert_eq(enc(SP), "operand 0 cannot be sp")
+
+private do_encode(r: PReg) -> string
+    var out: Buf[Piece] = buf()
+
+    encode_op(MBrLabel, [], [r], false, false, out) match
+        Err(e) -> e
+        Ok(_) -> out[0] match
+            PcWord(w) -> hx(w)
+            _ -> "not a word"
+
+// An address is a pair of fixups against the label, which the object writer turns into its function's
+// symbol and a distance.
+@test
+labels_an_address_encodes_as_a_page_and_an_offset()
+    var out: Buf[Piece] = buf()
+
+    encode_op(MAdrLabel(FuncId(2), 5, 12), [3], [], true, false, out).unwrap()
+    assert_eq(out.len(), 2)
+    out[0] match
+        PcFix(w, FkPage21, FtSym(SymLabel(f, k)), a) ->
+            assert_eq(hx(w), "90000003")
+            assert_eq(u32(f), 2)
+            assert_eq(k, 5)
+            assert_eq(a, 12)
+        _ -> assert(false)
+    out[1] match
+        PcFix(w, FkPageOff12, FtSym(SymLabel(f, k)), a) ->
+            assert_eq(hx(w), "91000063")
+            assert_eq(u32(f), 2)
+            assert_eq(k, 5)
+            assert_eq(a, 12)
+        _ -> assert(false)
+
+// Every way into the dispatch — a `br`, falling in, either side of a condition and both — has a `br` of its
+// own, and the dispatch itself is gone.
+@test
+labels_every_jump_to_the_dispatch_has_its_own_br()
+    val (ws, labels) = encoded(raw"""
+        emit 1
+
+        func @main(%p: ptr, %q: ptr, %c: i1) -> i32 {
+            br.if %c, ^one, ^two
+        ^one:
+            br ^go(%p)
+        ^two:
+            br ^go(%q)
+        ^a:
+            br.if %c, ^go(%p), ^b
+        ^b:
+            br.if %c, ^out, ^go(%p)
+        ^out:
+            ret i32 3
+        ^go(%r: ptr):
+            br.label %r [0: ^a, 1: ^b, 2: ^out]
+        }
+        """)
+    val (br, b) = jumps(ws)
+
+    assert_eq(br, 4)
+    assert_eq(b, 0)
+    assert_eq(labels.len(), 3)
+
+    for k in 0..<3
+        assert(labels[k] % 4 == 0 && usize(labels[k]) < ws.len() * 4)
+
+    assert(labels[0] < labels[1] && labels[1] < labels[2])
+
+// Where the entry is the dispatch it stays, as the start of the function.
+@test
+labels_an_entry_that_is_the_dispatch_stays()
+    val (ws, labels) = encoded("emit 1\nfunc @main(%p: ptr) -> i32 {\n    br.label %p [0: ^a, 1: ^b]\n^a:\n    ret i32 1\n^b:\n    ret i32 2\n}\n")
+
+    assert_eq(hexes(ws), "d61f0000 52800020 d65f03c0 52800040 d65f03c0")
+    assert_eq(labels.len(), 2)
+    assert_eq(labels[0], 4)
+    assert_eq(labels[1], 12)
+
+// Two labels of one block are two addresses: a `nop` parts them, and so with a label whose block has no
+// code, being only a fall into the next.
+@test
+labels_each_label_is_an_address_of_its_own()
+    val (ws, labels) = encoded("emit 1\nfunc @main(%p: ptr) -> i32 {\n    br.label %p [0: ^a, 1: ^a, 2: ^b, 3: ^a]\n^a:\n    ret i32 1\n^b:\n    br ^c\n^c:\n    ret i32 2\n}\n")
+
+    assert_eq(hexes(ws), "d61f0000 d503201f d503201f 52800020 d65f03c0 52800040 d65f03c0")
+    assert_eq(labels[0], 4)
+    assert_eq(labels[1], 8)
+    assert_eq(labels[3], 12)
+    assert_eq(labels[2], 20)
+
+    val (es, ls) = encoded("emit 1\nfunc @main(%p: ptr) -> i32 {\n    br.label %p [0: ^a, 1: ^b]\n^a:\n    br ^b\n^b:\n    ret i32 2\n}\n")
+
+    assert_eq(hexes(es), "d61f0000 d503201f 52800040 d65f03c0")
+    assert_eq(ls[0], 4)
+    assert_eq(ls[1], 8)
+
+// A label that is the dispatch itself is a place, so the dispatch stays there too.
+@test
+labels_a_dispatch_that_is_a_label_stays()
+    val (ws, labels) = encoded(raw"""
+        emit 1
+
+        func @main(%p: ptr) -> i32 {
+            br ^go
+        ^out:
+            ret i32 1
+        ^go:
+            br.label %p [0: ^go, 1: ^out]
+        }
+        """)
+    val (br, b) = jumps(ws)
+
+    assert_eq(br, 2)
+    assert_eq(b, 0)
+    assert(labels[0] != labels[1])
+
+// A dispatch of more than thirty-two instructions is shared: that much work is not a jump.
+@test
+labels_a_long_dispatch_is_shared()
+    val go = (n: u32) ->
+        var t = "emit 1\nfunc @main(%p: ptr, %q: ptr, %c: i1, %g: ptr) -> i32 {\n    br.if %c, ^one, ^two\n^one:\n    store volatile i32 1, %g, align 4\n    br ^go(%p)\n^two:\n    store volatile i32 2, %g, align 4\n    br ^go(%q)\n^a:\n    ret i32 1\n^go(%r: ptr):\n"
+
+        for k in 0..<n
+            t = t + s"    fence release\n"
+
+        val (ws, _) = encoded(t + "    br.label %r [0: ^a]\n}\n")
+
+        jumps(ws).0
+
+    assert_eq(go(0), 2)
+    assert_eq(go(31), 2)
+    assert_eq(go(32), 1)
+
+// -- the object -------------------------------------------------------------------------------------
+
+// A table's pointers and the code's addresses are the function's symbol and the label's distance into it,
+// which the bytes there bear out.
+@test
+labels_the_object_places_each_label_in_its_functions_symbol()
+    for level in [O0, O1, O2]
+        val m = parse_module(raw"""
+            emit 1
+
+            layout %t = array 2 x ptr size 16 align 8
+            global @t : %t = { 0: label(@main, 0), 8: label(@main, 1) }, align 8, export
+            global @d : i32 = i32 label.diff(@main, 1, 0), align 4, export
+
+            func @first() -> i32 export {
+                ret i32 9
+            }
+
+            func @main(%i: i64) -> i32 export {
+                %o = mul.wrap %i, i64 8
+                %e = ptr.add @t, %o
+                %l = load ptr, %e, align 8
+                br.label %l [0: ^a, 1: ^b]
+            ^a:
+                ret i32 11
+            ^b:
+                ret i32 22
+            }
+            """, 64).unwrap()
+        val o = compile_object_with(m, Checks(true, None, level)).unwrap()
+        val data = o.sections[1]
+        var starts: Buf[i64] = buf()
+
+        assert_eq(data.relocs.len(), 2)
+
+        for r in data.relocs
+            val y = o.symbols[usize(r.sym)]
+
+            assert_eq(y.name, "main")
+
+            y.def match
+                DfSection(_, at, _) -> starts.push(i64(at) + r.addend)
+                _ -> assert(false)
+
+        // Each label's first instruction is the `movz w0` of what it returns.
+        val word = (at: i64) -> u32(o.sections[0].bytes[usize(at)]) | u32(o.sections[0].bytes[usize(at) + 1]) << 8 | u32(o.sections[0].bytes[usize(at) + 2]) << 16 | u32(o.sections[0].bytes[usize(at) + 3]) << 24
+
+        assert_eq(hx(word(starts[0])), "52800160")
+        assert_eq(hx(word(starts[1])), "528002c0")
+        assert_eq(i64(data.bytes[16]), starts[1] - starts[0])
+    end for
