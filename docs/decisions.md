@@ -18334,7 +18334,9 @@ exact, and two units on every vector write. *Spill each half apart* — no use s
 **Choice:** clang's rules, by its output, for every size and count of lanes, as `aarch64.md`'s table lists. The
 vector step turns each into the integers, floats and vectors of 8 and 16 bytes the convention knows, so the
 odd cases are one function and the classifier has no case for them. An HVA is one to four vectors of one size,
-8 or 16, whatever their lanes: AAPCS64 compares the containers.
+8 or 16, whatever their lanes: AAPCS64 compares the containers. After the `...` clang passes an HVA of 16-byte
+vectors 8-aligned and reads it 16-aligned, so its two halves disagree; EMIT passes it where both compilers read
+it, 16-aligned.
 **Alternatives:** *the front end places them* — every front end would.
 
 ## D2508. GNU's vector types are one IR vector each

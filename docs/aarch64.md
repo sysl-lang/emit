@@ -239,7 +239,9 @@ travels as any struct of its size. The IR passes a vector as a value up to 16 by
 larger one `byval` and `sret`; the vector step puts each into the types above (`mir.md § Vectors`), so the
 convention itself sees only integers, floats and vectors of 8 and 16 bytes. **Decided (Claude, 2026-12-24,
 D2507).** One program in two units prints the same with either unit compiled by either compiler, over 41
-types (`driver/…/tests_vector_abi.sysl`).
+types (`driver/…/tests_vector_abi.sysl`), but for one case clang has two answers to: it passes an HVA of 16-byte
+vectors after the `...` at the next multiple of 8 and its `va_arg` reads the next multiple of 16. EMIT passes it
+at 16, so either compiler's callee reads it; a clang caller's callee, clang's own included, may not.
 
 **Decided (Claude, 2026-12-10, D40):** all of the above. **Decided (Claude, 2026-12-10, D41):** how
 far `cc fast` departs, and in what order, as above. **Decided (Claude, 2026-12-10, D73):** the HFA
