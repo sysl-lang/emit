@@ -18255,3 +18255,53 @@ makes assignment sure; relaxing them is a change of allocator, not of a count. *
 optimiser* — `Costs` is what keeps the optimiser target-independent (D276).
 **Revisit when:** values read from outside the loop that live across a call are counted apart from the
 rest: `room` counts them against the destroyed registers, which carries too little rather than too much.
+
+## D2526. cmit has GCC's `__sync` builtins as clang 21 takes them
+*2026-12-24 · `check_sync.sysl`, `lower_atomic.sysl`, `target.sysl` · `cmit.md` § Atomics*
+
+**Question:** which of the `__sync_*` family, checked how.
+**Choice:** `fetch_and_OP` and `OP_and_fetch` (`add sub or and xor nand`), the two compare-and-swaps,
+`lock_test_and_set`, `lock_release`, `swap` and `synchronize`, all but the last also with each size
+suffix. The suffix says nothing, as in clang: the pointee gives the width. The address points to a
+complete integer or pointer type, neither atomic nor `const`, of a power-of-two size up to 16 bytes
+(a `_BitInt` by its width), refused in clang's words; the values convert as by assignment to the
+pointee's type, in cmit's words for that; arguments past the builtin's own are checked and, as in
+clang, not evaluated. `nand` is warned of. `__has_builtin` is 1 for each, and
+`__GCC_HAVE_SYNC_COMPARE_AND_SWAP_{1,2,4,8,16}` are defined up to the widest atomic, which code
+checks before it uses the family.
+**Alternatives:** *Believe the suffix* — GCC's manual reads that way, but programs are written against
+clang too, which ignores it. *Headers of `static inline` functions over `__atomic_*`* — the family is
+type-generic, which a function is not. *`__sync_fetch_and_min` and its kin* — clang has them; nothing
+asked for them, and they are not part of this.
+**Revisit when:** a program needs `fetch_and_min`, `max`, `umin` or `umax`.
+
+## D2527. A `__sync` builtin is `seq_cst`, but `lock_test_and_set` is `acquire` and `lock_release` `release`
+*2026-12-24 · `lower_atomic.sysl`*
+
+**Question:** the ordering of each, and `volatile`.
+**Choice:** GCC's documented contract: a full barrier, except that `lock_test_and_set` is an acquire
+barrier and `lock_release` a release one. A `volatile` object's operation is a volatile access.
+**Alternatives:** *`seq_cst` for `lock_test_and_set`* — clang emits it, which is stronger than the
+builtin promises and costs more on a lock taken often; a program that needs it says `__sync_swap`.
+*Drop `volatile`* — clang does; the object's qualifier is the program's statement that the access
+itself matters, and cmit keeps it for `__atomic_*` already.
+**Revisit when:** a real program depends on clang's stronger `lock_test_and_set`.
+
+## D2528. `__sync` on a pointer object keeps provenance; on a `_Bool` it answers the byte's low bit
+*2026-12-24 · `lower_atomic.sysl`*
+
+**Question:** clang does a pointer object's operation as an integer `atomicrmw`, and a `_Bool`'s as a
+byte one. In EMIT an integer written over a pointer leaves a pointer with no provenance, which may not
+be accessed through, and a `_Bool` byte of 2 is poison when truncated as a load's is.
+**Choice:** on a pointer object the operand is a pointer whose address counts bytes, or gives the
+bits, and the operation is a `cmpxchg` loop computing `ptr.add` or `ptr.with_addr` (as D506 does for a
+step), so the pointer stays one to use. On a `_Bool` the operation is on the byte and the answer is
+its low bit, as clang's. A signed operand wraps, in the generic-function loop too, which computed
+`+` and `-` with C's operator. A `_BitInt` narrower than its container moves in the container,
+extended by its sign. `__atomic_*` refuses a `_BitInt` in clang's words: cmit took one and wrote the
+narrow IR value against the wide access, and clang takes none there (`_Atomic _BitInt` is no type).
+**Alternatives:** *One integer `rmw` on the pointer's bytes* — one instruction, but the pointer read
+back could not be followed, which is the point of adding to it. *A provenance-keeping `rmw.ptradd` in
+the IR* — the better design if such a loop is ever hot: A64 has `ldadd`, and the loop costs a
+`cas` retry. It is an IR, interpreter and back-end change, outside this item.
+**Revisit when:** a profile shows the pointer loop.

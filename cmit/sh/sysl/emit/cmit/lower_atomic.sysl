@@ -81,7 +81,8 @@ impl Lowerer
     to_atomic(*self, v: V, t: CType, bytes: u64, at: Span) -> ir.ValueId
         if self.tables.is_bool(t) then return self.b.ext(false, self.m.int(8), v.v)
 
-        if !self.through_memory(t) then return v.v
+        // A `_BitInt` moves in its container, extended by its sign (D1628).
+        if !self.through_memory(t) then return self.to_container(t, v.v, at)
 
         val tmp = self.atomic_temp(bytes)
 
@@ -100,7 +101,7 @@ impl Lowerer
     from_atomic(*self, x: ir.ValueId, t: CType, bytes: u64, at: Span) -> V
         if self.tables.is_bool(t) then return V(self.b.trunc(ir.TrPoisonU, self.m.int(1), x), t)
 
-        if !self.through_memory(t) then return V(x, t)
+        if !self.through_memory(t) then return V(self.from_container(t, x, at), t)
 
         val tmp = self.atomic_temp(bytes)
 
@@ -439,7 +440,7 @@ impl Lowerer
             return V(self.atomic_call("__atomic_is_lock_free", a), t_int_of(Bool))
 
         val pv = self.rv(args[0])
-        val pt = pointee(self.type_of(args[0]))
+        val pt = pointee(pv.ty)
 
         if f.op == "test_and_set" || f.op == "clear"
             val o = self.builtin_order(f, args, 1, false)
@@ -632,7 +633,7 @@ impl Lowerer
     // A builtin read-modify-write as a loop, at ordering `o`: `op` (`~&` for nand) on the value read
     // as type `over` — `char *` for a GCC pointer, whose steps are bytes — and converted back to `t`.
     private builtin_loop(*self, op: string, t: CType, over: CType, p: ir.ValueId, v: V, bytes: u64, align: u32, vol: bool, o: ir.Ordering, lockfree: bool,
-            old: bool, at: Span) -> V
+            old: bool, at: Span, address: bool = false) -> V
         val ty = if lockfree then self.atomic_type(t, bytes, at) else self.value_type(t, at)
         val fail = failure_order(o)
         val expected = if lockfree then NO_VALUE else self.generic_buffer(t, bytes)
@@ -654,12 +655,17 @@ impl Lowerer
 
         val seen_before = if lockfree then self.b.f.block_at(head).param(0) else self.load_value(LV(expected, t), at).v
         val before = if lockfree then self.from_atomic(seen_before, t, bytes, at) else V(seen_before, t)
-        val next = if op == "~&"
-            val both = self.b.bit(ir.BwAnd, before.v, v.v)
+        val k = rmw_of(if op == "~&" then "nand" else op)
+        val next = if is_ptr(t) && address
+            // The operation is on the pointer's address, and the pointer keeps its provenance.
+            val bits = self.int_combine(k.unwrap(), self.b.ptr_addr(before.v), v.v)
 
-            V(self.b.bit(ir.BwXor, both, self.b.int(self.m.int_bits(self.b.type_of(both)), -1)), t)
+            V(self.b.ptr_with_addr(before.v, bits), t)
         elif is_ptr(t)
             V(self.step(before.v, v, pointee(over), op == "-", at), t)
+        elif k.is_some() && is_integer(t) && !self.tables.is_bool(t)
+            // An atomic operation wraps, a signed one too (§7.17.7.5p3).
+            V(self.int_combine(k.unwrap(), before.v, v.v), t)
         else
             self.conv_v(self.arith_of(op, before, v, t, at), t, at)
 
@@ -692,4 +698,116 @@ impl Lowerer
 
         if lockfree then self.from_atomic(r, t, bytes, at) else V(r, t)
     end builtin_loop
+
+    // -- the `__sync` builtins --------------------------------------------------------------------
+
+    // The `__sync_*` builtin `f` called with `args` (`check_sync.sysl`, D2526): `seq_cst`, but
+    // `acquire` for `lock_test_and_set` and `release` for `lock_release` (D2527). The arguments past
+    // the ones it takes are not evaluated.
+    sync_builtin_call(*self, f: SyncForm, args: Buf[Expr], e: Expr) -> V
+        val none = V(NO_VALUE, t_void())
+
+        if f.op == "synchronize"
+            self.at(e.span.start)
+            self.b.fence(ir.OrSeqCst)
+            return none
+
+        val pv = self.rv(args[0])
+        val p = pv.v
+        val pt = pointee(pv.ty)
+        val t = unqual(pt)
+        val bytes = self.size_of(t)
+        val align = self.align_of(pt)
+        val vol = pt.q.is_volatile
+        val lockfree = self.atomic_inline(bytes, u64(align))
+
+        f.op match
+            "release" -> self.sync_release(t, p, bytes, align, vol, lockfree, e)
+            "bool_cas" | "val_cas" -> self.sync_cas(f, t, p, args, bytes, align, vol, lockfree, e)
+            "swap" -> self.sync_exchange(ir.OrSeqCst, t, p, args, bytes, align, vol, lockfree, e)
+            "test_and_set" -> self.sync_exchange(ir.OrAcquire, t, p, args, bytes, align, vol, lockfree, e)
+            _ -> self.sync_rmw(f, t, p, args, bytes, align, vol, lockfree, e)
+    end sync_builtin_call
+
+    // What a `__sync` builtin answers from the atomic value `x`: a `_Bool`'s is the byte's low bit,
+    // as in clang, since adding to the byte may leave it neither 0 nor 1.
+    private sync_result(*self, x: ir.ValueId, t: CType, bytes: u64, at: Span) -> V =
+        if self.tables.is_bool(t) then V(self.b.trunc(ir.TrWrap, self.m.int(1), x), t) else self.from_atomic(x, t, bytes, at)
+
+    // `__sync_lock_release(p)`: zero, or a null pointer, stored `release`.
+    private sync_release(*self, t: CType, p: ir.ValueId, bytes: u64, align: u32, vol: bool, lockfree: bool, e: Expr) -> V
+        self.at(e.span.start)
+
+        if lockfree
+            val ty = self.atomic_type(t, bytes, e.span)
+            val zero = if is_ptr(t) then self.b.null_ptr() else self.b.constant(self.m.const_int(ty, 0))
+
+            self.b.store_atomic(ir.OrRelease, zero, p, align, vol)
+        else
+            val buf = self.generic_buffer(t, bytes)
+
+            self.b.fill(buf, self.b.int(8, 0), self.b.int(self.m.ptr_bits, i64(bytes)), align)
+            self.generic_store(bytes, p, buf, ir.OrRelease)
+
+        V(NO_VALUE, t_void())
+    end sync_release
+
+    // A strong compare-exchange: whether it stored, or the value it saw.
+    private sync_cas(*self, f: SyncForm, t: CType, p: ir.ValueId, args: Buf[Expr], bytes: u64, align: u32, vol: bool, lockfree: bool, e: Expr) -> V
+        val want = self.operand(args, 1, t)
+        val desired = self.operand(args, 2, t)
+
+        self.at(e.span.start)
+
+        if lockfree
+            val (seen, ok) = self.b.cmpxchg(ir.OrSeqCst, ir.OrSeqCst, false, p, self.to_atomic(want, t, bytes, e.span),
+                self.to_atomic(desired, t, bytes, e.span), align, vol)
+
+            return if f.op == "bool_cas" then V(ok, t_int_of(Bool)) else self.sync_result(seen, t, bytes, e.span)
+
+        // A failed generic exchange writes what it saw over `expected`, and a successful one saw it.
+        val expected = self.buffer_of(want, t, bytes, e.span)
+        val ok = self.generic_cmpxchg(bytes, p, expected, self.buffer_of(desired, t, bytes, e.span), ir.OrSeqCst, ir.OrSeqCst)
+
+        if f.op == "bool_cas" then V(ok, t_int_of(Bool)) else self.load_value(LV(expected, t), e.span)
+    end sync_cas
+
+    // `__sync_swap` and `__sync_lock_test_and_set`: the value the object held before `args[1]`.
+    private sync_exchange(*self, o: ir.Ordering, t: CType, p: ir.ValueId, args: Buf[Expr], bytes: u64, align: u32, vol: bool, lockfree: bool, e: Expr) -> V
+        val v = self.operand(args, 1, t)
+
+        self.at(e.span.start)
+
+        if lockfree
+            val before = self.b.rmw(ir.RwXchg, o, p, self.to_atomic(v, t, bytes, e.span), align, vol)
+
+            return self.sync_result(before, t, bytes, e.span)
+
+        val into = self.generic_buffer(t, bytes)
+
+        self.generic_exchange(bytes, p, self.buffer_of(v, t, bytes, e.span), into, o)
+        self.load_value(LV(into, t), e.span)
+    end sync_exchange
+
+    // `fetch_and_op` and `op_and_fetch`: an integer's `rmw`; on a pointer object the operand is a
+    // pointer whose address is the number of bytes, or the bits, and the operation a `cmpxchg` loop,
+    // which keeps the pointer's provenance.
+    private sync_rmw(*self, f: SyncForm, t: CType, p: ir.ValueId, args: Buf[Expr], bytes: u64, align: u32, vol: bool, lockfree: bool, e: Expr) -> V
+        var v = self.operand(args, 1, t)
+
+        self.at(e.span.start)
+
+        if is_ptr(t) then v = V(self.b.ptr_addr(v.v), t_int_of(self.t.ptrdiff_type))
+
+        if is_ptr(t) || !lockfree
+            val op = if f.rmw == "add" then "+" elif f.rmw == "sub" then "-" elif f.rmw == "and" then "&" elif f.rmw == "or" then "|" elif f.rmw == "xor" then "^" else "~&"
+
+            return self.builtin_loop(op, t, t, p, v, bytes, align, vol, ir.OrSeqCst, lockfree, !f.after, e.span, true)
+
+        val k = rmw_of(f.rmw).unwrap()
+        val x = self.to_atomic(v, t, bytes, e.span)
+        val before = self.b.rmw(k, ir.OrSeqCst, p, x, align, vol)
+
+        self.sync_result(if f.after then self.int_combine(k, before, x) else before, t, bytes, e.span)
+    end sync_rmw
 end Lowerer

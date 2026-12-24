@@ -801,6 +801,18 @@ and `__STDC_NO_ATOMICS__` left undefined.
   `acquire`; a `relaxed` fence is nothing (D504). The lock-free questions fold for 1, 2, 4, 8 and 16
   bytes, and otherwise ask libSystem's `__atomic_is_lock_free` when the program runs (D505), which
   the interpreter does not host.
+- **The `__sync` builtins** (`check_sync.sysl`, D2526): `__sync_fetch_and_OP` and
+  `__sync_OP_and_fetch` for `add`, `sub`, `or`, `and`, `xor` and `nand`,
+  `__sync_bool_compare_and_swap`, `__sync_val_compare_and_swap`, `__sync_lock_test_and_set`,
+  `__sync_lock_release`, `__sync_swap` and `__sync_synchronize`, all but the last also with a `_1`,
+  `_2`, `_4`, `_8` or `_16` suffix, which says nothing: the pointee gives the width. They work on
+  integers (`_Bool`, an enum, `__int128` and a `_BitInt` of a power-of-two width among them) and
+  pointers, checked and refused in clang's words; arguments past the builtin's own are checked and not
+  evaluated; `nand` draws clang's warning that it is `~(a & b)`. Each is `seq_cst`, but
+  `lock_test_and_set` is `acquire` and `lock_release` `release` (D2527). On a pointer object the
+  operand is a pointer whose address is a number of bytes, or the bits; the operation keeps the
+  object's provenance (D2528). `__GCC_HAVE_SYNC_COMPARE_AND_SWAP_n` is defined for each width up to
+  the widest atomic.
 - **`<stdatomic.h>`** is cmit's, over the `__c11` builtins, its fences and flag functions also
   `static inline` functions (D509); clang's own header reads unchanged, which needed `__has_include`,
   `__has_include_next` and `#include_next` in the preprocessor (D510).
