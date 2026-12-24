@@ -110,11 +110,15 @@ with what cmit does, not what clang does (D760):
 | predefined macros | `__APPLE__`, `__MACH__`, `__aarch64__`, `__arm64__`, `__LP64__`, `__GNUC__` 4.2.1, `__APPLE_CC__` 6000, the deployment target 11.0, `__PIC__` and `__pic__` 2 (D2135); never `__clang__`, `__BLOCKS__` or `__STRICT_ANSI__` (D761, D762, D784) |
 | `__has_feature`, `__has_extension`, `__has_attribute`, `__has_builtin`, `__has_c_attribute` | answered truthfully, in `#if` and anywhere else (D764) |
 | `#warning`, `defined` made by a macro, `#include_next`, `__has_include`, `#import` | as GCC and clang (D763, D789) |
-| `_Pragma(macro(…))` | the operand expanded first (D788); `#pragma clang …` dropped |
+| `_Pragma(macro(…))` | the operand expanded first (D788) |
 | `, ## __VA_ARGS__` | GNU's: the comma goes with empty arguments (D786) |
-| `__attribute__((…))` | read wherever clang's C grammar takes it, in type names, among a pointer's qualifiers, inside parentheses, on one declarator of a list, after a label and as a statement; `aligned`, `packed`, `noreturn`, `gnu_inline`, `section`, `internal_linkage` honoured, the rest ignored or refused, each with its reason (D766–D768, D773, D785). In a type name it declares nothing and is warned of; on a statement it is refused but for the few clang takes; a calling convention is arm64's one (D2435–D2439). A stack object asking for more than 16 bytes of alignment is refused by the back end, which does not realign a frame |
+| `__attribute__((…))` | read wherever clang's C grammar takes it, in type names, among a pointer's qualifiers, inside parentheses, on one declarator of a list, after a label and as a statement; `aligned`, `packed`, `ms_struct`, `noreturn`, `gnu_inline`, `section`, `internal_linkage`, `weak`, `weak_import` honoured, the rest ignored or refused, each with its reason: one that would change the program is never ignored (D766–D768, D773, D785, D2492). In a type name it declares nothing and is warned of; on a statement it is refused but for the few clang takes; a calling convention is arm64's one (D2435–D2439). A stack object asking for more than 16 bytes of alignment is refused by the back end, which does not realign a frame |
 | a lone `;`, or a lone attribute list | declares nothing, at file scope and among members, as clang (D2435) |
-| `#pragma pack` | as clang (D768) |
+| `#pragma pack`, `#pragma align=…`, `#pragma options align=…` | as clang, on one stack: a cap on every member's alignment, whatever the member asks for (D768, D2491, D2492) |
+| `#pragma ms_struct`, `ms_struct` | Microsoft's bit-field layout, as clang has it on this target; `gcc_struct` beside it refused (D2490, D2494) |
+| `#pragma weak f`, `weak`, `weak_import` | a weak symbol, defined here or left to the link; `#pragma weak a = b` refused (D2493, D2494) |
+| `#pragma message`, `#pragma GCC warning`, `#pragma GCC error` | a diagnostic (D2492) |
+| any other pragma | dropped where it asks for nothing that changes the program, and refused by name where it does (D2492) |
 | `#pragma push_macro("X")`, `#pragma pop_macro("X")` | as clang: the definition of `X`, or that it has none, saved and restored, the words after the pragma's name macro-expanded; a saved definition may be replaced without the redefinition error (D2300–D2303) |
 | `_Pragma("…")` | read as the directive it spells, `pack`, `once`, `push_macro`, `pop_macro` and `STDC` alike; in a macro argument it acts where the argument is put (D2304) |
 | `__asm("_name")` after a declarator | the symbol's name (D770); other assembly refused except the compiler barrier, a signal fence |

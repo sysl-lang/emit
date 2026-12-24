@@ -4,7 +4,7 @@ import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.math.max
 import sysl.math.bigint.{BigInt, from_int, from_u64, to_u64}
-import sysl.slices.{align_up, contains}
+import sysl.slices.contains
 import sh.sysl.parsing.{Report, ScopedKinds, Span, error, report, scoped_kinds, warning}
 
 // The type checker: a pass over a parsed translation unit that gives every declaration a resolved
@@ -73,6 +73,11 @@ struct Sym
     deprecated: Option[string] = None
     nodiscard: Option[string] = None
 
+    // A function or object with external linkage whose symbol is weak (D2493): another unit's definition
+    // may take the place of the one here, and where there is none its address is null. `weak_import`
+    // asks only the second, of one defined elsewhere.
+    weak_seen: bool = false
+    weak_import: bool = false
     // The name its symbol has in an object, the target's prefix aside: an assembler label's (D770), or
     // `""` where no declaration gave one and the symbol is `name`.
     label: string = ""
@@ -93,9 +98,10 @@ struct Sym
 
     // A function with external linkage every file-scope declaration of which so far says `inline` and
     // none `extern`: its definition is an inline definition, which provides no external definition and
-    // is emitted nowhere — a call or `&f` names the symbol another unit defines (§6.7.4p7).
+    // is emitted nowhere — a call or `&f` names the symbol another unit defines (§6.7.4p7). A weak one
+    // is emitted, as clang does, any other definition taking its place.
     is_inline_definition(self) -> bool =
-        self.kind == SymKind.Function && self.linkage == Linkage.External && self.inline_seen && !self.external_def
+        self.kind == SymKind.Function && self.linkage == Linkage.External && self.inline_seen && !self.external_def && !self.weak_seen
 end Sym
 
 // What a declaration's alignment specifiers ask for (`alignment_requested`).
@@ -435,6 +441,8 @@ impl Checker
                 ExtFunc(f) -> self.func_def(f)
                 ExtPragma(_) -> ()
 
+        for w in u.weak_names do self.weak_name(w)
+
         for i in 0..<self.tentative.len()
             val s = self.syms[self.tentative[i]]
 
@@ -464,25 +472,36 @@ impl Checker
 
                 self.dep_depth += dep
 
-                val t = self.record_type(is_union, tag, members, s.span, alone, RecordRules(s.pack, h.packed, h.aligned))
+                val rules = RecordRules(s.pack, h.packed, h.aligned, h.ms_at.is_some())
+                val t = self.record_type(is_union, tag, members, s.span, alone, RecordRules(rules.pack, rules.packed, rules.aligned, rules.ms || s.ms))
 
                 self.dep_depth -= dep
                 self.tag_attributes(t, h, s.name_span, alone)
                 self.conventions(s.record_attrs, Some(t))
 
-                // A layout asked of a record already laid out changes nothing, and clang says so.
-                if members.is_none() && self.tables.size_of(t).is_some() then
-                    for at in [h.aligned_at, h.packed_at]
-                        at match
-                            Some(a) -> self.warn(a, "attribute declaration must precede definition")
-                            None -> ()
+                // GCC's opposite of `ms_struct`, which clang does not know: where both are asked for the
+                // two lay the record out differently.
+                if members.is_some() && (s.ms || h.ms_at.is_some()) then self.no_gcc_struct(s.record_attrs)
+
+                // A layout asked of a record already laid out changes nothing, and clang says so; asked
+                // of one still to be defined it waits for the definition (D2491).
+                if members.is_none() then
+                    if self.tables.size_of(t).is_some() then
+                        for at in [h.aligned_at, h.packed_at, h.ms_at]
+                            at match
+                                Some(a) -> self.warn(a, "attribute declaration must precede definition")
+                                None -> ()
+                    else
+                        t.kind match
+                            TRecord(id) -> self.tables.records[id].early = self.tables.records[id].early.with(rules)
+                            _ -> ()
 
                 // A union's definition takes `transparent_union` (D814).
                 if is_union && members.is_some() && h.transparent_at.is_some() then
                     self.make_transparent(t, h.transparent_at.unwrap())
-                    self.ignored(h.without_transparent(), true, true, false, false, nodiscard_ok = true)
+                    self.ignored(h.without_transparent(), true, true, false, false, nodiscard_ok = true, ms_ok = true)
                 else
-                    self.ignored(h, true, true, false, false, nodiscard_ok = true)
+                    self.ignored(h, true, true, false, false, nodiscard_ok = true, ms_ok = true)
 
                 t
             EnumType(tag, items, under) ->
@@ -653,7 +672,7 @@ impl Checker
                                 self.redefine_record(was.id, ms, at, rules)
                                 return ctype(TRecord(was.id))
 
-                            self.define_members(was.id, ms, at, rules)
+                            self.define_members(was.id, ms, at, self.tables.records[was.id].early.with(rules))
                             return ctype(TRecord(was.id))
                         None -> ()
 
@@ -719,19 +738,17 @@ impl Checker
     // this record is one (`self.anonymous`), it may end in a flexible array member with no named
     // member before it, the enclosing struct ending in it and holding another (DR 502).
     //
-    // `rules` adds GCC's and clang's layout controls (D768): a `packed` record lays its members out as
-    // Bitty8 does every record, and `#pragma pack(n)` caps each member's own alignment at `n` — what
-    // an alignment specifier or an `aligned` attribute asks for still holds — so the record's alignment
-    // is at most `n` unless one asked for more. A member's `packed` makes its own alignment 1, and its
-    // `aligned` raises it. The record's `aligned` raises the record's alignment, and so its size.
+    // `rules` adds GCC's and clang's layout controls (D768, D2490, D2491), which `Layout` follows: a
+    // `packed` record lays its members out as Bitty8 does every record, `#pragma pack(n)` caps each
+    // member's alignment at `n`, what an alignment specifier or an `aligned` attribute asks for among
+    // it, and `ms_struct` gives each bit-field the Microsoft rules. A member's `packed` makes its own
+    // alignment 1, and its `aligned` raises it. The record's own `aligned` raises the record's
+    // alignment, and so its size, past any cap.
     private define_members(*self, id: usize, ms: Buf[MemberDecl], at: Span, rules: RecordRules)
         val rec = self.tables.records[id]
         val anonymous = self.anonymous
         val bitty8 = self.tables.target.platform == Platform.Bitty8
-        val packed = bitty8 || rules.packed
-        var bits: u64 = 0
-        var size: u64 = 0
-        var align: u64 = 1
+        var at_bit = Layout(rec.is_union, bitty8, rules)
         var named = 0
         var members: Buf[Member] = buf()
         // Every name declared so far, an anonymous member's taken in its place.
@@ -800,21 +817,13 @@ impl Checker
 
                 val ma = member_alignment(inner.align, self.specified_alignment(req, base), rules, md_asks)
 
-                align = max(align, ma)
-
-                if rec.is_union then
-                    if inner.size > size then size = inner.size
-
-                    members.push(Member("", base, 0, None, 0, md.span, asked = asked_of(req, md_asks)))
-                    continue
-
-                if !bitty8 && (bits / 8 > limit || inner.size > limit - bits / 8) then
+                if !bitty8 && !at_bit.has_room(inner.size, ma, limit) then
                     too_large = true
                     break
 
-                bits = align_up(bits, ma * 8)
-                members.push(Member("", base, bits / 8, None, bits, md.span, asked = asked_of(req, md_asks)))
-                bits += inner.size * 8
+                val start = at_bit.member(inner.size, ma)
+
+                members.push(Member("", base, start / 8, None, start, md.span, asked = asked_of(req, md_asks)))
 
                 if inner.flexible then
                     rec.flexible = true
@@ -896,64 +905,37 @@ impl Checker
 
                 val sz = self.tables.size_of(dd.ty).unwrap_or(0)
                 val natural = self.tables.align_of(dd.ty)
-                // The member's alignment: a bit-field's is its type's when it is named and 1 when
-                // not; any other member's is its type's, or its specifiers' when stricter.
-                val ma = width match
-                    Some(_) -> if dd.name != "" then member_alignment(natural, 0, rules, own) else 1
-                    None -> member_alignment(natural, self.specified_alignment(req, dd.ty), rules, own)
 
-                align = max(align, ma)
+                val placed = if width.is_some() then max(natural, own.aligned) else member_alignment(natural, self.specified_alignment(req, dd.ty), rules, own)
 
-                if rec.is_union then
-                    val need = width match
-                        Some(w) -> (w + 7) / 8
-                        None -> sz
-
-                    if need > size then size = need
-
-                    // A zero-width bit-field is no member, in a union as in a struct.
-                    if width != Some(u64(0)) then members.push(Member(dd.name, dd.ty, 0, width, 0, dd.span, own.std.deprecation(), asked_of(req, own)))
-
-                    continue
-
-                // Darwin's sizes reach 2⁶¹ bytes, past which a `u64` cannot count the bits: a struct
+                // Darwin's sizes reach 2⁶¹ bytes, past which a `u64` cannot count the bits: a record
                 // that would grow past the largest object is refused before it overflows.
-                if !bitty8 && (bits / 8 > limit || sz > limit - bits / 8) then
+                if !bitty8 && !at_bit.has_room(sz, placed, limit) then
                     too_large = true
                     break
 
                 width match
                     Some(w) ->
-                        // Bitty8 packs a bit-field after the last bit and moves a zero-width one to the
-                        // next boundary of its type's size; Darwin moves either to the next boundary
-                        // of its type's alignment, a bit-field only when it would otherwise cross one.
-                        val unit = if packed then sz * 8 else natural * 8
+                        val start = at_bit.bit_field(w, sz, natural, dd.name != "", own)
 
-                        // An `aligned` bit-field starts where its alignment says, packed or not.
-                        if own.aligned > 0 then bits = align_up(bits, own.aligned * 8)
-
+                        // A zero-width bit-field is no member, in a union as in a struct.
                         if w == 0 then
-                            bits = align_up(bits, unit)
-                            parted = true
+                            parted = !rec.is_union
                         else
-                            // A bit-field `packed` by itself or with its record crosses units freely.
-                            if !packed && !own.packed && bits / unit != (bits + w - 1) / unit then bits = align_up(bits, unit)
-
-                            members.push(Member(dd.name, dd.ty, bits / 8, width, bits, dd.span, own.std.deprecation(), asked_of(req, own), parted))
-                            bits += w
+                            members.push(Member(dd.name, dd.ty, start / 8, width, start, dd.span, own.std.deprecation(), asked_of(req, own), parted))
                             parted = false
                     None ->
-                        bits = align_up(bits, ma * 8)
-                        members.push(Member(dd.name, dd.ty, bits / 8, None, bits, dd.span, own.std.deprecation(), asked_of(req, own)))
-                        bits += sz * 8
+                        val start = at_bit.member(sz, placed)
+
+                        members.push(Member(dd.name, dd.ty, start / 8, None, start, dd.span, own.std.deprecation(), asked_of(req, own)))
 
                         if flexible then rec.flexible = true
 
             if too_large then break
 
-        align = max(align, rules.aligned)
+        at_bit.align = max(at_bit.align, rules.aligned)
         rec.members = members
-        rec.align = align
+        rec.align = at_bit.align
         rec.complete = true
         rec.defining = false
 
@@ -976,7 +958,7 @@ impl Checker
         elif named == 0 then
             self.err(at, s"a ${kind} needs at least one named member")
 
-        rec.size = align_up(if rec.is_union then size else (bits + 7) / 8, align)
+        rec.size = at_bit.size()
 
         if rec.size > self.object_limit() then self.err(at, s"the record is too large for the ${self.address_bits()}-bit address space")
     end define_members
@@ -1750,7 +1732,7 @@ impl Checker
 
                 declared = Some(idx)
             elif is_func(dd.ty) then
-                self.ignored(asks, false, false, true, true, true, true, nodiscard_ok = true)
+                self.ignored(asks, false, false, true, true, true, true, nodiscard_ok = true, weak_ok = true)
                 self.no_function_section(asks)
 
                 if d.specs.is_constexpr then
@@ -1762,7 +1744,9 @@ impl Checker
 
                 val idx = self.func_decl(dd, specs, file_scope, false, asks)
 
-                if idx < self.syms.len() then self.apply_std(idx, asks)
+                if idx < self.syms.len() then
+                    self.apply_std(idx, asks)
+                    self.make_weak(self.syms[idx], asks, false)
 
                 self.set_label(idx, item.decl)
 
@@ -1773,7 +1757,7 @@ impl Checker
                 // A `section` names where an object of static storage duration lives (D834).
                 val lasting = file_scope || storage == "static" || storage == "extern"
 
-                self.ignored(asks, true, false, noreturn_fits, false, lasting, true, nodiscard_ok = is_func_ptr(dd.ty))
+                self.ignored(asks, true, false, noreturn_fits, false, lasting, true, nodiscard_ok = is_func_ptr(dd.ty), weak_ok = true)
 
                 // A file-scope `constexpr` object has internal linkage (D1843).
                 val kept = self.internal_storage(asks, dd.name, storage, file_scope, false)
@@ -1784,6 +1768,7 @@ impl Checker
 
                 if idx < self.syms.len() then
                     self.apply_std(idx, asks)
+                    self.make_weak(self.syms[idx], asks, item.init.is_some() || storage != "extern")
                     self.align_redeclared(self.syms[idx], req, self.specified_alignment(req, dd.ty))
                     self.align_on_definition(self.syms[idx], dd.span, aligned, item.init.is_some() || storage != "extern")
 
@@ -2478,7 +2463,7 @@ impl Checker
 
         self.conventions(f.specs.attrs, Some(dd.ty))
         self.conventions(decl_attrs(f.decl), Some(dd.ty))
-        self.ignored(asks, false, false, true, true, true, true, nodiscard_ok = true)
+        self.ignored(asks, false, false, true, true, true, true, nodiscard_ok = true, weak_ok = true)
         self.no_function_section(asks)
 
         var specs = f.specs
@@ -2487,7 +2472,9 @@ impl Checker
 
         val defined = self.func_decl(dd, specs, true, true, asks)
 
-        if defined < self.syms.len() then self.apply_std(defined, asks)
+        if defined < self.syms.len() then
+            self.apply_std(defined, asks)
+            self.make_weak(self.syms[defined], asks, true)
 
         // A function an earlier declaration deprecated is deprecated here too: its body is inside it.
         val inherited: usize = if self.dep_depth == 0 && defined < self.syms.len() && self.syms[defined].deprecated.is_some() then 1 else 0
