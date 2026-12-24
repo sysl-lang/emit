@@ -17486,7 +17486,7 @@ of the name, and GCC takes it before or after.
 *2026-12-24 · `cmit.md` § Headers*
 
 **Question:** where is cmit not clang here, on purpose?
-**Decision:** seven places. (1) `gcc_struct` is unknown to clang, which warns and keeps its layout; cmit does too,
+**Decision:** eight places. (1) `gcc_struct` is unknown to clang, which warns and keeps its layout; cmit does too,
 but beside `ms_struct` it is an error, since GCC would lay the record out by its own rules. (2) `#pragma
 ms_struct` inside a member list is an error in clang; cmit takes it from the next `struct` keyword, as both
 take `#pragma pack`. (3) clang warns of a `#pragma pack(push)` left open at the end of the unit; cmit does not.
@@ -17494,7 +17494,9 @@ take `#pragma pack`. (3) clang warns of a `#pragma pack(push)` left open at the 
 (`__has_feature(attribute_availability)` is 0, so the SDK leaves it out). (5) `redefine_extname`, `clang section`
 and the rest that clang does and D2492 refuses. (6) `STDC FENV_ROUND`, which clang ignores on arm64 with a
 warning. (7) `#pragma weak f` after `f`'s definition: clang has written the symbol by then and leaves it
-strong; cmit makes it weak, as GCC does.
+strong; cmit makes it weak, as GCC does. (8) In `struct { char a; int b : 14; int : 0; char c; }` under
+`ms_struct` and `pack(1)` clang's layout and static initializers put `c` at 4, inside `b`'s unit, and its
+code reads and writes it at 5. cmit uses 4 everywhere: `offsetof`, `sizeof` and every later member agree.
 **An alias**, for `#pragma weak a = b` and for `alias` on a target that has it, is a second name at a definition's
 address. It needs an `alias @a = @b weak` item in the IR (module, printer, parser, verifier: the target defined
 here and no alias itself), reachability that keeps `@b` for `@a` and an `@a` no pass takes for distinct from
