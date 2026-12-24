@@ -538,6 +538,7 @@ PNVI-ae model the C committee published, and close to Rust's strict and exposed 
 | `alloca %n, align A` | a dynamically sized stack allocation, freed when the function returns or by a `stack.restore` |
 | `%m = stack.save` | a **mark** of the current function's `alloca`s: a `ptr` with no provenance, which no access may go through |
 | `stack.restore %m` | frees every `alloca` made by this activation since `%m` was taken |
+| `slot.end $slot` | what the slot held is gone (§ The end of a slot's life); effect `writes` |
 
 **Values in memory.** An `iN` takes ⌈N/8⌉ bytes, least significant first (every target EMIT has is
 little-endian); a `store` writes the bits above N in its last byte as zero, and a `load` ignores
@@ -627,6 +628,32 @@ func @f() -> i32 {
     %p = addr $tmp
     ...
 ```
+
+### The end of a slot's life
+
+`slot.end $s` says that what `$s` held is wanted no more, so another slot may use its bytes from there.
+**Decided (Claude, 2026-12-24, D2554):** an end, and nothing that marks a beginning. Its meaning is that of
+an ordinary write to the slot, with one thing more:
+
+- **Every byte of the slot becomes one nobody wrote**, as at the activation's start.
+- **A pointer to the slot that the activation gave away is dead from there**: one it stored, passed to a
+  call, returned from a callee it was passed to, or exposed. An access through it is item 1 of the
+  undefined-behaviour list. It stays dead whatever is done with the slot later.
+- **The activation's own pointers still reach the slot**: an `addr`'s, and what `ptr.add`, `select`,
+  `freeze`, `ptr.with_addr`, a parameter or a region's result makes of one. A store through one after the
+  end is a store to the slot, and a pointer given away after the end is alive until the next.
+- Where a pointer given away before an end is compared as an address with another slot's, they may be equal.
+- It is no access of another thread's concern: like a return, it races with nothing.
+
+So nothing done to a function's code can make an end wrong. Leaving one out is right, since it only says less.
+Doing one twice is doing it once. An operation on the slot's memory does not move across one because it does
+not move across a write to that memory, a rule every pass has already; and if a pass did use the slot past
+an end, the slot would be in use there, not dead, and whoever gives slots their places sees the use. LLVM's
+`lifetime.start` and `lifetime.end` fail on each count: an access outside the pair is undefined, so every
+pass that moves an access, merges two slots or copies a block must know of the markers.
+
+A jump into a block needs nothing, because no operation starts a life. A front end writes `slot.end` where it
+knows a scope is left; one it does not write costs stack. A `ret` ends every slot by itself.
 
 ### Atomics and the memory model
 

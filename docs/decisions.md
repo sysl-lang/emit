@@ -18278,4 +18278,104 @@ promotes pays nothing.
 **With it:** an `alloca` whose size is narrower than an address is zero-extended by the same step: before, the
 other bits of its register were read as they were. And a struct passed or returned by value is at its layout's
 alignment in the callee: its copies are made by selection, which now aligns them the same way; one of 16
-bytes that arrived in registers, or on Darwin's stack at a multiple of 8, was at a multiple of 8 only.
+bytes that arrived in registers was at a multiple of 8 only.
+
+## D2554. A slot's life has an end and no beginning: `slot.end $s`
+*2026-12-24 · `ir.md` § The end of a slot's life, `interpreter.md` · `ir/ops.sysl`, `interp/memory.sysl`, `interp/machine.sysl`*
+
+**Question:** two objects whose scopes do not meet should be able to share stack. How does the IR say where a
+slot's content stops mattering, so that no pass can turn a right statement into a wrong one?
+**Choice:** one operation, `slot.end $s`, with the effect `writes`: every byte of the slot becomes one nobody
+wrote, and pointers to it that the activation gave away die. The activation's own pointers still reach it, so
+a store after an end is a store to a slot in use. Nothing marks where a life begins.
+**Alternatives:** *LLVM's `lifetime.start` and `lifetime.end`* — an access outside the pair is undefined, so
+hoisting an access, merging two slots, copying a loop's body or jumping into the scope each needs its own
+care, and the miscompiles are well known. *A region that owns its slots* — no marker to misplace, but a
+region would be a barrier: code could not leave it without the slot following, `goto` into a scope has no
+region, and flattening would lose the fact. *No statement, liveness alone* — finds nothing for a slot whose
+address a call was given, which is most arrays. *Pointers of the activation's own die too* — then an access
+moved past an end is a miscompile again.
+**Why:** each thing a pass may do is right for a reason it already respects. An end is a write to the slot,
+so ordinary memory dependence orders it; leaving one out says less; two say what one says; and if an access
+did come after one, the slot is in use there and the pass that shares sees so. Only a pointer nobody in the
+function can see is trusted to be dead, and that is C's rule for a pointer kept past its object's block; the
+interpreter reports it by the slot's name.
+
+## D2555. The inliner ends what the inlined body had
+*2026-12-24 · `optimizer.md` § Slot sharing · `opt/inline.sysl`*
+
+**Question:** a callee's slots become the caller's when it is inlined, and stay for the caller's whole life.
+**Choice:** where the inlined body is over, a `slot.end` for each slot it brought and each copy made for a
+`byval` argument. An end is free: it adds nothing to a body's cost, and takes no room of the bound D2468 puts on
+a function and the bodies it absorbs.
+**Alternatives:** *none* — a function that inlines ten calls has ten frames in one. *Ends on each path of the
+body* — one place after it is the same, since every `ret` goes there. *Count an end as an operation* — whether a
+call is absorbed would turn on how many objects the source declares in blocks.
+**Why:** it is what `ret` said. A pointer to a callee's slot is dead once the callee returns, and stays so.
+
+## D2556. Slots share a place by interference, on legal IR, before the back session
+*2026-12-24 · `optimizer.md` § Slot sharing · `opt/share.sysl`, `opt/manager.sysl`, `backend/pipeline.sysl`*
+
+**Question:** which slots share storage, and where in the pipeline?
+**Choice:** at `-O1` and above, a pass finds the slots live at each point and gives those never live together
+one slot, largest first, each at its place's first byte. A slot is live where it was touched with no end
+since and, unless it was given away, will be touched again. A slot whose address becomes a number never
+shares, nor any in an `inline.never` function, which may hold a call that returns twice (D2470). One whose
+address was given away shares only with others that were: the back session knows no call changes memory only the
+function can reach, and a place would be known only as well as the least known slot in it.
+**Alternatives:** *In the frame pass, on MIR* — accesses there have folded addresses and no provenance, and
+two slots at one offset would look independent to a scheduler. *Before the optimiser* — the passes tell
+slots apart by name, and would lose it. *Packing small slots inside a large one's place* — an address becomes
+a sum, for bytes seldom wanted. *At `-O0` also* — a debugger there expects every variable to keep its place.
+**Why:** after the pass one place is one slot, so nothing later needs to know that sharing happened.
+
+## D2557. cmit ends a slot where a block is left
+*2026-12-24 · `cmit.md` § Automatic objects · `cmit/lower_life.sysl`*
+
+**Question:** which ways out of a scope write a `slot.end`?
+**Choice:** a block's end, `break` and `continue`, for the declared objects, compound literals and
+temporaries made in what is left. A `goto`, a `return` and the end of a statement expression's block write
+none; the last leaves its slots to the block around it.
+**Alternatives:** *Ends on every `goto`* — the target's scope must be known, and a computed `goto` has many.
+*Ends at the head of a block* — a `goto` into it would skip them.
+**Why:** a missing end costs stack and nothing else (D2554), so only the ways out that are common and
+plainly right are worth writing. A `return` ends every slot by itself.
+
+## D2558. Spill slots of one type are shared by lifetime
+*2026-12-24 · `mir.md` § The frame · `backend/edge.sysl`; supersedes D137 where it says spill slots are never shared*
+
+**Question:** D2485 gives an argument and its parameter one spill slot. Do two values that have nothing to do
+with each other share one?
+**Choice:** yes: after D2485's pairs, each slot is joined to the first earlier one of its type that none of
+its values is ever in at the same time. A slot a block parameter is in keeps to D2485's values.
+**Alternatives:** *Parameters' slots too* — tried: where a value is read up to the edge that writes the slot,
+the argument can no longer be stored where it is defined, and the edge moves it through a slot of its own; a few
+bytes for three or four instructions. *Any type of the same size* — a slot has one type in the checkers, for a
+rare gain. *An optimal colouring* — first fit in definition order is within a slot or two on code in SSA form.
+**Why:** the test of whether two values meet was there already, and a smaller frame is nearer the short forms.
+The slots of the edges' own rings stay apart.
+
+## D2559. Slots of at most 16 bytes are nearest the stack pointer
+*2026-12-24 · `mir.md` § The frame · `backend/frame.sysl`; supersedes D165's order for slots larger than 16 bytes*
+
+**Question:** in what order does a target with one reach tier lay slots out? Largest alignment and size first
+wasted least, and put one array between `sp` and every scalar and spill.
+**Choice:** slots of at most 16 bytes first, by alignment and then size as before; then the larger, smallest
+first.
+**Alternatives:** *Order by how often a slot is used* — D1355 does that where a description gives reach
+tiers; A64 gives none, and size says nearly the same. *Smallest first throughout* — pads between a byte and
+a doubleword.
+**Why:** a pair of registers reaches 504 bytes from `sp` and a load of a byte 4095, and an array's address is
+computed once wherever it is. The cost is padding of at most the largest alignment, once.
+
+## D2560. A slot's end keeps a location in memory only where the loop stores to it
+*2026-12-24 · `optimizer.md` § (c) Loops · `opt/carry.sysl`; adds to D2446*
+
+**Question:** a loop's body ends its own slots on every pass. Is that end an access that may meet a location the
+loop holds in a register, when the location is reached through a pointer nobody can place?
+**Choice:** where the loop stores to the location, yes; where it only reads it, no.
+**Alternatives:** *A write to both* — one array declared in a loop's body would keep everything the loop reads
+through a loaded pointer in memory. *Neither* — the store made after the loop would go to a slot whose life is
+over, and perhaps to the object sharing its place.
+**Why:** after an end nobody has written the bytes (D2554), so the value read before is as good as any; a store
+moved past an end is a new write to a slot, which the program did not make.

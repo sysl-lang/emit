@@ -163,7 +163,11 @@ multiple of its alignment that is **never a multiple of twice it**, so an access
 alignment than its allocation promises is misaligned from its first byte, whatever the run. A dead
 allocation keeps its identity, so every use after free is caught; its address is handed out again
 only as a machine's stack would: after a `stack.restore`, or a call's return, that leaves nothing
-made since the mark, or since the call began, alive (D241, D323). A byte holds its value, a poison flag
+made since the mark, or since the call began, alive (D241, D323). A slot that some `slot.end` names has,
+from the first time its activation gives a pointer to it away until the next end, a second identity that
+those pointers carry: accesses through either reach the same bytes, and the end kills the second alone, so a
+pointer kept past the end is caught, `$s in @f is dead: a `slot.end` ended what it held`, while the
+activation's own go on (D2554). A byte holds its value, a poison flag
 and a fragment (the stored pointer's allocation and the byte's index in it); a pointer loaded keeps
 its provenance only when its bytes are one pointer's fragments, in order. A load of any other type
 exposes the allocation of every fragment among its bytes, poison or not (D94); a pointer load, a

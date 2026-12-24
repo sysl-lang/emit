@@ -496,7 +496,8 @@ spill code inside loops, in the benchmark corpus, that such a split would move o
 
 After allocation, the frame pass:
 
-- assigns each frame object an offset; objects are sorted by alignment, then size, to waste least;
+- assigns each frame object an offset: small ones nearest the stack pointer, sorted by alignment, then size,
+  to waste least, then the larger from the smallest up (below);
 - decides whether the function needs a frame pointer (the target may require one always, as Darwin
   does) and which callee-saved registers it used;
 - inserts the prologue and epilogue: saves, the stack adjustment, a stack probe when the frame is
@@ -507,11 +508,21 @@ After allocation, the frame pass:
   frame) for the object writer's unwind tables.
 
 **Built (D164–D169, 2026-12-11):** the stage after allocated is **final**. The shared layout
-(`backend/frame.sysl`) sorts slots by alignment, then size, and the target's `frame` hook writes the
+(`backend/frame.sysl`) sorts the slots, and the target's `frame` hook writes the
 prologue and epilogues and turns every `$slot`/`$in`/`$out` into a distance from `sp`; a distance an
 instruction cannot encode is built in the target's scratch register. The final verifier requires no
-symbolic address and every offset in range. Slot colouring and shrink-wrapping are not done. Unwind
+symbolic address and every offset in range. Shrink-wrapping is not done. Unwind
 tables are the object writer's, from `Frame`.
+
+**Decided (Claude, 2026-12-24, D2559):** where a target gives no slot a gain (D1355), slots of at most 16 bytes
+come first, in order of alignment and then size, and larger ones after them from the smallest up. A spill slot
+or a scalar is then within reach of every load and store form, a pair's among them, whatever arrays the
+function has; only an array's own distance grows, and an array is reached through its address anyway.
+
+**Decided (Claude, 2026-12-24, D2558):** spill slots are shared by lifetime. After the arguments and parameters
+that share one (D2485), any two slots of one type whose values are never there at once become one, but for the
+slots block parameters are in: sharing those costs the edges moves. The function's own slots are shared
+earlier, on legal IR (`optimizer.md § Slot sharing`).
 
 **Decided (Claude, 2026-12-10, D33):** the pass; a stack protector (`aarch64.md § The frame`, D43)
 overrides the size-and-alignment order for the objects it guards. **Decided (Claude, 2026-12-10,

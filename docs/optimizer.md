@@ -377,6 +377,7 @@ conventional passes, a short fixed list, run in a fixed order before the build.
 | `simplify-cfg` | removes unreachable blocks, merges straight-line blocks, turns a two-armed `if` of pure values into `select` when the arms are cheap | `-O1` |
 | `rotate` | rewrites a loop tested at the top into a guarded loop tested at the bottom, so the loop has a preheader that runs only when the body does | `-O1` |
 | `carry` | keeps a location a loop reads and writes at one address in a register round the loop (§ (c) Loops, D2445) | `-O1` |
+| `share` | makes slots that are never live together one slot, on legal IR (§ Slot sharing, D2556) | `-O1` |
 | `dse` | deletes a store whose version is overwritten before any read; a `copy` overwrites only with bytes known to be written, since one of bytes nobody wrote may leave poison where it lands (`ir.md § Memory`) | `-O1` |
 | `unswitch`, `unroll`, `vectorise` | loop transformations that copy a body | `-O2`, later |
 
@@ -1052,7 +1053,9 @@ parameter. What it decides is about memory alone:
 
 - **Which locations** (D2446): an address the loop does not change, of one type, where every other access of
   the loop is apart by rules 1, 2, 3 or 5 below or both only read. Volatile and atomic accesses, fences, calls and
-  exposes block all but a slot whose address never escapes.
+  exposes block all but a slot whose address never escapes. A `slot.end` (D2554) is a write of its slot to a
+  location the loop stores, whose store after the loop would come too late, and nothing to one it only reads
+  (D2560).
 - **The store after** (D2447) is made on each way out, only where the loop stored. If only some paths there did,
   an `i1` beside the value says which, and the store is under an `if`. So a loop that stores nothing writes
   nothing: the memory may be read-only or another thread's. A location this thread stored just before the loop needs no flag.
@@ -1118,6 +1121,32 @@ Inner loops, in MIR operations executed per iteration, branches counted (`cmit -
   no trip count (D403) and the test cannot move; a new 64-bit parameter would trade the `sxtw` for
   an `add` and is not cheaper. The per-iteration `adr @composite` and the `and` of a constant are
   selection's.
+
+### Slot sharing
+
+**Decided and built (Claude, 2026-12-24, D2555, D2556), in `opt/share.sysl`:** the pass `share` runs on legal
+IR, before the back session, at `-O1` and above. Two slots that are never live at one point become one slot,
+as large and as aligned as either needs, and every `slot.end` is deleted.
+
+- **Live** at a point is a slot that some path to it touched with no `slot.end` since, and that some path from
+  it touches before one. For a slot whose address was given away only the first is asked, since a callee or a
+  loaded pointer may touch it unseen. To touch is to access the slot, compare its address or
+  give it away, through any value that may point into it, followed through `ptr.add`, `select`, `freeze`,
+  `ptr.with_addr`, parameters and results; computing or handing on a pointer touches nothing. Two slots touched by one
+  operation are live together.
+- So a slot never given away needs no `slot.end` to share, and one that is needs its end.
+- **Never shared:** a slot whose address becomes a number, which a program may compare; a slot of no bytes;
+  and any slot of an `inline.never` function, which may hold a call that returns twice (D2470).
+- A slot whose address was given away shares only with others that were, so what the function alone can reach
+  is still known to be that.
+- The largest slot is placed first, and each takes the first place where it is live with nobody. Slots of one
+  place all start at its first byte, so no address becomes a sum.
+
+It runs last because the sessions before it tell slots apart by name: a store to one says nothing of another.
+After it the back session sees one slot where there was one place, and orders its accesses as any slot's. The
+inliner ends each slot a body brought, `byval` copies among them, where the call was (D2555), so two calls
+inlined one after the other use one frame between them. A piece that `promote` makes a value has no end;
+one left in memory keeps its slot's.
 
 ### (d) Selection by extraction
 

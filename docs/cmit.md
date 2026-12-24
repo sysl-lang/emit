@@ -557,6 +557,17 @@ The spec once said one `stack.save`/`stack.restore` pair around the declaring bl
 for each array replaces it, because a `goto` back to a label between two arrays of one block ends
 the second's life and not the first's (D320).
 
+## Automatic objects
+
+Each object of automatic storage is a slot, and so are a compound literal and the memory a value passes
+through. **Decided (Claude, 2026-12-24, D2557):** where a block is left at its end, or by a `break` or a
+`continue`, cmit writes a `slot.end` (`ir.md § The end of a slot's life`) for each slot made in what is left,
+so objects whose blocks do not meet share the stack (`optimizer.md § Slot sharing`), and a pointer kept past
+its object's block is caught by the interpreter. What a `for` declares, and a literal in one of its clauses,
+ends after the loop. Three ways out write none, which costs stack at most: a `goto`; the end of a statement
+expression's block, whose value may be read after it, so its slots end with the block around it; and a
+`return`, which ends every slot by itself.
+
 ## Bit builtins and alloca
 
 cmit has GCC's and clang's builtins that C programs use directly (`bit_builtins.sysl`), with Apple

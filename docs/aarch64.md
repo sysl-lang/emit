@@ -138,8 +138,8 @@ against clang's output.
   - otherwise the caller copies it to memory and passes a pointer.
 
   The callee's pointer to the struct is at the layout's alignment however the struct came: the slot it is
-  stored in from registers has that alignment, a struct Darwin put on the stack at a lower one (a small
-  struct goes at a multiple of 8) is copied to such a slot, and above 16 both that slot and the caller's
+  stored in from registers has that alignment; one on the stack is at a multiple of it from `sp`, which is
+  enough up to 16, and above 16 it is copied to such a slot; and above 16 that slot and the caller's
   copy are an aligned address inside a larger one (D2553).
 
   An aggregate is never split between registers and the stack. **The classifier keeps state**, one
