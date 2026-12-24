@@ -17282,3 +17282,160 @@ over exit blocks it must first split. A `break` in the IR is an operation, so th
   the loop.
 - A location reached through a pointer the loop loads again. Where that pointer's own location is carried, a
   second round would see it.
+
+## D2465. A call the price refuses is asked of the optimiser: `-O1` inlines by trial, with no growth
+*2026-12-24 · `optimizer.md` § (e); `opt/…/inline.sysl` · amends D266 and D873 · Decided (Claude, 2026-12-24, D2465)*
+
+**Question:** `vec3` and `swap` took about three times `clang -O2`'s cycles. Nearly all of the difference was calls
+D873's price keeps and the structs those calls hold in memory, and forcing the same functions inline made the code
+two to three times *smaller*. D873 says `-O1` never grows code, and it was refusing what shrinks it. Where is the
+price wrong, and what replaces it?
+
+**Decision:** the price stands as the quick answer: a body that costs no more than its call is taken. It is the
+price of the call and nothing else, though. It cannot see what else goes when the body is in the caller: the loads and stores of a
+struct each side holds in memory for the other, and the arithmetic a constant argument decides. So a call it refuses is
+**tried**: the caller is optimised at the same level once with its calls and once with the bodies in it, and the
+bodies stay when the caller costs no more with them than with the calls. A callee whose every call is in this caller, and which nothing
+else names, goes with them, so its own cost is taken off. This is D266's trial with a growth budget of zero.
+`-O2`'s queue over the module, with a budget to spend, is still to build and uses the same measurement.
+**Alternatives:** *a bonus for each struct argument, or a higher threshold* (LLVM's `InlineCost`, which guesses what
+SROA will remove with a second small model of it) — D266 and D872 reject an estimate beside the optimiser, and the number would be
+fitted to these programs. *Price the callee's half of the call too* (its stores of a struct that came in
+registers) — D873's two operations a word is already both halves; the rest depends on the body. *Leave trials to
+`-O2`* (D266 as it was) — the reason was growth, and this trial cannot grow the code by the count `-O1` promises.
+**Why:** the optimiser answers the question exactly and with the one cost model, and D870 has its pieces ready.
+
+## D2466. What a caller costs: calls at their call's cost, copies by the word
+*2026-12-24 · `opt/…/inline.sysl` (`function_cost`) · Decided (Claude, 2026-12-24, D2466)*
+
+**Decision:** a trial compares `function_cost`: `body_cost` (D872), with each call left in it at `call_cost` (D873), a
+`copy` of a known length at a load and a store a word, and a `fill` at a store a word; an unknown length counts one
+word. `body_cost`, which the quick answer reads, counts a call and a copy one each, as before.
+**Alternatives:** *use the new count for the quick answer as well* — a wrapper `f(x) { return g(x, 1, 2); }` would then
+cost more than its call and stop being inlined by it; what a wrapper's call costs its caller is a question for the trial,
+and changing both at once would hide which did what. *Bytes of machine code* — exact, and needs the back end per trial (D872).
+**Why:** both sides of the comparison hold calls and copies, and removing them is most of what inlining saves.
+
+## D2467. Which calls are tried, and how many trials
+*2026-12-24 · `opt/…/inline.sysl`, `Budget` · Decided (Claude, 2026-12-24, D2467)*
+
+**Decision:** a trial is worth its compile time when an argument tells the optimiser something about the body: in some
+call of the callee an argument is a number, a null, a struct by value (or the result is one), or the address of the
+caller's own memory. The address of a global is not one, since what is there is not known, or every
+`fail("text")` would be tried. The callee's body may cost at most `reach` times its call: 4 at `-O1`, 8 at `-O2`. All of a caller's candidates are tried
+at once; when that does not pay, the half costing least beside their calls, and so on, for at most `trials` trials
+a caller (3 at `-O1`, 6 at `-O2`). Budgets are counted, as D270 has them, and live in its table.
+**Alternatives:** *each candidate by itself* — a trial each, and two helpers that hand a struct from one to the other
+save nothing until both are in. *Every call* — most give the optimiser nothing, and each caller would be optimised
+at least three times.
+**Cost:** a caller tried is optimised twice or more where it was optimised once. In retired instructions, compiling the 15 bench programs
+costs what it did; 60 functions over struct helpers cost 1.29 times as much, for 0.60 of the code; and 12 csmith programs, where
+nearly every call passes a constant, 1.45 times as much, for 0.97 of the code. That is 1.16 times those programs' `-O0`, inside
+D270's 2. One trial a caller costs the same as three there, so the cost is the first trial and its pricing, not the halving.
+**Why:** one trial usually answers for the whole caller, and halving finds what pays when something in the set does not.
+
+## D2468. A function one call names is written where the call is
+*2026-12-24 · `opt/…/inline.sysl` (`absorb_calls`), `module_phase` · Decided (Claude, 2026-12-24, D2468)*
+
+**Decision:** after the inliner's walk and a removal, an `internal` function that is not `used`, has exactly one direct
+call, and is named by no `tail call` and no address, is written in place of that call, callees first. What D875 never
+inlines stays, recursive edges among it. No trial is made: the body moves and the call goes, so nothing can grow. The body
+moved is the function's own, not its optimised copy, because no cost is read from it and the back end's pipeline runs
+over the caller afterwards; so it adds no session. The caller and the body together hold at most `merged` operations (2,000 at `-O1`, 4,000
+at `-O2`): a bound on how large a function a chain of these can make, for the steps of the back end that are not linear in it.
+Below it the cost is small: 1% to 9% more instructions to compile files of 40 to 200 such functions.
+**It runs last, over the module that is left.** In a small function that tests something and calls a large one, absorbing first would make the
+small one large, and its callers would lose the test in line. After the walk, the small one is in its callers, each
+with a call of the large one, which then has several calls and stays.
+**Alternatives:** *a trial that counts the callee as gone* — it would say yes nearly always, at two sessions a
+function. *The optimised copy* (D870) — paid for already in the walk, but it lost nothing measured to take the
+function as it is, and it keeps the two steps independent.
+**Why:** GCC does this at `-O1` (`-finline-functions-called-once`) and LLVM gives such a call a bonus of 15,000; matching them is right,
+because the call buys nothing at all. The order is the improvement: LLVM's bottom-up walk decides it before the caller's own callers.
+
+## D2469. What inlining may add to a frame
+*2026-12-24 · `opt/…/inline.sysl`, `Budget.frame` · Decided (Claude, 2026-12-24, D2469)*
+
+**Question:** a callee's memory is live only during its call. In the caller's frame it is there as long as the caller
+runs, and slots have no lifetimes yet (O3), so nothing gives the space back.
+
+**Decision:** a body taken by trial or by absorption may leave at most 256 bytes of its own memory in the caller's frame, and
+none at all where the caller recurses, by itself or through others. What counts is the memory left after promotion, and
+a struct by value counts as the copy it is. The trial reads it off the caller it measured; absorption runs `promote` over the body,
+and only where the slots as written are over the limit.
+**Alternatives:** *no limit* (LLVM relies on lifetime markers and stack colouring, and still limits a recursive
+caller) — two phases of a program with a megabyte each on the stack would need both at once. *A share of the
+caller's frame* (GCC's `large-stack-frame-growth`, 1,000 %) — it lets a recursive function grow tenfold a level.
+**Why:** stack a program did not ask for is a crash, not a slowdown. With lifetimes (O3) the limit for a caller that does not
+recurse can go. The quick answer (D873) keeps no such limit, as before: such a body is at most a few operations.
+
+## D2470. A function that calls `setjmp` is never inlined
+*2026-12-24 · `cmit/…/lower_expr.sysl`, `dialect.sysl` (`returns_twice`) · amends D878 · Decided (Claude, 2026-12-24, D2470)*
+
+**Question:** absorption makes it ordinary to inline a function that calls `setjmp`, which the price almost never did.
+Is that sound?
+
+**Decision:** cmit marks a function `inline.never` when it calls one of the functions clang knows to return twice
+(`setjmp`, `_setjmp`, `sigsetjmp`, `__sigsetjmp`, `savectx`, `vfork`, `getcontext`), and this wins over
+`always_inline`. C lets a caller of `guarded()` rely on its own locals across it. In one frame, a value of the caller's
+needed only after `guarded` returns is dead on the path that ends in `longjmp`, so an allocator may give its place away, and the second
+return then reads something else. EMIT's allocator gives every spilled value a slot of its own today, so no wrong
+code is known; slot colouring, when it comes, would make it wrong.
+**Alternatives:** *an IR attribute `returns_twice` on a declaration*, read by the inliner and the allocator — the right
+form once the allocator has something to do with it; until then `inline.never` says all that is acted on. *Nothing, until slots are shared* —
+the bug would arrive in a change that never mentions inlining.
+**Left:** `__attribute__((returns_twice))` on a program's own declaration is still only read (D767), and a call through a pointer is not seen.
+**Why:** clang and GCC refuse the same functions.
+
+## D2471. What is left of `vec3`, `swap` and `queens` against `clang -O2`
+*2026-12-24 · Open (Claude, 2026-12-24, D2471) · measured in `foundation.md` § follow-up 22*
+
+Each is an item of its own, and none is a special case: a call that only computes is not moved out of a loop
+(`queens`); the address of a global is made again in every round of the loop that uses it (`bytes`, `strhash`);
+values swapped at a loop's end are moved through a third register and a branch where `csel` would do (`swap`);
+zero and sign extensions of a value whose upper bits are known stay (`swap`); clang packs two 32-bit values in one register
+(`vec3`, `swap`).
+
+## D2472. Fusing many locations makes one
+*2026-12-24 · `ir.md` § Source locations; `ir/…/func.sysl` (`fuse_all`) · amends D1470 · Decided (Claude, 2026-12-24, D2472)*
+
+**Question:** a csmith program (seed 910270) that compiled in a second and 127 MB passed 45 GB once functions
+called once were absorbed. All of it went to fusing source locations. Why, and where is it mended?
+
+**Decision:** `fuse_all` takes the places of all its locations together and makes at most one location. It fused them one after
+another, and each step left a location nothing used in the function's arena. Inlining brings the caller every location of the
+body, so each of those was fused again, step by step, at the next call: a location of k places became about k at each
+level, and a chain of calls multiplied them.
+**Alternatives:** *drop unused locations as they are copied* — it hides the growth rather than ending it.
+**Why:** the number of locations is then the number there was a reason to make, whoever calls `fuse_all`. It does not bound
+what a copy brings; D2474 does.
+
+## D2473. A trial's body is the copy the callers receive
+*2026-12-24 · `opt/…/inline.sysl` (`tried`, `measured`, `ready`) · Decided (Claude, 2026-12-24, D2473)*
+
+**Decision:** a caller that was tried has already been optimised with exactly the bodies it ends up with, by the trial that
+was accepted or, when none was, by the one that priced it with its calls. That result is kept and used as the copy its own
+callers receive, so the walk does not optimise it again. The trials' sessions are therefore audited as the walk's are, and
+a refusal is returned. Where the walk validates by running (D1380), the copy is made again, each step run.
+**Alternatives:** *trials unaudited, and the copy always made again* — a third more sessions for each caller tried.
+**Why:** it is the same function put through the same passes.
+
+## D2474. What an inlined body brings to its caller is bounded by its operations
+*2026-12-24 · `ir.md` § Source locations; `opt/…/inline.sysl` (`brought`), `Budget.places` · amends D1477 · Decided (Claude, 2026-12-24, D2474)*
+
+**Question:** the inliner's prices bound the operations a body brings and nothing bounded the locations and inlined scopes that came with
+them. `f1` calls `f0` twice, `f2` calls `f1` twice, and so on, each result `and`ed with itself: every body folds to one operation, and
+that operation comes from 2, 4, 8 … places, each in a scope of its own. Eight such levels, nine lines of C, passed 1 GB before
+trials existed, and trials made more chains of the kind.
+
+**Decision:** a copy brings at most `places` (64) entries of the body's tables for each operation of the body and one more. A body whose tables
+are within that comes whole, as before. Over it, what its operations name comes, with the scopes those places are in and the calls
+those scopes were inlined at; and where that is over it too, each operation and each such call brings the first place of its set
+alone. So a copy brings no more than `places · (n + 1)` entries for n operations, or, thinned, two places and a scope for each
+level of calls above each operation; either way the tables grow with the code that is written and the depth of calls, never with
+the number of paths through them.
+**Alternatives:** *no copy of a body with too many locations* — whether a program has source locations would then change its code, which it
+must never do. *A bound on the members of a fused location* (D1470 has none) — the scopes double as well. *Every operation at the call's
+place* — bounded, and it names the wrong function in a trap report; the first place is a true one.
+**Why:** the location of an operation is a fact about code, so its size should be in proportion to code. LLVM keeps one location an
+operation and loses the rest always; this loses some only where there are more than anyone could read.

@@ -906,7 +906,9 @@ global @zero : %pair = {}, align 8
 - **Function attributes** (built): `effects(…)` (its effect set; omitted means every effect),
   `inline.always` and `inline.never`, and `file`. `inline.always` and `inline.never` are written after `used`; a
   `decl` takes neither (it has no body to inline), and one function does not take both
-  (**Decided (Claude, 2026-12-16, D871)**). Two more arrive with their features: `personality @p` with
+  (**Decided (Claude, 2026-12-16, D871)**). A producer marks `inline.never` every function holding a call
+  that may return more than once, as C's `setjmp` does: its second return is into that function's own
+  frame (**Decided (Claude, 2026-12-24, D2470)**). Two more arrive with their features: `personality @p` with
   unwinding (Control flow, D20) and `protect(strong | all)` with stack protectors
   (`aarch64.md § The frame`, D43).
 - **Parameter and result attributes** (built): `sext`, `zext` (and `sext from iN`, `zext from iN`),
@@ -1027,7 +1029,8 @@ are **places** — single locations, never `nowhere`, never fused — at least t
 sorted by file, line, column and scope. Fusing flattens (a fused location of fused locations lists
 their places) and is unbounded: a set holds every place that contributed. Fusing makes nothing new
 when the result is one of its operands' sets (fusing with `nowhere`, with itself, with a subset), so
-repeated merging of one class does not grow the arena. Two places are compared as places (file,
+repeated merging of one class does not grow the arena. Fusing any number of locations at once makes at
+most one new one (D2472). Two places are compared as places (file,
 line, column, scope), not by id.
 
 **Decided (Claude, 2026-12-17, D1472):** "sorted by file" is by the file's **name**, not its index in
@@ -1060,7 +1063,10 @@ bench's compiles and the fuzzer run it, and a plain `cmit` compile does not.
 **Decided (Claude, 2026-12-17, D1477):** inlining keeps a call's place as the inlined scope's call
 (`inlined 2 = @c  #7:12`), which the survival check counts as held — MLIR's `callsite(callee at
 caller)` chain, stored once per scope rather than in every location. A fused location of the callee
-is fused again from its places in the new scope.
+is fused again from its places in the new scope. **Decided (Claude, 2026-12-24, D2474):** a body brings at most 64
+locations, members and scopes for each of its operations and one more. Past that it brings only what its
+operations name, and past that still, the first place of each and the scopes it was inlined through, so
+chains of calls that fold away do not double the tables at each level.
 
 **Decided (Claude, 2026-12-17, D1476):** in an e-graph session a class's location is the fusion of the
 locations of every operation that became one of its nodes — a hash-cons hit, a union, a redundant load

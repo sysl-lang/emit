@@ -314,8 +314,8 @@ strengthens the foundation, not by run-time speed.
     The bench goes from 1,882 selected instructions to 1,801 and from 8,684 bytes to 8,504, and retires
     4.9 % fewer instructions (`interp` 18 %, `sort` 9 %, `vec3` 4 %); the corpus goes from 83,028 bytes
     to 82,448. Compiling retires 1.1 % more. Run time against `clang -O2` is 1.75 from 1.78, `interp`
-    2.1 to 1.6. `queens`, `vec3` and `swap` stay about 3: what is left there is the shape of calls and
-    structs copied through memory, not the choice of instructions. **Then (2026-12-23, D2430–D2434)** the two
+    2.1 to 1.6. `queens`, `vec3` and `swap` stay about 3: what is left there is not the choice of
+    instructions (item 22 says what it was). **Then (2026-12-23, D2430–D2434)** the two
     selections `queens` still missed: `0 - x` is `neg`, its operand shifted where a shift feeds it, and a
     product by 2ᵏ±1, 1−2ᵏ or −2ᵏ is offered as a shift and one operation at the description's prices.
     `crc32` retires 6.8 % fewer instructions, `collatz` 3.5 %, `queens` 2.2 %, `swap` 1.8 %, and no program grows.
@@ -355,6 +355,31 @@ strengthens the foundation, not by run-time speed.
     nor reads what it might not have read, and counts registers from the description. Kernels that accumulate in memory
     retire 20 to 31 % fewer instructions; the bench programs do not change. *Left from it:* loops of plain blocks, and
     accesses that only ranges tell apart (D2453).
+22. **Done (Claude, 2026-12-24, D2465–D2474).** **The shape of calls: `vec3`, `swap` and `queens`.** Measured
+    in retired instructions at `-O1` against `clang -O2`, the three took 4.75, 2.98 and 3.35 times as many, and clang
+    vectorises none of them. Where the extra instructions came from:
+
+    | program | instructions a round, EMIT and clang | cause | share of the excess |
+    |---|---|---|---:|
+    | `vec3` | 175 and 37 | small static functions left as calls, and through them their structs in memory, the slot addresses spilled and reloaded, the calls and returns themselves | 99 % |
+    | `swap` | 107 and 36 | the same | 73 % |
+    | | | values swapped at a loop's end and in an `if`, moved through a third register where clang selects | about 15 % |
+    | | | extensions of values already extended, constants made again each round | about 12 % |
+    | `queens` | | the same `solve` calls made in every round of `main`'s outer loop: clang sees that `solve` only computes and makes them once | 95 % |
+    | | | moves of arguments and of loop values | 5 % |
+
+    The first cause was the inliner's: D873's price of a call does not see what else goes with it. **Built:** a call the
+    price refuses is tried in its caller by the optimiser, and a function one call names is written where the call is.
+    `vec3` retires 0.22 of the instructions it did and `swap` 0.52, in 0.31 and 0.28 of the cycles, which is `clang -O2`'s
+    speed or better; the bench's code goes from 8,480 bytes to 6,900, no program grows, and compiling the 15 costs what it did
+    (12 csmith programs cost 1.45 times as much, 1.16 times their `-O0`).
+    Over the bench, `-O1` against `clang -O2` goes from 2.20 to 1.90 in instructions and from 1.76 to 1.52 in cycles.
+    `bytes` and `strhash` retire 6 and 7 % more, in the same cycles: with a function's body in its caller, a pointer parameter is a
+    global's address, which the loop makes again each round. *Left, each its own item:* **(a)** move a call of a function that only
+    computes and always returns out of a loop, which needs D267's effect summaries (`queens`); **(b)** make a global's address once,
+    before the loop, as item 15 does a thread-local's (`bytes`, `strhash`); **(c)** `csel` for a two-way swap, and a loop's
+    closing moves with one copy fewer (`swap`); **(d)** drop an extension of a value whose upper bits are known,
+    at selection; **(e)** two 32-bit values in one register, which is SLP vectorisation in miniature.
 
 ### Where EMIT stands against each peer, by design
 

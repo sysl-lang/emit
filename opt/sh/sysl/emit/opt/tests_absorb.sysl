@@ -31,6 +31,14 @@ private did(text: string, costs: Costs = unit_costs(), level: OptLevel = O1) -> 
 
             if a != b then return s"main ran ${a} before and ${b} after\n${print_module(m)}"
 
+    // Without validation a trial's body is the copy the callers receive (D2473): the module is the same.
+    val kept = parsed(text)
+    val q = module_phase(kept, level, costs, validation = validation_off())
+
+    if q.refused != "" then return s"refused without validation: ${q.refused}"
+
+    if print_module(kept) != print_module(m) then return s"without validation:\n${print_module(kept)}\nwith it:\n${print_module(m)}"
+
     s"${r.inlined} ${r.trials} ${r.absorbed}"
 end did
 
@@ -104,6 +112,33 @@ trial_leaves_the_caller_with_the_body_in_it()
     assert_eq(phased("emit 1\n\n" + f + use_of(["call @f(%a, i32 0)"])).contains("call @f"), false)
     assert(phased("emit 1\n\n" + f + use_of(["call @f(%a, i32 0)"])).contains("inlined 1 = @f"))
     assert(phased("emit 1\n\n" + f + use_of(["call @f(%a, i32 0)"])).contains(f.trim()))
+
+// A function that was tried is itself taken by its callers, and the copy they get is the one with the bodies its trial
+// left it: here `@mid` is `@f` dissolved, or `@g`'s call.
+@test
+trial_leaves_its_result_for_the_callers()
+    val mid = (call: string) -> "func @mid(%x: i32, %z: i32) -> i32 export {\n    %y = " + call + "\n    ret %y\n}\n\n"
+    val top = use_of(["call @mid(%a, %b)", "call @mid(%b, %a)"])
+    val won = "emit 1\n\n" + two("f", " export", zeroed(8)) + mid("call @f(%x, i32 0)") + top
+    val lost = "emit 1\n\n" + two("g", " export", chain(8)) + mid("call @g(%x, i32 9)") + top
+
+    assert_eq(did(won), "3 1 0")
+    assert(!phased(won).contains("call"))
+    assert_eq(did(lost), "2 1 0")
+    assert_eq(phased(lost).split("call @g(").len, 4)
+
+// A trial's sessions are audited: a refusal there stops the phase, and the module is as it was. Nothing calls `@use`, so
+// only its trial optimises it.
+@test
+trial_a_refused_audit_stops_the_phase()
+    val text = "emit 1\n\n" + two("f", " export", chain(8)) +
+        "func @use(%a: i8, %b: i8, %c: i32) -> i8 export {\n    %x = add.wrap %a, %b\n    %y = call @f(%c, i32 9)\n    %z = trunc.wrap i8, %y\n    %w = xor %x, %z\n    ret %w\n}\n"
+    val m = parsed(text)
+    val r = module_phase(m, O1, unit_costs(), true, grows(), validation_off())
+
+    assert_eq(r.refused, "internal error (a bug in EMIT, not in the program): the union audit refuses the graph of @use: g5: rule 'grows' does not make g4 of g2")
+    assert_eq(r.inlined, 0)
+    assert_eq(print_module(m), print_module(parsed(text)))
 
 // Two calls cost 10 and the callee goes with them, so a body `b` stays while `2b <= 10 + b`: 10 does and
 // 11 does not. Exported, called by another function too, `used` or named by an address, it does not go.
@@ -359,6 +394,86 @@ absorb_takes_a_chain()
 
     assert_eq(did("emit 1\n\n" + h + g + use_of(["call @g(%a, %b)"])), "0 0 2")
     assert_eq(did("emit 1\n\n" + use_of(["call @g(%a, %b)"]) + "\n" + g + h), "0 0 2")
+
+// A location of several places is one location in every caller up a chain, however long: a location left behind by each
+// step of the fusing would be fused again at each call, and their number would grow by a factor a call.
+@test
+absorb_a_chain_brings_each_fused_location_once()
+    var text = "emit 1\n\nfunc @f0(%x: i32) -> i32 file \"t.c\" {\n    %y = mul.wrap %x, %x  #{1:1, 1:2, 1:3, 1:4, 1:5}\n    ret %y\n}\n\n"
+
+    for k in 1..<7
+        text = text + s"func @f${k}(%x: i32) -> i32 file \"t.c\" {\n    %y = call @f${k - 1}(%x)  #${k + 1}:1\n    ret %y\n}\n\n"
+
+    val m = parsed(text + "func @use(%a: i32) -> i32 export file \"t.c\" {\n    %y = call @f6(%a)  #9:1\n    ret %y\n}\n")
+
+    assert_eq(absorb_calls(m, O1, unit_costs()), ("", 7))
+
+    val f = m.funcs[7]
+    var fused = 0
+
+    for l in f.locs
+        if l.is_fused() then fused += 1
+
+    assert_eq(f.name, "use")
+    assert_eq(f.scopes.len(), 7)
+    assert_eq(fused, 1)
+    assert_eq(f.fused.len(), 5)
+
+// How many entries `f`'s tables of locations and scopes have.
+private entries(f: &Function) -> usize = f.locs.len() + f.fused.len() + f.scopes.len()
+
+// `@f<n>` calls `@f<n-1>` twice and folds to what it folds to, so each level has one operation, from twice as many
+// places as the one below. What a body brings is bounded by its operations (D2474), so the tables grow with the depth
+// and do not double with it.
+@test
+inline_a_doubling_chain_brings_a_bounded_table()
+    val chain_of = (n: int) ->
+        var text = "emit 1\n\nfunc @f0(%x: i32) -> i32 file \"t.c\" {\n    %y = mul.wrap %x, i32 3  #1:1\n    ret %y  #1:2\n}\n\n"
+
+        for k in 1..n
+            text = text + s"func @f${k}(%x: i32) -> i32 file \"t.c\" {\n    %a = call @f${k - 1}(%x)  #${k + 1}:1\n    %b = call @f${k - 1}(%x)  #${k + 1}:2\n    %y = and %a, %b  #${k + 1}:3\n    ret %y  #${k + 1}:4\n}\n\n"
+
+        val m = parsed(text + s"func @use(%a: i32) -> i32 export file \"t.c\" {\n    %y = call @f${n}(%a)  #99:1\n    ret %y  #99:2\n}\n")
+
+        assert_eq(module_phase(m, O1, validation = validation_off()).refused, "")
+        assert_eq(verify_text(m), "")
+        assert_eq(m.funcs.len(), 1)
+        m.funcs[0]
+
+    // Every body here has two operations, so `@use` may hold 3 times 64 entries, the scope of its call and its own 3
+    // locations. Eight levels are past that where the number doubles, and still small.
+    for n in [4, 6, 8]
+        assert(entries(chain_of(n)) <= 3 * 64 + 4)
+
+// `@f` has two operations, so a budget of `n` lets its copy bring `3n` entries. Its whole table is 13: 8 locations (one is
+// `nowhere`), 3 members of a set and 2 scopes. What its operations name is 10, without `@h` and its call. Over that, the
+// first place of the set comes alone, in the scope it was in.
+@test
+inline_a_body_over_its_places_brings_the_first_of_each()
+    val text = "emit 1\n\nfunc @f(%x: i32) -> i32 file \"t.c\" {\n    inlined 1 = @g  #8:1\n    inlined 2 = @h  #8:2\n\n" +
+        "    %y = mul.wrap %x, %x  #{2:1 in 1, 3:1, 4:1}\n    ret %y  #5:1\n}\n\n" +
+        "func @use(%a: i32) -> i32 export file \"t.c\" {\n    %y = call @f(%a)  #9:1\n    ret %y  #9:2\n}\n"
+    val with_places = (places: usize) ->
+        val m = parsed(text)
+        var bodies: Buf[Option[&Function]] = buf()
+
+        bodies.push(Some(m.funcs[0]))
+        bodies.push(None)
+
+        var take: Buf[bool] = buf()
+
+        take.push(true)
+        take.push(false)
+        m.funcs[1] = inlined_into(m, m.funcs[1], take, bodies, places).0
+        assert_eq(verify_text(m), "")
+        print_module(m).split("func @use")[1]
+
+    val head = "(%a: i32) -> i32 export file \"t.c\" {\n    inlined 1 = @f  #9:1\n    inlined 2 = @g  #8:1 in 1\n"
+    val tail = "    ret %y  #9:2\n}\n"
+
+    assert_eq(with_places(5), head + "    inlined 3 = @h  #8:2 in 1\n\n    %y = mul.wrap %a, %a  #{2:1 in 2, 3:1 in 1, 4:1 in 1}\n" + tail)
+    assert_eq(with_places(4), head + "\n    %y = mul.wrap %a, %a  #{2:1 in 2, 3:1 in 1, 4:1 in 1}\n" + tail)
+    assert_eq(with_places(3),head + "\n    %y = mul.wrap %a, %a  #2:1 in 2\n" + tail)
 
 // A small function goes to each of its callers before the large one it calls could make it large.
 @test

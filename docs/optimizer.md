@@ -1188,7 +1188,17 @@ A body of one block ending in its `ret` is spliced straight in; any other is a `
 are `break`s (D874). Never inlined: a callee that is `weak` (D2182), `inline.never`, variadic, or holds a `tail call`;
 a `tail call` site; an edge inside a component (D875). An exported or address-taken callee is inlined
 and kept; removal decides what goes (D876). Each body's locations name a new inlined scope (D877,
-`ir.md` § Source locations). `-O2`'s trials, the queue and the growth budget are not built.
+`ir.md` § Source locations). `-O2`'s queue and its growth budget are not built.
+
+**Decided (Claude, 2026-12-24, D2465–D2469):** the price above is the call's own, so a call it refuses is **tried**
+at `-O1` as well, with no growth allowed. Where an argument tells the optimiser something (a number, a null, a struct by
+value, the caller's own memory) and the body costs at most four times its call, the caller is optimised with the
+calls and with the bodies. The bodies stay when it costs no more with them, less the callees that go with their
+last call (D2465, D2467). There a call counts as its call's cost and a copy by its words (D2466). All candidates are tried
+together, then the cheaper half, three trials at most. Then, over what is left, a function **one call names** is
+absorbed by its caller, up to 2,000 operations together (D2468); this comes last so that a small function reaches
+its callers before the large one it calls makes it large. Neither may leave more than 256 bytes of a body's own memory in the
+caller's frame, or any in a caller that recurses (D2469). A function that calls `setjmp` is `inline.never` (D2470).
 
 ### (f) Vectorisation
 

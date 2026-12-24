@@ -387,6 +387,8 @@ inline_calls(m: &Module, level: OptLevel, costs: Costs, verify: bool, rules: Buf
     val callers = callers_of(m)
     var bodies: Buf[Option[&Function]] = buf_filled(n, None)
     var costs_of: Buf[u64] = buf_filled(n, 0)
+    // What a trial made of the body its function has now, which is the copy its callers receive.
+    var ready: Buf[Option[&Function]] = buf_filled(n, None)
 
     for members in comps
         for f in members
@@ -413,14 +415,19 @@ inline_calls(m: &Module, level: OptLevel, costs: Costs, verify: bool, rules: Buf
 
             if !asked.is_empty()
                 val recursive = comps[usize(comp[k])].len() > 1 || edges[k].contains(f)
-                val won = tried(pm, k, level, globals, take, any, bodies, asked, callers, recursive, &report)
+                val (won, body, refused) = tried(pm, k, level, globals, take, any, bodies, asked, callers, recursive, &report)
+
+                if refused != "" then return (refused, report)
+
+                // A validated body is made again below, each of its steps run.
+                if !validation.on then ready[k] = Some(body)
 
                 for q in 0..<won
                     take[usize(asked[q])] = true
                     any = true
 
             if any
-                val (g, sites) = inlined_into(m, m.funcs[k], take, bodies)
+                val (g, sites) = inlined_into(m, m.funcs[k], take, bodies, pm.budget.places)
                 val refused = pm.rewrite(k, g, "inline")
 
                 report.sites += sites
@@ -434,10 +441,13 @@ inline_calls(m: &Module, level: OptLevel, costs: Costs, verify: bool, rules: Buf
 
             val own = m.funcs[k]
 
-            for name in passes_of(level)
-                val refused = run_pass_on(pm, name, k, globals)
+            ready[k] match
+                Some(g) -> pm.replace(k, g)
+                None ->
+                    for name in passes_of(level)
+                        val refused = run_pass_on(pm, name, k, globals)
 
-                if refused != "" then return (refused, report)
+                        if refused != "" then return (refused, report)
 
             bodies[k] = Some(pm.func(k))
             costs_of[k] = body_cost(pm.func(k), costs)
@@ -519,11 +529,15 @@ end tells
 // them when the caller optimised with them costs no more than it does with the calls, the callees that
 // go with their last call taken off; else the first half of them, and so on for `budget.trials` trials.
 // A body that would leave more of its own memory in `k`'s frame than D2469 allows is refused with them.
+// With them, what the optimiser made of `k` with those bodies in it, and the audit's refusal, or "".
 private tried(pm: &Manager, k: usize, level: OptLevel, globals: Buf[bool], take: Buf[bool], any: bool, bodies: Buf[Option[&Function]], asked: Buf[u32],
-    callers: Callers, recursive: bool, report: *InlineReport) -> usize
+    callers: Callers, recursive: bool, report: *InlineReport) -> (usize, &Function, string)
     val m = pm.m
     val own = m.funcs[k]
-    val (before, held) = measured(pm, k, if any then inlined_into(m, own, take, bodies).0 else own, level, globals)
+    val (plain, before, held, wrong) = measured(pm, k, if any then inlined_into(m, own, take, bodies, pm.budget.places).0 else own, level, globals)
+
+    if wrong != "" then return (0, plain, wrong)
+
     var n = asked.len()
 
     for _ in 0..<pm.budget.trials
@@ -537,44 +551,45 @@ private tried(pm: &Manager, k: usize, level: OptLevel, globals: Buf[bool], take:
 
             if callers.goes[j] && callers.only[j] == u32(k) then gone += function_cost(m, bodies[j].unwrap(), pm.costs)
 
-        val (after, holds) = measured(pm, k, inlined_into(m, own, more, bodies).0, level, globals)
+        val (body, after, holds, wrong) = measured(pm, k, inlined_into(m, own, more, bodies, pm.budget.places).0, level, globals)
+
+        if wrong != "" then return (0, plain, wrong)
+
         val room = if recursive then 0 else u64(n) * pm.budget.frame
 
         report.trials += 1
 
-        if after <= before + gone && (holds <= held || holds - held <= room) then return n
+        if after <= before + gone && (holds <= held || holds - held <= room) then return (n, body, "")
 
         n = n / 2
 
         if n == 0 then break
 
-    0
+    (0, plain, "")
 end tried
 
-// What function `k` costs, and the bytes of its frame its own memory takes, when it is `f` optimised at
-// `level`; the module is left as it was. Nothing is checked: a body that is kept is written again by the
-// phase, which checks it.
-private measured(pm: &Manager, k: usize, f: &Function, level: OptLevel, globals: Buf[bool]) -> (u64, u64)
+// Function `k` when it is `f` optimised at `level`, what that costs, the bytes of its frame its own
+// memory takes, and the audit's refusal, or ""; the module is left as it was. The sessions are audited
+// as the phase's are, since the body may be the copy callers receive; nothing is validated by running
+// it, and the phase makes such a body again where it validates.
+private measured(pm: &Manager, k: usize, f: &Function, level: OptLevel, globals: Buf[bool]) -> (&Function, u64, u64, string)
     val own = pm.func(k)
-    val audit = pm.audit
     val validation = pm.validation
+    var wrong = ""
 
-    pm.audit = false
     pm.validation = validation_off()
     pm.replace(k, f)
 
     for name in passes_of(level)
-        val refused = run_pass_on(pm, name, k, globals)
+        wrong = run_pass_on(pm, name, k, globals)
 
-        if refused != "" then panic(refused)
+        if wrong != "" then break
 
-    val cost = function_cost(pm.m, pm.func(k), pm.costs)
-    val bytes = frame_bytes(pm.func(k))
+    val body = pm.func(k)
 
     pm.replace(k, own)
-    pm.audit = audit
     pm.validation = validation
-    (cost, bytes)
+    (body, function_cost(pm.m, body, pm.costs), frame_bytes(body), wrong)
 end measured
 
 // -- absorption -------------------------------------------------------------------------------------
@@ -593,6 +608,9 @@ absorb_calls(m: &Module, level: OptLevel, costs: Costs, validation: Validation =
     val edges = call_edges(m, false)
     val callers = callers_of(m)
     val pm = manager(m)
+    // The bodies taken so far: each has one call, so no other function has a call these name.
+    var take: Buf[bool] = buf_filled(n, false)
+    var bodies: Buf[Option[&Function]] = buf_filled(n, None)
     var absorbed: usize = 0
 
     pm.costs = costs
@@ -603,8 +621,6 @@ absorb_calls(m: &Module, level: OptLevel, costs: Costs, validation: Validation =
         for f in members
             val k = usize(f)
             val recursive = members.len() > 1 || edges[k].contains(f)
-            var take: Buf[bool] = buf_filled(n, false)
-            var bodies: Buf[Option[&Function]] = buf_filled(n, None)
             var size = m.funcs[k].insts.len()
             var any = false
 
@@ -623,7 +639,7 @@ absorb_calls(m: &Module, level: OptLevel, costs: Costs, validation: Validation =
                 any = true
 
             if any
-                val (g, sites) = inlined_into(m, m.funcs[k], take, bodies)
+                val (g, sites) = inlined_into(m, m.funcs[k], take, bodies, pm.budget.places)
                 val refused = pm.rewrite(k, g, "inline")
 
                 absorbed += sites
@@ -675,13 +691,14 @@ private reached_blocks(f: &Function, flow: Flow, dom: DomTree) -> Buf[Buf[BlockI
     out
 
 // Function `f` written again with each call of a function `take` names replaced by that function's
-// optimised body from `bodies`, and how many calls were.
-inlined_into(m: &Module, f: &Function, take: Buf[bool], bodies: Buf[Option[&Function]]) -> (&Function, usize)
+// optimised body from `bodies`, and how many calls were. A copy brings its locations within `places` for
+// each operation (`brought`).
+inlined_into(m: &Module, f: &Function, take: Buf[bool], bodies: Buf[Option[&Function]], places: usize = budget_of(O1).places) -> (&Function, usize)
     val g = new_function(f.name, f.sig, f.linkage, m.sig_at(f.sig).params.view())
 
     g.inherit(f)
 
-    var c = copier(m, f, g, take, bodies)
+    var c = copier(m, f, g, take, bodies, places)
 
     for s in 0..<f.slots.len()
         c.slots[s] = u32(g.slot(f.slots[s].name, f.slots[s].size, f.slots[s].align))
@@ -699,12 +716,92 @@ inlined_into(m: &Module, f: &Function, take: Buf[bool], bodies: Buf[Option[&Func
     (g, c.sites)
 
 // A copier of `src`'s body into `dst`, nothing mapped yet.
-private copier(m: &Module, src: &Function, dst: &Function, take: Buf[bool], bodies: Buf[Option[&Function]]) -> Copier
+private copier(m: &Module, src: &Function, dst: &Function, take: Buf[bool], bodies: Buf[Option[&Function]], places: usize) -> Copier
     val flow = flow_of(src)
     val dom = dominators(flow)
 
     Copier(m, src, dst, reached_blocks(src, flow, dom), flow, dom, buf_filled(src.values.len(), NONE), buf_filled(src.blocks.len(), NONE),
-        buf_filled(src.regions.len(), NONE), buf_filled(src.slots.len(), NONE), buf_filled(src.locs.len(), NONE), NONE, take, bodies, 0)
+        buf_filled(src.regions.len(), NONE), buf_filled(src.slots.len(), NONE), buf_filled(src.locs.len(), NONE), NONE, take, bodies, places, 0)
+
+// What of a body's locations and scopes a copy of it brings (D2474).
+private struct Brought
+    body: &Function
+    // Whether each location, and each scope, comes.
+    locs: Buf[bool]
+    scopes: Buf[bool]
+    // Whether a fused location comes as its first place alone.
+    first: bool
+    // How many entries of the caller's tables they are.
+    size: usize = 0
+
+    // Location `l` comes, and the places it stands for with their scopes.
+    name(*self, l: LocId)
+        if l == NOWHERE || self.locs[l.ix()] then return
+
+        if self.body.loc_at(l).is_fused()
+            self.locs[l.ix()] = true
+            self.size += 1
+
+            if self.first
+                self.place(self.body.first_place(l))
+            else
+                for p in self.body.places(l)
+                    self.size += 1
+                    self.place(p)
+        else self.place(l)
+
+    // Place `p` comes, and the scope it is in.
+    private place(*self, p: LocId)
+        if self.locs[p.ix()] then return
+
+        self.locs[p.ix()] = true
+        self.size += 1
+
+        val s = usize(self.body.loc_at(p).scope)
+
+        if s > 0 && !self.scopes[s - 1]
+            self.scopes[s - 1] = true
+            self.size += 1
+end Brought
+
+// What a copy of `body`, whose blocks `reach` lists, brings: everything, while that is at most `places` entries for each
+// operation and one more; else what its operations name, and the scopes those places are in; and where that
+// is more too, the first place of each. So a chain of calls whose bodies fold to a few operations brings
+// a few locations at each level, where their number would double with each function that has two calls.
+private brought(body: &Function, reach: Buf[Buf[BlockId]], places: usize) -> Brought
+    var ops: usize = 0
+
+    for r in reach
+        for b in r
+            ops += body.block_at(b).insts.len()
+
+    val most = places * (ops + 1)
+
+    if body.locs.len() + body.fused.len() + body.scopes.len() <= most
+        return Brought(body, buf_filled(body.locs.len(), true), buf_filled(body.scopes.len(), true), false)
+
+    val all = named_by(body, reach, false)
+
+    if all.size <= most then all else named_by(body, reach, true)
+end brought
+
+// The locations the operations of `body` in `reach` name, and the scopes they were inlined through.
+private named_by(body: &Function, reach: Buf[Buf[BlockId]], first: bool) -> Brought
+    var out = Brought(body, buf_filled(body.locs.len(), false), buf_filled(body.scopes.len(), false), first)
+
+    for r in reach
+        for b in r
+            for i in body.block_at(b).insts
+                out.name(body.inst_at(i).loc)
+
+    // A scope's call is in an earlier scope, so from the last each is settled before its own call is named.
+    for k in 0..<body.scopes.len()
+        val q = body.scopes.len() - 1 - k
+
+        if out.scopes[q] then out.name(body.scopes[q].at)
+
+    out
+end named_by
 
 // A body's `exit` when it is written where its call was, with no `block`.
 private val SPLICED: u32 = 0xfffffffe
@@ -728,6 +825,8 @@ private struct Copier
     // The callees whose calls are replaced, and their bodies.
     take: Buf[bool]
     bodies: Buf[Option[&Function]]
+    // How many locations and scopes an operation of a body may bring (`brought`).
+    places: usize
     sites: usize
     // What the `ret` of a body written where its call was returns.
     returned: Buf[ValueId] = buf()
@@ -854,7 +953,7 @@ private struct Copier
         val loc = LocId(self.locs[n.loc.ix()])
         val args = self.values(self.src.args(i))
         val ptr = self.m.ptr()
-        var inner = copier(self.m, body, self.dst, self.take, self.bodies)
+        var inner = copier(self.m, body, self.dst, self.take, self.bodies, self.places)
         var allocates = false
         var rets: usize = 0
 
@@ -911,32 +1010,41 @@ private struct Copier
             inner.slots[q] = u32(self.dst.slot(body.slots[q].name, body.slots[q].size, body.slots[q].align))
 
         // The body's locations, in a new scope inlined at the call, and the scopes inlined into it after.
-        val base = u32(self.dst.scopes.len())
+        // Only those `brought` names come. By scope of the body, 0 for its own code: its number in `dst`.
+        val come = brought(body, inner.reach, self.places)
+        var scope_of: Buf[u32] = buf_filled(body.scopes.len() + 1, NONE)
 
         self.dst.scopes.push(InlineScope(callee.name, loc))
+        scope_of[0] = u32(self.dst.scopes.len())
 
-        for sc in body.scopes
-            self.dst.scopes.push(InlineScope(sc.callee, NOWHERE))
+        for q in 0..<body.scopes.len()
+            if come.scopes[q]
+                self.dst.scopes.push(InlineScope(body.scopes[q].callee, NOWHERE))
+                scope_of[q + 1] = u32(self.dst.scopes.len())
 
         inner.locs[0] = u32(NOWHERE)
 
         for l in 1..<body.locs.len()
             val x = body.locs[l]
 
-            if !x.is_fused() then inner.locs[l] = u32(self.dst.loc_in(x.file, x.line, x.col, base + 1 + x.scope))
+            if come.locs[l] && !x.is_fused() then inner.locs[l] = u32(self.dst.loc_in(x.file, x.line, x.col, scope_of[usize(x.scope)]))
 
-        // A fused location of the body is the fusion of its places in the new scope (D1477).
+        // A fused location of the body is the fusion of its places in the new scope (D1477), or its first.
         for l in 1..<body.locs.len()
-            if body.locs[l].is_fused()
-                var ps: Buf[LocId] = buf()
+            if come.locs[l] && body.locs[l].is_fused()
+                if come.first
+                    inner.locs[l] = inner.locs[body.first_place(LocId(u32(l))).ix()]
+                else
+                    var ps: Buf[LocId] = buf()
 
-                for p in body.places(LocId(u32(l)))
-                    ps.push(LocId(inner.locs[p.ix()]))
+                    for p in body.places(LocId(u32(l)))
+                        ps.push(LocId(inner.locs[p.ix()]))
 
-                inner.locs[l] = u32(self.dst.fuse_all(ps.view()))
+                    inner.locs[l] = u32(self.dst.fuse_all(ps.view()))
 
         for q in 0..<body.scopes.len()
-            self.dst.scopes[usize(base) + 1 + q] = InlineScope(body.scopes[q].callee, LocId(inner.locs[body.scopes[q].at.ix()]))
+            if come.scopes[q]
+                self.dst.scopes[usize(scope_of[q + 1]) - 1] = InlineScope(body.scopes[q].callee, LocId(inner.locs[body.scopes[q].at.ix()]))
 
         inner.region(body.body(), self.dst.block_at(e).region, Some(e))
 
