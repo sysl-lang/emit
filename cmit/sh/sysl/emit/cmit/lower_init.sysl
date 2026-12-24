@@ -1,9 +1,10 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
 import sysl.math.{max, min}
 import sysl.math.bigint.{BigInt, from_int, test_bit}
-import sysl.slices.align_up
+import sysl.slices.{align_up, sort, sort_stable_by_key}
 import sysl.text.str_builder
 import sh.sysl.parsing.Span
 import sh.sysl.emit.ir as ir
@@ -14,6 +15,10 @@ import sh.sysl.emit.ir as ir
 // applied, a later leaf replacing an earlier one it overlaps (p19). A global's leaves become its
 // pieces — a constant, or a run of bytes for strings and bit-fields — and a local's become stores
 // after its bytes are zeroed, since every member an initializer leaves out is zero (p21).
+//
+// GNU's `[lo ... hi]` gives one leaf for all its elements, in a `Box`, so a range costs the same
+// however long it is. A later initializer of some of those elements cuts them out of the box, and the
+// leaf stays for the rest, its value still worked out once (D2420).
 
 // One leaf of an initializer.
 enum LeafKind
@@ -29,39 +34,221 @@ struct Leaf
     ty: CType
     kind: LeafKind
     bf: Option[BitField] = None
+    // Where a leaf in designator ranges is, in place of `offset`; empty for one in none.
+    spread: Buf[Box] = buf()
+
+// The bytes of a static object whose initializer has a range: those written, in chunks, and the
+// constants among them that have no bytes yet, each with its size: an address, or the distance between two
+// labels.
+struct StaticImage
+    chunks: Map[u64, Buf[u8]]
+    addresses: Map[u64, (ir.ConstId, u64)]
+    // The end of the last byte written.
+    high: u64 = 0
+end StaticImage
+
+private val chunk_size: u64 = 4096
+
+impl StaticImage
+    // Sets the bits `mask` of the byte at `at` to those of `x`, over an address there.
+    set(*self, at: u64, x: u8, mask: u8, pointer: u64)
+        if !self.addresses.is_empty() then self.forget(at, pointer)
+
+        val key = at / chunk_size
+        var chunk = self.chunks.get(key) match
+            Some(c) -> c
+            None ->
+                // A zero where nothing was written is there already.
+                if x & mask == 0 then return
+
+                val c: Buf[u8] = buf_filled(usize(chunk_size), 0u8)
+
+                self.chunks.put(key, c)
+                c
+        val i = usize(at % chunk_size)
+
+        chunk[i] = (chunk[i] & ~mask) | (x & mask)
+
+        if x & mask != 0 then self.high = max(self.high, at + 1)
+    end set
+
+    // Drops the constant holding the byte at `at`; none is larger than a pointer.
+    private forget(*self, at: u64, pointer: u64)
+        for i in 0..<pointer
+            if at >= i && self.size_at(at - i) > i then self.addresses.remove(at - i)
+
+    // The size of the constant that begins at `at`, or 0.
+    private size_at(self, at: u64) -> u64 = self.addresses.get(at) match
+        Some((_, n)) -> n
+        None -> 0
+
+    // The constant `c` of `n` bytes at `at`, over whatever was there.
+    point(*self, at: u64, c: ir.ConstId, n: u64, pointer: u64)
+        for i in 0..<n
+            self.set(at + i, 0, 0xff, pointer)
+
+        self.addresses.put(at, (c, n))
+        self.high = max(self.high, at + n)
+    end point
+
+    // The pieces: the constants, and the runs of bytes between them.
+    pieces(self) -> Buf[ir.Piece]
+        var keys: Buf[u64] = buf()
+        var at: Buf[u64] = buf()
+
+        for (k, _) in self.chunks
+            keys.push(k)
+
+        for (k, _) in self.addresses
+            at.push(k)
+
+        sort(keys.view_mut())
+        sort(at.view_mut())
+
+        var out: Buf[ir.Piece] = buf()
+        var run: Buf[u8] = buf()
+        var from: u64 = 0
+        var next: usize = 0
+
+        for key in keys
+            val chunk = self.chunks.get(key).unwrap()
+            val start = key * chunk_size
+
+            for i in 0..<chunk_size
+                val here = start + i
+
+                if here >= self.high then break
+
+                while next < at.len() && at[next] + self.size_at(at[next]) <= here
+                    next += 1
+
+                val pointed = next < at.len() && at[next] <= here
+
+                // A run ends at a constant and at a gap.
+                if !run.is_empty() && (pointed || from + u64(run.len()) != here) then
+                    out.push(ir.Piece(from, ir.PvBytes(run)))
+                    run = buf()
+
+                if pointed then continue
+
+                if run.is_empty() then from = here
+
+                run.push(chunk[usize(i)])
+
+        if !run.is_empty() then out.push(ir.Piece(from, ir.PvBytes(run)))
+
+        for a in at
+            out.push(ir.Piece(a, ir.PvConst(self.addresses.get(a).unwrap().0)))
+
+        sort_stable_by_key(out.view_mut(), out.copy().into_view(), (p) -> p.offset)
+        out
+    end pieces
+end StaticImage
 
 // The leaves an initializer has given so far.
 struct Leaves
-    // Every leaf given, in the order given, and whether each is still there; `standing` has those that are.
+    // Every leaf given, in the order given.
     private items: Buf[Leaf] = buf()
+    // Each place a leaf is, or was: its index in `items` and the subobjects, one for a leaf in no range.
+    private slots: Buf[(u64, Box)] = buf()
     private live: Buf[bool] = buf()
-    // Where each leaf still there begins, by its index in `items`.
+    // Where each slot still there lies, by its index in `slots`.
     private places: Places = Places()
     unions: UnionsHeld = UnionsHeld()
     // The end of the furthest subobject reached, given a value or not: nothing at or past it has been
     // initialized. With a flexible array member it says how many elements the initializer gives.
     end: u64 = 0
+    // Whether anything has been given to the elements of a designator range.
+    ranged: bool = false
 
     reach(*self, end: u64)
         self.end = max(self.end, end)
 
-    push(self, leaf: Leaf)
-        self.places.put(leaf.offset, u64(self.items.len()))
-        self.items.push(leaf)
+    // `leaf` after the others, in the designator ranges `dims` where there are any.
+    push(*self, leaf: Leaf, dims: Buf[(u64, u64)])
+        var x = leaf
+        var box = Box(leaf.offset)
+
+        if !dims.is_empty()
+            box = Box(leaf.offset - span_of(dims), dims)
+            x.spread = buf()
+            x.spread.push(box)
+            self.ranged = true
+
+        self.put_slot(u64(self.items.len()), box)
+        self.items.push(x)
+    end push
+
+    private put_slot(self, item: u64, box: Box)
+        self.places.put_over(box.at, span_of(box.dims) + 1, u64(self.slots.len()))
+        self.slots.push((item, box))
         self.live.push(true)
 
-    // Drops the leaves that begin among the `n` bytes at `off` and `inside` answers true for.
-    drop_where(self, off: u64, n: u64, inside: Leaf -> bool)
-        for (at, i) in self.places.take(off, n)
-            if inside(self.items[usize(i)]) then self.live[usize(i)] = false else self.places.put(at, i)
+    // Drops from `d`'s subobjects the leaves `inside` gives a length for, those bytes of them lying there.
+    drop_where(self, d: Drop, inside: Leaf -> Option[u64])
+        val span = span_of(box_of_drop(d).dims)
 
+        for (at, s) in self.places.take(d.at, span + d.n)
+            val (item, box) = self.slots[usize(s)]
+
+            inside(self.items[usize(item)]) match
+                Some(len) ->
+                    if span == 0 && box.dims.is_empty()
+                        if box.at >= d.at && box.at + len <= d.at + d.n
+                            self.live[usize(s)] = false
+                            continue
+                    else
+                        split_box(box, len, d) match
+                            Some((_, outside)) ->
+                                self.live[usize(s)] = false
+
+                                for o in outside do self.put_slot(item, o)
+
+                                continue
+                            None -> ()
+                None -> ()
+
+            self.places.put_over(at, span_of(box.dims) + 1, s)
+    end drop_where
+
+    // The leaves still there, in the order given.
     standing(self) -> Buf[Leaf]
         var out: Buf[Leaf] = buf()
 
+        if !self.ranged
+            for i in 0..<self.items.len()
+                if self.live[i] then out.push(self.items[i])
+
+            return out
+
+        // The places each still has, by its index.
+        val kept: Map[u64, Buf[Box]] = map()
+
+        for s in 0..<self.slots.len()
+            if !self.live[s] then continue
+
+            val (item, box) = self.slots[s]
+
+            kept.get(item) match
+                Some(list) -> list.push(box)
+                None ->
+                    var list: Buf[Box] = buf()
+
+                    list.push(box)
+                    kept.put(item, list)
+
         for i in 0..<self.items.len()
-            if self.live[i] then out.push(self.items[i])
+            var leaf = self.items[i]
+
+            kept.get(u64(i)) match
+                Some(list) ->
+                    if !leaf.spread.is_empty() then leaf.spread = list
+
+                    out.push(leaf)
+                None -> ()
 
         out
+    end standing
 end Leaves
 
 impl Lowerer
@@ -71,54 +258,95 @@ impl Lowerer
     leaves(*self, t: CType, init: Init) -> Leaves
         var out = Leaves()
 
+        self.range_path = buf()
+        self.range_fixed = 0
         self.init_obj(t, 0, None, init, &out)
         out
+
+    // How far above the lowest of the subobjects now being initialized the highest lies: 0 outside a
+    // designator range.
+    private path_span(self) -> u64
+        var span: u64 = 0
+
+        for (count, stride, _) in self.range_path
+            span += (count - 1) * stride
+
+        span
+    end path_span
+
+    // The ranges the subobject now being initialized is in.
+    private path_dims(self) -> Buf[(u64, u64)]
+        var dims: Buf[(u64, u64)] = buf()
+
+        for (count, stride, _) in self.range_path
+            if count > 1 then dims.push((count, stride))
+
+        dims
+    end path_dims
+
+    // The subobjects of `n` bytes now being initialized, the highest at `off`, as what is dropped there.
+    // The arrays around them say nothing while no range has been given anything.
+    private drop_at(self, off: u64, n: u64, out: *Leaves) -> Drop
+        val span = self.path_span()
+
+        if span == 0 && !out.ranged then return Drop(off, n)
+
+        if span != 0 then out.ranged = true
+
+        var levels: Buf[(u64, u64, u64)] = buf()
+        var shift: u64 = 0
+
+        for (count, stride, start) in self.range_path
+            shift += (count - 1) * stride
+            levels.push((count, stride, start - shift))
+
+        Drop(off - span, n, levels)
+    end drop_at
+
+    // `leaf` in every element of the ranges it is in.
+    private put_leaf(self, leaf: Leaf, out: *Leaves)
+        out.push(leaf, self.path_dims())
 
     // Drops what an earlier initializer gave the object `t` at `off` (a bit-field when `bf`), which a
     // new one replaces whole (§6.7.9p19): `{ .s = { 1, 2 }, .s = { 3 } }` leaves the second member 0. A
     // flexible array member is all that was reached from its start on.
     private restart(self, t: CType, off: u64, bf: Option[BitField], out: *Leaves)
-        if off >= out.end then return
+        if off - self.path_span() >= out.end then return
 
         if t.kind is TArray(_, None, None)
-            self.drop_inside(t, off, out.end - off, bf, out)
+            self.drop_inside(t, self.drop_at(off, out.end - off, out), bf, out)
             out.end = off
         else
-            self.drop_inside(t, off, self.size_of(t), bf, out)
+            self.drop_inside(t, self.drop_at(off, self.size_of(t), out), bf, out)
     end restart
 
-    // Drops the leaves of the object `t`, the `n` bytes at `off`, and what its unions hold, though not
-    // what a union around it does; for a bit-field `bf`, only that field's own leaf, since others share
-    // its bytes.
-    private drop_inside(self, t: CType, off: u64, n: u64, bf: Option[BitField], out: *Leaves)
+    // Drops the leaves of the objects `t` that are `d`'s subobjects, and what their unions hold, though
+    // not what a union around one does; for a bit-field `bf`, only that field's own leaf, since others
+    // share its bytes.
+    private drop_inside(self, t: CType, d: Drop, bf: Option[BitField], out: *Leaves)
         if bf is Some(b)
-            out.drop_where(off, 1, (leaf) -> leaf.bf match
-                Some(x) -> x.shift == b.shift && x.width == b.width
-                None -> false)
+            out.drop_where(Drop(d.at, 1, d.levels), (leaf) -> leaf.bf match
+                Some(x) if x.shift == b.shift && x.width == b.width -> Some(u64(1))
+                _ -> None)
 
             return
 
-        out.drop_where(off, n, (leaf) ->
-            val len = leaf.bf match
-                Some(x) -> x.bytes
-                None -> self.size_of(leaf.ty)
-
-            leaf.offset + len <= off + n)
-        out.unions.forget(self.tables, t, off, n)
+        out.drop_where(d, (leaf) -> leaf.bf match
+            Some(x) -> Some(x.bytes)
+            None -> Some(self.size_of(leaf.ty)))
+        out.unions.forget(self.tables, t, d)
     end drop_inside
 
     // The union `t`, record `id`, at `off` takes its member at `pos`: what another member was given is
     // dropped, since a union holds one, so the bytes of this one its initializer leaves out are zero. One
     // no member of was entered holds nothing, or a copy whose other parts stay.
     private enter_union(self, t: CType, id: usize, off: u64, pos: u64, out: *Leaves)
-        out.unions.held(off, id) match
-            Some(held) ->
-                if held == pos then return
+        val d = self.drop_at(off, self.size_of(t), out)
 
-                self.drop_inside(t, off, self.size_of(t), None, out)
-            None -> ()
+        for other in out.unions.release(d, id, pos)
+            self.drop_inside(t, other, None, out)
 
-        out.unions.hold(off, id, pos)
+        out.unions.hold(d, id, pos)
     end enter_union
 
     // The array `t` with the `n` elements its initializer gives where it has no length of its own, as a
@@ -131,7 +359,7 @@ impl Lowerer
     private put_string(self, t: CType, off: u64, bytes: Buf[u8], enc: StrEnc, n: usize, at: Span, out: *Leaves)
         val whole = self.completed(t, n)
 
-        out.push(Leaf(off, whole, LString(bytes, enc, at)))
+        self.put_leaf(Leaf(off, whole, LString(bytes, enc, at)), out)
         out.reach(off + self.size_of(whole))
 
     // `init` for the object `t` at `off` (a bit-field when `bf`).
@@ -175,10 +403,10 @@ impl Lowerer
                 _ -> ()
 
         if is_record(t)
-            out.push(Leaf(off, t, LCopy(e)))
+            self.put_leaf(Leaf(off, t, LCopy(e)), out)
             return
 
-        out.push(Leaf(off, t, LScalar(e), bf))
+        self.put_leaf(Leaf(off, t, LScalar(e), bf), out)
 
     // Whether the expression `e` initializes the aggregate `t` whole, rather than its first scalar: a
     // string for a character array, a struct or union for one.
@@ -211,12 +439,24 @@ impl Lowerer
     fill_items(*self, t: CType, off: u64, items: Buf[InitItem], k: *usize, braced: bool, depth: usize, entered: bool, out: *Leaves)
         var pos: u64 = 0
         var first = true
+        // The arrays around `t`.
+        val around = self.range_path.len()
 
         while *k < items.len()
             val item = items[*k]
             val path = item.designators
             val done = if first then depth else 0
             val follow = first && entered
+
+            self.range_path.truncate(around)
+
+            // A range followed to the first item holds for it alone: the items after it go on from the
+            // range's last element.
+            if !first
+                for i in self.range_fixed..<around
+                    val (_, stride, start) = self.range_path[i]
+
+                    self.range_path[i] = (u64(1), stride, start)
 
             first = false
 
@@ -242,6 +482,15 @@ impl Lowerer
 
             t.kind match
                 TRecord(id) -> if self.tables.records[id].is_union then self.enter_union(t, id, off, pos, out)
+                TArray(_, _, _) ->
+                    var count: u64 = 1
+
+                    if done < path.len()
+                        path[done] match
+                            Range(lo, hi, _) -> count = u64.wrap((self.value_of(hi).unwrap_or(0) - self.value_of(lo).unwrap_or(0)) + 1)
+                            _ -> ()
+
+                    self.range_path.push((count, self.size_of(sub), off + sub_off))
                 _ -> ()
 
             if through
@@ -253,9 +502,18 @@ impl Lowerer
                 self.fill_list(sub, off + sub_off, items, k, false, done + 1, out)
             elif self.is_aggregate(sub) && !(item.init.kind is IList(_) || item.init.kind is IEmbed(_)) &&!self.whole(sub, expr_of(item.init))
                 // Brace elision: the subobject takes as many items as it has scalars.
+                val outer = self.range_fixed
+
+                self.range_fixed = self.range_path.len()
                 self.fill_list(sub, off + sub_off, items, k, false, path.len(), out)
+                self.range_fixed = outer
             else
+                // The ranges followed to the item hold for all it gives.
+                val outer = self.range_fixed
+
+                self.range_fixed = self.range_path.len()
                 self.init_obj(sub, off + sub_off, sub_bf, item.init, out)
+                self.range_fixed = outer
                 *k += 1
 
             out.reach(off + sub_off + (sub_bf match
@@ -267,12 +525,13 @@ impl Lowerer
             // checker refuses excess items.
             if self.is_union(t) && !braced then return
     end fill_items
-
     // The position a designator names in `t`: an element's index, or a member's among `init_members`.
     // A member found only through an anonymous member names that member's position, and `true`: the
     // designator goes on inside it.
     designate(*self, t: CType, d: Designator) -> (u64, bool) = d match
         At(index) -> (u64.wrap(self.value_of(index).unwrap_or(0)), false)
+        // The items after a range go on from its last element.
+        Range(_, hi, _) -> (u64.wrap(self.value_of(hi).unwrap_or(0)), false)
         Field(name, _) -> t.kind match
             TRecord(id) ->
                 val ms = self.init_members(id)
@@ -363,7 +622,7 @@ impl Lowerer
 
         val leaves = self.leaves(t, init).standing()
         // A string that fills the whole array leaves no byte to zero.
-        val whole = leaves.len() == 1 && leaves[0].offset == 0 && (leaves[0].kind match
+        val whole = leaves.len() == 1 && leaves[0].spread.is_empty() && leaves[0].offset == 0 && (leaves[0].kind match
             LString(bytes, enc, _) -> self.string_len(t, bytes, unit_size(enc)) == self.size_of(t)
             _ -> false)
 
@@ -372,39 +631,107 @@ impl Lowerer
         if !whole then self.b.fill(addr, self.b.int(8, 0), self.size_value(t), self.align_of(t))
 
         for leaf in leaves
-            val x = leaf.bf match
-                Some(bf) -> self.bit_lv(addr, leaf.offset, leaf.ty, bf)
-                None -> LV(self.offset(addr, leaf.offset), leaf.ty)
-            val at = x.addr
+            // A leaf in designator ranges has its address worked out in their loops, after its value.
+            val once = if leaf.spread.is_empty() then Some(self.leaf_lv(addr, leaf)) else None
 
             leaf.kind match
                 LScalar(e) ->
                     val v = self.rv(e)
 
                     self.at(e.span.start)
-                    self.store_v(x, self.conv_v(v, unqual(leaf.ty), e.span), e.span)
+
+                    val c = self.conv_v(v, unqual(leaf.ty), e.span)
+
+                    once match
+                        Some(x) -> self.store_at(x, c, e.span)
+                        None -> self.each_place(addr, leaf, (base: ir.ValueId, here: Leaf) -> self.store_at(self.leaf_lv(base, here), c, e.span))
                 LCopy(e) ->
                     val v = self.rv(e)
 
                     self.at(e.span.start)
-                    // An atomic struct's own bytes: its padding was zeroed with the rest.
-                    self.b.copy(at, v.v, self.size_value(unqual(leaf.ty)), self.align_of(unqual(leaf.ty)), false)
 
-                    // The copied value's padding takes unspecified values (§6.2.6.1p6), which a
-                    // union's wider member may read.
-                    if self.tables.holds_union(t) && !leaf.ty.q.is_volatile
-                        var holes: Buf[ByteRange] = buf()
-
-                        self.tables.value_holes(unqual(leaf.ty), 0, holes)
-
-                        for h in holes do self.settle_bytes(at, h.from, h.len)
+                    once match
+                        Some(x) -> self.copy_leaf(x.addr, t, leaf, v.v)
+                        None -> self.each_place(addr, leaf, (base: ir.ValueId, here: Leaf) -> self.copy_leaf(self.offset(base, here.offset), t, here, v.v))
                 LString(bytes, enc, span) ->
                     val n = self.string_len(leaf.ty, bytes, unit_size(enc))
 
                     if n > 0
                         self.at(span.start)
-                        self.b.copy(at, self.string_addr(bytes, enc), self.b.int(self.m.ptr_bits, i64.wrap(n)), 1, false)
+
+                        val from = self.string_addr(bytes, enc)
+                        val size = self.b.int(self.m.ptr_bits, i64.wrap(n))
+
+                        once match
+                            Some(x) -> self.b.copy(x.addr, from, size, 1, false)
+                            None -> self.each_place(addr, leaf, (base: ir.ValueId, here: Leaf) -> self.b.copy(self.offset(base, here.offset), from, size, 1, false))
     end initialize
+
+    // Runs `write` for each box of the leaf `leaf` of the object at `addr`, in the box's loops: with the
+    // address of the object as the element sees it, and the leaf as it lies in the lowest element.
+    private each_place(*self, addr: ir.ValueId, leaf: Leaf, write: &Fn(ir.ValueId, Leaf))
+        for box in leaf.spread
+            var here = leaf
+
+            here.offset = box.at
+            self.each_copy(addr, box.dims, 0, (base: ir.ValueId) -> write(base, here))
+    end each_place
+
+    // The lvalue of the scalar `leaf` of the object at `base`.
+    private leaf_lv(*self, base: ir.ValueId, leaf: Leaf) -> LV = leaf.bf match
+        Some(bf) -> self.bit_lv(base, leaf.offset, leaf.ty, bf)
+        None -> LV(self.offset(base, leaf.offset), leaf.ty)
+
+    private store_at(*self, x: LV, v: V, at: Span)
+        val _ = self.store_v(x, v, at)
+
+    // The struct or union at `from` copied into `leaf`, at `at`, of an object of type `t`.
+    private copy_leaf(*self, at: ir.ValueId, t: CType, leaf: Leaf, from: ir.ValueId)
+        // An atomic struct's own bytes: its padding was zeroed with the rest.
+        self.b.copy(at, from, self.size_value(unqual(leaf.ty)), self.align_of(unqual(leaf.ty)), false)
+
+        // The copied value's padding takes unspecified values (§6.2.6.1p6), which a union's wider
+        // member may read.
+        if self.tables.holds_union(t) && !leaf.ty.q.is_volatile
+            var holes: Buf[ByteRange] = buf()
+
+            self.tables.value_holes(unqual(leaf.ty), 0, holes)
+
+            for h in holes do self.settle_bytes(at, h.from, h.len)
+    end copy_leaf
+
+    // Runs `write` on the object at `addr` shifted up to each element of the ranges `reps` from the `k`th
+    // on: a loop for each, so the code is the same size however long the range. Once, at `addr`, with none.
+    private each_copy(*self, addr: ir.ValueId, reps: Buf[(u64, u64)], k: usize, write: &Fn(ir.ValueId))
+        if k == reps.len()
+            write(addr)
+            return
+
+        val (count, stride) = reps[k]
+        val outer = self.b.cur
+        val lp = self.b.loop_op("", [self.b.int(self.m.ptr_bits, 0)], [])
+        val region = self.b.region_of(lp, 0)
+        val head = self.b.entry_of(lp, 0)
+
+        self.b.at(head)
+
+        val i = self.b.f.block_at(head).param(0)
+        val shift = self.b.mul(ir.OvWrap, i, self.b.int(self.m.ptr_bits, i64.wrap(stride)))
+
+        self.each_copy(self.b.ptr_add(true, addr, shift), reps, k + 1, write)
+
+        val next = self.b.add(ir.OvWrap, i, self.b.int(self.m.ptr_bits, 1))
+        val done = self.b.cmp(ir.CcEq, next, self.b.int(self.m.ptr_bits, i64.wrap(count)))
+        val stop = self.b.new_block([], "")
+        val again = self.b.new_block([], "")
+
+        self.b.br_if(done, stop, [], again, [])
+        self.b.at(stop)
+        self.b.break_to(region, [])
+        self.b.at(again)
+        self.b.continue_to(region, [next])
+        self.b.at(outer)
+    end each_copy
 
     // `t`'s size as a `ptr`-wide integer.
     size_value(*self, t: CType) -> ir.ValueId = self.b.int(self.m.ptr_bits, i64.wrap(self.size_of(t)))
@@ -921,6 +1248,10 @@ impl Lowerer
         val leaves = self.leaves(t, init)
         val given = leaves.standing()
 
+        // A leaf in many places has no one offset: those of an initializer with one are written into an
+        // image of the object's bytes, in the order given.
+        if leaves.ranged then return (self.ranged_pieces(given), leaves.end)
+
         given.sort_stable_by((a, b) -> a.offset < b.offset)
 
         for leaf in given
@@ -932,18 +1263,7 @@ impl Lowerer
 
                     leaf.bf match
                         Some(bf) ->
-                            // A floating constant is truncated toward zero to the field's type first, and
-                            // a `_Bool` field holds whether the constant is zero, not its low bit.
-                            val v = self.big_of(e) match
-                                Some(x) -> if self.tables.is_bool(leaf.ty) then (if x.is_zero() then i64(0) else 1) else i64.wrap(low_u64(x))
-                                None -> self.int_of_floating(leaf.ty, e) match
-                                    Some(x) -> x
-                                    None ->
-                                        self.nyi(e.span, "this static initializer")
-                                        0
-
-                            // A field wider than 64 bits takes its whole value (D1781).
-                            self.put_bits(&spans, leaf.offset, bf.bytes, bf.shift, bf.width, if bf.width > 64 then self.wide_value(leaf.ty, e) else from_int(v))
+                            self.put_bits(&spans, leaf.offset, bf.bytes, bf.shift, bf.width, self.bit_value(leaf.ty, bf, e))
                         None ->
                             if is_complex(leaf.ty)
                                 val (re, im) = self.complex_consts(leaf.ty, e)
@@ -976,6 +1296,21 @@ impl Lowerer
 
         (pieces, leaves.end)
     end pieces_of
+
+    // What the bit-field `bf` of type `ty` holds, given the constant `e`: a floating constant is truncated
+    // toward zero to the field's type first, a `_Bool` field holds whether the constant is zero, not its
+    // low bit, and a field wider than 64 bits takes its whole value (D1781).
+    private bit_value(*self, ty: CType, bf: BitField, e: Expr) -> BigInt
+        val v = self.big_of(e) match
+            Some(x) -> if self.tables.is_bool(ty) then (if x.is_zero() then i64(0) else 1) else i64.wrap(low_u64(x))
+            None -> self.int_of_floating(ty, e) match
+                Some(x) -> x
+                None ->
+                    self.nyi(e.span, "this static initializer")
+                    0
+
+        if bf.width > 64 then self.wide_value(ty, e) else from_int(v)
+    end bit_value
 
     // Whether a scalar of `size` bytes at `off`, or the bit-field `bf` there, would leave part of a constant
     // already placed. Only a union's copied member under another one lies so, and the bytes left of it
@@ -1051,6 +1386,161 @@ impl Lowerer
         self.put_span(spans, lo, hi - lo, ir.PvBytes(old))
     end put_bits
 
+    // `pieces_of` an initializer with a range: each leaf's bytes, worked out once, written in the order
+    // given into an image of the object at every element the leaf is in. A zero costs nothing where
+    // nothing was written.
+    private ranged_pieces(*self, leaves: Buf[Leaf]) -> Buf[ir.Piece]
+        var image = StaticImage(map(), map())
+        val pointer = u64(self.m.ptr_bits / 8)
+        // The constants the copies of `constexpr` objects wrote, which no later scalar may write part of.
+        val copied = Places()
+        var lengths: Buf[u64] = buf()
+
+        for leaf in leaves
+            var places = leaf.spread
+
+            if places.is_empty()
+                places = buf()
+                places.push(Box(leaf.offset))
+
+            leaf.kind match
+                LScalar(e) ->
+                    if self.splits_copied(copied, lengths, places, self.size_of(leaf.ty), leaf.bf)
+                        self.nyi(e.span, "a union copied whole and then given part of another member in a static initializer")
+                        continue
+
+                    leaf.bf match
+                        Some(bf) -> self.image_bits(&image, places, bf, self.bit_value(leaf.ty, bf, e), pointer)
+                        None ->
+                            if is_complex(leaf.ty)
+                                val (re, im) = self.complex_consts(leaf.ty, e)
+                                val n = self.size_of(part_type(leaf.ty))
+
+                                self.image_const(&image, places, 0, re, n, pointer)
+                                self.image_const(&image, places, n, im, n, pointer)
+                            else
+                                self.image_const(&image, places, 0, self.scalar_const(leaf.ty, e), self.size_of(leaf.ty), pointer)
+                LString(bytes, enc, _) ->
+                    var out: Buf[u8] = buf()
+
+                    for i in 0..<self.string_len(leaf.ty, bytes, unit_size(enc))
+                        out.push(if i < u64(bytes.len()) then bytes[usize(i)] else 0)
+
+                    self.image_bytes(&image, places, 0, out, pointer)
+                LCopy(e) ->
+                    self.c.checker.copies.get(e.kind) match
+                        Some((i, at)) ->
+                            val size = self.size_of(unqual(leaf.ty))
+                            var spans: Buf[(u64, u64, ir.PieceVal)] = buf()
+
+                            self.put_folded(&spans, 0, size, i, at)
+
+                            // What the object's leaves leave out is zero, over whatever was there.
+                            val zeros: Buf[u8] = buf_filled(usize(size), 0u8)
+
+                            self.image_bytes(&image, places, 0, zeros, pointer)
+
+                            for (off, len, v) in spans
+                                v match
+                                    ir.PvBytes(bs) -> self.image_bytes(&image, places, off, bs, pointer)
+                                    ir.PvConst(c) ->
+                                        self.image_const(&image, places, off, c, len, pointer)
+
+                                        for box in places
+                                            // What lies past all that is written was not.
+                                            if box.at + off >= image.high then continue
+
+                                            for k in 0..<copies_of(box.dims)
+                                                copied.put_over(box.at + ahead_of(box.dims, k) + off, len, u64(lengths.len()))
+                                                lengths.push(len)
+                        None -> self.nyi(e.span, "a struct initialized from an expression in a static initializer")
+
+        image.pieces()
+    end ranged_pieces
+
+    // `splits`, for an image: whether a scalar of `size` bytes at any of `places`, or the bit-field `bf`
+    // there, would leave part of a copied constant, the `k`th of them `lengths[k]` bytes.
+    private splits_copied(self, copied: Places, lengths: Buf[u64], places: Buf[Box], size: u64, bf: Option[BitField]) -> bool
+        if lengths.is_empty() then return false
+
+        val n = bf match
+            Some(b) -> b.bytes
+            None -> size
+        var split = false
+
+        for box in places
+            for k in 0..<copies_of(box.dims)
+                val at = box.at + ahead_of(box.dims, k)
+
+                for (o, i) in copied.take(at, n)
+                    val len = lengths[usize(i)]
+
+                    if bf.is_some() || o < at || o + len > at + n then split = true
+
+                    copied.put_over(o, len, i)
+
+        split
+    end splits_copied
+
+    // The `n` bytes of the constant `c`, `skip` bytes into each of the subobjects `places`.
+    private image_const(*self, image: *StaticImage, places: Buf[Box], skip: u64, c: ir.ConstId, n: u64, pointer: u64)
+        var out: Buf[u8] = buf()
+
+        self.m.const_at(c) match
+            ir.CInt(_, ws) -> words_bytes(ws, n, &out)
+            ir.CFloat(_, ws) -> words_bytes(ws, n, &out)
+            ir.CNull(_) -> words_bytes(buf(), n, &out)
+            ir.CPoison(_) -> words_bytes(buf(), n, &out)
+            // An address is a relocation in each element, and a distance between labels a difference the
+            // assembler makes there.
+            ir.CAddr(_, _, _) -> return self.image_point(image, places, skip, c, n, pointer)
+            ir.CLabelDiff(_, _, _, _) -> return self.image_point(image, places, skip, c, n, pointer)
+
+        self.image_bytes(image, places, skip, out, pointer)
+    end image_const
+
+    private image_point(self, image: *StaticImage, places: Buf[Box], skip: u64, c: ir.ConstId, n: u64, pointer: u64)
+        for box in places
+            for k in 0..<copies_of(box.dims)
+                image.point(box.at + ahead_of(box.dims, k) + skip, c, n, pointer)
+
+    private image_bytes(*self, image: *StaticImage, places: Buf[Box], skip: u64, bytes: Buf[u8], pointer: u64)
+        var zero = true
+
+        for x in bytes
+            if x != 0 then zero = false
+
+        for box in places
+            // Zeros past all that is written are there already.
+            if zero && box.at + skip >= image.high then continue
+
+            for k in 0..<copies_of(box.dims)
+                val from = box.at + ahead_of(box.dims, k) + skip
+
+                for i in 0..<bytes.len()
+                    image.set(from + u64(i), bytes[i], 0xff, pointer)
+    end image_bytes
+
+    // The bit-field `bf`'s value `v` in each of the subobjects `places`.
+    private image_bits(*self, image: *StaticImage, places: Buf[Box], bf: BitField, v: BigInt, pointer: u64)
+        var zero = true
+
+        for i in 0..<bf.width
+            if test_bit(v, usize(i)) then zero = false
+
+        for box in places
+            if zero && box.at >= image.high then continue
+
+            for k in 0..<copies_of(box.dims)
+                val from = (box.at + ahead_of(box.dims, k)) * 8 + bf.shift
+
+                for i in 0..<bf.width
+                    val bit = from + i
+                    val one = u8(1) << u8(bit % 8)
+
+                    image.set(bit / 8, if test_bit(v, usize(i)) then one else 0u8, one, pointer)
+    end image_bits
+
     // The bytes `off..off + n` hold so far among `spans`: a run of bytes copied out, zero elsewhere.
     // A bit-field shares its bytes only with other bit-fields, whose pieces are bytes.
     bytes_at(self, spans: *Buf[(u64, u64, ir.PieceVal)], off: u64, n: u64) -> Buf[u8]
@@ -1114,6 +1604,14 @@ impl Lowerer
             spans.push(s)
     end put_span
 end Lowerer
+
+// The first `n` bytes of a constant's words, least significant first.
+private words_bytes(ws: Buf[u64], n: u64, out: *Buf[u8])
+    for i in 0..<n
+        val w = usize(i / 8)
+
+        out.push(if w < ws.len() then u8.wrap(ws[w] >> (8 * (i % 8))) else 0u8)
+end words_bytes
 
 // The `n` bytes of `bs` from `from` on.
 private run_of(bs: Buf[u8], from: u64, n: u64) -> Buf[u8]

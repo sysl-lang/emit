@@ -456,6 +456,28 @@ literal in a function such a global too when it is `static` or `static thread_lo
 anonymous struct or union designates that anonymous member and goes on inside it; the items after
 it fill the rest of that member and then what follows it.
 
+## GNU's ranges
+
+`case lo ... hi:` and `[lo ... hi] = value` are accepted in every edition, silently, as clang does;
+`-pedantic-errors` refuses both.
+
+A `case` range is **one unsigned comparison** before the `switch` on the single values,
+`x - lo <= hi - lo`, and no value of it is listed, however long it is (D2421). A range whose first
+value is past its last matches nothing, with a warning; one that shares a value with another label is
+an error naming the least shared value. Values are converted to the controlling expression's promoted
+type, as a single label's are.
+
+A designator range is **one initializer leaf for all its elements** (D2420): a box, its lowest
+offset and each range as a count and a stride. Its expression is evaluated once, as GCC has it, and
+the items after it go on from the range's last element. A later initializer of some of those elements
+cuts them out of the box, as it drops a leaf outside any range, and the leaf stays for the rest; one
+all of whose elements are given again is not evaluated. The unions of a range's elements are held as
+boxes too, so their cost does not grow with the range either. In automatic storage a leaf is stored by
+a loop over each range of each of its boxes; in static storage an initializer with a range has its
+bytes worked out once a leaf and written into an image of the object, where a zero costs nothing if
+nothing else was written. A `constexpr` object's fold keeps a value for each element that is not
+zero.
+
 ## Variable-length arrays
 
 **Decided (Claude, 2026-12-11, D320–D322).** A variably modified type's sizes are values of the

@@ -16640,6 +16640,54 @@ that differ (a divide's), which is when the choice it makes could be wrong for g
 **Alternatives:** *Price it by the hand prices of the rules now* — a second path through the table with nothing
 to test it by.
 
+## D2420. A designator range is one initializer leaf over a box of elements, evaluated once
+*2026-12-23 · `cmit` `places.sysl`, `lower_init.sysl`, `check_expr.sysl` · `cmit.md` § GNU's ranges · Decided (Claude, 2026-12-23, D2420)*
+
+**Question:** what `[lo ... hi] = value` costs, in the compiler and in the program.
+**Decision:** flattening keeps one leaf per scalar of the designated item, in a `Box`: the lowest offset and
+each range as a count and a stride. The value is evaluated once, then stored by a loop over each range; in
+static storage its bytes are written into a chunked image at every element, and zeros nothing else wrote cost
+nothing. A later initializer drops what it replaces as it does without a range (D2298): the elements it gives
+again are cut out of the box, leaving at most two boxes for each range, which share the leaf and its one
+value. `Places` keeps numbers over stretches of bytes, so a box is found by any part of it, and `UnionsHeld`
+keeps a union's member over a box. The items after a range go on from its last element, as clang has them. An
+expression with effects is GCC's (once for all elements); clang 21 refuses it ("cannot compile this GNU array
+range designator extension yet").
+**Alternatives:** *Expand to one item per element* — the compiler's memory and the code grow with the range.
+*Remove no leaf where there is a range, and write over, zeroing first* — a second mechanism beside D2298's,
+which also evaluates what is wholly replaced. *A repeat piece in the IR* (`PvRepeat`) — a nonzero static
+range would then cost nothing either; it changes the IR, the verifier, the interpreter and every object
+writer, and the object file holds the bytes all the same. *Copy the first element to the rest* — reads the
+object back, which a `volatile` one must not see.
+**Limits:** a `constexpr` object's fold keeps one entry per element that is not zero, and one per element for
+a union in a range. Boxes are found by the stretch from their lowest element to their highest, so many boxes
+over one stretch are all looked at by each later initializer inside it.
+
+## D2421. A `case` range is one unsigned comparison, never expanded
+*2026-12-23 · `cmit` `lower_stmt.sysl` `switch_stmt` · `cmit.md` § GNU's ranges · Decided (Claude, 2026-12-23, D2421)*
+
+**Question:** how a `case lo ... hi:` reaches the IR, whose `switch` lists single values.
+**Decision:** `x - lo` compared unsigned with `hi - lo`, one for each range, ahead of the `switch`. The cost does
+not depend on the length. An empty range emits nothing.
+**Alternatives:** *List the values of a short range in the switch, as clang does under 64* — better jump tables
+for a dense few, at a second path and a threshold to test; no measurement asks for it. *Range cases in the IR's
+`switch`* — the right form for a target to build one decision tree from, and worth doing when the back end
+builds one; it changes the IR and every consumer of it.
+
+## D2422. Where cmit's ranges differ from clang's
+*2026-12-23 · `cmit` `check_stmt.sysl`, `check_expr.sysl` · Decided (Claude, 2026-12-23, D2422)*
+
+**Decision:** as clang, both ranges are silent in every edition and errors under `-pedantic-errors` with clang's
+texts, an empty `case` range warns "empty case range specified", and a negative, out-of-bounds or empty
+designator range is refused. The differences:
+- Overlapping `case` labels keep cmit's message, at the label read second, naming the least value the two
+  share. clang sorts the ranges and reports the higher one, naming the lower one's last value.
+- `case` values are converted to the *promoted* type (C17 §6.8.4.2p5), so `case 100 ... 300:` on a `char`
+  matches 100 to 127. clang converts to the unpromoted width, warns, and has an empty range.
+- The designator messages are those of a single designator ("the designator [12] is outside 'int [10]'",
+  at each bad bound), and "the designator range [5 ... 3] is empty" at the `...`.
+- `1...3` is one preprocessing number, refused as "'1...3' is not a valid floating constant".
+
 ## D2380. The preprocessor reads a file a token at a time, and passes over a skipped group as lines
 *2026-12-23 · `cmit.md` § Headers · Decided (Claude, 2026-12-23, D2380)*
 
