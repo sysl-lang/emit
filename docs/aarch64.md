@@ -137,6 +137,11 @@ against clang's output.
   - otherwise, 16 bytes or fewer go in one or two `x` registers;
   - otherwise the caller copies it to memory and passes a pointer.
 
+  The callee's pointer to the struct is at the layout's alignment however the struct came: the slot it is
+  stored in from registers has that alignment, a struct Darwin put on the stack at a lower one (a small
+  struct goes at a multiple of 8) is copied to such a slot, and above 16 both that slot and the caller's
+  copy are an aligned address inside a larger one (D2553).
+
   An aggregate is never split between registers and the stack. **The classifier keeps state**, one
   counter per register bank, and an HFA that does not fit in the `v` registers left goes to the stack
   *and closes the `v` bank*: every later float argument goes to the stack too. Checked: after seven
@@ -380,27 +385,19 @@ refused by legalisation (D361).
   pseudo-instruction: `add x16, xn, #15`, `and x16, x16, #-16`, `sub x17, sp, x16`, a loop stepping `sp`
   down a page at a time and storing to each page (`sub sp, sp, #4096`, `cmp sp, x17`, `b.ls`, `str xzr,
   [sp]`, `b`), `mov sp, x17`, `ldr xzr, [sp]`, then `add xd, sp, #out`, so every allocation is probed and
-  the outgoing area stays below the storage. One aligned above 16 is refused; realignment is not built.
+  the outgoing area stays below the storage.
 - `stack.save` is `mov xN, sp` and `stack.restore` is `mov sp, xN` (`ir.md § Memory`).
 - Darwin user code may use 128 bytes below `sp` (the red zone) in leaf functions.
 
-**Realignment.** A frame is realigned when a `slot` or an `alloca` asks for more than 16 bytes of
-alignment, as C's `_Alignas(64)` does. Let A be the largest such alignment.
-- The prologue sets up `x29` and saves the callee-saved pairs as usual. It then allocates the rest
-  and rounds down at the same time: `sub x9, sp, #size`, then `and sp, x9, #-A`. The `and` writes
-  `sp` directly.
-- Incoming stack arguments are reached from `x29`, since the distance from `sp` is no longer a
-  constant. Locals are reached from `sp`, now aligned to A.
-- If the function also has an `alloca`, neither `sp` nor `x29` is a constant distance from the
-  locals. The prologue then copies the realigned `sp` into `x19`, the **base pointer**, which is
-  reserved for the whole function and saved as a callee-saved register. Locals are reached from
-  `x19`.
-- An `alloca` aligned above 16 is `sub x9, sp, %n`, `and x9, x9, #-A`, `mov sp, x9`.
-- The epilogue never reads the frame size. It sets `sp` from `x29` (`sub sp, x29, #saved`) before
-  restoring the pairs.
-- The stack probe counts the worst case, the frame size plus A − 16.
-- Compact unwind cannot describe a realigned frame, so such a function gets `__eh_frame` CFI
-  (`§ Mach-O`).
+**Alignment above 16.** No frame is realigned. A slot or an `alloca` that asks for more, as C's
+`_Alignas(64)` does, is an aligned address inside storage A − 16 bytes larger, and legalisation computes
+it (`mir.md § Legalisation`), so the frame pass meets no alignment above 16 and refuses one that comes
+to it unlegalised:
+- the slots that ask for more share one, aligned 16; the function's entry computes its aligned address
+  once (`add`, `add`, `and`), an ordinary value that is allocated, spilled and folded as any other;
+- everything else in the frame keeps its fixed distance from `sp`, or from `x29` beside an `alloca`: no
+  register is reserved, and the prologue, the epilogue, the incoming arguments, the probe and the compact
+  unwind entry are those of any frame.
 
 **Stack protectors** are not built yet; their shape is fixed. The IR function attribute
 `protect(strong | all)` asks for one. The frame pass places the canary between the saved `x29`/`x30`
@@ -410,7 +407,8 @@ and checks it before every return and every `tail call`, calling `___stack_chk_f
 
 **Decided (Claude, 2026-12-10, D42):** the layout. **Decided (Claude, 2026-12-10, D43):** stack
 protectors as above, built when cmit gains `-fstack-protector` or a user asks. **Decided (Claude,
-2026-12-10, D72):** realignment with a masked `sp` and `x19` as the base pointer, as above.
+2026-12-24, D2553):** alignment above 16 without realigning a frame, as above; it replaces D72's masked
+`sp` with `x19` as a base pointer.
 
 ## Encoding
 

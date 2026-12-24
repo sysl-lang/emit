@@ -1,0 +1,225 @@
+module sh.sysl.emit.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{parse_module}
+import sh.sysl.emit.opt.{O1}
+
+// Stack storage aligned above `sp`'s 16 bytes, framed and run (`docs/aarch64.md § The frame`, D2553): the
+// frame is an ordinary one whatever a slot or an `alloca` asks for, and each address is aligned wherever
+// `sp` is, beside dynamic storage, stack arguments both ways, spills, a probed frame and a far one.
+
+// `text`'s `@main` on `x` at the optimiser's first level, every stage checked, its final code run.
+private optimised(text: string, x: u64) -> string
+    val fm = final_with(parse_module(text, 64).unwrap(), Checks(true, None, O1)) match
+        Ok(fm) -> fm
+        Err(e) -> return "refused: " + e
+    var args: Buf[u64] = buf()
+
+    args.push(x)
+    mend_text(run_final(fm, "main", args.view()))
+
+// Adds to what `@main` answers the low bits of each address given, none of them set when it is aligned.
+private val LOW = raw"""
+    func @low(%p: ptr, %m: i64) -> i64 {
+        %a = ptr.addr %p
+        %b = and %a, %m
+        %c = mul.wrap %b, i64 1000000
+        ret %c
+    }
+    """
+
+// `@main` calls itself `%n` deep, so `sp` is at each multiple of 16 in turn, with a slot of alignment
+// `align` in each frame.
+private deep(align: u32) -> string = "emit 1\n" + LOW + s"""
+    func @main(%n: i64) -> i64 {
+        slot $$s : 24 align ${align}
+        %p = addr $$s
+        store %n, %p, align ${align}
+        %l = call @low(%p, i64 ${align - 1})
+        %z = cmp.eq %n, i64 0
+        br.if %z, ^done, ^more
+    ^more:
+        %m = sub.wrap %n, i64 1
+        %r = call @main(%m)
+        %v = load i64, %p, align ${align}
+        %t = add.wrap %r, %v
+        %u = add.wrap %t, %l
+        ret %u
+    ^done:
+        ret %l
+    }
+    """
+
+@test
+align_a_slot_is_aligned_wherever_sp_is()
+    for align in [32u32, 64, 256, 4096]
+        assert_eq(staged(deep(align), [0, 1, 9]), "ret i64 0\nret i64 1\nret i64 45")
+        assert_eq(optimised(deep(align), 9), "ret 45, 0, 0, 0, 0, 0, 0, 0")
+
+@test
+align_the_frame_is_an_ordinary_one()
+    val text = "emit 1\nfunc @main(%a: i64) -> i64 {\n    slot $s : 8 align 32\n    %p = addr $s\n    store %a, %p, align 32\n    %v = load i64, %p, align 32\n    ret %v\n}\n"
+
+    // 24 bytes in a leaf's red zone: `sp` never moves, and nothing is reserved to reach the slot by.
+    assert_eq(final_text(text),
+        "mir 1 aarch64 final\n\nfunc @main {\n    slot $aligned : 24 align 16\n\n    %x0:gpr64 = arg x0\n    %x1:gpr64 = add.x sp - 32\n    %x1:gpr64 = add.x %x1, 16\n    %x1:gpr64 = and.x %x1, 0xffffffffffffffe0\n    str.x %x0, [%x1]\n    %x0:gpr64 = ldr.x [%x1]\n    ret x0: %x0\n}\n")
+
+// A fixed aligned slot, aligned and plain dynamic storage of `%n` bytes, ten arguments out (two on the
+// stack) and values live across the call.
+private val BESIDE = "emit 1\n" + LOW + raw"""
+    func @h(%a0: i64, %a1: i64, %a2: i64, %a3: i64, %a4: i64, %a5: i64, %a6: i64, %a7: i64, %a8: i64, %a9: i64) -> i64 {
+        slot $t : 8 align 64
+        %t = addr $t
+        store %a9, %t, align 64
+        %l = call @low(%t, i64 63)
+        %w = load i64, %t, align 64
+        %s1 = add.wrap %a8, %w
+        %s2 = add.wrap %s1, %l
+        ret %s2
+    }
+    func @main(%n: i64) -> i64 {
+        slot $s : 8 align 128
+        slot $k : 8 align 8
+        %s = addr $s
+        store %n, %s, align 128
+        %k = addr $k
+        store i64 1, %k, align 8
+        %m = stack.save
+        %p = alloca %n, align 256
+        fill %p, i8 -1, %n, align 256
+        %q = alloca %n, align 8
+        fill %q, i8 -1, %n, align 8
+        %l1 = call @low(%s, i64 127)
+        %l2 = call @low(%p, i64 255)
+        %c = call @h(%n, %n, %n, %n, %n, %n, %n, %n, i64 100, i64 1000)
+        stack.restore %m
+        %v = load i64, %s, align 128
+        %u = load i64, %k, align 8
+        %r1 = add.wrap %v, %u
+        %r2 = add.wrap %r1, %c
+        %r3 = add.wrap %r2, %l1
+        %r4 = add.wrap %r3, %l2
+        ret %r4
+    }
+    """
+
+@test
+align_beside_dynamic_storage_and_stack_arguments()
+    assert_eq(staged(BESIDE, [0, 8, 17, 5000]), "ret i64 1101\nret i64 1109\nret i64 1118\nret i64 6101")
+
+    for (n, want) in [(8u64, "ret 1109, 0, 0, 0, 0, 0, 0, 0"), (5000, "ret 6101, 0, 0, 0, 0, 0, 0, 0")]
+        assert_eq(optimised(BESIDE, n), want)
+
+// A probed frame, and slots further than one instruction's offset reaches.
+@test
+align_in_a_frame_past_a_page_and_past_an_offset()
+    val text = "emit 1\n" + LOW + "func @main(%n: i64) -> i64 {\n    slot $far : 40000 align 16\n    slot $s : 40000 align 64\n    slot $t : 8 align 64\n" +
+        "    %f = addr $far\n    store %n, %f, align 16\n    %s = addr $s\n    %e = ptr.add %s, i64 39992\n    store %n, %e, align 8\n    %t = addr $t\n    store %n, %t, align 64\n" +
+        "    %l1 = call @low(%s, i64 63)\n    %l2 = call @low(%t, i64 63)\n    %a = load i64, %f, align 16\n    %b = load i64, %e, align 8\n    %c = load i64, %t, align 64\n" +
+        "    %r1 = add.wrap %a, %b\n    %r2 = add.wrap %r1, %c\n    %r3 = add.wrap %r2, %l1\n    %r4 = add.wrap %r3, %l2\n    ret %r4\n}\n"
+
+    assert_eq(staged(text, [7]), "ret i64 21")
+    assert_eq(optimised(text, 7), "ret 21, 0, 0, 0, 0, 0, 0, 0")
+
+// Forty values live at once with the slot's address, so it is spilled and read back like any other.
+@test
+align_the_address_under_register_pressure()
+    var text = "emit 1\n" + LOW + "func @main(%n: i64) -> i64 {\n    slot $s : 8 align 64\n    %p = addr $s\n    store %n, %p, align 64\n"
+
+    for k in 0..<40
+        text += s"    %v${k} = mul.wrap %n, i64 ${k + 3}\n"
+
+    text += "    %l = call @low(%p, i64 63)\n    %s0 = add.wrap %l, i64 0\n"
+
+    for k in 0..<40
+        text += s"    %s${k + 1} = add.wrap %s${k}, %v${k}\n"
+
+    text += "    %w = load i64, %p, align 64\n    %r = add.wrap %s40, %w\n    ret %r\n}\n"
+
+    // 3 + 4 + … + 42 = 900, and one more.
+    assert_eq(staged(text, [2]), "ret i64 1802")
+    assert_eq(optimised(text, 2), "ret 1802, 0, 0, 0, 0, 0, 0, 0")
+
+// A struct passed or returned by value is at its layout's alignment in the callee, however it travels: by
+// the address of the caller's copy (`%big`), in registers or on the stack at a multiple of 8 (`%pair`), and
+// as a homogeneous floating aggregate (`%four`), in registers, on the stack and returned. `%j` and
+// `%k` go on the stack before those, with the address of `%s` after them, so `%p` is at an odd multiple of 8, and `%n` moves `sp` between calls.
+private val STRUCTS = raw"""
+    layout %big = struct { i64 @0, i64 @64 } size 128 align 64
+    layout %pair = struct { i64 @0, i64 @8 } size 16 align 16
+    layout %four = struct { f64 @0, f64 @8, f64 @16, f64 @24 } size 32 align 32
+    func @first(%s: byval %big, %p: byval %pair, %h: byval %four) -> i64 {
+        %a = call @low(%s, i64 63)
+        %b = call @low(%p, i64 15)
+        %c = call @low(%h, i64 31)
+        %q = ptr.add %s, i64 64
+        %d = load i64, %q, align 64
+        %r = ptr.add %p, i64 8
+        %e = load i64, %r, align 8
+        %t = ptr.add %h, i64 24
+        %u = load i64, %t, align 8
+        %s1 = add.wrap %a, %b
+        %s2 = add.wrap %s1, %c
+        %s3 = add.wrap %s2, %d
+        %s4 = add.wrap %s3, %e
+        %s5 = add.wrap %s4, %u
+        ret %s5
+    }
+    func @last(%0: i64, %1: i64, %2: i64, %3: i64, %4: i64, %5: i64, %6: i64, %7: i64, %8: f64, %9: f64, %10: f64, %11: f64, %12: f64, %j: i64, %k: i64, %s: byval %big, %p: byval %pair, %h: byval %four) -> i64 {
+        %a = call @first(%s, %p, %h)
+        %b = call @low(%s, i64 63)
+        %c = call @low(%p, i64 15)
+        %d = call @low(%h, i64 31)
+        %s1 = add.wrap %a, %b
+        %s2 = add.wrap %s1, %c
+        %s3 = add.wrap %s2, %d
+        ret %s3
+    }
+    func @give(%n: i64) -> sret %four into %d {
+        %l = call @low(%d, i64 31)
+        %v = add.wrap %l, %n
+        store %n, %d, align 32
+        %a = ptr.add %d, i64 8
+        store %n, %a, align 8
+        %b = ptr.add %d, i64 16
+        store %n, %b, align 16
+        %c = ptr.add %d, i64 24
+        store %v, %c, align 8
+        ret
+    }
+    func @main(%n: i64) -> i64 {
+        slot $s : 128 align 64
+        slot $p : 16 align 16
+        slot $h : 32 align 32
+        %x = alloca %n, align 1
+        fill %x, i8 0, %n, align 1
+        %s = addr $s
+        fill %s, i8 0, i64 128, align 64
+        %s64 = ptr.add %s, i64 64
+        store i64 100, %s64, align 64
+        %p = addr $p
+        store i64 0, %p, align 16
+        %p8 = ptr.add %p, i64 8
+        store i64 20, %p8, align 8
+        %h = addr $h
+        call @give(i64 3) into %h
+        %a = call @first(%s, %p, %h)
+        %b = call @last(i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, i64 0, f64 0, f64 0, f64 0, f64 0, f64 0, i64 0, i64 0, %s, %p, %h)
+        %r = add.wrap %a, %b
+        ret %r
+    }
+    """
+
+@test
+align_a_struct_by_value_has_its_layouts_alignment()
+    assert_eq(staged("emit 1\n" + LOW + STRUCTS, [0, 16, 40]), "ret i64 246\nret i64 246\nret i64 246")
+
+    for n in [0u64, 16]
+        assert_eq(optimised("emit 1\n" + LOW + STRUCTS, n), "ret 246, 0, 0, 0, 0, 0, 0, 0")
+
+// An alignment no frame can hold is refused as any frame too large is.
+@test
+align_beyond_what_a_frame_holds_is_refused()
+    assert_eq(final_text(deep(268435456)),
+        "refused: @main: the frame is 268435520 bytes, more than the 16777215 two `sub sp` instructions reach")

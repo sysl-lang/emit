@@ -18255,3 +18255,27 @@ makes assignment sure; relaxing them is a change of allocator, not of a count. *
 optimiser* — `Costs` is what keeps the optimiser target-independent (D276).
 **Revisit when:** values read from outside the loop that live across a call are counted apart from the
 rest: `room` counts them against the destroyed registers, which carries too little rather than too much.
+
+## D2553. Stack storage aligned above the stack's own alignment is an address inside larger storage; no frame is realigned
+*2026-12-24 · `mir.md` § Legalisation, `aarch64.md` § The frame · `legal/align.sysl`, `LegalTable.slot_align`; supersedes D72, and D168 and D242 where they wait for it*
+
+**Question:** C lets an automatic object, a parameter or a variable-length array ask for any alignment, and
+`sp` is a multiple of 16. D72 planned what LLVM does: mask `sp` in the prologue, reach locals from it and
+arguments from `x29`, and reserve `x19` as a base pointer when an `alloca` stands beside them.
+**Choice:** legalisation gives the over-aligned slots of a function one slot A − 16 bytes larger than they
+need and computes its aligned address once in the entry; an `alloca` takes A − 16 bytes more and answers the
+aligned address in it. The frame pass never sees an alignment above the stack's.
+**Alternatives:** *D72's masked `sp`* — three ways to address one frame, chosen by what else is in it; a
+register reserved for a whole function; a prologue, an epilogue and a probe of their own; `__eh_frame`
+in place of compact unwind; and all of it again for each target. *One padded slot per object* — each pays its
+own A − 16 bytes and its own computation. *Refuse in cmit* — D54 rules it out.
+**Why:** the alignment is then an ordinary value: it is allocated, spilled, folded and scheduled as any
+other, the interpreter runs it, and each target gets it from one number in its table. It costs three
+instructions in the functions that ask, and a register only while an over-aligned object is used, where a
+realigned frame costs its prologue in the same functions and a base pointer throughout. The padding is what a
+realigned frame's worst case is too. Legalisation comes after the optimiser, so what the optimiser removes or
+promotes pays nothing.
+**With it:** an `alloca` whose size is narrower than an address is zero-extended by the same step: before, the
+other bits of its register were read as they were. And a struct passed or returned by value is at its layout's
+alignment in the callee: its copies are made by selection, which now aligns them the same way; one of 16
+bytes that arrived in registers, or on Darwin's stack at a multiple of 8, was at a multiple of 8 only.

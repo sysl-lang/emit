@@ -95,10 +95,21 @@ target's **legality table**:
 | a float type with no hardware (`f32` and `f64` on Bitty8 and the 48K) | **soften**: the integer of its bits, and a call into the runtime per operation (below) |
 | an operation with no instruction (`popcnt` on Bitty8, `frem`) | **expand** into other operations, or **call** the runtime |
 | an atomic wider than the target's lock-free width | **call** the runtime |
+| a `slot` or an `alloca` aligned above what the stack pointer keeps (`slot_align`, 16 on AArch64) | **place** it at an aligned address inside storage that much larger |
 
 Legalisation keeps every operation's effects and location. Because it produces IR, the verifier and
 the interpreter both check it: a function legalised for AArch64 still runs in the interpreter and
 must give the same results.
+
+**Stack storage aligned above the stack.** Let S be the table's `slot_align`, the alignment the stack
+pointer always has, and A what a slot asks for. The slots of a function with A > S share one slot of
+alignment S, `$aligned`, sorted by alignment and then size and A − S bytes larger than they need (A the
+largest). The entry computes `ptr.with_addr %p, (ptr.addr %p + (A − S)) & −A` once, and each slot is a
+`ptr.add` from it. An `alloca` with A > S allocates A − S bytes more and answers the aligned address the
+same way; a size too near the top of the address space for that is clamped, never wrapped, so it fails
+where the original would. A size narrower than an address is zero-extended first. The result is ordinary
+IR: the interpreter runs it, and no target writes anything for it. A table whose `slot_align` is 0 places
+nothing, and its frame pass refuses what it cannot align. **Decided (Claude, 2026-12-24, D2553).**
 
 The runtime calls use the established names wherever a routine with the same meaning exists:
 compiler-rt's and libgcc's (`__udivti3`, `__addtf3`) and the `__atomic_*` generic ABI, so a wide
@@ -287,8 +298,7 @@ writer reads a fused location as the IR does. An instruction that covers several
 their locations fused, and the survival check runs after selection, allocation and the frame pass
 (D1479, `ir.md` § Source locations). Poison constants are made as zero, `freeze` is its
 operand's register, a `poison` mode is the `wrap` instruction. What legal IR may contain that no rule
-covers is refused by name (`@f: frem: …`, `tail call`, an `alloca` aligned above the stack's 16
-bytes). Selected MIR runs in an interpreter over its virtual registers, against the
+covers is refused by name (`@f: frem: …`, `tail call`). Selected MIR runs in an interpreter over its virtual registers, against the
 IR's interpreter, on edge values. **Decided (Claude, 2026-12-10, D120):** one rule per key, folding at
 the user, BURS covering and proved rules deferred until two rules compete for one tree; this
 supersedes the covering part of D28. **Decided (Claude, 2026-12-10, D121):** flattening as an IR pass;
