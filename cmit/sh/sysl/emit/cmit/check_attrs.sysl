@@ -2,6 +2,7 @@ module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
 import sysl.math.max
+import sysl.math.bigint.from_int
 import sysl.text.{Text, from_utf8_lossy}
 import sh.sysl.parsing.Span
 
@@ -116,22 +117,22 @@ private val MACHO_TYPES = ["regular", "zerofill", "cstring_literals", "4byte_lit
 private val OWN_SECTIONS = ["__TEXT,__text", "__TEXT,__const", "__TEXT,__cstring", "__TEXT,__stubs", "__DATA,__const", "__DATA,__data",
     "__DATA,__bss", "__DATA,__thread_data", "__DATA,__thread_bss", "__DATA,__thread_vars", "__DATA_CONST,__const", "__DATA_CONST,__got"]
 
-// The text of the string literals `toks`, adjacent ones joined, where each is a plain narrow one;
-// `None` for no tokens or any other.
-private narrow_string(toks: Buf[Token]) -> Option[string]
+// The text of the string literals `toks`, adjacent ones joined; `None` for no tokens or any other. An
+// encoding prefix changes nothing (`Checker.prefixes_ignored`).
+private message_text(toks: Buf[Token]) -> Option[string]
     var bytes: Buf[u8] = buf()
     var ok = !toks.is_empty()
 
     for t in toks
-        if t.kind != Kind.Str || !t.text.starts_with("\"") then
+        if t.kind != Kind.Str then
             ok = false
         else
-            decode_quoted(t.text) match
+            decode_quoted(t.text, c23 = true) match
                 Ok(b) -> bytes.extend(b.view())
                 Err(_) -> ok = false
 
     if ok then Some(from_utf8_lossy(bytes.view())) else None
-end narrow_string
+end message_text
 
 // `b` where it is a place, else `a`.
 private latest(a: Option[Span], b: Option[Span]) -> Option[Span] = if b.is_some() then b else a
@@ -156,6 +157,18 @@ end writes_deprecated
 // latest message written, and what an earlier declaration said where this one says nothing.
 merged(was: Option[string], asked: Option[string]) -> Option[string] = if asked.is_some() then asked else was
 
+// Whether `name` is an attribute choosing a calling convention.
+is_convention(name: string) -> bool =
+    name == "cdecl" || name == "stdcall" || name == "fastcall" || name == "thiscall" || name == "vectorcall" || name == "pascal" ||
+        name == "ms_abi" || name == "sysv_abi"
+
+// Whether `t` is a function type, or a pointer to or an array of one, however deep.
+private reaches_function(t: CType) -> bool = t.kind match
+    TFunc(_, _, _, _) -> true
+    TPtr(to) -> reaches_function(to)
+    TArray(of, _, _) -> reaches_function(of)
+    _ -> false
+
 // The text of a deprecation, `'f' is deprecated` with `: why` for a message.
 deprecated_text(name: string, why: string) -> string =
     if why == "" then s"'${name}' is deprecated" else s"'${name}' is deprecated: ${why}"
@@ -172,6 +185,11 @@ impl Checker
             if a.std_syntax && self.standard_attribute(a, &h) then continue
 
             val shown = if a.std_syntax then a.prefix + "::" + a.name else name
+
+            if a.slot == AttrSlot.Statement && !a.std_syntax && self.refused_on_statement(a, name) then continue
+
+            // A calling convention means something to a type alone (`conventions`).
+            if is_convention(name) then continue
 
             attr_use(a.name) match
                 Refused(why) -> self.err(a.span, s"the '${name}' attribute is not supported: ${why}")
@@ -209,14 +227,18 @@ impl Checker
                             ok = false
                         else
                             for k in 0..<a.args.len()
-                                if ok && narrow_string(a.args[k]).is_none() then
+                                if ok && message_text(a.args[k]).is_none() then
                                     self.err(if a.args[k].is_empty() then a.span else a.args[k][0].span,
                                         "expected string literal as argument of 'deprecated' attribute")
                                     ok = false
+                                elif ok then
+                                    self.prefixes_ignored(a.args[k])
+
+                                self.message_encoding(a.args[k])
 
                         if ok then
                             h.std.deprecated_at = Some(a.span)
-                            h.std.deprecated_message = if a.args.is_empty() then None else narrow_string(a.args[0])
+                            h.std.deprecated_message = if a.args.is_empty() then None else message_text(a.args[0])
                     elif name == "fallthrough" then
                         if a.slot == AttrSlot.Entity then
                             self.err(a.span, "'fallthrough' attribute cannot be applied to a declaration")
@@ -246,6 +268,17 @@ impl Checker
 
         h
     end attributes
+
+    // The string literals among an attribute's argument `toks` that hold a byte that is not UTF-8, each
+    // warned of.
+    private message_encoding(*self, toks: Buf[Token])
+        for t in toks
+            if t.kind != Kind.Str then continue
+
+            encoding_problem(t, true) match
+                Some(d) -> self.warn(d.span, d.message)
+                None -> ()
+    end message_encoding
 
     // The `[[ ]]` attribute `a` where it is a standard one, or one with a prefix other than `gnu` and
     // `clang`, checked and recorded in `h` (D1860, D1861); `false` for a `gnu::` or `clang::` one, which
@@ -294,11 +327,14 @@ impl Checker
                 return true
 
             if a.args.len() == 1 then
-                message = narrow_string(a.args[0])
+                message = message_text(a.args[0])
+                self.message_encoding(a.args[0])
 
                 if message.is_none() then
                     self.err(if a.args[0].is_empty() then a.span else a.args[0][0].span, s"expected string literal as argument of '${name}' attribute")
                     return true
+
+                self.prefixes_ignored(a.args[0])
         elif a.parens then
             self.err(a.span, s"attribute '${name}' cannot have an argument list")
             return true
@@ -344,18 +380,100 @@ impl Checker
         true
     end standard_attribute
 
+    // Clang's warning for each string literal of an attribute's message `toks` with an encoding prefix:
+    // the grammar takes any string literal there (§6.7.13.3p1), and no execution character set is asked.
+    private prefixes_ignored(*self, toks: Buf[Token])
+        for t in toks
+            val p = lit_prefix(t.text)
+
+            if p != "" then self.warn(t.span, s"encoding prefix '${p}' on an unevaluated string literal has no effect")
+
     // Each attribute of `attrs` checked where none that cmit honours can apply: one of those is warned
     // of as ignored.
     loose_attributes(*self, attrs: Buf[Attr])
         val h = self.attributes(attrs)
 
         self.ignored(h, false, false, false, false)
+        self.conventions(attrs, None)
+
+    // A GNU attribute on a statement that is no `fallthrough`: whether clang has refused or warned of
+    // it here. One it does not know is left to the warning every unknown attribute draws.
+    private refused_on_statement(*self, a: Attr, name: string) -> bool
+        if name == "fallthrough" || name == "nomerge" then return false
+
+        if name == "always_inline" || name == "noinline" then
+            self.warn(a.span, s"attribute is ignored on this statement as it only applies to functions; use '[[clang::${name}]]' on statements")
+            return true
+
+        attr_use(a.name) match
+            Unknown ->
+                if !is_convention(name) then return false
+            _ -> ()
+
+        self.err(a.span, s"'${name}' attribute cannot be applied to a statement")
+        true
+    end refused_on_statement
+
+    // The calling conventions among `attrs`, written where the type is `on`, or where there is no
+    // type. Arm64 has one convention: of a function type `cdecl` says it and any other is clang's
+    // warning.
+    conventions(*self, attrs: Buf[Attr], on: Option[CType])
+        for a in attrs
+            val name = attr_name(a.name)
+
+            if !is_convention(name) || a.slot == AttrSlot.Statement then continue
+
+            on match
+                Some(t) ->
+                    if !reaches_function(t) then
+                        self.warn(a.span, s"'${name}' only applies to function types; type here is '${self.tables.show(t)}'")
+                    elif name != "cdecl" && name != "ms_abi" && name != "sysv_abi" then
+                        self.warn(a.span, s"'${name}' calling convention is not supported for this target")
+                None -> self.warn(a.span, s"'${name}' attribute ignored here")
+
+    // The attributes of the type name `tn`, whose type is `ty`. A type name declares nothing, so a GNU
+    // attribute of a declaration is clang's warning there; one of a function type is read as its
+    // type's, and one that would change the type is refused as everywhere.
+    // `std` says whether its `[[ ]]` lists are checked too.
+    type_name_attributes(*self, tn: TypeName, ty: CType, std: bool)
+        var all = tn.specs.attrs.copy()
+
+        all.extend(decl_attrs(tn.decl).view())
+
+        if all.is_empty() then return
+
+        var checked: Buf[Attr] = buf()
+
+        for a in all
+            val name = attr_name(a.name)
+
+            if a.std_syntax then
+                if std then checked.push(a)
+                continue
+
+            if is_convention(name) then continue
+
+            attr_use(a.name) match
+                Unknown -> checked.push(a)
+                _ ->
+                    if name == "noreturn" then
+                        if !reaches_function(ty) then self.warn(a.span, s"'noreturn' only applies to function types; type here is '${self.tables.show(ty)}'")
+                    elif name == "vector_size" || name == "ext_vector_type" || name == "neon_vector_type" || name == "may_alias" || name == "regparm" then
+                        checked.push(a)
+                    else
+                        self.warn(a.span, s"'${name}' attribute ignored when parsing type")
+
+        if !checked.is_empty() then self.loose_attributes(checked)
+
+        self.conventions(all, Some(ty))
+    end type_name_attributes
 
     // The attributes `attrs` written on an enumerator, checked: what it is deprecated with, when it is.
     enumerator_deprecation(*self, attrs: Buf[Attr]) -> Option[string]
         val h = self.attributes(attrs)
 
         self.ignored(h, false, false, false, false)
+        self.conventions(attrs, None)
         h.std.deprecation()
 
     // A use of `name` written at `at`, where `why` says it is deprecated (§6.7.13.3): clang's warning,
@@ -626,17 +744,17 @@ impl Checker
             Some((_, at)) -> self.err(at, s"an assembler label names a symbol, and ${what} has none")
             None -> ()
 
-    // The typedef names every unit starts with besides those of C (D772, D774, D775):
+    // The typedef names a unit starts with besides those of C (D772, D775, D2200):
     // `__builtin_va_list`, `char *` as `va_list` is on every target cmit has; `__int128_t` and
-    // `__uint128_t`, which the SDK names as the 16-byte registers of the machine's state, as records of
-    // that size and alignment, two `unsigned long long` halves, low first — storage, not numbers, until
-    // cmit has 128-bit integers; and `_Float16`, which `<math.h>` declares functions of, as a type with
-    // no definition, so a prototype naming it is read and any object or call of it is refused as of an
-    // incomplete type.
+    // `__uint128_t`, clang's names for `__int128` and `unsigned __int128`, where the target has them; and
+    // `_Float16`, which `<math.h>` declares functions of, as a type with no definition, so a prototype
+    // naming it is read and any object or call of it is refused as of an incomplete type.
     builtin_typedefs(*self)
         self.builtin_typedef(BUILTIN_VA_LIST, ptr_to(t_char()))
-        self.builtin_typedef(INT128_T, self.int128_record("__int128_t"))
-        self.builtin_typedef(UINT128_T, self.int128_record("__uint128_t"))
+
+        if self.tables.target.int128 then
+            self.builtin_typedef(INT128_T, t_int_of(Int128))
+            self.builtin_typedef(UINT128_T, t_int_of(UInt128))
 
         val id = self.tables.records.len()
 
@@ -645,20 +763,7 @@ impl Checker
     end builtin_typedefs
 
     private builtin_typedef(*self, name: string, ty: CType)
-        val _ = self.declare_ordinary(Sym(name, SymKind.Typedef, ty, 0, Span(0, 0), Linkage.NoLinkage, true, false, false))
-
-    // A complete record of 16 bytes aligned to 16, tagged `tag` and declared in no scope: two
-    // `unsigned long long` members, `lo` at 0 and `hi` at 8.
-    private int128_record(*self, tag: string) -> CType
-        val id = self.tables.records.len()
-        val half = t_int_of(ULLong)
-        var ms: Buf[Member] = buf()
-
-        ms.push(Member("lo", half, 0, None, 0, Span(0, 0)))
-        ms.push(Member("hi", half, 8, None, 64, Span(0, 0)))
-        self.tables.records.push(Record(false, tag, true, false, ms, 16, Span(0, 0), 16))
-        ctype(TRecord(id))
-    end int128_record
+        val _ = self.declare_ordinary(Sym(name, SymKind.Typedef, ty, from_int(0), Span(0, 0), Linkage.NoLinkage, true, false, false))
 
     // The symbol the assembler label `label` names, written at `at`: the label with the target's prefix
     // taken off, since the object writer puts it back (D770); `None` after the refusal of one that lacks

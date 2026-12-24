@@ -239,7 +239,8 @@ The selection rules cover, among others:
 | `add.wrap` and friends, with a constant | `add`/`sub` with a 12-bit immediate, shifted by 0 or 12; otherwise the constant is built in a register |
 | a constant | `movz` + up to three `movk`, or `movn`, or `orr` with a logical immediate — whichever is shortest |
 | `add`, `sub` with a shifted or extended operand | the shifted/extended register forms (`add x0, x1, w2, sxtw #3`) |
-| `mul` + `add` | `madd`, `msub`; `mul` by a power of two is a shift |
+| `sub` from 0 | `neg`, and `negs` where the flags are read: `sub` from the zero register, with its operand shifted where a shift feeds it (`neg w0, w1, lsl #3`); never rotated (D2433, D2434) |
+| `mul` + `add` | `madd`, `msub`; `mul` by a power of two is a shift, by 2ᵏ+1 `add x0, x1, x1, lsl #k`, by 1−2ᵏ the same `sub`, by −2ᵏ `neg` shifted, by 2ᵏ−1 `lsl` and `sub` (D2432) |
 | `add.trap.s` | `adds` + `b.vs` to a trap block (checked: clang's `__builtin_add_overflow` + trap) |
 | `add.trap.u` | `adds` + `b.cs`; `sub` uses `b.cc` |
 | `mul.trap.s` (64-bit) | `mul` + `smulh`, compare the high half with the low half's sign; 32-bit: `smull` + compare with `sxtw` |
@@ -340,7 +341,7 @@ refused by legalisation (D361).
 | a global defined in this object, not preemptible | `adrp x, sym@PAGE` + `add x, x, sym@PAGEOFF` |
 | a global defined elsewhere | `adrp x, sym@GOTPAGE` + `ldr x, [x, sym@GOTPAGEOFF]` |
 | a function call | `bl sym` (the linker adds a stub for an imported one) |
-| a thread-local global | `tlv @x + off`: `adrp x0, sym@TLVPPAGE` + `ldr x0, [x0, sym@TLVPPAGEOFF]` + `ldr x16, [x0]` + `blr x16`; the address is returned in `x0`. The call preserves every register but `x0`, `x16`, `x17`, `lr`, so the pointer goes through `x16` (clang uses `x8`, destroying one more), and with the result elsewhere `x0` is pushed and popped around it: to the allocator it destroys nothing it hands out, and the function keeps its frame record. At `-O1` each thread-local is reached once, at the entry. **Decided (Claude, 2026-12-13, D615, D616).** |
+| a thread-local global | `tlv @x + off`: `adrp x0, sym@TLVPPAGE` + `ldr x0, [x0, sym@TLVPPAGEOFF]` + `ldr x16, [x0]` + `blr x16`; the address is returned in `x0`. The call preserves every register but `x0`, `x16`, `x17`, `lr`, so the pointer goes through `x16` (clang uses `x8`, destroying one more), and with the result elsewhere `x0` is pushed and popped around it: to the allocator it destroys nothing it hands out, and the function keeps its frame record. At `-O0` each use is its own `tlv`. At `-O1` the back session makes each thread-local's address one node and places it for its uses (`optimizer.md` § Two placements of one engine): not on a path that does not need it, and before a loop that does; an offset folds into the access. **Decided (Claude, 2026-12-13, D615; 2026-12-22, D2285, which supersedes D616).** |
 
 ## The frame (Darwin)
 

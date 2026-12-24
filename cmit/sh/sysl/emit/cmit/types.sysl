@@ -2,6 +2,7 @@ module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
 import sysl.math.max
+import sysl.math.bigint.BigInt
 import sysl.text.str_builder
 import sh.sysl.parsing.Span
 
@@ -19,7 +20,8 @@ import sh.sysl.parsing.Span
 // The integer types: the standard ones in rank order (C99 §6.3.1.1), then C23's bit-precise ones
 // (§6.2.5p6), `_BitInt(width)` and `unsigned _BitInt(width)`, each `width` a type of its own (D1625).
 // A bit-precise type is never promoted, and its rank orders by width, below a standard type of the
-// same width (`Target.common`).
+// same width (`Target.common`). `__int128` and `unsigned __int128`, GCC's and clang's extension, rank
+// above `long long` and are held to a standard type's rules wherever C tells the two sorts apart (D2200).
 enum IntKind derives Eq
     Bool
     Char
@@ -33,10 +35,15 @@ enum IntKind derives Eq
     ULong
     LLong
     ULLong
+    Int128
+    UInt128
     BitInt(width: u32, signed: bool)
 
 // Whether `k` is a bit-precise integer type.
 is_bitint_kind(k: IntKind) -> bool = k is BitInt(_, _)
+
+// Whether `k` is `__int128` or `unsigned __int128`.
+is_int128_kind(k: IntKind) -> bool = k == Int128 || k == UInt128
 
 // The C spelling of an integer type.
 int_name(k: IntKind) -> string = k match
@@ -53,6 +60,8 @@ int_name(k: IntKind) -> string = k match
     ULong -> "unsigned long"
     LLong -> "long long"
     ULLong -> "unsigned long long"
+    Int128 -> "__int128"
+    UInt128 -> "unsigned __int128"
 
 // Its width, size and signedness are the target's (`Target.bits`, `size`, `signed`, `wrap`).
 
@@ -272,7 +281,16 @@ struct Member
     // The alignment its declaration asked for by `_Alignas` or `aligned`, 0 for none: two definitions
     // of one tag are compatible only where their members ask for the same (§6.2.7p1).
     asked: u64 = 0
+    // For a bit-field: whether a zero-width one stands between it and the member before it, which makes
+    // the two separate memory locations (C11 §3.14p2).
+    parted: bool = false
 end Member
+
+// The bytes one volatile access of a bit-field moves: `bytes` of them (a power of two) from byte
+// `first` of its record; `bytes` is 0 where no single access may.
+struct AccessUnit
+    first: u64
+    bytes: u64
 
 // Whether `m` is an anonymous structure or union (§6.7.2.1p13): a member of record type with no name.
 // An unnamed bit-field has a width; C99 refuses every other unnamed member.
@@ -321,7 +339,7 @@ struct EnumInfo
     // C23's underlying type of an enum without a fixed one whose values do not all fit `int`
     // (§6.7.3.3p13), where `signed` alone does not name it.
     wide: Option[IntKind] = None
-    // Its enumerators, in order, each with its value's bits.
+    // Its enumerators, in order, each with its value.
     consts: Buf[EnumValue] = buf()
     // Whether its enumerator list is being read: a definition of its tag inside it is nested.
     defining: bool = false
@@ -330,7 +348,7 @@ end EnumInfo
 // An enumerator's name and value.
 struct EnumValue
     name: string
-    value: i64
+    value: BigInt
 end EnumValue
 
 // The size of a variable-length array type, `of size[n]`: the expression `n`, evaluated where the
@@ -560,13 +578,14 @@ struct TypeTables
             if seen[i].0 == a && seen[i].1 == b then return true
 
         seen.push((a, b))
-        self.record_difference(a, b, seen).is_none()
+        self.record_difference(a, b, seen, false).is_none()
     end records_agree
 
     // How the record `b` differs from `a`, in words for a note on `b`, or `None` where they are
     // compatible: the members in order, each with its name, type, bit-field width and alignment, and
-    // the layout they make.
-    record_difference(self, a: usize, b: usize, seen: Buf[(usize, usize)]) -> Option[string]
+    // the layout they make. When `same`, the two are one tag's definitions in one scope, whose members
+    // have the same types and not merely compatible ones (§6.7.3.4p1).
+    record_difference(self, a: usize, b: usize, seen: Buf[(usize, usize)], same: bool) -> Option[string]
         val x = self.records[a].members
         val y = self.records[b].members
 
@@ -587,7 +606,7 @@ struct TypeTables
             if m.width != n.width then
                 return Some(s"${field_name(m)} has width ${m.width.unwrap()} in the first definition and ${n.width.unwrap()} here")
 
-            if !self.agree_type(m.ty, n.ty, seen) then
+            if !self.agree_type(m.ty, n.ty, seen, same) then
                 return Some(s"${field_name(m)} has type '${self.show(m.ty)}' in the first definition and '${self.show(n.ty)}' here")
 
             if m.asked != n.asked || m.bit != n.bit then
@@ -650,23 +669,28 @@ struct TypeTables
     end enum_difference
 
     // `same_type` for the types of corresponding members: two definitions of a tag, or two untagged
-    // records or enums written alike, agree when their members do.
-    private agree_type(self, a: CType, b: CType, seen: Buf[(usize, usize)]) -> bool
+    // records or enums written alike, agree when their members do. Unless `same`, the types need only be
+    // compatible (§6.2.7p1): an enum agrees with its integer type, and an array of unknown size with
+    // one of any size.
+    private agree_type(self, a: CType, b: CType, seen: Buf[(usize, usize)], same: bool) -> bool
         if !same_quals(a.q, b.q) then return false
 
         a.kind match
             TPtr(x) -> b.kind match
-                TPtr(y) -> self.agree_type(x, y, seen)
+                TPtr(y) -> self.agree_type(x, y, seen, same)
                 _ -> false
             TArray(x, n, vx) -> b.kind match
-                TArray(y, m, vy) -> vx.is_none() && vy.is_none() && n == m && self.agree_type(x, y, seen)
+                TArray(y, m, vy) ->
+                    val sized = n == m || (!same && (n.is_none() || m.is_none()))
+
+                    vx.is_none() && vy.is_none() && sized && self.agree_type(x, y, seen, same)
                 _ -> false
             TFunc(r1, p1, v1, pr1) -> b.kind match
                 TFunc(r2, p2, v2, pr2) ->
-                    if v1 != v2 || pr1 != pr2 || p1.len() != p2.len() || !self.agree_type(r1, r2, seen) then return false
+                    if v1 != v2 || pr1 != pr2 || p1.len() != p2.len() || !self.agree_type(r1, r2, seen, same) then return false
 
                     for i in 0..<p1.len()
-                        if !self.agree_type(uncv(p1[i]), uncv(p2[i]), seen) then return false
+                        if !self.agree_type(uncv(p1[i]), uncv(p2[i]), seen, same) then return false
 
                     true
                 _ -> false
@@ -675,7 +699,11 @@ struct TypeTables
                 _ -> false
             TEnum(id) -> b.kind match
                 TEnum(jd) -> self.enums_agree(id, jd)
+                TInt(j) -> !same && self.int_kind(a) == j
                 _ -> false
+            TInt(k) -> b.kind match
+                TEnum(_) -> !same && self.int_kind(b) == k
+                _ -> self.same_type(a, b)
             _ -> self.same_type(a, b)
     end agree_type
 
@@ -888,6 +916,66 @@ struct TypeTables
         None
     end find_member
 
+    // The record directly holding the member `name` of record `id`, along anonymous members, and the
+    // member as that record has it: its own offset and first bit.
+    holder(self, id: usize, name: string) -> Option[(usize, Member)]
+        for m in self.records[id].members
+            if m.name == name then return Some((id, m))
+
+            if self.leads_to(m, name) then
+                m.ty.kind match
+                    TRecord(rid) -> return self.holder(rid, name)
+                    _ -> ()
+
+        None
+    end holder
+
+    // The unit a volatile access of the bit-field `m`, a direct member of record `id`, moves (D2310):
+    //
+    // - its **container**, the naturally aligned object of its declared type holding it, as AAPCS64 has
+    //   it, where the container reaches no other memory location;
+    // - else the smallest 1, 2, 4 or 8 bytes holding it that stay within its memory location, aligned
+    //   to their size where such bytes do;
+    // - else none: the field needs several accesses.
+    //
+    // Its memory location is the bit-fields beside it, up to an ordinary member or a zero-width
+    // bit-field, and the padding around them. In a union it is the whole union, whose members overlap.
+    volatile_unit(self, id: usize, m: Member) -> AccessUnit
+        val r = self.records[id]
+        val first = m.bit / 8
+        val last = (m.bit + m.width.unwrap() + 7) / 8
+        var lo: u64 = 0
+        var hi = r.size
+
+        if !r.is_union
+            for o in r.members
+                if o.bit > m.bit
+                    if (o.width.is_none() || o.parted) && o.offset < hi then hi = o.offset
+                elif o.width.is_none() then lo = max(lo, o.offset + self.size_of(o.ty).unwrap_or(0))
+                elif o.parted then lo = max(lo, o.offset)
+
+        val size = self.size_of(m.ty).unwrap()
+
+        // A type aligned below its size, as every one is on Bitty8, has no naturally aligned container.
+        if self.align_of(m.ty) == size && r.align >= size
+            val at = first / size * size
+
+            if at >= lo && at + size <= hi && last <= at + size then return AccessUnit(at, size)
+
+        for n in [u64(1), 2, 4, 8]
+            if last - first > n || hi - lo < n then continue
+
+            val aligned = first / n * n
+
+            if aligned >= lo && aligned + n <= hi && last <= aligned + n then return AccessUnit(aligned, n)
+
+            val at = if first + n <= hi then first else hi - n
+
+            if at >= lo then return AccessUnit(at, n)
+
+        AccessUnit(first, 0)
+    end volatile_unit
+
     // Whether `m` is an anonymous structure or union through which the member `name` is found.
     leads_to(self, m: Member, name: string) -> bool
         if !is_anonymous(m) then return false
@@ -896,6 +984,18 @@ struct TypeTables
             TRecord(rid) -> self.find_member(rid, name).is_some()
             _ -> false
     end leads_to
+
+    // Whether an object of type `t` is of the record `id` or has a subobject that is.
+    holds_record(self, t: CType, id: usize) -> bool = t.kind match
+        TRecord(rid) ->
+            if rid == id then return true
+
+            for m in self.records[rid].members
+                if self.holds_record(m.ty, id) then return true
+
+            false
+        TArray(of, _, _) -> self.holds_record(of, id)
+        _ -> false
 
     // Every named member of the record `id`, its anonymous members' taken in their place.
     named_members(self, id: usize) -> Buf[Member]

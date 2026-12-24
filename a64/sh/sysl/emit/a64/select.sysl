@@ -151,10 +151,6 @@ struct Selector
     sret_size: u64
     // A refusal met while selecting an operation for its user.
     err: string
-    // Whether each thread-local's address is computed once, at the entry (D616), and by global: the
-    // virtual register holding it there, or `NO_ID`.
-    hoist: bool = false
-    tls: Buf[u32] = buf()
     // Selection by extraction (D1294): by IR `InstId`, the pick of `picked` whose root it computes, or
     // `NO_ID`; the derived rules a pick names; and how many MIR instructions selecting an operation
     // emitted, by a derived rule and by the hand rules, and every instruction emitted.
@@ -303,55 +299,12 @@ struct Selector
 
     // Module constant `c`, of type `t`, in a register.
     constant(*self, c: ConstId, t: TypeId) -> ValueId = self.m.const_at(c) match
-        CAddr(_, s, off) -> if is_tls(self.m, s) then self.tls_addr(s, off) else self.emit1(MAdr(s, off), [], RcGpr64)
+        // The running thread's copy of a thread-local is computed where it is asked for (D615): above
+        // `-O0` the back session has made each address one operation, placed for its uses (D2285).
+        CAddr(_, s, off) -> self.emit1(if is_tls(self.m, s) then MTlv(s, off) else MAdr(s, off), [], RcGpr64)
         CInt(_, w) -> self.materialise(low(w[0], self.bits(t)), self.sz(t))
         CFloat(_, w) -> self.float_const(low(w[0], self.bits(t)), self.fz(t))
         _ -> if self.is_float(t) then self.float_const(0, self.fz(t)) else self.zero(self.sz(t))
-
-    // The running thread's copy of thread-local `s`, plus `off` (D615, D616): from the function's one
-    // `tlv` of it at the entry when hoisted, else a `tlv` here.
-    tls_addr(*self, s: Sym, off: i64) -> ValueId
-        if !self.hoist then return self.emit1(MTlv(s, off), [], RcGpr64)
-
-        val base = s match
-            SymGlobal(g) -> self.tls[g.ix()]
-            _ -> NO_ID
-
-        if base == NO_ID then return self.emit1(MTlv(s, off), [], RcGpr64)
-
-        if off == 0 then return ValueId(base)
-
-        val w = u64.wrap(off)
-        val mag = if off < 0 then ~w + 1 else w
-
-        if is_arith_imm(mag) then return self.emit1(MAluI(if off < 0 then AlSub else AlAdd, SzX, mag), [ValueId(base)], RcGpr64)
-
-        self.emit1(MAlu(AlAdd, SzX, SkLsl, 0), [ValueId(base), self.materialise(w, SzX)], RcGpr64)
-    end tls_addr
-
-    // Each thread-local the operands of blocks `order` name, its `tlv` at the entry, in the order first
-    // named.
-    hoist_tls(*self, order: Buf[BlockId])
-        for b in order
-            for i in self.src.block_at(b).insts
-                for v in self.src.args(i)
-                    self.hoist_one(v)
-
-                val n = self.src.inst_at(i)
-
-                for k in 0..<n.succ_len
-                    for v in self.src.succ_args(self.src.succ(i, k))
-                        self.hoist_one(v)
-    end hoist_tls
-
-    private hoist_one(*self, v: ValueId)
-        self.src.value_at(v).def match
-            DConst(c) -> self.m.const_at(c) match
-                CAddr(_, SymGlobal(g), _) ->
-                    if self.m.globals[g.ix()].thread_local && self.tls[g.ix()] == NO_ID
-                        self.tls[g.ix()] = u32(self.emit1(MTlv(SymGlobal(g), 0), [], RcGpr64))
-                _ -> ()
-            _ -> ()
 
     zero(*self, sz: Sz) -> ValueId = self.emit1(MMovz(sz, 0, 0), [], class_of(sz))
 
@@ -475,7 +428,8 @@ struct Selector
 
     // `a k b` at width `sz`, an encodable constant as the immediate: for `add` and `sub` its negation
     // too (by the other one); for the commutative ones either operand. `adds` and `subs` take only the
-    // constant as it is, since their flags are what the caller reads.
+    // constant as it is, since their flags are what the caller reads. A 0 that `sub` or `subs` subtracts
+    // from is the zero register.
     alu(*self, k: Alu, sz: Sz, a: ValueId, b: ValueId) -> ValueId
         val n = sz_bits(sz)
         val commutes = k == AlAdd || k == AlAdds || k == AlAnd || k == AlOrr || k == AlEor
@@ -499,6 +453,9 @@ struct Selector
                     if (k == AlAdd || k == AlSub) && is_arith_imm(neg)
                         return self.emit1(MAluI(if k == AlAdd then AlSub else AlAdd, sz, neg), [self.reg(x)], class_of(sz))
             None -> ()
+
+        // A subtraction from 0 reads the zero register, which `neg` and `negs` are.
+        if (k == AlSub || k == AlSubs) && self.imm(x) == Some(0) then return self.emit1(MNeg(sz, SkLsl, k == AlSubs, 0), [self.reg(y)], class_of(sz))
 
         val rx = self.reg(x)
         val ry = self.reg(y)
@@ -883,12 +840,12 @@ cc_swap(cc: Cc) -> Cc = cc match
 // -- functions and modules ------------------------------------------------------------------------
 
 // The selected copy of IR function `f` (legal and flat), or the first refusal.
-select_func(m: &Module, f: &Function, pats: Patterns[Selector, SKey], hoist: bool = false) -> Result[&MFunc, string] =
-    Ok(select_counted(m, f, pats, hoist, buf(), buf())?.0)
+select_func(m: &Module, f: &Function, pats: Patterns[Selector, SKey]) -> Result[&MFunc, string] =
+    Ok(select_counted(m, f, pats, buf(), buf())?.0)
 
 // `select_func`, with `picks` (the back session's, on `f`) selected by `rules`: the function, and how
 // many operations a derived rule and the hand rules selected (D1294).
-select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], hoist: bool, picks: Buf[Pick],
+select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], picks: Buf[Pick],
         rules: Buf[Derived[MOp]]) -> Result[(&MFunc, u32, u32), string]
     val g = new_func[A64](f.name, f.sig, f.linkage, [])
 
@@ -939,7 +896,7 @@ select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], hoist: 
             _ -> ()
 
     var c = Selector(m, f, g, vals, zext, blocks, uses, use_block, pending, g.entry(), NOWHERE, buf(), buf(), pats, own, None, 0, "",
-        hoist, buf_filled(m.globals.len(), NO_ID), chosen, picks, rules)
+        chosen, picks, rules)
 
     // Every block is made first, in reverse postorder, so a branch may name one selected after it.
     for b in order
@@ -964,8 +921,6 @@ select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], hoist: 
     val e = c.prologue()
 
     if e != "" then return Err(e)
-
-    if hoist then c.hoist_tls(order)
 
     for b in order
         c.cur = BlockId(c.blocks[b.ix()])
@@ -1043,13 +998,13 @@ private touches_env(op: Op) -> bool = op match
     _ -> fp_touches(op_env(op))
 
 // Selects every function of `m`, which is legal and flat; the declarations stay in `m`, where a call
-// names them. With `hoist`, each function reaches each thread-local once, at its entry (D616).
-select_module(m: &Module, hoist: bool = false, picks: Buf[Buf[Pick]] = buf()) -> Result[MirModule, string] =
-    Ok(select_module_counted(m, hoist, picks)?.0)
+// names them.
+select_module(m: &Module, picks: Buf[Buf[Pick]] = buf()) -> Result[MirModule, string] =
+    Ok(select_module_counted(m, picks)?.0)
 
 // `select_module`, with `picks[k]` the back session's picks on function `k` of `m` (D1294): the module,
 // and how many operations derived rules and the hand rules selected in it.
-select_module_counted(m: &Module, hoist: bool, picks: Buf[Buf[Pick]]) -> Result[(MirModule, u64, u64), string]
+select_module_counted(m: &Module, picks: Buf[Buf[Pick]]) -> Result[(MirModule, u64, u64), string]
     val pats = select_patterns()
     val rules = if picks.is_empty() then buf() else a64_derived().rules
     var out: Buf[&MFunc] = buf()
@@ -1061,7 +1016,7 @@ select_module_counted(m: &Module, hoist: bool, picks: Buf[Buf[Pick]]) -> Result[
 
         if !f.is_defined() then continue
 
-        val (g, r, h) = select_counted(m, f, pats, hoist, if k < picks.len() then picks[k] else buf(), rules)?
+        val (g, r, h) = select_counted(m, f, pats, if k < picks.len() then picks[k] else buf(), rules)?
 
         out.push(g)
         by_rule += u64(r)

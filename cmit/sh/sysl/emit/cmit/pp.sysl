@@ -53,7 +53,17 @@ struct Macro
     body: Buf[Token]
     // The macro's name in its `#define`.
     span: Span
+    // Whether `#pragma push_macro` has saved this definition, after which a `#define` of another body
+    // may replace it without complaint, as in clang.
+    redefinable: bool = false
 end Macro
+
+// What one `#pragma push_macro` saved: the macro's name, and its definition then, `None` when it had
+// none.
+struct PushedMacro
+    name: string
+    macro: Option[Macro]
+end PushedMacro
 
 // One `#if` chain being read.
 struct Cond
@@ -68,6 +78,39 @@ struct Cond
     // Whether its `#else` has been read.
     seen_else: bool
 end Cond
+
+// How far the file being read is an include guard and nothing else: `#ifndef X`, `#if !defined(X)` or
+// `#if !defined X` first, no `#else` or `#elif` of its own, and nothing after its `#endif`. Reading such
+// a file again while `X` is defined makes no token, defines no macro and reports nothing, so `enter`
+// passes it over without opening it, and it is not in the source set a second time.
+enum GuardShape
+    // Nothing but white space and comments has been read.
+    Before
+    // The guard's own group is being read.
+    Inside
+    // Its `#endif` has been read, and nothing after.
+    After
+    // The file is no guard.
+    Broken
+end GuardShape
+
+// The macro whose definition skips the group the directive `line` opens, or "" where it opens none that
+// one macro's definition skips.
+private guard_name(line: Buf[Token]) -> string
+    val n = line.len()
+
+    if n == 2 && line[0].is_ident("ifndef") && line[1].kind == Kind.Ident then return line[1].text
+
+    if n < 4 || !line[0].is_ident("if") || !line[1].is_punct("!") || !line[2].is_ident("defined") then return ""
+
+    if n == 4 && line[3].kind == Kind.Ident then return line[3].text
+
+    if n == 6 && line[3].is_punct("(") && line[4].kind == Kind.Ident && line[5].is_punct(")") then line[4].text else ""
+end guard_name
+
+// Whether the directive `line` turns a chain of conditionals to its next group.
+private turns_chain(line: Buf[Token]) -> bool =
+    !line.is_empty() && (line[0].is_ident("else") || line[0].is_ident("elif") || line[0].is_ident("elifdef") || line[0].is_ident("elifndef"))
 
 // What preprocessing a translation unit made: the tokens, every file read, and every diagnostic, with
 // the target it was preprocessed for, which the rest of the compiler reads.
@@ -100,10 +143,19 @@ struct Pp
     // `#pragma pack`'s alignment now, 0 for none, and those `push` saved (D768).
     pack: u64 = 0
     pack_stack: Buf[u64] = buf()
+    // What each `#pragma push_macro` not yet popped saved, oldest first.
+    pushed: Buf[PushedMacro] = buf()
+    // Whether the tokens being expanded are a macro argument's, expanded before it is substituted.
+    in_argument: bool = false
     // Whether the tokens being expanded are an `#if`'s or an `#elif`'s condition.
     in_condition: bool = false
     // How many times `__COUNTER__` has been expanded in this unit (D833).
     counter: u64 = 0
+    // The text of each path looked for, `None` where no file was found: a header is opened once, and a
+    // directory without one asked once, however many files include it.
+    texts: Map[string, Option[string]] = map()
+    // The macro that guards each file read that has one, by its path (`GuardShape`).
+    guards: Map[string, string] = map()
 
     active(self) -> bool = self.conds.is_empty() || self.conds[self.conds.len() - 1].active
 
@@ -140,7 +192,7 @@ end Pp
 preprocess(reader: *FileReader, path: string, dirs: Buf[string], predefined: string = "",
         target: Target = default_target()) -> Preprocessed
     var p = Pp(sources(!target.std.at_least(CStd.C23)), full_report(), reader, dirs, map(), buf(), buf(), buf(), buf(), target, map())
-    val command_line = if predefined != "" then Some(p.sources.add(command_line_file, predefined)) else None
+    val command_line = if predefined != "" then Some(p.sources.add(command_line_file, source_text_of(predefined))) else None
     val main = reader.read(path) match
         Some(text) -> Some(p.sources.add(path, text))
         None -> None
@@ -171,39 +223,48 @@ preprocess_text(name: string, text: string, target: Target = default_target()) -
 end preprocess_text
 
 impl Pp
-    // Every line of file `fi`.
+    // Every line of file `fi`, and the macro that keeps the file from being read again (`GuardShape`).
     run_file(*self, fi: usize)
-        val toks = lex(&self.sources, fi, &self.report, self.target.std)
+        val said = self.report.len()
         val conds_at = self.conds.len()
+        var lx = lexer(self.sources.files[fi], self.target.std, said)
+        var shape = GuardShape.Before
+        var guard = ""
         var run: Buf[Token] = buf()
-        var i = 0
 
         self.stack.push(fi)
 
-        while toks[i].kind != Kind.End
-            val t = toks[i]
+        loop
+            if !self.active() then lx.skip_group(&self.report)
+
+            val t = lx.next(&self.report)
+
+            if t.kind == Kind.End then break
 
             if t.bol && (t.is_punct("#") || t.is_punct("%:")) then
-                self.emit(run)
-                run = buf()
+                if !run.is_empty() then
+                    self.emit(run)
+                    run = buf()
 
-                var line: Buf[Token] = buf()
-                var j = i + 1
+                val line = lx.line(&self.report)
 
-                while !toks[j].bol
-                    line.push(toks[j])
-                    j += 1
+                if shape == GuardShape.Before then
+                    guard = guard_name(line)
+                    shape = if guard == "" then GuardShape.Broken else GuardShape.Inside
+                elif shape == GuardShape.After || (shape == GuardShape.Inside && self.conds.len() == conds_at + 1 && turns_chain(line)) then
+                    shape = GuardShape.Broken
 
                 self.directive(t, line, fi)
-                i = j
+
+                if shape == GuardShape.Inside && self.conds.len() == conds_at then shape = GuardShape.After
             else
+                if shape != GuardShape.Inside then shape = GuardShape.Broken
+
                 if self.active() then
                     if t.is_ident(va_args) then self.fail(t.span, va_args_misplaced)
                     if t.is_ident(va_opt) then self.fail(t.span, va_opt_misplaced)
 
                     run.push(t)
-
-                i += 1
 
         self.emit(run)
 
@@ -212,8 +273,29 @@ impl Pp
 
             self.fail(c.span, "this conditional has no '#endif' before the end of its file")
 
+        // A file that said something is read again, so that it says it again.
+        if shape == GuardShape.After && self.report.len() == said then self.guards.put(self.sources.name(fi), guard)
+
         self.stack.pop()
     end run_file
+
+    // Whether the file `path` has nothing to say when it is read now: its one conditional, around the
+    // whole of it, is kept only while a macro is not defined, and that macro is.
+    private guarded(self, path: string) -> bool = self.guards.get(path) match
+        Some(name) -> self.macros.has(name) || is_builtin(name)
+        None -> false
+
+    // The text of the file `path`, asked of the reader once in a unit.
+    private read(*self, path: string) -> Option[string]
+        self.texts.get(path) match
+            Some(known) -> return known
+            None -> ()
+
+        val text = self.reader.read(path)
+
+        self.texts.put(path, text)
+        text
+    end read
 
     // `run` expanded and appended to the output, each unterminated quote in it reported.
     emit(*self, run: Buf[Token])
@@ -275,21 +357,10 @@ impl Pp
                         if self.target.pedantic_errors && !self.target.std.at_least(CStd.C23) then
                             self.fail(name.span, "#warning is a C23 extension")
                     "pragma" ->
-                        if line.len() >= 2 && line[1].is_ident("once") then
-                            self.once.push(normalize(self.sources.name(fi)))
-                        else if line.len() >= 2 && line[1].is_ident("pack") then
-                            self.pack_pragma(line)
-                        else if line.len() >= 2 && line[1].is_ident("STDC") then
-                            var words: Buf[string] = buf()
-                            var spans: Buf[Span] = buf()
-
-                            for k in 2..<line.len()
-                                words.push(line[k].text)
-                                spans.push(line[k].span)
-
+                        if line.len() >= 2 then
                             val past = line[line.len() - 1].span.end
 
-                            self.stdc_pragma(words, spans, Span(past, past)) match
+                            self.pragma(line, Span(past, past)) match
                                 Some(t) -> self.out.push(t)
                                 None -> ()
                     "line" -> self.line_directive(name, line, fi)
@@ -299,22 +370,98 @@ impl Pp
                         self.fail(name.span, s"unknown preprocessing directive '#${shown}'")
     end directive
 
+    // The pragma `line`: its first token is the `pragma` of a directive or a `_Pragma` operator, and
+    // the rest are the pragma's words, never none. The answer is the token it leaves for the parser,
+    // when it leaves one; a pragma cmit does not read is dropped. `after` is the place past the last
+    // word, where a diagnostic of a missing one stands.
+    pragma(*self, line: Buf[Token], after: Span) -> Option[Token]
+        val word = if line[1].kind == Kind.Ident then line[1].text else ""
+
+        word match
+            "once" ->
+                self.once.push(normalize(self.sources.name(self.stack[self.stack.len() - 1])))
+                None
+            "pack" -> self.pack_pragma(line)
+            "push_macro" | "pop_macro" ->
+                self.macro_pragma(line)
+                None
+            "STDC" ->
+                var words: Buf[string] = buf()
+                var spans: Buf[Span] = buf()
+
+                for k in 2..<line.len()
+                    words.push(line[k].text)
+                    spans.push(line[k].span)
+
+                self.stdc_pragma(words, spans, after)
+            _ -> None
+    end pragma
+
+    // `#pragma push_macro("X")`, which saves `X`'s definition, or that it has none, and
+    // `#pragma pop_macro("X")`, which restores what was saved last; MSVC's, which GCC and clang have
+    // too. The words after the name are macro-expanded, as clang expands them, and any past the `)`
+    // are ignored. The name is whatever the string holds between its quotes.
+    macro_pragma(*self, line: Buf[Token])
+        val at = line[1].span
+        val push = line[1].text == "push_macro"
+        var rest: Buf[Token] = buf()
+
+        for k in 2..<line.len()
+            rest.push(line[k])
+
+        rest = self.expand(rest)
+
+        if rest.len() < 3 || !rest[0].is_punct("(") || rest[1].kind != Kind.Str || !rest[1].text.starts_with("\"") ||
+                !rest[2].is_punct(")") then
+            self.fail(at, s"pragma ${line[1].text} requires a parenthesized string")
+            return
+
+        val name = rest[1].text[1..<rest[1].text.len - 1]
+
+        if push then
+            val saved = self.macros.get(name) match
+                Some(m) ->
+                    var kept = m
+
+                    kept.redefinable = true
+                    self.macros.put(name, kept)
+                    Some(kept)
+                None -> None
+
+            self.pushed.push(PushedMacro(name, saved))
+            return
+
+        var k = self.pushed.len()
+
+        while k > 0
+            k -= 1
+
+            if self.pushed[k].name == name then
+                self.pushed.remove(k).macro match
+                    Some(m) -> self.macros.put(name, m)
+                    None -> self.macros.remove(name)
+
+                return
+
+        self.report.add(warning(at, s"pragma pop_macro could not pop '${name}', no matching push_macro"))
+    end macro_pragma
+
     // `#pragma pack` (D768), as clang reads it: `pack(n)` caps each later struct member's alignment at
     // `n`, one of 1, 2, 4, 8 and 16; `pack()` lifts the cap; `pack(push)` and `pack(push, n)` save the
     // cap before setting one, `pack(pop)` and `pack(pop, n)` take the saved one back before setting
     // one; `pack(show)` tells the cap as a warning. Each change goes to the parser as a token no source
     // can spell (`PACK_MARK`) and then the cap. A malformed one is warned of in clang's words and
     // changes nothing; so is a label, which cmit does not keep.
-    pack_pragma(*self, line: Buf[Token])
+    pack_pragma(*self, line: Buf[Token]) -> Option[Token]
         val at = line[1].span
 
         if line.len() < 3 || !line[2].is_punct("(") then
             self.report.add(warning(at, "missing '(' after '#pragma pack' - ignoring"))
-            return
+            return None
 
         if !line[line.len() - 1].is_punct(")") || line.len() < 4 then
             self.report.add(warning(at, "missing ')' after '#pragma pack' - ignoring"))
-            return
+            return None
 
         var words: Buf[Token] = buf()
 
@@ -330,7 +477,7 @@ impl Pp
             value = Some(words[0])
         elif words[0].is_ident("show") && words.len() == 1 then
             self.report.add(warning(words[0].span, s"value of #pragma pack(show) == ${self.pack}"))
-            return
+            return None
         elif words[0].is_ident("push") || words[0].is_ident("pop") then
             if words.len() == 3 && words[1].is_punct(",") && words[2].kind == Kind.Number then
                 value = Some(words[2])
@@ -338,18 +485,18 @@ impl Pp
                 val shown = if words.len() >= 3 && words[2].kind == Kind.Ident then s"a label, '${words[2].text}', in '#pragma pack' is not kept" else "expected an alignment after ',' in '#pragma pack'"
 
                 self.report.add(warning(words[0].span, s"${shown} - ignoring"))
-                return
+                return None
 
             if words[0].is_ident("push") then
                 self.pack_stack.push(self.pack)
             elif self.pack_stack.is_empty() then
                 self.report.add(warning(words[0].span, "#pragma pack(pop, ...) failed: stack empty"))
-                if value.is_none() then return
+                if value.is_none() then return None
             else
                 next = self.pack_stack.pop().unwrap()
         else
             self.report.add(warning(words[0].span, "unknown action for '#pragma pack' - ignoring"))
-            return
+            return None
 
         value match
             Some(v) ->
@@ -359,13 +506,13 @@ impl Pp
 
                 if n != 1 && n != 2 && n != 4 && n != 8 && n != 16 then
                     self.report.add(warning(v.span, "expected #pragma pack parameter to be '1', '2', '4', '8', or '16'"))
-                    return
+                    return None
 
                 next = n
             None -> ()
 
         self.pack = next
-        self.out.push(Token(Kind.Ident, s"${PACK_MARK}${if next == 0 then "" else s"${next}"})", at, true, false, ""))
+        Some(Token(Kind.Ident, s"${PACK_MARK}${if next == 0 then "" else s"${next}"})", at, true, false, ""))
     end pack_pragma
 
     // A standard pragma, `#pragma STDC` then `words` (C17 §6.10.6p2): `FENV_ACCESS`, `FP_CONTRACT` or
@@ -410,6 +557,9 @@ impl Pp
         var n: u64 = 0
 
         for c in digits.text.bytes
+            // C23's digit separators count for nothing (§6.10.6p4).
+            if c == u8('\'') then continue
+
             if !is_digit(c) then
                 self.fail(digits.span, s"'#line' takes a line number in decimal digits alone, not '${digits.text}'")
                 return
@@ -432,8 +582,12 @@ impl Pp
                 self.fail(s.span, s"'#line' takes the file name in a string literal, not '${s.text}'")
                 return
 
-            decode_quoted(s.text) match
-                Ok(b) -> file = Some(from_utf8_lossy(b.view()))
+            encoding_problem(s, true) match
+                Some(d) -> self.report.add(d)
+                None -> ()
+
+            decode_quoted(s.text, c23 = self.target.std.at_least(CStd.C23)) match
+                Ok(b) -> file = Some(source_text(b.view()))
                 Err((m, _)) ->
                     self.fail(s.span, m)
                     return
@@ -624,7 +778,7 @@ impl Pp
 
         self.macros.get(id.text) match
             Some(old) ->
-                if !same_macro(old, m) then
+                if !old.redefinable && !same_macro(old, m) then
                     self.report.add(error(id.span, s"'${id.text}' redefined with a different body")
                         .with_note(s"its first definition is at ${self.sources.where(old.span.start)}"))
             None -> ()
@@ -822,12 +976,14 @@ impl Pp
         None
     end header_name
 
-    // The file `path` names, as included from file `fi`: an absolute path itself; a quoted one first
-    // beside `fi`; then each of `dirs` in turn — after the one `fi` was found in, when `next`. Its
-    // path, its text, and the index of the directory it was found in.
-    private search(*self, path: string, quoted: bool, fi: usize, next: bool) -> Option[(string, string, Option[usize])]
+    // The file whose name is spelled `spelled`, as included from file `fi`: an absolute path itself; a
+    // quoted one first beside `fi`; then each of `dirs` in turn — after the one `fi` was found in, when
+    // `next`. Its path, its text, and the index of the directory it was found in.
+    private search(*self, spelled: string, quoted: bool, fi: usize, next: bool) -> Option[(string, string, Option[usize])]
+        val path = source_path(spelled)?
+
         if path.starts_with("/") then
-            return self.reader.read(path) match
+            return self.read(path) match
                 Some(text) -> Some((path, text, None))
                 None -> None
 
@@ -836,7 +992,7 @@ impl Pp
         if quoted && from.is_none() then
             val beside = normalize(path_join(parent(self.sources.name(fi)).unwrap_or(""), path))
 
-            self.reader.read(beside) match
+            self.read(beside) match
                 Some(text) -> return Some((beside, text, None))
                 None -> ()
 
@@ -847,7 +1003,7 @@ impl Pp
         for k in first..<self.dirs.len()
             val p = normalize(path_join(self.dirs[k], path))
 
-            self.reader.read(p) match
+            self.read(p) match
                 Some(text) -> return Some((p, text, Some(k)))
                 None -> ()
 
@@ -880,6 +1036,8 @@ impl Pp
             self.report.add(d)
             return
 
+        if self.guarded(path) then return
+
         val fi = self.sources.add(path, text)
 
         dir match
@@ -893,13 +1051,8 @@ impl Pp
 
     // `input` with every macro in it expanded.
     expand(*self, input: Buf[Token]) -> Buf[Token]
-        var stack: Buf[Token] = buf()
+        var stack = Feed(input)
         var out: Buf[Token] = buf()
-        var k = input.len()
-
-        while k > 0
-            k -= 1
-            stack.push(input[k])
 
         loop
             val t = stack.pop() match
@@ -944,43 +1097,48 @@ impl Pp
                     Some(p) -> p.name
                     None -> ""
 
-                out.push(Token(Kind.Str, write_c_string(name.bytes), t.span, t.bol, t.space, t.hide))
+                out.push(Token(Kind.Str, write_c_string(source_bytes(name)), t.span, t.bol, t.space, t.hide))
                 continue
 
             // A compiler query with a name in parentheses is answered wherever it stands, as clang's
             // built-in macros are, not only in a condition: the SDK's `XPC_ATTRIBUTE` pastes the
             // answer of `__has_attribute` into a macro's name (D764). One written any other way is left
             // for a condition to refuse.
-            if is_query(t.text) && stack.len() >= 3 && top(stack, 0).is_punct("(") && top(stack, 1).kind == Kind.Ident &&
-                    top(stack, 2).is_punct(")") then
-                stack.pop()
+            if is_query(t.text) && !stack.is_empty() && top(stack, 0).is_punct("(") then
+                var inner: Buf[Token] = buf()
+                var depth = 1
+                var k = 1
 
-                val value = query_value(t.text, stack.pop().unwrap().text)
+                while k < stack.len()
+                    val u = top(stack, k)
 
-                stack.pop()
-                out.push(Token(Kind.Number, query_number(value), t.span, t.bol, t.space, t.hide))
-                continue
+                    if u.is_punct("(") then depth += 1
+                    elif u.is_punct(")") then depth -= 1
 
-            // `__has_c_attribute(prefix::name)`: the name is two colons and an identifier longer.
-            if is_query(t.text) && stack.len() >= 6 && top(stack, 0).is_punct("(") && top(stack, 1).kind == Kind.Ident &&
-                    top(stack, 2).is_punct(":") && top(stack, 3).is_punct(":") && top(stack, 4).kind == Kind.Ident &&
-                    top(stack, 5).is_punct(")") then
-                stack.pop()
+                    if depth == 0 then break
 
-                val prefix = stack.pop().unwrap().text
+                    inner.push(u)
+                    k += 1
 
-                stack.pop()
-                stack.pop()
+                val asked = if depth == 0 then self.query_operand(t.text, inner) else None
 
-                val value = query_value(t.text, prefix + "::" + stack.pop().unwrap().text)
+                asked match
+                    Some(n) ->
+                        for _ in 0..k do stack.pop()
 
-                stack.pop()
-                out.push(Token(Kind.Number, query_number(value), t.span, t.bol, t.space, t.hide))
-                continue
+                        out.push(Token(Kind.Number, query_number(query_value(t.text, n)), t.span, t.bol, t.space, t.hide))
+                        continue
+                    None -> ()
 
             // `_Pragma` whose operand is not yet a string literal: the operand expanded first, as GCC
             // and clang expand it (the SDK's `__API_D_BEGIN` stringifies its pragma with a macro), which
             // must then be one string literal (D788).
+            // In a macro argument expanded before its substitution `_Pragma` is left as written, to act
+            // where the argument is put, once for each place and not at all for none, as in clang.
+            if t.text == "_Pragma" && self.in_argument then
+                out.push(t)
+                continue
+
             if t.text == "_Pragma" && !stack.is_empty() && top(stack, 0).is_punct("(") && !pragma_operator_follows(stack) then
                 val open = stack.pop().unwrap()
                 var inner: Buf[Token] = buf()
@@ -1021,21 +1179,33 @@ impl Pp
             if t.text == "_Pragma" && pragma_operator_follows(stack) then
                 stack.pop()
 
-                val words = pragma_words(stack.pop().unwrap().text)
+                val words = lex_text(destringize(stack.pop().unwrap().text), self.target.std)
 
                 stack.pop()
 
-                // `_Pragma("STDC …")` is the directive's standard pragma (C17 §6.10.9p1).
-                if !words.is_empty() && words[0] == "STDC"
-                    // Every diagnostic points at the operator, as clang's do.
-                    var rest: Buf[string] = buf()
-                    var spans: Buf[Span] = buf()
+                // The operator's place at the head of a line passes to the token after it.
+                if t.bol && !stack.is_empty()
+                    var next = stack.pop().unwrap()
 
-                    for k in 1..<words.len()
-                        rest.push(words[k])
-                        spans.push(t.span)
+                    next.bol = true
+                    stack.push(next)
 
-                    self.stdc_pragma(rest, spans, t.span) match
+                // The string's words are read as a directive's (C17 §6.10.9p1), and every diagnostic
+                // of them points at the operator, as clang's do.
+                var line: Buf[Token] = buf()
+
+                line.push(t)
+
+                for k in 0..<words.len()
+                    if words[k].kind == Kind.End then break
+
+                    var w = words[k]
+
+                    w.span = t.span
+                    line.push(w)
+
+                if line.len() > 1 then
+                    self.pragma(line, t.span) match
                         Some(p) -> out.push(p)
                         None -> ()
 
@@ -1116,7 +1286,11 @@ impl Pp
             var expanded: Buf[Buf[Token]] = buf()
 
             for i in 0..<args.len()
+                val outer = self.in_argument
+
+                self.in_argument = true
                 expanded.push(self.expand(args[i]))
+                self.in_argument = outer
 
             push_all(&stack, self.subst(m, args, expanded, add_hide(intersect(t.hide, rp.hide), m.name), t))
 
@@ -1301,26 +1475,12 @@ impl Pp
             // `__has_include(name)` and `__has_include_next(name)` (C23 §6.10.1, clang's before it):
             // 1 when the file is found as `#include` or `#include_next` would find it.
             if t.is_ident("__has_include") || t.is_ident("__has_include_next") then
-                var close = i + 2
-
-                while close < line.len() && !line[close].is_punct(")")
-                    close += 1
-
-                if i + 1 >= line.len() || !line[i + 1].is_punct("(") || close >= line.len() || close == i + 2 then
-                    self.fail(t.span, s"'${t.text}' needs a file name in parentheses")
-                    return false
-
-                var inner: Buf[Token] = buf()
-
-                for k in i + 2..<close
-                    inner.push(line[k])
-
-                val yes = self.header_name(inner, t.text) match
-                    Some((path, quoted)) -> self.search(path, quoted, self.stack[self.stack.len() - 1], t.text == "__has_include_next").is_some()
+                val (yes, next) = self.has_include(line, i) match
+                    Some(a) -> a
                     None -> return false
 
                 pre.push(Token(Kind.Number, if yes then "1" else "0", t.span, false, t.space, ""))
-                i = close + 1
+                i = next
                 continue
 
             if t.is_ident("__has_embed") then
@@ -1359,8 +1519,8 @@ impl Pp
             self.fail(name.span, s"'#${name.text}' has no expression")
             return false
 
-        // A query is answered before expansion, so its operand is never a macro's, and again after it,
-        // where a macro's body held one.
+        // A query is answered before expansion, so that only one that expands its operand reads a
+        // macro there, and again after it, where a macro's body held one.
         val asked = self.answer_queries(pre) match
             Some(a) -> a
             None -> return false
@@ -1377,13 +1537,94 @@ impl Pp
         val queried = self.answer_queries(answered) match
             Some(a) -> a
             None -> return false
-        // A `__has_embed` a macro's body held.
-        val toks = self.answer_embeds(queried) match
+        // A `__has_embed` or a `__has_include` a macro's body held.
+        val embeds = self.answer_embeds(queried) match
+            Some(a) -> a
+            None -> return false
+        val toks = self.answer_includes(embeds) match
             Some(a) -> a
             None -> return false
 
         eval_condition(toks, name.span, &self.report, self.target)
     end eval_if
+
+    // The answer to the `__has_include` or `__has_include_next` at `toks[at]` and the index past its
+    // `)`, or `None` after a diagnostic. An operand that is neither `"…"` nor `<…>` is expanded first,
+    // and must then be one of them (C23 §6.10.2p5).
+    has_include(*self, toks: Buf[Token], at: usize) -> Option[(bool, usize)]
+        val t = toks[at]
+        val open = at + 1
+
+        if open >= toks.len() || !toks[open].is_punct("(") then
+            self.fail(t.span, s"'${t.text}' needs a file name in parentheses")
+            return None
+
+        // A `<…>` runs to its `>`, whatever parentheses the name holds.
+        var from = open + 1
+
+        if from < toks.len() && toks[from].is_punct("<") then
+            for k in from..<toks.len()
+                if toks[k].is_punct(">") then
+                    from = k
+                    break
+
+        val close = matching(toks, from, 1).unwrap_or(toks.len())
+
+        if close >= toks.len() || close == open + 1 then
+            self.fail(t.span, s"'${t.text}' needs a file name in parentheses")
+            return None
+
+        var inner: Buf[Token] = buf()
+
+        for k in open + 1..<close
+            inner.push(toks[k])
+
+        if inner[0].kind != Kind.Str && !inner[0].is_punct("<") then inner = self.expand(inner)
+
+        if inner.is_empty() then
+            self.fail(t.span, s"'${t.text}' needs a file name in parentheses")
+            return None
+
+        val (path, quoted) = self.header_name(inner, t.text)?
+
+        Some((self.search(path, quoted, self.stack[self.stack.len() - 1], t.text == "__has_include_next").is_some(), close + 1))
+    end has_include
+
+    // `toks` with each `__has_include(…)` and `__has_include_next(…)` replaced by its answer; `None`
+    // after a diagnostic.
+    answer_includes(*self, toks: Buf[Token]) -> Option[Buf[Token]]
+        var out: Buf[Token] = buf()
+        var i = 0
+
+        while i < toks.len()
+            val t = toks[i]
+
+            if !t.is_ident("__has_include") && !t.is_ident("__has_include_next") then
+                out.push(t)
+                i += 1
+                continue
+
+            val (yes, next) = self.has_include(toks, i)?
+
+            out.push(Token(Kind.Number, if yes then "1" else "0", t.span, false, t.space, ""))
+            i = next
+
+        Some(out)
+    end answer_includes
+
+    // The name the operand `inner` of the query `query` gives, `name` or `prefix::name`, or `None`. The
+    // operand of `__has_c_attribute` is expanded first (C23 §6.10.2p7), and clang expands
+    // `__has_attribute`'s too; the other queries' operands are read as written.
+    query_operand(*self, query: string, inner: Buf[Token]) -> Option[string]
+        val made = if query == "__has_c_attribute" || query == "__has_attribute" then self.expand(inner) else inner
+
+        if made.len() == 1 && made[0].kind == Kind.Ident then return Some(made[0].text)
+
+        if made.len() == 4 && made[0].kind == Kind.Ident && made[1].is_punct(":") && made[2].is_punct(":") && made[3].kind == Kind.Ident then
+            return Some(made[0].text + "::" + made[3].text)
+
+        None
+    end query_operand
 
     // `toks`, a condition's expanded tokens, with each `defined X` and `defined ( X )` a macro's body
     // made replaced by 1 or 0 (D763). C17 §6.10.1p4 leaves such a `defined` undefined; GCC and clang
@@ -1433,21 +1674,19 @@ impl Pp
                 i += 1
                 continue
 
-            // `prefix::name` is the name of a `__has_c_attribute` that is five tokens long.
-            val prefixed = i + 6 < toks.len() && toks[i + 1].is_punct("(") && toks[i + 2].kind == Kind.Ident && toks[i + 3].is_punct(":") &&
-                toks[i + 4].is_punct(":") && toks[i + 5].kind == Kind.Ident && toks[i + 6].is_punct(")")
+            val close = if i + 1 < toks.len() && toks[i + 1].is_punct("(") then matching(toks, i + 2, 1) else None
+            var inner: Buf[Token] = buf()
 
-            if prefixed then
-                out.push(Token(Kind.Number, query_number(query_value(t.text, toks[i + 2].text + "::" + toks[i + 5].text)), t.span, false, t.space, ""))
-                i += 7
-                continue
+            for k in i + 2..<close.unwrap_or(0)
+                inner.push(toks[k])
 
-            if i + 3 >= toks.len() || !toks[i + 1].is_punct("(") || toks[i + 2].kind != Kind.Ident || !toks[i + 3].is_punct(")") then
-                self.fail(t.span, s"'${t.text}' needs a name in parentheses")
-                return None
+            self.query_operand(t.text, inner) match
+                Some(asked) -> out.push(Token(Kind.Number, query_number(query_value(t.text, asked)), t.span, false, t.space, ""))
+                None ->
+                    self.fail(t.span, s"'${t.text}' needs a name in parentheses")
+                    return None
 
-            out.push(Token(Kind.Number, query_number(query_value(t.text, toks[i + 2].text)), t.span, false, t.space, ""))
-            i += 4
+            i = close.unwrap() + 1
 
         Some(out)
     end answer_queries
@@ -1467,6 +1706,21 @@ private val va_opt = "__VA_OPT__"
 
 // What the use of `__VA_OPT__` anywhere else is told.
 private val va_opt_misplaced = "__VA_OPT__ can only appear in the expansion of a variadic macro"
+
+// The index at or after `from` of the `)` that closes the last of `depth` open parentheses, or `None`.
+private matching(toks: Buf[Token], from: usize, depth: usize) -> Option[usize]
+    var open = depth
+
+    for k in from..<toks.len()
+        if toks[k].is_punct("(") then
+            open += 1
+        elif toks[k].is_punct(")") then
+            open -= 1
+
+            if open == 0 then return Some(k)
+
+    None
+end matching
 
 // The index of the `)` closing the `(` at `body[open]`, in a body `va_opt_ok` passed.
 private closing(body: Buf[Token], open: usize) -> usize
@@ -1515,8 +1769,32 @@ private is_feature_macro(name: string) -> bool = name match
 
 private plural(n: usize) -> string = if n == 1 then "" else "s"
 
-// The token `n` from the top of `stack`.
-private top(stack: Buf[Token], n: usize) -> Token = stack[stack.len() - 1 - n]
+// The tokens an expansion still has to read: those macros made, the next on top, and then those of
+// `run` from `at` on. A run is read where it is, so a token no macro touches is never put on a stack.
+struct Feed
+    run: Buf[Token]
+    at: usize = 0
+    made: Buf[Token] = buf()
+
+    len(self) -> usize = self.made.len() + (self.run.len() - self.at)
+
+    is_empty(self) -> bool = self.made.is_empty() && self.at >= self.run.len()
+
+    push(*self, t: Token) = self.made.push(t)
+
+    pop(*self) -> Option[Token]
+        if !self.made.is_empty() then return self.made.pop()
+
+        if self.at >= self.run.len() then return None
+
+        self.at += 1
+        Some(self.run[self.at - 1])
+    end pop
+end Feed
+
+// The token `n` past the next one `stack` has.
+private top(stack: Feed, n: usize) -> Token =
+    if n < stack.made.len() then stack.made[stack.made.len() - 1 - n] else stack.run[stack.at + n - stack.made.len()]
 
 // What a standard pragma becomes for the parser: an identifier no source can spell, this and then its
 // name and switch, `#pragma STDC FENV_ACCESS ON` (D550).
@@ -1526,42 +1804,34 @@ val PRAGMA_MARK = "#pragma STDC "
 // (D768): `#pragma pack(4)`, which is also what `-E` writes.
 val PACK_MARK = "#pragma pack("
 
-// The words of `_Pragma`'s string literal `lit`, its quotes removed and `\"` and `\\` read as the
-// characters they escape (C17 §6.10.9p1), split at white space.
-private pragma_words(lit: string) -> Buf[string]
-    var words: Buf[string] = buf()
-    var word = ""
-    var k: usize = 1
+// The text of `_Pragma`'s string literal `lit`: its prefix and quotes removed, and `\"` and `\\` read
+// as the characters they escape (C17 §6.10.9p1).
+private destringize(lit: string) -> string
+    var text: Buf[u8] = buf()
+    var k: usize = 0
     val last = lit.len - 1
 
-    while k < last
-        var c = lit.bytes[k]
-
-        if c == u8('\\') && k + 1 < last && (lit.bytes[k + 1] == u8('"') || lit.bytes[k + 1] == u8('\\'))
-            k += 1
-            c = lit.bytes[k]
-
-        if c == u8(' ') || c == u8('\t')
-            if word != "" then words.push(word)
-
-            word = ""
-        else
-            word = word + lit[k..k]
-
+    while lit.bytes[k] != u8('"')
         k += 1
 
-    if word != "" then words.push(word)
+    k += 1
 
-    words
-end pragma_words
+    while k < last
+        if lit.bytes[k] == u8('\\') && k + 1 < last && (lit.bytes[k + 1] == u8('"') || lit.bytes[k + 1] == u8('\\')) then k += 1
+
+        text.push(lit.bytes[k])
+        k += 1
+
+    from_utf8_lossy(text.view())
+end destringize
 
 // Whether `( "…" )` is on top of `stack`, which makes a `_Pragma` before it the operator (C99
 // §6.10.9), dropped as `#pragma` is unless it is a standard pragma.
-private pragma_operator_follows(stack: Buf[Token]) -> bool =
+private pragma_operator_follows(stack: Feed) -> bool =
     stack.len() >= 3 && top(stack, 0).is_punct("(") && top(stack, 1).kind == Kind.Str && top(stack, 2).is_punct(")")
 
 // `toks` pushed onto `stack` so the first of them is read first.
-private push_all(stack: *Buf[Token], toks: Buf[Token])
+private push_all(stack: *Feed, toks: Buf[Token])
     var k = toks.len()
 
     while k > 0
@@ -1596,7 +1866,18 @@ end same_macro
 
 // -- hide sets ------------------------------------------------------------------------------------
 
-hidden(hide: string, name: string) -> bool = hide.contains(s"|${name}|")
+hidden(hide: string, name: string) -> bool
+    val b = hide.bytes
+    var start = 1
+
+    for i in 1..<b.len
+        if b[i] == u8('|') then
+            if b[start..<i] == name.bytes then return true
+
+            start = i + 1
+
+    false
+end hidden
 
 add_hide(hide: string, name: string) -> string =
     if hidden(hide, name) then hide elif hide == "" then s"|${name}|" else s"${hide}${name}|"
@@ -1610,7 +1891,7 @@ private hide_names(hide: string) -> Buf[string]
 
     while i < b.len
         if b[i] == u8('|') then
-            out.push(from_utf8_lossy(b[start..<i]))
+            out.push(hide[start..<i])
             start = i + 1
 
         i += 1
@@ -1619,6 +1900,8 @@ private hide_names(hide: string) -> Buf[string]
 end hide_names
 
 union_hide(a: string, b: string) -> string
+    if a == "" || a == b then return b
+
     var out = a
     val names = hide_names(b)
 
@@ -1629,6 +1912,8 @@ union_hide(a: string, b: string) -> string
 end union_hide
 
 intersect(a: string, b: string) -> string
+    if a == b then return a
+
     var out = ""
     val names = hide_names(a)
 

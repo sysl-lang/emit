@@ -1,6 +1,7 @@
 module sh.sysl.emit.cmit
 
 import sysl.container.{Map, map}
+import sysl.math.min
 import sysl.math.bigint.{BigInt, from_int, from_real, from_u64, shl}
 import sh.sysl.parsing.Span
 
@@ -18,22 +19,36 @@ import sh.sysl.parsing.Span
 // so marked and no other.
 
 // One scalar of a `constexpr` object's initializer, converted to the type of the subobject it
-// initializes: its value, its floating value (and imaginary part), or null for a pointer. A bit-field's is
-// `opaque`, which no fold reads.
+// initializes: its value, its floating value (and imaginary part), or null for a pointer. A bit-field's has
+// its `width`, 0 for any other, and is kept under its first bit instead (`bit_key`).
 struct CLeaf
     ty: CType
     value: Option[BigInt] = None
     fval: Option[real] = None
     ival: Option[real] = None
     nullp: bool = false
-    opaque: bool = false
+    width: u64 = 0
 end CLeaf
+
+// Where the leaves of bit-fields begin among a `constexpr` object's: past every byte offset.
+private val bit_keys: u64 = 0x4000_0000_0000_0000
+
+// The key of the leaf of a bit-field whose first bit is the object's bit `at`.
+private bit_key(at: u64) -> u64 = bit_keys + at
 
 // Whether the integer `n` is a value of the floating format `single` says (binary32 when it is, else
 // binary64) exactly.
 int_exact_in_float(n: BigInt, single: bool) -> bool = from_real(float_of_value(n, single)) match
     Some(m) -> m == n
     None -> false
+
+// Whether the integer `n` is a value of `width` bits, two's complement when `signed`.
+private fits_bits(n: BigInt, width: u64, signed: bool) -> bool
+    val top = shl(from_int(1), usize(if signed then width - 1 else width))
+
+    n < top && n >= (if signed then from_int(0) - top else from_int(0))
+
+private bits_counted(n: u64) -> string = if n == 1 then "1 bit" else s"${n} bits"
 
 impl Checker
     // -- the object -------------------------------------------------------------------------------
@@ -67,11 +82,13 @@ impl Checker
         self.cx_name = name
         self.cx_at = at
         self.cx_off = 0
-        self.cx_bits = false
+        self.cx_field = None
         self.cx_src = None
         self.cx_failed = false
         self.cx_opaque = false
         self.cx_leaves = map()
+        self.cx_places = Places()
+        self.cx_unions = UnionsHeld()
     end cx_begin
 
     // Ends it: the object `idx` keeps what was folded, unless an initializer is missing or was refused.
@@ -96,10 +113,13 @@ impl Checker
     end cx_end
 
     // `constexpr` objects have no `extern` and no definition without a constant initializer (§6.7.2p4).
-    cx_not_constant(*self)
+    // `why` says what else is wrong with one that there is.
+    cx_not_constant(*self, why: string = "")
         val what = if self.cx_name == "" then "compound literal" else s"variable '${self.cx_name}'"
+        val reason = if why == "" then "" else s": ${why}"
 
-        self.cx_refuse(self.cx_at, s"constexpr ${what} must be initialized by a constant expression")
+        self.cx_refuse(self.cx_at, s"constexpr ${what} must be initialized by a constant expression${reason}")
+    end cx_not_constant
 
     cx_refuse(*self, at: Span, message: string)
         self.err(at, message)
@@ -120,19 +140,127 @@ impl Checker
 
     // -- the initializer --------------------------------------------------------------------------
 
-    // Enters the subobject `off` bytes into the current one, whose bit-field-ness is `bits`; answers what
-    // `cx_leave` puts back.
-    cx_enter(*self, off: u64, bits: bool) -> (u64, bool)
-        val saved = (self.cx_off, self.cx_bits)
+    // Enters the array element `off` bytes into the current subobject; answers what `cx_leave` puts back.
+    cx_enter(*self, off: u64) -> (u64, Option[(u64, u64)])
+        val saved = (self.cx_off, self.cx_field)
 
         self.cx_off += off
-        self.cx_bits = bits
+        self.cx_field = None
         saved
     end cx_enter
 
-    cx_leave(*self, saved: (u64, bool))
+    // Enters the member numbered `k` of the current subobject, the record `id` that `ty` is. A union holds
+    // the member last initialized: entering another drops what the one before it was given.
+    cx_enter_member(*self, ty: CType, id: usize, k: usize) -> (u64, Option[(u64, u64)])
+        val rec = self.tables.records[id]
+        val m = rec.members[k]
+        val saved = (self.cx_off, self.cx_field)
+
+        if self.cx && rec.is_union then self.cx_enter_union(ty, id, k)
+
+        self.cx_field = m.width match
+            Some(w) -> Some((self.cx_off * 8 + m.bit, w))
+            None -> None
+        self.cx_off += m.offset
+        saved
+    end cx_enter_member
+
+    cx_leave(*self, saved: (u64, Option[(u64, u64)]))
         self.cx_off = saved.0
-        self.cx_bits = saved.1
+        self.cx_field = saved.1
+
+    // Drops what an earlier initializer gave the current subobject, of type `ty`, which one of its own now
+    // initializes whole (§6.7.11p20): `{ .s = { 1, 2 }, .s = { 3 } }` leaves the second member 0, as a leaf
+    // that is not there is. A bit-field drops its own leaf alone, since others share its bytes.
+    cx_restart(*self, ty: CType)
+        if !self.cx then return
+
+        self.cx_field match
+            Some((at, w)) -> self.cx_clear(at, w)
+            None ->
+                val n = self.tables.size_of(ty).unwrap_or(0)
+
+                self.cx_clear(self.cx_off * 8, n * 8)
+                self.cx_unions.forget(self.tables, ty, self.cx_off, n)
+    end cx_restart
+
+    // Drops the leaves with a bit among the `len` from the object's bit `at` on, the bits of a subobject. A
+    // leaf that begins before them has none of them but where a union's copied parts lie under another
+    // member's, and no leaf of that object is read (`cx_enter_union`).
+    private cx_clear(self, at: u64, len: u64)
+        if len == 0 then return
+
+        val from = at / 8
+
+        for (off, key) in self.cx_places.take(from, (at + len + 7) / 8 - from)
+            if self.meets(key, self.cx_leaves.get(key).unwrap(), at, len) then self.cx_leaves.remove(key)
+            else self.cx_places.put(off, key)
+    end cx_clear
+
+    // Puts `leaf` under `key`, at the object's byte `off`.
+    private cx_put(self, key: u64, off: u64, leaf: CLeaf)
+        if !self.cx_leaves.has(key) then self.cx_places.put(off, key)
+
+        self.cx_leaves.put(key, leaf)
+
+    // Whether the leaf under `key` shares a bit with the `len` bits from the object's bit `at`.
+    private meets(self, key: u64, leaf: CLeaf, at: u64, len: u64) -> bool
+        val (first, n) = self.leaf_bits(key, leaf)
+
+        first < at + len && at < first + n
+    end meets
+
+    // The first bit in its object of the leaf under `key`, and how many it has.
+    leaf_bits(self, key: u64, leaf: CLeaf) -> (u64, u64) =
+        if leaf.width > 0 then (key - bit_keys, leaf.width) else (key * 8, self.tables.size_of(leaf.ty).unwrap_or(0) * 8)
+
+    // Whether `raw` is a `constexpr` object, or an aggregate part of one, whose every byte the folded
+    // leaves give: a union's member that a larger leaf of another member reaches out of is not.
+    cx_whole(self, raw: EInfo) -> bool
+        val i = raw.cobj match
+            Some(i) -> i
+            None -> return false
+        val leaves = self.syms[i].leaves match
+            Some(l) -> l
+            None -> return false
+        val at = raw.coff * 8
+        val len = self.tables.size_of(raw.ty).unwrap_or(0) * 8
+
+        for (key, leaf) in leaves
+            val (first, n) = self.leaf_bits(key, leaf)
+
+            if self.meets(key, leaf, at, len) && (first < at || first + n > at + len) then return false
+
+        true
+    end cx_whole
+
+    // Keeps `leaf` as the current subobject's.
+    private cx_keep(*self, leaf: CLeaf)
+        self.cx_field match
+            Some((at, w)) ->
+                var x = leaf
+
+                x.width = w
+                self.cx_put(bit_key(at), at / 8, x)
+            None -> self.cx_put(self.cx_off, self.cx_off, leaf)
+    end cx_keep
+
+    // The current subobject, the union `ty` of record `id`, takes its member `m`: what another member was
+    // given is forgotten, since a union holds one. One that holds leaves and no member was copied whole:
+    // which member they are of is not known, so its parts are read from memory and not folded.
+    private cx_enter_union(*self, ty: CType, id: usize, m: usize)
+        self.cx_unions.held(self.cx_off, id) match
+            Some(held) ->
+                if held == u64(m) then return
+
+                self.cx_restart(ty)
+            None ->
+                for (off, key) in self.cx_places.take(self.cx_off, self.tables.size_of(ty).unwrap_or(0))
+                    self.cx_places.put(off, key)
+                    self.cx_opaque = true
+
+        self.cx_unions.hold(self.cx_off, id, u64(m))
+    end cx_enter_union
 
     // The initializer `v`, written `e`, of the scalar subobject of type `ty` (qualified as the object
     // made it): refused where it is no constant, or not exactly a value of that type (§6.7.2p5–p7), and
@@ -142,9 +270,14 @@ impl Checker
             self.cx_failed = true
             return
 
+        // The value of a constant expression is in the range of its type (§6.6p4).
+        if v.undef != 0 then
+            self.cx_not_constant(self.undefined[usize(v.undef) - 1])
+            return
+
         val t = unqual(ty)
         val src = self.cx_src.unwrap_or(v.ty)
-        var leaf = CLeaf(t, opaque = self.cx_bits)
+        var leaf = CLeaf(t)
 
         if is_ptr(t) || is_nullptr(t) then
             // A pointer holds the null pointer and nothing else.
@@ -174,6 +307,14 @@ impl Checker
                 self.cx_refuse(e.span, s"constexpr initializer evaluates to ${n} which is not exactly representable in type '${self.show(ty)}'")
                 return
 
+            // A bit-field holds what its width does (§6.7.2p5), which clang cuts the value to instead.
+            self.cx_field match
+                Some((_, w)) ->
+                    if !fits_bits(n, w, k != IntKind.Bool && self.tables.target.signed(k)) then
+                        self.cx_refuse(e.span, s"constexpr initializer evaluates to ${n} which is not exactly representable in the ${bits_counted(w)} of a bit-field of type '${self.show(ty)}'")
+                        return
+                None -> ()
+
             leaf.value = Some(n)
         elif is_fp(t) then
             val single = self.tables.target.single(float_kind(t))
@@ -195,7 +336,7 @@ impl Checker
         else
             return
 
-        self.cx_leaves.put(self.cx_off, leaf)
+        self.cx_keep(leaf)
     end cx_scalar
 
     // The two parts of the arithmetic constant `v` as the format `single` has them, each beside the value
@@ -244,45 +385,106 @@ impl Checker
     end cx_inexact
 
     // The aggregate `ty` initialized by the expression `raw`, an object of the same type: a `constexpr`
-    // object's leaves are copied; any other leaves the parts unfolded.
-    cx_record(*self, raw: EInfo, ty: CType)
-        val i = raw.cobj match
-            Some(i) -> i
-            None ->
-                self.cx_opaque = true
-                return
-        val leaves = self.syms[i].leaves match
-            Some(l) -> l
-            None ->
-                self.cx_opaque = true
-                return
+    // object's leaves are copied when `raw` is `folded` (`cx_whole`). Any other leaves the parts of an
+    // object of automatic storage unfolded, to be copied as the program runs; a static one takes a
+    // structure or union constant alone (§6.6p9).
+    cx_record(*self, raw: EInfo, ty: CType, folded: bool, is_static: bool)
+        self.cx_restart(ty)
 
-        for b in 0..<self.tables.size_of(ty).unwrap_or(0)
-            leaves.get(raw.coff + b) match
-                Some(l) -> self.cx_leaves.put(self.cx_off + b, l)
-                None -> ()
+        if !folded then
+            if is_static then self.cx_not_constant() else self.cx_opaque = true
+
+            return
+
+        val leaves = self.syms[raw.cobj.unwrap()].leaves.unwrap()
+        val size = self.tables.size_of(raw.ty).unwrap_or(0)
+
+        for (key, leaf) in leaves
+            if self.meets(key, leaf, raw.coff * 8, size * 8) then
+                if leaf.width > 0 then
+                    val at = key - bit_keys - raw.coff * 8 + self.cx_off * 8
+
+                    self.cx_put(bit_key(at), at / 8, leaf)
+                else
+                    val off = key - raw.coff + self.cx_off
+
+                    self.cx_put(off, off, leaf)
     end cx_record
 
-    // The characters of the string literal `e` initializing the array `ty`: one leaf for each.
+    // The characters of the string literal `e` initializing the array `ty`: one leaf for each the array
+    // holds. A character has its literal's own type before it is an element, so one `char` makes
+    // negative is refused in an array of `unsigned char` (§6.7.2p5), as clang refuses it.
     cx_string(*self, ty: CType, e: Expr)
-        val of = ty.kind match
-            TArray(of, _, _) -> unqual(of)
+        self.cx_restart(ty)
+
+        val (elem, len) = ty.kind match
+            TArray(of, len, _) -> (of, len)
             _ -> return
+        val of = unqual(elem)
         val kind = self.tables.int_kind(of)
+        val target = self.tables.target
 
         e.kind match
             StrLit(bytes, enc) ->
                 val size = unit_size(enc)
+                val n = u64(bytes.len() / size)
 
-                for k in 0..<(bytes.len() / size)
-                    var n = from_int(0)
+                for k in 0..<usize(min(n, len.unwrap_or(n)))
+                    var x = from_u64(code_unit(bytes, size, k))
 
-                    for j in 0..<size
-                        n = n + shl(from_int(i64(bytes[k * size + j])), 8 * j)
+                    x = target.wrap_value(self.enc_kind(enc), x)
 
-                    self.cx_leaves.put(self.cx_off + u64(k * size), CLeaf(of, value = Some(self.tables.target.wrap_value(kind, n))))
+                    if target.wrap_value(kind, x) != x then
+                        self.cx_refuse(e.span, s"constexpr initializer evaluates to ${x} which is not exactly representable in type '${self.show(elem)}'")
+                        return
+
+                    val off = self.cx_off + u64(k * size)
+
+                    self.cx_put(off, off, CLeaf(of, value = Some(x)))
             _ -> ()
     end cx_string
+
+    // `r`, the object `at` elements past where the pointer or array `e` points, with its value when `e`
+    // is a string literal moved by integer constants: `"abc"[1]`, `*L"abc"`, `*(u"abc" + 1)`. The value
+    // is an arithmetic constant, which a static initializer may hold, and not an integer constant
+    // expression (§6.6p6 names no string literal), D2326. One past the terminator has none.
+    literal_element(self, r: EInfo, e: Expr, at: BigInt) -> EInfo
+        var cur = e
+        var off = at
+
+        loop
+            cur.kind match
+                StrLit(bytes, enc) ->
+                    val size = unit_size(enc)
+                    val n = from_u64(u64(bytes.len() / size))
+
+                    if off.sign() < 0 || off > n then return r
+
+                    val unit = if off == n then 0 else code_unit(bytes, size, usize(low_u64(off)))
+                    var out = r
+
+                    out.value = Some(self.tables.target.wrap_value(self.tables.int_kind(unqual(r.ty)), from_u64(unit)))
+                    out.arith = true
+
+                    return out
+                Binary(op, a, b) if op == "+" || op == "-" ->
+                    val (p, k) = if self.points(a) then (a, b) else (b, a)
+                    val moved = self.nodes.get(k.kind) match
+                        Some(i) -> self.typed[i].value
+                        None -> None
+
+                    moved match
+                        Some(v) -> off = if op == "-" then off - v else off + v
+                        None -> return r
+
+                    cur = p
+                _ -> return r
+    end literal_element
+
+    // Whether the checked expression `e` is a pointer or an array.
+    private points(self, e: Expr) -> bool = self.nodes.get(e.kind) match
+        Some(i) -> is_ptr(self.typed[i].ty) || is_array(self.typed[i].ty)
+        None -> false
 
     // -- the uses ---------------------------------------------------------------------------------
 
@@ -332,26 +534,28 @@ impl Checker
         out.cobj = Some(i)
         out.coff = b.coff + m.offset
 
-        if m.width.is_some() then return out
-
-        self.cx_read(out)
+        self.cx_read(out, if m.width.is_some() then Some(b.coff * 8 + m.bit) else None)
     end constexpr_member
 
     // `r`, a part of a `constexpr` object, with the value the object's initializer gave it when it is a
-    // scalar and nothing says otherwise: a bit-field, or a union's other member than the one set.
-    private cx_read(*self, r: EInfo) -> EInfo
+    // scalar and nothing says otherwise: a union whose member set is another than the one read. `field` is
+    // the first bit of a bit-field.
+    private cx_read(*self, r: EInfo, field: Option[u64] = None) -> EInfo
         val t = unqual(r.ty)
 
-        if r.bits.is_some() || !is_scalar(t) then return r
+        if !is_scalar(t) then return r
 
         val leaves = self.syms[r.cobj.unwrap()].leaves.unwrap()
+        val key = field match
+            Some(at) -> bit_key(at)
+            None -> r.coff
         var out = r
 
         out.cfold = true
 
-        leaves.get(r.coff) match
+        leaves.get(key) match
             Some(l) ->
-                if l.opaque || !self.tables.same_type(unqual(l.ty), t) then
+                if l.width != r.bits.unwrap_or(0) || !self.tables.same_type(unqual(l.ty), t) then
                     out.cfold = false
                     return out
 
@@ -360,6 +564,15 @@ impl Checker
                 out.ival = l.ival
                 out.is_null = l.nullp || (l.value.is_some() && l.value.unwrap().is_zero())
             None ->
+                // Bytes a leaf of another place covers are a union's other member's: read from memory.
+                val at = field.unwrap_or(r.coff * 8)
+                val len = r.bits.unwrap_or(self.tables.size_of(t).unwrap_or(0) * 8)
+
+                for (k, l) in leaves
+                    if self.meets(k, l, at, len) then
+                        out.cfold = false
+                        return out
+
                 if is_integer(t) then
                     out.value = Some(from_int(0))
                     out.is_null = true

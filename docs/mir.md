@@ -165,8 +165,24 @@ Selection therefore converts only between a float register and a 32- or 64-bit o
 (Claude, 2026-12-12, D360, D361).** `ftoi` to and `itof` from an integer wider than a register call
 the table's conversion routines (`wide_convs`: compiler-rt's `__fixdfti`, `__floattidf` and their kin
 on A64), `ftoi` handing the routine only an operand in range and making the mode's out-of-range value
-around the call; an integer wider than every routine, a rounding mode other than nearest for `itof`,
-and an observed environment are refused by name (**Decided (Claude, 2026-12-18, D1783)**). A volatile
+around the call (**Decided (Claude, 2026-12-18, D1783)**). A routine rounds to nearest and raises no
+flag, so where the environment is observed, `itof` rounds otherwise, or the table has no routine, an
+integer of two limbs converts **through one limb** and calls nothing (**Decided (Claude, 2026-12-23,
+D2425, D2426)**):
+
+- `itof` shifts the integer left until its top limb has no spare sign bit, ors 1 into that limb where
+  any bit below it is set, converts the limb, and multiplies by the power of two the shift took away.
+  The limb keeps at least two bits below the significand, so the one conversion rounds as the whole
+  integer does, in whatever mode; the product is exact, or overflows where the whole conversion does.
+- `ftoi` makes one conversion to an unsigned limb raise every flag. It is given the operand's magnitude
+  below 2^l (inexact for a dropped fraction), zero for a larger magnitude in range (an integer already,
+  built from its bits by shifts), and the operand itself out of range (invalid, as no limb holds it).
+  Every other step works on the bits and raises nothing.
+
+It needs a register of the float's width, whose limb then has room under the significand, which
+holds for `f32` and `f64` on a 64-bit limb and `f32` on a 32-bit one. Any other conversion in such an
+environment is refused by the name of the routine it would call, and one with no routine for having
+none. A volatile
 access of exactly two limbs aligned to its size is the relaxed `.pair` access, one `ldp`/`stp` on A64
 (**Decided (Claude, 2026-12-18, D1782)**). Its rules:
 
@@ -519,7 +535,10 @@ every state value is live in its unit at each use, with no clobber or call betwe
 (§ SSA in MIR, D1182). After the frame pass: every frame operand is resolved, and each distance
 from the stack pointer fits the instruction that reads it (the frame checker, D194); and each
 callee-saved register a value lives in, general or floating-point, is saved by the prologue and
-restored before every return (D370). That the stack
+restored before every return (D370). An argument's `arg` is at the top of the entry, after nothing but
+other `arg`s, the copies and spill stores beside them, the prologue, and the address of a spill slot its
+store cannot encode; and nothing before it writes the register the argument waits in, which the checker
+of live values cannot see, an argument being no value before its `arg` (D2315). That the stack
 pointer is 16-aligned at every call is the frame layout's guarantee — its areas are rounded to the
 target's stack alignment — and not yet a check of its own; the interpreter of final code, like the machine, refuses an `sp`
 that is not 16-aligned where it is a base register.

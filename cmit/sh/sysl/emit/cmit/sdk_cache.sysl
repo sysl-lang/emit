@@ -1,0 +1,128 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sysl.env
+import sysl.fs.{Meta, cache_dir, is_file, make_dir_all, metadata, read_link, read_text, write_text_atomic}
+import sysl.path.{join as path_join, parent}
+import sysl.process.{capture, Exited}
+import sysl.text.str_builder
+
+// The macOS SDK `xcrun` names, remembered (D2383).
+//
+// Starting `xcrun` to ask costs more than reading `<stdio.h>`, and its answer changes only when the
+// machine's developer tools do. So the answer is kept in the user's cache directory **with the state of
+// everything `xcrun` decides it from** (`SdkQuestion.state`), and is used only while that state is what
+// it was, to the inode and the last change of each file. Selecting another Xcode, updating or removing
+// one, adding an SDK beside the answer, or another `DEVELOPER_DIR` each change the state, and then
+// `xcrun` is asked again. What cannot be remembered — no cache directory, one that cannot be written, a
+// refusal of `xcrun`'s — is asked each time.
+
+// The question asked of `xcrun`, and what its answer depends on.
+struct SdkQuestion
+    // The file the answer is remembered in; none, and it is not.
+    store: Option[string]
+    // `$DEVELOPER_DIR`, which chooses the developer directory over `xcode-select`.
+    developer_dir: Option[string]
+    // The `xcrun` a command of that name starts; none, and nothing is remembered.
+    xcrun: Option[string]
+    // What `xcode-select` keeps its choice in, and the developer directories chosen from without one.
+    places: Buf[string]
+
+    // The state of what chooses the developer directory: a line for the variable and one for each file.
+    choosers(self) -> string
+        var b = str_builder()
+
+        b.push(s"DEVELOPER_DIR=${self.developer_dir.unwrap_or("")}\n")
+
+        self.xcrun match
+            Some(p) -> b.push(file_state(p))
+            None -> ()
+
+        self.developer_dir match
+            Some(p) -> b.push(file_state(p))
+            None -> ()
+
+        for p in self.places
+            b.push(file_state(p))
+
+        b.finish()
+    end choosers
+
+    // The state of everything the answer `sdk` was decided from: the choosers', and that of the
+    // directory the SDK was chosen in, of the SDK and of its settings.
+    state(self, sdk: string) -> string =
+        self.choosers() + file_state(parent(sdk).unwrap_or("/")) + file_state(sdk) + file_state(path_join(sdk, "SDKSettings.json"))
+
+    // The answer remembered, where nothing it was decided from has changed.
+    remembered(self) -> Option[string]
+        if self.xcrun.is_none() then return None
+
+        val text = read_text(self.store?).ok()?
+        val end = text.bytes.index_of(u8('\n'))?
+        val sdk = text[0..<end]
+
+        if sdk != "" && text[end + 1..<text.len] == self.state(sdk) then Some(sdk) else None
+    end remembered
+
+    // The answer: the one remembered, or `ask`'s, remembered then.
+    answer(self, ask: &Fn() -> Option[string]) -> Option[string]
+        self.remembered() match
+            Some(sdk) -> return Some(sdk)
+            None -> ()
+
+        val before = self.choosers()
+        val sdk = ask()?
+
+        self.store match
+            // Tools changed while `xcrun` was answering leave its answer in doubt, and it is not kept.
+            Some(file) if self.xcrun.is_some() && self.choosers() == before ->
+                // An answer that cannot be kept is asked for again, and is as good.
+                make_dir_all(parent(file).unwrap_or("/")) match
+                    Ok(_) -> _ = write_text_atomic(file, sdk + "\n" + self.state(sdk))
+                    Err(_) -> ()
+            _ -> ()
+
+        Some(sdk)
+    end answer
+end SdkQuestion
+
+// What tells one state of the file `path` from another: where it leads if it is a link, since the answer
+// is spelled through it, and what is there.
+private file_state(path: string) -> string
+    val target = read_link(path).unwrap_or("")
+    val there = metadata(path).map((m) -> meta_state(m)).unwrap_or("none")
+
+    s"${path}: ${target} ${there}\n"
+end file_state
+
+private meta_state(m: Meta) -> string = s"${m.device}/${m.inode} ${m.size} ${m.modified.us} ${m.changed.us}"
+
+// The program a command `name` starts, by the directories `dirs`, a `$PATH`.
+program_on(dirs: string, name: string) -> Option[string]
+    for d in dirs.split(":")
+        val file = path_join(if d == "" then "." else d, name)
+
+        if is_file(file) then return Some(file)
+
+    None
+end program_on
+
+// The question on this machine, as this process's environment puts it.
+private sdk_question() -> SdkQuestion
+    var places: Buf[string] = buf()
+
+    for p in ["/var/db/xcode_select_link", "/var/select/developer_dir", "/Applications/Xcode.app",
+            "/Applications/Xcode.app/Contents/Developer", "/Library/Developer/CommandLineTools"]
+        places.push(p)
+
+    SdkQuestion(cache_dir().map((d) -> path_join(d, "cmit/macos-sdk")), env.get("DEVELOPER_DIR"),
+        program_on(env.get("PATH").unwrap_or(""), "xcrun"), places)
+end sdk_question
+
+// The macOS SDK `xcrun` names, or `None` where it names none.
+xcrun_sdk() -> Option[string] = sdk_question().answer(() -> ask_xcrun())
+
+private ask_xcrun() -> Option[string]
+    capture("xcrun", ["--sdk", "macosx", "--show-sdk-path"], timeout = 60000) match
+        Ok(out) -> if out.status == Exited(0) && out.text.trim() != "" then Some(out.text.trim()) else None
+        Err(_) -> None

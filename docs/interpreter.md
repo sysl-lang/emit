@@ -194,12 +194,41 @@ global defined later or a function. A poison constant leaves its bytes poison. A
 global is read-only as any constant global is; an `extern` one, with no pieces, has no bytes. A
 piece of a type not interpreted yet (a vector) ends the run as an error naming the global.
 
+## The noalias promise
+
+**Decided (Claude, 2026-12-23, D2334, D2335).** What `ir.md` § The noalias promise says is checked as it is
+said (`interp/…/alias.sysl`):
+
+- Each activation gives the pointer it receives as a `noalias` parameter a **tag** of its own, whose parent
+  is the tag the pointer had. A pointer value carries its tag beside its provenance, and a stored pointer's
+  fragments carry it too, so it goes wherever provenance goes, and nowhere else. Derived from the parameter
+  means: the tag is the parameter's or a descendant of it.
+- `ptr.from_exposed` gives a tag of another kind, which is on **neither** side of a parameter exposed before
+  the cast and outside every other.
+- Each byte keeps its **last write**: its pointer's tag, how many tags there were (so whether an activation
+  had begun), its thread and epoch, and the operation. Reads are not recorded.
+- An access is held to every tag in force that it or the last write is derived from. A write on the other
+  side ends the run:
+  `store: 4 bytes at offset 0 of @x are written through a pointer derived from noalias parameter 0 of @f,
+  and were written through one that is not at 3:1 in @f: store`. A read on the other side reads poison, and
+  the first one is kept in `Outcome.hidden`; a run that ends in item 3 or 8 after one says so
+  (`br.if: its condition is poison; a noalias promise made a read poison at …`).
+- In a run of several threads, a write is during the activation unless it happens before its start, by the
+  clocks of § Threads.
+
+**The cost.** Nothing of it exists until a run calls a function with a `noalias` parameter: an access tests
+one empty field, and a value is a word longer. A loop of loads and stores and one that moves a pointer through
+memory together retire 2.0 % more instructions than before, and 1.8 times as many with the first loop's
+parameter `noalias` as well. Nothing is recorded while no such activation is in progress, but in a run of several threads
+that may start one. The run may make 16,777,215 tags, the most a fragment holds (`Options.max_tags` sets
+fewer); a run that needs more is inconclusive: `the limit of N noalias tags was reached`.
+
 ## Undefined behaviour and traps
 
 The run ends with one of: the function's results, a **trap** (with its location and kind), or an
 **undefined-behaviour report** naming the list item, the operation, its location, and for a memory
 fault the allocation and the offset. Each item of `ir.md § Undefined behaviour` has its check below,
-and every one is built except the reserved promises of item 7:
+and every one is built except item 7's reserved promises, `nonnull` and `readonly`:
 
 | item | checked by |
 |---|---|
@@ -209,7 +238,7 @@ and every one is built except the reserved promises of item 7:
 | 4 data race | in a run of several threads, every access against the earlier ones of the same bytes, by a vector clock per thread; both accesses are named (§ Threads) |
 | 5 `unreachable` | reaching it |
 | 6 a call that does not match its callee | the call's signature against the callee's |
-| 7 a broken promise | `assume`; the ranges of a `copy` and a `memcpy` against each other; a runtime division's zero divisor and MIN / −1. `noalias`, `nonnull` and `readonly` are reserved (`ir.md` § Reserved promises and attributes, D970), so nothing checks them |
+| 7 a broken promise | `assume`; the ranges of a `copy` and a `memcpy` against each other; a runtime division's zero divisor and MIN / −1; every write against the last write of each byte and the `noalias` parameters in force (§ The noalias promise). `nonnull` and `readonly` are reserved (`ir.md` § Reserved promises and attributes, D970), so nothing checks them |
 | 8 poison in a trap mode | every operand of a `trap`-mode operation, a division's dividend and divisor included, before any overflow or zero check; the report names the first poison operand (`add.trap.s: operand 1 is poison`) |
 
 A trap's kind is `overflow` (a `trap`-mode operation), `division by zero`, `division overflow` (MIN /
@@ -441,7 +470,8 @@ EMIT can run it, holds every run to this interpreter's, and shrinks a program th
     `fill`, `alloca` with `stack.save` and `stack.restore`;
   - direct and indirect calls of helper functions, and tail calls when unlimited;
   - `if`, `loop` and `block` nested to a depth, loops carrying counters of one family (D1029),
-    escapes by `break` and `continue`;
+    loops that start, step and are tested every way the loop phase reads (D2307), escapes by `break`
+    and `continue`;
   - diamonds, switches and loops of plain blocks;
   - floats observed through their bits with NaN made one (D1015);
   - `trap` and `unreachable` in arms never taken.

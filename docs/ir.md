@@ -154,9 +154,9 @@ memory as poison, and `copy` kept whole until selection.
 ## Undefined behaviour
 
 The IR's undefined behaviour is this list and nothing else. The interpreter detects every item: 1 to 6
-and 8, and the parts of item 7 that exist (`assume`, `copy` overlap, the runtime divisions). It finds a
-data race (item 4) between any two accesses a run makes, whatever schedule made them; one that only a
-weak-memory outcome leads to it does not reach (`interpreter.md` § Threads). Item 7's `noalias`,
+and 8, and the parts of item 7 that exist (`assume`, `copy` overlap, the runtime divisions, `noalias`).
+It finds a data race (item 4) between any two accesses a run makes, whatever schedule made them; one that
+only a weak-memory outcome leads to it does not reach (`interpreter.md` § Threads). The parameter promises
 `nonnull` and `readonly` are reserved (§ Reserved promises and attributes), so nothing yet checks them.
 
 1. An access — a load, a store, a `copy`, a `fill`, or a host function's read or write — through a
@@ -173,13 +173,14 @@ weak-memory outcome leads to it does not reach (`interpreter.md` § Threads). It
 6. A call whose signature does not match the callee's definition.
 7. Breaking a promise the IR states: an `assume` whose condition is false, a `copy` (or `memcpy`) whose
    source and destination overlap, a runtime division (`__divti3` and its kin) given a zero divisor
-   or the signed MIN / −1 (D95).
+   or the signed MIN / −1 (D95), a **write** to a byte whose last write is on the other side of a
+   `noalias` parameter in force (§ The noalias promise; a *read* of such a byte is poison, not undefined).
 8. A poison operand of an operation in a `trap` mode: `add`, `sub`, `mul`, `neg` and `abs` in
    `trap.s`, `trap.u` or `trap.su`, `div.*.trap` and `rem.*.trap` (either operand), and `ftoi.*.trap`.
    Compiled code checks whatever bits the register holds, so it may trap or not, and the IR can
    promise neither a trap nor a poison result (§ Integer arithmetic).
 
-The parameter promises (`noalias`, `nonnull`, `deref`, `readonly`, `nocapture`) are not items of this
+The parameter promises `nonnull`, `deref`, `readonly` and `nocapture` are not items of this
 list yet: each joins it, with its interpreter check, when it enters the IR (§ Reserved promises and
 attributes, D970). Alias classes are not an item and promise nothing.
 
@@ -955,7 +956,58 @@ global @zero : %pair = {}, align 8
   unwinding (Control flow, D20) and `protect(strong | all)` with stack protectors
   (`aarch64.md § The frame`, D43).
 - **Parameter and result attributes** (built): `sext`, `zext` (and `sext from iN`, `zext from iN`),
-  `limb K of iN`, `byval %L` and `sret %L`.
+  `limb K of iN`, `byval %L` and `sret %L`. A definition's pointer parameter may also be `noalias`,
+  written last (`%p: ptr noalias`, `%s: byval %L noalias`, `sret %L into %d noalias`): a promise of the
+  function's body, not of its signature (§ The noalias promise).
+
+### The noalias promise
+
+**Decided (Claude, 2026-12-23, D2330–D2335).** `noalias` on a parameter of a function definition says that
+what the function writes through that pointer it does not also reach some other way. Exactly:
+
+- **Derived.** Within one activation of the function, a pointer is *derived from* the parameter when it is
+  the pointer the activation received, or was made from a derived one by an operation that keeps
+  provenance: `ptr.add`, `ptr.with_addr` (from its first operand), `select` and `freeze` (from what they
+  gave), a block's or region's parameter or result, a call and its return, and memory (a pointer stored and
+  loaded, or moved by a `copy`). Nothing else derives. A comparison does not: where `%p` equals `%q`,
+  `select %c, %q, %p` is `%q`. An integer computed from the parameter's address does not: `%q` moved by
+  `%p − %q` is `%q` still.
+- **From an address.** A pointer `ptr.from_exposed` makes may stand for one derived from any `noalias`
+  parameter **exposed** before the cast (a pointer derived from it given to `ptr.expose`, or its bytes read
+  as an integer), and is held to nothing about those. Of a parameter not exposed by then it is not derived.
+- **The promise.** While the activation lasts, take any access to a byte and the last write of that byte
+  before it. If that write was made during the activation, and one of the two is through a pointer derived
+  from the parameter and the other is not, then **a write is undefined behaviour (item 7), and a read reads
+  that byte as poison**, whatever load it is: the byte was written, so a `load.indet` chooses nothing for
+  it, and an atomic load of it is poison too (**Decided (Claude, 2026-12-24, D2362)**).
+- **Reads leave no trace.** Bytes that are only read are reached by anyone, and a read never makes a later
+  access wrong.
+- **Whose accesses.** Every one: the function's own, its callees' (whose pointers are derived from the
+  caller's parameter when they came from it) and other threads'. Another thread's write is before the
+  activation only if it *happens before* the activation's start; otherwise it was made during it. Every
+  `rmw.*` and `cmpxchg` is a write, whether or not it stores. Freeing memory is not an access.
+- **How long.** From the call to the return. A `tail call` ends the activation before its target begins. A
+  function that calls itself makes a promise each time.
+- **A null or a poison argument** promises nothing: no access goes through it.
+
+So an optimiser may take a load derived from the parameter back past a write that is not, and a load that is
+not back past a write that is; move it out of a loop, or before a call, that writes only the other way;
+give it the value stored before such writes; and exchange two such writes. A program that could
+tell got poison, or was undefined. It may **not** move a load *later* past such a write, or
+a write *earlier* past such a load: a read followed by the other side's write is defined, and must read what
+was there. That is the price of reads that leave no trace, and what it buys is that **a load may be put
+anywhere**: one moved out of a branch or a loop never breaks a promise its function or a caller made, and
+its value is poison only where nothing needed it.
+
+**Inlining drops the promise** (D2333): the callee's parameters become the caller's values, and nothing says
+of them what the callee said. Dropping a promise only removes undefined behaviour and poison, so it is always
+sound, and the callee was optimised with its promise before it was inlined. The caller's own promises are
+untouched. `noalias` is not part of a function's signature: a `decl` has no body to keep one, a call does
+not state one, and two units that disagree about it disagree about nothing (D2332).
+
+A front end emits it where its language gives at least this: C's `restrict` on a parameter (`cmit.md`
+§ restrict), a Fortran dummy argument that is neither `POINTER` nor `TARGET`, a Rust `&mut T` to a type
+with no interior mutability. Each of those languages forbids more, so each may.
 
 ### Reserved promises and attributes
 
@@ -967,8 +1019,7 @@ will have, but not part of the IR, and a parser refuses them. Each enters with i
 
 | reserved | intended meaning | what the parser says today |
 |---|---|---|
-| parameter `noalias` | the pointer's accesses alias nothing else the callee reaches (UB item 7) | `` `,` expected, found `noalias` `` (after a parameter's type) |
-| parameter `nonnull` | the pointer is not null (UB item 7) | `` `,` expected, found `nonnull` `` |
+| parameter `nonnull` | the pointer is not null (UB item 7) | `` `,` expected, found `nonnull` `` (after a parameter's type) |
 | parameter `align A` | the pointer is a multiple of `A` | `` `,` expected, found `align` `` |
 | parameter `deref N` | at least `N` bytes are dereferenceable | `` `,` expected, found `deref` `` |
 | parameter `readonly` | the callee does not write through it (UB item 7) | `` `,` expected, found `readonly` `` |
@@ -980,8 +1031,8 @@ will have, but not part of the IR, and a parser refuses them. Each enters with i
 | function `denormals(preserve \| flush)` | the function's floating-point denormal mode. Not a promise | the same, at `denormals` |
 
 A front end written from this table gets the refusals above, never a silent drop. The parameter
-promises with their interpreter checks were `interpreter.md`'s item 7 as first written (C2); they
-come back with D465's IR change.
+promises with their interpreter checks were `interpreter.md`'s item 7 as first written (C2); each comes
+back as `noalias` did (D2330), with its statement and its check.
 
 ## Source locations
 

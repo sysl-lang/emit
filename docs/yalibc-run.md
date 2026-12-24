@@ -39,8 +39,8 @@ strict build); "programs" are test programs that fail.
 | 1 | cmit bug — **fixed** (D2102) | a wider union member read after a narrower one was stored was poison whole at `-O1` | 0 | 57 (all 54 of `transcend/`, 3 of `scanf/`) | `union { float f; unsigned long u; } v; v.f = 3.25f; printf("%lx", v.u & 0xffffffff);` printed `0` (the load folded to `poison`) | §6.2.6.1p7 |
 | 2 | cmit bug — **fixed** (D2103) | `E1 op= E2` read E1 before E2's call changed it | 0 | 3 (`posix_text/` strfmon, which counts through `snprintf`) | `static int n; static int f(void) { n += 5; return 0; } … n \|= f();` left `n` 0, not 5 | §6.5.16.2p3 |
 | 3 | cmit gap | `__builtin_complex` (GCC's and clang's; yalibc's `CMPLX` and `_Complex_I`) is not read | 40 (`complex/`) | 28 (`complex/`, `tgmathhost/tgh_complex.c`) | `double _Complex z = __builtin_complex(1.0, 2.0);` → `error: '__builtin_complex' is not declared` | GNU C |
-| 4 | cmit refusal | `cmit cannot lower a wide string literal yet` | 1 (`time/strftime.c`) | 30 (`wchar/`, `wio/`, `posix_wchar/`, `posix_locale/`, `posix_stdio/` wmemstream, `stdio/stdio_z_and_t…`, `link/wide-integers.c`) | `const wchar_t *s = L"ab";` | §6.4.5 |
-| 5 | cmit bug — follow-up | a wide literal is read as if `wchar_t` were 16 bits on a target whose `wchar_t` is 32 | 0 | 1 (`wchar/wide32_four_byte_characters_convert.c`), and more behind row 4 | `int a = L'\x10000';` → `hex escape sequence out of range`; `L'\U0001F600'` → `character too large for enclosing character literal type`; `sizeof L"\U0001F600"` is 12 (a surrogate pair), clang's 8 | §6.4.4.4p9, §6.4.5p6 |
+| 4 | cmit refusal — **fixed after this run** (D2325) | `cmit cannot lower a wide string literal yet` | 1 (`time/strftime.c`) | 30 (`wchar/`, `wio/`, `posix_wchar/`, `posix_locale/`, `posix_stdio/` wmemstream, `stdio/stdio_z_and_t…`, `link/wide-integers.c`) | `const wchar_t *s = L"ab";` | §6.4.5 |
+| 5 | cmit bug — **fixed after this run** (D2325) | a wide literal is read as if `wchar_t` were 16 bits on a target whose `wchar_t` is 32 | 0 | 1 (`wchar/wide32_four_byte_characters_convert.c`), and more behind row 4 | `int a = L'\x10000';` → `hex escape sequence out of range`; `L'\U0001F600'` → `character too large for enclosing character literal type`; `sizeof L"\U0001F600"` is 12 (a surrogate pair), clang's 8 | §6.4.4.4p9, §6.4.5p6 |
 | 6 | cmit refusal | `cmit cannot lower an integer converted to a pointer in a static initializer yet` | 1 (`locale/uselocale.c`: `static locale_t current = LC_GLOBAL_LOCALE;`, `((locale_t)-1)`) | 0 | `static void *p = (void *)-1;` | §6.6p7 |
 | 7 | yalibc | `tgh_nc_*` define `__STDC_NO_COMPLEX__` themselves to test `<tgmath.h>` without complex types; cmit refuses a `#define` of a name §6.10.8 reserves, clang accepts it | 0 | 11 (`tgmathhost/tgh_nc_*.c`) | `#define __STDC_NO_COMPLEX__ 1` → `'__STDC_NO_COMPLEX__' cannot be defined as a macro` | §6.10.8p2 (undefined) |
 | 8 | yalibc | `mth_second_names.c:121` passes `&dx`, a `volatile double *`, to `modf`'s `double *`: a constraint violation; clang warns, cmit refuses | 0 | 1 | `volatile double d; double x = modf(1.5, &d);` → `argument 2 of the function 'modf' of 'double *' from 'volatile double *' discards qualifiers` | §6.5.2.2p2, §6.5.16.1p1 |
@@ -82,8 +82,9 @@ first group another way (D2100); the second has no stand-in.
 
 - `__builtin_complex(re, im)`: two real floating arguments of one type, a complex of that type;
   constant when both are; `__has_builtin` true. Unblocks 40 members and 28 programs.
-- Wide string literals on Darwin (row 4), built with row 5: decode and lay out wide literals at the
-  target's `wchar_t` width (32 bits on Darwin, 16 on Bitty8).
+- Wide string literals on Darwin (rows 4 and 5): done since (D2325). Wide literals are decoded and laid
+  out at the target's `wchar_t` width, 32 bits on Darwin and 16 on Bitty8. The suite has not been run
+  again.
 - An integer converted to a pointer in a static initializer (row 6).
 - *(Done, D2350–D2356.)* D2102's known limit, a store through a named union member of a union, and the
   IR question it left, whether a load of a partly poison integer should be poison bitwise: a

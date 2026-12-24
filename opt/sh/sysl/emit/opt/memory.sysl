@@ -8,7 +8,8 @@ import sh.sysl.emit.ir.*
 // dependence`; D254, D255, D265, D460–D466).
 //
 // - **Partitions.** Each slot and each internal global whose address never leaves what the analysis
-//   follows is a partition of its own, up to the budget's count; everything else — escaped
+//   follows is a partition of its own, up to the budget's count, and so is what a `noalias` parameter
+//   reaches when no pointer derived from it does (`origin.sysl`, D2336); everything else — escaped
 //   allocations, `alloca`s, memory reached through pointers the function was given — is partition 0.
 //   An access touches the partition of the allocation its address is in.
 // - **Versions.** Every skeleton operation that may write a partition gives it a new version. A flow
@@ -19,8 +20,8 @@ import sh.sysl.emit.ir.*
 // - **The alias rules.** A load looks for a site of its address at its version, and walks down the
 //   versions of its partition past each write that cannot touch it: a write to another allocation
 //   (rule 1), a write through a pointer that cannot reach an allocation that never escaped (rule 2),
-//   or one to the same base at an offset whose distance from the load's is outside both accesses
-//   (rule 3). Every such step is recorded, and the audit and the samples hold each one again.
+//   one to the same base at an offset whose distance from the load's is outside both accesses
+//   (rule 3), or one that a `noalias` parameter's promise keeps apart from the load (rule 5). Every such step is recorded, and the audit and the samples hold each one again.
 // - **Hoisting.** A load in a loop that reads a version from before the loop, of an address computed
 //   before it, is written at the end of the node that enters the loop — where the program would have
 //   reached it anyway (a chain of single successors with nothing between that may trap or not
@@ -37,6 +38,8 @@ val V_CLOBBER: u8 = 2
 val R_ALLOCATIONS: u8 = 1
 val R_UNREACHABLE: u8 = 2
 val R_OFFSETS: u8 = 3
+// Rule 4, alias classes, is not in the IR (D465).
+val R_PROMISE: u8 = 5
 
 // No length.
 val NONE64: u64 = 0xffffffffffffffff
@@ -106,6 +109,10 @@ struct Memory
     // The search between a join and its dominator marks what it has seen with the current stamp.
     stamp: Buf[u32]
     gen: u32
+    // Which `noalias` parameter each pointer is derived from, and by such parameter the partition of what
+    // it reaches (0 for none of its own).
+    origins: Origins
+    promised: Buf[u32]
 
     // Every partition, as a mask.
     all(self) -> u64 = if self.parts >= 64 then 0xffffffffffffffff else (u64(1) << u64(self.parts)) - 1
@@ -148,7 +155,7 @@ end alloc_key
 // Whether operand `j` of operation `i` of `f` keeps an address inside what the analysis follows: the
 // address of a load or a store, a pointer of a `copy` or a `fill`, the base of a `ptr.add` (whose
 // result is followed in turn), the operand of a `ptr.addr`, or a comparison.
-private kept_use(f: &Function, i: InstId, j: u32) -> bool = f.inst_at(i).op match
+kept_use(f: &Function, i: InstId, j: u32) -> bool = f.inst_at(i).op match
     OpLoad(_, _, _, _) -> j == 0
     OpStore(_, _) -> j == 1
     OpCopy(_, _) -> j < 2
@@ -258,13 +265,23 @@ memory_of(m: &Module, f: &Function, flow: Flow, globals: Buf[bool], cap: u32) ->
 
                 parts += 1
 
+    // What a confined `noalias` parameter reaches: no call and no other thread writes it while the promise
+    // lasts, so it is not among the partitions they may write.
+    val origins = origins_of(m, f)
+    var promised: Buf[u32] = buf_filled(f.noalias.len(), 0)
+
+    for j in 0..<f.noalias.len()
+        if origins.confined(j) && parts < most
+            promised[j] = parts
+            parts += 1
+
     var ver_out: Buf[Buf[u32]] = buf()
 
     for _ in 0..<flow.len()
         ver_out.push(buf())
 
     val mem: &Memory = Memory(nslots, escaped, part_of, parts, gl, buf_filled(flow.len(), 0), ver_out, buf(), buf(), buf(), buf(), buf(), buf(),
-        map(), buf(), buf_filled(flow.len(), 0), 0)
+        map(), buf(), buf_filled(flow.len(), 0), 0, origins, promised)
 
     for n in 0..<flow.len()
         val node = flow.nodes[n]
@@ -283,13 +300,18 @@ end memory_of
 part_of_value(mem: &Memory, m: &Module, f: &Function, v: ValueId) -> u32
     val a = alloc_key(m, f, v)
 
-    if a == NONE then 0 else mem.part_of[usize(a)]
+    if a != NONE then return mem.part_of[usize(a)]
+
+    val o = mem.origins.at(v)
+
+    if o >= OG_PARAM then mem.promised[usize(o - OG_PARAM)] else 0
 
 // The partitions operation `i` of `f` may write (D461). A store, a `copy` or a `fill` writes the
 // partition of its address. Anything else that writes, synchronises or changes what is exposed —
 // a call, an atomic, `stack.restore`, `ptr.expose` — writes partition 0 and every global's, which a
 // callee or another thread may name; a volatile access adds those to its own. No operation can
-// write a slot that never escaped except through its address, so none of these touches one.
+// write a slot that never escaped, or what a confined `noalias` parameter reaches, except through its
+// address, so none of these touches one.
 writes_of(mem: &Memory, m: &Module, f: &Function, i: InstId) -> u64
     val x = f.inst_at(i)
     val e = m.inst_effects(f, i)
@@ -453,6 +475,11 @@ lin_of(s: *Session, v: u32, depth: u32) -> Lin
             val out = exactly(lin_plus(a, b, 0xffffffffffffffff), a.exact && b.exact && checks(m, true))
 
             if out.ok then out else lin_term(r, H_SAME)
+        OpNeg(m) ->
+            val a = lin_of(s, x.a, depth + 1)
+            val out = exactly(lin_times(a, 0xffffffffffffffff), a.exact && checks(m, true))
+
+            if out.ok then out else lin_term(r, H_SAME)
         OpArith(ArMul, m) ->
             val ka = signed_const(s, x.a)
             val kb = signed_const(s, x.b)
@@ -564,6 +591,30 @@ place_of(s: *Session, v: u32) -> Place
     Place(NONE, at, false, off)
 end place_of
 
+// The origin of the pointer address `v` starts from, by the place `p` it was read as: `OG_OUT` for an
+// allocation of the function's own or a global, what `origins_of` found for a value of the function, and
+// `OG_ANY` where the graph has no such value.
+private origin_of_place(s: *Session, p: Place) -> u32
+    if s.mem.origins.of.is_empty() then return OG_FAR
+
+    if p.global then return OG_OUT
+
+    val x = s.vals[usize(p.anchor)]
+
+    if x.kind == K_LEAF && x.a != NONE then return s.mem.origins.at(ValueId(x.a))
+
+    if x.kind == K_CONST then return OG_OUT
+
+    if x.kind == K_NODE
+        x.op match
+            OpAddr(_) -> return OG_OUT
+            OpPtrWithAddr -> return origin_of_place(s, place_of(s, x.a))
+            OpLoad(_, _, _, _) -> return OG_FAR
+            _ -> ()
+
+    OG_ANY
+end origin_of_place
+
 // The width's modulus less one, as a mask.
 private mask_of(pw: u32) -> u64 = if pw >= 64 then 0xffffffffffffffff else (u64(1) << u64(pw)) - 1
 
@@ -604,7 +655,7 @@ private clear(lo: i128, hi: i128, abytes: u64, bbytes: u64, pw: u32) -> bool
     lo >= i128(abytes) && hi <= span - i128(bbytes) || lo >= i128(abytes) - span && hi <= -i128(bbytes)
 
 // The rule by which an access of `abytes` bytes at `a` does not touch one of `bbytes` bytes at `b`,
-// both values of the graph, or 0 where they may alias (D265 1–3, D463).
+// both values of the graph, or 0 where they may alias (D265 1–3 and 5, D463, D2336).
 no_alias(s: *Session, a: u32, abytes: u64, b: u32, bbytes: u64) -> u8
     val pa = place_of(s, a)
     val pb = place_of(s, b)
@@ -615,6 +666,8 @@ no_alias(s: *Session, a: u32, abytes: u64, b: u32, bbytes: u64) -> u8
     if pa.alloc != NONE && pb.alloc == NONE && !mem.escaped[usize(pa.alloc)] then return R_UNREACHABLE
 
     if pb.alloc != NONE && pa.alloc == NONE && !mem.escaped[usize(pb.alloc)] then return R_UNREACHABLE
+
+    if origins_part(origin_of_place(s, pa), origin_of_place(s, pb), mem.origins.leaked) then return R_PROMISE
 
     val same = if pa.global then pb.global && pa.alloc == pb.alloc else !pb.global && pa.anchor == pb.anchor
 
@@ -634,10 +687,11 @@ no_alias(s: *Session, a: u32, abytes: u64, b: u32, bbytes: u64) -> u8
 end no_alias
 
 // The name of rule `r` as the audit and the samples write it.
-rule_text(r: u8) -> string = if r == R_ALLOCATIONS then "different allocations" else if r == R_UNREACHABLE then "not reachable" else if r == R_OFFSETS then "disjoint offsets" else "none"
+rule_text(r: u8) -> string = if r == R_ALLOCATIONS then "different allocations" else if r == R_UNREACHABLE then "not reachable" else if r == R_OFFSETS then "disjoint offsets" else if r == R_PROMISE then "a noalias promise" else "none"
 
-// Whether the `bytes` bytes at address `v` may be loaded wherever `v` is computed: they lie inside a slot
-// or a global defined here, and `v` is not poison (D2357).
+// Whether a load of the `bytes` bytes at address `v` may run where the program does not reach it: they
+// lie inside a slot or a global defined here, and `v` is never poison. A range holds of a value only where
+// it is not poison, and a load through a poison address is undefined behaviour (D2308, D2357).
 dereferenceable(s: *Session, v: u32, bytes: u64) -> bool = lies_inside(s, v, bytes) && sound_address(s, v)
 
 // Whether address `v` is known not to be poison: each offset added on its way is sound, and each
@@ -780,9 +834,16 @@ meets(a: u64, abytes: u64, b: u64, bbytes: u64, pw: u32) -> bool
 // Why what the session did with memory is not what it may do, or "" (D466): each step a walk took
 // past a write is taken again by the rules; each load moved out of its loop is written where its
 // partition is at the version it read, after its address, at a place the program reached it from or
-// with its bytes proved to lie in an allocation.
+// with its bytes proved to lie in an allocation. Which `noalias` parameter each pointer is derived from is
+// held to the function again, and only one that no pointer lets out has a partition.
 memory_audit(s: *Session) -> string
     val mem = s.mem
+    val o = origins_audit(s.m, s.f, mem.origins)
+
+    if o != "" then return o
+
+    for j in 0..<mem.promised.len()
+        if mem.promised[j] != 0 && !mem.origins.confined(j) then return s"noalias parameter ${s.f.noalias[j]} has a partition, and a pointer derived from it gets out"
 
     for j in 0..<mem.judged.len()
         val x = mem.judged[j]
@@ -799,7 +860,7 @@ memory_audit(s: *Session) -> string
         if s.place[usize(h.node)] != NONE && s.place[usize(h.node)] != h.to then return s"load g${h.node} is not written where its version is"
 
         val a = s.res[usize(addr)]
-        val ready = if s.vals[usize(a)].kind == K_NODE then s.place[usize(a)] != NONE && s.dom.dominates(s.place[usize(a)], h.to) else s.dom.dominates(s.x.first[usize(a)], h.to)
+        val ready = if is_written(s.vals[usize(a)]) then s.place[usize(a)] != NONE && s.dom.dominates(s.place[usize(a)], h.to) else s.dom.dominates(s.x.first[usize(a)], h.to)
 
         if s.place[usize(h.node)] != NONE && !ready then return s"load g${h.node} is written before its address g${a}"
 
