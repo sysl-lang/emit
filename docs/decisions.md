@@ -18286,8 +18286,9 @@ and the backend must find the chain again. Here it is in the IR, with a meaning 
 **Question:** which targets get links, and what does legalisation do with one where there is none?
 **Choice:** a row, `add with a carry`, of the widths a register does it at. Where it covers the limb, a wide
 `add`, `sub`, `neg`, order and the sums of a product are links; elsewhere they are written out as they
-were, and so is a link given in the IR. A chain starts above the bottom limbs that add 0. `gt` and `le` exchange
-the operands, since after a subtraction of several limbs Z tells only of the top one.
+were, and so is a link given in the IR. A chain starts above the bottom limbs that add 0. A link is not folded
+by the optimiser as the written-out shape was, so an order leaves out limbs known to be equal when it is
+made, and ends in the unsigned order below equal top ones. `gt` and `le` exchange the operands, since after a subtraction of several limbs Z tells only of the top one.
 **Alternatives:** *always links, each target's selector writing them out* — the same expansion once a target.
 
 ## D2538. A64 reads the carry from C where the last write of C made it, and sets C again elsewhere
@@ -18318,8 +18319,8 @@ prove that of every operand.
 *2026-12-24 · `legal/expand.sysl` (`add_sub`, `x_mul`, `x_abs`, `by_mode`)*
 
 **Question:** a wide `add.poison.s` (every C `__int128` add) computed whether it overflowed, to give poison there.
-So did `mul.poison.s`, whose overflow takes the product of twice the width: 174 of the 186 instructions of
-a signed 128-bit multiply-accumulate.
+So did `mul.poison.s`, whose overflow takes the product of twice the width: a signed 128-bit
+multiply-accumulate was 186 instructions with it, and is 22 without.
 **Choice:** a wide `add`, `sub`, `neg`, `mul` or `abs` in a `poison` mode gives the wrapped value and computes nothing
 more. Poison may be refined to any value, and a register holds none. This holds on every table.
 **Alternatives:** *keep the poison for later passes* — none after the type step uses it.

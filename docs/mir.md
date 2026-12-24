@@ -120,7 +120,9 @@ the table exist.
 with a carry in. Where it lists the limb's, a wide `add`, `sub`, `neg` and order, and the sums inside a
 wide product, are links (`ir.md` § Carry chains): `add.flag.u`, then `add.carry.flag.u` for each further
 limb, the top one in the operation's own mode, so its overflow is that link's. Bottom limbs that add 0
-pass through and the chain starts above them. Where the row does not list it, each link is written out: two adds,
+pass through and the chain starts above them. An order's equal limbs (one value, or both 0) are no link,
+and at the top they end the chain below them, in the unsigned order: two zero-extended values compare as
+their low limbs do. Where the row does not list it, each link is written out: two adds,
 and an `or` of their carries. A wide operation in a `poison` mode gives the wrapped value, which is one of
 the values poison may be, and computes no overflow. **Decided (Claude, 2026-12-24, D2537, D2540).**
 
