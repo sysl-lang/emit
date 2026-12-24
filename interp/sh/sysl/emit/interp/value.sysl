@@ -13,8 +13,10 @@ import sh.sysl.emit.ir.{int_text, float_text, F32, F64}
 // pointers, and `prov` is its provenance: 0 for none, or an allocation's index plus one (`memory.sysl`).
 // An `f32` or an `f64` is its IEEE bits in the same words, 32 or 64 wide, with `fp` set; nothing else
 // tells it from an integer of that width, so a payload is never changed by being held. A width of 0
-// marks a value of a type this interpreter does not run — an `f16`, a `bf16`, an `f128` or a vector —
-// so every operation that would read one refuses it by name. `nan` marks an arithmetic NaN whose bits
+// marks a value of a type this interpreter does not run — an `f16`, a `bf16`, an `f128` or a vector of
+// them — so every operation that would read one refuses it by name. A vector is its lanes (D2503), each a
+// value with a poison flag of its own: `bits` is then the whole width, `w` holds nothing and `poison`
+// is never set. `nan` marks an arithmetic NaN whose bits
 // are not decided yet (`choice.sysl`, D1432): 0, or one more than the machine's number for it, shifted
 // up two bits over how it is read; its words are then the bits it has if the first alternative is taken.
 struct IVal
@@ -28,6 +30,34 @@ struct IVal
     // The `noalias` activation a pointer was received by (`alias.sysl`), or 0. It decides nothing but what
     // the promises in force say of an access.
     tag: u32 = 0
+    lanes: Option[&Lanes] = None
+
+// A vector's lanes, lane 0 first.
+struct Lanes
+    of: Buf[IVal]
+
+// The vector of `lanes`, at least one and all of one type; of another type if they are.
+vec_val(lanes: Buf[IVal]) -> IVal =
+    if lanes[0].bits == 0 then OTHER_VAL
+    else IVal(u32(lanes.len()) * lanes[0].bits, false, buf(), false, 0, false, 0, 0, Some(Lanes(lanes)))
+
+// The lanes of `v`: `v` alone when it is no vector.
+lanes_of(v: IVal) -> Buf[IVal] = v.lanes match
+    Some(l) -> l.of
+    None ->
+        var out: Buf[IVal] = buf()
+
+        out.push(v)
+        out
+
+// `v` with `f` of each lane in the lane's place.
+each_lane(v: IVal, f: &Fn(IVal) -> IVal) -> IVal
+    var out: Buf[IVal] = buf()
+
+    for x in lanes_of(v)
+        out.push(f(x))
+
+    vec_val(out)
 
 // A defined `n`-bit integer with words `w`.
 int_val(n: u32, w: Buf[u64]) -> IVal = IVal(n, false, w, false, 0, false)
@@ -45,7 +75,9 @@ tagged(p: IVal, t: u32) -> IVal = IVal(p.bits, p.poison, p.w, true, p.prov, fals
 poison_ptr(n: u32) -> IVal = IVal(n, true, zeros(n), true, 0, false)
 
 // Poison of `v`'s type.
-poison_like(v: IVal) -> IVal = if v.ptr then poison_ptr(v.bits) else if v.fp then poison_float(v.bits) else poison_val(v.bits)
+poison_like(v: IVal) -> IVal =
+    if v.lanes.is_some() then each_lane(v, x -> poison_like(x))
+    else if v.ptr then poison_ptr(v.bits) else if v.fp then poison_float(v.bits) else poison_val(v.bits)
 
 // A defined float of `n` bits (32 or 64) whose IEEE bits are `w`.
 float_val(n: u32, w: Buf[u64]) -> IVal = IVal(n, false, w, false, 0, true)
@@ -59,8 +91,10 @@ as_float(v: IVal) -> IVal = IVal(v.bits, v.poison, v.w, false, 0, true)
 // `v`, a float, read as the integer of its width.
 as_int(v: IVal) -> IVal = IVal(v.bits, v.poison, v.w, false, 0, false)
 
-// The type of a value: `i8`, `f64`, `ptr`.
-type_name(v: IVal) -> string = if v.ptr then "ptr" else if v.fp then s"f${v.bits}" else s"i${v.bits}"
+// The type of a value: `i8`, `f64`, `ptr`, `<4 x i32>`.
+type_name(v: IVal) -> string = v.lanes match
+    Some(l) -> s"<${l.of.len()} x ${type_name(l.of[0])}>"
+    None -> if v.ptr then "ptr" else if v.fp then s"f${v.bits}" else s"i${v.bits}"
 
 // The `i1` for `b`.
 bool_val(b: bool) -> IVal = IVal(1, false, of_u64(1, if b then 1 else 0), false, 0, false)
@@ -89,17 +123,39 @@ at_text(p: Place, a: u64) -> string
 // `i8 -1`, `poison i8`: a value as a result is written, in the IR's constant syntax. A pointer is
 // `ptr null`, `poison ptr`, or its address and, when it has provenance, the allocation it may access
 // (by its index in `places`) and the offset into it: `ptr 0x10010 (@g + 4)`, `ptr 0x10` for none. A
-// float is written as a float constant is: `f64 0.5`, `f32 0x7fc00000` for a NaN, `poison f32`.
+// float is written as a float constant is: `f64 0.5`, `f32 0x7fc00000` for a NaN, `poison f32`. A vector
+// is written as a vector constant is, a poison lane as `_`: `<4 x i32> [1, _, 3, 4]`.
 val_text(v: IVal, places: []const Place) -> string =
     if v.bits == 0 then "a value of another type"
-    else if v.ptr then
-        if v.poison then "poison ptr"
-        else if v.prov != 0 then s"ptr ${hex(addr_of(v))} (${at_text(places[usize(v.prov - 1)], addr_of(v))})"
-        else if addr_of(v) == 0 then "ptr null"
-        else s"ptr ${hex(addr_of(v))}"
-    else if v.poison then s"poison ${type_name(v)}"
-    else if v.fp then s"f${v.bits} ${float_text(if v.bits == 32 then F32 else F64, v.w)}"
-    else s"i${v.bits} ${int_text(v.bits, v.w)}"
+    else if all_poison(v) then s"poison ${type_name(v)}"
+    else s"${type_name(v)} ${bits_text(v, places)}"
+
+// Whether every lane of `v` is poison, or `v` itself is.
+private all_poison(v: IVal) -> bool = v.lanes match
+    None -> v.poison
+    Some(l) ->
+        for x in l.of
+            if !x.poison then return false
+
+        true
+
+// `v` as `val_text` writes it after its type.
+private bits_text(v: IVal, places: []const Place) -> string
+    if v.lanes is Some(l)
+        var parts: Buf[string] = buf()
+
+        for x in l.of
+            parts.push(if x.poison then "_" else bits_text(x, places))
+
+        return s"[${parts.join(", ")}]"
+
+    if v.fp then return float_text(if v.bits == 32 then F32 else F64, v.w)
+
+    if !v.ptr then return int_text(v.bits, v.w)
+
+    if v.prov != 0 then s"${hex(addr_of(v))} (${at_text(places[usize(v.prov - 1)], addr_of(v))})"
+    else if addr_of(v) == 0 then "null"
+    else hex(addr_of(v))
 
 // Where something happened: the function, the operation's full name (`add.trap.s`) and its location
 // (`3:5`, `"f.c":3:5`, or `nowhere`).
