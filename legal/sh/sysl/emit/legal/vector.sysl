@@ -1,0 +1,1326 @@
+module sh.sysl.emit.legal
+
+import sysl.buf.{Buf, buf}
+import sysl.math.min
+import sh.sysl.emit.ir.*
+
+// The vector step (`docs/mir.md § Vectors`, D2505), the first of legalisation: every value of a vector type
+// becomes registers of the target's one vector shape, or its lanes one by one, and every operation on one
+// becomes operations a vector instruction does, or its lanes' own. What it leaves is scalar IR and the
+// legal vector types below, which the steps after it pass along.
+//
+// Where the table has a vector register (`vec_bits`), these are the legal types:
+//
+//   - a register: `<k x T>` of exactly the register's width, `T` an integer of 8, 16, 32 or 64 bits or a
+//     float the target computes. A vector of `n` lanes is `ceil(n / k)` of them, the lanes past its own
+//     poison.
+//   - a mask: `<k x i1>` for each such `k`, a register whose lanes are all ones or all zeros. `k` alone
+//     says how wide its lanes are, since a register is one width.
+//   - a carrier: `<c x T>` of 32 or 64 bits, two lanes or more. It is only loaded, stored, passed, and
+//     widened to a register or narrowed from one by a `vec.shuffle` that moves nothing.
+//
+// Any other lane type, and every vector where the table has no register, is held as its lanes. So is a
+// mask wherever it is passed on: only the operation that makes one and those that read it in the same
+// form see it in registers.
+
+// How a value of some type is held in this step.
+enum VShape
+    // No vector.
+    VsOne
+    // `n` values of lane type `e`.
+    VsLanes(n: u32, e: TypeId)
+    // Registers of `k` lanes of type `e`, as many as hold `n`.
+    VsRegs(n: u32, e: TypeId, k: u32)
+
+// How a table passes and returns a vector.
+enum VecAbi
+    // As it is held.
+    VaHeld
+    // As AArch64's procedure call standard passes a short vector, and Darwin's clang one that is not.
+    VaAapcs64
+
+// How one vector crosses a call or a return.
+enum VPass
+    // As it is held.
+    VpHeld
+    // One integer of `w` bits, the lanes in it from bit 0 up and the bits past them unspecified.
+    VpInt(w: u32)
+    // The bits of `VpInt(32)` in an `f32`.
+    VpF32
+    // The one 64-bit lane as an `f64`.
+    VpF64
+    // A 64-bit carrier of `c` lanes of its own type.
+    VpCarrier(c: u32)
+    // A 64-bit carrier of `c` lanes of `w` bits, each lane zero-extended.
+    VpWide(c: u32, w: u32)
+    // Each lane an integer of `w` bits, zero-extended.
+    VpEach(w: u32)
+    // The one 128-bit lane as a register of two `i64`s.
+    VpWhole
+
+// The width of a lane of type `e` where a register of table `t` holds such lanes, or 0.
+private lane_width(m: &Module, t: LegalTable, e: TypeId) -> u32
+    if t.vec_bits == 0 then return 0
+
+    m.type_at(e) match
+        TInt(n) -> if n == 8 || n == 16 || n == 32 || n == 64 then n else 0
+        TFloat(f) -> if t.holds_float(float_bits(f)) && f != BF16 && float_bits(f) >= 32 && float_bits(f) <= 64 then float_bits(f) else 0
+        _ -> 0
+
+// How table `t` holds a value of type `ty`.
+vec_shape(m: &Module, t: LegalTable, ty: TypeId) -> VShape = m.type_at(ty) match
+    TVec(n, e) ->
+        val w = lane_width(m, t, e)
+
+        if w == 0 then VsLanes(n, e) else VsRegs(n, e, t.vec_bits / w)
+    _ -> VsOne
+
+// Whether `ty` is a register of table `t`.
+private is_register(m: &Module, t: LegalTable, ty: TypeId) -> bool = vec_shape(m, t, ty) match
+    VsRegs(n, _, k) -> n == k
+    _ -> false
+
+// Whether `ty` is a mask of table `t`.
+private is_mask(m: &Module, t: LegalTable, ty: TypeId) -> bool = m.type_at(ty) match
+    TVec(k, e) -> t.vec_bits != 0 && m.type_at(e) == TInt(1) && (k == 2 || k == 4 || k == 8 || k == 16) && t.vec_bits / k >= 8 && t.vec_bits / k <= 64
+    _ -> false
+
+// Whether `ty` is a carrier of table `t`.
+is_carrier(m: &Module, t: LegalTable, ty: TypeId) -> bool = m.type_at(ty) match
+    TVec(c, e) -> c >= 2 && lane_width(m, t, e) != 0 && (c * lane_width(m, t, e) == 32 || c * lane_width(m, t, e) == 64)
+    _ -> false
+
+// Whether table `t` holds vector type `ty` as it is, after this step.
+vec_held(m: &Module, t: LegalTable, ty: TypeId) -> bool = is_register(m, t, ty) || is_mask(m, t, ty) || is_carrier(m, t, ty)
+
+// Whether an operation of environment `env` may be done to a register whole, where some of its lanes may
+// be past the vector's own: those raise flags of their own, so not where flags are seen.
+private env_whole(env: FpEnv) -> bool = !env.observe && (env.round == RnNearestEven || env.round == RnDynamic)
+
+// Whether `op` on registers of lane type `e` is an instruction, one register at a time.
+private reg_op(m: &Module, t: LegalTable, op: Op, e: TypeId) -> bool
+    val int = m.int_bits(e) != 0
+
+    op match
+        OpArith(k, OvWrap) -> int && (k != ArMul || m.int_bits(e) < 64)
+        OpNeg(OvWrap) -> int
+        OpBit(_) -> int
+        OpNot -> int
+        OpShift(_, AmPoison) -> int
+        OpCmp(_) -> int
+        OpFBin(k, env) -> !int && env_whole(env) && (k == FbAdd || k == FbSub || k == FbMul || k == FbDiv)
+        OpFUn(FuSqrt, env) -> !int && env_whole(env)
+        OpFUn(_, _) -> !int
+        OpFCmp(p, signal, env) -> !int && !signal && !env.observe && (p == FpOeq || p == FpOgt || p == FpOge || p == FpOlt || p == FpOle)
+        _ -> false
+
+// Whether `op` over a first operand of type `a0`, one of them a vector, is one table `t` takes after this
+// step: `legal_errors` and a session on legal IR ask it of every operation.
+vec_covered(m: &Module, t: LegalTable, op: Op, a0: TypeId) -> bool
+    op match
+        OpVecSplat(to) -> return is_register(m, t, to)
+        _ -> ()
+
+    if !m.is_vec(a0) then return true
+
+    if !vec_held(m, t, a0) then return false
+
+    val e = m.lanes(a0).1
+
+    op match
+        OpBit(_) -> is_mask(m, t, a0) || (is_register(m, t, a0) && reg_op(m, t, op, e))
+        OpNot -> is_mask(m, t, a0) || (is_register(m, t, a0) && reg_op(m, t, op, e))
+        OpSelect -> is_mask(m, t, a0)
+        OpExt(signed, to) -> signed && is_mask(m, t, a0) && is_register(m, t, to) && m.lanes(to).0 == m.lanes(a0).0
+        OpBitcast(to) -> is_register(m, t, a0) && is_register(m, t, to)
+        OpStore(_, _) -> !is_mask(m, t, a0)
+        OpFreeze -> !is_carrier(m, t, a0)
+        OpVecExtract -> is_register(m, t, a0)
+        OpVecInsert -> is_register(m, t, a0)
+        OpVecShuffle(_) -> true
+        _ -> is_elementwise(op) == false || (is_register(m, t, a0) && reg_op(m, t, op, e))
+end vec_covered
+
+// Whether operation `i` of `f` names lanes as a register's instruction does: an `extract` or `insert` a
+// constant one, and a `shuffle` a carrier's own, in order.
+vec_lanes_fixed(m: &Module, t: LegalTable, f: &Function, i: InstId) -> bool
+    val n = f.inst_at(i)
+    val fixed = (k: u32) -> f.value_at(f.arg(i, k)).def match
+        DConst(c) -> m.const_at(c) match
+            CInt(_, w) -> w[0] < u64(m.lanes(f.type_of(f.arg(i, 0))).0)
+            _ -> false
+        _ -> false
+
+    n.op match
+        OpVecExtract -> fixed(1)
+        OpVecInsert -> fixed(2)
+        OpVecShuffle(mask) ->
+            val from = f.type_of(f.arg(i, 0))
+            val to = f.type_of(n.result(0))
+            val c = min(m.lanes(from).0, m.lanes(to).0)
+
+            if !(is_carrier(m, t, from) && is_register(m, t, to)) && !(is_register(m, t, from) && is_carrier(m, t, to)) then return false
+
+            for k in 0..<m.lanes(to).0
+                val at = m.const_at(mask) match
+                    CVec(_, ls) -> m.const_at(ls[usize(k)]) match
+                        CInt(_, w) -> Some(w[0])
+                        _ -> None
+                    _ -> None
+
+                if at != (if k < c then Some(u64(k)) else None) then return false
+
+            true
+        _ -> true
+end vec_lanes_fixed
+
+// Whether `op` on vectors is its scalar operation on each lane, and not one that moves, makes or passes
+// whole values.
+private is_elementwise(op: Op) -> bool = op match
+    OpBr -> false
+    OpBrIf -> false
+    OpSwitch -> false
+    OpBrLabel -> false
+    OpYield -> false
+    OpBreak(_) -> false
+    OpContinue(_) -> false
+    OpLoop -> false
+    OpIf -> false
+    OpBlock -> false
+    OpCall(_) -> false
+    OpCallIndirect(_) -> false
+    OpTailCall(_) -> false
+    OpRet -> false
+    _ -> true
+
+// Whether `m` has a vector anywhere, so that the step has something to do.
+has_vectors(m: &Module) -> bool
+    for t in m.types
+        if t is TVec(_, _) then return true
+
+    false
+
+// -- boundaries -----------------------------------------------------------------------------------
+
+// How table `t` passes a vector of type `ty`, or returns it if `result`.
+vec_pass(m: &Module, t: LegalTable, ty: TypeId, result: bool) -> VPass
+    if t.vec_abi == VaHeld then return VpHeld
+
+    vec_shape(m, t, ty) match
+        VsRegs(n, e, k) ->
+            val w = t.vec_bits / k
+            val bits = n * w
+
+            if bits <= 32
+                if !result then VpInt(32)
+                else if n == 1 then VpF32
+                else if n == 3 then VpEach(32)
+                else VpWide(n, 64 / n)
+            else if bits <= 64 then (if w == 64 then VpF64 else VpCarrier(64 / w))
+            else VpHeld
+        VsLanes(1, e) if m.type_at(e) == TInt(128) -> if result then VpInt(128) else VpWhole
+        _ -> VpHeld
+
+// Appends the types a vector of type `ty` crosses a boundary as.
+private pass_types(m: &Module, t: LegalTable, ty: TypeId, result: bool, out: Buf[TypeId])
+    vec_pass(m, t, ty, result) match
+        VpHeld -> held_as(m, t, ty, out)
+        VpInt(w) -> out.push(m.int(w))
+        VpF32 -> out.push(m.float(F32))
+        VpF64 -> out.push(m.float(F64))
+        VpCarrier(c) -> out.push(m.ty(TVec(c, m.lanes(ty).1)))
+        VpWide(c, w) -> out.push(m.ty(TVec(c, m.int(w))))
+        VpEach(w) ->
+            for _ in 0..<m.lanes(ty).0
+                out.push(m.int(w))
+        VpWhole -> out.push(m.ty(TVec(2, m.int(64))))
+
+// Appends the types a value of type `ty` is held as.
+private held_as(m: &Module, t: LegalTable, ty: TypeId, out: Buf[TypeId])
+    vec_shape(m, t, ty) match
+        VsOne -> out.push(ty)
+        VsLanes(n, e) ->
+            for _ in 0..<n
+                out.push(e)
+        VsRegs(n, e, k) ->
+            val r = m.ty(TVec(k, e))
+
+            for _ in 0..<(n + k - 1) / k
+                out.push(r)
+
+// How many values a value of type `ty` is held as.
+private held_count(m: &Module, t: LegalTable, ty: TypeId) -> u32 = vec_shape(m, t, ty) match
+    VsOne -> 1
+    VsLanes(n, _) -> n
+    VsRegs(n, _, k) -> (n + k - 1) / k
+
+// Signature `s` after this step: each vector as it crosses the boundary, with no attribute, and everything
+// else as it was.
+vec_sig(m: &Module, t: LegalTable, s: SigId) -> SigId
+    val sig = m.sig_at(s)
+    var ps: Buf[TypeId] = buf()
+    var pa: Buf[PAttr] = buf()
+    var rs: Buf[TypeId] = buf()
+    var ra: Buf[PAttr] = buf()
+    var named: usize = 0
+    val add = (ty: TypeId, a: PAttr, result: bool, ts: Buf[TypeId], attrs: Buf[PAttr]) ->
+        if m.is_vec(ty)
+            pass_types(m, t, ty, result, ts)
+
+            while attrs.len() < ts.len()
+                attrs.push(PaNone)
+        else
+            ts.push(ty)
+            attrs.push(a)
+
+    for k in 0..<sig.params.len()
+        if k == sig.named() then named = ps.len()
+
+        add(sig.params[k], sig.attr(k), false, ps, pa)
+
+    if sig.extras == 0 then named = ps.len()
+
+    for k in 0..<sig.results.len()
+        add(sig.results[k], sig.rattr(k), true, rs, ra)
+
+    m.sig_at_call(ps.view(), pa.view(), rs.view(), ra.view(), sig.variadic, sig.cc, u32(ps.len() - named))
+end vec_sig
+
+// The `noalias` parameters of `f` by their indices in the signature this step gives it.
+vec_promises(m: &Module, t: LegalTable, f: &Function) -> Buf[u32]
+    var out: Buf[u32] = buf()
+    val now: Buf[TypeId] = buf()
+    val ps = m.sig_at(f.sig).params
+
+    for k in 0..<ps.len()
+        if f.is_noalias(u32(k)) then out.push(u32(now.len()))
+
+        if m.is_vec(ps[k]) then pass_types(m, t, ps[k], false, now) else now.push(ps[k])
+
+    out
+
+// -- the step -------------------------------------------------------------------------------------
+
+private one_of_vec(v: ValueId) -> Buf[ValueId]
+    var out: Buf[ValueId] = buf()
+
+    out.push(v)
+    out
+
+// The least power of two that is at least `n`.
+private pow2_from(n: u32) -> u32
+    var p: u32 = 1
+
+    while p < n
+        p *= 2
+
+    p
+
+// The alignment known `off` bytes past an address aligned to `align`.
+private align_past(align: u32, off: u64) -> u32
+    var a = align
+
+    while a > 1 && off % u64(a) != 0
+        a /= 2
+
+    a
+
+impl Legaliser
+    private shape(self, t: TypeId) -> VShape = vec_shape(self.m, self.t, t)
+
+    private vty(*self, k: u32, e: TypeId) -> TypeId = self.m.ty(TVec(k, e))
+
+    // How many values a value of type `t` is held as in this step, and their types.
+    vec_width(self, t: TypeId) -> u32 = held_count(self.m, self.t, t)
+
+    vec_types(*self, t: TypeId, out: Buf[TypeId]) = held_as(self.m, self.t, t, out)
+
+    // The width of a lane of type `e`: an integer's, a float's or a pointer's.
+    private lane_bits(self, e: TypeId) -> u32 = self.m.type_at(e) match
+        TInt(n) -> n
+        TFloat(f) -> float_bits(f)
+        _ -> self.m.ptr_bits
+
+    private type_in(self, v: ValueId) -> TypeId = self.b.f.type_of(v)
+
+    private extract_at(*self, v: ValueId, k: u32) -> ValueId = self.b.extract(v, self.int(32, i64(k)))
+
+    private insert_at(*self, v: ValueId, x: ValueId, k: u32) -> ValueId = self.b.insert(v, x, self.int(32, i64(k)))
+
+    private is_const(self, v: ValueId) -> bool = self.b.f.value_at(v).def is DConst(_)
+
+    // Constant vector `c` of type `t`, as it is held.
+    vec_constant(*self, c: ConstId, t: TypeId) -> Buf[ValueId]
+        val (n, e) = self.m.lanes(t)
+        val lane = (k: u32) -> self.m.const_at(c) match
+            CVec(_, ls) if k < n -> ls[usize(k)]
+            _ -> self.m.poison(e)
+        var out: Buf[ValueId] = buf()
+
+        self.shape(t) match
+            VsRegs(_, _, k) ->
+                for r in 0..<self.vec_width(t)
+                    var ls: Buf[ConstId] = buf()
+
+                    for j in 0..<k
+                        ls.push(lane(r * k + j))
+
+                    out.push(self.b.constant(self.m.vector(self.vty(k, e), ls)))
+            _ ->
+                for k in 0..<n
+                    out.push(self.b.constant(lane(k)))
+
+        out
+    end vec_constant
+
+    // The lanes of a mask held in registers, each an `i1`.
+    private mask_lanes(*self, regs: Buf[ValueId], n: u32) -> Buf[ValueId]
+        val k = self.m.lanes(self.type_in(regs[0])).0
+        val w = self.t.vec_bits / k
+        val wide = self.vty(k, self.ty(w))
+        var out: Buf[ValueId] = buf()
+
+        for r in regs
+            val x = self.b.ext(true, wide, r)
+
+            for j in 0..<k
+                if u32(out.len()) < n then out.push(self.b.cmp(CcNe, self.extract_at(x, j), self.int(w, 0)))
+
+        out
+
+    // The lanes of original value `v`, or `v` alone.
+    lanes(*self, v: ValueId) -> Buf[ValueId]
+        val have = self.get(v)
+
+        self.shape(self.src.type_of(v)) match
+            VsOne -> have
+            VsLanes(n, _) -> if self.m.is_vec(self.type_in(have[0])) then self.mask_lanes(have, n) else have
+            VsRegs(n, _, k) ->
+                var out: Buf[ValueId] = buf()
+
+                for j in 0..<n
+                    out.push(self.extract_at(have[usize(j / k)], j % k))
+
+                out
+
+    // What original value `v` is passed on as: a mask by its lanes, anything else as it is held.
+    passed(*self, v: ValueId) -> Buf[ValueId] = self.shape(self.src.type_of(v)) match
+        VsLanes(_, _) -> self.lanes(v)
+        _ -> self.get(v)
+
+    // The register of `k` lanes of type `e` whose first lanes are `xs`, the constant ones in one constant.
+    private gather(*self, xs: []const ValueId, e: TypeId, k: u32) -> ValueId
+        var ls: Buf[ConstId] = buf()
+
+        for j in 0..<usize(k)
+            ls.push(if j < xs.len && self.is_const(xs[j]) then (self.b.f.value_at(xs[j]).def match
+                DConst(c) -> c
+                _ -> self.m.poison(e)) else self.m.poison(e))
+
+        var acc = self.b.constant(self.m.vector(self.vty(k, e), ls))
+
+        for j in 0..<xs.len
+            if !self.is_const(xs[j]) then acc = self.insert_at(acc, xs[j], u32(j))
+
+        acc
+
+    // A vector of type `t` from its lanes `xs`, as it is held.
+    from_lanes(*self, t: TypeId, xs: Buf[ValueId]) -> Buf[ValueId] = self.shape(t) match
+        VsRegs(n, e, k) ->
+            var out: Buf[ValueId] = buf()
+
+            for r in 0..<self.vec_width(t)
+                out.push(self.gather(xs.view()[usize(r * k)..<usize(min(n, (r + 1) * k))], e, k))
+
+            out
+        _ -> xs
+
+    // The registers of `k` lanes that are the mask whose lanes are `xs`.
+    private mask_regs(*self, xs: Buf[ValueId], k: u32) -> Buf[ValueId]
+        val w = self.t.vec_bits / k
+        val e = self.ty(w)
+        val n = u32(xs.len())
+        var out: Buf[ValueId] = buf()
+        var at: u32 = 0
+
+        while at < n
+            var wide: Buf[ValueId] = buf()
+
+            for j in at..<min(n, at + k)
+                wide.push(self.b.ext(true, e, xs[usize(j)]))
+
+            out.push(self.b.cmp(CcSlt, self.gather(wide.view(), e, k), self.same_lanes(k, e, 0)))
+            at += k
+
+        out
+
+    // The constant register of `k` lanes of integer type `e`, each `v`.
+    private same_lanes(*self, k: u32, e: TypeId, v: i64) -> ValueId
+        var ls: Buf[ConstId] = buf()
+
+        for _ in 0..<k
+            ls.push(self.m.const_int(e, v))
+
+        self.b.constant(self.m.vector(self.vty(k, e), ls))
+
+    // Whether original value `v` is a mask held in registers of `k` lanes.
+    private masked_by(*self, v: ValueId, k: u32) -> bool
+        val t = self.type_in(self.get(v)[0])
+
+        is_mask(self.m, self.t, t) && self.m.lanes(t).0 == k
+
+    // Original mask `v` in registers of `k` lanes.
+    private as_mask(*self, v: ValueId, k: u32) -> Buf[ValueId] =
+        if self.masked_by(v, k) then self.get(v) else self.mask_regs(self.lanes(v), k)
+
+    // -- a vector as one integer ------------------------------------------------------------------
+
+    // `x`, a scalar, as the integer of its bits.
+    private int_of(*self, x: ValueId) -> ValueId = self.m.type_at(self.type_in(x)) match
+        TInt(_) -> x
+        TPtr(_) -> self.b.ptr_addr(x)
+        _ -> self.b.bitcast(self.ty(self.lane_bits(self.type_in(x))), x)
+
+    // The integer of `total` bits that holds the values `have`, a value of type `t` as it is held, lane 0
+    // lowest. A poison lane would make the whole poison, so where `each` says the lanes are taken apart
+    // again it is some value.
+    private whole(*self, have: Buf[ValueId], t: TypeId, total: u32, each: bool) -> ValueId
+        val sound = (x: ValueId) -> if each && !self.is_const(x) then self.b.freeze(x) else x
+
+        self.shape(t) match
+            VsOne -> return self.int_of(have[0])
+            VsRegs(_, _, _) if total == 8 || total == 16 || total == 32 || total == 64 ->
+                val r = self.vty(self.t.vec_bits / total, self.ty(total))
+                val x = sound(have[0])
+
+                return self.extract_at(if self.type_in(x) == r then x else self.b.bitcast(r, x), 0)
+            _ -> ()
+
+        // Limbs of 64 bits where registers hold it, the lanes themselves where they do not.
+        var parts: Buf[ValueId] = buf()
+        var w: u32 = 64
+
+        self.shape(t) match
+            VsRegs(n, e, k) if total % 64 == 0 ->
+                val r = self.vty(self.t.vec_bits / 64, self.ty(64))
+
+                for p in have
+                    val y = if self.type_in(p) == r then sound(p) else self.b.bitcast(r, sound(p))
+
+                    for j in 0..<self.t.vec_bits / 64
+                        if u32(parts.len()) * 64 < total then parts.push(self.extract_at(y, j))
+            VsRegs(n, e, k) ->
+                w = self.lane_bits(e)
+
+                for j in 0..<n
+                    parts.push(self.int_of(sound(self.extract_at(have[usize(j / k)], j % k))))
+            VsLanes(n, e) ->
+                w = self.lane_bits(e)
+
+                for x in (if self.m.is_vec(self.type_in(have[0])) then self.mask_lanes(have, n) else have)
+                    parts.push(self.int_of(sound(x)))
+            VsOne -> ()
+
+        if parts.len() == 1 then return parts[0]
+
+        val big = self.ty(total)
+        var acc = self.b.ext(false, big, parts[0])
+
+        for k in 1..<u32(parts.len())
+            val x = self.b.ext(false, big, parts[usize(k)])
+
+            acc = self.b.bit(BwOr, acc, self.b.shift(ShShl, AmMod, x, self.int(total, i64(k * w))))
+
+        acc
+    end whole
+
+    // `x`, an integer of `total` bits, as the value of type `t` whose bits it is, as `t` is held.
+    private spread(*self, x: ValueId, total: u32, t: TypeId) -> Buf[ValueId]
+        val low = (at: u32, w: u32) ->
+            val y = if at == 0 then x else self.b.shift(ShShrU, AmMod, x, self.int(total, i64(at)))
+
+            if w == total then y else self.b.trunc(TrWrap, self.ty(w), y)
+        val typed = (y: ValueId, e: TypeId) -> if self.type_in(y) == e then y else self.b.bitcast(e, y)
+
+        self.shape(t) match
+            VsOne -> one_of_vec(typed(x, t))
+            VsLanes(n, e) ->
+                val w = self.lane_bits(e)
+                var out: Buf[ValueId] = buf()
+
+                for k in 0..<n
+                    out.push(typed(low(k * w, w), e))
+
+                out
+            VsRegs(n, e, k) ->
+                val r = self.vty(k, e)
+                // The pieces it is taken apart into: itself where a lane is that wide, else 64 bits at a time,
+                // or a lane where that does not divide it.
+                val w = if total == 8 || total == 16 || total == 32 then total else if total % 64 == 0 then 64 else self.lane_bits(e)
+                val per = self.t.vec_bits / w
+                var out: Buf[ValueId] = buf()
+
+                for j in 0..<self.vec_width(t)
+                    var parts: Buf[ValueId] = buf()
+
+                    for i in 0..<per
+                        if (j * per + i) * w < total then parts.push(low((j * per + i) * w, w))
+
+                    out.push(typed(self.gather(parts.view(), self.ty(w), per), r))
+
+                out
+    end spread
+
+    // -- memory -----------------------------------------------------------------------------------
+
+    private at_offset(*self, p: ValueId, off: u64) -> ValueId =
+        if off == 0 then p else self.b.ptr_add(false, p, self.int(self.m.ptr_bits, i64(off)))
+
+    // The parts register `r` of a vector of `n` lanes, `k` to a register and each of `w` bits, is moved to
+    // and from memory in: the lanes of the first, a whole register, a carrier or one lane, after which
+    // each lane is moved by itself.
+    private first_part(self, n: u32, k: u32, w: u32, r: u32) -> u32
+        val left = min(k, n - r * k)
+
+        if left == k then k
+        else if w < 64 && left * w >= 64 then 64 / w
+        else if w < 32 && left * w >= 32 then 32 / w
+        else 1
+
+    private load_part(*self, t: TypeId, p: ValueId, off: u64, align: u32, volatile: bool, indet: bool) -> ValueId =
+        self.emit1(OpLoad(t, align_past(align, off), volatile, indet), [self.at_offset(p, off)], t)
+
+    private v_load(*self, i: InstId, t: TypeId, align: u32, volatile: bool, indet: bool)
+        val p = self.one(self.src.arg(i, 0))
+        var out: Buf[ValueId] = buf()
+
+        self.shape(t) match
+            VsRegs(n, e, k) ->
+                val step = self.m.store_size(e)
+                val w = u32(step) * 8
+
+                for r in 0..<self.vec_width(t)
+                    val c = self.first_part(n, k, w, r)
+                    val at = u64(r * k) * step
+
+                    if c == k
+                        out.push(self.load_part(self.vty(k, e), p, at, align, volatile, indet))
+                        continue
+
+                    var acc = if c == 1 then self.b.poison(self.vty(k, e))
+                        else self.from_carrier(self.load_part(self.vty(c, e), p, at, align, volatile, indet), k)
+
+                    for j in (if c == 1 then u32(0) else c)..<min(k, n - r * k)
+                        acc = self.insert_at(acc, self.load_part(e, p, at + u64(j) * step, align, volatile, indet), j)
+
+                    out.push(acc)
+            VsLanes(n, e) ->
+                for j in 0..<n
+                    out.push(self.load_part(e, p, u64(j) * self.m.store_size(e), align, volatile, indet))
+            VsOne -> ()
+
+        self.bind_result(i, 0, out)
+    end v_load
+
+    private v_store(*self, i: InstId, align: u32, volatile: bool)
+        val v = self.src.arg(i, 0)
+        val have = self.get(v)
+        val p = self.one(self.src.arg(i, 1))
+        val put = (x: ValueId, off: u64) -> self.b.store(x, self.at_offset(p, off), align_past(align, off), volatile)
+
+        self.shape(self.src.type_of(v)) match
+            VsRegs(n, e, k) ->
+                val step = self.m.store_size(e)
+                val w = u32(step) * 8
+
+                for r in 0..<u32(have.len())
+                    val c = self.first_part(n, k, w, r)
+                    val at = u64(r * k) * step
+                    val x = have[usize(r)]
+
+                    if c == k
+                        put(x, at)
+                        continue
+
+                    if c != 1 then put(self.to_carrier(x, c), at)
+
+                    for j in (if c == 1 then u32(0) else c)..<min(k, n - r * k)
+                        put(self.extract_at(x, j), at + u64(j) * step)
+            VsLanes(_, e) ->
+                for j in 0..<have.len()
+                    put(have[j], u64(j) * self.m.store_size(e))
+            VsOne -> ()
+    end v_store
+
+    // Carrier `x` as a register of `k` lanes, those past its own poison; and the first `c` lanes of register
+    // `x` as a carrier.
+    private from_carrier(*self, x: ValueId, k: u32) -> ValueId = self.b.shuffle(x, x, self.first_lanes(self.m.lanes(self.type_in(x)).0, k).view())
+
+    private to_carrier(*self, x: ValueId, c: u32) -> ValueId = self.b.shuffle(x, x, self.first_lanes(c, c).view())
+
+    private first_lanes(self, c: u32, k: u32) -> Buf[Option[u32]]
+        var mask: Buf[Option[u32]] = buf()
+
+        for j in 0..<k
+            mask.push(if j < c then Some(j) else None)
+
+        mask
+
+    // -- lanes by number --------------------------------------------------------------------------
+
+    // The lane constant index `v` names, or none where `v` is no constant; a poison one is past every lane.
+    private const_lane(self, v: ValueId) -> Option[u64] = self.src.value_at(v).def match
+        DConst(c) -> self.m.const_at(c) match
+            CInt(_, w) ->
+                for k in 1..<w.len()
+                    if w[k] != 0 then return Some(~u64(0))
+
+                Some(w[0])
+            _ -> Some(~u64(0))
+        _ -> None
+
+    // Registers `have` in memory of their own, and the address of the lane original index `v` names there,
+    // each lane `step` bytes. An index past the last lane gives poison, so it may name any of the slot's.
+    private lanes_in_slot(*self, have: Buf[ValueId], n: u32, k: u32, step: u64, v: ValueId) -> (ValueId, ValueId)
+        val room = max_of(pow2_from(n), u32(have.len()) * k)
+        val s = self.b.addr(self.b.f.slot("", u64(room) * step, self.t.vec_bits / 8))
+        val pb = self.m.ptr_bits
+        val idx = self.one(v)
+        val bits = self.m.int_bits(self.type_in(idx))
+        val i = if bits == pb then idx else if bits > pb then self.b.trunc(TrWrap, self.ty(pb), idx) else self.b.ext(false, self.ty(pb), idx)
+
+        for r in 0..<have.len()
+            self.b.store(have[r], self.at_offset(s, u64(r) * u64(self.t.vec_bits / 8)), self.t.vec_bits / 8, false)
+
+        val lane = self.b.bit(BwAnd, i, self.int(pb, i64(pow2_from(n)) - 1))
+
+        (s, self.b.ptr_add(false, s, self.b.mul(OvWrap, lane, self.int(pb, i64(step)))))
+
+    private v_extract(*self, i: InstId)
+        val v = self.src.arg(i, 0)
+        val t = self.src.type_of(v)
+        val (n, e) = self.m.lanes(t)
+        val at = self.src.arg(i, 1)
+
+        self.const_lane(at) match
+            Some(j) ->
+                val x = if j >= u64(n) then self.b.poison(e) else self.shape(t) match
+                    VsRegs(_, _, k) -> self.extract_at(self.get(v)[usize(j / u64(k))], u32(j % u64(k)))
+                    _ -> self.lanes(v)[usize(j)]
+
+                self.bind_result(i, 0, one_of_vec(x))
+                return
+            None -> ()
+
+        self.shape(t) match
+            VsRegs(_, _, k) ->
+                val (_, p) = self.lanes_in_slot(self.get(v), n, k, self.m.store_size(e), at)
+
+                self.bind_result(i, 0, one_of_vec(self.b.load(e, p, u32(self.m.store_size(e)), false)))
+            _ ->
+                val xs = self.lanes(v)
+                var x = xs[0]
+
+                for j in 1..<n
+                    self.names_lane(at, j) match
+                        Some(c) -> x = self.b.select(c, xs[usize(j)], x)
+                        None -> ()
+
+                self.bind_result(i, 0, one_of_vec(x))
+    end v_extract
+
+    // Whether original index `at` is `j`; none where its type cannot say `j`.
+    private names_lane(*self, at: ValueId, j: u32) -> Option[ValueId]
+        val idx = self.one(at)
+        val bits = self.m.int_bits(self.type_in(idx))
+
+        if bits < 32 && u64(j) >> u64(bits) != 0 then None else Some(self.b.cmp(CcEq, idx, self.int(bits, i64(j))))
+
+    private v_insert(*self, i: InstId)
+        val v = self.src.arg(i, 0)
+        val x = self.one(self.src.arg(i, 1))
+        val t = self.src.type_of(v)
+        val (n, e) = self.m.lanes(t)
+        val at = self.src.arg(i, 2)
+        val fixed = self.const_lane(at)
+        var out: Buf[ValueId] = buf()
+
+        if fixed is Some(j) && j >= u64(n)
+            self.bind_result(i, 0, self.vec_constant(self.m.poison(t), t))
+            return
+
+        self.shape(t) match
+            VsRegs(_, _, k) ->
+                val have = self.get(v)
+
+                fixed match
+                    Some(j) ->
+                        for r in 0..<have.len()
+                            out.push(if u64(r) == j / u64(k) then self.insert_at(have[r], x, u32(j % u64(k))) else have[r])
+                    None ->
+                        val step = self.m.store_size(e)
+                        val (s, p) = self.lanes_in_slot(have, n, k, step, at)
+
+                        self.b.store(x, p, u32(step), false)
+
+                        for r in 0..<have.len()
+                            out.push(self.b.load(self.vty(k, e), self.at_offset(s, u64(r) * u64(self.t.vec_bits / 8)), self.t.vec_bits / 8, false))
+            _ ->
+                val xs = self.lanes(v)
+
+                for j in 0..<n
+                    val old = xs[usize(j)]
+
+                    out.push(fixed match
+                        Some(c) -> if c == u64(j) then x else old
+                        None -> self.names_lane(at, j) match
+                            Some(c) -> self.b.select(c, x, old)
+                            None -> old)
+
+        self.bind_result(i, 0, out)
+    end v_insert
+
+    // `vec.shuffle`: a register that is one lane everywhere is a splat of it; any other starts as the source
+    // register most of its lanes stand in already and takes the rest one at a time.
+    private v_shuffle(*self, i: InstId, mask: ConstId)
+        val (a, b) = (self.src.arg(i, 0), self.src.arg(i, 1))
+        val n = self.m.lanes(self.src.type_of(a)).0
+        val t = self.src.type_of(self.src.inst_at(i).result(0))
+        val e = self.m.lanes(t).1
+        var from: Buf[Option[u32]] = buf()
+
+        for k in 0..<self.m.lanes(t).0
+            from.push(self.m.const_at(mask) match
+                CVec(_, ls) -> self.m.const_at(ls[usize(k)]) match
+                    CInt(_, w) -> Some(u32(w[0]))
+                    _ -> None
+                _ -> None)
+
+        var out: Buf[ValueId] = buf()
+
+        self.shape(t) match
+            VsRegs(count, _, k) ->
+                val pa = self.get(a)
+                val pb = self.get(b)
+                // The register lane `s` of both operands is in, by its number in `a`'s then `b`'s, and its place.
+                val reg_of_lane = (s: u32) -> if s < n then s / k else u32(pa.len()) + (s - n) / k
+                val place = (s: u32) -> (if s < n then s else s - n) % k
+                val reg = (r: u32) -> if r < u32(pa.len()) then pa[usize(r)] else pb[usize(r) - pa.len()]
+
+                for r in 0..<self.vec_width(t)
+                    var want: Buf[Option[u32]] = buf()
+                    var first: Option[u32] = None
+                    var same = true
+
+                    for j in 0..<k
+                        val s = if r * k + j < count then from[usize(r * k + j)] else None
+
+                        want.push(s)
+
+                        if s is Some(x)
+                            if first is Some(y)
+                                if x != y then same = false
+                            else first = s
+
+                    var best: u32 = NO_ID
+                    var most: u32 = 0
+
+                    for q in 0..<u32(pa.len() + pb.len())
+                        var held: u32 = 0
+
+                        for j in 0..<k
+                            if want[usize(j)] is Some(s) && reg_of_lane(s) == q && place(s) == j then held += 1
+
+                        if held > most
+                            most = held
+                            best = q
+
+                    if first is Some(s) && same && most == 0
+                        out.push(self.b.splat(self.vty(k, e), self.extract_at(reg(reg_of_lane(s)), place(s))))
+                        continue
+
+                    var acc = if best == NO_ID then self.b.poison(self.vty(k, e)) else reg(best)
+
+                    for j in 0..<k
+                        want[usize(j)] match
+                            Some(s) -> if reg_of_lane(s) != best || place(s) != j
+                                acc = self.insert_at(acc, self.extract_at(reg(reg_of_lane(s)), place(s)), j)
+                            None -> ()
+
+                    out.push(acc)
+            _ ->
+                val xa = self.lanes(a)
+                val xb = self.lanes(b)
+
+                for s in from
+                    out.push(s match
+                        Some(j) -> if j < n then xa[usize(j)] else xb[usize(j - n)]
+                        None -> self.b.poison(e))
+
+        self.bind_result(i, 0, out)
+    end v_shuffle
+
+    // -- operations -------------------------------------------------------------------------------
+
+    private v_bitcast(*self, i: InstId, t: TypeId)
+        val v = self.src.arg(i, 0)
+        val s = self.src.type_of(v)
+        val have = self.get(v)
+
+        if self.shape(s) is VsRegs(_, _, _)
+            if self.shape(t) is VsRegs(_, e, k)
+                var out: Buf[ValueId] = buf()
+                val r = self.vty(k, e)
+
+                for p in have
+                    out.push(if self.type_in(p) == r then p else self.b.bitcast(r, p))
+
+                self.bind_result(i, 0, out)
+                return
+
+        val total = self.m.lanes(s).0 * self.lane_bits(self.m.lanes(s).1)
+
+        self.bind_result(i, 0, self.spread(self.whole(have, s, total, self.m.is_vec(t)), total, t))
+
+    private v_select(*self, i: InstId) -> string
+        val c = self.src.arg(i, 0)
+        val t = self.src.type_of(self.src.arg(i, 1))
+
+        self.shape(t) match
+            VsRegs(_, _, k) ->
+                val xs = self.get(self.src.arg(i, 1))
+                val ys = self.get(self.src.arg(i, 2))
+                var ms: Buf[ValueId] = buf()
+
+                if self.m.is_vec(self.src.type_of(c)) then ms = self.as_mask(c, k)
+                else
+                    val wide = self.b.splat(self.vty(self.t.vec_bits / 64, self.ty(64)), self.b.ext(true, self.ty(64), self.one(c)))
+                    val e = self.ty(self.t.vec_bits / k)
+                    val r = self.vty(k, e)
+                    val m = self.b.cmp(CcSlt, if self.type_in(wide) == r then wide else self.b.bitcast(r, wide), self.same_lanes(k, e, 0))
+
+                    for _ in 0..<xs.len()
+                        ms.push(m)
+
+                var out: Buf[ValueId] = buf()
+
+                for r in 0..<xs.len()
+                    out.push(self.b.select(ms[r], xs[r], ys[r]))
+
+                self.bind_result(i, 0, out)
+                ""
+            _ -> self.v_each(i)
+    end v_select
+
+    // The comparisons `fcmp.p` of registers `a` and `b` is made of: the five a register's instruction does,
+    // and `not`, `and` and `or` of them.
+    private v_fcmp_reg(*self, p: FPred, env: FpEnv, a: ValueId, b: ValueId) -> ValueId = p match
+        FpOeq -> self.b.fcmp(p, env, a, b)
+        FpOgt -> self.b.fcmp(p, env, a, b)
+        FpOge -> self.b.fcmp(p, env, a, b)
+        FpOlt -> self.b.fcmp(p, env, a, b)
+        FpOle -> self.b.fcmp(p, env, a, b)
+        FpOne -> self.b.bit(BwOr, self.b.fcmp(FpOgt, env, a, b), self.b.fcmp(FpOlt, env, a, b))
+        FpOrd -> self.b.bit(BwAnd, self.b.fcmp(FpOeq, env, a, a), self.b.fcmp(FpOeq, env, b, b))
+        FpUeq -> self.b.bit_not(self.v_fcmp_reg(FpOne, env, a, b))
+        FpUne -> self.b.bit_not(self.b.fcmp(FpOeq, env, a, b))
+        FpUlt -> self.b.bit_not(self.b.fcmp(FpOge, env, a, b))
+        FpUle -> self.b.bit_not(self.b.fcmp(FpOgt, env, a, b))
+        FpUgt -> self.b.bit_not(self.b.fcmp(FpOle, env, a, b))
+        FpUge -> self.b.bit_not(self.b.fcmp(FpOlt, env, a, b))
+        FpUno -> self.b.bit_not(self.v_fcmp_reg(FpOrd, env, a, b))
+
+    // `op` with each lane an integer that wraps instead of being poison, and a shift's amount poison past the
+    // width instead of taken modulo it, which is what the registers' instructions do; the caller makes the
+    // amounts small first.
+    private reg_form(self, op: Op) -> Op = op match
+        OpArith(k, OvPoison(_)) -> OpArith(k, OvWrap)
+        OpNeg(OvPoison(_)) -> OpNeg(OvWrap)
+        OpShift(k, AmMod) -> OpShift(k, AmPoison)
+        o -> o
+
+    // An operation whose operands are registers of one shape, done to each register; false where no
+    // instruction does it.
+    private v_regs(*self, i: InstId) -> bool
+        val n = self.src.inst_at(i)
+        val t = self.arg_ty(i, 0)
+        val (e, k) = self.shape(t) match
+            VsRegs(_, e, k) -> (e, k)
+            _ -> return false
+        val op = self.reg_form(n.op)
+
+        n.op match
+            OpFCmp(p, _, env) ->
+                if env.observe then return false
+
+                var out: Buf[ValueId] = buf()
+                val xs = self.get(self.src.arg(i, 0))
+                val ys = self.get(self.src.arg(i, 1))
+
+                for r in 0..<xs.len()
+                    out.push(self.v_fcmp_reg(p, env, xs[r], ys[r]))
+
+                self.bind_result(i, 0, out)
+                return true
+            _ -> ()
+
+        if !reg_op(self.m, self.t, op, e) then return false
+
+        val rt = if op is OpCmp(_) then self.vty(k, self.m.bool_type()) else self.vty(k, e)
+        var out: Buf[ValueId] = buf()
+
+        for r in 0..<self.vec_width(t)
+            var args: Buf[ValueId] = buf()
+
+            for a in 0..<n.args_len
+                args.push(self.get(self.src.arg(i, a))[usize(r)])
+
+            n.op match
+                OpShift(_, AmMod) -> args[1] = self.b.bit(BwAnd, args[1], self.same_lanes(k, e, i64(self.t.vec_bits / k) - 1))
+                _ -> ()
+
+            out.push(self.emit1(op, args.view(), rt))
+
+        self.bind_result(i, 0, out)
+        true
+    end v_regs
+
+    // An `ext` of a mask to lanes as wide as its own, and `and`, `or`, `xor` and `not` of masks held in
+    // registers alike; false for any other operation.
+    private v_masks(*self, i: InstId) -> bool
+        val n = self.src.inst_at(i)
+        val a = self.src.arg(i, 0)
+        val held = self.type_in(self.get(a)[0])
+
+        if !is_mask(self.m, self.t, held) then return false
+
+        val k = self.m.lanes(held).0
+        var out: Buf[ValueId] = buf()
+
+        n.op match
+            OpExt(signed, to) ->
+                self.shape(to) match
+                    VsRegs(_, e, k2) if k2 == k ->
+                        for r in self.get(a)
+                            val x = self.b.ext(true, self.vty(k, e), r)
+
+                            out.push(if signed then x else self.b.bit(BwAnd, x, self.same_lanes(k, e, 1)))
+                    _ -> return false
+            OpNot ->
+                for r in self.get(a)
+                    out.push(self.b.bit_not(r))
+            OpBit(w) ->
+                val other = self.src.arg(i, 1)
+
+                if !self.masked_by(other, k) then return false
+
+                for r in 0..<self.get(a).len()
+                    out.push(self.b.bit(w, self.get(a)[r], self.get(other)[r]))
+            _ -> return false
+
+        self.bind_result(i, 0, out)
+        true
+    end v_masks
+
+    // `op` as each lane does it: a conversion to the target's lane type.
+    private of_lane(self, op: Op) -> Op
+        val lane = (t: TypeId) -> self.m.lanes(t).1
+
+        op match
+            OpExt(s, t) -> OpExt(s, lane(t))
+            OpTrunc(mode, t) -> OpTrunc(mode, lane(t))
+            OpFExt(t, env) -> OpFExt(lane(t), env)
+            OpFTrunc(t, env) -> OpFTrunc(lane(t), env)
+            OpIToF(s, t, env) -> OpIToF(s, lane(t), env)
+            OpFToI(s, mode, t, env) -> OpFToI(s, mode, lane(t), env)
+            OpPtrFromExposed(t) -> OpPtrFromExposed(lane(t))
+            o -> o
+
+    // An operation done to each lane by itself, in order, so the first lane that traps is the one that does.
+    private v_each(*self, i: InstId) -> string
+        val n = self.src.inst_at(i)
+        val op = self.of_lane(n.op)
+        var given: Buf[Buf[ValueId]] = buf()
+        var count: u32 = 1
+
+        for a in 0..<n.args_len
+            val v = self.src.arg(i, a)
+
+            given.push(self.lanes(v))
+
+            if self.m.is_vec(self.src.type_of(v)) then count = self.m.lanes(self.src.type_of(v)).0
+
+        var rts: Buf[TypeId] = buf()
+        var outs: Buf[Buf[ValueId]] = buf()
+
+        for r in 0..<n.nresults
+            rts.push(self.m.lanes(self.src.type_of(n.result(r))).1)
+            outs.push(buf())
+
+        for j in 0..<usize(count)
+            var args: Buf[ValueId] = buf()
+
+            for a in 0..<n.args_len
+                args.push(if self.m.is_vec(self.src.type_of(self.src.arg(i, a))) then given[usize(a)][j] else given[usize(a)][0])
+
+            val made = self.emit(op, args.view(), rts.view())
+
+            for r in 0..<n.nresults
+                outs[usize(r)].push(self.b.f.inst_at(made).result(r))
+
+        for r in 0..<n.nresults
+            self.bind_result(i, r, self.from_lanes(self.src.type_of(n.result(r)), outs[usize(r)]))
+
+        ""
+    end v_each
+
+    // -- calls ------------------------------------------------------------------------------------
+
+    // Original value `v` as it crosses a call, or a return if `result`.
+    private v_out(*self, v: ValueId, result: bool, out: Buf[ValueId])
+        val t = self.src.type_of(v)
+
+        if !self.m.is_vec(t)
+            out.extend(self.get(v).view())
+            return
+
+        val (n, e) = self.m.lanes(t)
+        val bits = n * self.lane_bits(e)
+        val low = () ->
+            val x = self.whole(self.get(v), t, bits, true)
+
+            if bits == 32 then x else self.b.ext(false, self.ty(32), x)
+        // The lanes as integers of `w` bits.
+        val wide = (w: u32) ->
+            var xs: Buf[ValueId] = buf()
+
+            for x in self.lanes(v)
+                xs.push(self.b.ext(false, self.ty(w), x))
+
+            xs
+
+        vec_pass(self.m, self.t, t, result) match
+            VpHeld -> out.extend(self.passed(v).view())
+            VpInt(w) -> out.push(if w == 32 then low() else self.get(v)[0])
+            VpF32 -> out.push(self.b.bitcast(self.m.float(F32), low()))
+            VpF64 ->
+                val x = self.extract_at(self.get(v)[0], 0)
+
+                out.push(if self.m.int_bits(e) != 0 then self.b.bitcast(self.m.float(F64), x) else x)
+            VpCarrier(c) -> out.push(self.to_carrier(self.get(v)[0], c))
+            VpWide(c, w) -> out.push(self.to_carrier(self.gather(wide(w).view(), self.ty(w), self.t.vec_bits / w), c))
+            VpEach(w) -> out.extend(wide(w).view())
+            VpWhole -> out.extend(self.spread(self.get(v)[0], 128, self.vty(2, self.ty(64))).view())
+    end v_out
+
+    // The vector of type `t` that crossed as `vs`, from place `at`, and the place after it.
+    private v_in(*self, vs: Buf[ValueId], at: usize, t: TypeId, result: bool) -> (Buf[ValueId], usize)
+        val (n, e) = self.m.lanes(t)
+        val bits = n * self.lane_bits(e)
+        val x = vs[at]
+        val k = self.t.vec_bits / (if self.t.vec_bits == 0 then 1 else self.lane_bits(e))
+        val low = (y: ValueId) -> self.spread(if bits == 32 then y else self.b.trunc(TrWrap, self.ty(bits), y), bits, t)
+        val narrowed = (ys: Buf[ValueId]) ->
+            var xs: Buf[ValueId] = buf()
+
+            for y in ys
+                xs.push(self.b.trunc(TrWrap, e, y))
+
+            self.from_lanes(t, xs)
+
+        vec_pass(self.m, self.t, t, result) match
+            VpHeld ->
+                var out: Buf[ValueId] = buf()
+                val count = usize(self.vec_width(t))
+
+                for j in 0..<count
+                    out.push(vs[at + j])
+
+                (out, at + count)
+            VpInt(w) -> (if w == 32 then low(x) else one_of_vec(x), at + 1)
+            VpF32 -> (low(self.b.bitcast(self.ty(32), x)), at + 1)
+            VpF64 -> (self.from_lanes(t, one_of_vec(if self.m.int_bits(e) != 0 then self.b.bitcast(e, x) else x)), at + 1)
+            VpCarrier(_) -> (one_of_vec(self.from_carrier(x, k)), at + 1)
+            VpWide(_, w) ->
+                val r = self.from_carrier(x, self.t.vec_bits / w)
+                var ys: Buf[ValueId] = buf()
+
+                for j in 0..<n
+                    ys.push(self.extract_at(r, j))
+
+                (narrowed(ys), at + 1)
+            VpEach(_) ->
+                var ys: Buf[ValueId] = buf()
+
+                for j in 0..<usize(n)
+                    ys.push(vs[at + j])
+
+                (narrowed(ys), at + usize(n))
+            VpWhole -> (one_of_vec(self.whole(one_of_vec(x), self.vty(2, self.ty(64)), 128, false)), at + 1)
+    end v_in
+
+    // The parameters of the function's entry block, at which it is, as the original's are held.
+    vec_params(*self, sb: BlockId, params: Buf[ValueId])
+        val blk = self.src.block_at(sb)
+        var at: usize = 0
+
+        for p in 0..<blk.nparams
+            val v = blk.param(p)
+            val t = self.src.type_of(v)
+
+            if self.m.is_vec(t)
+                val (mine, next) = self.v_in(params, at, t, false)
+
+                self.bind(v, mine)
+                at = next
+            else
+                self.bind(v, one_of_vec(params[at]))
+                at += 1
+
+    // A call or a return, each vector as it crosses.
+    private v_call(*self, i: InstId)
+        val n = self.src.inst_at(i)
+        var args: Buf[ValueId] = buf()
+        var rs: Buf[TypeId] = buf()
+
+        for k in 0..<n.args_len
+            self.v_out(self.src.arg(i, k), n.op is OpRet, args)
+
+        for k in 0..<n.nresults
+            val t = self.src.type_of(n.result(k))
+
+            if self.m.is_vec(t) then pass_types(self.m, self.t, t, true, rs) else rs.push(t)
+
+        val op = n.op match
+            OpCallIndirect(s) -> OpCallIndirect(vec_sig(self.m, self.t, s))
+            o -> o
+        val made = self.emit(op, args.view(), rs.view())
+        var got: Buf[ValueId] = buf()
+
+        for k in 0..<u32(rs.len())
+            got.push(self.b.f.inst_at(made).result(k))
+
+        var at: usize = 0
+
+        for k in 0..<n.nresults
+            val t = self.src.type_of(n.result(k))
+
+            if self.m.is_vec(t)
+                val (mine, next) = self.v_in(got, at, t, true)
+
+                self.bind_result(i, k, mine)
+                at = next
+            else
+                self.bind_result(i, k, one_of_vec(got[at]))
+                at += 1
+    end v_call
+
+    // `va.arg` of a vector: what a call passes for one, each part read in turn.
+    private v_va_arg(*self, i: InstId, t: TypeId)
+        val ap = self.one(self.src.arg(i, 0))
+        val ts: Buf[TypeId] = buf()
+        var got: Buf[ValueId] = buf()
+
+        // A register that is one 128-bit lane lies as the integer does.
+        if vec_pass(self.m, self.t, t, false) is VpWhole
+            self.bind_result(i, 0, one_of_vec(self.b.va_arg(self.m.lanes(t).1, ap)))
+            return
+
+        pass_types(self.m, self.t, t, false, ts)
+
+        for x in ts
+            got.push(self.b.va_arg(x, ap))
+
+        self.bind_result(i, 0, self.v_in(got, 0, t, false).0)
+
+    // -- one operation ----------------------------------------------------------------------------
+
+    // Whether original operation `i` reads or gives a vector, by an operand, a result or a branch.
+    private has_vector(self, i: InstId) -> bool
+        val n = self.src.inst_at(i)
+
+        for k in 0..<n.args_len
+            if self.m.is_vec(self.arg_ty(i, k)) then return true
+
+        for k in 0..<n.nresults
+            if self.m.is_vec(self.src.type_of(n.result(k))) then return true
+
+        false
+
+    // Rewrites original operation `i` at the end of the current block. An indirect call is always written
+    // here, since its signature may name a vector none of its own operands is.
+    vec_inst(*self, i: InstId) -> string
+        val n = self.src.inst_at(i)
+
+        n.op match
+            OpCallIndirect(_) ->
+                self.v_call(i)
+                return ""
+            _ -> ()
+
+        val crosses = n.op is OpCall(_) | OpTailCall(_) | OpRet
+
+        if !self.has_vector(i) || (!is_elementwise(n.op) && !crosses) then return copy_plain(self, i)
+
+        if crosses
+            self.v_call(i)
+            return ""
+
+        n.op match
+            OpVaArg(t) -> self.v_va_arg(i, t)
+            OpLoad(t, align, volatile, indet) -> self.v_load(i, t, align, volatile, indet)
+            OpStore(align, volatile) -> self.v_store(i, align, volatile)
+            OpBitcast(t) -> self.v_bitcast(i, t)
+            OpVecExtract -> self.v_extract(i)
+            OpVecInsert -> self.v_insert(i)
+            OpVecShuffle(mask) -> self.v_shuffle(i, mask)
+            OpVecSplat(t) ->
+                val x = self.one(self.src.arg(i, 0))
+                var out: Buf[ValueId] = buf()
+
+                self.shape(t) match
+                    VsRegs(_, e, k) ->
+                        val r = self.b.splat(self.vty(k, e), x)
+
+                        for _ in 0..<self.vec_width(t)
+                            out.push(r)
+                    _ ->
+                        for _ in 0..<self.vec_width(t)
+                            out.push(x)
+
+                self.bind_result(i, 0, out)
+            OpSelect -> return self.v_select(i)
+            OpFreeze ->
+                var out: Buf[ValueId] = buf()
+
+                for p in self.get(self.src.arg(i, 0))
+                    out.push(self.b.freeze(p))
+
+                self.bind_result(i, 0, out)
+            _ -> if !self.v_masks(i) && !self.v_regs(i) then return self.v_each(i)
+
+        ""
+    end vec_inst
+end Legaliser
+
+private max_of(a: u32, b: u32) -> u32 = if a > b then a else b
+
+// -- the types step's own -------------------------------------------------------------------------
+
+// `vec.extract` of a lane narrower than a register: read as an instruction reads it, zero-extended.
+p_vec_extract(c: *Legaliser, i: InstId) -> string
+    val e = c.src.type_of(c.src.inst_at(i).result(0))
+    val x = c.emit1(OpVecExtract, [c.one(c.src.arg(i, 0)), c.one(c.src.arg(i, 1))], e)
+
+    c.bind_result(i, 0, one_of_vec(c.b.ext(false, c.ty(c.reg_of(c.hold(e))), x)))
+    ""
+
+// `vec.insert` and `vec.splat` of a lane narrower than a register: its low bits.
+p_vec_put(c: *Legaliser, i: InstId) -> string
+    val n = c.src.inst_at(i)
+    val t = c.src.type_of(n.result(0))
+    val at: u32 = if n.op == OpVecInsert then 1 else 0
+    val x = c.b.trunc(TrWrap, c.m.lanes(t).1, c.one(c.src.arg(i, at)))
+
+    c.bind_result(i, 0, one_of_vec(if at == 1 then c.emit1(n.op, [c.one(c.src.arg(i, 0)), x, c.one(c.src.arg(i, 2))], t) else c.emit1(n.op, [x], t)))
+    ""
