@@ -5,10 +5,10 @@ import sysl.slices.align_up
 import sh.sysl.emit.ir.{mask_top}
 
 // The interpreter's memory (`docs/interpreter.md § Memory`): a set of allocations laid out in a
-// simulated address space, each byte holding its value, a poison flag and, when it is part of a
-// stored pointer, a provenance fragment. Every access is checked against the pointer's provenance,
-// the allocation's life and bounds, and the alignment the operation states, before anything is read
-// or written.
+// simulated address space, each byte holding its value, whether it is poison and why, and, when it is
+// part of a stored pointer, a provenance fragment. Every access is checked against the pointer's
+// provenance, the allocation's life and bounds, and the alignment the operation states, before
+// anything is read or written.
 
 // What made an allocation.
 enum Kind
@@ -51,6 +51,9 @@ struct Alloc
     data: Buf[u8]
     poisoned: Buf[bool]
     frag: Buf[u64]
+    // Of a poison byte, whether it is one nobody wrote, which a `load.indet` reads as some value, and
+    // not one poison was stored in, which every load reads as poison. It says nothing of any other byte.
+    fresh: Buf[bool]
     // A mark's `Memory.cursor` before it was taken, which a restore that leaves nothing live after the
     // mark sets the cursor back to.
     before: u64 = 0
@@ -93,7 +96,7 @@ struct Memory
     // The highest address.
     top(self) -> u64 = if self.ptr_bits >= 64 then ~u64(0) else (u64(1) << u64(self.ptr_bits)) - 1
 
-    // A new allocation of `size` poison bytes at alignment `align`, or the limit its size would pass:
+    // A new allocation of `size` bytes nobody wrote at alignment `align`, or the limit its size would pass:
     // the memory limit or the address space. Its base is a multiple of `align` but never of twice it,
     // so an access that states more alignment than the allocation has is misaligned at its start.
     alloc(*self, name: string, kind: Kind, size: u64, align: u64, frame: u64) -> Result[u32, string]
@@ -112,8 +115,9 @@ struct Memory
         val data: Buf[u8] = buf_filled(usize(size), 0)
         val poisoned: Buf[bool] = buf_filled(usize(size), true)
         val frag: Buf[u64] = buf_filled(usize(size), 0)
+        val fresh: Buf[bool] = buf_filled(usize(size), true)
 
-        self.allocs.push(Alloc(name, kind, u64(base), size, true, false, false, false, "", frame, 0, data, poisoned, frag))
+        self.allocs.push(Alloc(name, kind, u64(base), size, true, false, false, false, "", frame, 0, data, poisoned, frag, fresh))
         Ok(u32(self.allocs.len() - 1))
     end alloc
 
@@ -142,6 +146,7 @@ struct Memory
         a.data = buf()
         a.poisoned = buf()
         a.frag = buf()
+        a.fresh = buf()
         self.allocs[usize(k)] = a
         self.used -= a.size
 
@@ -280,9 +285,10 @@ struct Memory
             ANotYet(what) -> RNotYet(what)
 
     // Copies `n` bytes from `src` to `dst`, both at alignment `align`, each byte whole: its value, its
-    // poison and its fragment. Unless `overlap`, the two ranges may not overlap (item 7). `who` names
-    // the operation's pointers in a report: `its` for `copy`, `@memcpy's` for the host's. Zero bytes
-    // touch nothing, so they need no live memory and no alignment.
+    // poison and its fragment. A byte nobody wrote leaves one that holds poison as it is, and makes any
+    // other one nobody wrote (`docs/ir.md § Memory`). Unless `overlap`, the two ranges may not overlap
+    // (item 7). `who` names the operation's pointers in a report: `its` for `copy`, `@memcpy's` for the
+    // host's. Zero bytes touch nothing, so they need no live memory and no alignment.
     copy(self, dst: IVal, src: IVal, n: u64, align: u32, overlap: bool, who: string) -> Res
         if n == 0 then return RVals(buf())
 
@@ -305,22 +311,28 @@ struct Memory
         var data: Buf[u8] = buf()
         var poisoned: Buf[bool] = buf()
         var frag: Buf[u64] = buf()
+        var fresh: Buf[bool] = buf()
 
         for k in 0..<n
             if !hid.is_empty() && hid[usize(k)]
                 data.push(0)
                 poisoned.push(true)
                 frag.push(0)
+                fresh.push(false)
                 continue
 
             data.push(s.data[usize(os + k)])
             poisoned.push(s.poisoned[usize(os + k)])
             frag.push(s.frag[usize(os + k)])
+            fresh.push(s.fresh[usize(os + k)])
 
         for k in 0..<n
-            d.data[usize(od + k)] = data[usize(k)]
-            d.poisoned[usize(od + k)] = poisoned[usize(k)]
-            d.frag[usize(od + k)] = frag[usize(k)]
+            val i = usize(od + k)
+
+            d.fresh[i] = fresh[usize(k)] && (d.fresh[i] || !d.poisoned[i])
+            d.data[i] = data[usize(k)]
+            d.poisoned[i] = poisoned[usize(k)]
+            d.frag[i] = frag[usize(k)]
 
         RVals(buf())
     end copy
@@ -339,6 +351,7 @@ struct Memory
         for j in 0..<n
             a.data[usize(off + j)] = u8(byte.w[0] & 255)
             a.poisoned[usize(off + j)] = byte.poison
+            a.fresh[usize(off + j)] = false
             a.frag[usize(off + j)] = 0
 
         RVals(buf())
@@ -399,22 +412,28 @@ write_val(a: Alloc, off: u64, v: IVal, n: u64)
 
         a.data[i] = u8((v.w[usize(k / 8)] >> (8 * (k % 8))) & 255)
         a.poisoned[i] = v.poison
+        a.fresh[i] = false
         a.frag[i] = if f != 0 then f | k else 0
 
 // Reads a value of `bits` bits from `n` bytes of allocation `a` at offset `off`: poison if any byte
-// is; a pointer, if `ptr`, keeps its provenance and its tag only when every byte is the fragment of one
-// pointer, in order.
-read_val(a: Alloc, off: u64, bits: u32, n: u64, ptr: bool) -> IVal
+// is, unless `picks` gives each byte nobody wrote a value, by its place; a pointer, if `ptr`, keeps its
+// provenance and its tag only when every byte is the fragment of one pointer, in order, and none is
+// poison.
+read_val(a: Alloc, off: u64, bits: u32, n: u64, ptr: bool, picks: Option[Buf[u8]] = None) -> IVal
     val w = zeros(bits)
     val f = a.frag[usize(off)] & ~u64(255)
     var whole = true
 
     for k in 0..<n
         val i = usize(off + k)
+        var byte = a.data[i]
 
-        if a.poisoned[i] then return if ptr then poison_ptr(bits) else poison_val(bits)
+        if a.poisoned[i]
+            if picks.is_none() || !a.fresh[i] then return if ptr then poison_ptr(bits) else poison_val(bits)
 
-        w[usize(k / 8)] = w[usize(k / 8)] | (u64(a.data[i]) << (8 * (k % 8)))
+            byte = picks.unwrap()[usize(k)]
+
+        w[usize(k / 8)] = w[usize(k / 8)] | (u64(byte) << (8 * (k % 8)))
 
         if a.frag[i] != f | k then whole = false
 

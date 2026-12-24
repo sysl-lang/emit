@@ -268,7 +268,10 @@ another thread may name an internal global without its address escaping — the 
 each partition no path between writes (D462). Within a partition a load walks down the versions past
 writes the alias rules say it does not touch (D463). A load in a loop is moved to the node that
 enters the loop when its partition has its version there and the program reaches it from there or
-its bytes are known to lie in an allocation (D464).
+its bytes are known to lie in an allocation (D464) at an address known not to be poison
+(**Decided (Claude, 2026-12-23, D2357)**). A `load.indet` stands for a plain load of the same
+bytes after it and never the reverse; the value of a store stands for either
+(**Decided (Claude, 2026-12-23, D2355)**).
 
 **Decided (Claude, 2026-12-11, D255):** operations that are not freely movable are **pinned
 nodes** — in the graph so they can be matched and merged, placed only where a rule below allows.
@@ -374,7 +377,7 @@ conventional passes, a short fixed list, run in a fixed order before the build.
 | `simplify-cfg` | removes unreachable blocks, merges straight-line blocks, turns a two-armed `if` of pure values into `select` when the arms are cheap | `-O1` |
 | `rotate` | rewrites a loop tested at the top into a guarded loop tested at the bottom, so the loop has a preheader that runs only when the body does | `-O1` |
 | `carry` | keeps a location a loop reads and writes at one address in a register round the loop (§ (c) Loops, D2445) | `-O1` |
-| `dse` | deletes a store whose version is overwritten before any read | `-O1` |
+| `dse` | deletes a store whose version is overwritten before any read; a `copy` overwrites only with bytes known to be written, since one of bytes nobody wrote may leave poison where it lands (`ir.md § Memory`) | `-O1` |
 | `unswitch`, `unroll`, `vectorise` | loop transformations that copy a body | `-O2`, later |
 
 **Decided (Claude, 2026-12-13, D750–D755):** a branch whose condition a session writes as a
@@ -795,6 +798,12 @@ inlining:
   (**Decided (Claude, 2026-12-11, D284)**).
 - A range that is read before any store yields `poison T`, which is what the IR says fresh memory
   holds. LLVM's `mem2reg` yields `undef` here, the value EMIT does not have.
+- **A `load.indet` promoted is the value stored, as it is** (**Decided (Claude, 2026-12-23, D2354)**),
+  since poison stored is read as poison. What nothing wrote is what differs: a piece starts as zero and
+  not `poison T` where a `load.indet` may read it, itself or after a `copy` of the piece to memory or to
+  a piece of which the same is so. A vector, which has no zero, starts as a `freeze` of poison. A read
+  that stays in memory, or is forwarded to the memory copied from, stays a `load.indet`; and memory
+  copied into a value that a `load.indet` reads is itself read by one.
 - A range read at a different type than it was written stays in memory, unless the read is exact:
   an integer read anywhere inside an integer (`shr.u`, then `trunc` or `ext.u`), or an integer and
   a float of one width (`bitcast`); a store converts by the same two, or as a narrower integer of the
@@ -1050,6 +1059,7 @@ parameter. What it decides is about memory alone:
 - **The load before** (D2448) is made only where the loop may read first, and only where the bytes are known to be there
   and the loop's own: an unescaped slot, an access that dominates the loop with nothing between that frees or orders, or
   one every path from the loop's top reaches. A global is no such proof, since another thread may be writing it.
+  It is one `load.indet` where any load it stands for is (**Decided (Claude, 2026-12-24, D2361)**).
 - **Traps** (D2449) do not keep a location in memory, as memory is no part of how a trapping run ends.
 - **Registers** (D2450, D2488): the most worth first, into what the description's banks have left after what
   the loop reads and carries already, and 4 spare. The banks are counted as the allocator splits them: only

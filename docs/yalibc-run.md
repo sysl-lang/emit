@@ -86,7 +86,6 @@ first group another way (D2100); the second has no stand-in.
   out at the target's `wchar_t` width, 32 bits on Darwin and 16 on Bitty8. The suite has not been run
   again.
 - An integer converted to a pointer in a static initializer (row 6).
-- D2102's known limit: a store through a named union member of a union settles the inner union's
-  tail alone.
-- The IR question D2102 leaves: whether a load of a partly poison integer should be poison bitwise,
-  which would make the front end's freezes unnecessary.
+- *(Done, D2350–D2356.)* D2102's known limit, a store through a named union member of a union, and the
+  IR question it left, whether a load of a partly poison integer should be poison bitwise: a
+  `load.indet` keeps every written byte, and the front end's freezes are gone.

@@ -12,8 +12,8 @@ import sysl.rand.{Rng, rng}
 //   branch, a `switch`, an `if`, an address, a length, an operand of a `trap` mode, an `assume`, a call's
 //   argument, a returned value — takes a value that may not be, freezing it first when it may.
 // - **Memory is objects of known size**: globals, slots and a helper's pointer parameter, each
-//   either clean (every byte defined, written only with values that may not be poison) or dirty. Every
-//   access is in bounds by construction (a constant offset, or an index masked to the object) and
+//   either clean (every byte defined, written only with values that may not be poison) or dirty: with
+//   bytes nobody wrote, and in half of these poison stored too. Every access is in bounds by construction (a constant offset, or an index masked to the object) and
 //   aligned to what it states. Pointers never become integers the program can see, except as an
 //   offset from their own object's base, so no outcome depends on where an allocation lies.
 // - **Loops end**: each has a counter that every `continue` advances toward a bound of at most 7, and
@@ -65,6 +65,8 @@ struct Obj
     scalar: Option[Ty]
     // An `alloca`'s, whose address is `param`.
     local: bool = false
+    // A dirty one that poison may be stored in; any other holds, where it is poison, bytes nobody wrote.
+    stained: bool = false
 
 // A region a `break` or `continue` may leave: its label, whether it is a loop, its results' types,
 // and whether each may be poison (shared, so every break adds to it). A loop a `continue` may go round
@@ -296,7 +298,7 @@ struct Gen
                 _ -> 0
 
             self.globals.push(Global(name, Some(TInt(n)), init, sz, al, buf()))
-            self.gobjs.push(Obj(name, "", None, sz, al, dirty, Some(TInt(n))))
+            self.gobjs.push(Obj(name, "", None, sz, al, dirty, Some(TInt(n)), stained = dirty && self.chance(50)))
             return
 
         val size = 16u32 << u32(self.below(3))
@@ -307,7 +309,7 @@ struct Gen
             ws.push(if self.chance(30) then 0 else self.rng.next_u64())
 
         self.globals.push(Global(name, None, 0, size, al, ws))
-        self.gobjs.push(Obj(name, "", None, size, al, dirty, None))
+        self.gobjs.push(Obj(name, "", None, size, al, dirty, None, stained = dirty && self.chance(50)))
     end global
 
     private sig(*self, name: string) -> Sig
@@ -389,7 +391,7 @@ struct Gen
 
         self.slots.push(Slot(name, size, al))
 
-        val o = Obj("", name, None, size, al, !filled, None)
+        val o = Obj("", name, None, size, al, !filled, None, stained = !filled && self.chance(50))
 
         self.objs.push(o)
 
@@ -863,19 +865,27 @@ struct Gen
 
         if store
             val (v0, mv) = self.pick(t)
-            val v = if o.dirty then v0 else self.clean(v0, mv)
+            val v = if o.stained then v0 else self.clean(v0, mv)
 
             self.emit(op(buf(), s"store {0}, {1}, align ${al}", buf(), two(v, p)))
         else
-            val _ = self.def(t, o.dirty, s"load {T0}, {0}, align ${al}", one_ty(t), one(p))
+            val _ = self.read(t, o, "load", al, p)
+
+    // A load written `word` of a `t` in object `o` at `p`, one in four a `load.indet`, which is never poison
+    // but where poison may have been stored.
+    private read(*self, t: Ty, o: Obj, word: string, align: u32, p: Arg) -> Arg
+        val indet = self.chance(25)
+
+        self.def(t, if indet then o.stained else o.dirty, s"${word}${if indet then ".indet" else ""} {T0}, {0}, align ${align}", one_ty(t), one(p))
 
     // A `copy` between two objects, or a `copy.overlap` inside one, at constant offsets; its length a
-    // constant or a value masked below 16. A clean object is never copied into from a dirty one.
+    // constant or a value masked below 16. A clean object is never copied into from a dirty one, nor one
+    // poison is never stored in from one it may be.
     private copy(*self)
         val s = self.pick_obj()
         val d = self.pick_obj()
 
-        if s.dirty && !d.dirty then return
+        if (s.dirty && !d.dirty) || (s.stained && !d.stained) then return
 
         val room = min_u32(s.size, d.size)
         val so = 8 * u32(self.below(u64(room / 8)))
@@ -905,7 +915,7 @@ struct Gen
 
         val at = 8 * u32(self.below(u64(o.size / 8)))
         val (b0, mb) = self.pick(TInt(8))
-        val b = if o.dirty then b0 else self.clean(b0, mb)
+        val b = if o.stained then b0 else self.clean(b0, mb)
         val n = int_const(64, u128(self.below(u64(o.size - at) + 1)))
         val p = self.point(o, int_const(64, u128(at)))
 
@@ -961,15 +971,16 @@ struct Gen
 
         if self.chance(50)
             val (v0, mv) = self.pick(t)
-            val v = if o.dirty then v0 else self.clean(v0, mv)
+            val v = if o.stained then v0 else self.clean(v0, mv)
 
             self.emit(op(buf(), s"store.volatile {0}, {1}, align ${g}", buf(), two(v, p)))
         else
-            val _ = self.def(t, o.dirty, s"load.volatile {T0}, {0}, align ${g}", one_ty(t), one(p))
+            val _ = self.read(t, o, "load.volatile", g, p)
 
     // An atomic access, read-modify-write, compare-and-exchange or fence. A compare-and-exchange is
     // made only on a clean object: on a poison byte its comparison is a choice (D483). It is never
-    // `.weak`, whose spurious failure a machine may take and the interpreter never does (D1016).
+    // `.weak`, whose spurious failure a machine may take and the interpreter never does (D1016). What an
+    // atomic reads is never poison (D2352).
     private atomic(*self)
         if self.chance(10)
             self.emit(op(buf(), s"fence ${["acquire", "release", "acq_rel", "seq_cst"][usize(self.below(4))]}", buf(), buf()))
@@ -981,12 +992,12 @@ struct Gen
             None -> return
         val p = self.point(o, off)
         val (v0, mv) = self.pick(t)
-        val v = if o.dirty then v0 else self.clean(v0, mv)
+        val v = if o.stained then v0 else self.clean(v0, mv)
 
         self.below(4) match
             0 ->
                 val ord = ["relaxed", "acquire", "seq_cst"][usize(self.below(3))]
-                val _ = self.def(t, o.dirty, s"load.atomic ${ord} {T0}, {0}, align ${g}", one_ty(t), one(p))
+                val _ = self.def(t, false, s"load.atomic ${ord} {T0}, {0}, align ${g}", one_ty(t), one(p))
             1 ->
                 val ord = ["relaxed", "release", "seq_cst"][usize(self.below(3))]
 
@@ -994,7 +1005,7 @@ struct Gen
             2 ->
                 val k = ["xchg", "add", "sub", "and", "or", "xor", "nand", "min.s", "min.u", "max.s", "max.u"][usize(self.below(11))]
                 val ord = ORDERS[usize(self.below(5))]
-                val _ = self.def2(t, o.dirty, s"rmw.${k} ${ord} {0}, {1}, align ${g}", p, v)
+                val _ = self.def2(t, false, s"rmw.${k} ${ord} {0}, {1}, align ${g}", p, v)
             _ ->
                 if o.dirty then return
 
@@ -1033,7 +1044,7 @@ struct Gen
             AVal(v) -> v
             _ -> return
 
-        self.objs.push(Obj("", "", Some(pv), size, al, !filled, None, true))
+        self.objs.push(Obj("", "", Some(pv), size, al, !filled, None, true, !filled && self.chance(50)))
 
         if filled
             self.emit(op(buf(), s"fill {0}, {1}, {2}, align ${al}", buf(), three(p, int_const(8, u128(self.below(256))), int_const(64, u128(size)))))

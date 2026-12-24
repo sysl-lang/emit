@@ -1,0 +1,261 @@
+module sh.sysl.emit.opt
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{split}
+import sh.sysl.emit.ir.*
+import sh.sysl.emit.interp.{enumerate, included, default_options, outcome_refines, CHOICE_BUDGET, Behaviours, InProved, InUnknown, InRefuted}
+
+// `load.indet` through the optimiser (`docs/optimizer.md § Memory`): promotion gives what nothing wrote a
+// value wherever one may read it, and keeps what was stored as it is (D2354), and value numbering lets
+// it stand for a plain load and never the reverse (D2355).
+
+private slot_text(body: string) -> string = s"emit 1\n\nfunc @main(%a: i32) -> i32 {\n    slot $$s : 8 align 8\n\n    %p = addr $$s\n${body}}\n"
+private slotless(body: string) -> string = s"emit 1\n\nfunc @main(%a: i32) -> i32 {\n${body}}\n"
+
+// -- promotion ---------------------------------------------------------------------------------------
+
+// What was stored is what is read, with no `freeze`: a `load.indet` reads a poison value as poison.
+@test
+indet_promoted_from_a_value_is_that_value()
+    val text = slot_text("    store %a, %p, align 8\n    %x = load.indet i32, %p, align 8\n    ret %x\n")
+    val poisoned = slot_text("    store poison i32, %p, align 8\n    %x = load.indet i32, %p, align 8\n    ret %x\n")
+
+    assert_eq(promoted(text), slotless("    ret %a\n"))
+    assert_eq(promoted(poisoned), slotless("    ret poison i32\n"))
+    assert_eq(both(text, [[5], [-6]]), "ret i32 5\nret i32 -6")
+    assert_eq(both(poisoned, [[0]]), "ret poison i32")
+
+// Read at another type, or narrower, the value is converted as a plain load's is.
+@test
+indet_promoted_at_another_type_is_converted()
+    val low = slot_text("    store %a, %p, align 8\n    %x = load.indet i8, %p, align 8\n    %r = ext.s i32, %x\n    ret %r\n")
+    val float = slot_text("    store %a, %p, align 8\n    %x = load.indet f32, %p, align 8\n    %r = bitcast i32, %x\n    ret %r\n")
+
+    assert_eq(promoted(low), slotless("    %x = trunc.wrap i8, %a\n    %r = ext.s i32, %x\n    ret %r\n"))
+    assert_eq(promoted(float), slotless("    %x = bitcast f32, %a\n    %r = bitcast i32, %x\n    ret %r\n"))
+    assert_eq(both(low, [[0x180]]), "ret i32 -128")
+
+// Memory nothing writes reads as zero, at every type; a plain load of it stays poison.
+@test
+indet_promoted_from_memory_nothing_writes_is_zero()
+    val text = (ty: string) -> s"emit 1\n\nfunc @main() -> ${ty} {\n    slot $$s : 16 align 16\n\n    %p = addr $$s\n    %x = load.indet ${ty}, %p, align 16\n    ret %x\n}\n"
+
+    for (ty, zero) in [("i1", "i1 0"), ("i32", "i32 0"), ("i100", "i100 0x0"), ("ptr", "ptr null"), ("f32", "f32 0"), ("f64", "f64 0")]
+        assert_eq(promoted(text(ty)), s"emit 1\n\nfunc @main() -> ${ty} {\n    ret ${zero}\n}\n")
+
+    assert_eq(promoted(text("<4 x i32>")), "emit 1\n\nfunc @main() -> <4 x i32> {\n    %0 = freeze poison <4 x i32>\n    ret %0\n}\n")
+    assert_eq(promoted(text("i32").replace_all("load.indet", "load")), "emit 1\n\nfunc @main() -> i32 {\n    ret poison i32\n}\n")
+
+// Where one path stores and another does not, the other brings zero, not poison; for a plain load it is
+// poison still.
+@test
+indet_a_path_that_stores_nothing_brings_zero()
+    val text = (op: string) -> slot_text(s"    %c = cmp.sgt %a, i32 9\n    if %c {\n        store %a, %p, align 8\n        yield\n    }\n    %x = ${op} i32, %p, align 8\n    ret %x\n")
+    val kept = promoted(text("load.indet"))
+
+    assert(kept.contains("yield i32 0\n"), kept)
+    assert(!kept.contains("poison") && !kept.contains("freeze"), kept)
+    assert(promoted(text("load")).contains("yield poison i32\n"), promoted(text("load")))
+    assert_eq(both(text("load.indet"), [[10], [4]]), "ret i32 10\nret i32 0")
+
+// A vector has no zero to bring, so it is one `freeze` at the function's start.
+@test
+indet_a_vector_nothing_wrote_is_frozen_once()
+    val text = "emit 1\n\nfunc @main(%c: i1, %v: <4 x i32>) -> (<4 x i32>, <4 x i32>) {\n    slot $s : 16 align 16\n\n    %p = addr $s\n    if %c {\n        store %v, %p, align 16\n        yield\n    }\n" +
+        "    %x = load.indet <4 x i32>, %p, align 16\n    %y = load.indet <4 x i32>, %p, align 16\n    ret %x, %y\n}\n"
+    val out = promoted(text)
+
+    assert(count_of(out, "= freeze poison <4 x i32>") == 1, out)
+    assert(!out.contains("yield poison"), out)
+
+// What is copied to memory may be read there by a `load.indet`, so a path that stored nothing brings zero
+// to the copy too; and a copy from slot to slot asks the same of the slot it reads.
+@test
+indet_what_is_copied_out_is_never_poison_for_not_being_written()
+    val out = "emit 1\n\nfunc @main(%a: i32, %out: ptr) {\n    slot $s : 4 align 4\n\n    %p = addr $s\n    %c = cmp.sgt %a, i32 9\n    if %c {\n        store %a, %p, align 4\n        yield\n    }\n    copy %out, %p, i64 4, align 4\n    ret\n}\n"
+    val chain = (op: string) -> "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    slot $s : 4 align 4\n    slot $t : 4 align 4\n    slot $u : 4 align 4\n\n    %p = addr $s\n    %q = addr $t\n    %r = addr $u\n    %c = cmp.sgt %a, i32 9\n" +
+        s"    if %c {\n        store %a, %p, align 4\n        yield\n    }\n    copy %q, %p, i64 4, align 4\n    copy %r, %q, i64 4, align 4\n    %x = ${op} i32, %r, align 4\n    ret %x\n}\n"
+
+    assert(promoted(out).contains("yield i32 0\n"), promoted(out))
+    assert(promoted(chain("load.indet")).contains("yield i32 0\n"), promoted(chain("load.indet")))
+    assert(promoted(chain("load")).contains("yield poison i32\n"), promoted(chain("load")))
+    assert_eq(both(chain("load.indet"), [[10], [4]]), "ret i32 10\nret i32 0")
+
+// A slot nothing writes, copied over one that something did, brings zero where a `load.indet` reads it.
+@test
+indet_a_copy_of_a_slot_nothing_writes_brings_zero()
+    val text = (op: string) -> "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    slot $s : 4 align 4\n    slot $t : 4 align 4\n\n    %p = addr $s\n    %q = addr $t\n    store %a, %q, align 4\n" +
+        s"    copy %q, %p, i64 4, align 4\n    %x = ${op} i32, %q, align 4\n    ret %x\n}\n"
+
+    assert_eq(promoted(text("load.indet")), slotless("    ret i32 0\n"))
+    assert_eq(promoted(text("load")), slotless("    ret poison i32\n"))
+
+// Cut across pieces, the part stored is kept and the part never stored is zero: the byte a union's narrow
+// member wrote survives the read of its wide one. The plain load is poison whole.
+@test
+indet_promoted_across_pieces_keeps_the_part_that_was_stored()
+    val text = (op: string) -> slot_text(s"    %b = trunc.wrap i8, %a\n    store %b, %p, align 8\n    %x = ${op} i32, %p, align 8\n    ret %x\n")
+
+    assert_eq(promoted(text("load.indet")), slotless("    %b = trunc.wrap i8, %a\n    %x = ext.u i32, %b\n    ret %x\n"))
+    assert_eq(promoted(text("load")), slotless("    %b = trunc.wrap i8, %a\n    ret poison i32\n"))
+    assert_eq(both(text("load.indet"), [[0x1ff], [3]]), "ret i32 255\nret i32 3")
+
+// A part poison was stored in makes the whole read poison, as the load is.
+@test
+indet_promoted_across_pieces_is_poison_where_poison_was_stored()
+    val text = slot_text("    %b = trunc.wrap i16, %a\n    store %b, %p, align 8\n    %q = ptr.add %p, i64 2\n    store poison i16, %q, align 2\n" +
+        "    %x = load.indet i32, %p, align 8\n    ret %x\n")
+    val out = promoted(text)
+
+    assert(!out.contains("freeze") && !out.contains("slot"), out)
+    assert_eq(both(text, [[0x12345], [-1]]), "ret poison i32\nret poison i32")
+
+// A pointer read back is the pointer stored, so an access through it still names its object.
+@test
+indet_a_pointer_read_back_is_the_one_stored()
+    val text = "emit 1\n\nfunc @main(%a: i32, %g: ptr) -> i32 {\n    slot $s : 8 align 8\n\n    %p = addr $s\n    store %g, %p, align 8\n" +
+        "    %q = load.indet ptr, %p, align 8\n    store %a, %q, align 4\n    ret %a\n}\n"
+
+    assert_eq(promoted(text), "emit 1\n\nfunc @main(%a: i32, %g: ptr) -> i32 {\n    store %a, %g, align 4\n    ret %a\n}\n")
+
+// A piece that stays in memory, and one read from the memory it was copied from, are read there by the
+// same `load.indet`.
+@test
+indet_a_piece_in_memory_is_still_read_by_a_load_indet()
+    val kept = "emit 1\n\nfunc @main(%a: i32) -> i32 {\n    slot $s : 16 align 8\n\n    %p = addr $s\n    store %a, %p, align 8\n    %e = ptr.add.inbounds %p, i64 8\n    %w = ext.s i64, %a\n    store %w, %e, align 8\n" +
+        "    %f = ptr.add.inbounds %p, i64 12\n    %u = load f32, %f, align 4\n    %x = load.indet i32, %f, align 4\n    ret %x\n}\n"
+    val copied = (op: string) -> s"emit 1\n\nfunc @f(%src: ptr) -> i32 {\n    slot $$s : 8 align 4\n\n    %p = addr $$s\n    copy %p, %src, i64 8, align 4\n    %x = ${op} i32, %p, align 4\n    ret %x\n}\n"
+
+    assert(promoted(kept).contains("slot $s.8 : 8"), promoted(kept))
+    assert(promoted(kept).contains("%x = load.indet i32, "), promoted(kept))
+    assert_eq(both(kept, [[-5]]), "ret i32 -1")
+
+    for op in ["load.indet", "load"]
+        assert_eq(promoted(copied(op)), s"emit 1\n\nfunc @f(%src: ptr) -> i32 {\n    %0 = ${op} i32, %src, align 4\n    ret %0\n}\n")
+
+// The same of memory read where it was copied from, whole or as the part of a wider read, and of a part
+// that stays in a slot because the memory it came from was written since.
+@test
+indet_a_forwarded_piece_is_read_by_a_load_indet()
+    val whole = (op: string) -> s"emit 1\n\nfunc @f(%src: ptr) -> i32 {\n    slot $$s : 4 align 4\n\n    %p = addr $$s\n    copy %p, %src, i64 4, align 4\n" +
+        s"    %x = ${op} i32, %p, align 4\n    %h = load i16, %p, align 4\n    %w = ext.u i32, %h\n    %r = add.wrap %x, %w\n    ret %r\n}\n"
+    val part = (mid: string) -> s"emit 1\n\nfunc @f(%dst: ptr, %src: ptr, %a: i32) -> i64 {\n    slot $$s : 8 align 8\n\n    %p = addr $$s\n    copy %p, %src, i64 8, align 4\n${mid}" +
+        "    %q = ptr.add.inbounds %p, i64 4\n    store %a, %q, align 4\n    %x = load.indet i64, %p, align 8\n    copy %dst, %p, i64 4, align 4\n    ret %x\n}\n"
+    val fwd = promoted(part(""))
+    val mem = promoted(part("    store i8 1, %src, align 1\n"))
+
+    for op in ["load.indet", "load"]
+        assert_eq(promoted(whole(op)), s"emit 1\n\nfunc @f(%src: ptr) -> i32 {\n    %x = ${op} i32, %src, align 4\n    %h = load i16, %src, align 4\n    %w = ext.u i32, %h\n    %r = add.wrap %x, %w\n    ret %r\n}\n")
+
+    assert(fwd.contains(" = load.indet i32, %src, align 4\n"), fwd)
+    assert(!fwd.contains("slot"), fwd)
+    assert(mem.contains("slot $"), mem)
+    // One of the part in the slot, and one of the part copied from memory into a value.
+    assert(count_of(mem, " = load.indet i32, ") == 2, mem)
+    assert(count_of(mem, " = load ") == 0, mem)
+    assert(!mem.contains("load.indet i32, %src"), mem)
+end indet_a_forwarded_piece_is_read_by_a_load_indet
+
+// A volatile `load.indet` keeps its slot, as a volatile load does.
+@test
+indet_a_volatile_one_keeps_its_slot()
+    assert(untouched(slot_text("    store %a, %p, align 8\n    %x = load.volatile.indet i32, %p, align 8\n    ret %x\n")))
+
+// -- value numbering ---------------------------------------------------------------------------------
+
+private through(body: string) -> string = s"emit 1\n\nfunc @main(%p: ptr, %a: i32, %b: i32) -> i32 {\n${body}}\n"
+
+// A `load.indet` is a value a plain load of the same bytes may have; after a plain load, a `load.indet`
+// is read again, as the plain one may be poison where this may not.
+@test
+indet_a_load_indet_stands_for_a_plain_load_and_never_the_reverse()
+    val after = (one: string, two: string) -> through(s"    %x = ${one} i32, %p, align 4\n    %y = ${two} i32, %p, align 4\n    %r = xor %x, %y\n    ret %r\n")
+
+    assert_eq(rewritten(after("load.indet", "load")), through("    %x = load.indet i32, %p, align 4\n    ret i32 0\n"))
+    assert_eq(rewritten(after("load.indet", "load.indet")), through("    %x = load.indet i32, %p, align 4\n    ret i32 0\n"))
+    assert_eq(rewritten(after("load", "load")), through("    %x = load i32, %p, align 4\n    ret i32 0\n"))
+    assert_eq(rewritten(after("load", "load.indet")), after("load", "load.indet"))
+
+// A store's value is what either load after it reads, poison or not.
+@test
+indet_after_a_store_is_the_value_stored()
+    for op in ["load.indet", "load"]
+        val stored = (v: string) -> through(s"    %s = add.poison.s %a, %b\n    store ${v}, %p, align 4\n    %x = ${op} i32, %p, align 4\n    ret %x\n")
+
+        assert_eq(rewritten(stored("%s")), through("    %s = add.poison.s %a, %b\n    store %s, %p, align 4\n    ret %s\n"))
+        assert(rewritten(stored("i32 9")).contains("    store i32 9, %p, align 4\n    ret i32 9\n"))
+
+// Its result may be poison, stored there, so a `freeze` of it stays.
+@test
+indet_a_result_may_be_poison()
+    val text = through("    %x = load.indet i32, %p, align 4\n    %y = freeze %x\n    ret %y\n")
+
+    assert_eq(rewritten(text), text)
+
+// A volatile one is an access of its own, always made.
+@test
+indet_a_volatile_one_is_never_merged()
+    val text = through("    %x = load.volatile.indet i32, %p, align 4\n    %y = load.volatile.indet i32, %p, align 4\n    %r = xor %x, %y\n    ret %r\n")
+
+    assert_eq(rewritten(text), text)
+
+// Nor is one merged past a store that may write its bytes.
+@test
+indet_a_store_between_two_keeps_both()
+    val text = "emit 1\n\nfunc @main(%p: ptr, %q: ptr, %a: i32) -> i32 {\n    %x = load.indet i32, %p, align 4\n    store %a, %q, align 4\n    %y = load.indet i32, %p, align 4\n    %r = xor %x, %y\n    ret %r\n}\n"
+
+    assert_eq(rewritten(text), text)
+
+// One its loop does not change is read before the loop, as itself.
+@test
+indet_a_load_the_loop_does_not_change_is_hoisted()
+    val text = raw"""
+        emit 1
+
+        func @main(%n: i32) -> i32 {
+            slot $s : 8 align 8
+
+            %p = addr $s
+            %e = ptr.expose %p
+            %r = loop 'l (%i = i32 0, %t = i32 0) -> i32 {
+                %x = load.indet i32, %p, align 8
+                %u = add.wrap %t, %x
+                %j = add.wrap %i, i32 1
+                %c = cmp.slt %j, %n
+                br.if %c, ^m, ^d
+            ^m:
+                continue 'l %j, %u
+            ^d:
+                break 'l %u
+            }
+            ret %r
+        }
+        """
+    val out = rewritten(text)
+
+    assert_eq(count_of(out, "load"), 1)
+    assert(out.split("loop")[0].contains("= load.indet i32, "), out)
+
+// -- validation --------------------------------------------------------------------------------------
+
+// The behaviours of each rewrite are held against the original's: a plain load made a `load.indet` is one
+// of its behaviours, a `load.indet` made plain is not, nor one load made two whose results must agree.
+@test
+indet_validation_accepts_a_fixed_value_and_refuses_poison()
+    val body = (ld: string) -> s"emit 1\n\nfunc @f() -> i8 {\n    slot $$s : 1 align 1\n    %p = addr $$s\n    %x = ${ld} i8, %p, align 1\n    ret %x\n}\n"
+    val one = "emit 1\n\nfunc @f() -> i8 {\n    slot $s : 1 align 1\n    %p = addr $s\n    %x = load.indet i8, %p, align 1\n    %r = xor %x, %x\n    ret %r\n}\n"
+    val two = one.replace_all("    %r = xor %x, %x\n", "    %y = load.indet i8, %p, align 1\n    %r = xor %x, %y\n")
+    val held = (before: string, after: string) -> included(behaviours_of(before), behaviours_of(after), outcome_refines) match
+        InProved -> "proved"
+        InRefuted(_, _) -> "refuted"
+        InUnknown(why) -> why
+
+    assert_eq(held(body("load"), body("load.indet")), "proved")
+    assert_eq(held(body("load.indet"), body("load")), "refuted")
+    assert_eq(held(two, one), "proved")
+    assert_eq(held(one, two), "refuted")
+
+private behaviours_of(text: string) -> Behaviours = enumerate(parsed(text), "f", buf(), default_options(), CHOICE_BUDGET)
+
+private count_of(text: string, what: string) -> int = int.wrap(text.split(what).len) - 1

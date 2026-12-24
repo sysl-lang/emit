@@ -222,7 +222,7 @@ data layout cannot disagree. Bitty8's 16-bit-`int` target stays available, for E
 | `float`, `double`, `long double` | `f32`, `f64`, `f64` (Darwin) |
 | any pointer | `ptr` |
 | a struct, union or array | a `layout`, used in memory and in signatures only |
-| a bit-field | an integer of its own width (`unsigned v : 13` is an `i13`), read from just the bytes holding it — a load of `i(8n)` at its first byte, a shift, a `trunc.wrap` — and promoted; a store loads the first and the last of those bytes where a neighbour has bits there, **freezes** each by itself, masks in the new bits and stores all the bytes, so a byte nobody has written does not turn a neighbour's to poison (`ir.md § Poison and freeze`, D2312). Its layout names each byte a bit-field holds as an `i8` (D105) |
+| a bit-field | an integer of its own width (`unsigned v : 13` is an `i13`), read from just the bytes holding it — a load of `i(8n)` at its first byte, a shift, a `trunc.wrap` — and promoted; a store reads those bytes with `load.indet`, masks in the new bits and stores them, so a fresh struct's other fields do not turn the stored one to poison and a field written before keeps its value (D2356). Its layout names each byte a bit-field holds as an `i8` (D105) |
 | a `volatile` bit-field | the same integer, through its **access unit** (§ Volatile bit-fields) |
 
 ### Volatile bit-fields
@@ -244,7 +244,8 @@ ordinary member or a zero-width bit-field between two others, and the padding ar
 24-bit field with a `char` after it is the third case, a half and a byte: a 4-byte store would write
 the `char`, a race with a thread writing it. In a union the location is the whole union.
 
-A read loads the unit once. A write loads it once, freezes it, masks in the new bits and stores it once;
+A read loads the unit once. A write loads it once, masks in the new bits and stores it once; both loads are
+`load.volatile.indet`, so a byte of the unit nobody wrote spoils no other (D2360);
 a field that is the whole of its unit (or a piece the field fills) is stored without being read
 (**D2311**). An assignment's value is not read back, and `++` and a compound assignment are two reads and
 a write, as AAPCS64 and clang have them. The read and the write are not one atomic step.
@@ -255,6 +256,40 @@ Every local variable gets a stack slot, and every use of it is a `load` or `stor
 C abstract machine describes it. EMIT's `mem2reg` turns the slots whose address does not escape into
 SSA values. Lowering stays simple, and the IR it produces is checked by the interpreter against the
 C semantics directly. A variable-length array is an `alloca` (§ Variable-length arrays).
+
+## Reading memory nobody wrote
+
+A byte the program never wrote is poison in EMIT's memory. In C most reads of one are defined: the
+bytes of an object with no initializer have an *indeterminate representation* (C23 §6.2.4p6, §7.24.3.6
+for `malloc`), which for a type with no non-value representations is an *unspecified value* (§3.23,
+§6.2.6.1p5); padding takes unspecified values when a member is stored (§6.2.6.1p6), and so do a union's
+bytes past the member stored (§6.2.6.1p7). An unspecified value is some value, and a program may go on.
+
+One read is undefined whatever the type: that of an automatic object that could have been declared
+`register`, its address never taken, and that nobody initialized or assigned (§6.3.2.1p2).
+
+**Decided (Claude, 2026-12-23, D2353):** cmit draws the line exactly there. A read of a **named automatic
+object of scalar or complex type whose address the function never takes** is a plain `load`, and a value
+nobody stored is poison. **Every other read is a `load.indet`** (`ir.md` § Memory): each byte that was
+written as itself, each other byte as some value. So:
+
+- `union O *o = malloc(sizeof *o); set(&o->in); o->l` reads what `set` stored and some value above it;
+- structure copies, `memcpy` and character loops carry padding, and what they carry can be looked at;
+- nothing is settled at a store, and a declaration with no initializer writes nothing;
+- a `_Bool` read this way whose byte is neither 0 nor 1 is still poison, by the `trunc.poison.u` after
+  the load: that is a non-value representation, which §6.2.6.1p5 leaves undefined;
+- a pointer with a byte nobody wrote has no provenance, so it can be copied and not used.
+
+An atomic read needs no flag: the IR's atomics never give poison (D2352).
+
+`&x` anywhere in the function counts as taking the address, one after the read or in code never reached
+too, as the text of §6.3.2.1p2 has it; `sizeof` and `typeof` operands count as clang and GCC count them
+for `register`. A structure or an array is read through its address and is always on the defined side.
+
+A value that is itself undefined, an overflow's say, is poison however it is stored and read back, so the
+interpreter still reports it when it decides something. It reports an uninitialized `int` that is a plain
+local and not one in a `malloc`ed block; `--freeze=random` runs give the latter different values each time, which shows a
+result that depends on one.
 
 ## Arithmetic, and what C's undefined behaviour becomes
 
@@ -753,7 +788,8 @@ and `__STDC_NO_ATOMICS__` left undefined.
 - **Accesses** (`lower_atomic.sysl`). An object of a power-of-two size of at most 16 bytes, aligned
   to it, is moved by the IR's atomics; a struct, union or complex number as the integer of its padded
   size through a zeroed temporary, so padding is zero and a compare-exchange compares its members'
-  bytes (D503). Every other object is reached through libSystem's generic `__atomic_load`,
+  bytes (D503); the temporary is read with `load.indet`, since the structure's own unwritten bytes are
+  copied over the zeros (§ Reading memory nobody wrote). Every other object is reached through libSystem's generic `__atomic_load`,
   `__atomic_store`, `__atomic_exchange` and `__atomic_compare_exchange`, the lock a clang-built unit
   takes too (D57, D502). Reads, writes, `++`, `--` and compound assignments are `seq_cst`; an
   integer's `+ - & | ^` by an integer is one `rmw`, a float's `+` and `-` in its own type `rmw.fadd` or
@@ -867,10 +903,11 @@ nothing:
   keep the promise; every other assignment loses it;
 - **its address taken**, or `volatile` or `_Atomic`;
 - **in a unit that reads or writes a bit-field**, in any function. Two adjacent bit-fields are two objects to C,
-  and a store to either writes the bytes they share;
-- **in a unit that stores to a union's member and settles the bytes past it** (D2220), in any function. C counts
-  no access to those bytes, so in `*q = 5; p->c = 1;` the pointer `q` may point at one of them, and the code
-  for the second store writes it. A store to a member as long as the union, with no padding, settles nothing.
+  and a store to either writes the bytes they share.
+
+A store to a union's member takes nothing away: it touches the member's bytes alone, so in
+`*q = 5; p->c = 1;` the pointer `q` may point at a byte past the member (**Decided (Claude, 2026-12-24,
+D2359)**).
 
 `restrict` on a block's or a file's variable, a structure's member or a pointer inside another type is accepted
 and promises nothing (D2339), as leaving it out always may (§6.7.3p8).

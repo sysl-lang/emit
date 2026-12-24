@@ -15714,6 +15714,211 @@ and the checker refuses them.
 **Alternatives:** *Run the checker as the table is built* — the record could not be wrong, but every compile
 would pay for a proof whose answer never changes, and a mistake in the checker would show in no diff.
 
+## D2350. `load.indet` reads a byte nobody wrote as some value
+*2026-12-23 · `ir.md` § Memory · `interp` · closes D2222 · Decided (Claude, 2026-12-23, D2350)*
+
+**Question:** what a front end writes to read memory whose bytes its language calls unspecified, when the
+IR's never-written byte is poison and a plain load touching one is poison whole (D13).
+**Decision:** a flag on `load` and `load.volatile`, last in the mode (`load.volatile.indet`). Memory tells
+two poison bytes apart, one nobody wrote and one poison was stored in. A written byte reads as itself, a byte
+nobody wrote as some value, and stored poison makes the result poison, as in a plain load. All uses of one
+result agree. Nothing is written back, so **two loads of one location may differ**: each run of
+the load chooses anew. One load may stand for two, and be hoisted out of a loop; it may not be duplicated
+where the copies must agree, or sunk into a loop. A plain load may become a `load.indet`; the reverse
+needs a proof that every byte read was written. A `copy` of a byte nobody wrote makes the one it lands on the same,
+unless poison was stored there, so such a `copy` may be left out. The interpreter enumerates the choices of
+one byte of an integer and samples the rest.
+**Alternatives:** *Every poison byte reads as some value, stored poison too* — built first. Each value a promoted slot
+gave back then needed a `freeze`, since it might be poison: that lost the no-overflow fact of an `int` kept
+in a structure, hid pointers kept in arrays from the alias rules, and hid from the interpreter an overflow whose result went
+through memory. Two more decisions were needed to win some of it back. C asks for none of it, as
+stored poison comes from what was already undefined. *A byte's value is fixed the first time it is read* (memory
+settles) — a load would then write, so two of them could be neither reordered nor
+hoisted, and it would race with another reader. *The value wobbles per use*, LLVM's `undef` — `x == x`
+may be false, and every rewrite that uses a value twice needs a proof; it is the mistake poison and `freeze` exist to undo. *Every load behaves so* — poison from memory is what lets SROA
+and GVN treat a promoted slot as a value, and it is what catches a read of an uninitialized local.
+*A byte type* (LLVM's proposal) — it carries poison per byte in registers, for `memcpy` loops that must
+keep poison; C needs only the read to be defined, and a type costs every pass and every back end.
+**Why:** the flag says what the program may observe and nothing about how memory is kept, so a target does
+nothing for it.
+
+## D2351. A pointer read by `load.indet` keeps its provenance only when every byte was written
+*2026-12-23 · `ir.md` § Memory · Decided (Claude, 2026-12-23, D2351)*
+
+**Decision:** a pointer whose bytes are one pointer's, in order, keeps its provenance as with a plain load;
+with a chosen byte in it the address is a value and the provenance none. A `load.indet` exposes, races, checks
+bounds and alignment as a plain load does.
+**Alternatives:** *The bytes that were written keep their provenance* — half a pointer is not a pointer, and D94
+gives provenance to a whole one. *Choose some object's provenance* — it would let the chosen address be
+written through, which no optimiser could rule out.
+
+## D2352. An atomic operation that reads memory never gives poison
+*2026-12-23 · `ir.md` § Atomics · supersedes D483 for the memory's side · Decided (Claude, 2026-12-23, D2352)*
+
+**Question:** whether atomics need the flag.
+**Decision:** no flag. A `load.atomic`, `rmw` or `cmpxchg` settles each poison byte it reads, one nobody
+wrote or one poison was stored in: the byte takes some value, **and memory keeps it**, so the next atomic read of it agrees. A poison *expected* value of a
+`cmpxchg` is still a choice at each execution, as D483 has it.
+**Alternatives:** *A flag as on `load`* — the location of an atomic has one modification order that all threads
+agree on, and a byte that reads differently each time has no place in one; a compare-exchange loop that starts from
+a relaxed load might also never succeed. *Leave it poison* — an atomic object nobody
+initialized has an indeterminate representation (§7.17.2p1), which is no licence to read it, but a
+structure's padding inside an initialized one is unspecified and a compare-exchange compares it.
+**Why it differs from D2350:** an atomic read is already an operation on the location's order, never
+duplicated or merged across another thread's store, so the freedom to choose anew buys nothing.
+
+## D2353. Every C read is a `load.indet`, but that of a plain local whose address is not taken
+*2026-12-23 · `cmit.md` § Reading memory nobody wrote · `cmit/lower.sysl` `LV.certain`, `lower_expr.sysl`
+`is_certain`, `check.sysl` `Sym.addressed` · Decided (Claude, 2026-12-23, D2353)*
+
+**Question:** which C loads need the flag.
+**What C23 says:** an object with no initializer has an indeterminate representation (§6.2.4p6), as
+allocated memory does; where the type has no non-value representation that is an unspecified value
+(§3.23, §6.2.6.1p5), and the program goes on. Padding (§6.2.6.1p6) and a union's other bytes (p7) take
+unspecified values. The one read undefined at every type is that of an automatic object that could have been
+declared `register` and was not initialized or assigned (§6.3.2.1p2). Annex J.2 also lists
+the use of an uninitialized allocated object; it is informative, no normative sentence backs it for a type
+with no non-value representations, and §7.24.3.7 calls the bytes `realloc` adds unspecified.
+**Decision:** a named automatic object of scalar or complex type whose address the function never takes is
+read by a plain load. Every other read has the flag, and `LV.certain` is the opt-out, so a path to
+memory nobody thought of is on the defined side.
+**Alternatives:** *Loads through a union member and character loads* — `int *p = &u.i; *p`, `t = u.s; t.b` and an `int`
+filled by `memcpy` from padding all miss it. *Every load but a named scalar's* — `long l; memcpy(&l, &s, 8);
+l` misses it. *Loads of a type some union in the unit contains* — a declaration elsewhere would change a
+function's code.
+**Cost:** the interpreter no longer reports an uninitialized `int` read from the heap. It still reports a value
+that was undefined before it was stored, such as an overflow's (D2350). The instruction counts are in D2358.
+**Against Apple clang 21** (`-O2`, `-std=c23` and `-std=c17` alike): the D2222 case gives the same
+bytes. clang folds a branch on an uninitialized `malloc`ed `int` to one that returns nothing, makes a read
+of an uninitialized local whose address is taken `unreachable`, and does the same to a structure's padding
+byte read through `unsigned char *` and branched on. The last contradicts §6.2.6.1p6; cmit gives all
+three a value.
+
+## D2354. In SROA, a piece a `load.indet` may read starts as zero
+*2026-12-23 · `optimizer.md` § mem2reg and SROA · `opt/promote.sysl` `indet_pieces`, `start_value` · Decided
+(Claude, 2026-12-23, D2354)*
+
+**Decision:** a `load.indet` of a piece that became a value is that value, with no `freeze`, since stored poison
+is read as poison. What nothing wrote is the difference: a piece starts as zero in place of poison where a `load.indet`
+reads it, where a `copy` carries it to memory (any `load.indet` may read it there), or where a `copy` carries it to
+another such piece. A read cut across pieces so gets the parts written and zeros. A vector, with no constant but
+poison, starts as a `freeze` of it. A read left in memory or forwarded keeps the flag, and the copy into
+a piece that a `load.indet` reads is a `load.indet`.
+**Alternatives:** *Zero for every piece* — a plain load of an unwritten local would stop being poison, and the
+choice would be made where the optimiser could use the freedom. *Leave a slot in memory where a `load.indet`
+reads part of what was stored* (D2222's second choice) — it would keep every small union of a C program in
+memory. *A `freeze` at each read* — it hides stored values from every rule after it.
+
+## D2355. Value numbering: a `load.indet` stands for a plain load, never the reverse
+*2026-12-23 · `optimizer.md` § Memory · `opt/graph.sysl` · Decided (Claude, 2026-12-23, D2355)*
+
+**Decision:** the two are different operations. An earlier `load.indet` answers a later load of either
+kind; an earlier plain load answers only a plain one. A stored value answers both, as it is.
+A `load.indet`'s own result may be poison, stored there, so a `freeze` of it stays.
+**Alternatives:** *Upgrade the earlier plain load to `load.indet` when a later one wants it* — sound, and
+it needs the graph to change an operation already used by other nodes; the pair is rare from cmit, which
+reads any one object one way.
+
+## D2356. A bit-field store reads its unit with `load.indet`
+*2026-12-23 · `cmit/lower_expr.sysl` · amends D105's lowering · Decided (Claude, 2026-12-23, D2356)*
+
+**Question:** a store to a bit-field froze the unit it read. A plain load of a unit with one poison byte is
+poison whole, so the `freeze` replaced the bytes already written too: of `f.b = 300; f.a = 5` over two bytes
+of a fresh structure, `b` could be lost.
+**Decision:** read the unit with `load.indet`. An atomic structure, union or complex number moved through a
+temporary is read from it the same way, for the same reason.
+**Alternatives:** *A `load.indet` of each byte* — the same result, and more operations. *The first and last byte alone,
+each frozen by itself* (D2312, which this supersedes) — exact where a plain load is all there is, at two loads for a
+field shared at both ends. Its mask, built at the unit's full width so that a field wider than 64 bits keeps its
+neighbours, stays.
+
+## D2357. A load hoisted past a branch needs an address that is not poison
+*2026-12-23 · `optimizer.md` § Memory · `opt/memory.sysl` `dereferenceable`, `sound_address` · amends D464 ·
+widens D2308, which found the same fault and took an address of one step alone · Decided (Claude, 2026-12-23, D2357)*
+
+**Question:** D464 (b) moves a load the program may not reach where its bytes lie in a slot by the ranges of the
+address's terms. `$s + 4 * (x & 3)` lies in a slot of 16 bytes for every `x` but a poison one, and then the
+moved load is undefined where the program was not. The fuzzer found it (seed 7302043).
+**Decision:** the address must also be known not to be poison: every offset added is sound, and each
+`ptr.add.inbounds` on the way stays in the allocation. A load the program does reach moves as before.
+**Alternatives:** *Freeze the index at the new place* — the load would then read another address than
+later uses of the unfrozen one name. *Count a load through a poison address as no fault* — `ir.md` makes it a decision, which is what
+lets a poison pointer be reported.
+
+## D2358. The settling stores of D2220 and the zero fills of D2221 are gone
+*2026-12-23 · `cmit/lower_expr.sysl`, `lower_init.sysl` · supersedes D2220 and D2221 · Decided (Claude,
+2026-12-23, D2358)*
+
+**Question:** whether cmit still writes a union's other bytes at a store through a member, and zeros over an
+automatic union with no initializer, now that no read of such a byte is poison.
+**Decision:** neither. Both existed to give those bytes a value before a plain load could read them.
+**Counts:** AArch64 instructions, before and after:
+
+| programs | `-O0` | `-O1` |
+|---|---|---|
+| the 15 of `bench/programs` | 3297 → 3294 | 2171 → 2171 |
+| `conform/corpus` | 27955 → 27830 | 20757 → 20710 |
+| a file of sixteen union functions | 360 → 288 | 179 → 137 |
+
+No program grew at either level. The largest falls at `-O1` are `union_store.c` (126 → 105), `bitfields.c`
+(284 → 268) and `lists.c` (386 → 376).
+**Alternatives:** *Keep them* — they cost stores at every member assignment, and missed the store through a
+pointer that D2222 describes.
+
+## D2359. A store to a union's member leaves a unit's `restrict` promises standing
+*2026-12-24 · `cmit.md` § restrict · `cmit/lower_restrict.sysl` · amends D2338 · Decided (Claude, 2026-12-24, D2359)*
+
+**Question:** a unit that stored to a union's member shorter than the union said nothing of its `restrict` parameters,
+because D2220's settling stores wrote the bytes past the member, which C counts as no access: in `*q = 5; p->c = 1;`
+the pointer `q` may point at one of them. Does the rule still have a reason?
+**Decision:** no, and it is gone. The settling stores are (D2358), so the store writes the member's bytes alone. The rule for
+bit-fields stays: a store to one still reads and writes the bits of its neighbours.
+**Alternatives:** *Keep it as a caution* — it took the promise from every function of a file for one union store.
+
+## D2360. A volatile load gives values for unwritten bytes by the flag, not by being volatile
+*2026-12-23 · `ir.md` § Memory · `cmit.md` § Reading memory nobody wrote · supersedes D2313 · Decided (Claude,
+2026-12-23, D2360)*
+
+**Question:** a volatile access must be one access, so a container with a byte nobody wrote cannot be read
+piece by piece, and as a plain `load.volatile` it is poison whole. D2313 proposed that every `load.volatile` give each
+such byte a value.
+**Decision:** `load.volatile.indet`, one access that chooses byte by byte, and cmit writes it for every volatile read
+but that of a named local whose address is not taken (D2353), a bit-field's container among them, read
+for its value or before a store to it. `load.volatile` is unchanged.
+**Alternatives:** *D2313's rule* — its ground is that a volatile object is written from outside the program, so
+no byte of it can be called unwritten. The optimiser never does call it so, as it leaves volatile loads
+alone; only the interpreter can tell, and there the rule would lose the report of `volatile int x; return x;`,
+which §6.3.2.1p2 makes undefined. It would also give one question two answers, a flag for a plain load and none
+for a volatile one, and a front end whose language calls such a read an error could not say so.
+**Why:** `volatile` says how an access is made and `indet` what its bytes may be; either may be wanted alone.
+
+## D2361. A location carried round a loop is loaded by one `load.indet` where any load it stands for is
+*2026-12-24 · `optimizer.md` § (c) Loops · `opt/carry.sysl` · adds to D2448 · Decided (Claude, 2026-12-24, D2361)*
+
+**Question:** `carry` loads a location once before a loop and keeps it in a register. Of a location a loop reads
+by `load.indet`, a plain load there is poison where one byte was never written, and every trip then reads poison
+where each read a value. What may the one load be, and what of the accesses it replaces?
+**Decision:** it is a `load.indet` where any load of the location in the loop is, and plain where none is
+(D2355's order). It is one choice for every trip, which is one of the outcomes of choosing on each. The accesses made to the
+register's slot stay plain: each follows a store of the whole slot, so none reads a byte nobody wrote, and poison
+stored through it is poison to either load. No `load.indet` moves into the loop or is written twice: an address
+computed in the loop is recomputed before it only from operations with no effect, and a load has one.
+D2357 holds as the pass stands: a location in a slot of the function's own is one at a constant offset, whose address
+the pass computes anew in one plain step, and any other needs an access of the same address already certain.
+**Alternatives:** *Always `load.indet`* — sound, and it hides a plain load's poison from the sessions after.
+*Keep each access's flag on the slot* — `promote` would then make zeros for paths that do not exist.
+
+## D2362. A byte a `noalias` promise hides is poison to a `load.indet` and to an atomic load
+*2026-12-24 · `ir.md` § The noalias promise · `interp/machine.sysl` `load_indet`, `memory.sysl` `copy` · Decided
+(Claude, 2026-12-24, D2362)*
+
+**Question:** a read that breaks a `noalias` promise reads poison (D2330). D2350 gives a `load.indet` a value for a byte
+nobody wrote, and D2352 says an atomic never gives poison. Which holds of a hidden byte?
+**Decision:** the promise. The byte was written, so there is nothing to choose, and a value there would forbid moving the
+load past the write, which is what the promise is for. A `copy` of such a byte stores poison, not a byte nobody wrote.
+**Alternatives:** *Some value* — the rule C programs need is of memory they never wrote; a broken promise is undefined
+in C.
+
 ## D2285. A thread-local's address is a node of the back session, beside the constant
 *2026-12-22 · `optimizer.md` § Two placements of one engine · `opt/…/reach.sysl` · foundation item 15, C12 · supersedes D616*
 
