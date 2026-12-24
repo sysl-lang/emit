@@ -151,6 +151,8 @@ struct ParamInfo
     node: Option[&DeclKind]
     proto: Option[usize]
     star: bool
+    // The alignment an `aligned` attribute asked for, 0 for none.
+    align: u64
 
 // What a declarator declares, and the name node it was read from (none in an abstract one). `folded`
 // says an array size in it was an arithmetic constant, not an integer constant expression, and was
@@ -429,6 +431,14 @@ impl Checker
 
                 self.dep_depth -= dep
                 self.tag_attributes(t, h, s.name_span, alone)
+                self.conventions(s.record_attrs, Some(t))
+
+                // A layout asked of a record already laid out changes nothing, and clang says so.
+                if members.is_none() && self.tables.size_of(t).is_some() then
+                    for at in [h.aligned_at, h.packed_at]
+                        at match
+                            Some(a) -> self.warn(a, "attribute declaration must precede definition")
+                            None -> ()
 
                 // A union's definition takes `transparent_union` (D814).
                 if is_union && members.is_some() && h.transparent_at.is_some() then
@@ -458,6 +468,7 @@ impl Checker
 
                 self.dep_depth -= dep
                 self.tag_attributes(et, h, s.name_span, alone)
+                self.conventions(s.record_attrs, Some(et))
                 et
             AtomicOf(tn, at) ->
                 val t = self.type_name(*tn)
@@ -790,11 +801,14 @@ impl Checker
                 val dd = item.decl match
                     Some(d) -> self.declarator(d, base, false)
                     None -> Declared("", base, md.span, buf(), None)
+                self.conventions(md.specs.attrs, Some(dd.ty))
+
                 val own = item.decl match
                     Some(d) ->
                         val h = self.attributes(decl_attrs(d))
 
-                        self.ignored(h, true, true, false, false)
+                        self.ignored(h, true, true, is_func_ptr(dd.ty) && !h.std.noreturn_std, false)
+                        self.conventions(decl_attrs(d), Some(dd.ty))
                         md_asks.with(h)
                     None -> md_asks
                 val last = i + 1 == ms.len() && j + 1 == md.items.len()
@@ -878,11 +892,15 @@ impl Checker
                         // of its type's alignment, a bit-field only when it would otherwise cross one.
                         val unit = if packed then sz * 8 else natural * 8
 
+                        // An `aligned` bit-field starts where its alignment says, packed or not.
+                        if own.aligned > 0 then bits = align_up(bits, own.aligned * 8)
+
                         if w == 0 then
                             bits = align_up(bits, unit)
                             parted = true
                         else
-                            if !packed && bits / unit != (bits + w - 1) / unit then bits = align_up(bits, unit)
+                            // A bit-field `packed` by itself or with its record crosses units freely.
+                            if !packed && !own.packed && bits / unit != (bits + w - 1) / unit then bits = align_up(bits, unit)
 
                             members.push(Member(dd.name, dd.ty, bits / 8, width, bits, dd.span, own.std.deprecation(), asked_of(req, own), parted))
                             bits += w
@@ -1478,9 +1496,14 @@ impl Checker
                     val pt = self.specs_type(params[i].specs, false)
                     var pd = self.declarator(params[i].decl, pt, true)
 
-                    // A parameter's attributes change nothing cmit makes (D766).
-                    self.loose_attributes(params[i].specs.attrs)
-                    self.loose_attributes(decl_attrs(params[i].decl))
+                    // Of a parameter's attributes `aligned` alone changes what cmit makes: where its
+                    // body keeps it.
+                    val asks = self.attributes(params[i].specs.attrs).with(self.attributes(decl_attrs(params[i].decl)))
+
+                    // A struct's copy is the caller's, so only a scalar's place can be aligned.
+                    self.ignored(asks, !is_record(pd.ty), false, is_func_ptr(pd.ty) && !asks.std.noreturn_std, false)
+                    self.conventions(params[i].specs.attrs, Some(pd.ty))
+                    self.conventions(decl_attrs(params[i].decl), Some(pd.ty))
                     self.no_label(params[i].decl, "a parameter")
 
                     if is_void(pd.ty) then
@@ -1493,13 +1516,14 @@ impl Checker
                         val s: &Sym = Sym(pd.name, SymKind.Object, pd.ty, from_int(0), pd.span, Linkage.NoLinkage, false, false,
                             params[i].specs.storage == "register")
 
+                        s.align = asks.aligned
                         proto = Some(self.declare_ordinary(s))
 
                     // An old-style definition's parameter is passed as its promotion, and the
                     // function's type says so (§6.9.1p7, as clang gives it).
                     types.push(if prototype then pd.ty else self.tables.arg_promoted(pd.ty))
                     infos.push(ParamInfo(pd.name, pd.ty, if pd.name == "" then params[i].span else pd.span, pd.node, proto,
-                        has_star(params[i].decl)))
+                        has_star(params[i].decl), asks.aligned))
 
                 self.tags.close()
                 self.names.close()
@@ -1569,7 +1593,9 @@ impl Checker
 
         val spec_asks = self.attributes(d.specs.attrs)
 
-        if d.items.is_empty() then self.ignored(spec_asks, false, false, false, false)
+        if d.items.is_empty() then
+            self.ignored(spec_asks, false, false, false, false)
+            self.conventions(d.specs.attrs, None)
 
         for i in 0..<d.items.len()
             val item = d.items[i]
@@ -1602,6 +1628,11 @@ impl Checker
             val (read, lo, hi) = self.declarator_dims(item.decl, item_base, false)
             var dd = read
             val asks = spec_asks.with(self.attributes(decl_attrs(item.decl)))
+            // `noreturn` is a function type's, so a pointer to a function takes it too.
+            val noreturn_fits = is_func_ptr(dd.ty) && !asks.std.noreturn_std
+
+            self.conventions(d.specs.attrs, Some(dd.ty))
+            self.conventions(decl_attrs(item.decl), Some(dd.ty))
 
             if d.specs.inline && storage != "typedef" && !is_func(dd.ty) then
                 self.err(d.specs.span, s"'inline' on '${dd.name}', which is not a function")
@@ -1658,9 +1689,9 @@ impl Checker
 
                 if defines_union && asks.transparent_at.is_some() then
                     self.make_transparent(dd.ty, asks.transparent_at.unwrap())
-                    self.ignored(asks.without_transparent(), true, false, false, false, nodiscard_ok = true)
+                    self.ignored(asks.without_transparent(), true, false, noreturn_fits, false, nodiscard_ok = true)
                 else
-                    self.ignored(asks, true, false, false, false, nodiscard_ok = true)
+                    self.ignored(asks, true, false, noreturn_fits, false, nodiscard_ok = true)
 
                 // `nodiscard` on a typedef does nothing, as clang says.
                 asks.std.nodiscard_at match
@@ -1703,7 +1734,7 @@ impl Checker
                 // A `section` names where an object of static storage duration lives (D834).
                 val lasting = file_scope || storage == "static" || storage == "extern"
 
-                self.ignored(asks, true, false, false, false, lasting, true, nodiscard_ok = is_func_ptr(dd.ty))
+                self.ignored(asks, true, false, noreturn_fits, false, lasting, true, nodiscard_ok = is_func_ptr(dd.ty))
 
                 // A file-scope `constexpr` object has internal linkage (D1843).
                 val kept = self.internal_storage(asks, dd.name, storage, file_scope, false)
@@ -2400,6 +2431,8 @@ impl Checker
 
         val asks = self.attributes(f.specs.attrs).with(self.attributes(decl_attrs(f.decl)))
 
+        self.conventions(f.specs.attrs, Some(dd.ty))
+        self.conventions(decl_attrs(f.decl), Some(dd.ty))
         self.ignored(asks, false, false, true, true, true, true, nodiscard_ok = true)
         self.no_function_section(asks)
 
@@ -2445,6 +2478,8 @@ impl Checker
             val s: &Sym = Sym(p.name, SymKind.Object, p.ty, from_int(0), p.span, Linkage.NoLinkage, true, false, false)
             // An unnamed one is a symbol no name finds.
             var idx = self.syms.len()
+
+            s.align = p.align
 
             if p.name == "" then self.syms.push(s) else idx = self.declare_ordinary(s)
 

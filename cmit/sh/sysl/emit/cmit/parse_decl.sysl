@@ -107,13 +107,33 @@ attrs_ahead(p: *Parser) -> usize
     n
 end attrs_ahead
 
+// Whether `t` is a GNU `__attribute__` list, which a type name and a declarator may hold where a
+// `[[ ]]` one may not.
+is_gnu_attrs(t: CTok) -> bool = t.kind == CKind.Attr && t.text != "[["
+
+// How far past the GNU attribute lists that begin `k` tokens ahead the next other token is.
+private past_gnu_attrs(p: *Parser, k: usize) -> usize
+    var n = k
+
+    while is_gnu_attrs(p.peek_at(n))
+        n += 1
+
+    n
+end past_gnu_attrs
+
 // Whether `t` can begin the specifiers of a type name: a type keyword, a qualifier, or a typedef name.
 starts_type_name(p: *Parser, t: CTok) -> bool = is_type_keyword(t) || is_qualifier(t) || p.is_typedef(t)
+
+// Whether a type name begins `k` tokens ahead, GNU attribute lists before its specifiers or not.
+starts_type_name_at(p: *Parser, k: usize) -> bool = starts_type_name(p, p.peek_at(past_gnu_attrs(p, k)))
 
 // Whether `t` is a storage-class specifier that begins a compound literal's parentheses (C23
 // §6.5.3.6), which no earlier edition has, or an alignment specifier that does (C11 §6.7.5p2).
 starts_literal_storage(p: *Parser, t: CTok) -> bool =
     t.is("_Alignas") || (p.std.at_least(CStd.C23) && (is_storage(t) || t.is("constexpr") || t.is("_Thread_local")))
+
+// The same `k` tokens ahead, GNU attribute lists before the specifier or not.
+starts_literal_storage_at(p: *Parser, k: usize) -> bool = starts_literal_storage(p, p.peek_at(past_gnu_attrs(p, k)))
 
 // Whether `t` can begin a declaration's specifiers.
 private starts_specs(p: *Parser, t: CTok) -> bool = starts_type_name(p, t) || is_other_specifier(t)
@@ -172,7 +192,7 @@ private parse_alignas(p: *Parser) -> AlignSpec
     var ty: Option[TypeName] = None
     var value: Option[Expr] = None
 
-    if starts_type_name(p, p.peek()) then ty = Some(parse_type_name(p)) else value = Some(constant_expression(p))
+    if starts_type_name_at(p, 0) then ty = Some(parse_type_name(p)) else value = Some(constant_expression(p))
 
     p.expect(")", "to close '_Alignas'")
     AlignSpec(p.since(m), ty, value)
@@ -480,7 +500,7 @@ private parse_typeof(p: *Parser) -> BaseType
     p.bump()
     p.expect("(", s"after '${name}'")
 
-    val b = if starts_type_name(p, p.peek()) then TypeofType(parse_type_name(p), unqual) else TypeofExpr(expression(p), unqual)
+    val b = if starts_type_name_at(p, 0) then TypeofType(parse_type_name(p), unqual) else TypeofExpr(expression(p), unqual)
 
     p.expect(")", s"to close '${name}'")
     b
@@ -597,6 +617,18 @@ private parse_record(p: *Parser) -> (BaseType, Buf[Attr])
             members.push(MemberDecl(a.span, no_specs(a.span), buf(), Some(a)))
             continue
 
+        // A `;` alone declares nothing and is read past; attribute lists alone before one are warned
+        // of, unread (D2435).
+        if p.accept(";") then continue
+
+        if is_gnu_attrs(p.peek()) && p.peek_at(attrs_ahead(p)).is(";") then
+            p.report.add(warning(p.here(), "declaration does not declare anything"))
+
+            while p.peek().kind == CKind.Attr
+                p.bump()
+
+            continue
+
         if !starts_specs(p, p.peek()) then
             p.fail(p.here(), s"expected a member declaration, found ${p.peek().shown()}")
             skip_member(p)
@@ -706,7 +738,7 @@ private parse_enum(p: *Parser) -> (BaseType, Buf[Attr])
     // a type. A `:` followed by anything else is a bit-field's width, `enum E : 3;` in a struct.
     var under: Option[&TypeName] = None
 
-    if p.is(":") && starts_type_name(p, p.peek_at(1)) then
+    if p.is(":") && starts_type_name_at(p, 1) then
         p.bump()
 
         val m = p.at
@@ -757,12 +789,18 @@ private parse_enum(p: *Parser) -> (BaseType, Buf[Attr])
     (EnumType(tag, Some(items), under), attrs)
 end parse_enum
 
-private parse_quals(p: *Parser) -> Quals
+// The qualifiers at the cursor, after a `*` or inside an array declarator's `[`; the GNU attributes
+// among them go to `own`.
+private parse_quals(p: *Parser, own: Buf[Attr]) -> Quals
     var q = no_quals()
 
     loop
         if p.accept("const") then
             q = Quals(true, q.is_volatile, q.is_restrict, q.is_atomic)
+        elif is_gnu_attrs(p.peek()) then
+            // Among a pointer's qualifiers, or an array declarator's, a GNU attribute is the
+            // declaration's, as GCC and clang have it: `int *__attribute__((packed)) p` packs `p`.
+            own.extend(take_attrs(p).view())
         elif p.accept("volatile") then
             q = Quals(q.is_const, true, q.is_restrict, q.is_atomic)
         elif p.accept("restrict") then
@@ -774,8 +812,8 @@ private parse_quals(p: *Parser) -> Quals
         elif is_nullability(p.peek()) then
             p.bump()
         elif p.peek().kind == CKind.Attr then
-            // A pointer's attributes appertain to its type, and none cmit honours does: each is
-            // checked as the declaration's are, with nothing to apply (`Unit.loose_attrs`).
+            // A `[[ ]]` attribute here appertains to the type, and none cmit honours does: each is
+            // checked with nothing to apply (`Unit.loose_attrs`).
             p.loose_attrs.extend(slotted(p.peek().attrs, AttrSlot.Type).view())
             p.bump()
         else
@@ -786,11 +824,18 @@ end parse_quals
 parse_declarator(p: *Parser, naming: Naming) -> Decl
     val m = p.at
 
+    // GNU attributes before a declarator, one in a list or inside parentheses, are its own.
+    if is_gnu_attrs(p.peek()) then
+        val lead = take_attrs(p)
+
+        return with_attrs(parse_declarator(p, naming), lead)
+
     if p.accept("*") then
-        val q = parse_quals(p)
+        var own: Buf[Attr] = buf()
+        val q = parse_quals(p, own)
         val inner = parse_declarator(p, naming)
 
-        return decl(p.since(m), DPointer(q, inner))
+        return with_attrs(decl(p.since(m), DPointer(q, inner)), own)
 
     var base = decl(Span(p.here().start, p.here().start), DName(""))
     val t = p.peek()
@@ -821,7 +866,8 @@ parse_declarator(p: *Parser, naming: Naming) -> Decl
 
             val open = p.previous()
             var is_static = p.accept("static")
-            val q = parse_quals(p)
+            var own: Buf[Attr] = buf()
+            val q = parse_quals(p, own)
 
             if !is_static then is_static = p.accept("static")
 
@@ -835,7 +881,7 @@ parse_declarator(p: *Parser, naming: Naming) -> Decl
                 size = Some(assignment_expression(p))
 
             p.expect("]", "to close the array declarator")
-            base = decl(p.since(m), DArray(base, q, is_static, size, star))
+            base = with_attrs(decl(p.since(m), DArray(base, q, is_static, size, star)), own)
         elif p.is("(") then
             suffixed = true
             p.bump()
@@ -917,9 +963,11 @@ end decl_attrs
 
 // Whether the `(` at the cursor opens a parenthesised declarator rather than a parameter list.
 private nested_declarator(p: *Parser, naming: Naming) -> bool
-    val next = p.peek_at(1)
-
     if naming == Naming.Named then return true
+
+    // GNU attributes may open a parenthesised declarator or a parameter list: what follows them says
+    // which.
+    val next = p.peek_at(past_gnu_attrs(p, 1))
 
     if next.is("*") || next.is("^") || next.is("(") || next.is("[") then return true
 
@@ -1264,12 +1312,15 @@ external(p: *Parser, items: *Buf[External])
         p.bump()
         return
 
-    // An empty declaration is not C (§6.9p1), and the unit's own file may not write one; a header may,
-    // as clang lets a system header (the SDK's `__CCT_DECLARE_CONSTRAINED_PTR_TYPES(…);` expands to
-    // one), and it declares nothing (D783).
-    if p.accept(";") then
-        if !p.in_header(p.previous()) then p.fail(p.previous(), "a ';' at file scope declares nothing")
+    // An empty declaration declares nothing, and is read as clang reads it (D2435); so are GNU
+    // attribute lists alone before a `;`, which are not so much as looked at.
+    if p.accept(";") then return
 
+    if is_gnu_attrs(p.peek()) && p.peek_at(attrs_ahead(p)).is(";") && std_list_ahead(p).is_none() then
+        while p.peek().kind == CKind.Attr
+            p.bump()
+
+        p.bump()
         return
 
     if p.is("_Static_assert") then

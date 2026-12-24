@@ -16890,3 +16890,66 @@ differ as before: cmit counts characters and clang bytes.)
 **Alternatives:** *clang's `<FF>`* — it says which byte, but it is four columns wide where the text has one, so
 the renderer in `parsing` would have to know of it. *One U+FFFD for a truncated sequence, as
 `from_utf8_lossy` gives* — moves the caret.
+
+## D2435. A lone `;` and a lone GNU attribute list declare nothing, as clang takes them; D783 is superseded
+*2026-12-23 · `cmit/…/parse_decl.sysl` · supersedes D783*
+
+**Question:** what are `;` and `__attribute__((x));` where a declaration or a member is expected?
+**Choice:** clang's reading. At file scope both are read past, the unit's own file and a header alike, and
+the attributes of a lone list are not looked at, so an unknown one there draws nothing. Among a struct's
+members a `;` is read past, and a lone attribute list is warned of as "declaration does not declare
+anything".
+**Alternatives:** *keep D783's refusal in the unit's own file* — C17 §6.9p1 has no empty declaration, but
+clang, GCC and the programs written for them do, and the refusal protected nobody: nothing is silently
+dropped by reading past a `;`. *Warn of unknown names in a lone list* — clang is silent.
+
+## D2436. Calling conventions are clang's on arm64
+*2026-12-23 · `cmit/…/check_attrs.sysl` (`conventions`), `dialect.sysl`*
+
+**Question:** what do `stdcall`, `cdecl` and the rest do on a target with one convention?
+**Choice:** where the type is a function, or a pointer to or array of one, `cdecl`, `ms_abi` and `sysv_abi`
+say nothing and `stdcall`, `fastcall`, `thiscall`, `vectorcall` and `pascal` draw "'X' calling convention
+is not supported for this target". On any other type each draws "'X' only applies to function types; type
+here is 'T'". `regparm` is refused, "it is not valid on this platform". `__has_attribute` answers 1 for
+those that are read.
+**Alternatives:** *leave them unknown* — the warning would differ from clang's on every Windows-shaped
+header, and `__has_attribute` would answer 0. *Refuse them* — clang does not.
+
+## D2437. An attribute in a type name declares nothing, and says so
+*2026-12-23 · `cmit/…/check_attrs.sysl` (`type_name_attributes`), `parse_decl.sysl`, `parse_expr.sysl`*
+
+**Question:** a type name has no entity; what does a GNU attribute in a cast, `sizeof`, `_Alignof`,
+`_Generic`, a compound literal, `va_arg`, `typeof`, `_Alignas` or `_Atomic` do?
+**Choice:** clang's: one of a declaration (`aligned` and `packed` among them) is warned of, "'X' attribute
+ignored when parsing type", and changes no size or alignment; one of a function type (`noreturn`, the
+conventions) is read against the type; an unknown one draws the warning it draws everywhere; one that would
+change the type (`vector_size`, `ext_vector_type`, `neon_vector_type`, `may_alias`, `regparm`) is refused
+as everywhere. A type name may begin with GNU attributes. The `[[ ]]` lists of a cast, `sizeof` and a
+compound literal are read as before (D1860).
+**Alternatives:** *apply `aligned` and `packed` to the type, as GCC does* — cmit's types carry no alignment
+of their own (D768), and clang ignores them here; a program's sizes then agree with clang's.
+
+## D2438. A GNU attribute among a declarator is the declaration's
+*2026-12-23 · `cmit/…/parse_decl.sysl` (`parse_declarator`, `parse_quals`), `check.sysl`*
+
+**Question:** what does an attribute after `*`, inside `[ ]`, inside parentheses before a name or `*`, or
+before a declarator of a list apply to?
+**Choice:** to what that declarator declares, and only it, as clang does: `int *__attribute__((packed)) p;`
+packs the member `p`, `int a, __attribute__((aligned(16))) b;` aligns `b` alone. A parameter's `aligned`
+is kept: the place its body reads it from is so aligned. On a parameter of struct or union type, whose
+storage is the caller's copy, it is warned of as ignored. `noreturn` on a pointer to a function is
+accepted. A bit-field's `aligned` starts it at that alignment, and its own `packed` lets it cross a unit.
+**Alternatives:** *warn that a pointer's attribute is ignored, as cmit did* — it silently changed layout
+against clang.
+
+## D2439. A statement takes the attributes clang lets it take
+*2026-12-23 · `cmit/…/parse_stmt.sysl`, `check_attrs.sysl` (`refused_on_statement`)*
+
+**Question:** what is `__attribute__((x))` at the start of a statement?
+**Choice:** clang's. `fallthrough` as before (D1872); `nomerge` is read; `always_inline` and `noinline` are
+warned of; any other attribute cmit knows is refused, "'X' attribute cannot be applied to a statement"; an
+unknown one is warned of. Before an expression statement, a GNU list is refused, "expected identifier or
+'('", since clang reads it as beginning a declaration. After a named label the list is the label's, so an
+expression may follow it.
+**Alternatives:** *keep warning "ignored here" and take any statement* — programs cmit accepted would not
+compile with clang.
