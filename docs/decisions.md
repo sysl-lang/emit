@@ -18361,3 +18361,15 @@ whether it needs moves is known only once registers are. *A placement pass* (LLV
 does hold moves; it is a question of order, and this one is not.
 **Why:** the code is never longer: a branch that ends in neither neighbour is two branches either way.
 **Revisit when:** block placement exists.
+
+## D2548. A block's loop depth counts loops, not the branches back to them
+*2026-12-24 · `mir.md` § Constants out of loops · `backend/cfg.sysl` (`cfg_of`)*
+
+**Question:** `Cfg.depth` was described as how many loops a block is in and counted back edges, so a head two blocks go back
+to was deeper than its own body. Next-use distances charged going into such a body as leaving a loop, spill weights
+called the head's code ten times as frequent as it is, and D2544's sum over depths fell below zero.
+**Choice:** back edges to one head are one loop, as the optimiser's forest already has it. No block of a loop is then
+less deep than its head.
+**Alternatives:** *Guard the subtraction in D2544's pass* — leaves the spiller misled. *One latch for each loop before
+allocation* — an extra block and jump for each `continue`, to serve a count.
+**Why:** a `continue` changes neither how often the head runs nor what is far away.

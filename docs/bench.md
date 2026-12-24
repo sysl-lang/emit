@@ -260,33 +260,35 @@ Calls that only compute out of loops (D2541–D2543, D2546), constants out of lo
 `csel` (D2545) and branches past empty blocks (D2547), against the base `71868ef`. Cycles and retired instructions
 are `/usr/bin/time -l`'s, in millions, the median of seven runs.
 
-| program | cycles before | after | clang -O2 | instructions before | after | clang -O2 | size before | after | clang -O2 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `bits` | 546 | 583 | 290 | 2211 | 2110 | 1117 | 408 | 400 | 252 |
-| `bytes` | 467 | 446 | 224 | 2375 | 1995 | 377 | 676 | 660 | 1052 |
-| `collatz` | 633 | 571 | 428 | 1208 | 1212 | 944 | 248 | 240 | 196 |
-| `crc32` | 921 | 921 | 704 | 2159 | 1608 | 820 | 488 | 464 | 612 |
-| `fib` | 379 | 377 | 201 | 1166 | 1166 | 889 | 256 | 252 | 256 |
-| `interp` | 653 | 583 | 429 | 5269 | 4427 | 2792 | 640 | 620 | 540 |
-| `matmul` | 419 | 464 | 260 | 2688 | 2664 | 992 | 472 | 460 | 540 |
-| `queens` | 407 | 144 | 120 | 769 | 261 | 230 | 436 | 656 | 612 |
-| `sieve` | 689 | 555 | 349 | 3255 | 2229 | 1066 | 380 | 324 | 964 |
-| `smallarr` | 117 | 122 | 90 | 204 | 202 | 123 | 360 | 356 | 268 |
-| `sort` | 656 | 657 | 600 | 762 | 736 | 713 | 784 | 772 | 652 |
-| `strhash` | 754 | 764 | 761 | 2485 | 2066 | 1725 | 476 | 452 | 372 |
-| `swap` | 47 | 47 | 43 | 167 | 165 | 108 | 384 | 380 | 280 |
-| `trees` | 800 | 795 | 669 | 3167 | 3166 | 2390 | 588 | 592 | 788 |
-| `vec3` | 60 | 62 | 64 | 152 | 140 | 148 | 304 | 296 | 272 |
-| geometric mean, or total | 1.49× | 1.37× | 1 | 1.90× | 1.61× | 1 | 6,900 | 6,924 | 7,656 |
+| program | cycles before | after | clang -O1 | clang -O2 | instructions before | after | clang -O1 | clang -O2 | size before | after | clang -O1 | clang -O2 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bits` | 576 | 565 | 320 | 279 | 2213 | 2110 | 1118 | 1116 | 408 | 400 | 260 | 252 |
+| `bytes` | 456 | 447 | 305 | 219 | 2374 | 1996 | 932 | 377 | 676 | 660 | 476 | 1,052 |
+| `collatz` | 635 | 580 | 425 | 437 | 1210 | 1213 | 945 | 946 | 248 | 240 | 204 | 196 |
+| `crc32` | 920 | 920 | 731 | 703 | 2158 | 1608 | 1193 | 820 | 488 | 464 | 444 | 612 |
+| `fib` | 380 | 376 | 180 | 205 | 1167 | 1166 | 750 | 889 | 256 | 252 | 244 | 256 |
+| `interp` | 732 | 670 | 440 | 414 | 5272 | 4430 | 2793 | 2792 | 640 | 620 | 548 | 540 |
+| `matmul` | 477 | 512 | 497 | 278 | 2690 | 2666 | 2348 | 993 | 472 | 460 | 432 | 540 |
+| `queens` | 422 | 143 | 349 | 119 | 771 | 261 | 667 | 230 | 436 | 656 | 348 | 612 |
+| `sieve` | 693 | 574 | 441 | 353 | 3256 | 2231 | 1428 | 1066 | 380 | 324 | 380 | 964 |
+| `smallarr` | 121 | 117 | 90 | 91 | 205 | 201 | 123 | 123 | 360 | 356 | 276 | 268 |
+| `sort` | 658 | 653 | 606 | 606 | 763 | 737 | 717 | 712 | 784 | 772 | 708 | 652 |
+| `strhash` | 760 | 760 | 761 | 763 | 2485 | 2065 | 1723 | 1724 | 476 | 452 | 380 | 372 |
+| `swap` | 31 | 33 | 40 | 41 | 167 | 165 | 108 | 108 | 384 | 380 | 288 | 280 |
+| `trees` | 809 | 808 | 659 | 659 | 3171 | 3171 | 2332 | 2392 | 588 | 592 | 456 | 788 |
+| `vec3` | 62 | 60 | 58 | 58 | 153 | 140 | 149 | 150 | 304 | 296 | 280 | 272 |
+| geometric mean over clang -O2, or total | 1.50× | 1.37× | 1.16× | 1.00× | 1.90× | 1.61× | 1.25× | 1.00× | 6,900 | 6,924 | 5,724 | 7,656 |
+| geometric mean over clang -O1, or total | 1.29× | 1.17× | 1.00× | 0.86× | 1.53× | 1.29× | 1.00× | 0.80× | 6,900 | 6,924 | 5,724 | 7,656 |
 
-At equal levels (a separate set of five runs): `-O1` against `clang -O1` goes from 1.33× to 1.18× in cycles, where
-`queens` takes 0.42 times clang's, `matmul` and `strhash` as many, and `fib` (2.1×) and `bits` (1.9×) are the furthest behind.
-EMIT's `-O2` gives every one of these programs code of the same size and instruction count as its `-O1`, so `-O2` against `clang -O2`
-is the table's comparison.
+At equal levels, `-O1` against `clang -O1`, the mean goes from 1.29 to 1.17 times its cycles. `queens` takes 0.41 of
+clang's, `strhash`, `matmul`, `vec3` and `sort` are within a tenth of it, and `fib` (2.1×) and `bits` (1.8×) are the furthest behind. EMIT's `-O2` gives
+each of these programs code of the same size and, within a tenth of a percent, the same instruction count as its `-O1`, so against
+`clang -O2` it does as the table's `-O1` does.
 
-Compiling the fifteen takes 508 ms where it took 494, the best of five each, which is within the runs' spread.
+Compiling the fifteen takes 526 ms where it took 501, the best of five each. Two other runs gave 508 against 494, and 506
+against 486 for the base at `-O2`: three to five percent more, every time.
 
-**Where a loop lands moves its cycles by up to a fifth.** `matmul` and `bits` read as slower above, though `matmul`'s
+**Where a loop lands moves its cycles by up to a fifth.** `matmul` reads as slower above, and `bits` did in an earlier set of runs, though `matmul`'s
 inner loop is the same eight instructions. Linked after 0 to 15 words of padding, the least of three runs at each
 place, `matmul` took 398 to 495 before and 397 to 513 after, with medians of 476 and 473; `bits`' medians are 546 and
 553, `smallarr`'s 113 and 112, `vec3`'s 56 and 56. So a difference of one placement says little on this
