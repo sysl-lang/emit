@@ -12,6 +12,7 @@ verify_module(m: &Module) -> Buf[VerifyError]
     var out: Buf[VerifyError] = buf()
 
     verify_types(m, out)
+    verify_vectors(m, out)
     verify_layouts(m, out)
     verify_sigs(m, out)
     verify_globals(m, out)
@@ -83,6 +84,10 @@ op_word(op: Op) -> string = op match
     OpFToI(_, _, _, _) -> "ftoi"
     OpIToF(_, _, _) -> "itof"
     OpBitcast(_) -> "bitcast"
+    OpVecSplat(_) -> "vec.splat"
+    OpVecExtract -> "vec.extract"
+    OpVecInsert -> "vec.insert"
+    OpVecShuffle(_) -> "vec.shuffle"
     OpFenvRound -> "fenv.round"
     OpFenvSetRound -> "fenv.set.round"
     OpFenvFlags -> "fenv.flags"
@@ -147,6 +152,46 @@ private verify_types(m: &Module, out: Buf[VerifyError])
 
                 if m.type_at(e) is TVec(_, _) then module_error(out, "a vector's lanes are vectors")
             _ -> ()
+
+// A constant vector has a constant for each lane of its type: an integer, a float, `null` or poison, of
+// the lanes' type (D2500).
+private verify_vectors(m: &Module, out: Buf[VerifyError])
+    for c in m.consts
+        c match
+            CVec(t, lanes) ->
+                if !m.is_vec(t)
+                    module_error(out, s"a constant with lanes is `${type_text(m, t)}`, which is not a vector")
+                    continue
+
+                val (n, e) = m.lanes(t)
+
+                if usize(n) != lanes.len()
+                    module_error(out, s"a `${type_text(m, t)}` constant has ${count_of(lanes.len(), "lane")}")
+
+                for k in 0..<lanes.len()
+                    if lanes[k].ix() >= m.consts.len()
+                        module_error(out, s"lane ${k} of a `${type_text(m, t)}` constant is constant ${u32(lanes[k])}, which does not exist")
+                        continue
+
+                    val x = m.const_at(lanes[k])
+                    val plain = x match
+                        CAddr(_, _, _) -> false
+                        CLabelDiff(_, _, _, _) -> false
+                        CVec(_, _) -> false
+                        _ -> true
+
+                    if !plain || const_type(x) != e
+                        module_error(out, s"lane ${k} of a `${type_text(m, t)}` constant is `${const_text(m, lanes[k])}`")
+            _ -> ()
+end verify_vectors
+
+// Why a value of type `t` has no form in memory, or "": a vector whose lanes are not whole bytes has none
+// (D15), and is stored by a `bitcast` to an integer or with its lanes widened.
+memory_form(m: &Module, t: TypeId) -> string = m.type_at(t) match
+    TVec(_, e) -> m.type_at(e) match
+        TInt(w) if w % 8 != 0 -> s"`${type_text(m, t)}` has no memory form: its lanes are not whole bytes"
+        _ -> ""
+    _ -> ""
 
 // Alignments are powers of two, and an initialiser is of its global's type: a constant of a value
 // type, or pieces that fit inside a layout, in order and apart.
@@ -377,6 +422,7 @@ private ir_refers(c: *Checker[IrLevel], i: InstId) -> string
         OpFToI(_, _, to, _) -> Some(to)
         OpIToF(_, to, _) -> Some(to)
         OpBitcast(to) -> Some(to)
+        OpVecSplat(to) -> Some(to)
         OpPtrFromExposed(to) -> Some(to)
         OpLoad(to, _, _, _) -> Some(to)
         OpLoadAtomic(to, _, _, _) -> Some(to)
@@ -392,6 +438,7 @@ private ir_refers(c: *Checker[IrLevel], i: InstId) -> string
         OpCallIndirect(s) -> if s.ix() >= c.env.sigs.len() then s"names signature ${u32(s)}, which does not exist" else ""
         OpAddr(s) -> if s.ix() >= c.f.slots.len() then s"names slot ${u32(s)}, which does not exist" else ""
         OpVaArgInto(l) -> if l.ix() >= c.env.layouts.len() then s"names layout ${u32(l)}, which does not exist" else ""
+        OpVecShuffle(k) -> if k.ix() >= c.env.consts.len() then s"names constant ${u32(k)}, which does not exist" else ""
         _ -> ""
 end ir_refers
 
@@ -470,7 +517,10 @@ private specific(c: *Checker[IrLevel], b: BlockId, i: InstId, a: []const ValueId
         // Only a variadic function has arguments after its parameters to start a list over; a list
         // started elsewhere may still be read anywhere it is passed (a `vprintf`).
         OpVaStart -> if !c.env.sig_at(c.f.sig).variadic then c.fail(i, "is in a function that is not variadic")
-        OpVaArg(t) -> if c.env.type_at(t) is TVec(_, _) then c.fail(i, s"reads `${type_text(c.env, t)}`, and a variadic argument is a scalar")
+        OpVaArg(t) ->
+            val bad = memory_form(c.env, t)
+
+            if bad != "" then c.fail(i, bad)
         _ -> ()
 end specific
 
@@ -632,6 +682,28 @@ private struct Rules
     private retype(self, from: TypeId, to: TypeId, kind_ok: bool, kind: string) -> string =
         if kind_ok then self.same_lanes(from, to) else s"the target ${self.ty(to)} is not ${kind}"
 
+    // -- vectors ---------------------------------------------------------------------------------
+
+    private need_vec(self, ts: []const TypeId, k: usize) -> string = self.need(ts, k, self.m.is_vec(ts[k]), "a vector")
+
+    // What is wrong with constant `c` as the mask of a `vec.shuffle` of vectors of `n` lanes: a vector of
+    // `i32`, each lane poison or below 2n.
+    private mask(self, c: ConstId, n: u32) -> string
+        val t = const_type(self.m.const_at(c))
+
+        if !self.m.is_vec(t) || self.elem(t) != self.m.int(32) then return s"its mask is ${self.ty(t)}, not a vector of `i32`"
+
+        self.m.const_at(c) match
+            CVec(_, lanes) ->
+                for k in 0..<lanes.len()
+                    self.m.const_at(lanes[k]) match
+                        CInt(_, ws) -> if ws[0] >= 2 * u64(n) then return s"its mask names lane ${ws[0]}, and its operands have ${2 * n} between them"
+                        _ -> ()
+            _ -> ()
+
+        ""
+    end mask
+
     // -- atomics ---------------------------------------------------------------------------------
 
     // What is wrong with `t` as the type an atomic access moves.
@@ -687,7 +759,9 @@ private struct Rules
             else self.same(ts)
         OpMinMax(_) -> first(self.need_int(ts, 0), self.same(ts))
         OpCmp(_) -> first(self.need(ts, 0, self.is_int(ts[0]) || self.is_ptr(ts[0]), "an integer or pointer"), self.same(ts))
-        OpSelect -> first(self.need_type(ts, 2, ts[1]), self.need_type(ts, 0, shaped(self.m, ts[1], self.m.bool_type())))
+        // An `i1` chooses between whole vectors, a vector of them lane by lane.
+        OpSelect -> first(self.need_type(ts, 2, ts[1]),
+            if ts[0] == self.m.bool_type() then "" else self.need_type(ts, 0, shaped(self.m, ts[1], self.m.bool_type())))
         OpExt(_, to) -> first(self.need_int(ts, 0), self.resize(ts[0], to, self.is_int(to), "an integer", true))
         OpTrunc(_, to) -> first(self.need_int(ts, 0), self.resize(ts[0], to, self.is_int(to), "an integer", false))
         OpFBin(_, _) -> first(self.need_float(ts, 0), self.same(ts))
@@ -709,8 +783,14 @@ private struct Rules
         OpPtrExpose -> self.need_ptr(ts, 0)
         OpPtrFromExposed(to) -> first(self.need_int(ts, 0), self.retype(ts[0], to, self.is_ptr(to), "a pointer"))
         OpPtrWithAddr -> first(self.need_ptr(ts, 0), first(self.need_int(ts, 1), self.same_lanes(ts[0], ts[1])))
-        OpLoad(_, _, _, _) -> self.need_scalar_ptr(ts, 0)
-        OpStore(_, _) -> self.need_scalar_ptr(ts, 1)
+        OpVecSplat(to) ->
+            if !self.m.is_vec(to) then s"the target ${self.ty(to)} is not a vector"
+            else self.need_type(ts, 0, self.elem(to))
+        OpVecExtract -> first(self.need_vec(ts, 0), self.need_scalar_int(ts, 1))
+        OpVecInsert -> first(self.need_vec(ts, 0), first(self.need_type(ts, 1, self.elem(ts[0])), self.need_scalar_int(ts, 2)))
+        OpVecShuffle(mask) -> first(self.need_vec(ts, 0), first(self.same(ts), self.mask(mask, self.lanes(ts[0]))))
+        OpLoad(t, _, _, _) -> first(self.need_scalar_ptr(ts, 0), memory_form(self.m, t))
+        OpStore(_, _) -> first(self.need_scalar_ptr(ts, 1), memory_form(self.m, ts[0]))
         OpAlloca(_) -> self.need_scalar_int(ts, 0)
         OpCopy(_, _) -> first(self.need_scalar_ptr(ts, 0), first(self.need_scalar_ptr(ts, 1), self.need_scalar_int(ts, 2)))
         OpFill(_) -> first(self.need_scalar_ptr(ts, 0), first(self.need_type(ts, 1, self.m.int(8)), self.need_scalar_int(ts, 2)))
