@@ -1,9 +1,9 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf, buf_filled}
-import sysl.container.map
 import sysl.math.{max, min}
 import sysl.math.bigint.{BigInt, from_int, test_bit}
+import sysl.slices.align_up
 import sysl.text.str_builder
 import sh.sysl.parsing.Span
 import sh.sysl.emit.ir as ir
@@ -30,64 +30,118 @@ struct Leaf
     kind: LeafKind
     bf: Option[BitField] = None
 
+// The leaves an initializer has given so far.
+struct Leaves
+    // Every leaf given, in the order given, and whether each is still there; `standing` has those that are.
+    private items: Buf[Leaf] = buf()
+    private live: Buf[bool] = buf()
+    // Where each leaf still there begins, by its index in `items`.
+    private places: Places = Places()
+    unions: UnionsHeld = UnionsHeld()
+    // The end of the furthest subobject reached, given a value or not: nothing at or past it has been
+    // initialized. With a flexible array member it says how many elements the initializer gives.
+    end: u64 = 0
+
+    reach(*self, end: u64)
+        self.end = max(self.end, end)
+
+    push(self, leaf: Leaf)
+        self.places.put(leaf.offset, u64(self.items.len()))
+        self.items.push(leaf)
+        self.live.push(true)
+
+    // Drops the leaves that begin among the `n` bytes at `off` and `inside` answers true for.
+    drop_where(self, off: u64, n: u64, inside: Leaf -> bool)
+        for (at, i) in self.places.take(off, n)
+            if inside(self.items[usize(i)]) then self.live[usize(i)] = false else self.places.put(at, i)
+
+    standing(self) -> Buf[Leaf]
+        var out: Buf[Leaf] = buf()
+
+        for i in 0..<self.items.len()
+            if self.live[i] then out.push(self.items[i])
+
+        out
+end Leaves
+
 impl Lowerer
     // -- flattening -----------------------------------------------------------------------------
 
-    // The leaves of `init` for an object of type `t` at offset `off`.
-    leaves(*self, t: CType, init: Init) -> Buf[Leaf]
-        var out: Buf[Leaf] = buf()
+    // The leaves of `init` for an object of type `t`.
+    leaves(*self, t: CType, init: Init) -> Leaves
+        var out = Leaves()
 
-        self.leaf_high = 0
-        self.leaf_active = map()
         self.init_obj(t, 0, None, init, &out)
         out
 
-    // `leaf` after the others.
-    put_leaf(*self, leaf: Leaf, out: *Buf[Leaf])
-        self.leaf_high = max(self.leaf_high, leaf.offset + self.size_of(leaf.ty))
-        out.push(leaf)
+    // Drops what an earlier initializer gave the object `t` at `off` (a bit-field when `bf`), which a
+    // new one replaces whole (§6.7.9p19): `{ .s = { 1, 2 }, .s = { 3 } }` leaves the second member 0. A
+    // flexible array member is all that was reached from its start on.
+    private restart(self, t: CType, off: u64, bf: Option[BitField], out: *Leaves)
+        if off >= out.end then return
 
-    // Drops the leaves among the `size` bytes at `off`, which a later initializer gives again whole: what
-    // it leaves out is zero, not what the earlier one gave (§6.7.11p20, p22). Nothing lies there while the
-    // initializers come in order.
-    drop_leaves(*self, off: u64, size: u64, out: *Buf[Leaf])
-        if off >= self.leaf_high then return
+        if t.kind is TArray(_, None, None)
+            self.drop_inside(t, off, out.end - off, bf, out)
+            out.end = off
+        else
+            self.drop_inside(t, off, self.size_of(t), bf, out)
+    end restart
 
-        var kept: Buf[Leaf] = buf()
+    // Drops the leaves of the object `t`, the `n` bytes at `off`, and what its unions hold, though not
+    // what a union around it does; for a bit-field `bf`, only that field's own leaf, since others share
+    // its bytes.
+    private drop_inside(self, t: CType, off: u64, n: u64, bf: Option[BitField], out: *Leaves)
+        if bf is Some(b)
+            out.drop_where(off, 1, (leaf) -> leaf.bf match
+                Some(x) -> x.shift == b.shift && x.width == b.width
+                None -> false)
 
-        for leaf in *out
-            if leaf.offset < off || leaf.offset >= off + size then kept.push(leaf)
+            return
 
-        *out = kept
-    end drop_leaves
+        out.drop_where(off, n, (leaf) ->
+            val len = leaf.bf match
+                Some(x) -> x.bytes
+                None -> self.size_of(leaf.ty)
 
-    // `{}` for the scalar at `off` (a bit-field when `bf`): what an earlier initializer gave it is gone.
-    drop_scalar(*self, off: u64, bf: Option[BitField], out: *Buf[Leaf])
-        if off >= self.leaf_high then return
+            leaf.offset + len <= off + n)
+        out.unions.forget(self.tables, t, off, n)
+    end drop_inside
 
-        var kept: Buf[Leaf] = buf()
+    // The union `t`, record `id`, at `off` takes its member at `pos`: what another member was given is
+    // dropped, since a union holds one, so the bytes of this one its initializer leaves out are zero. One
+    // no member of was entered holds nothing, or a copy whose other parts stay.
+    private enter_union(self, t: CType, id: usize, off: u64, pos: u64, out: *Leaves)
+        out.unions.held(off, id) match
+            Some(held) ->
+                if held == pos then return
 
-        for leaf in *out
-            val shift = leaf.bf match
-                Some(b) -> b.shift
-                None -> 0
-            val mine = bf match
-                Some(b) -> b.shift
-                None -> 0
+                self.drop_inside(t, off, self.size_of(t), None, out)
+            None -> ()
 
-            if leaf.offset != off || shift != mine then kept.push(leaf)
+        out.unions.hold(off, id, pos)
+    end enter_union
 
-        *out = kept
-    end drop_scalar
+    // The array `t` with the `n` elements its initializer gives where it has no length of its own, as a
+    // flexible array member has none.
+    private completed(self, t: CType, n: usize) -> CType = t.kind match
+        TArray(of, None, None) -> CType(TArray(of, Some(u64(n)), None), t.q)
+        _ -> t
+
+    // The bytes `bytes` of `enc`, `n` elements, as the leaf of the character array `t` at `off`.
+    private put_string(self, t: CType, off: u64, bytes: Buf[u8], enc: StrEnc, n: usize, at: Span, out: *Leaves)
+        val whole = self.completed(t, n)
+
+        out.push(Leaf(off, whole, LString(bytes, enc, at)))
+        out.reach(off + self.size_of(whole))
 
     // `init` for the object `t` at `off` (a bit-field when `bf`).
-    init_obj(*self, t: CType, off: u64, bf: Option[BitField], init: Init, out: *Buf[Leaf])
+    init_obj(*self, t: CType, off: u64, bf: Option[BitField], init: Init, out: *Leaves)
+        self.restart(t, off, bf, out)
+
         init.kind match
             IExpr(e) -> self.init_expr(t, off, bf, e, out)
             // Only a character array keeps one: its bytes go in as a string literal's do, one blob.
-            IEmbed(data) ->
-                self.drop_leaves(off, self.size_of(t), out)
-                self.put_leaf(Leaf(off, t, LString(data, StrEnc.Narrow, init.span)), out)
+            IEmbed(data) -> self.put_string(t, off, data, StrEnc.Narrow, data.len(), init.span, out)
             IList(items) ->
                 // A string in braces initializes a character array whole (§6.7.9p14).
                 if is_array(t) && items.len() == 1 && items[0].designators.is_empty()
@@ -99,12 +153,10 @@ impl Lowerer
                         _ -> ()
 
                 if !self.is_aggregate(t)
-                    // A scalar's braces: its first item initializes it (§6.7.8p11).
-                    if !items.is_empty() then self.init_obj(t, off, bf, items[0].init, out) else self.drop_scalar(off, bf, out)
+                    // A scalar's braces: its first item initializes it (§6.7.8p11), and `{}` leaves it zero.
+                    if !items.is_empty() then self.init_obj(t, off, bf, items[0].init, out)
 
                     return
-
-                self.drop_leaves(off, self.size_of(t), out)
 
                 var k: usize = 0
 
@@ -113,21 +165,20 @@ impl Lowerer
 
     // An expression initializing `t`: a string literal a character array's bytes, a struct of the
     // object's type a copy, and anything else a scalar.
-    init_expr(*self, t: CType, off: u64, bf: Option[BitField], e: Expr, out: *Buf[Leaf])
+    init_expr(*self, t: CType, off: u64, bf: Option[BitField], e: Expr, out: *Leaves)
         if is_array(t)
             e.kind match
                 StrLit(bytes, enc) ->
-                    self.drop_leaves(off, self.size_of(t), out)
-                    self.put_leaf(Leaf(off, t, LString(bytes, enc, e.span)), out)
+                    // The elements a flexible array member takes are the characters and their terminator.
+                    self.put_string(t, off, bytes, enc, bytes.len() / unit_size(enc) + 1, e.span, out)
                     return
                 _ -> ()
 
         if is_record(t)
-            self.drop_leaves(off, self.size_of(t), out)
-            self.put_leaf(Leaf(off, t, LCopy(e)), out)
+            out.push(Leaf(off, t, LCopy(e)))
             return
 
-        self.put_leaf(Leaf(off, t, LScalar(e), bf), out)
+        out.push(Leaf(off, t, LScalar(e), bf))
 
     // Whether the expression `e` initializes the aggregate `t` whole, rather than its first scalar: a
     // string for a character array, a struct or union for one.
@@ -152,12 +203,12 @@ impl Lowerer
     // belongs to a list around. The first item's first `depth` designators were already followed to
     // `t`; the rest of them go on from it, and the items after it fill what follows the subobject they
     // name (p17): `{ .in.b = 1, 2 }` gives `in.c` the 2.
-    fill_list(*self, t: CType, off: u64, items: Buf[InitItem], k: *usize, braced: bool, depth: usize, out: *Buf[Leaf])
+    fill_list(*self, t: CType, off: u64, items: Buf[InitItem], k: *usize, braced: bool, depth: usize, out: *Leaves)
         self.fill_items(t, off, items, k, braced, depth, false, out)
 
     // `fill_list`; `entered` says the first item's designator `depth` names a member found through an
     // anonymous member, which `t` is, so it is followed even though the list is unbraced.
-    fill_items(*self, t: CType, off: u64, items: Buf[InitItem], k: *usize, braced: bool, depth: usize, entered: bool, out: *Buf[Leaf])
+    fill_items(*self, t: CType, off: u64, items: Buf[InitItem], k: *usize, braced: bool, depth: usize, entered: bool, out: *Leaves)
         var pos: u64 = 0
         var first = true
 
@@ -189,7 +240,9 @@ impl Lowerer
                     *k += 1
                     continue
 
-            self.enter_union(t, off, pos, out)
+            t.kind match
+                TRecord(id) -> if self.tables.records[id].is_union then self.enter_union(t, id, off, pos, out)
+                _ -> ()
 
             if through
                 // The member is inside this anonymous member: the same designator goes on there, and
@@ -205,28 +258,15 @@ impl Lowerer
                 self.init_obj(sub, off + sub_off, sub_bf, item.init, out)
                 *k += 1
 
+            out.reach(off + sub_off + (sub_bf match
+                Some(b) -> b.bytes
+                None -> self.size_of(sub)))
             pos += 1
 
             // An elided union takes one item; a braced one more only through designators, since the
             // checker refuses excess items.
             if self.is_union(t) && !braced then return
     end fill_items
-
-    // The member at `pos` of `t` at `off` is initialized next: where `t` is a union that another member
-    // initialized before it, what that one was given is dropped, as the checker drops it from a fold
-    // (`cx_enter_member`).
-    enter_union(*self, t: CType, off: u64, pos: u64, out: *Buf[Leaf])
-        val id = t.kind match
-            TRecord(id) if self.tables.records[id].is_union -> id
-            _ -> return
-        // A union is told from another at the same offset, one inside the other, by its record.
-        val key = (off << 24) + u64(id)
-
-        if self.leaf_active.get(key) == Some(pos) then return
-
-        self.drop_leaves(off, self.size_of(t), out)
-        self.leaf_active.put(key, pos)
-    end enter_union
 
     // The position a designator names in `t`: an element's index, or a member's among `init_members`.
     // A member found only through an anonymous member names that member's position, and `true`: the
@@ -321,7 +361,7 @@ impl Lowerer
                     return
             _ -> ()
 
-        val leaves = self.leaves(t, init)
+        val leaves = self.leaves(t, init).standing()
         // A string that fills the whole array leaves no byte to zero.
         val whole = leaves.len() == 1 && leaves[0].offset == 0 && (leaves[0].kind match
             LString(bytes, enc, _) -> self.string_len(t, bytes, unit_size(enc)) == self.size_of(t)
@@ -570,7 +610,14 @@ impl Lowerer
             var pieces: Buf[ir.Piece] = buf()
 
             init match
-                Some(i) -> pieces = self.pieces_of(t, i)
+                Some(i) ->
+                    val (given, end) = self.pieces_of(t, i)
+
+                    pieces = given
+
+                    self.flexible_layout(t, end) match
+                        Some(l) -> gl.layout = Some(l)
+                        None -> ()
                 None -> ()
 
             gl.pieces = Some(pieces)
@@ -583,6 +630,50 @@ impl Lowerer
 
         self.m.globals[g.ix()] = gl
     end fill_global
+
+    // The layout of a static object of the struct `t` whose initializer reached byte `end`, when it gives
+    // its flexible array member elements: `t`'s own with that many in the member, `struct.s.flex3`, its
+    // size `end` rounded up to the alignment, which is no less than `t`'s, whose size is the member's
+    // offset rounded so. `None` when `t`'s own layout holds the object.
+    private flexible_layout(*self, t: CType, end: u64) -> Option[ir.LayoutId]
+        val rec = t.kind match
+            TRecord(id) -> self.tables.records[id]
+            _ -> return None
+
+        if rec.members.is_empty() then return None
+
+        val m = rec.members[rec.members.len() - 1]
+        val of = m.ty.kind match
+            TArray(of, None, None) -> of
+            _ -> return None
+
+        if end <= m.offset then return None
+
+        val at = Span(0, 0)
+        val n = (end - m.offset) / self.size_of(of)
+        val base = self.m.layouts[self.layout_of(t, at).ix()]
+        val key = s"${base.name}.flex${n}"
+
+        self.array_layouts.get(key) match
+            Some(l) -> return Some(l)
+            None -> ()
+
+        var fields: Buf[ir.Field] = buf()
+
+        // The member's own field, of no elements, is the last at the greatest offset.
+        base.shape match
+            ir.ShStruct(fs) ->
+                for i in 0..<fs.len() - 1
+                    fields.push(fs[i])
+            ir.ShArray(_, _) -> ()
+
+        fields.push(ir.Field(ir.LeLayout(self.layout_of(ctype(TArray(of, Some(n), None)), at)), m.offset))
+
+        val l = self.m.layout(ir.Layout(key, ir.ShStruct(fields), align_up(end, u64(base.align)), base.align))
+
+        self.array_layouts.put(key, l)
+        Some(l)
+    end flexible_layout
 
     // The zero value of the scalar type `t` in memory.
     zero_const(*self, t: CType) -> ir.ConstId =
@@ -784,13 +875,26 @@ impl Lowerer
 
     // The pieces of an aggregate's initializer: each scalar a constant, each string and each run of
     // bit-field bytes its bytes, and a part of a `constexpr` object the pieces it was folded to, in order
-    // of offset, a later leaf replacing any it overlaps.
-    pieces_of(*self, t: CType, init: Init) -> Buf[ir.Piece]
+    // of offset, a later leaf replacing the bytes it overlaps; and the end of the furthest subobject the
+    // initializer reached.
+    //
+    // The leaves are taken in order of offset, so that a piece meets others at the end of the list
+    // alone. Two that overlap keep their order: one of them is a part of the other, given after it,
+    // since an initializer of the whole drops the parts given before.
+    pieces_of(*self, t: CType, init: Init) -> (Buf[ir.Piece], u64)
         var spans: Buf[(u64, u64, ir.PieceVal)] = buf()
+        val leaves = self.leaves(t, init)
+        val given = leaves.standing()
 
-        for leaf in self.leaves(t, init)
+        given.sort_stable_by((a, b) -> a.offset < b.offset)
+
+        for leaf in given
             leaf.kind match
                 LScalar(e) ->
+                    if self.splits(&spans, leaf.offset, self.size_of(leaf.ty), leaf.bf)
+                        self.nyi(e.span, "a union copied whole and then given part of another member in a static initializer")
+                        continue
+
                     leaf.bf match
                         Some(bf) ->
                             // A floating constant is truncated toward zero to the field's type first, and
@@ -835,8 +939,26 @@ impl Lowerer
         for (off, _, v) in spans
             pieces.push(ir.Piece(off, v))
 
-        pieces
+        (pieces, leaves.end)
     end pieces_of
+
+    // Whether a scalar of `size` bytes at `off`, or the bit-field `bf` there, would leave part of a constant
+    // already placed. Only a union's copied member under another one lies so, and the bytes left of it
+    // are a value no constant is of (D2407).
+    private splits(self, spans: *Buf[(u64, u64, ir.PieceVal)], off: u64, size: u64, bf: Option[BitField]) -> bool
+        val n = bf match
+            Some(b) -> b.bytes
+            None -> size
+
+        for k in (0..<spans.len()).rev()
+            val (o, len, v) = (*spans)[k]
+
+            if o + len <= off then break
+
+            if v is ir.PvConst(_) && o < off + n && (bf.is_some() || o < off || o + len > off + n) then return true
+
+        false
+    end splits
 
     // Puts at `off` the `size` bytes from the byte `from` of the `constexpr` object `i`: each scalar its
     // initializer was folded to, which the part holds whole (`Checker.cx_whole`). What it left out is
@@ -872,8 +994,12 @@ impl Lowerer
         var lo = off
         var hi = off + bytes
 
-        for (o, len, x) in *spans
-            if x is ir.PvBytes(_) && o < hi && lo < o + len
+        for i in (0..<spans.len()).rev()
+            val (o, len, x) = (*spans)[i]
+
+            if o + len <= lo then break
+
+            if x is ir.PvBytes(_) && o < hi
                 if o < lo then lo = o
 
                 if o + len > hi then hi = o + len
@@ -895,7 +1021,11 @@ impl Lowerer
     bytes_at(self, spans: *Buf[(u64, u64, ir.PieceVal)], off: u64, n: u64) -> Buf[u8]
         var out: Buf[u8] = buf_filled(usize(n), 0)
 
-        for (o, len, v) in *spans
+        for k in (0..<spans.len()).rev()
+            val (o, len, v) = (*spans)[k]
+
+            if o + len <= off then break
+
             v match
                 ir.PvBytes(bs) ->
                     for i in 0..<len
@@ -907,25 +1037,58 @@ impl Lowerer
         out
     end bytes_at
 
-    // Puts the piece `v` over `off..off + n`, dropping each one it overlaps, keeping the order.
+    // Puts the piece `v` over `off..off + n`, keeping the order. A run of bytes it overlaps keeps those on
+    // either side, as `{ .s = "abc", .s[1] = 'x' }` keeps the string's other characters; a constant it
+    // overlaps goes whole.
     put_span(self, spans: *Buf[(u64, u64, ir.PieceVal)], off: u64, n: u64, v: ir.PieceVal)
+        // Those that end before it stay as they are, at the front.
+        var from = spans.len()
+
+        while from > 0 && (*spans)[from - 1].0 + (*spans)[from - 1].1 > off
+            from -= 1
+
         var kept: Buf[(u64, u64, ir.PieceVal)] = buf()
         var placed = false
 
-        for (o, len, x) in *spans
-            if o < off + n && off < o + len then continue
+        for i in from..<spans.len()
+            val (o, len, x) = (*spans)[i]
+            val hit = o < off + n && off < o + len
 
-            if !placed && o > off
+            if hit
+                x match
+                    ir.PvBytes(bs) -> if o < off then kept.push((o, off - o, ir.PvBytes(run_of(bs, 0, off - o))))
+                    ir.PvConst(_) -> ()
+
+            if !placed && (hit || o > off)
                 kept.push((off, n, v))
                 placed = true
 
-            kept.push((o, len, x))
+            if hit
+                x match
+                    ir.PvBytes(bs) ->
+                        if o + len > off + n then kept.push((off + n, o + len - off - n, ir.PvBytes(run_of(bs, off + n - o, o + len - off - n))))
+                    ir.PvConst(_) -> ()
+            else
+                kept.push((o, len, x))
 
         if !placed then kept.push((off, n, v))
 
-        *spans = kept
+        spans.truncate(from)
+
+        for s in kept
+            spans.push(s)
     end put_span
 end Lowerer
+
+// The `n` bytes of `bs` from `from` on.
+private run_of(bs: Buf[u8], from: u64, n: u64) -> Buf[u8]
+    var out: Buf[u8] = buf()
+
+    for i in from..<from + n
+        out.push(bs[usize(i)])
+
+    out
+end run_of
 
 // Whether a scalar's initializer is an empty list, `{}` or one in more braces.
 private gives_nothing(i: Init) -> bool = i.kind match

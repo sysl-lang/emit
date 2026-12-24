@@ -393,8 +393,19 @@ A function whose end is reached returns: nothing from a `void` function or throu
   global cmit makes is one.
 - Static initialisers are IR constants: integers, floats, string bytes, `null`, and address-plus-offset
   (`&arr[3]`, `&s.f`). An aggregate's are its layout's pieces, the bits of the bit-fields sharing
-  bytes gathered into one run of bytes; a later initializer replaces one it overlaps (§6.7.8p19).
-  A local aggregate's bytes are zeroed by `fill` and each initialized scalar stored.
+  bytes gathered into one run of bytes. A local aggregate's bytes are zeroed by `fill` and each
+  initialized scalar stored. The two are made from the same leaves, one for each scalar, string or
+  copied struct.
+- A later initializer replaces what an earlier one gave the same subobject (§6.7.8p19), and no more:
+  `.s[1] = 'x'` after `.s = "abc"` keeps the string's other characters. A braced list, a string or a
+  whole struct replaces all of the subobject, so what it leaves out is zero, and a designator naming
+  another member of a union drops what the first was given. An initializer replaced is not evaluated
+  (D2297). A `constexpr` object folds by the same rules.
+- A flexible array member may be given elements where the object is declared with static storage
+  (GNU C, D2295): the object's layout is the struct's with the member at that length,
+  `%struct.s.flex3`, while `sizeof` stays the struct's. Everywhere else, that is an automatic object, a
+  compound literal, a struct inside another object, elements are refused (`initialization of flexible
+  array member is not allowed`), and so is a `constexpr` object's (D2296).
 - String literals are `constant` globals with `internal` linkage, one per distinct literal, named
   `str.K`; a block-scope `static` is an internal global named `f.x` after its function.
 - Every operation carries the location of the expression or statement it came from: an operator's

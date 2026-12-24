@@ -15118,6 +15118,75 @@ surrogate or a value past U+10FFFF with `EILSEQ` at the unit that cannot follow,
 only. `<stdint.h>`'s width macros are C23's alone, as `<limits.h>`'s are (D1705). Under C17 clang marks
 `ATOMIC_VAR_INIT` deprecated and warns at each use; cmit does not.
 
+## D2295. A static object is as big as its initializer makes its flexible array member
+*2026-12-23 · `cmit.md` § Functions, calls, globals*
+
+**Question:** `struct s { int A; char C[]; } t = { 4, "fo" };` is GNU C that real programs use. cmit gave the
+object `sizeof(struct s)` bytes and dropped the string without a word. How is it held?
+**Decision:** the global takes a layout of its own, the struct's with the member at the length given
+(`%struct.s.flex3`), and its size is the member's end rounded up to the struct's alignment, never less than
+`sizeof`. The C type, and so `sizeof` and assignment, are unchanged. The length is that of the furthest
+element the last initializer of the member reached, counting one given nothing (`{ { 1 }, {} }`), and a
+string's terminator; `#embed`'s bytes have none. Objects with one struct and length share a layout.
+**Alternatives:** *Keep the struct's layout and let pieces run past it* — the IR's verifier refuses it, rightly:
+the optimiser and the object writer take an object's size from its layout. *Complete the C type* — `sizeof t`
+would change, which GCC and clang both say it does not.
+**Where cmit differs from clang:** clang ends the object at the last element (7 bytes in the example), cmit at
+the next multiple of the alignment (8), since an IR layout's size is one. No program can tell.
+
+## D2296. Where a flexible array member may be given elements is clang's rule, in clang's words
+*2026-12-23 · `cmit.md` § Functions, calls, globals*
+
+**Decision:** only in an object declared with static storage, as a member of the object itself. Probed against
+clang 21, these are errors: elements in an automatic object, in any compound literal, or in a struct inside
+another object, an anonymous one included ("initialization of flexible array member is not allowed"); a
+designator going into the member, `.C[2] = 'c'` ("designator into flexible array member subobject"); `.v = 2`
+without braces ("flexible array requires brace-enclosed initializer"), though `{ 4, 1, 2 }` in order is
+taken; a `constexpr` object's. An empty list gives nothing and is taken anywhere. Under `-pedantic-errors` each
+one taken is "flexible array initialization is a GNU extension", with no warning otherwise (D2132).
+**Alternatives:** *Give an automatic object the room too, as its slot could have it* — neither compiler does, and
+a program relying on it would run only with cmit. *Fold a `constexpr` one* — clang refuses it, and the
+object's type says nothing of the length a constant subscript would be held to.
+**Where cmit differs from clang:** a refused designator draws the first of clang's two errors, at the
+index and not the bracket. Excess elements stay an error, and `{}` stays C23's. `.C = ("ab")` is taken, and
+clang asks for braces there. Parentheses round a string mean nothing to cmit, whose tree does not keep them,
+and nothing to clang in `char d[] = ("ab")` or in `{ 4, ("ab") }`; refusing one place of three would protect
+no program. A string of any kind counts its elements, terminator included: `u"h\U0001F600"` is four of
+`char16_t`.
+
+## D2297. A later initializer replaces its subobject whole, and only that
+*2026-12-23 · `cmit.md` § Functions, calls, globals*
+
+**Question:** §6.7.9p19 has a later initializer override an earlier one for the same subobject. cmit dropped
+too much in a static object (`{ .s = "abc", .s[1] = 'x' }` lost the string) and too little elsewhere:
+`{ .p.y = 1, .p = { 2 } }` kept the 1, in a static object, a local and a `constexpr` fold.
+**Decision:** the flattening does it, before static objects and locals part ways. A braced list, a string, a
+whole struct or a scalar first drops every leaf inside its subobject; a designator naming another member of
+a union drops the union's. A static object's run of bytes is split round a piece that overlaps part of it. The
+`constexpr` fold forgets its values by the same two rules. An expression replaced is not evaluated, which
+§6.7.9p23 allows and clang does; a list with braces left out replaces only the scalars it reaches (DR 413).
+A union copied whole and then given in part (`.u = k, .u.s.a = 7`) keeps the copy's other bytes. In a
+`constexpr` object such a union is read from memory and never folded, since the copy does not say which
+member it holds; clang refuses the initializer.
+**Alternatives:** *Zero the subobject again in a local* — a second `fill`, stores the optimiser must then remove,
+and a static object would still need its own rule.
+
+## D2298. What an initializer gave is found by where it is
+*2026-12-23 · `cmit/…/places.sysl` · follows D2297*
+
+**Question:** each designator out of order asks what was given before in its own bytes, and looking through
+all of it made 20,000 of them, last to first, take 6 seconds for `int`s and over a minute for two-member
+structures. A static object's pieces were quadratic too, each one put into a list copied whole.
+**Decision:** the leaves are indexed by their offset in blocks of 64 bytes, so a subobject's are found from the
+blocks it covers, or from those that hold anything where that is fewer; the member each union holds is found
+the same way. A dropped leaf is marked and passed over at the end, which keeps the order the rest were
+written in. A static object's leaves are sorted by offset before they become pieces, so each piece meets
+only the last ones. The flattening and the `constexpr` fold share the index. The same sources now take 0.2
+and 0.5 seconds.
+**Alternatives:** *A sorted list* — an element put at the front moves all the others. *An ordered map* — sysl's
+library has none, and a tree gives an order nothing here needs. *Resolving the overlaps in one pass at the
+end* — which member a union holds must be known while the initializer is walked.
+
 ## D2180. A64 branches with `bl` to a function whose address a `call.indirect` names
 *2026-12-22 · `aarch64.md` § The calling convention; `a64/…/calls.sysl` (`known_callee`) · follows D2112*
 
@@ -16938,7 +17007,9 @@ rest of `in` is still `v`'s, as §6.7.11's example 12 says; GCC 16 makes it zero
 21 cannot compile it. Any other expression of
 structure type stays refused in a static initializer, and a static or file-scope `constexpr` aggregate made
 from one is now refused as no constant. A union read through a member it was not initialized by is no
-constant (§6.6p16).
+constant (§6.6p16). A static union copied whole and then given a smaller part of another member
+(`.u = v, .u.h.p = 7` over a `float`) is refused, as clang refuses it: the copy's other bytes stay, as they
+do in an automatic object (D2297), and are no value a constant is of.
 **Alternatives:** *Copying at start-up* — C has no such step. *Accepting `const` objects, `?:`, a comma and
 `(struct s){1, 2}`*, as clang does for an extension — §6.6p18 permits other forms, but none is a constant
 the program can rely on elsewhere.
