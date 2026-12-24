@@ -186,6 +186,7 @@ impl Lowerer
 
             self.converts_exactly(l, t) && self.converts_exactly(r, t) && folds_exactly(self.single(t), op, self.real_in(l, t), self.real_in(r, t))
         Cond(c, y, n) -> self.exact_fold(c) && self.exact_fold(y) && self.exact_fold(n)
+        CondOmitted(c, n, _) -> self.exact_fold(c) && self.exact_fold(n)
         Generic(_, _) -> self.exact_fold(self.c.checker.selected(e))
         _ -> false
 
@@ -431,7 +432,8 @@ impl Lowerer
         e.kind match
             Binary(op, l, r) -> self.binary(op, l, r, e)
             Assign(op, t, v) -> self.assign(op, t, v, e)
-            Cond(c, y, n) -> self.conditional(c, y, n, e)
+            Cond(c, y, n) -> self.conditional(c, Some(y), n, e)
+            CondOmitted(c, n, _) -> self.conditional(c, None, n, e)
             _ -> self.rv_other(e, ty)
     end rv
 
@@ -551,10 +553,47 @@ impl Lowerer
             val ty = self.type_of(chain[k])
 
             self.at(chain[k].span.start)
-            acc = if is_void(ty) then V(NO_VALUE, ty) else self.conv_v(acc, unqual(ty), chain[k].span)
+            acc = if is_void(ty) then V(NO_VALUE, ty)
+                elif is_record(ty) then self.record_cast(chain[k], acc)
+                else self.conv_v(acc, unqual(ty), chain[k].span)
 
         acc
     end cast_chain
+
+    // The cast `e` of the value `v` to a struct or union (D2496). One of the value's own type is the
+    // value. One to a union is a new union whose member the checker chose holds the value, as
+    // `(union u){.m = v}` makes it: its other bytes are zero.
+    private record_cast(*self, e: Expr, v: V) -> V
+        val ty = unqual(self.type_of(e))
+        val chosen = e.kind match
+            Cast(_, x) -> self.c.checker.cast_members.get(x.kind)
+            _ -> None
+
+        (chosen, ty.kind) match
+            (Some(k), TRecord(id)) ->
+                val m = self.tables.records[id].members[k]
+                val mt = unqual(m.ty)
+                val slot = self.temp(ty)
+
+                if m.width.is_some() || self.size_of(mt) < self.size_of(ty) then self.b.fill(slot, self.b.int(8, 0), self.size_value(ty), self.align_of(ty))
+
+                if is_record(mt)
+                    self.copy_whole(slot, v.v, mt, false)
+                else
+                    val x = if m.width.is_some() then self.bit_lv(slot, m.bit / 8, mt, self.bit_field(id, m)) else LV(slot, mt)
+                    val _ = self.store_v(x, self.conv_v(v, mt, e.span), e.span)
+
+                V(slot, ty)
+            _ -> V(v.v, ty)
+    end record_cast
+
+    // Copies the object of type `t` at `from` to `to`, which may be the same object where `same`. One of
+    // size 0 has no bytes to copy, and takes no operation.
+    copy_whole(*self, to: ir.ValueId, from: ir.ValueId, t: CType, same: bool)
+        if self.size_of(t) > 0 then self.b.copy(to, from, self.size_value(t), self.align_of(t), same)
+
+    // How far a pointer to `t`, whose size is constant, moves by one.
+    stride(self, t: CType) -> u64 = self.tables.stride(t).unwrap_or(0)
 
     // What reading the lvalue `x` gives: an array its first element's address, a function its own, a
     // struct or union the address of its bytes, a bit-field its value promoted by its width, any other
@@ -565,6 +604,9 @@ impl Lowerer
         if is_array(t) then return V(x.addr, ptr_to(element(t)))
 
         if is_func(t) then return V(x.addr, ptr_to(t))
+
+        // GNU C's `*p` and `p[i]` of a `void *` read nothing.
+        if is_void(t) then return V(NO_VALUE, unqual(t))
 
         // An atomic object is read whole, as one indivisible access (`lower_atomic.sysl`).
         if is_atomic(t) && !is_error(t) then return self.atomic_read(x, at)
@@ -918,8 +960,11 @@ impl Lowerer
         if n == 0 then p else self.b.ptr_add(true, p, self.b.int(self.m.ptr_bits, i64.wrap(n)))
 
     // `p` moved `i` elements of `size` bytes, backwards when `back`: `ptr.add.inbounds` by the index
-    // times the size, the product poison where it overflows (§6.5.6p8).
-    ptr_offset(*self, p: ir.ValueId, i: V, size: u64, back: bool, at: Span) -> ir.ValueId
+    // times the size, the product poison where it overflows (§6.5.6p8). Elements of size 0 are all where
+    // `p` is. With `inbounds` off, a plain `ptr.add`, which may leave the object.
+    ptr_offset(*self, p: ir.ValueId, i: V, size: u64, back: bool, at: Span, inbounds: bool = true) -> ir.ValueId
+        if size == 0 then return p
+
         val pb = self.m.ptr_bits
         val idx = self.conv(i, t_int_of(self.t.ptrdiff_type), at)
         val n = if pb != 64 then self.resize(idx, true, pb) else idx
@@ -934,19 +979,20 @@ impl Lowerer
                     if whole >= -9223372036854775807 - 1 && whole <= 9223372036854775807
                         val off = i64(whole)
 
-                        return if off == 0 then p else self.b.ptr_add(true, p, self.b.int(pb, off))
+                        return if off == 0 then p else self.b.ptr_add(inbounds, p, self.b.int(pb, off))
                 None -> ()
 
         val scaled = if size == 1 && !back then n
             elif size == 1 then self.b.neg(mode, n)
             else self.b.mul(mode, n, self.b.int(pb, if back then -i64.wrap(size) else i64.wrap(size)))
 
-        self.b.ptr_add(true, p, scaled)
+        self.b.ptr_add(inbounds, p, scaled)
     end ptr_offset
 
     // The address of `base[index]` (either may be the pointer, §6.5.2.1p2). Under `-fcheck` an index
     // into an array whose length its type gives is checked against it and traps (D48): past the last
-    // element for an access, past one beyond it for `&a[i]` (`address`).
+    // element for an access, past one beyond it for `&a[i]` (`address`). An array of size 0 is not: GNU C
+    // writes one last in a struct for as many elements as its storage holds.
     element_addr(*self, base: Expr, index: Expr, e: Expr, address: bool) -> ir.ValueId =
         self.element_lv(base, index, e, address).addr
 
@@ -969,7 +1015,7 @@ impl Lowerer
             pt.kind match
                 // A variable-length array's length is the count its size was evaluated to.
                 TArray(_, None, Some(d)) -> self.trap_if(self.b.cmp(if address then ir.CcUgt else ir.CcUge, i.v, self.dim_count(d)))
-                TArray(_, Some(n), None) ->
+                TArray(_, Some(n), None) if n > 0 ->
                     val inside = self.const_word(i.v) match
                         Some(w) -> if address then w <= n else w < n
                         None -> false
@@ -1270,9 +1316,13 @@ impl Lowerer
     // pointer, else both converted to their common type.
     arith_of(*self, op: string, a: V, b: V, ty: CType, at: Span) -> V
         if is_ptr(a.ty) && is_ptr(b.ty)
-            // `p - q`: the distance in elements (§6.5.6p9).
+            // `p - q`: the distance in elements (§6.5.6p9). Elements of size 0 have none, which C leaves
+            // undefined and cmit makes 0 (D2498).
             val of = pointee(a.ty)
-            val size = self.size_of(of)
+            val size = self.stride(of)
+
+            if size == 0 && !is_vla(of) then return V(self.b.int(self.bits_of(ty), 0), ty)
+
             val d = self.b.sub(ir.OvWrap, self.b.ptr_addr(a.v), self.b.ptr_addr(b.v))
             val q = if is_vla(of) then self.b.div(ir.DvDivS, ir.DmPoison, d, self.dyn_size(of))
                 elif size > 1 then self.b.div(ir.DvDivS, ir.DmPoison, d, self.b.int(self.m.ptr_bits, i64.wrap(size)))
@@ -1332,7 +1382,11 @@ impl Lowerer
         val v = self.rv(e)
 
         self.at(e.span.start)
+        self.truth_of(v, want)
+    end test
 
+    // The scalar `v` as a condition: an `i1` that is `want` exactly when `v` does not compare equal to 0.
+    private truth_of(*self, v: V, want: bool) -> ir.ValueId
         // A floating value is true unless it compares equal to zero: a NaN is true, and so is its `!`
         // false.
         if is_floating(v.ty) then return self.b.fcmp(if want then ir.FpUne else ir.FpOeq, self.fenv(), v.v, self.float_value(v.ty, 0.0))
@@ -1342,7 +1396,7 @@ impl Lowerer
         val zero = if is_ptr_like(v.ty) then self.b.null_ptr() else self.int_value(v.ty, 0)
 
         self.b.cmp(if want then ir.CcNe else ir.CcEq, v.v, zero)
-    end test
+    end truth_of
 
     // `l op r` for a comparison, as an `i1`: arithmetic operands in their common type, signed or
     // unsigned by it; pointers by address (`cmit.md` § Pointers).
@@ -1430,10 +1484,12 @@ impl Lowerer
     end logical
 
     // `c ? y : n`: an `if` region with the result as its result — a struct's address, or nothing for
-    // `void`.
-    conditional(*self, c: Expr, y: Expr, n: Expr, e: Expr) -> V
+    // `void`. GNU's `c ?: n` (`y` none) evaluates `c` once: its value is both tested and, where it is
+    // true, the result.
+    conditional(*self, c: Expr, y: Option[Expr], n: Expr, e: Expr) -> V
         val ty = unqual(self.type_of(e))
-        val t = self.test(c, true)
+        val tested = if y.is_none() then self.rv(c) else V(NO_VALUE, t_void())
+        val t = if y.is_none() then self.truth_of(tested, true) else self.test(c, true)
 
         self.at(e.span.start)
 
@@ -1451,11 +1507,13 @@ impl Lowerer
         val i = self.b.if_op(t, results.view(), true)
         var k: u32 = 0
 
-        for arm in [y, n]
+        for arm in [y, Some(n)]
             self.b.at(self.b.entry_of(i, k))
             self.expr_regions += 1
 
-            val v = self.rv(arm)
+            val v = arm match
+                Some(x) -> self.rv(x)
+                None -> tested
 
             self.expr_regions -= 1
             self.at(e.span.start)
@@ -1500,8 +1558,10 @@ impl Lowerer
             self.at(where)
 
             if is_record(t)
-                self.b.copy(x.addr, v.v, self.b.int(self.m.ptr_bits, i64.wrap(self.size_of(t))), self.align_of(t), true)
-                self.settle(x)
+                self.copy_whole(x.addr, v.v, t, true)
+
+                // One of size 0 stores nothing, so it leaves nothing unspecified either.
+                if self.size_of(t) > 0 then self.settle(x)
 
                 return V(x.addr, t)
 
@@ -1598,7 +1658,9 @@ impl Lowerer
 
             val dst = self.temp(t)
 
-            self.b.va_arg_into(self.layout_of(t, e.span), into, dst)
+            // What the convention passes nothing of has no place in the list.
+            if !self.crosses_as_nothing(t) then self.b.va_arg_into(self.layout_of(t, e.span), into, dst)
+
             return V(dst, t)
 
         // A complex number in the variable part is passed as the aggregate of its parts (D445): it is
@@ -1804,7 +1866,7 @@ impl Lowerer
                 // A `byval` argument is the address of a copy the call owns.
                 val copy = self.temp(pt)
 
-                self.b.copy(copy, v.v, self.b.int(self.m.ptr_bits, i64.wrap(self.size_of(pt))), self.align_of(pt), false)
+                self.copy_whole(copy, v.v, pt, false)
                 ops.push(copy)
 
                 val _ = regs.takes(self.tables, pt)
