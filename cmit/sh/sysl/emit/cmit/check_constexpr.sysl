@@ -84,6 +84,7 @@ impl Checker
         self.cx_at = at
         self.cx_off = 0
         self.cx_field = None
+        self.cx_dims = buf()
         self.cx_src = None
         self.cx_failed = false
         self.cx_opaque = false
@@ -154,13 +155,7 @@ impl Checker
         val m = rec.members[k]
         val saved = (self.cx_off, self.cx_field)
 
-        if self.cx && rec.is_union then
-            // A union is told from another at the same offset, one inside the other, by its record.
-            val key = (self.cx_off << 24) + u64(id)
-
-            if self.cx_active.get(key) != Some(u64(k)) then
-                self.cx_clear(rec.size)
-                self.cx_active.put(key, u64(k))
+        if self.cx && rec.is_union then self.cx_each(() -> self.cx_enter_union(id, k))
 
         self.cx_field = m.width match
             Some(w) -> Some((self.cx_off * 8 + m.bit, w))
@@ -169,6 +164,57 @@ impl Checker
         saved
     end cx_enter_member
 
+    // The union `id` at `cx_off` holds the member numbered `k` from here on.
+    private cx_enter_union(*self, id: usize, k: usize)
+        // A union is told from another at the same offset, one inside the other, by its record.
+        val key = (self.cx_off << 24) + u64(id)
+
+        if self.cx_active.get(key) != Some(u64(k)) then
+            self.cx_clear_here(self.tables.records[id].size)
+            self.cx_active.put(key, u64(k))
+
+    // Runs `write` on the current subobject in every element of the designator ranges it is in: at
+    // `cx_off`, and at the same place in each element below.
+    private cx_each(*self, write: &Fn())
+        if self.cx_dims.is_empty() then
+            write()
+            return
+
+        val off = self.cx_off
+        val field = self.cx_field
+        var n: u64 = 1
+
+        for (count, _) in self.cx_dims
+            n *= count
+
+        for k in 0..<n
+            var rest = k
+            var back: u64 = 0
+
+            for (count, stride) in self.cx_dims
+                back += (rest % count) * stride
+                rest /= count
+
+            self.cx_off = off - back
+            self.cx_field = field match
+                Some((at, w)) -> Some((at - back * 8, w))
+                None -> None
+            write()
+
+        self.cx_off = off
+        self.cx_field = field
+    end cx_each
+
+    // Whether every element the current subobject is in lies past what has been written, where what a
+    // leaf not there means, zero, is all there is.
+    private cx_unwritten(self) -> bool
+        var span: u64 = 0
+
+        for (count, stride) in self.cx_dims
+            span += (count - 1) * stride
+
+        self.cx_off - span >= self.cx_high
+
     cx_leave(*self, saved: (u64, Option[(u64, u64)]))
         self.cx_off = saved.0
         self.cx_field = saved.1
@@ -176,7 +222,12 @@ impl Checker
     // Drops what an earlier initializer gave the `size` bytes of the current subobject, which one of its
     // own now initializes whole (§6.7.11p20). Nothing lies there while the initializers come in order.
     cx_clear(*self, size: u64)
-        if !self.cx || self.cx_off >= self.cx_high then return
+        if !self.cx || self.cx_unwritten() then return
+
+        self.cx_each(() -> self.cx_clear_here(size))
+
+    private cx_clear_here(*self, size: u64)
+        if self.cx_off >= self.cx_high then return
 
         var stale: Buf[u64] = buf()
 
@@ -185,17 +236,20 @@ impl Checker
 
         for key in stale
             self.cx_leaves.remove(key)
-    end cx_clear
+    end cx_clear_here
 
     // `{}` for the scalar `ty`: whatever an earlier initializer gave it is zero again, as a leaf that is
     // not there is.
     cx_zero(*self, ty: CType)
-        if !self.cx then return
+        if !self.cx || self.cx_unwritten() then return
 
+        self.cx_each(() -> self.cx_zero_here())
+    end cx_zero
+
+    private cx_zero_here(*self)
         self.cx_field match
             Some((at, _)) -> self.cx_leaves.remove(bit_key(at))
             None -> self.cx_leaves.remove(self.cx_off)
-    end cx_zero
 
     // Whether the leaf under `key` shares a bit with the `len` bits from the object's bit `at`.
     private meets(self, key: u64, leaf: CLeaf, at: u64, len: u64) -> bool
@@ -207,6 +261,17 @@ impl Checker
 
     // Keeps `leaf` as the current subobject's.
     private cx_keep(*self, leaf: CLeaf)
+        // A range of zeros where nothing was written costs nothing, however long.
+        val zero = leaf.nullp || (leaf.value match
+            Some(n) -> n.is_zero()
+            None -> false)
+
+        if zero && !self.cx_dims.is_empty() && self.cx_unwritten() then return
+
+        self.cx_each(() -> self.cx_keep_here(leaf))
+    end cx_keep
+
+    private cx_keep_here(*self, leaf: CLeaf)
         self.cx_field match
             Some((at, w)) ->
                 var x = leaf
@@ -217,7 +282,7 @@ impl Checker
             None ->
                 self.cx_leaves.put(self.cx_off, leaf)
                 self.cx_high = max(self.cx_high, self.cx_off + self.tables.size_of(leaf.ty).unwrap_or(0))
-    end cx_keep
+    end cx_keep_here
 
     // The initializer `v`, written `e`, of the scalar subobject of type `ty` (qualified as the object
     // made it): refused where it is no constant, or not exactly a value of that type (§6.7.2p5–p7), and
@@ -352,14 +417,18 @@ impl Checker
 
         val size = self.tables.size_of(ty).unwrap_or(0)
 
-        self.cx_clear(size)
+        self.cx_each(() -> self.cx_copy(leaves, raw, size))
+    end cx_record
+
+    private cx_copy(*self, leaves: Map[u64, CLeaf], raw: EInfo, size: u64)
+        self.cx_clear_here(size)
 
         for (key, leaf) in leaves
             if self.meets(key, leaf, raw.coff * 8, size * 8) then
                 self.cx_leaves.put(if leaf.width > 0 then key - raw.coff * 8 + self.cx_off * 8 else key - raw.coff + self.cx_off, leaf)
 
         self.cx_high = max(self.cx_high, self.cx_off + size)
-    end cx_record
+    end cx_copy
 
     // The characters of the string literal `e` initializing the array `ty`: one leaf for each the array
     // holds. A character has its literal's own type before it is an element, so one `char` makes
@@ -388,7 +457,7 @@ impl Checker
                         self.cx_refuse(e.span, s"constexpr initializer evaluates to ${x} which is not exactly representable in type '${self.show(elem)}'")
                         return
 
-                    self.cx_leaves.put(self.cx_off + u64(k * size), CLeaf(of, value = Some(x)))
+                    self.cx_each(() -> self.cx_leaves.put(self.cx_off + u64(k * size), CLeaf(of, value = Some(x))))
 
                 self.cx_high = max(self.cx_high, self.cx_off + n * u64(size))
             _ -> ()
