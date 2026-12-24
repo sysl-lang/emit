@@ -25,8 +25,9 @@ import sh.sysl.emit.ir.*
 //
 // **Which loops.** The body is one block that ends in the loop's `continue`, and its trips are counted by
 // running what of it is constant, `budget.trips` of them at most and no more than `budget.copied` operations
-// in all. Each call in that block of a function that only computes (`EFF_COMPUTES`) is given, on each trip,
-// constants and what the loop around does not change, and one of them something the loop does.
+// in all. Each call in that block, or in a `block` of it, of a function that only computes (`EFF_COMPUTES`) is
+// given, on each trip, constants and what the loop around does not change, and one of them something the
+// loop does.
 //
 // **Judged by trial** (as D266 judges a body): the session is run over the function so written, and it stands
 // where each copied call was moved out of the loop around or found made already. So code grows only where a
@@ -46,10 +47,18 @@ private struct Trip
             Some(c) -> c
             None -> NONE
 
-    // Runs pure operation `i`, or forgets what any other gives.
+    // Runs pure operation `i`, or a `block` whose body was run, or forgets what any other gives.
     run(*self, i: InstId)
         val x = self.f.inst_at(i)
         var cs: Buf[ConstId] = buf()
+
+        if x.op == OpBlock
+            val given = falls_through(self.f, i)
+
+            for k in 0..<x.nresults
+                self.known.put(u32(x.result(k)), if given.is_some() then self.of(self.f.arg(given.unwrap(), k)) else NONE)
+
+            return
 
         if pure_op(self.m, self.f, i)
             for a in self.f.args(i)
@@ -66,6 +75,38 @@ private struct Trip
             self.known.put(u32(x.result(k)), NONE)
     end run
 end Trip
+
+// Whether operation `i` of `f`, or one inside it, is a `break` out of region `r`.
+private breaks(f: &Function, i: InstId, r: RegionId) -> bool
+    val x = f.inst_at(i)
+
+    if x.op == OpBreak(r) then return true
+
+    for k in 0..<x.nregions
+        for b in f.region_at(x.region(k)).blocks
+            for j in f.block_at(b).insts
+                if breaks(f, j, r) then return true
+
+    false
+
+// The `yield` that alone gives the results of `block` operation `i` of `f`: its body is one block that ends in
+// it, and nothing breaks out of it.
+private falls_through(f: &Function, i: InstId) -> Option[InstId]
+    val r = f.inst_at(i).region(0)
+
+    if f.region_at(r).blocks.len() != 1 || breaks(f, i, r) then return None
+
+    f.last(f.region_at(r).entry()) match
+        Some(y) -> if f.inst_at(y).op == OpYield then Some(y) else None
+        None -> None
+
+// The operations of block `b` of `f` in the order they run, each `block` among them after the operations of its
+// first block, which is how a front end writes the body of a `for`.
+private steps_of(f: &Function, b: BlockId, out: *Buf[InstId])
+    for i in f.block_at(b).insts
+        if f.inst_at(i).op == OpBlock then steps_of(f, f.region_at(f.inst_at(i).region(0)).entry(), out)
+
+        out.push(i)
 
 // The condition of operation `i` of the body of `loop` region `r`, where it is an `if` that leaves the loop
 // where the condition holds and does nothing else where it does not.
@@ -113,9 +154,14 @@ trips_worth(m: &Module, f: &Function, i: InstId, budget: Budget, outside: &Fn(Va
     var size: usize = 0
     var any = false
 
+    var steps: Buf[InstId] = buf()
+
+    steps_of(f, f.region_at(r).entry(), &steps)
+
     for j in body.insts
         size += whole_size(f, j)
 
+    for j in steps
         if computes(m, f, j) then any = true
 
     if !any || size > budget.copied then return 0
@@ -130,7 +176,7 @@ trips_worth(m: &Module, f: &Function, i: InstId, budget: Budget, outside: &Fn(Va
     for n in 1..budget.trips
         if usize(n) * size > budget.copied then return 0
 
-        for j in body.insts
+        for j in steps
             if computes(m, f, j)
                 for a in f.args(j)
                     if t.of(a) == NONE && !outside(a) then return 0
@@ -158,13 +204,24 @@ trips_worth(m: &Module, f: &Function, i: InstId, budget: Budget, outside: &Fn(Va
     0
 end trips_worth
 
-// Whether every call in `copied` left the loops deeper than `depth`: `s`, the session over the function they
-// were copied into, moved it out, or found a call that gave what it would.
-private all_left(s: &Session, copied: Buf[InstId], depth: u32) -> bool
+// The calls every trip of `loop` operation `i` of `f` comes to, but for one that leaves early, by operation.
+private calls_in(f: &Function, i: InstId) -> Buf[bool]
+    var out: Buf[bool] = buf_filled(f.insts.len(), false)
+    var steps: Buf[InstId] = buf()
+
+    steps_of(f, f.region_at(f.inst_at(i).region(0)).entry(), &steps)
+
+    for j in steps
+        if f.inst_at(j).op is OpCall(_) then out[j.ix()] = true
+
+    out
+
+// Whether every call in `copied` left the loop they were copied into: `s`, the session over the function so
+// written, moved it out, or found a call that gave what it would. A copy is in no loop inside that one, so one
+// that was moved at all has left it.
+private all_left(s: &Session, copied: Buf[InstId]) -> bool
     for i in copied
         if !s.dropped[i.ix()] then return false
-
-        if s.moved[i.ix()] != NONE && s.forest.depth_of(s.moved[i.ix()]) > depth then return false
 
     true
 
@@ -211,7 +268,7 @@ unroll_func(pm: &Manager, k: usize, globals: Buf[bool]) -> Option[&Function]
 
         if n == 0 then continue
 
-        val (g, copied) = peeled_copy(m, f, InstId(u32(i - 1)), n)
+        val (g, copied) = peeled_copy(m, f, InstId(u32(i - 1)), n, calls_in(f, InstId(u32(i - 1))))
         val gf = flow_of(g)
         val gd = dominators(gf)
         val gl = loop_forest(gf, gd)
@@ -220,7 +277,7 @@ unroll_func(pm: &Manager, k: usize, globals: Buf[bool]) -> Option[&Function]
 
         val s = session_on(m, g, gf, gd, gl, pm.rules, pm.budget, pm.costs, globals, false, None)
 
-        if !all_left(s, copied, round.depth - 1) then continue
+        if !all_left(s, copied) then continue
 
         // Its operations are numbered again; what was not taken before is not taken now.
         f = g

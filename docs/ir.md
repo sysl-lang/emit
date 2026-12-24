@@ -279,8 +279,17 @@ choice of its own (see Poison and freeze). Operations with effects keep their re
 of pure operations has no meaning beyond dominance. (This is the split that e-graph optimisation,
 Cranelift-style, needs.)
 
-A call's effects are its callee's declared effects (a function attribute, below), or all of them
-when the callee is unknown.
+A call's effects are its callee's (a function attribute, below), or all of them when the callee is
+unknown, with `reads` where it passes a `byval` argument and `writes` where it takes an `sret` result, since
+the call itself copies them. The attribute is what the source declared, a promise its body is held to, or
+less where the optimiser has read the body (`optimizer.md § (e)`).
+
+**Decided (Claude, 2026-12-24, D2541):** a call has `control` only where its callee does. A callee without it
+returns or traps, so what follows the call is reached unless the callee has `traps`. A call without effects may
+be merged with an equal one, or moved to where the program would have come to it anyway; it is not
+speculated, because the callee's body may be undefined for the arguments, which no effect says. `exposes`
+without `sync` says that a callee only adds to the set of exposed allocations; one that also reads the set, by
+`ptr.from_exposed`, has `sync` too.
 
 A load of a non-pointer type has `exposes` (D94, Pointers and provenance): a pass may drop that
 effect for one load — delete it unused, move it across another `exposes` operation, treat it as pure
