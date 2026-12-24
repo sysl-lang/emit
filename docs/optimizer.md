@@ -1051,8 +1051,9 @@ parameter. What it decides is about memory alone:
   and the loop's own: an unescaped slot, an access that dominates the loop with nothing between that frees or orders, or
   one every path from the loop's top reaches. A global is no such proof, since another thread may be writing it.
 - **Traps** (D2449) do not keep a location in memory, as memory is no part of how a trapping run ends.
-- **Registers** (D2450): the most worth first, into what the description's banks have left after what the loop
-  reads and carries already, and 4 spare; only the registers a call keeps, where the loop calls.
+- **Registers** (D2450, D2488): the most worth first, into what the description's banks have left after what
+  the loop reads and carries already, and 4 spare. The banks are counted as the allocator splits them: only
+  the registers a call keeps, where the loop calls; only those it destroys, where the function calls elsewhere.
 - **The outermost loop first** (D2451). Against LLVM and GCC: D2452. What is left out: D2453.
 
 **Measured (`carry`):** instructions retired at `-O1` on M5 Pro, best of three, the base `970e039` and this step. The fifteen bench

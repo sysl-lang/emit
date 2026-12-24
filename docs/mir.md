@@ -391,8 +391,9 @@ is SSA-based, in the decoupled style of Hack, Braun and others:
 3. **Coalesce**. Affinities (a copy's two sides, a block argument and its parameter, tied operands,
    precoloured call and return registers) are honoured by choosing among free registers, then
    improved by recolouring within the k-colourable space.
-4. **Leave SSA**. Each branch's block arguments become a parallel copy on the edge, sequenced with a
-   scratch register only where the copies form a cycle; critical edges are split first.
+4. **Leave SSA**. Each branch's block arguments become a parallel copy on the edge, among registers and
+   spill slots, sequenced with a scratch register only where the copies form a cycle; a critical edge
+   is split where it has something to move.
 
 The chordal argument holds for one unconstrained class. A real target adds constraints, and the
 allocator makes each one explicit **before** assignment, so the greedy walk never meets a demand
@@ -431,6 +432,24 @@ and spill slots are frame objects with symbolic offsets (D137). The allocated st
 function with a table of registers; its checker and interpreter are physical (D138); and `arg` may be
 followed by a copy or a spill store (D139). The post-allocation checker's rules, with the messages
 they give, are in `backend/check.sysl`.
+
+**Decided (Claude, 2026-12-24, D2483–D2487): block parameters in memory (`backend/edge.sysl`).** A branch's
+arguments are not operands of the branch, and a block parameter need not be in a register. The spiller keeps
+a parameter in a spill slot where its part of the file is full, or where arriving in a register would gain
+nothing, and takes it off its block; so no number of parameters, and no pressure where control flow meets, is
+refused. Each edge is one parallel copy:
+
+| argument | parameter in a register | parameter in memory |
+|---|---|---|
+| in a register | a copy, or none if it is the same register | a store |
+| in its slot | a reload | nothing if they share the slot, else a load and a store |
+
+An argument and its parameter share a slot wherever their lives do not meet, so a variable a loop changes
+has one. The moves through memory are ordered and counted before registers are given: a slot is
+written once nothing on the edge still reads it, a ring of slots is parted through a slot of the edge's
+own, and a move from slot to slot has a register because the plan leaves one. An edge has a block of its own
+only where its branch has other targets and there is something to do. A parameter nothing reads is dropped.
+Where a bank has no register that a call keeps, what lives across a call is in memory while it runs.
 
 **Machine state is values (D992, D1180–D1185; `backend/state.sysl`).** Each instruction uses and
 defines units of state (`nzcv.z`, Bitty8's `f.c`) as **implicit operands**, derived from its form's

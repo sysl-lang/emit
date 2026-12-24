@@ -1977,7 +1977,7 @@ defined twice and no SSA reconstruction (block parameters added to existing bloc
 entry to a block holds the parameters and the live-in values every already-walked predecessor ended
 with, nearest use first; a back edge that ends without a value its header assumed bans the value from
 the header's W, and the function is walked again until nothing is banned. A block with more parameters
-than registers is refused (`^h has more parameters than its registers hold`).
+than registers is refused (`^h has more parameters than its registers hold`) — superseded by D2483.
 **Alternatives:** *Braun–Hack's coupling code with SSA reconstruction* — reloads on edges define a
 value a second time, which needs phis in blocks that already have parameters; the skeleton keeps a
 block's parameters contiguous, so that is an edit to `ir` for a gain the loop benchmark cannot yet
@@ -17402,3 +17402,104 @@ unknown one is warned of. Before an expression statement, a GNU list is refused,
 expression may follow it.
 **Alternatives:** *keep warning "ignored here" and take any statement* — programs cmit accepted would not
 compile with clang.
+
+## D2483. A block parameter may live in memory, and a branch's arguments are not operands of the branch
+*2026-12-24 · `backend/spill.sysl`, `edge.sysl`, `alloc.sysl` (`applySpills`, `dropParams`) · `mir.md` § SSA in MIR, and register allocation*
+
+**Question:** a branch read every argument it passes, and a block took every parameter, in a register. A
+block with more parameters than registers was therefore refused, whatever was spilled: a loop updating 16
+variables in a function with a call, 30 variables given in an `if` and read after it. What holds the rest?
+**Choice:** a parameter is one of two things, and the spiller chooses. One **in a register** is as before.
+One **kept in memory** is a spill slot from the start: each edge into its block writes the slot, every read
+of it is a reload like any spilled value's, and it is taken off the block, so later stages see a block with
+fewer parameters and nothing else new. An argument is wherever the walk left it: the branch needs registers
+for its own operands only, never evicts for an argument, and the edge moves each argument from its register or
+slot to its parameter's. Where a block's parameters do not fit the part of the file they are allocated from,
+those read soonest keep the registers. A parameter nothing reads is dropped with its arguments. The MIR
+verifier, the allocation checker and the printed form need no rule: the moves are the target's own spill and
+reload instructions, on values with one definition each.
+**Alternatives:** *regalloc2 (Cranelift)* — parameters and arguments are ends of live ranges that may each
+have a stack allocation, joined by moves the allocator inserts on edges after the fact, with a scratch
+register or an emergency slot found then. The outcome is the same kind of edge; here it is planned before
+registers are given, so the count of registers in use is part of the plan and assignment still cannot fail.
+*Braun and Hack* — a φ whose result is not in W on entry is a "memory φ": exactly this choice, though they
+leave the φ in the program and lower it later; as their coupling code has to be made at the edge anyway, the
+parameter is removed at once. *LLVM* — φs become copies before allocation (`PHIElimination`), so the
+allocator sees ordinary values and splits them; that gives up SSA before allocation, which D31 keeps. *A slot
+operand on a branch, printed as such* — every later pass and both checkers would learn a second kind of
+argument to describe what two instructions already say. *Cap the parameters in the optimiser* — a legal
+program must compile at any pressure, and `-O0` has no optimiser.
+**Why:** pressure is the allocator's to resolve, for any program. D131's refusal is superseded.
+
+## D2484. A parameter that gains nothing by arriving in a register is kept in memory
+*2026-12-24 · `backend/spill.sysl` (`unload`)*
+
+**Question:** a parameter that fits may still be evicted before it is read, so a loop would store it at its
+top and reload it for its back edge on every trip, for nothing. When is it better in memory throughout?
+**Choice:** when it is spilled and its store and the reloads of its arguments cost more than the stores on its
+edges and the reloads its reads would need, each weighed by ten per loop round it; or nothing reads it while
+it is in its register, and a value living into the block found none left. Otherwise it stays: one store at
+the top of its block is less code than one on each edge. The function is then planned again, since the register is free for something else. Parameters only ever
+move to memory, so planning ends.
+**Alternatives:** *decide at the header from the loop's highest pressure, as Braun and Hack do* — it needs a
+pressure estimate per loop, which is a guess at what the walk then finds out exactly. *Leave it* — correct,
+but the loop does two memory operations a trip that move nothing.
+
+## D2485. An argument and its parameter share a spill slot where their lives do not meet
+*2026-12-24 · `backend/edge.sysl` (`shareSlots`, `slotFilled`)*
+
+**Question:** an argument in one slot and its parameter in another cost a load and a store on the edge. When
+can they be one slot?
+**Choice:** whenever no two values that would share it are live where the other is defined, by the liveness of
+the values (which covers the slot's). Pairs are taken from the most deeply nested edges first, and whole
+groups are joined, so a variable that a loop changes and hands back has one slot, as in the source. The edge
+then does nothing, and a parameter in a register whose arguments are all in its slot already is not stored
+again. An argument still in its register at a branch with other targets is stored where it is defined
+instead of on the edge, if that is no deeper in loops and the slot can be shared: it saves the block the
+edge would need.
+**Alternatives:** *a slot a value, and a pass to colour slots after* — LLVM's `StackSlotColoring` shares slots
+of values that are never live together, but does not remove the copies between them. *Always store at the
+definition* — more stores where the edge is taken less often than the definition runs.
+
+## D2486. The moves of an edge through memory are ordered before registers are given, and assume none free
+*2026-12-24 · `backend/edge.sysl` (`planEdge`, `untangle`, `relieve`)*
+
+**Question:** an edge is one parallel copy among registers and slots. In what order is it done, what breaks a
+cycle, and where does the register for a slot-to-slot move come from?
+**Choice:** the memory half is planned by the spiller, counting the registers in use at each step: stores
+first, which only free registers; then slot to slot, through a register for two instructions, one load
+serving every target of one source; then loads. A slot is written once nothing on the edge still reads it.
+Slots that wait on each other are parted by putting one's content in a slot of the edge's own; if even that
+finds no register, a value that waits in one is put in such a slot, which needs none. What is left
+between registers is the parallel copy of D136, whose cycles go through a free register or a slot. If no
+register is free for a move from slot to slot, the block it enters is planned again to start with one fewer
+value in the registers a call destroys, then with one more parameter in memory: in the end there is
+nothing left to be in the way, so every function is allocated. A block is made on an edge only where the branch has other
+targets and something is to be done there.
+**Alternatives:** *reserve a scratch register* — A64 has `x16`, but a file of four cannot give one up, and D130
+assumes none. *Store any register to a slot and load it back round the copy* — two more memory operations on
+that edge each time, and a value defined twice, which the checker cannot follow. *`eor` swaps* (D136).
+
+## D2487. Where a call keeps no register of a bank, what lives across it is in memory while it runs
+*2026-12-24 · `backend/classes.sysl` (`Classes.key`), `spill.sysl` (`walk`)*
+
+**Question:** a value live across a call is allocated from the registers a call keeps (D132). A bank may have
+none (the vector registers of the System V x86-64 convention), and then such a value was refused.
+**Choice:** it is allocated from the bank's one part, and the walk takes it out of W at each call, as if evicted: stored at its
+definition, reloaded for the reads after.
+**Alternatives:** *refuse, until a target needs it* — the refusal is of legal code, and the shared allocator
+is written for targets to come.
+
+## D2488. The optimiser counts registers by the allocator's own split
+*2026-12-24 · `opt/recur.sysl` (`Costs.part`), `opt/carry.sysl` (`room`) · `backend/classes.sysl` (`splitBank`), `derive.sysl`*
+
+**Question:** `carry` (D2450) took every register for a loop without a call, though in a function with a call
+elsewhere a value that lives across none has only the registers a call destroys (D132): 16 of A64's 26.
+**Choice:** one function, `splitBank`, splits a bank for the allocator, and gives the counts in `Costs`.
+`Costs.part` answers how many registers a value has, by its kind, whether the function calls and whether the
+value lives across a call; `room` asks it.
+**Alternatives:** *let values that cross no call use the kept registers too* — D132's two parts are what
+makes assignment sure; relaxing them is a change of allocator, not of a count. *Pass the target to the
+optimiser* — `Costs` is what keeps the optimiser target-independent (D276).
+**Revisit when:** values read from outside the loop that live across a call are counted apart from the
+rest: `room` counts them against the destroyed registers, which carries too little rather than too much.
