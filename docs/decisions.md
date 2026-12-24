@@ -18315,9 +18315,11 @@ Beyond, `eor` and `orr` take two at a time. An `or` with no difference stays an 
 prove that of every operand.
 
 ## D2540. A wide operation in a `poison` mode gives the wrapped value
-*2026-12-24 · `legal/expand.sysl` (`add_sub`)*
+*2026-12-24 · `legal/expand.sysl` (`add_sub`, `x_mul`, `x_abs`, `by_mode`)*
 
 **Question:** a wide `add.poison.s` (every C `__int128` add) computed whether it overflowed, to give poison there.
-**Choice:** it gives the wrapped value and computes nothing more. Poison may be refined to any value, and a
-register holds none; the overflow was three instructions nobody read. This holds on every table.
+So did `mul.poison.s`, whose overflow takes the product of twice the width: 174 of the 186 instructions of
+a signed 128-bit multiply-accumulate.
+**Choice:** a wide `add`, `sub`, `neg`, `mul` or `abs` in a `poison` mode gives the wrapped value and computes nothing
+more. Poison may be refined to any value, and a register holds none. This holds on every table.
 **Alternatives:** *keep the poison for later passes* — none after the type step uses it.
