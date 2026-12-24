@@ -257,7 +257,8 @@ another thread may name an internal global without its address escaping — the 
 each partition no path between writes (D462). Within a partition a load walks down the versions past
 writes the alias rules say it does not touch (D463). A load in a loop is moved to the node that
 enters the loop when its partition has its version there and the program reaches it from there or
-its bytes are known to lie in an allocation (D464). A `load.indet` stands for a plain load of the same
+its bytes are known to lie in an allocation (D464) at an address known not to be poison
+(**Decided (Claude, 2026-12-23, D2357)**). A `load.indet` stands for a plain load of the same
 bytes after it and never the reverse; the value of a store stands for either
 (**Decided (Claude, 2026-12-23, D2355)**).
 

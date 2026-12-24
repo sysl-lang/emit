@@ -15760,6 +15760,19 @@ of a fresh structure, `b` could be lost.
 temporary is read from it the same way, for the same reason.
 **Alternatives:** *A `load.indet` of each byte* — the same result, and more operations.
 
+## D2357. A load hoisted past a branch needs an address that is not poison
+*2026-12-23 · `optimizer.md` § Memory · `opt/memory.sysl` `dereferenceable`, `sound_address` · amends D464 ·
+Decided (Claude, 2026-12-23, D2357)*
+
+**Question:** D464 (b) moves a load the program may not reach where its bytes lie in a slot by the ranges of the
+address's terms. `$s + 4 * (x & 3)` lies in a slot of 16 bytes for every `x` but a poison one, and then the
+moved load is undefined where the program was not. The fuzzer found it (seed 7302043).
+**Decision:** the address must also be known not to be poison: every offset added is sound, and each
+`ptr.add.inbounds` on the way stays in the allocation. A load the program does reach moves as before.
+**Alternatives:** *Freeze the index at the new place* — the load would then read another address than
+later uses of the unfrozen one name. *Count a load through a poison address as no fault* — `ir.md` makes it a decision, which is what
+lets a poison pointer be reported.
+
 ## D2358. The settling stores of D2220 and the zero fills of D2221 are gone
 *2026-12-23 · `cmit/lower_expr.sysl`, `lower_init.sysl` · supersedes D2220 and D2221 · Decided (Claude,
 2026-12-23, D2358)*
