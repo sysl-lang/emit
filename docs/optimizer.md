@@ -695,7 +695,7 @@ alternative at once.
 and nothing else: a form writing one integer register (of the description's `int_classes`) from a pure
 expression over integer registers, ranged immediates and described predicates (`preds`, D1297) is a
 rule; every other form is listed with the reason. A toy target in `tests_derive.sysl` gets its rules
-with no A64 code. On AArch64 it derives 100 rules from 88 of the 983 forms: `add`/`sub`/`and`/`orr`/`eor`
+with no A64 code. On AArch64 it derives 100 rules from 88 of the 985 forms: `add`/`sub`/`and`/`orr`/`eor`
 over registers with each shift the instruction has of the second operand (a rotated one is the logical
 operations' alone, D2434), and their immediates; `neg`, plain and shifted (D2433), `mvn`, `mul`,
 `madd`, `msub`, `smull`/`umull`, `sdiv`/`udiv`, the shifts and rotates by register and by immediate,
@@ -705,8 +705,8 @@ operations' alone, D2434), and their immediates; `neg`, plain and shifted (D2433
 A64 describes no extended-operand form; `umulh`'s semantics computes at 128 bits, a width the legal
 graph never holds; `ubfx`'s computes on its immediates (`64 − width`), which no node is; `csel` and
 `cset` read the flags (level 1's fused setter and reader); and a load writes from memory. The
-paragraph's list is level 0 and level 1 together, and the share is 88 forms of 983, against the 90 %
-promised below for a new target's *instructions*: most of A64's 983 forms are loads, stores, atomics,
+paragraph's list is level 0 and level 1 together, and the share is 88 forms of 985, against the 90 %
+promised below for a new target's *instructions*: most of A64's 985 forms are loads, stores, atomics,
 floats and conditionals that level 0 does not reach. Counted by instruction, over the 15 bench
 programs and the 8 cmit test programs at `-O1` (2026-12-17), derived rules emitted 958 of the 3,843
 instructions selection made, 25 % (from 8 % in `printed/list.c` to 71 % in `smallarr.c`); the hand
