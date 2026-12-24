@@ -1029,6 +1029,11 @@ anything of higher degree (D402); trip counts for steps other than ±1 and for l
 a value, and exits of plain-block loops (D403); rotation of plain-block cycles and of tests with
 effects (D400); block layout that makes a rotated latch one branch.
 
+**Calls that differ only from trip to trip. Decided and built (Claude, 2026-12-24, D2543), in `opt/`'s
+`unroll.sysl`.** The skeleton pass `unroll` runs between `carry` and `egraph`. A counted loop inside another, whose body does
+nothing but compute and call functions that only compute, has its first trips written out before it, where a trial
+session shows that every one of those calls is then shared or leaves the outer loop. It unrolls for no other reason.
+
 **Locations carried round a loop. Decided and built (Claude, 2026-12-23, D2445–D2453), in `opt/`'s
 `carry.sysl`.** The skeleton pass `carry` runs between `rotate` and `egraph`. For `*out += a[i]` through a
 `restrict` pointer it leaves
@@ -1212,6 +1217,16 @@ absorbed by its caller, up to 2,000 operations together (D2468); this comes last
 its callers before the large one it calls makes it large. Neither may leave more than 256 bytes of a body's own memory in the
 caller's frame, or any in a caller that recurses (D2469). A function that calls `setjmp` is `inline.never` (D2470).
 
+**Decided (Claude, 2026-12-24, D2541, D2542):** of D267's summaries, the **effect set** is built (`opt/summary.sysl`).
+`summarise` runs before inlining and again after it, and declares on each function the effects its body and
+its callees have; a call has its callee's. A `weak` definition and a declaration keep what they declare. A call
+that only computes (it may read, trap or not return, and does nothing else) is then a node of the session's graph: an equal
+call before it gives its result, and it leaves a loop that is certain to reach it. Parameter promises and the
+partitions a function touches are not built.
+
+**Decided (Claude, 2026-12-24, D2545):** an `if` whose sides only work out a few cheap integers is a `select` for each of
+its results (`opt/choice.sysl`), on a target that has one.
+
 ### (f) Vectorisation
 
 Not before the scalar milestones. LLVM's loop vectoriser and SLP vectoriser are separate passes
@@ -1304,7 +1319,7 @@ call escapes; partitions for `alloca`s; the recurrence facts and the scoped trut
 the walk runs during the build and the loop phase after it (D463); a walk through a join, and one
 longer than 16 steps; moving a load out of a loop whose partition the loop writes at offsets apart
 from the load's (the stores after the load are not yet values when the load is built); moving a
-load out of a branch other than by D464 (b); per-callee summaries, so every writing call writes
+load out of a branch other than by D464 (b); per-callee summaries of partitions, so every call that writes (D2541) writes
 every global's partition; dependence across iterations.
 
 **Measured** (`bench.md`'s method, twelve kernels, M5 Pro, a machine doing other work): three runs of

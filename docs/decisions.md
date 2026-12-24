@@ -18255,3 +18255,81 @@ makes assignment sure; relaxing them is a change of allocator, not of a count. *
 optimiser* — `Costs` is what keeps the optimiser target-independent (D276).
 **Revisit when:** values read from outside the loop that live across a call are counted apart from the
 rest: `room` counts them against the destroyed registers, which carries too little rather than too much.
+
+## D2541. A function's inferred effects are its declared `effects(...)`, and a call has its callee's
+*2026-12-24 · `optimizer.md` § (e), `ir.md` § Effects · `opt/summary.sysl`, `ir/module.sysl` (`inst_effects`)*
+
+**Question:** D267 asked for summaries as data, stored on the function. Where are they kept, and what does a
+call do, given one?
+**Choice:** the effect summary is the attribute the IR already has. `summarise` walks the call graph callees first,
+joins what each body's operations do, and declares it on the function; it runs before inlining and again after. A call has its
+callee's effects, and those of passing its arguments. A function that may not return, by a loop or by recursion, has
+`control`. A body that does not have to be the one that runs says nothing: a `weak` definition and a
+declaration keep what they declare.
+**Alternatives:** *A table beside the module* — a second place to keep in step, lost when the IR is printed. *Infer at
+each call* — the walk again for every reader. *Every call has every effect* — the state before, which
+kept `queens`' ten equal calls in its loop.
+**Revisit when:** a loop can be proved to end, which would take `control` off counted loops; or the
+partitions a function reads and writes are summarised, as D267 also asks.
+
+## D2542. A call that only computes is shared, and leaves its loop
+*2026-12-24 · `optimizer.md` § (e) · `opt/memory.sysl`, `opt/graph.sysl` (`moved_at`)*
+
+**Question:** when may a call of a function with a summary be treated as an operation?
+**Choice:** a call whose effects are among `traps`, `control`, `reads` and `exposes` is one of the graph's. An equal
+call that dominates it, with the memory it reads unchanged between, gives its result. It is written before its loop where its operands
+and that memory do not change in the loop and the loop is certain to reach it: nothing before it in
+the loop's straight run of nodes may trap or fail to return. A call that may not return does not pass a
+write or a synchronising operation, and one that may trap does not pass a synchronising one.
+**Alternatives:** *Speculate a call whose summary has no `traps` and no `control`* — sound, but it may cost any
+number of cycles on a path that never made it. *Hoist whenever the operands allow* (a plain LICM of pure
+calls) — runs a call that may never end where it did not run.
+**Why:** the call's own effects decide, so no list of known functions is needed.
+**Revisit when:** the certain part of a loop is found through an `if` whose arms both go on.
+
+## D2543. A small counted loop of such calls inside a loop is unrolled, if that gets its calls out
+*2026-12-24 · `optimizer.md` § (c) · `opt/unroll.sysl`*
+
+**Question:** `queens` calls `solve(n)` for `n` from 1 to 10 in each of its rounds. No call is the same from trip to
+trip of the inner loop, so none leaves it, though all ten are the same in every round.
+**Choice:** the pass `unroll`, after `carry`. A counted loop inside another, whose body only computes and calls
+functions that only compute, has its first trips written out before it. The trips are counted by running its constants, 16 at most
+at `-O1` and 256 operations in all. The caller is optimised so, and it stays only if every copied call
+was shared or left the outer loop. The loop itself is kept after the copies, so a count that is wrong costs code and not
+correctness.
+**Alternatives:** *Unroll by a size threshold* (LLVM) — code grows on a guess, where here a trial sees the gain.
+*Leave it to the callee's inlining* — `solve` recurses.
+**Revisit when:** another reason to unroll is measured: the trial is the place to judge it.
+
+## D2544. Constants leave loops over selected MIR, before allocation
+*2026-12-24 · `mir.md` § Constants out of loops · `backend/hoist.sysl`*
+
+**Question:** a global's address (`adrp`, `add`) and a number no instruction has room for were made again on every
+trip. Where are they moved, and how far?
+**Choice:** a pass over selected MIR at `-O1` and above. A constant is an operation with no effects and no machine state, over
+nothing but constants, whose result has no fixed register. The loops are taken outermost first. A constant some operation
+wants in a register of any number is made once, at the end of the nearest block that dominates the loop's head
+and is in no loop the head is not in. It goes only if every point from there to the loop's end has a register of its part of the file
+to spare, with two kept back, and what saves most goes first. Where that stretch holds a call, it takes a register the
+function must save, and only a constant of two instructions or more pays for one.
+**Alternatives:** *In the back session, as a thread-local's address is* (D2285) — the graph has not yet settled which
+constants need a register, and has no register count. *Hoist always, and let the allocator make the constant again*
+(D276's recipe) — the better end, but the allocator reloads what it evicts, from memory (D140). *Everything invariant* — the
+session already does that for the rest.
+**Revisit when:** the allocator remakes a constant in place of a reload; the count can then go.
+
+## D2545. An `if` that only picks between cheap values is a `select` for each result
+*2026-12-24 · `optimizer.md` § (e) · `opt/choice.sysl`*
+
+**Question:** D914 left a two-armed `if` of pure values as a question of cost. When does it become `select`?
+**Choice:** in the session's build, where the target has a `select` (`Costs.choose`, 4 on AArch64 and 0
+where nothing says otherwise). Each side is one block of pure integer operations ending in its `yield`; the two cost at
+most `choose` together, a multiplication counting two; there are two results at most, of 8 to 64 bits, a
+pointer, `f32` or `f64`. The result is then a node of the graph, so rules reach it, and D913 and D914 remove the `if`.
+A division, floating-point work, a load, or a result of `i1` keeps the branch.
+**Alternatives:** *A pass after the session* (LLVM's SimplifyCFG) — must price the sides without the graph's sharing, and
+what it makes is not rewritten. *At selection* — the branch's block structure is already code. *Loads that cannot
+fault* — needs the fact that a pointer may be read, which nothing gives yet.
+**Why:** four operations is LLVM's own bound without a profile; a branch guessed right waits for neither side, so
+more would lose where branches are regular.
+**Revisit when:** a profile says how often a branch is guessed wrong.
