@@ -523,6 +523,12 @@ that keeps the flow graph small and gives every pass one dispatch to work on, an
 but bytes, for the block's registers are already settled. The block itself is written only where
 something still arrives at it: the function's entry, or a label of its own.
 
+**The dispatch computes only its jump.** The optimiser writes a value several labels compute once, above them
+all (D345), which is the dispatch: each jump would compute what any label wants, and a large interpreter's dispatch
+would grow past what is copied. So as a function with a `br.label` is selected, each value its dispatch makes from its
+operands alone and doesn't read is computed instead where the labels' code begins, once in each part of the function
+the dispatch immediately dominates that reads it (`a64/labels.sysl`). **Decided (Claude, 2026-12-24, D2463).**
+
 **Two labels at one place are parted by a `nop`**, so that their addresses differ. Each function's labels are
 recorded as offsets into it, and a reference to one becomes its function's symbol plus the offset: no
 symbol splits a function in two.

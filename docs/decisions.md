@@ -17384,3 +17384,18 @@ byte or integers as wide as a pointer, cast or not, into an integer object no wi
 constant expression, and an operator on it is refused, as clang refuses it.
 **Alternatives:** *A difference of `int *` too* — clang takes it and writes the bytes undivided, which is not what the
 operator means at run time.
+
+## D2463. What a dispatch computes for its labels goes down to them
+*2026-12-24 · `a64/labels.sysl` (`sink_dispatch`) · `mir.md § Encoding and fixups` · Decided (Claude, 2026-12-24, D2463)*
+
+**Question:** D345 writes a value used on two paths once, above them. Under a `br.label` that is the dispatch: in a
+17-instruction interpreter each jump computed `sp - 4`, `sp - 8`, `pc + 2` and three more that few labels read, and in a
+large one the dispatch would pass D2456's limit and every jump would share one `br` again.
+**Decision:** as a function with a `br.label` is selected, a value the dispatch makes from its operands alone and does
+not read is computed at the start of each block the dispatch immediately dominates and under which it is read. Loads, flag
+setters and arguments stay, and so does everything where the dispatch touches the floating-point environment.
+**Alternatives:** *Raise the limit* — each jump then does every label's work. *In the optimiser's placement* — the
+better place in the end, for D345 costs a `switch` with many ways the same; but a node is written once there,
+two sessions would each have to do it, and it changes the code of programs that have no label. It is worth an item of
+its own, measured on `bench/programs/interp.c`. *Not sharing values across labels in the graph* — loses the sharing
+inside one label's code, and the hoisting of what is the same on every turn.
