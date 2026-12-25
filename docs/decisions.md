@@ -19038,7 +19038,9 @@ works on what that gives. Where a loop is vectorised the function so written is 
 function is left exactly as it was.
 **Alternatives:** *teach the pass every shape a front end writes* — it would do again, badly, what the session does.
 *Run after the mid session* — then nothing tidies what the pass writes.
-**Cost:** a second session for functions with an innermost loop, at `-O2`. To be measured.
+**Cost:** a second session for functions with an innermost loop, at `-O2`. Over the fifteen programs of `bench/programs` a
+compile at `-O2` takes 3.2% more instructions with the pass than without it, 10% in the program it adds the most to
+(`sieve`), and programs that run no faster for it pay up to 7%.
 
 ## D2566. Lanes are widened and narrowed in registers, by `zip1`, `zip2` and `uzp1`
 *2026-12-25 · `legal/…/vector.sysl` (`vec_perm`, `v_widths`), `a64/…/ops.sysl` (`MVPerm`) · `mir.md` § Vectors, `aarch64.md` § Vectors · Decided (Claude, 2026-12-25, D2566) · amends D2505*
@@ -19128,3 +19130,13 @@ Otherwise the bytes each reaches in all the trips are compared before the loop, 
 `load.indet` becomes a `load.indet` of a vector, whose unwritten bytes are chosen lane by lane, and a plain load a plain load. The
 counter as lanes is a run of numbers added without a mode: a number where the program had poison. `freeze` keeps its loop as it was: it is a
 choice of the trip that makes it, and the scalar loop makes it.
+
+## D2575. The counter of a loop of vectors keeps the mode of its steps, where the loop tests the next value
+*2026-12-25 · `opt/…/vectorise.sysl` (`counted_on`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2575)*
+
+**Question:** a step of `lanes` trips in `add.wrap` is always right, but then nothing knows that the counter read as an address's
+index does not wrap, and the address is worked out again on every trip.
+**Choice:** where the way out compares the next value, the program branches on each value the counter takes, so each of the steps stood
+for is in range, and so is their sum: the step of vectors has the mode they had. Where it compares the trip's own value, the last next
+value may be poison that nothing reads, and the step wraps. A step down in an unsigned mode is a `sub`, since the amount is unsigned.
+**What it gives:** the addresses of a loop of vectors step beside its counter, as a scalar loop's do.
