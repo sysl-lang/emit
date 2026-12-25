@@ -114,6 +114,65 @@ private reg_op(m: &Module, t: LegalTable, op: Op, e: TypeId) -> bool
         OpFCmp(p, signal, env) -> !int && !signal && !env.observe && (p == FpOeq || p == FpOgt || p == FpOge || p == FpOlt || p == FpOle)
         _ -> false
 
+// The ways a target with a vector register makes one of the lanes of two in one instruction (D2566): the low
+// halves of both, lane by lane in turn, or the high halves; and the even lanes of the first and then of the
+// second. Between them they widen lanes and cut them to half.
+enum VecPerm
+    VmZipLow
+    VmZipHigh
+    VmEven
+
+// Which lane is lane `j` of what `p` makes of two registers of `k` lanes, numbered one after the other.
+private perm_lane(p: VecPerm, k: u32, j: u32) -> u32 = p match
+    VmZipLow -> j / 2 + (j % 2) * k
+    VmZipHigh -> k / 2 + j / 2 + (j % 2) * k
+    VmEven -> 2 * j
+
+// Which of them shuffle mask `mask`, over registers of `k` lanes, is, a lane it leaves poison being any.
+vec_perm(m: &Module, mask: ConstId, k: u32) -> Option[VecPerm]
+    m.const_at(mask) match
+        CVec(_, ls) ->
+            if u32(ls.len()) != k then return None
+
+            for p in [VmZipLow, VmZipHigh, VmEven]
+                var agrees = true
+
+                for j in 0..<k
+                    m.const_at(ls[usize(j)]) match
+                        CInt(_, w) -> if w[0] != u64(perm_lane(p, k, j)) then agrees = false
+                        _ -> ()
+
+                if agrees then return Some(p)
+
+            None
+        _ -> None
+end vec_perm
+
+// How many instructions this step makes of `op`, over lanes of type `e`, for each register of them, or 0 where it
+// goes by lanes instead (D2564): what the loop vectoriser counts a loop by. An `ext` or a `trunc` is one step, to
+// lanes twice or half as wide as `e`, and its count is for each register it gives.
+vec_price(m: &Module, t: LegalTable, op: Op, e: TypeId) -> u32
+    if lane_width(m, t, e) == 0 then return 0
+
+    op match
+        OpLoad(_, _, volatile, _) -> if volatile then 0 else 1
+        OpStore(_, volatile) -> if volatile then 0 else 1
+        OpSelect -> 1
+        OpArith(k, OvPoison(_)) -> if reg_op(m, t, OpArith(k, OvWrap), e) then 1 else 0
+        OpNeg(OvPoison(_)) -> if reg_op(m, t, OpNeg(OvWrap), e) then 1 else 0
+        OpShift(k, _) -> if reg_op(m, t, OpShift(k, AmPoison), e) then 1 else 0
+        OpFCmp(p, _, env) ->
+            if m.int_bits(e) != 0 || env.observe then 0
+            else p match
+                FpOeq | FpOgt | FpOge | FpOlt | FpOle -> 1
+                FpUne | FpUlt | FpUle | FpUgt | FpUge -> 2
+                FpOne | FpOrd -> 3
+                FpUeq | FpUno -> 4
+        OpExt(signed, _) -> if m.int_bits(e) == 0 || m.int_bits(e) == 64 then 0 else if signed then 2 else 1
+        OpTrunc(_, _) -> if m.int_bits(e) == 0 || m.int_bits(e) == 8 then 0 else 1
+        _ -> if reg_op(m, t, op, e) then 1 else 0
+end vec_price
+
 // Whether `op` over a first operand of type `a0`, one of them a vector, is one table `t` takes after this
 // step: `legal_errors` and a session on legal IR ask it of every operation.
 vec_covered(m: &Module, t: LegalTable, op: Op, a0: TypeId) -> bool
@@ -142,7 +201,7 @@ vec_covered(m: &Module, t: LegalTable, op: Op, a0: TypeId) -> bool
 end vec_covered
 
 // Whether operation `i` of `f` names lanes as a register's instruction does: an `extract` or `insert` a
-// constant one, and a `shuffle` a carrier's own, in order.
+// constant one, and a `shuffle` a carrier's own, in order, or a register's as a `VecPerm` does.
 vec_lanes_fixed(m: &Module, t: LegalTable, f: &Function, i: InstId) -> bool
     val n = f.inst_at(i)
     val fixed = (k: u32) -> f.value_at(f.arg(i, k)).def match
@@ -158,6 +217,8 @@ vec_lanes_fixed(m: &Module, t: LegalTable, f: &Function, i: InstId) -> bool
             val from = f.type_of(f.arg(i, 0))
             val to = f.type_of(n.result(0))
             val c = min(m.lanes(from).0, m.lanes(to).0)
+
+            if from == to && is_register(m, t, from) then return vec_perm(m, mask, c).is_some()
 
             if !(is_carrier(m, t, from) && is_register(m, t, to)) && !(is_register(m, t, from) && is_carrier(m, t, to)) then return false
 
@@ -1022,6 +1083,68 @@ impl Legaliser
         true
     end v_masks
 
+    // The register `p` makes of `a` and `b`, of one type.
+    private permuted(*self, p: VecPerm, a: ValueId, b: ValueId) -> ValueId
+        val k = self.m.lanes(self.type_in(a)).0
+        var mask: Buf[Option[u32]] = buf()
+
+        for j in 0..<k
+            mask.push(Some(perm_lane(p, k, j)))
+
+        self.b.shuffle(a, b, mask.view())
+
+    // Register `v` read as lanes of `w` bits.
+    private read_as(*self, v: ValueId, w: u32) -> ValueId = self.b.bitcast(self.vty(self.t.vec_bits / w, self.ty(w)), v)
+
+    // An `ext` or a `trunc` between lanes that registers hold, to twice or half the width at a time (D2566); false
+    // for any other operation. A lane is widened by pairing it with one above it, zeros or itself, and for a
+    // signed one shifting that away again; and halved by reading the register as half lanes and keeping the even
+    // ones, which are the low halves since a lane's lowest byte is its first. A mode's poison is any number.
+    private v_widths(*self, i: InstId) -> bool
+        val n = self.src.inst_at(i)
+        val (signed, to) = n.op match
+            OpExt(signed, to) -> (signed, to)
+            OpTrunc(_, to) -> (false, to)
+            _ -> return false
+        val count = self.m.lanes(to).0
+        var w = self.lane_bits(self.m.lanes(self.arg_ty(i, 0)).1)
+        val want = self.lane_bits(self.m.lanes(to).1)
+
+        if !(self.shape(self.arg_ty(i, 0)) is VsRegs(_, _, _)) || !(self.shape(to) is VsRegs(_, _, _)) then return false
+
+        var have = self.get(self.src.arg(i, 0))
+
+        while w < want
+            var out: Buf[ValueId] = buf()
+            val k = self.t.vec_bits / (2 * w)
+            val zero = self.same_lanes(self.t.vec_bits / w, self.ty(w), 0)
+
+            for r in 0..<(count + k - 1) / k
+                val from = have[usize(r / 2)]
+                val pairs = self.read_as(self.permuted(if r % 2 == 0 then VmZipLow else VmZipHigh, from, if signed then from else zero), 2 * w)
+
+                out.push(if signed then self.emit1(OpShift(ShShrS, AmPoison), [pairs, self.same_lanes(k, self.ty(2 * w), i64(w))], self.type_in(pairs)) else pairs)
+
+            have = out
+            w *= 2
+
+        while w > want
+            var out: Buf[ValueId] = buf()
+            val k = 2 * self.t.vec_bits / w
+
+            for r in 0..<(count + k - 1) / k
+                val a = self.read_as(have[usize(2 * r)], w / 2)
+                val b = if usize(2 * r + 1) < have.len() then self.read_as(have[usize(2 * r + 1)], w / 2) else a
+
+                out.push(self.permuted(VmEven, a, b))
+
+            have = out
+            w /= 2
+
+        self.bind_result(i, 0, have)
+        true
+    end v_widths
+
     // `op` as each lane does it: a conversion to the target's lane type.
     private of_lane(self, op: Op) -> Op
         val lane = (t: TypeId) -> self.m.lanes(t).1
@@ -1297,7 +1420,7 @@ impl Legaliser
                     out.push(self.b.freeze(p))
 
                 self.bind_result(i, 0, out)
-            _ -> if !self.v_masks(i) && !self.v_regs(i) then return self.v_each(i)
+            _ -> if !self.v_masks(i) && !self.v_widths(i) && !self.v_regs(i) then return self.v_each(i)
 
         ""
     end vec_inst

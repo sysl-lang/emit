@@ -289,8 +289,10 @@ their own.
 **An operation is done to whole registers** where an instruction does it: wrapping `add`, `sub`, `neg`, and
 `mul` up to 32 bits; the bitwise ones; the shifts in `poison` mode; every `cmp`; `fadd`, `fsub`, `fmul`, `fdiv`
 and `fsqrt` in an environment not observed; `fneg` and `fabs`; the five ordered `fcmp`s, which the other nine
-are made of; and `select` by a mask. **Any other is done a lane at a time**, on the vector's own lanes only:
-division, a `trap` mode, 64-bit `mul`, the conversions. That is why nothing pads with a neutral value (this
+are made of; `select` by a mask; and `ext` and `trunc` between lanes of 8 to 64 bits, to twice or half the width at a
+time. Those are made of three shuffles of two registers, the only ones that are legal: their low halves lane by
+lane, their high halves, and every other lane of both (`vec_perm`, D2566). **Any other is done a lane at a
+time**, on the vector's own lanes only: division, a `trap` mode, 64-bit `mul`, conversions to and from floats. That is why nothing pads with a neutral value (this
 page once asked for one): a padding lane is never computed where it could be seen.
 
 A lane named by a constant is one `vec.extract` or `vec.insert`. One named by a value goes through a slot of

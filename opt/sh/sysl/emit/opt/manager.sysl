@@ -9,7 +9,8 @@ import sh.sysl.emit.ir.{Module, Function}
 // for an analysis computes it again. No pass says what it preserves.
 
 // How hard to optimise (D270). `O2` may make the code grow where that makes it faster: it inlines with a budget
-// to spend (D2590) and copies the bodies of loops (`spread`), beside larger limits on the rest.
+// to spend (D2590), does loops over arrays some elements at a time (`vectorise`, D2563) and copies the bodies of
+// loops (`spread`), beside larger limits on the rest.
 enum OptLevel
     O0
     O1
@@ -60,6 +61,8 @@ struct Manager
     // How many loops `spread` has written several trips at a time, and how many whole (D2591, D2592).
     spread: u32 = 0
     whole: u32 = 0
+    // How many loops `vectorise` has written some trips at a time.
+    vectorised: u32 = 0
 
     func(self, k: usize) -> &Function = self.m.funcs[k]
 
@@ -124,21 +127,24 @@ passes_of(level: OptLevel) -> Buf[string]
         out.push("carry")
         out.push("unroll")
 
-        // Copies of a loop's body for speed alone: last before the session, so that a pass which rewrites a
-        // loop as a whole (vectorisation) has the loop the program wrote (D2593).
-        if level == O2 then out.push("spread")
+        // The passes that make code grow for speed alone. The vectoriser has the loops the program wrote; `spread`
+        // copies the bodies of those still scalar; the session then tidies what both write (D2563, D2596).
+        if level == O2
+            out.push("vectorise")
+            out.push("spread")
 
         out.push("egraph")
 
     out
 
-// The passes of `level` over a copy of a function that its callers receive (`inline.sysl`): all but `spread`,
-// which would copy a body's loops before anyone knows where they run, and copy the copies in the caller (D2593).
+// The passes of `level` over a copy of a function that its callers receive (`inline.sysl`): all but `vectorise`
+// and `spread`, which would make a body long before anyone knows how often its loops go round, and `spread` copy
+// the copies in the caller (D2593).
 copy_passes_of(level: OptLevel) -> Buf[string]
     var out: Buf[string] = buf()
 
     for name in passes_of(level)
-        if name != "spread" then out.push(name)
+        if name != "vectorise" && name != "spread" then out.push(name)
 
     out
 
@@ -159,7 +165,7 @@ back_passes_of(level: OptLevel) -> Buf[string]
 // rewritten and that one is not.
 run_pass(pm: &Manager, name: string) -> string
     // Which globals escape is read off the whole module once; no pass makes one escape (D460).
-    val globals = if name == "carry" || name == "unroll" || name == "spread" || name == "egraph" || name == "back" then escaped_globals(pm.m) else buf()
+    val globals = if name == "carry" || name == "unroll" || name == "vectorise" || name == "spread" || name == "egraph" || name == "back" then escaped_globals(pm.m) else buf()
 
     for k in 0..<pm.m.funcs.len()
         val refused = run_pass_on(pm, name, k, globals)
@@ -169,7 +175,7 @@ run_pass(pm: &Manager, name: string) -> string
     ""
 
 // Pass `name` run over function `k` of `pm`'s module, if it is defined, as `run_pass` runs it; `globals`
-// is which globals escape, read by `carry`, `unroll`, `spread` and the sessions.
+// is which globals escape, read by `carry`, `unroll`, `vectorise`, `spread` and the sessions.
 run_pass_on(pm: &Manager, name: string, k: usize, globals: Buf[bool]) -> string
     if !pm.func(k).is_defined() then return ""
 
@@ -193,6 +199,7 @@ run_pass_on(pm: &Manager, name: string, k: usize, globals: Buf[bool]) -> string
             unroll_func(pm, k, globals) match
                 Some(g) -> return pm.rewrite(k, g, name)
                 None -> ()
+        "vectorise" -> return vectorise_pass(pm, k, globals)
         "spread" ->
             spread_func(pm, k, globals) match
                 Some(g) -> return pm.rewrite(k, g, name)
@@ -273,9 +280,9 @@ private session_pass(pm: &Manager, k: usize, globals: Buf[bool], legal: Option[L
             None -> ""
 
     val s = session_on(pm.m, f, pm.flow(k), pm.dom(k), forest, pm.rules, pm.budget, pm.costs, globals, pm.audit, legal)
-    val a = if pm.audit then s.audit() else ""
+    val a = audited(pm, s)
 
-    if a != "" then return s"internal error (a bug in EMIT, not in the program): the union audit refuses the graph of @${f.name}: ${a}"
+    if a != "" then return a
 
     val g = s.elaborate()
 
@@ -296,6 +303,47 @@ private session_pass(pm: &Manager, k: usize, globals: Buf[bool], legal: Option[L
         None -> ()
 
     ""
+
+// What the audit of session `s` refuses, where `pm` audits, or "".
+private audited(pm: &Manager, s: &Session) -> string
+    val a = if pm.audit then s.audit() else ""
+
+    if a == "" then "" else s"internal error (a bug in EMIT, not in the program): the union audit refuses the graph of @${s.f.name}: ${a}"
+
+// Function `k` of `pm`'s module with its loops vectorised, where it has any this can be done to: "", or a refusal.
+//
+// What a front end writes as a loop's body holds blocks, tests and repeated arithmetic that are nothing to a
+// session, so the pass reads the function as a session leaves it, without its loop phase (D2565). Where a loop
+// was vectorised that function is kept, with the vectors in it, as one rewrite; where none was, the function
+// stays as it was.
+private vectorise_pass(pm: &Manager, k: usize, globals: Buf[bool]) -> string
+    val f = pm.func(k)
+
+    if pm.costs.vector.is_none() || !may_vectorise(pm.m, f) || !session_takes(f, pm.forest(k)) then return ""
+
+    var budget = pm.budget
+
+    budget.loops = false
+
+    val s = session_on(pm.m, f, pm.flow(k), pm.dom(k), pm.forest(k), pm.rules, budget, pm.costs, globals, pm.audit, None)
+    val a = audited(pm, s)
+
+    if a != "" then return a
+
+    val g = s.elaborate()
+
+    direct_calls_in(pm.m, g)
+
+    vectorise_func(pm.m, g, pm.costs, globals) match
+        Some((h, n)) ->
+            // The places the session dropped are gone from this function too.
+            for l in g.dropped
+                h.drop_loc(l)
+
+            pm.vectorised += n
+            pm.rewrite(k, h, "vectorise")
+        None -> ""
+end vectorise_pass
 
 // Module `m` optimised in place at `level`, every check on, each rewrite validated (D1380) among them.
 optimise(m: &Module, level: OptLevel, after: &Fn(string) -> string) -> string = optimise_with(m, level, true, after)
