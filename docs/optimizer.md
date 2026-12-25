@@ -1506,7 +1506,7 @@ by each step a row lists, the ten comparisons as values and as branches, `select
 and truncations between widths. For each entry level 0 misses, it tries one step, then two joined by a
 register or a state, then three chained through a state; immediates are 0, 1, −1 or the entry's own;
 a register that reads as zero may be read; a multiply or divide is a step only of an entry that is one
-(D1329); a register pair may be two byte forms writing its halves. Candidates are screened on 24 inputs
+(D1329); a step that reads constants alone is none, since it makes one (D2601); a register pair may be two byte forms writing its halves. Candidates are screened on 24 inputs
 under four state patterns and then judged by D153's check; the cheapest of the fewest steps wins. No
 simplifier is needed (**spec change**, D262's "simplify with the mid-end's rules"): a candidate is
 judged by evaluation, and `N ≠ V` after a subtract is `slt` because it evaluates so. The tables are

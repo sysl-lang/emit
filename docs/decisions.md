@@ -19038,6 +19038,8 @@ miscompile.
 
 **Question:** how are `add x0, x1, w2, sxtw #3` and `ldr x0, [x1, w2, sxtw #3]` described?
 **Choice:** as forms with semantics, from 32 bits only; level 0 then derives the rules of `add` and `sub`.
+The level-1 search would have used them for `ext` too, as `movz x, 0` and an `add` of the extended register, two
+instructions for `uxtw`'s one. So a step that reads constants alone is no step of a composition (refines D1329).
 **Alternatives:** *extensions from 8 and 16 bits too* — C's promotions make those values `i32` first, where the
 load or the narrowing has done it.
 
@@ -19054,7 +19056,8 @@ where it is and reads the same bytes, so a volatile one may be it too; an atomic
 
 **Question:** a wide product was four products of halves a limb. How does legalisation ask for `umulh`?
 **Choice:** `mul.high.s` and `mul.high.u`, of any width, with a legalisation row like the carries' (D2537). Limb
-products use it, and operands extended from one limb take one `mul` and one high half.
+products use it, and operands extended from one limb take one `mul` and one high half. The optimiser's graph
+holds it as a pure operation: folded over constants, shared, and dropped where nothing reads it.
 **Alternatives:** *match the 128-bit product in selection* — the types are gone by then. *Two results, as LLVM's
 `UMUL_LOHI`* — a pair is worse to share and to schedule, and A64 has two instructions.
 **Vectors are refused:** no lane width has it on every target, and nothing makes one.
