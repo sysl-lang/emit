@@ -19094,8 +19094,12 @@ end weighs blocks. That and a budget to grow by are what `-O2` has and `-O1` doe
 *2026-12-25 · `opt/…/inline.sysl` (`tried`, `saves`), `graph.sysl` (`Budget.growth`, `share`) · `optimizer.md` § (e) Inlining · Decided (Claude, 2026-12-25, D2590) · supersedes D266's queue*
 
 **Choice:** a trial that makes the caller longer stands where a run of the caller costs less by at least as much, the
-callees' own bodies counted in the calls; where it grows by at most 120; and while the module has room, 30 in the hundred of
-its cost and 120 besides, spent in the order callers are walked. `-O1` grows nothing, as before.
+callees' own bodies counted in the calls, and by an eighth of what those bodies do; where it grows by at most 120; and
+while the module has room, 30 in the hundred of its cost and 120 besides, spent in the order callers are walked. `-O1`
+grows nothing, as before.
+**Why the eighth:** a callee that loops does nearly all its work in the loop, and is no faster for standing in its caller.
+`bench/programs/bytes.c` took three copies of `compare`, each saving one call for some 65,000 trips; the caller then had
+no registers left to keep the loops' constants out of them, and ran 2006M instructions where 1806M do without.
 **Alternatives:** *D266's queue by benefit per byte* — each step would make the trials of every caller above it again.
 *Growth by the callee's size alone, as LLVM* — it does not see that a loop's call matters and another does not.
 **Revisit when:** profiles exist (D271's `profile`), or the module's room is seen to go to the wrong callers.
@@ -19166,6 +19170,7 @@ fewer times than a vector holds, so `spread` should leave it.
 
 **Question:** a copy of a trip stands in a `block`, and a `continue` inside an `if` of it would name that `block`.
 **Choice:** such a loop is not copied, by `unroll` or by `spread`. Before, `unroll` would have written a `continue` of
-a `block`, which the verifier refuses.
+a `block`, which the verifier refuses. That takes a loop of one trip: in any other a copied call does not leave, and the
+trial is dropped. No C program reaches it, as cmit writes one `continue` a loop, at the end of the body.
 **Alternatives:** *each copy in a `block` of its own, left where the next begins* — sound, and more than the loops cmit writes
 need: its `for` leaves the body's `block` instead.

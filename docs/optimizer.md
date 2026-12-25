@@ -1280,7 +1280,7 @@ and kept; removal decides what goes (D876). Each body's locations name a new inl
 
 **Decided (Claude, 2026-12-25, D2589–D2591):** at `-O2` a trial that makes the caller longer may stand too: where a run of the
 caller, an operation in a loop counting eight times for each loop round it, costs less by at least as much as the
-code is longer; by at most 120 a caller; and while the module has not grown by 30 in the hundred of what it costs,
+code is longer, and by an eighth of what the bodies it was given do; by at most 120 a caller; and while the module has not grown by 30 in the hundred of what it costs,
 and 120. A callee called in a loop is a candidate whatever its arguments are. This stands in place of D266's queue: the
 callers are walked callees first and spend the module's share as they come.
 
