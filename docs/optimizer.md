@@ -1285,7 +1285,7 @@ VPlan is a decade-long rewrite of the first.
   yet decided in detail: a front end's promise that a loop's iterations are independent, as an
   attribute of the `loop` operation.
 
-**Built (2026-12-25, D2563–D2574): loop vectorisation (`opt/vectorise.sysl`).** The pass `vectorise` runs at `-O2` only,
+**Built (2026-12-25, D2563–D2575): loop vectorisation (`opt/vectorise.sysl`).** The pass `vectorise` runs at `-O2` only,
 between `unroll` and the mid session, on a target whose table prices vector operations. SLP is not built.
 
 *What it takes:* an innermost loop of one block that leaves by one test of a counter, whose loads and stores go up an element a
@@ -1301,7 +1301,8 @@ pass reads the function as a session leaves it (D2565).
     } else { yield false }
     if %done { } else { the loop as it was, from where the vectors stopped }
 
-Each test is written only where the IR does not settle it. Where the trips are a known number none is (D2567).
+Each test is written only where the IR does not settle it. Where the trips are a known number none is (D2567). The counter of
+the loop of vectors keeps the mode of its steps where the loop tests the next value, so the session after it can step the addresses (D2575).
 
 *What must hold:*
 
