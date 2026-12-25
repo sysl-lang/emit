@@ -348,6 +348,7 @@ meaning one spelling, so they are refused:
 | `rotl` `rotr` | rotate; the amount is taken modulo N |
 | `clz` `ctz` `popcnt` `bswap` `bitrev` | count and permute; `bswap` needs N a multiple of 8 |
 | `min.s` `min.u` `max.s` `max.u` `abs.M` | `abs` of MIN overflows, in mode M |
+| `mul.high.s` `mul.high.u` | the high N bits of the exact 2N-bit product, the operands read as signed or unsigned; N is any width, and the operands are scalars. **Decided (Claude, 2026-12-25, D2603)** |
 | `cmp.eq` `cmp.ne` `cmp.slt` `cmp.sle` `cmp.sgt` `cmp.sge` `cmp.ult` `cmp.ule` `cmp.ugt` `cmp.uge` | result `i1` |
 | `select %c, %a, %b` | `%c` is `i1` (or a vector of `i1` for vector operands) |
 | `ext.s T` `ext.u T` | widen to T |
@@ -366,7 +367,7 @@ divisor. A zero divisor with no poison operand traps in the `trap` mode.
 **Decided (director, 2026-12-10, D87):** poison in a checked operation, above; it supersedes D83,
 which let a `trap` mode give poison.
 
-All of these apply elementwise to vectors (see Vectors).
+All of these but `mul.high` apply elementwise to vectors (see Vectors).
 
 #### Carry chains
 

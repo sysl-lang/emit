@@ -1,0 +1,231 @@
+module sh.sysl.emit.a64
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.replace_all
+import sh.sysl.emit.ir.parse_module
+import sh.sysl.emit.opt.{OptLevel, O0, O1}
+
+// Conditions joined in the flags (`docs/aarch64.md § Conditions`, D2598, D2599): what a `not` and a chain of
+// comparisons are selected as, what is no chain, and that each runs as the IR does.
+
+// The instructions of `@main` before allocation, on one line, without their classes and its arguments.
+private code_at(params: string, result: string, body: string, l: OptLevel) -> string
+    val m = parse_module(s"emit 1\nfunc @main(${params}) -> ${result} export {\n${body}\n}\n", 64).unwrap()
+    var out: Buf[string] = buf()
+
+    for line in print_mir(compile_with(m, Checks(true, None, l)).unwrap()).split("\n")
+        if line.starts_with("    ") && !line.contains(" = arg ") then out.push(replace_all(replace_all(line[4..<line.len], ":gpr32", ""), ":gpr64", ""))
+
+    out.join("; ")
+
+private code(params: string, result: string, body: string) -> string = code_at(params, result, body, O0)
+
+private count(text: string, what: string) -> usize = text.split(what).len - 1
+
+private val FOUR: string = "%a: i64, %b: i64, %c: i64, %d: i64"
+
+private val BRANCH: string = "br.if %r, ^t, ^f\n^t:\nret i32 1\n^f:\nret i32 2"
+
+// -- the flags where nothing is compared -------------------------------------------------------------------
+
+// `nzcv_where` answers flags its condition holds, or fails, for, and the least such.
+@test
+conds_the_flags_of_a_decided_chain_decide_the_condition()
+    for c in [CoEq, CoNe, CoHs, CoLo, CoMi, CoPl, CoVs, CoVc, CoHi, CoLs, CoGe, CoLt, CoGt, CoLe]
+        for held in [true, false]
+            val v = nzcv_where(c, held)
+
+            assert(v < 16)
+            assert_eq(cond_holds(c, v), held)
+
+            for less in u8(0)..<v
+                assert_eq(cond_holds(c, less), !held)
+
+// -- `not` -------------------------------------------------------------------------------------------------
+
+// A condition's `not` is the branch the other way, the condition inverted, and no instruction; two are none.
+@test
+conds_a_not_costs_a_branch_nothing()
+    assert(code("%x: i1", "i32", s"%r = not %x\n${BRANCH}").starts_with("cbz.w %x, ^t, ^f; "))
+    assert(code("%x: i1", "i32", s"%n = not %x\n%r = not %n\n${BRANCH}").starts_with("cbnz.w %x, ^t, ^f; "))
+    assert(code("%a: i64, %b: i64", "i32", s"%x = cmp.slt %a, %b\n%r = not %x\n${BRANCH}").starts_with("cmp.x %a, %b; b.ge ^t, ^f; "))
+
+@test
+conds_a_not_costs_a_select_nothing()
+    assert_eq(code("%x: i1, %a: i64, %b: i64", "i64", "%n = not %x\n%r = select %n, %a, %b\nret %r"), "cmp.w %x, 0; %r = csel.x %a, %b, eq; ret x0: %r")
+    assert_eq(code("%a: i64, %b: i64", "i64", "%x = cmp.ult %a, %b\n%n = not %x\n%r = select %n, %a, %b\nret %r"), "cmp.x %a, %b; %r = csel.x %a, %b, hs; ret x0: %r")
+
+// One read twice is made once, in a register.
+@test
+conds_a_not_read_twice_is_made()
+    val got = code("%x: i1, %a: i64, %b: i64", "i64", "%n = not %x\n%p = select %n, %a, %b\n%q = select %n, %b, %a\n%r = add.wrap %p, %q\nret %r")
+
+    assert_eq(count(got, "eor.w %x, 0x1"), 1)
+
+// -- chains ------------------------------------------------------------------------------------------------
+
+// Both and either of each pair of kinds of condition: the second compares where the first leaves it to, and the
+// flags given elsewhere fail an `and`'s last condition and hold an `or`'s.
+@test
+conds_two_comparisons_are_cmp_and_ccmp()
+    for (first, second, both, either, last) in [("slt", "slt", "0, lt", "1, ge", "lt"), ("eq", "eq", "0, eq", "4, ne", "eq"), ("ne", "ne", "4, ne", "0, eq", "ne"),
+            ("ult", "uge", "0, lo", "2, hs", "hs"), ("ugt", "ule", "2, hi", "0, ls", "ls"), ("sge", "sgt", "1, ge", "0, lt", "gt"), ("sle", "sle", "0, le", "1, gt", "le")]
+        val at = (op: string) -> code(FOUR, "i1", s"%x = cmp.${first} %a, %b\n%y = cmp.${second} %c, %d\n%r = ${op} %x, %y\nret %r")
+
+        assert_eq(at("and"), s"cmp.x %a, %b; ccmp.x %c, %d, ${both}; %r = cset.w ${last}; ret w0: %r")
+        assert_eq(at("or"), s"cmp.x %a, %b; ccmp.x %c, %d, ${either}; %r = cset.w ${last}; ret w0: %r")
+
+// The `select`s `&&` and `||` are where the second side may be poison, and the two with the first side inverted.
+@test
+conds_a_select_of_a_constant_condition_is_a_chain()
+    for (what, joined) in [("%x, %y, i1 0", "0, lt"), ("%x, i1 1, %y", "4, ge"), ("%x, i1 0, %y", "0, ge"), ("%x, %y, i1 1", "4, lt")]
+        assert_eq(code(FOUR, "i1", s"%x = cmp.slt %a, %b\n%y = cmp.eq %c, %d\n%r = select ${what}\nret %r"),
+            s"cmp.x %a, %b; ccmp.x %c, %d, ${joined}; %r = cset.w eq; ret w0: %r")
+
+// A branch and a `select` read the chain's own condition.
+@test
+conds_a_chain_folds_into_its_user()
+    val two = "%x = cmp.slt %a, %b\n%y = cmp.eq %c, %d\n%r = and %x, %y\n"
+
+    assert(code(FOUR, "i32", two + BRANCH).starts_with("cmp.x %a, %b; ccmp.x %c, %d, 0, lt; b.eq ^t, ^f; "))
+    assert_eq(code(FOUR, "i64", two + "%s = select %r, %a, %d\nret %s"), "cmp.x %a, %b; ccmp.x %c, %d, 0, lt; %s = csel.x %a, %d, eq; ret x0: %s")
+    assert(code(FOUR, "i32", "%x = cmp.slt %a, %b\n%y = cmp.eq %c, %d\n%n = and %x, %y\n%r = not %n\n" + BRANCH)
+        .starts_with("cmp.x %a, %b; ccmp.x %c, %d, 0, lt; b.ne ^t, ^f; "))
+
+// `and`s, `or`s and `not`s of them mixed, on either side: one `ccmp` for each comparison after the first.
+@test
+conds_chains_nest()
+    val at = (lines: string) -> code(FOUR, "i1", "%x = cmp.slt %a, %b\n%y = cmp.eq %b, %c\n%z = cmp.ult %c, %d\n" + lines + "ret %r")
+
+    assert_eq(at("%p = and %x, %y\n%r = or %p, %z\n"), "cmp.x %a, %b; ccmp.x %b, %c, 0, lt; ccmp.x %c, %d, 0, ne; %r = cset.w lo; ret w0: %r")
+    assert_eq(at("%p = or %x, %y\n%r = and %z, %p\n"), "cmp.x %a, %b; ccmp.x %b, %c, 4, ge; ccmp.x %c, %d, 2, eq; %r = cset.w lo; ret w0: %r")
+    assert_eq(at("%p = and %x, %y\n%n = not %p\n%r = and %n, %z\n"), "cmp.x %a, %b; ccmp.x %b, %c, 0, lt; ccmp.x %c, %d, 2, ne; %r = cset.w lo; ret w0: %r")
+    // A `not` of a later comparison is its condition inverted.
+    assert_eq(at("%n = not %y\n%p = and %x, %n\n%r = and %p, %z\n"), "cmp.x %a, %b; ccmp.x %b, %c, 4, lt; ccmp.x %c, %d, 2, ne; %r = cset.w lo; ret w0: %r")
+
+// A `freeze` nobody else reads is no instruction and no end of a chain.
+@test
+conds_a_freeze_is_seen_through()
+    assert_eq(code(FOUR, "i1", "%x = cmp.slt %a, %b\n%y = cmp.eq %c, %d\n%z = freeze %y\n%p = and %x, %z\n%r = freeze %p\nret %r"),
+        "cmp.x %a, %b; ccmp.x %c, %d, 0, lt; %p = cset.w eq; ret w0: %p")
+
+// Two chains joined are one, the second in a register.
+@test
+conds_a_chain_beside_a_chain_is_made_first()
+    val got = code(FOUR, "i1", "%w = cmp.slt %a, %b\n%x = cmp.eq %b, %c\n%y = cmp.ult %c, %d\n%z = cmp.ne %a, %d\n%p = and %w, %x\n%q = and %y, %z\n%r = or %p, %q\nret %r")
+
+    assert_eq(got, "cmp.x %c, %d; ccmp.x %a, %d, 4, lo; %q = cset.w ne; cmp.x %a, %b; ccmp.x %b, %c, 0, lt; ccmp.w %q, 0, 0, ne; " +
+        "%r = cset.w ne; ret w0: %r")
+
+// Constants: five bits, or five of the negation (`ccmn`); a wider one goes first, or is a register.
+@test
+conds_a_later_constant_is_five_bits()
+    val at = (j: string, k: string) -> code("%a: i32, %b: i32", "i1", s"%x = cmp.eq %a, i32 ${j}\n%y = cmp.eq %b, i32 ${k}\n%r = or %x, %y\nret %r")
+
+    for (k, cmp) in [("0", "ccmp.w %b, 0, 4, ne"), ("31", "ccmp.w %b, 31, 4, ne"), ("-1", "ccmn.w %b, 1, 4, ne"), ("-31", "ccmn.w %b, 31, 4, ne")]
+        assert_eq(at("7", k), s"cmp.w %a, 7; ${cmp}; %r = cset.w eq; ret w0: %r")
+
+    // 32 and −32 change places with a first comparison whose constant is short.
+    assert_eq(at("7", "32"), "cmp.w %b, 32; ccmp.w %a, 7, 4, ne; %r = cset.w eq; ret w0: %r")
+    assert_eq(at("7", "-32"), "cmn.w %b, 32; ccmp.w %a, 7, 4, ne; %r = cset.w eq; ret w0: %r")
+    // Where neither is, the second is made in a register before the flags are set.
+    assert(at("100", "32").contains("movz.w 0x20; cmp.w %a, 100; ccmp.w %b, %"))
+    // A constant first operand is exchanged, and its condition with it.
+    assert_eq(code("%a: i32, %b: i32", "i1", "%x = cmp.eq %a, i32 7\n%y = cmp.slt i32 5, %b\n%r = and %x, %y\nret %r"),
+        "cmp.w %a, 7; ccmp.w %b, 5, 1, eq; %r = cset.w gt; ret w0: %r")
+
+// A float comparison is `fccmp`, but one two conditions say, which is only ever first.
+@test
+conds_float_comparisons_join()
+    val at = (p: string) -> code("%a: i64, %b: i64, %x: f64, %y: f64", "i1", s"%p = cmp.eq %a, %b\n%q = fcmp.${p} %x, %y\n%r = and %p, %q\nret %r")
+
+    assert(at("olt").contains("cmp.x %a, %b; fccmp.d %x"))
+    assert_eq(count(at("olt"), "cset"), 1)
+    assert(at("one").contains("ccmp.x %a, %b, 0, ne; %r = cset.w eq; "))
+    assert_eq(count(at("one"), "cset"), 1)
+
+// A condition in a register is one `cmp` or `ccmp` beside a comparison for a branch, and stays an `and` where the
+// value is wanted or no comparison waits.
+@test
+conds_a_condition_in_a_register_joins_a_comparison_for_a_branch()
+    val two = "%x = cmp.slt %a, %b\n%r = and %x, %y\n"
+
+    assert(code("%a: i64, %b: i64, %y: i1", "i32", two + BRANCH).starts_with("cmp.x %a, %b; ccmp.w %y, 0, 4, lt; b.ne ^t, ^f; "))
+    assert_eq(count(code("%a: i64, %b: i64, %y: i1", "i1", two + "ret %r"), "ccmp"), 0)
+    assert(code("%x: i1, %y: i1", "i32", "%r = and %x, %y\n" + BRANCH).contains("and.w %x, %y; cbnz.w %r, ^t, ^f"))
+
+// What is read elsewhere too, or made in another block, is in a register already, and is not compared again.
+@test
+conds_a_comparison_read_twice_is_no_part_of_a_chain()
+    val got = code(FOUR, "(i1, i1)", "%x = cmp.slt %a, %b\n%y = cmp.eq %c, %d\n%r = and %x, %y\nret %r, %x")
+
+    assert_eq(count(got, "ccmp"), 0)
+
+// What may trap stays where it is: a second side guarded by the first is a block of its own, and no chain.
+@test
+conds_a_guarded_load_is_not_run_early()
+    val got = code("%p: ptr, %k: i64", "i32", "%x = cmp.ne %p, ptr null\nbr.if %x, ^more, ^f\n^more:\n%v = load i64, %p, align 8\n%r = cmp.eq %v, %k\n" + BRANCH)
+
+    assert_eq(count(got, "ccmp"), 0)
+
+// A chain of nine conditions is cut at eight: the deepest two are in a register first.
+@test
+conds_a_long_chain_is_cut()
+    var lines = ""
+
+    for k in 0..<9
+        lines = lines + s"%x${k} = cmp.eq %a, i64 ${k}\n"
+
+    lines = lines + "%o0 = or %x0, %x1\n"
+
+    for k in 1..<8
+        lines = lines + s"%o${k} = or %o${k - 1}, %x${k + 1}\n"
+
+    val got = code("%a: i64", "i1", lines + "ret %o7")
+
+    assert_eq(count(got, "ccmp"), 8)
+    assert_eq(count(got, "cset"), 2)
+
+// -- running -----------------------------------------------------------------------------------------------
+
+// Every assignment of four values to four operands.
+private fours(vs: []const u64) -> Buf[Buf[u64]]
+    var out: Buf[Buf[u64]] = buf()
+
+    for a in vs
+        for b in vs
+            for c in vs
+                for d in vs
+                    var row: Buf[u64] = buf()
+
+                    row.push(a)
+                    row.push(b)
+                    row.push(c)
+                    row.push(d)
+                    out.push(row)
+
+    out
+
+// Every pair of conditions, joined each way there is, over values that make each hold and fail.
+@test(timeout: 900)
+conds_pairs_run_as_the_ir_does()
+    val ccs = ["eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"]
+
+    for p in ccs
+        for q in ccs
+            var lines = s"%x0 = cmp.${p} %a, %b\n%y0 = cmp.${q} %c, %d\n%r0 = and %x0, %y0\n%x1 = cmp.${p} %a, %b\n%y1 = cmp.${q} %c, %d\n%r1 = or %x1, %y1\n"
+
+            lines = lines + s"%x2 = cmp.${p} %a, %b\n%y2 = cmp.${q} %c, %d\n%n2 = not %y2\n%r2 = select %x2, %n2, i1 0\n"
+            lines = lines + s"%x3 = cmp.${p} %a, %b\n%y3 = cmp.${q} %c, %d\n%r3 = select %x3, i1 0, %y3\n"
+            agrees(func_text(FOUR, "(i1, i1, i1, i1)", lines + "ret %r0, %r1, %r2, %r3"), fours([0, 1, 0x8000000000000000]))
+
+@test(timeout: 900)
+conds_nested_chains_run_as_the_ir_does()
+    for (f, g) in [("and", "or"), ("or", "and"), ("and", "and"), ("or", "or")]
+        for n in ["", "not"]
+            val inner = if n == "" then "%m = freeze %p\n" else "%m = not %p\n"
+            val lines = s"%x = cmp.slt %a, %b\n%y = cmp.ne %b, i64 -1\n%z = cmp.ugt %c, i64 31\n%w = cmp.eq %d, %a\n%p = ${f} %x, %y\n${inner}%q = ${g} %z, %m\n" +
+                s"%r = ${f} %w, %q\nbr.if %r, ^t, ^f\n^t:\nret i64 1\n^f:\nret i64 2"
+
+            agrees(func_text(FOUR, "i64", lines), fours([0, 1, 32, ~u64(0)]))

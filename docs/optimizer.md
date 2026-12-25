@@ -748,7 +748,10 @@ programs and the 8 cmit test programs at `-O1` (2026-12-17), derived rules emitt
 instructions selection made, 25 % (from 8 % in `printed/list.c` to 71 % in `smallarr.c`); the hand
 rules made the rest: calls and their arguments, loads and stores, compares with their branches and
 `csel`s, constants and conversions. The 90 % is level 0 and level 1 together, and level 1 (fused flag
-setters and readers, address forms) is where most of the rest is.
+setters and readers, address forms) is where most of the rest is. **Since (2026-12-25, D2601):** A64
+describes `add` and `sub` with an extended operand (`MAluX`), and level 0 derives them; with them it gives 112
+rules from 96 of 1,399 forms. Level 2's division by a constant is built too, in legalisation, where the
+target's row says a high half exists (`mir.md § Division by a constant`, D2604).
 
 This is how the design serves "easy back ends that work well". A back-end author writes each
 instruction's operands, encoding and semantics, which the description requires anyway for the
@@ -1643,7 +1646,7 @@ by each step a row lists, the ten comparisons as values and as branches, `select
 and truncations between widths. For each entry level 0 misses, it tries one step, then two joined by a
 register or a state, then three chained through a state; immediates are 0, 1, −1 or the entry's own;
 a register that reads as zero may be read; a multiply or divide is a step only of an entry that is one
-(D1329); a register pair may be two byte forms writing its halves. Candidates are screened on 24 inputs
+(D1329); a step that reads constants alone is none, since it makes one (D2601); a register pair may be two byte forms writing its halves. Candidates are screened on 24 inputs
 under four state patterns and then judged by D153's check; the cheapest of the fewest steps wins. No
 simplifier is needed (**spec change**, D262's "simplify with the mid-end's rules"): a candidate is
 judged by evaluation, and `N ≠ V` after a subtract is `slt` because it evaluates so. The tables are

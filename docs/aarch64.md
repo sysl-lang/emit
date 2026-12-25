@@ -280,7 +280,11 @@ The selection rules cover, among others:
 | `div.s.poison`, `div.u.poison` | `sdiv`, `udiv` alone — the hardware gives 0 for a zero divisor and wraps MIN / −1, both allowed outcomes of poison |
 | `div.s.trap` | a `cbz` on the divisor and a MIN / −1 check, branching to trap blocks, then `sdiv` |
 | `rem` | `sdiv`/`udiv` + `msub` |
-| `cmp.*` feeding `br.if` | `cmp` + `b.cond`, or `cbz`/`cbnz` against zero, or `tbz`/`tbnz` for one bit |
+| `div`, `rem` by a constant | a multiplication and shifts, `smulh`/`umulh` at 64 bits (`mir.md § Division by a constant`) |
+| `mul.high.s`, `mul.high.u` | `smulh`, `umulh` at 64 bits; at 32 the `x` product shifted |
+| `cmp.*` feeding `br.if` | `cmp` + `b.cond`; `cbz`/`cbnz` for equality with 0, `tbz`/`tbnz` for one bit or the sign (§ Conditions) |
+| `cmp.*` of an `and` with 0 | `tst` |
+| `and`, `or`, `not` of comparisons, as a condition | `cmp`, then `ccmp`/`ccmn`/`fccmp` for each further one (§ Conditions) |
 | `cmp.*` feeding `select` | `cmp` + `csel`; `select` of 1/0 is `cset`, of x/x+1 is `csinc` |
 | `ext`, `trunc` | `sxtb`/`uxtb`/…, or free (a 32-bit write zeroes the upper half) |
 | `ftoi.s.sat`, `ftoi.u.sat` | `fcvtzs`/`fcvtzu` alone — the hardware saturates and gives 0 for NaN, exactly the `sat` mode |
@@ -288,7 +292,7 @@ The selection rules cover, among others:
 | float rounding modes | every arithmetic instruction rounds by `FPCR.RMode`: `dyn` and `rne` are the instruction; a static directed mode is `FPCR` set around it by legalisation (D547); `rna` is refused (no environment holds it) |
 | `load`/`store` with `ptr.add` of a constant | the scaled 12-bit unsigned offset form, or the unscaled 9-bit `ldur`/`stur` |
 | `load`/`store` with `ptr.add` of a scaled index | the register-offset form (`ldr w0, [x1, x2, lsl #2]`) |
-| two adjacent loads/stores | `ldp`/`stp` (a post-selection peephole) |
+| two adjacent loads/stores | `ldp`/`stp` (§ Pairs) |
 | `load.atomic acquire` | `ldapr` (checked); `seq_cst`: `ldar` |
 | `store.atomic release`, `seq_cst` | `stlr` |
 | `rmw.add` etc. | LSE: `ldadd`, `ldclr` (and with the complement), `ldeor`, `ldset`, `ldsmax`…, `swp`, with `a`/`l`/`al` for the ordering (checked: `seq_cst` fetch-add is `ldaddal`) |
@@ -303,6 +307,57 @@ The selection rules cover, among others:
 | `br.label` | `br`, in a copy of its block at each jump there (D2456) |
 | `label(@f, k)` | `adr.label`: `adrp` and `add` of `@f`'s symbol, with the label's offset as the addend |
 | `trap` | `brk #1` (checked) |
+
+### Conditions
+
+A condition is made where it is read, in the flags. A `not` of one is the opposite condition and no
+instruction. Comparisons joined by `and` and `or`, or by the `select`s `&&` and `||` become, are a chain: a
+`cmp`, then for each further one a `ccmp`, which compares where the chain so far leaves the outcome open and
+elsewhere sets the flags to a value that decides it. A constant from −31 to 31 is in the instruction (`ccmn`
+for a negative one). At most 8 conditions join. **Decided (Claude, 2026-12-25, D2598, D2599).**
+
+A comparison joins only if it waits for its one user, so it is pure: what loads, traps or raises an observed
+floating-point flag never runs early. Integer comparisons that several `select`s and branches of one block read
+are made once, before the first, and stay in the flags while nothing else writes them; so a wide `select` is one
+`cmp` and a `csel` for each limb. **Decided (Claude, 2026-12-25, D2610).**
+
+An `and` that waits and is compared with 0 is `tst`, of a logical immediate or of two registers. `tst` clears C,
+which `cmp` with 0 sets, so only equality and the signed orders are read after one; `x > 0` unsigned is `x != 0`
+first, and `x < 0` and `x >= 0` unsigned are left to `cmp`. No `ccmp` tests bits, so a `tst` goes first in a chain
+where it can, and is an `and` and a `ccmp` where it cannot. **Decided (Claude, 2026-12-25, D2606).**
+
+A branch on a comparison with 0 reads the register: `cbz` or `cbnz` for equality, `tbz` or `tbnz` for one bit of an
+`and` and for the sign (`slt`, `sge`). The bit is found through a shift by a constant, an extension from 32 bits
+and a truncation. These write no flags and need no instruction before them. The branch stays `b.cond` where the
+flags already hold the comparison for an earlier reader, where several bits are tested (`tst`), and in a chain.
+**Decided (Claude, 2026-12-25, D2607, D2611).**
+
+### Extensions
+
+An extension from 32 to 64 bits costs nothing where:
+
+- its user extends the register it reads: the second operand of `add`, `sub` and `cmp`, shifted left by up
+  to 4, and an address's index, shifted by the access's size;
+- it is of a loaded value read by nothing else: `ldrsb`, `ldrsh`, `ldrsw`, or the plain load, which clears the
+  upper half;
+- it is unsigned, and an instruction that computed in a `w` register made the value, which cleared the upper
+  half. It is then a copy, and the MIR checker accepts a copy from a `w` value to an `x` one only where it
+  finds that instruction. An argument, a call's result and a block's parameter are not such values, since the
+  calling convention leaves their upper halves undefined.
+
+A shift left and an arithmetic shift right by the same constant, which is how legalisation extends the sign of a
+narrow value, are one `sbfx` (`sxtb`, `sxth`), or the load's own extension where they read a loaded value.
+
+**Decided (Claude, 2026-12-25, D2600–D2602).**
+
+### Pairs
+
+After selection, above `-O0`, two loads or two stores of neighbouring bytes, each 4 bytes or more and into one
+register class, from one base or in one frame object, are one `ldp` or `stp`. The second load moves up to the
+first, or the first store down to the second, over at most 12 instructions, and only over what cannot touch
+its bytes: an access is known apart where it has the same base and no byte in common, and a call, a fence or
+an operation of unknown effect stops the search. Volatile and atomic accesses never join. **Decided (Claude,
+2026-12-25, D2608, D2609).**
 
 **Trap blocks**: every trapping check branches to a cold block at the end of the function holding
 `brk #k`, one per source location, so the debugger and the crash report point at the operation that
@@ -513,7 +568,7 @@ taken target is next is inverted, and one with neither next is followed by a `b`
 
 Branch ranges: `b`/`bl` ±128 MiB, `b.cond`/`cbz` ±1 MiB, `tbz` ±32 KiB. A conditional branch that cannot
 reach becomes its inverse over a `b`, repeated to a fixed point (lengths only grow); a `b` that cannot
-reach, in a function over 128 MiB, is refused (D176).
+reach, in a function over 128 MiB, is refused (D176). Selection uses `tbz` without regard to its range (D2612).
 
 ## Mach-O
 

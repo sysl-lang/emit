@@ -19797,3 +19797,154 @@ shape, each comparison with zero on each side, each lane of a product, and a cho
 The comparison is of the whole register's 128 bits.
 **Alternatives:** *trust the lane proof here too* — a form's lane number and byte place are the mistakes to be made, and
 only a whole register shows them.
+
+## D2598. A widened condition compared with one of its two values is the condition, and a `not` is the opposite condition
+*2026-12-25 · `opt/rules.sysl` (`conditions`), `a64/conds.sysl` · `aarch64.md` § Conditions · Decided (Claude, 2026-12-25, D2598)*
+
+**Question:** C's `_Bool` and `int` conditions reach a branch as `cmp.ne (ext.u i1), 0`. Where is that undone?
+**Choice:** in the optimiser, for every target: twelve rules, `cmp.eq` and `cmp.ne` of an extended `i1` with 0 and
+with the value a 1 extends to, each proved as every rule is. What is left, a `not`, is no instruction where it is
+read as a condition: selection takes the opposite one.
+**Alternatives:** *a selection rule* — each target would need it, and the graph could not go on from the `i1`.
+
+## D2599. `&&` and `||` of comparisons are chains of `ccmp`, over comparisons that wait
+*2026-12-25 · `a64/conds.sysl` · `aarch64.md` § Conditions · Decided (Claude, 2026-12-25, D2599)*
+
+**Question:** when may the second side of `a && b` be compared early, and what is the code?
+**Choice:** a chain joins the comparisons that already wait for their one user, which are the pure ones, so
+nothing that loads, traps or raises an observed flag moves. Each `ccmp` leaves flags that decide the outcome
+where it does not compare, so one chain mixes `and` and `or` and is at most 8 long.
+**Alternatives:** *join blocks in the control-flow graph, as LLVM's `AArch64ConditionalCompares` does after
+selection* — it needs its own legality and its own cost model; here the optimiser's `select`s are the one form.
+Two blocks it leaves apart stay two branches.
+
+## D2600. An unsigned extension of a value computed in a `w` register is a copy, and the MIR checker proves it
+*2026-12-25 · `a64/extend.sysl`, `a64/level.sysl` (`upper_clear`) · `aarch64.md` § Extensions · Decided (Claude, 2026-12-25, D2600)*
+
+**Question:** a `w` write clears the upper half; how is that used without trusting it?
+**Choice:** the extension is an `MCopy` from `gpr32` to `gpr64`, which allocation deletes, and the MIR checker
+refuses such a copy unless the instruction that made the value clears the upper half. Arguments, calls' results
+and block parameters do not count.
+**Alternatives:** *an assumption in the selector alone*, as LLVM's `SUBREG_TO_REG` is — a wrong one is a silent
+miscompile.
+
+## D2601. An operand or an index the instruction extends is a form of its own
+*2026-12-25 · `a64/ops.sysl` (`MAluX`, `MCmpX`, `AmExt`) · `aarch64.md` § Extensions · Decided (Claude, 2026-12-25, D2601)*
+
+**Question:** how are `add x0, x1, w2, sxtw #3` and `ldr x0, [x1, w2, sxtw #3]` described?
+**Choice:** as forms with semantics, from 32 bits only; level 0 then derives the rules of `add` and `sub`.
+The level-1 search would have used them for `ext` too, as `movz x, 0` and an `add` of the extended register, two
+instructions for `uxtw`'s one. So a step that reads constants alone is no step of a composition (refines D1329).
+**Alternatives:** *extensions from 8 and 16 bits too* — C's promotions make those values `i32` first, where the
+load or the narrowing has done it.
+
+## D2602. A load read by one extension is the extending load
+*2026-12-25 · `a64/extend.sysl` · `aarch64.md` § Extensions · Decided (Claude, 2026-12-25, D2602)*
+
+**Question:** what does `(long)*p` cost?
+**Choice:** one instruction, `ldrsw` and its kin, where the extension is the load's only reader. The load stays
+where it is and reads the same bytes, so a volatile one may be it too; an atomic one is left alone. A byte or a
+half is held in 32 bits, its extension written by legalisation as `shl` and `shr.s` by one constant: selection
+reads the two as one extension, `ldrsb` or `ldrsh` of a load and one `sbfx` of anything else, before the picks.
+**Alternatives:** *move the load to its extension* — it would cross stores.
+
+## D2603. The high half of a product is an IR operation, and a row says which target has it
+*2026-12-25 · `ir/ops.sysl` (`OpMulHigh`), `legal/table.sysl` (`FmMulHigh`), `legal/high.sysl` · `ir.md` § Integer arithmetic, `mir.md` § Legalisation · Decided (Claude, 2026-12-25, D2603)*
+
+**Question:** a wide product was four products of halves a limb. How does legalisation ask for `umulh`?
+**Choice:** `mul.high.s` and `mul.high.u`, of any width, with a legalisation row like the carries' (D2537). Limb
+products use it, and operands extended from one limb take one `mul` and one high half. The optimiser's graph
+holds it as a pure operation: folded over constants, shared, and dropped where nothing reads it.
+**Alternatives:** *match the 128-bit product in selection* — the types are gone by then. *Two results, as LLVM's
+`UMUL_LOHI`* — a pair is worse to share and to schedule, and A64 has two instructions.
+**Vectors are refused:** no lane width has it on every target, and nothing makes one.
+
+## D2604. Division by a constant is a multiplication where the row for the high half exists, at every level
+*2026-12-25 · `legal/high.sysl` (`quick_divisor`), `legal/rows.sysl` (`r_div`) · `mir.md` § Division by a constant · Decided (Claude, 2026-12-25, D2604)*
+
+**Question:** where is `x / 7` turned into a product, and when does it pay?
+**Choice:** in legalisation, after the optimiser has used `div` as `div`, on the table's word. A target without
+the row keeps its division or its routine. It is done at `-O0` too, so a constant that can neither trap nor
+overflow is not checked there; 0, 1 and −1 are left as they were (D1039).
+**Alternatives:** *in the optimiser, as `optimizer.md` had it (level 2)* — range and remainder rules would no
+longer see a division. *Only above `-O0`* — two paths to test, for slower code.
+
+## D2605. The multiplier is the least that meets the bound, and the tests check it against division
+*2026-12-25 · `legal/high.sysl` (`reciprocal`, `signed_reciprocal`) · `mir.md` § Division by a constant · Decided (Claude, 2026-12-25, D2605)*
+
+**Question:** which multiplier, and why is it right?
+**Choice:** the least shift for which m·d − 2ⁿ⁺ᵖ meets Granlund and Montgomery's bound, searched in 256-bit
+arithmetic, so the code is the theorem's hypothesis. The functions take the width, and the tests run every
+divisor and dividend up to 8 bits, and the edges at 16, 32 and 64.
+**Alternatives:** *Hacker's Delight's word-sized loops* — quicker, and nobody can read the bound in them.
+
+## D2608. `ldp` and `stp` are forms over an offset or a frame object
+*2026-12-25 · `a64/ops.sysl` (`MLdPair`, `MStPair`) · `aarch64.md` § Pairs · Decided (Claude, 2026-12-25, D2608)*
+
+**Question:** what does a pair look like in MIR?
+**Choice:** two registers of one class at one address, a base and a scaled offset or a frame object; a frame
+offset out of the form's reach is built by the frame pass, as a single access's is.
+**Alternatives:** *a bundle of two accesses* — each pass would have to keep them together.
+
+## D2609. Accesses are paired over selected MIR, before allocation
+*2026-12-25 · `a64/pairs.sysl` · `aarch64.md` § Pairs · Decided (Claude, 2026-12-25, D2609) · supersedes D35's place for it*
+
+**Question:** D35 put pairing in a peephole after allocation, which was never built. Where does it go?
+**Choice:** after selection and before allocation, where every value has one name, so moving an access can break
+no register. The second load moves up and the first store down, at most 12 instructions, over what is known not
+to touch its bytes. Volatile and atomic accesses stay.
+**Alternatives:** *after allocation, as LLVM's load/store optimizer* — it sees the spills too, and must track
+every reuse of a register. Spills are left single.
+
+## D2610. A comparison several conditions of a block read is made once, in the flags
+*2026-12-25 · `a64/select.sysl` (`share_comparisons`, `set_flags`) · `aarch64.md` § Conditions · Decided (Claude, 2026-12-25, D2610)*
+
+**Question:** a `select` of a wide value is one per limb, on one condition. It was a `cset` and a test for each.
+**Choice:** an integer comparison read only as a condition, in its own block, is not put in a register; its first
+reader makes it, and a later one makes it again only if the flags have been written since.
+**Alternatives:** *a wide `select` operation in MIR* — it serves that case alone.
+
+## D2606. An `and` compared with 0 is `tst`, for the conditions that do not read C
+*2026-12-25 · `a64/zero.sysl` (`test`), `a64/ops.sysl` (`MTst`) · `aarch64.md` § Conditions · Decided (Claude, 2026-12-25, D2606)*
+
+**Question:** `(a & b) == 0` was `and`, `cmp`. Under which conditions may the two be one `tst`?
+**Choice:** equality and the signed orders, which read N, Z and V; `tst` leaves V clear, as `cmp` with 0 does. C
+differs: clear after `tst`, set after `cmp x, 0`. So unsigned `>` and `<=` are first written as `!=` and `==`, and
+`<` and `>=`, whose answer is constant, stay a `cmp`. `MTst` is a form of its own, beside the immediate's: it has no
+result, so the allocator gives it no register. A comparison shared by several readers keeps its `and` in a register
+only where no `tst` holds the constant, which would be made again for each.
+**Alternatives:** *`ands`, whose result may be read too* — worth it only where the `and` has another reader, which
+the pass, folding one-reader values, does not see. *Every condition, with C mapped* — two more conditions for a
+comparison the optimiser removes.
+
+## D2607. A branch on a comparison with 0, on one bit and on the sign reads the register
+*2026-12-25 · `a64/zero.sysl` (`zero_branch`), `a64/ops.sysl` (`MTb`) · `aarch64.md` § Conditions · Decided (Claude, 2026-12-25, D2607)*
+
+**Question:** what does `br.if` select for `x == 0`, `x & 8` and `x < 0`? MIR had `cbz` and no `tbz`, though the
+encoder knew its pattern (D176).
+**Choice:** `cbz`/`cbnz`, `tbz`/`tbnz` of the bit, and `tbz`/`tbnz` of the top bit, as a new form `MTb(nz, sz, bit)`.
+A single bit is followed through what computed it — a shift by a constant, an extension from 32 bits, a truncation —
+to the register it came from. The case 0 of a `switch` is `cbz`.
+**Alternatives:** *a pass over MIR that rewrites `cmp`, `b.cond`* — it must first prove the flags have no other
+reader, which selection knows. *A bit of `x ^ y` or of `not x`* — left out until a program shows it.
+
+## D2611. `cbz` and `tbz` win unless the flags are already set
+*2026-12-25 · `a64/zero.sysl` (`compared`) · `aarch64.md` § Conditions · Decided (Claude, 2026-12-25, D2611)*
+
+**Question:** a comparison may have other readers (D2610). When is the branch still `b.cond`?
+**Choice:** by the instructions each adds at the branch. `cbz` and `tbz` add one, `cmp` or `tst` and `b.cond` two,
+and `b.cond` alone one. So the register form is chosen, except where the flags still hold this very comparison:
+the counts are equal there, and `b.cond` keeps no register alive to the branch and has the longer reach. A test of
+several bits is `tst` and `b.cond`, equal in count to `and` and `cbnz`, and needs no register for the result.
+**Alternatives:** *always the register form* — it extends a live range for nothing. *`cbz` in a chain* — a chain has
+one branch, and `cbz` cannot be conditional on flags.
+
+## D2612. Selection ignores the range of `tbz`; the encoder extends it
+*2026-12-25 · `a64/encode.sysl` (`resolve`) · `aarch64.md` § Encoding · Decided (Claude, 2026-12-25, D2612)*
+
+**Question:** `tbz` reaches 32 KiB each way, a thirty-second of `cbz`'s range. Should selection avoid it in a large
+function?
+**Choice:** no. The encoder turns one that does not reach into its opposite over a `b`, two instructions, which is
+what `tst` and `b.cond` would have been. It is never worse in size, and only the layout knows the distance.
+**Alternatives:** *an estimate of the function's size at selection* — wrong in both directions. *A pass before the
+encoder that puts `tst` and `b.cond` back* — the same two instructions, and it would have to know the flags are free.

@@ -1,0 +1,310 @@
+module sh.sysl.emit.legal
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// The high half of a product (`docs/ir.md § Integer arithmetic`, D2603), and division by a constant as a
+// multiplication by its reciprocal (`docs/mir.md § Division by a constant`, D2604, D2605).
+
+// -- reciprocals ----------------------------------------------------------------------------------
+
+// The `n`-bit unsigned quotient by a constant from the high half of a product: `x` shifted right by `pre`,
+// times `m`, its high half; with `add`, the multiplier is 2ⁿ more than `m`, so `x` is added to the half;
+// then shifted right by `post`.
+struct Reciprocal derives Eq
+    m: u64
+    pre: u32
+    post: u32
+    add: bool
+
+private is_power2(d: u64) -> bool = d != 0 && (d & (d - 1)) == 0
+
+private trailing_zeros(d: u64) -> u32
+    var k: u32 = 0
+
+    while k < 64 && ((d >> u64(k)) & 1) == 0
+        k += 1
+
+    k
+
+// The least `p` and the `m` = ⌈2ⁿ⁺ᵖ / d⌉ whose excess m·d − 2ⁿ⁺ᵖ is at most 2ᵖ⁺ˢ, for `d` no power of 2.
+// Such an `m` exists by p = ⌈log₂ d⌉, where the excess, below d, is at most 2ᵖ.
+private least_multiplier(d: u64, n: u32, slack: u32) -> (u256, u32)
+    var p: u32 = 0
+
+    loop
+        val top = u256(1) << u256(n + p)
+        val m = (top + u256(d) - 1) / u256(d)
+
+        if m * u256(d) - top <= u256(1) << u256(p + slack) then return (m, p)
+
+        p += 1
+
+// The reciprocal of `d`, an `n`-bit constant that is neither 0 nor a power of 2.
+//
+// Why it divides: with m·d = 2ⁿ⁺ᵖ + e and 0 ≤ e ≤ 2ᵖ⁺ˢ, for every x < 2ⁿ⁻ˢ the product m·x / 2ⁿ⁺ᵖ is
+// x/d + e·x / (d·2ⁿ⁺ᵖ), and the second term is under 1/d, so the two have one floor. An x of n bits has
+// s = 0; an even d = 2ˢ·d' divides x / 2ˢ, of n − s bits, by d', and then m always fits n bits. An odd
+// one's may need n + 1.
+reciprocal(d: u64, n: u32) -> Reciprocal
+    val (m, p) = least_multiplier(d, n, 0)
+    val one = u256(1) << u256(n)
+
+    if m < one then return Reciprocal(u64.wrap(m), 0, p, false)
+
+    val s = trailing_zeros(d)
+
+    if s > 0
+        val (m2, p2) = least_multiplier(d >> u64(s), n, s)
+
+        return Reciprocal(u64.wrap(m2), s, p2, false)
+
+    Reciprocal(u64.wrap(m - one), 0, p, true)
+end reciprocal
+
+// The multiplier and shift of the signed quotient by `a`, an absolute value of at least 3 and at most
+// 2ⁿ⁻¹ that is no power of 2: the quotient towards zero is ⌊m·x / 2ⁿ⁺ᵖ⌋, plus 1 where x is negative.
+//
+// Why it divides: with m·a = 2ⁿ⁺ᵖ + e and 0 < e ≤ 2ᵖ⁺¹, for 0 ≤ x < 2ⁿ⁻¹ it is `reciprocal`'s argument; for
+// x = −y, y ≤ 2ⁿ⁻¹, m·y / 2ⁿ⁺ᵖ lies above y/a by more than 0 and at most 1/a, so its ceiling is ⌊y/a⌋ + 1.
+signed_reciprocal(a: u64, n: u32) -> (u64, u32)
+    val (m, p) = least_multiplier(a, n, 1)
+
+    (u64.wrap(m), p)
+
+impl Legaliser
+    // -- the high half ----------------------------------------------------------------------------
+
+    // The high half of the product of limbs `x` and `y`: the instruction where the table has it, else from the
+    // products of their halves, which are unsigned; a negative operand reads as 2ˡ more than it is, and so
+    // adds the other operand to the high half.
+    limb_high(*self, signed: bool, x: ValueId, y: ValueId) -> ValueId
+        val l = self.t.limb()
+
+        if self.t.covers(FmMulHigh, l) then return self.b.mul_high(signed, x, y)
+
+        val hi = self.mul_full(x, y).1
+
+        if !signed then return hi
+
+        val from_x = self.and(self.sar_by(x, l, l - 1), y)
+        val from_y = self.and(self.sar_by(y, l, l - 1), x)
+
+        self.b.sub(OvWrap, self.b.sub(OvWrap, hi, from_x), from_y)
+    end limb_high
+
+    // The two limbs of the product of `a` and `b`, two limbs each, where both are one limb extended the same
+    // way and the table has the high half: `mul` and `mul.high` of the low limbs.
+    extended_product(*self, a: Buf[ValueId], b: Buf[ValueId]) -> Option[Buf[ValueId]]
+        if !self.t.covers(FmMulHigh, self.t.limb()) then return None
+
+        val signed = self.sign_of(a[1], a[0]) && self.sign_of(b[1], b[0])
+
+        if !signed && !(self.known_zero(a[1]) && self.known_zero(b[1])) then return None
+
+        var out: Buf[ValueId] = buf()
+
+        out.push(self.b.mul(OvWrap, a[0], b[0]))
+        out.push(self.b.mul_high(signed, a[0], b[0]))
+        Some(out)
+    end extended_product
+
+    // The word of limb `v`, when it is a constant.
+    private limb_word(self, v: ValueId) -> Option[u64] = self.b.f.value_at(v).def match
+        DConst(c) -> self.m.const_at(c) match
+            CInt(_, w) -> Some(w[0] & low_mask(self.t.limb()))
+            _ -> None
+        _ -> None
+
+    // Whether limb `top` is the sign of limb `low` in every bit: `low` shifted right by all but one, or both
+    // constants.
+    private sign_of(self, top: ValueId, low: ValueId) -> bool = self.b.f.value_at(top).def match
+        DConst(_) -> self.limb_word(low) match
+            Some(w) -> self.limb_word(top) == Some(if w > max_signed(self.t.limb()) then low_mask(self.t.limb()) else 0)
+            None -> false
+        DResult(i, _) ->
+            val f = self.b.f
+
+            if !(f.inst_at(i).op is OpShift(ShShrS, _)) || f.arg(i, 0) != low then return false
+
+            self.limb_word(f.arg(i, 1)) == Some(u64(self.t.limb() - 1))
+        _ -> false
+
+    // Whether the high half of an `n`-bit product is an instruction, or two at a wider width.
+    has_high(self, n: u32) -> bool = self.t.covers(FmMulHigh, n) || self.t.choose(FmMul, 2 * n) is WInsn(_)
+
+    // The high half of the product of the `n`-bit `x` and `y`, `n` a register's width, where `has_high`.
+    register_high(*self, signed: bool, x: ValueId, y: ValueId, n: u32) -> Result[ValueId, string]
+        if self.t.covers(FmMulHigh, n) then return Ok(self.b.mul_high(signed, x, y))
+
+        val p = self.full_product(x, y, n, signed)?
+
+        Ok(self.narrow(self.shift_const(ShShrU, p[0], n, self.bits(self.b.f.type_of(p[0])))?, n))
+
+    // -- division by a constant -------------------------------------------------------------------
+
+    // The quotient of the unsigned `n`-bit `x` by `d`, which is not 0.
+    private quotient_u(*self, x: ValueId, d: u64, n: u32) -> Result[ValueId, string]
+        if is_power2(d) then return self.shift_const(ShShrU, x, trailing_zeros(d), n)
+
+        val r = reciprocal(d, n)
+        val y = self.shift_const(ShShrU, x, r.pre, n)?
+
+        // At twice the width the product is one shift from the quotient.
+        if !r.add && !self.t.covers(FmMulHigh, n)
+            val p = self.full_product(y, self.word(n, r.m), n, false)?
+
+            return Ok(self.narrow(self.shift_const(ShShrU, p[0], n + r.post, self.bits(self.b.f.type_of(p[0])))?, n))
+
+        val hi = self.register_high(false, y, self.word(n, r.m), n)?
+
+        if !r.add then return self.shift_const(ShShrU, hi, r.post, n)
+
+        // (hi + x) / 2 without the carry out of `n` bits; `post` is at least 1 where the multiplier is so long.
+        val half = self.b.add(OvWrap, self.shift_const(ShShrU, self.b.sub(OvWrap, x, hi), 1, n)?, hi)
+
+        self.shift_const(ShShrU, half, r.post - 1, n)
+    end quotient_u
+
+    // The quotient towards zero of the signed `n`-bit `x` by `d`, whose magnitude is 2 or more.
+    private quotient_s(*self, x: ValueId, d: u64, n: u32) -> Result[ValueId, string]
+        val below = ((d >> u64(n - 1)) & 1) == 1
+        val a = if below then (~d + 1) & low_mask(n) else d
+
+        if is_power2(a)
+            val k = trailing_zeros(a)
+            val q = self.shift_const(ShShrS, self.biased(x, k, n)?, k, n)?
+
+            return Ok(if below then self.b.sub(OvWrap, self.int(n, 0), q) else q)
+
+        val (m, p) = signed_reciprocal(a, n)
+        val q = self.scaled_down(x, m, p, n)?
+        val sign = self.shift_const(ShShrS, x, n - 1, n)?
+
+        // `sign` is −1 where 1 is to be added; for a negative divisor the difference is taken the other way.
+        Ok(if below then self.b.sub(OvWrap, sign, q) else self.b.sub(OvWrap, q, sign))
+    end quotient_s
+
+    // ⌊m·x / 2ⁿ⁺ᵖ⌋ for the signed `n`-bit `x` and a multiplier below 2ⁿ.
+    private scaled_down(*self, x: ValueId, m: u64, p: u32, n: u32) -> Result[ValueId, string]
+        if self.t.covers(FmMulHigh, n)
+            val hi = self.b.mul_high(true, x, self.word(n, m))
+
+            // A multiplier with its top bit set reads as 2ⁿ less than it is.
+            return self.shift_const(ShShrS, if ((m >> u64(n - 1)) & 1) == 1 then self.b.add(OvWrap, hi, x) else hi, p, n)
+
+        val w = self.t.choose(FmMul, 2 * n) match
+            WInsn(w) -> w
+            _ -> 2 * n
+        val full = self.b.mul(OvWrap, self.widen(true, x, w), self.word(w, m))
+
+        Ok(self.narrow(self.shift_const(ShShrS, full, n + p, w)?, n))
+    end scaled_down
+
+    // `x`, plus 2ᵏ − 1 where it is negative: what an arithmetic shift by `k` then takes towards zero.
+    private biased(*self, x: ValueId, k: u32, n: u32) -> Result[ValueId, string]
+        val sign = self.shift_const(ShShrS, x, n - 1, n)?
+
+        Ok(self.b.add(OvWrap, x, self.shift_const(ShShrU, sign, n - k, n)?))
+
+    // Division or remainder `k` of the `n`-bit `x` by the constant `d` that `quick_divisor` allows.
+    divide_by(*self, k: DivKind, x: ValueId, d: u64, n: u32) -> Result[ValueId, string]
+        if k == DvRemU && is_power2(d) then return Ok(self.and(x, self.word(n, d - 1)))
+
+        val q = if k == DvDivS || k == DvRemS then self.quotient_s(x, d, n)? else self.quotient_u(x, d, n)?
+
+        if k == DvDivS || k == DvDivU then return Ok(q)
+
+        Ok(self.b.sub(OvWrap, x, self.b.mul(OvWrap, q, self.word(n, d))))
+end Legaliser
+
+// The constant divisor of operation `i` of `f`, where table `t` divides by it with a multiplication (D2604):
+// an integer division at a register's width whose target has the high half of a product, by a constant that is
+// not 0, 1 or, signed, −1. Those three trap or are poison, or are no division at all, and stay.
+quick_divisor(m: &Module, t: LegalTable, f: &Function, i: InstId) -> Option[u64]
+    val signed = f.inst_at(i).op match
+        OpDiv(k, _) -> k == DvDivS || k == DvRemS
+        _ -> return None
+    val n = m.type_at(f.type_of(f.arg(i, 0))) match
+        TInt(n) -> n
+        _ -> return None
+
+    // The row is what says that a product costs less than a division.
+    if t.row(FmMulHigh).is_none() || !t.is_reg(n) || n > 64 then return None
+
+    if !t.covers(FmMulHigh, n) && !(t.choose(FmMul, 2 * n) is WInsn(_)) then return None
+
+    f.value_at(f.arg(i, 1)).def match
+        DConst(c) -> m.const_at(c) match
+            CInt(_, w) ->
+                val d = w[0] & low_mask(n)
+
+                if d <= 1 || (signed && d == low_mask(n)) then None else Some(d)
+            _ -> None
+        _ -> None
+end quick_divisor
+
+// -- the patterns ---------------------------------------------------------------------------------
+
+// `mul.high` at a register's width no instruction covers: the product at twice the width, or from halves.
+r_mul_high(c: *Legaliser, i: InstId) -> string
+    val signed = c.src.inst_at(i).op == OpMulHigh(true)
+    val n = c.bits(c.arg_ty(i, 0))
+
+    if c.t.covers(FmMulHigh, n) then return copy_plain(c, i)
+
+    val a = c.one(c.src.arg(i, 0))
+    val b = c.one(c.src.arg(i, 1))
+    var out: Buf[ValueId] = buf()
+
+    if c.has_high(n)
+        c.register_high(signed, a, b, n) match
+            Ok(v) -> out.push(v)
+            Err(e) -> return c.refuse(i, e)
+    elif n == c.t.limb() && c.t.covers(FmMul, n) && c.t.covers(FmShiftConst, n) && c.t.steps_at(n).is_empty()
+        // The products and shifts of the halves are at the limb's width, and instructions themselves.
+        out.push(c.limb_high(signed, a, b))
+    else return c.refuse(i, s"${c.t.name} has no instruction for a product of ${2 * n} bits, nor for one of i${n}")
+
+    c.bind_result(i, 0, out)
+    ""
+end r_mul_high
+
+// `mul.high` of `n`-bit values in a wider register: the whole product where the register or the limb holds it,
+// else the product of two limbs, shifted down across them.
+core_mul_high(c: *Legaliser, i: InstId, p: Lifted) -> Buf[ValueId]
+    val (n, w, xs) = (p.n, p.w, p.xs)
+    val signed = c.src.inst_at(i).op == OpMulHigh(true)
+    val l = c.t.limb()
+    val x = c.ext_low(xs[0], n, w, signed)
+    val y = c.ext_low(xs[1], n, w, signed)
+    var out: Buf[ValueId] = buf()
+
+    if 2 * n <= w then out.push(c.shr_by(c.b.mul(OvWrap, x, y), w, n))
+    else
+        val a = c.widen(signed, x, l)
+        val b = c.widen(signed, y, l)
+        val lo = c.b.mul(OvWrap, a, b)
+
+        if 2 * n <= l then out.push(c.narrow(c.shr_by(lo, l, n), w))
+        else out.push(c.or(c.shr_by(lo, l, n), c.shl_by(c.limb_high(signed, a, b), l, l - n)))
+
+    out
+end core_mul_high
+
+p_mul_high(c: *Legaliser, i: InstId) -> string = c.lifted(i, core_mul_high)
+
+// `mul.high` of wide integers: the product of the operands extended to twice the limbs, shifted down.
+x_mul_high(c: *Legaliser, i: InstId) -> string
+    if !c.expands(FmMul) then return c.refuse(i, c.unavailable(FmMul, 2 * c.bits(c.arg_ty(i, 0))))
+
+    val signed = c.src.inst_at(i).op == OpMulHigh(true)
+    val n = c.bits(c.arg_ty(i, 0))
+    val (_, k, _) = c.shape(n)
+    val h = HExpand(k)
+    val a = c.extend_to(c.canon(c.arg(i, 0), n, h, signed), 2 * k, signed)
+    val b = c.extend_to(c.canon(c.arg(i, 1), n, h, signed), 2 * k, signed)
+
+    c.bind_result(i, 0, c.first_limbs(c.shr_const(c.mul_limbs(a, b, 2 * k), n), k))
+    ""
+end x_mul_high

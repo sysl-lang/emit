@@ -1,0 +1,200 @@
+module sh.sysl.emit.a64
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// Extensions from 32 to 64 bits that cost no instruction of their own (`docs/aarch64.md § Extensions`,
+// D2600–D2602). One is part of its user where the user extends the register it reads: `add`, `sub`, `cmp` and
+// an address's index do. One of a loaded value is the load's, which extends either way. And an unsigned one of
+// a value an instruction computed in a `w` register is no work at all, since every such instruction clears the
+// upper half: it is a `copy`, which allocation deletes, and which the MIR checker allows only where it finds
+// that instruction (`upper_clear`).
+
+// An operand a user extends itself: IR value `from`, 32 bits, extended to 64 and shifted left by `amount`.
+struct Extended
+    from: ValueId
+    signed: bool
+    amount: u8
+
+impl Selector
+    // The waiting extension from 32 to 64 bits that `v` is, and whether it is signed.
+    extension(self, v: ValueId) -> Option[(InstId, bool)] = self.pending_def(v) match
+        Some(i) -> self.src.inst_at(i).op match
+            OpExt(signed, to) -> if self.bits(self.aty(i, 0)) == 32 && self.bits(to) == 64 then Some((i, signed)) else None
+            _ -> None
+        None -> None
+
+    // `v` as an operand its user extends and shifts by up to 4 bits, folded into it, where it is one. A value
+    // whose extension is free and that is not shifted is left to be a plain register.
+    extended(*self, v: ValueId) -> Option[Extended]
+        val (at, shl, amount) = self.shifted_left(v)
+        val (i, signed) = self.extension(at) match
+            Some(x) -> x
+            None -> return None
+        val from = self.arg(i, 0)
+
+        if !signed && amount == 0 && upper_clear(self.f, self.reg(from)) then return None
+
+        if shl.is_some() then self.fold(shl.unwrap())
+
+        self.fold(i)
+        Some(Extended(from, signed, amount))
+    end extended
+
+    // What `v` is shifted left by 1 to 4 bits from, the waiting shift, and how far; `v` itself elsewhere.
+    private shifted_left(self, v: ValueId) -> (ValueId, Option[InstId], u8)
+        self.pending_def(v) match
+            Some(i) ->
+                if self.src.inst_at(i).op is OpShift(ShShl, _)
+                    self.imm(self.arg(i, 1)) match
+                        Some(k) -> if k >= 1 && k <= 4 then return (self.arg(i, 0), Some(i), u8(k))
+                        None -> ()
+            None -> ()
+
+        (v, None, 0)
+    end shifted_left
+
+    // Selects IR operation `i` where it extends the sign of a value's low bits: whether it did. The load of the
+    // value extends it where it can, and one `sbfx` does elsewhere. Legalisation holds a byte or a half in a
+    // 32-bit register and writes its extension as a shift left and an arithmetic shift right by one constant.
+    // The two are one here, with the extension from 32 to 64 bits of their result.
+    sign_extension(*self, i: InstId) -> bool
+        var from = i
+        var waits: Buf[InstId] = buf()
+
+        self.src.inst_at(i).op match
+            OpExt(true, to) ->
+                if self.cls(to) != ScX || self.cls(self.aty(i, 0)) != ScW then return false
+
+                val v = self.arg(i, 0)
+
+                if self.load_signed(v, SzX, [i])
+                    self.loaded_as(i, v)
+                    return true
+
+                self.pending_def(v) match
+                    Some(j) -> from = j
+                    None -> return false
+
+                waits.push(from)
+            OpShift(ShShrS, _) -> ()
+            _ -> return false
+
+        val (shl, at, bits) = self.sign_shifts(from) match
+            Some(x) -> x
+            None -> return false
+        val sz = self.sz(self.rty(i, 0))
+
+        waits.push(shl)
+
+        self.pending_def(at) match
+            Some(e) ->
+                if self.src.inst_at(e).op is OpExt(_, _) && self.bits(self.aty(e, 0)) == bits
+                    val v = self.arg(e, 0)
+
+                    if self.load_signed(v, sz, [i, from, shl, e])
+                        for w in waits
+                            self.fold(w)
+
+                        self.fold(e)
+                        self.loaded_as(i, v)
+                        return true
+            None -> ()
+
+        for w in waits
+            self.fold(w)
+
+        val r = self.reg(at)
+
+        self.bind_result(i, 0, self.emit1(MBfx(true, sz, 0, u8(bits)), [r], class_of(sz)))
+        true
+    end sign_extension
+
+    // Operation `i` is what the load of `v` now does, with every operation folded into it: the load is at all
+    // their places as well as its own (D1479).
+    private loaded_as(*self, i: InstId, v: ValueId)
+        val r = self.reg(v)
+
+        self.f.value_at(r).def match
+            DResult(j, _) ->
+                var n = self.f.inst_at(j)
+
+                n.loc = self.f.fuse(n.loc, self.loc)
+                self.f.insts[j.ix()] = n
+            _ -> ()
+
+        self.bind_result(i, 0, r)
+    end loaded_as
+
+    // Where `i` is an arithmetic shift right of a waiting shift left by the same constant: that shift, what it
+    // shifts, and how many low bits of it the two leave, extended by their sign.
+    private sign_shifts(self, i: InstId) -> Option[(InstId, ValueId, u32)]
+        if !(self.src.inst_at(i).op is OpShift(ShShrS, _)) then return None
+
+        val c = self.cls(self.rty(i, 0))
+
+        if c != ScW && c != ScX then return None
+
+        val j = self.pending_def(self.arg(i, 0)) match
+            Some(j) -> j
+            None -> return None
+
+        if !(self.src.inst_at(j).op is OpShift(ShShl, _)) then return None
+
+        val n = u64(self.bits(self.rty(i, 0)))
+
+        self.imm(self.arg(i, 1)) match
+            Some(k) -> if k >= 1 && k < n && self.imm(self.arg(j, 1)) == Some(k) then Some((j, self.arg(j, 0), u32(n - k))) else None
+            None -> None
+    end sign_shifts
+
+    // Whether a pick of an operation other than `by` reads `v`, whose register then holds what its operation says.
+    private read_by_another(self, v: ValueId, by: []const InstId) -> bool
+        if self.named.is_empty() then return false
+
+        var mine: u32 = 0
+
+        for i in by
+            if self.chosen[i.ix()] != NO_ID
+                for o in self.picked[usize(self.chosen[i.ix()])].ops
+                    if o == v then mine += 1
+
+        self.named[v.ix()] != mine
+    end read_by_another
+
+    // Makes the load of `v` extend its sign to width `sz`, where the extension asking, which is the operations
+    // `by`, is all that reads `v`: whether it now does. It is left alone where another operation's pick reads `v`
+    // as it was loaded. A load legalisation leaves is of 8, 16, 32 or 64 bits, all of them the value's: an `i1`'s
+    // is a byte's, cut to its one bit after.
+    private load_signed(*self, v: ValueId, sz: Sz, by: []const InstId) -> bool
+        if self.uses[v.ix()] != 1 || self.vals[v.ix()] == NO_ID || self.read_by_another(v, by) then return false
+
+        self.src.value_at(v).def match
+            DResult(l, _) -> if !(self.src.inst_at(l).op is OpLoad(_, _, _, _)) then return false
+            _ -> return false
+
+        val r = ValueId(self.vals[v.ix()])
+        val j = self.f.value_at(r).def match
+            DResult(j, _) -> j
+            _ -> return false
+        var n = self.f.inst_at(j)
+
+        n.op match
+            MLdr(a, _, mode) ->
+                val s = a match
+                    AcB -> AcSB
+                    AcH -> AcSH
+                    AcW -> AcSW
+                    _ -> return false
+
+                n.op = MLdr(s, sz, mode)
+            _ -> return false
+
+        var x = self.f.value_at(r)
+
+        x.ty = class_of(sz)
+        self.f.insts[j.ix()] = n
+        self.f.values[r.ix()] = x
+        true
+    end load_signed
+end Selector

@@ -1,0 +1,220 @@
+module sh.sysl.emit.a64
+
+import sh.sysl.emit.ir.*
+
+// Comparisons with 0 (`docs/aarch64.md § Conditions`, D2606, D2607): of an `and`, which is `tst`, and those a
+// branch makes itself — `cbz` and `cbnz` of a register, `tbz` and `tbnz` of one bit or the sign — with no flags.
+//
+// `tst` clears C, where `cmp` with 0 sets it, so only a condition that does not read C is read after one: the
+// unsigned orders are written as equality first (`x > 0` is `x != 0`), or are no comparison with 0 here.
+
+// A comparison `v cc 0` at width `sz`, `cc` an equality or a signed order.
+struct Zero
+    v: ValueId
+    cc: Cc
+    sz: Sz
+
+impl Selector
+    // Comparison `i` as one of a register's whole value with 0, if it is one.
+    with_zero(self, i: InstId) -> Option[Zero]
+        val cc = self.src.inst_at(i).op match
+            OpCmp(cc) -> cc
+            _ -> return None
+        val a = self.arg(i, 0)
+        val b = self.arg(i, 1)
+        val swap = self.imm(a) == Some(0)
+
+        if self.imm(a).is_some() == self.imm(b).is_some() || (!swap && self.imm(b) != Some(0)) then return None
+
+        val v = if swap then b else a
+        val c = self.cls(self.src.type_of(v))
+
+        if c != ScW && c != ScX then return None
+
+        val sz = self.sz(self.src.type_of(v))
+        val order = if swap then cc_swap(cc) else cc
+
+        order match
+            CcUgt -> Some(Zero(v, CcNe, sz))
+            CcUle -> Some(Zero(v, CcEq, sz))
+            CcUlt -> None
+            CcUge -> None
+            _ -> Some(Zero(v, order, sz))
+    end with_zero
+
+    // The waiting `and` that `v` is.
+    private masked(self, v: ValueId) -> Option[InstId] = self.pending_def(v) match
+        Some(j) -> if self.src.inst_at(j).op == OpBit(BwAnd) then Some(j) else None
+        None -> None
+
+    // The `and` comparison `i` is a test of: it waits, and `i` compares it with 0.
+    test_at(self, i: InstId) -> Option[InstId] = self.with_zero(i) match
+        Some(z) -> self.masked(z.v)
+        None -> None
+
+    // The operands of `and` `j`, a constant one second.
+    and_sides(self, j: InstId) -> (ValueId, ValueId)
+        val a = self.arg(j, 0)
+        val b = self.arg(j, 1)
+
+        if self.imm(a).is_some() && self.imm(b).is_none() then (b, a) else (a, b)
+
+    // Sets the flags as `tst` of the two sides of `j`, the `and` comparison `i` is a test of, does, and answers the
+    // condition `i` holds under. Where `i` has more readers to come the `and` waits on for them.
+    test(*self, i: InstId, j: InstId) -> Cond
+        val z = self.with_zero(i).unwrap()
+        val (x, y) = self.and_sides(j)
+
+        if self.pending[i.ix()] then self.loc = self.f.fuse(self.loc, self.src.inst_at(j).loc) else self.fold(j)
+
+        self.mask_imm(y, z.sz) match
+            Some(k) -> self.set_flags(MTstI(z.sz, k), [self.reg(x)])
+            None ->
+                val rx = self.reg(x)
+                val ry = self.reg(y)
+
+                self.set_flags(MTst(z.sz), [rx, ry])
+
+        cc_cond(z.cc)
+    end test
+
+    // Constant `y` as the immediate of a `tst` of width `sz`, where it is one.
+    mask_imm(self, y: ValueId, sz: Sz) -> Option[u64] = self.imm(y) match
+        Some(k) -> if is_logical_imm(k, sz_bits(sz)) then Some(k) else None
+        None -> None
+
+    // Whether `v` is in a register already.
+    private is_made(self, v: ValueId) -> bool = self.vals[v.ix()] != NO_ID
+
+    // Whether the flags are what comparison `z` would set, made for an earlier reader.
+    private compared(self, z: Zero) -> bool = self.masked(z.v) match
+        Some(j) ->
+            val (x, y) = self.and_sides(j)
+
+            if !self.is_made(x) then return false
+
+            self.mask_imm(y, z.sz) match
+                Some(k) -> self.flags_stand(MTstI(z.sz, k), [ValueId(self.vals[x.ix()])])
+                None -> self.is_made(y) && self.flags_stand(MTst(z.sz), [ValueId(self.vals[x.ix()]), ValueId(self.vals[y.ix()])])
+        None -> self.is_made(z.v) && self.flags_stand(MCmpI(z.sz, 0), [ValueId(self.vals[z.v.ix()])])
+
+    // The branch on condition `v` that reads a register and no flags, and that register: `None` where the flags say
+    // it for as little. A comparison an earlier reader made whose flags still stand is a `b.cond`; so is a `tst` of
+    // several bits, which is one instruction where `and` and `cbnz` would be two, with a register between.
+    zero_branch(*self, v: ValueId) -> Option[(MOp, ValueId)]
+        val (x, inverted) = self.bare(v)
+        val i = self.pending_def(x) match
+            Some(i) -> i
+            None -> return None
+
+        if self.low_bit(i)
+            self.strip_nots(v)
+            self.fold(i)
+
+            return Some(self.bit_branch(self.arg(i, 0), 0, !inverted))
+
+        val z = self.with_zero(i) match
+            Some(z) -> z
+            None -> return None
+
+        if self.compared(z) then return None
+
+        val mask = self.masked(z.v)
+
+        if z.cc == CcEq || z.cc == CcNe
+            val nz = (z.cc == CcNe) != inverted
+
+            mask match
+                Some(j) ->
+                    val (w, y) = self.and_sides(j)
+                    val k = self.imm(y) match
+                        Some(k) -> k
+                        None -> return None
+
+                    if k == 0 || (k & (k - 1)) != 0 then return None
+
+                    self.strip_nots(v)
+                    self.fold(i)
+                    self.fold(j)
+
+                    return Some(self.bit_branch(w, bit_number(k), nz))
+                None -> ()
+
+            // Several registers compared at once are a chain.
+            if self.takes_all(z.v) then return None
+
+            self.strip_nots(v)
+            self.fold(i)
+
+            // An extension from 32 bits is 0 where what it extends is.
+            self.extension(z.v) match
+                Some((e, _)) ->
+                    self.fold(e)
+                    return Some((MCb(nz, SzW), self.reg(self.arg(e, 0))))
+                None -> return Some((MCb(nz, z.sz), self.reg(z.v)))
+
+        if (z.cc != CcSlt && z.cc != CcSge) || mask.is_some() then return None
+
+        self.strip_nots(v)
+        self.fold(i)
+        Some(self.bit_branch(z.v, sz_bits(z.sz) - 1, (z.cc == CcSlt) != inverted))
+    end zero_branch
+
+    // Whether operation `i` is the lowest bit of a register, as an `i1`.
+    low_bit(self, i: InstId) -> bool
+        if !(self.src.inst_at(i).op is OpTrunc(_, _)) || self.cls(self.rty(i, 0)) != ScBool then return false
+
+        val c = self.cls(self.aty(i, 0))
+
+        c == ScW || c == ScX
+
+    // `tbnz` (`nz`) or `tbz` of bit `k` of `v`, and the register it reads: a waiting shift by a constant, extension
+    // or truncation is seen through to the bit it takes from what it is of.
+    private bit_branch(*self, v: ValueId, k: u32, nz: bool) -> (MOp, ValueId)
+        var at = v
+        var bit = k
+
+        loop
+            val i = self.pending_def(at) match
+                Some(i) -> i
+                None -> break
+
+            self.bit_from(i, bit) match
+                Some(b) ->
+                    self.fold(i)
+                    at = self.arg(i, 0)
+                    bit = b
+                None -> break
+
+        (MTb(nz, self.sz(self.src.type_of(at)), u8(bit)), self.reg(at))
+    end bit_branch
+
+    // The bit of operation `i`'s first operand that bit `k` of its result is, where it is one.
+    private bit_from(self, i: InstId, k: u32) -> Option[u32]
+        val from = self.cls(self.aty(i, 0))
+
+        self.src.inst_at(i).op match
+            OpShift(kind, _) ->
+                val n = sz_bits(self.sz(self.aty(i, 0)))
+                val s = self.imm(self.arg(i, 1)) match
+                    Some(s) -> if s < u64(n) then u32(s) else return None
+                    None -> return None
+
+                kind match
+                    ShShl -> if k >= s then Some(k - s) else None
+                    ShShrU -> if k + s < n then Some(k + s) else None
+                    ShShrS -> Some(if k + s < n then k + s else n - 1)
+            OpExt(signed, _) -> if from != ScW then None else if k < 32 then Some(k) else if signed then Some(31) else None
+            OpTrunc(_, _) -> if from == ScX then Some(k) else None
+            _ -> None
+    end bit_from
+end Selector
+
+// The number of the lowest bit set in `k`, which is not 0.
+private bit_number(k: u64) -> u32
+    var n: u32 = 0
+
+    while ((k >> u64(n)) & 1) == 0
+        n += 1
+
+    n

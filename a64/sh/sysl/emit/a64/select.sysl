@@ -44,6 +44,7 @@ enum SFam
     SfCount
     SfPopcnt
     SfMinMax
+    SfMulHigh
     SfCmp
     SfSelect
     SfExt
@@ -175,6 +176,15 @@ struct Selector
     // The location of the IR operation being selected, as the IR had it; `loc` is that with the
     // locations of the operations selection folds into it fused in (D1479).
     src_loc: LocId = NOWHERE
+    // By IR `ValueId`: how many operands of picks it is. Its register holds it as its operation says for them.
+    named: Buf[u32] = buf()
+    // The IR operation being selected is volatile or atomic, and by MIR `InstId`, whether one was: its
+    // accesses stay as many as they are, and where they are (D2609).
+    steady: bool = false
+    fixed: Buf[bool] = buf()
+    // By IR `InstId`: how many conditions are still to read a comparison only conditions of its own block
+    // read (`share_comparisons`), or 0 for any other operation.
+    shared: Buf[u32] = buf()
 
     // -- types and values -------------------------------------------------------------------------
 
@@ -288,8 +298,42 @@ struct Selector
     // Pending IR operation `i` is folded into the instruction being selected, which covers it: it is
     // selected nowhere else, and its location is fused into the current one (D1479).
     fold(*self, i: InstId)
-        self.pending[i.ix()] = false
+        self.taken(i)
         self.loc = self.f.fuse(self.loc, self.src.inst_at(i).loc)
+
+    // A user has taken pending IR operation `i`, which waits on only where it is a comparison with more to come.
+    taken(*self, i: InstId)
+        if i.ix() < self.shared.len() && self.shared[i.ix()] > 1 then self.shared[i.ix()] -= 1 else self.pending[i.ix()] = false
+
+    // Emits `op`, which does nothing but set the flags, unless they are still what the same comparison of the
+    // same registers left them (D2610).
+    set_flags(*self, op: MOp, args: []const ValueId)
+        if !self.flags_stand(op, args) then self.emit0(op, args)
+
+    // Whether the flags are still what `op` of `args`, made not far back in this block, left them.
+    flags_stand(self, op: MOp, args: []const ValueId) -> bool
+        val insts = self.f.block_at(self.cur).insts
+        var k = insts.len()
+
+        while k > 0 && k + FLAGS_REACH > insts.len()
+            k -= 1
+
+            val n = self.f.inst_at(insts[k])
+
+            if n.op == op && n.args_len == u32(args.len)
+                var same = true
+
+                for j in 0..<args.len
+                    if self.f.arg(insts[k], u32(j)) != args[j] then same = false
+
+                if same then return true
+
+            val st = op_state(n.op)
+
+            if !st.sets.is_empty() || !st.clobbers.is_empty() then return false
+
+        false
+    end flags_stand
 
     // The pending operation defining IR value `v`, if it waits for its user.
     pending_def(self, v: ValueId) -> Option[InstId] = self.src.value_at(v).def match
@@ -403,7 +447,16 @@ struct Selector
 
     emit(*self, op: MOp, args: []const ValueId, results: []const RegClass) -> InstId
         self.emitted += 1
-        self.f.inst(self.cur, op, args, results, [], 0, "", self.loc)
+
+        val i = self.f.inst(self.cur, op, args, results, [], 0, "", self.loc)
+
+        if self.steady
+            while self.fixed.len() < i.ix()
+                self.fixed.push(false)
+
+            self.fixed.push(true)
+
+        i
 
     emit1(*self, op: MOp, args: []const ValueId, c: RegClass) -> ValueId = self.f.inst_at(self.emit(op, args, [c])).result(0)
 
@@ -492,6 +545,18 @@ struct Selector
         // A subtraction from 0 reads the zero register, which `neg` and `negs` are.
         if (k == AlSub || k == AlSubs) && self.imm(x) == Some(0) then return self.emit1(MNeg(sz, SkLsl, k == AlSubs, 0), [self.reg(y)], class_of(sz))
 
+        // An operand extended from 32 bits, perhaps shifted, is extended by the operation (D2600): the second,
+        // or either of an `add`.
+        if sz == SzX && (k == AlAdd || k == AlSub)
+            self.extended(y) match
+                Some(e) -> return self.emit1(MAluX(k == AlSub, e.signed, e.amount), [self.reg(x), self.reg(e.from)], RcGpr64)
+                None -> ()
+
+            if k == AlAdd
+                self.extended(x) match
+                    Some(e) -> return self.emit1(MAluX(false, e.signed, e.amount), [self.reg(y), self.reg(e.from)], RcGpr64)
+                    None -> ()
+
         val rx = self.reg(x)
         val ry = self.reg(y)
 
@@ -506,24 +571,34 @@ struct Selector
         self.imm(b) match
             Some(v) ->
                 if is_arith_imm(v)
-                    self.emit0(MCmpI(sz, v), [self.reg(a)])
+                    self.set_flags(MCmpI(sz, v), [self.reg(a)])
                     return
 
                 val neg = negate(v, n)
 
                 if v != 0 && neg != v && is_arith_imm(neg)
-                    self.emit0(MCmnI(sz, neg), [self.reg(a)])
+                    self.set_flags(MCmnI(sz, neg), [self.reg(a)])
                     return
             None -> ()
 
         val ra = self.reg(a)
+
+        if sz == SzX
+            self.extended(b) match
+                Some(e) ->
+                    val rm = self.reg(e.from)
+
+                    self.emit0(MCmpX(e.signed, e.amount), [ra, rm])
+                    return
+                None -> ()
+
         val rb = self.reg(b)
 
-        self.emit0(MCmp(sz, SkLsl, 0), [ra, rb])
+        self.set_flags(MCmp(sz, SkLsl, 0), [ra, rb])
     end cmp
 
     // Emits comparison `i` (an IR `cmp` or `cmp.borrow`) and answers the condition its result is true
-    // under. A constant first operand is swapped to the second.
+    // under. A constant first operand is swapped to the second, and so is one the comparison may extend.
     compare(*self, i: InstId) -> Cond
         val cc = self.src.inst_at(i).op match
             OpCmp(cc) -> cc
@@ -532,7 +607,17 @@ struct Selector
         val b = self.arg(i, 1)
         val sz = self.sz(self.aty(i, 0))
         val saved = self.enter(i)
-        val swap = self.imm(a).is_some() && self.imm(b).is_none()
+
+        // An `and` compared with 0 is `tst` (D2606).
+        self.test_at(i) match
+            Some(j) ->
+                val c = self.test(i, j)
+
+                self.leave(saved)
+                return c
+            None -> ()
+
+        val swap = self.imm(b).is_none() && (self.imm(a).is_some() || (self.extension(a).is_some() && self.extension(b).is_none()))
         val joined = (cc == CcEq || cc == CcNe) && self.imm(b) == Some(0) && self.same_all(a, sz)
 
         if joined then () else if swap then self.cmp(sz, b, a) else self.cmp(sz, a, b)
@@ -542,20 +627,39 @@ struct Selector
     end compare
 
     // Sets the flags so that the returned condition holds exactly when the `i1` `v` is 1: a pending
-    // comparison is folded; anything else is compared with zero.
+    // comparison is folded, and so is a chain of them (`conds.sysl`); a pending `not` inverts the condition
+    // and is no instruction (D2598); anything else is compared with zero.
     cond_of(*self, v: ValueId) -> Cond
+        val (x, inverted) = self.strip_nots(v)
+        val c = self.flags_of_cond(x)
+
+        if inverted then invert(c) else c
+
+    // `cond_of` a value that is no waiting `not`.
+    private flags_of_cond(*self, v: ValueId) -> Cond
         self.pending_def(v) match
             Some(i) ->
                 if compares(self.src.inst_at(i).op)
-                    self.pending[i.ix()] = false
+                    self.taken(i)
 
                     return if self.src.inst_at(i).op is OpFCmp(_, _, _) then self.fcompare(i) else self.compare(i)
+
+                self.joined(v) match
+                    Some(c) -> return c
+                    None -> ()
+
+                if self.low_bit(i)
+                    self.fold(i)
+                    self.set_flags(MTstI(self.sz(self.aty(i, 0)), 1), [self.reg(self.arg(i, 0))])
+
+                    return CoNe
             None -> ()
 
         val r = self.reg(v)
 
         self.emit0(MCmpI(SzW, 0), [r])
         CoNe
+    end flags_of_cond
 
     // Emits float comparison `i` (an IR `fcmp`) and answers the one condition its result is true under
     // (D367). After `fcmp a, b` twelve of the fourteen predicates are a condition of the flags. `one`
@@ -586,7 +690,7 @@ struct Selector
     // The addressing mode and its operands for an access of `bytes` bytes at IR pointer `p`: an
     // `addr` folds into its frame object, a `ptr.add` of a constant into the offset (of a frame object
     // too), a `ptr.add` of an index into the register-offset form, scaled when the index is shifted or
-    // multiplied by the access size.
+    // multiplied by the access size and extended when it is an extension of 32 bits.
     address(*self, p: ValueId, bytes: u32) -> (AMode, Buf[ValueId])
         var ops: Buf[ValueId] = buf()
 
@@ -628,6 +732,16 @@ struct Selector
                             val (sh, idx) = self.scaled(off, bytes)
 
                             ops.push(self.reg(base))
+
+                            // An index extended from 32 bits is extended by the access (D2600).
+                            self.extension(idx) match
+                                Some((x, signed)) ->
+                                    self.fold(x)
+                                    ops.push(self.reg(self.arg(x, 0)))
+
+                                    return (AmExt(signed, sh), ops)
+                                None -> ()
+
                             ops.push(self.reg(idx))
 
                             return (AmIdx(sh), ops)
@@ -679,7 +793,18 @@ struct Selector
     select(*self, i: InstId) -> string
         val before = self.emitted
 
-        if i.ix() < self.chosen.len() && self.chosen[i.ix()] != NO_ID && self.select_picked(i, self.picked[usize(self.chosen[i.ix()])])
+        // A chain of comparisons is dearer as the operations it is made of, whatever forms they take.
+        if self.chain_value(i)
+            self.by_hand += self.emitted - before
+            return ""
+
+        // So is the extension of a sign, as two shifts or as a load and what follows it.
+        if self.sign_extension(i)
+            self.by_hand += self.emitted - before
+            return ""
+
+        // So is a `tst`, as an `and`, a 0 and a comparison of the two.
+        if self.test_at(i).is_none() && i.ix() < self.chosen.len() && self.chosen[i.ix()] != NO_ID && self.select_picked(i, self.picked[usize(self.chosen[i.ix()])])
             self.by_rule += self.emitted - before
             return ""
 
@@ -761,6 +886,7 @@ struct Selector
             OpShift(_, _) -> a0(SfShift)
             OpCount(k) -> if k == CtRotl || k == CtRotr then a0(SfRotate) else if k == CtPopcnt then a0(SfPopcnt) else a0(SfCount)
             OpMinMax(_) -> a0(SfMinMax)
+            OpMulHigh(_) -> a0(SfMulHigh)
             OpCmp(_) -> a0(SfCmp)
             OpSelect -> SKey(SfSelect, self.cls(self.aty(i, 1)))
             OpExt(_, _) -> a0(SfExt)
@@ -939,6 +1065,13 @@ select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], picks: 
     var c = Selector(m, f, g, vals, zext, blocks, uses, use_block, pending, g.entry(), NOWHERE, buf(), buf(), pats, own, None, 0, "",
         chosen, picks, rules)
 
+    c.shared = share_comparisons(&c, order)
+    c.named = buf_filled(f.values.len(), 0)
+
+    for p in picks
+        for v in p.ops
+            c.named[v.ix()] += 1
+
     // Every block is made first, in reverse postorder, so a branch may name one selected after it.
     for b in order
         val blk = f.block_at(b)
@@ -976,6 +1109,7 @@ select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], picks: 
 
             c.loc = n.loc
             c.src_loc = n.loc
+            c.steady = is_steady(n.op)
 
             val err = c.select_or_drop(i)
 
@@ -996,10 +1130,79 @@ select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], picks: 
         if c.pending[k] then g.drop_loc(f.insts[k].loc)
 
     g.regions[0] = Region(None, c.order, "")
+
+    // Where nothing is optimised every access stays its own, at its own place in the source.
+    if !rules.is_empty() then pair_accesses(g, c.fixed)
+
     Ok((g, c.by_rule, c.by_hand))
 end select_counted
 
-// Whether IR operation `i` of block `b` waits for its user: pure, one result, used once, in `b`.
+// How far back `set_flags` looks for the comparison that set the flags.
+val FLAGS_REACH: usize = 16
+
+// The integer comparisons more than one operation reads, every one of them a `select` or a `br.if` of the
+// comparison's own block reading it as its condition, each with how many (D2610): by IR `InstId`, 0 for any other
+// operation. Such a comparison is made where it is read — once, while nothing between writes the flags — and
+// never put in a register to be compared again: a wide `select` is a `cmp` and a `csel` a limb. Its operands
+// are read more than once by that, so they are counted once more and each is in a register before.
+private share_comparisons(c: *Selector, order: Buf[BlockId]) -> Buf[u32]
+    val f = c.src
+    var shared: Buf[u32] = buf_filled(f.insts.len(), 0)
+
+    for b in order
+        var read: Buf[InstId] = buf()
+
+        for i in f.block_at(b).insts
+            val op = f.inst_at(i).op
+
+            if op != OpSelect && op != OpBrIf then continue
+
+            f.value_at(f.arg(i, 0)).def match
+                DResult(d, _) ->
+                    if f.inst_at(d).block == b && f.inst_at(d).op is OpCmp(_) && c.cls(f.type_of(f.arg(i, 0))) == ScBool
+                        if shared[d.ix()] == 0 then read.push(d)
+
+                        shared[d.ix()] += 1
+                _ -> ()
+
+        for d in read
+            if shared[d.ix()] < 2 || shared[d.ix()] != c.uses[f.inst_at(d).result(0).ix()] then shared[d.ix()] = 0
+            else
+                val mask = lone_mask(c, b, d)
+
+                for v in f.args(if mask.is_some() then mask.unwrap() else d)
+                    c.uses[v.ix()] += 1
+
+    shared
+end share_comparisons
+
+// The `and` that comparison `d` of block `b` compares with 0, where `d` alone reads it: it waits, and what the
+// `tst`s of `d`'s readers read is its two operands. One of a constant no `tst` holds is none: the constant would be
+// made again for each reader.
+private lone_mask(c: *Selector, b: BlockId, d: InstId) -> Option[InstId]
+    val z = c.with_zero(d) match
+        Some(z) -> z
+        None -> return None
+
+    if c.uses[z.v.ix()] != 1 then return None
+
+    val j = c.src.value_at(z.v).def match
+        DResult(j, _) -> j
+        _ -> return None
+
+    if c.src.inst_at(j).block != b || c.src.inst_at(j).op != OpBit(BwAnd) then return None
+
+    val (_, y) = c.and_sides(j)
+
+    if c.imm(y).is_some() && c.mask_imm(y, z.sz).is_none() then None else Some(j)
+end lone_mask
+
+// Whether the accesses of IR operation `op` stay as they are: it is volatile, or it synchronises, as every
+// atomic does.
+private is_steady(op: Op) -> bool = (desc(op).effects & EFF_SYNC) != 0
+
+// Whether IR operation `i` of block `b` waits for its user: pure, one result, used once, in `b`, or a
+// comparison `share_comparisons` found.
 private deferred(c: *Selector, b: BlockId, i: InstId) -> bool
     val n = c.src.inst_at(i)
 
@@ -1007,6 +1210,8 @@ private deferred(c: *Selector, b: BlockId, i: InstId) -> bool
 
     // A link of a chain stands right after the one whose carry it takes, where C still holds it (D2538).
     if n.op is OpCarry(_, _) then return false
+
+    if c.shared[i.ix()] != 0 then return true
 
     val r = n.result(0)
 
