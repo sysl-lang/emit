@@ -1035,6 +1035,41 @@ effects (D400); a rotated latch that holds moves as one branch, which is block p
 nothing but compute and call functions that only compute, has its first trips written out before it, where a trial
 session shows that every one of those calls is then shared or leaves the outer loop. It unrolls for no other reason.
 
+**A function's calls of itself. Decided and written (Claude, 2026-12-25, D2583–D2588), in `opt/`'s
+`self_calls.sysl`.** The skeleton pass `selfcalls` runs between `promote` and `rotate`, at `-O1` and `-O2`. A call a
+function makes of itself, whose answer it then returns, is another trip of a loop round the body. So is one whose
+answer is first joined to other integers by operations of one kind, which may be done in any order: sums and differences,
+products, one bitwise operation, or one `min` or `max`.
+
+```
+func @f(%n: i32) -> i32 {              func @f(%n: i32) -> i32 {
+    %c = cmp.slt %n, i32 2                 %v, %total = loop 'self (%n.1 = %n, %acc = i32 0) -> (i32, i32) {
+    if %c {                                    %c = cmp.slt %n.1, i32 2
+        ret %n                                 if %c {
+    }                                              break 'self %n.1, %acc
+    %a = sub.poison.s %n, i32 1                }
+    %x = call @f(%a)              =>           %a = sub.poison.s %n.1, i32 1
+    %b = sub.poison.s %n, i32 2                %x = call @f(%a)
+    %y = call @f(%b)                           %b = sub.poison.s %n.1, i32 2
+    %z = add.poison.s %x, %y                   %acc.1 = add.wrap %acc, %x
+    ret %z                                     continue 'self %b, %acc.1
+}                                          }
+                                           %z = add.wrap %total, %v
+                                           ret %z
+                                       }
+```
+
+Nothing with an effect may stand between the call and the `ret` (D2584). The numbers are gathered in the mode that wraps,
+since they are added in another order (D2585), and a sum of floats is never one. A function whose slots' addresses get
+out, that has an `alloca`, that is `weak` or variadic, or that is `inline.never` and calls what may return twice keeps
+its calls (D2586, D2587).
+
+**Copying a loop's body for speed. Decided and written (Claude, 2026-12-25, D2592–D2596), in `opt/`'s
+`spread.sysl`.** The skeleton pass `spread` runs at `-O2` only, last before `egraph`. An innermost loop of a few known trips is
+written whole, 128 operations at most. One that ends in a test of a counter against a limit goes four or two trips at a
+time, 64 operations at most, while more than that many are left, and the loop as it was follows for the rest. The second
+is judged by a trial session: a trip must cost an eighth less.
+
 **Locations carried round a loop. Decided and built (Claude, 2026-12-23, D2445–D2453), in `opt/`'s
 `carry.sysl`.** The skeleton pass `carry` runs between `rotate` and `egraph`. For `*out += a[i]` through a
 `restrict` pointer it leaves
@@ -1240,7 +1275,13 @@ A body of one block ending in its `ret` is spliced straight in; any other is a `
 are `break`s (D874). Never inlined: a callee that is `weak` (D2182), `inline.never`, variadic, or holds a `tail call`;
 a `tail call` site; an edge inside a component (D875). An exported or address-taken callee is inlined
 and kept; removal decides what goes (D876). Each body's locations name a new inlined scope (D877,
-`ir.md` § Source locations). `-O2`'s queue and its growth budget are not built.
+`ir.md` § Source locations).
+
+**Decided (Claude, 2026-12-25, D2589–D2591):** at `-O2` a trial that makes the caller longer may stand too: where a run of the
+caller, an operation in a loop counting eight times for each loop round it, costs less by at least as much as the
+code is longer; by at most 120 a caller; and while the module has not grown by 30 in the hundred of what it costs,
+and 120. A callee called in a loop is a candidate whatever its arguments are. This stands in place of D266's queue: the
+callers are walked callees first and spend the module's share as they come.
 
 **Decided (Claude, 2026-12-24, D2465–D2469):** the price above is the call's own, so a call it refuses is **tried**
 at `-O1` as well, with no growth allowed. Where an argument tells the optimiser something (a number, a null, a struct by
@@ -1277,7 +1318,9 @@ VPlan is a decade-long rewrite of the first.
   vector forms, derived at level 0 like any other. This is the approach of Diospyros and Isaria,
   and it removes the cost guess.
 - **Loop vectorisation is a skeleton pass judged by trial**, as inlining is: build the widened
-  body, extract both, and compare cost times trip count.
+  body, extract both, and compare cost times trip count. **Decided (Claude, 2026-12-25, D2596):** it runs
+  after `unroll` and before `spread`, so it is given the loop the program wrote, and `spread` copies the scalar loops
+  it left.
 - **The IR is ready and must stay so**: fixed vectors with `<n x i1>` masks (D16), reductions with
   an explicit `reassoc` permission, scalable vectors with an active length reserved (D11),
   recurrences and trip counts from (c), and dependence from (g). One addition is foreseen and not
@@ -1559,8 +1602,8 @@ form's cost and its size, and the growth budget; the graph and the rules are the
 - The driver's `-O0`, `-O1`, `-O2` and `-Os` map onto those fields. `--emit=ir` at a level prints
   the IR after the last IR-producing stage, which is also the seam the differential tests use.
 - **Decided (Claude, 2026-12-11, D286):** what exists so far is `opt` alone, with cmit's `-O0`,
-  `-O1` and `-O2` (the last given counts) and `--emit-ir` at a level. `-O2` runs `-O1`'s passes
-  until its own exist; `prefer`, `profile` and `-Os` are added with the first thing that reads
+  `-O1` and `-O2` (the last given counts) and `--emit-ir` at a level. `-O2` runs `-O1`'s passes,
+  `spread` besides (D2592), and inlines for speed (D2590); `prefer`, `profile` and `-Os` are added with the first thing that reads
   them, and `-Os` is refused until then. Each optimiser pass ends a pipeline stage of its own
   (`StPromoted`), checked like every other stage. cmit's run tests compile and run every program
   at `-O1` as well, in the interpreter and natively.

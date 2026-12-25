@@ -19002,3 +19002,162 @@ excess. *Size a union by its largest initialized member* — the bytes past the 
 **Where cmit differs from clang:** `double _Complex z = {1, 2}` is refused, where clang takes the two as its parts;
 `int x = { {1, 2}, 3 }` draws no word about its braces; and for an anonymous struct alone with a flexible array
 only the nesting is told under `-pedantic-errors`.
+
+## D2583. A function's tail call of itself is a trip of a loop, in a pass of its own
+*2026-12-25 · `opt/…/self_calls.sysl`, `manager.sysl`, `backend/…/pipeline.sysl` (`StLooped`) · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-25, D2583)*
+
+**Question:** nothing in EMIT made a loop of `return f(n - 1)`, or of a `tail call` of the function itself. Where is that done?
+**Choice:** the skeleton pass `selfcalls`, after `promote` and before `rotate`, at `-O1` and `-O2`. The body becomes a
+`loop` that carries the parameters some such call changes; the call becomes `continue`. A `tail call` of itself is one too.
+**Alternatives:** *in the back end, as a jump to the entry* — no loop pass, session or inliner would see the loop.
+*In the inliner* — recursion is what it must refuse. *Before `promote`* — most locals are still slots, and a slot
+whose address is taken for its load would have to be told from one that gets out.
+**Why:** after it the loop is like any other: rotated, its invariants moved, its counter reduced.
+**Revisit when:** mutual recursion of two functions is worth one loop.
+
+## D2584. What may stand between the call and the `ret`
+*2026-12-25 · `opt/…/self_calls.sysl` (`trip_of`) · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-25, D2584)*
+
+**Question:** the way from the call to the `ret` often holds something. What does not stop the call being a trip?
+**Choice:** the one way that chooses nothing is followed, 32 operations at most, through `br`, `yield` and `break`.
+It may hold operations with no effect that do not read the answer (done before the next trip), joins of the answer
+(D2585), ends of slots, and `assume`s, which are dropped. A load, a store, volatile or not, an atomic, a call and
+an operation that may trap each keep the call.
+**Alternatives:** *a load whose memory the callee cannot write* — the callee may also never return, and a load
+moved before it could then be undefined behaviour the program did not have. *A choice on the way, copied into the loop*
+— each side would need the same proof, for a shape front ends rarely write.
+**Revisit when:** a load can be proved safe to run early where this pass runs.
+
+## D2585. What is joined to the answer is gathered, in the mode that wraps
+*2026-12-25 · `opt/…/self_calls.sysl` (`join_of`, `join_identity`) · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-25, D2585)*
+
+**Question:** `return n * f(n - 1)` and `return f(n - 1) + f(n - 2)` do something after the call. When is it still a trip?
+**Choice:** where it is an operation on integers that is associative and commutative: `add`, `mul`, `and`, `or`,
+`xor`, `min`, `max`, and `sub` with the answer on its left, which adds an opposite. The loop carries what was
+gathered, from the operation's identity on. `add`, `sub` and `mul` are taken in a mode that wraps or gives poison
+and are written wrapping: the numbers are added in another order, so a partial sum may overflow where none of the program's
+did, and in `poison` that would be a wrong answer. Where the program's did overflow its answer was poison, which any number refines.
+**Refused:** `trap` and `flag`, which say something of each step; floating point, whose sums depend on their order;
+vectors; `n - f(n - 1)`, whose sign turns each trip; an answer joined to itself.
+**Alternatives:** *keep `poison` and prove the range* — it seldom can be. *Carry a sign for `n - f()`* — a product a
+trip for a shape that is rare.
+
+## D2586. No slot's address may get out of a function whose calls become trips
+*2026-12-25 · `opt/…/self_calls.sysl` (`trips_share`) · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-25, D2586)*
+
+**Question:** each activation has slots of its own, and the loop has one set. When can the program tell?
+**Choice:** only where an address outlives its activation's own use of it: given to a call (the self call among them), stored,
+returned, chosen between, carried by a block, or made a number. A function with such a slot keeps its calls. A slot
+used only in place is shared: a trip that reads what it did not write read bytes nobody wrote, which may be anything.
+`alloca`, `stack.save`, a struct passed by value and one given back in memory keep the calls as well.
+**Alternatives:** *end each slot at the `continue`* — it makes the escape no safer, and costs the back end a move.
+
+## D2587. Which functions, by what they are declared
+*2026-12-25 · `opt/…/self_calls.sysl` (`trips_share`, `trips_of`) · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-25, D2587)*
+
+**Choice:** exported and `inline.always` functions, and those with `noalias` parameters, as any other. Not a `weak` one: the
+name may mean another body, and the call is of the name. Not a variadic one. An `inline.never` one unless it calls
+something this module does not define, a `weak` function or a pointer: that is how a function that calls `setjmp`
+is marked (D2470), and a `longjmp` would come back to a trip that is gone. A `tail call` in a function with a `noalias`
+parameter stays, since the promise ends there and would last through the loop. A call by an alias's name stays.
+**Alternatives:** *refuse every `inline.never` function* — it says the body is not to be copied, and none is.
+
+## D2588. One thing is gathered, and joined once after the loop
+*2026-12-25 · `opt/…/self_calls.sysl` (`trips_of`, `self_calls_func`) · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-25, D2588)*
+
+**Question:** a function may join with `+` on one path and `*` on another, and has several `ret`s.
+**Choice:** the kind most of its calls have is gathered, the first met of a tie; calls with another kind stay calls, and one that
+joins nothing gives on what was gathered. Every `ret` is a `break` with its value and what was gathered, and the join
+stands once, after the loop.
+**Alternatives:** *a join at each `ret`* — more code, and an exit that holds an operation is no test `rotate` turns. *Gather a
+factor and a sum together, as GCC does* — two operations a trip for every such function; when a program shows the need.
+
+## D2589. What `-O2`'s budgets did, and what a run costs
+*2026-12-25 · `opt/…/inline.sysl` (`running_cost`, `op_depths`, `runs_of`) · `optimizer.md` § (e) Inlining · Decided (Claude, 2026-12-25, D2589) · amends D286*
+
+**Question:** `-O2` had larger budgets than `-O1` and gave nearly the same code. Why?
+**Found, by reading the code:** every step taken had to leave the code no longer, at either level. The larger reach (8
+for 4) and the trials (6 for 3) let more bodies be asked about, and the rule that a trial may not grow the caller refused them.
+`alternatives`, `depth`, `nodes` and `partitions` change something only in a function that reaches `-O1`'s cap. `trips`
+and `copied` serve only loops of calls that leave a loop (D2543). Nothing weighed how often code runs.
+**Choice:** what a run costs is each operation's cost times eight for each loop round it, four at most, as the back
+end weighs blocks. That and a budget to grow by are what `-O2` has and `-O1` does not (D2590, D2592).
+**Alternatives:** *raise the counts again* — they are not what stops it.
+
+## D2590. At `-O2` a caller may grow by what a run of it saves
+*2026-12-25 · `opt/…/inline.sysl` (`tried`, `saves`), `graph.sysl` (`Budget.growth`, `share`) · `optimizer.md` § (e) Inlining · Decided (Claude, 2026-12-25, D2590) · supersedes D266's queue*
+
+**Choice:** a trial that makes the caller longer stands where a run of the caller costs less by at least as much, the
+callees' own bodies counted in the calls; where it grows by at most 120; and while the module has room, 30 in the hundred of
+its cost and 120 besides, spent in the order callers are walked. `-O1` grows nothing, as before.
+**Alternatives:** *D266's queue by benefit per byte* — each step would make the trials of every caller above it again.
+*Growth by the callee's size alone, as LLVM* — it does not see that a loop's call matters and another does not.
+**Revisit when:** profiles exist (D271's `profile`), or the module's room is seen to go to the wrong callers.
+
+## D2591. A callee called in a loop is asked about at `-O2`, a recursive one never for speed
+*2026-12-25 · `opt/…/inline.sysl` (`candidates`, `saves`) · `optimizer.md` § (e) Inlining · Decided (Claude, 2026-12-25, D2591)*
+
+**Question:** D2467 asks only where an argument tells the optimiser something. In a loop the call itself is what costs.
+**Choice:** where code may grow, a call in a loop is reason enough. Code never grows for a callee that can reach
+itself: the body replaces one call of many, and what it saves is counted as if it were all of them.
+**Alternatives:** *inline recursion a few levels deep, as GCC does at `-O3`* — D2583 takes the calls that can go for good.
+
+## D2592. A small loop of known trips is written whole at `-O2`
+*2026-12-25 · `opt/…/spread.sysl`, `unroll.sysl` (`known_trips`), `backend/…/pipeline.sysl` (`StSpread`) · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-25, D2592)*
+
+**Choice:** the skeleton pass `spread`. An innermost loop of one block, with no call and no stack operation in it, whose trips are found
+by running its constants, is written a trip at a time where all the trips are 128 operations or fewer, and stands so where
+the session then finds that no loop is left. A function's copies are 512 operations at most.
+**Alternatives:** *judge the whole by its cost too* — what is left has no loop to compare with, and going round costs three
+operations a trip, which 128 operations of code are worth. *Widen D2543's pass* — that one is for `-O1`, and does not grow
+code but where calls leave.
+
+## D2593. The bodies callers receive are not spread
+*2026-12-25 · `opt/…/manager.sysl` (`copy_passes_of`), `inline.sysl` · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-25, D2593)*
+
+**Choice:** the inliner's copies and trials run every pass of the level but `spread`. A copied body would be counted at four
+times its size, and in the caller the trips may be known. Vectorisation belongs on the same list, for the same reason.
+
+## D2594. A loop with a counted end goes several trips at a time, and the loop itself does the rest
+*2026-12-25 · `opt/…/module.sysl` (`Folder.strided`), `spread.sysl` (`stride_of`) · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-25, D2594)*
+
+**Question:** how is a loop whose trips only the program knows unrolled, where nothing may be assumed of its limit?
+**Choice:** a loop of four trips, or two, each trip without its test, entered and repeated only while each of those tests
+would have gone on; then the loop as it stood. For a limit `n` and a step `d`, the first goes on while the counter stands
+to `n - 4d` as the test has it stand to `n`, and is not entered where `n - 4d` wraps, so no step in it can. A test
+that leaves at equality needs a step of one, and `n - i` more than four. The second loop always has a trip to
+make: it gives the results, and what the program does in a loop that is wrong or endless is its own doing.
+The limit and the first number are **frozen** for the guard: the program tests them after its first trip, which may never
+end, so a guard on poison would be undefined behaviour of EMIT's own making.
+**Alternatives:** *the odd trips first* — it needs the count, a division for a step that is no power of two, and a count
+that does not exist for a loop that never ends. *Keep every test* — it saves the branch back alone.
+**Not taken:** a counter that is a pointer, a counter widened before its test, a limit the loop changes.
+
+## D2595. Several trips at a time must cost an eighth less each, and trips that wait for one another are not asked about
+*2026-12-25 · `opt/…/spread.sysl` (`pays`, `waits`, `forms_of`) · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-25, D2595)*
+
+**Choice:** the session optimises the function with its loops as they stand, and with the copies, all of a function's
+loops in one trial. Four at a time is kept where the operations of a trip cost an eighth less, else two is tried. No
+loop goes past 64 operations of copies. One whose trip starts from the last one's product, quotient, float or load is
+left: the processor waits for that and the rest is done meanwhile.
+**Alternatives:** *a threshold on size alone, as LLVM's* — it unrolls loops whose steps do not fold. *Split a sum in four* —
+it would help a slow integer product, and belongs with vectorisation.
+**To be measured:** the eighth, the 64 and the 128 are first values, chosen without a run.
+
+## D2596. Vectorisation runs after `unroll` and before `spread`
+*2026-12-25 · `opt/…/manager.sysl` (`passes_of`) · `optimizer.md` § (f) Vectorisation · Decided (Claude, 2026-12-25, D2596)*
+
+**Question:** a loop unrolled first is no loop a vectoriser knows, and one vectorised first may still want unrolling.
+**Choice:** `unroll`, which takes calls out of loops at both levels and never touches a loop without one; then the loop
+vectoriser; then `spread`, on what is still scalar; then the session. The vectoriser's loop for the odd trips goes round
+fewer times than a vector holds, so `spread` should leave it.
+**Alternatives:** *write short loops whole first* — there is no SLP yet to find the vectors again. When D268's rules do, this order is reviewed.
+
+## D2597. `unroll` leaves a loop that goes round before the end of its body
+*2026-12-25 · `opt/…/unroll.sysl` (`goes_round_early`) · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-25, D2597) · amends D2543*
+
+**Question:** a copy of a trip stands in a `block`, and a `continue` inside an `if` of it would name that `block`.
+**Choice:** such a loop is not copied, by `unroll` or by `spread`. Before, `unroll` would have written a `continue` of
+a `block`, which the verifier refuses.
+**Alternatives:** *each copy in a `block` of its own, left where the next begins* — sound, and more than the loops cmit writes
+need: its `for` leaves the body's `block` instead.
