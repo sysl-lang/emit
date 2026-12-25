@@ -19019,6 +19019,9 @@ reports a call that breaks one (D2626), and a definition that plainly breaks one
 **Alternatives:** *infer only* — nothing can be inferred of a function in another unit, which is where the promise
 is worth most. *`const` with a pointer as no effects, as LLVM's `memory(none)`* — programs do read through it, and
 the cost of allowing it is only a call's place among the writes.
+**What it gains:** a loop calling three such functions of another unit retires 160 million instructions at -O1 and
+-O2 where it took 440 million, and clang's takes 20 and 16. The rest is that a call is not moved out of a loop whose
+body may not run, which clang gets by testing for that before the loop. The bench's objects do not change.
 **Revisit when:** units are optimised together, and a promise can be checked against a body elsewhere.
 
 ## D2626. A call is held to its function's `effects`, and breaking them is undefined behaviour
@@ -19030,7 +19033,10 @@ environment change, exposure, trap and way out is checked against what every suc
 the call made itself is its own. The report names the function, the effect and the object.
 **Alternatives:** *check in the verifier* — a body may be written to break a promise only on a path not taken.
 *A run-time check in compiled code* — it would need the interpreter's memory.
-**Revisit when:** the check's cost shows in validation.
+**Cost:** `cmit -O2 --validate` retires 3.8% more instructions over the 15 bench programs and four of the corpus,
+11.8% at worst, for a program that does little but call (`fib`); 1.3% is there with no call held. Summaries give
+most functions fewer than all effects (D2541), so most calls are held, whether or not the C promised anything.
+**Revisit when:** a run needs more calls held at once than it can log writes for.
 
 ## D2627. A visible body is believed over its declaration
 *2026-12-25 · `opt/…/summary.sysl` · `optimizer.md` § (e) · Decided (Claude, 2026-12-25, D2627)*
