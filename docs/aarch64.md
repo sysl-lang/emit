@@ -345,6 +345,9 @@ An extension from 32 to 64 bits costs nothing where:
   finds that instruction. An argument, a call's result and a block's parameter are not such values, since the
   calling convention leaves their upper halves undefined.
 
+A shift left and an arithmetic shift right by the same constant, which is how legalisation extends the sign of a
+narrow value, are one `sbfx` (`sxtb`, `sxth`), or the load's own extension where they read a loaded value.
+
 **Decided (Claude, 2026-12-25, D2600–D2602).**
 
 ### Pairs

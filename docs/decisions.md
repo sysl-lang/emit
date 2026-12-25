@@ -19048,7 +19048,9 @@ load or the narrowing has done it.
 
 **Question:** what does `(long)*p` cost?
 **Choice:** one instruction, `ldrsw` and its kin, where the extension is the load's only reader. The load stays
-where it is and reads the same bytes, so a volatile one may be it too; an atomic one is left alone.
+where it is and reads the same bytes, so a volatile one may be it too; an atomic one is left alone. A byte or a
+half is held in 32 bits, its extension written by legalisation as `shl` and `shr.s` by one constant: selection
+reads the two as one extension, `ldrsb` or `ldrsh` of a load and one `sbfx` of anything else, before the picks.
 **Alternatives:** *move the load to its extension* — it would cross stores.
 
 ## D2603. The high half of a product is an IR operation, and a row says which target has it
