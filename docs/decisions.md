@@ -19050,8 +19050,9 @@ trip for a shape that is rare.
 returned, chosen between, carried by a block, or made a number. A function with such a slot keeps its calls. A slot
 used only in place is shared, and **ended before each `continue`** (`slot.end`, D2554), whether the answer is gathered or not:
 every slot whose address the function takes, on every way back, last before the `continue`. An end the program
-has between the call and the `ret` is that one. `alloca`, `stack.save`, a struct passed by value and one given
-back in memory keep the calls as well.
+has between the call and the `ret` is that one. `alloca`, `stack.save` and a struct passed by value keep the calls
+as well. A struct given back in memory does not: its place is a parameter, and where it is one of the
+function's own slots the address got out.
 **Alternatives:** *share the slots with no end* — a trip that reads by `load.indet` what it has not written is
 promised some value, and would be given what the last trip stored. Poison that was stored is read as
 poison, and a rule may use it: the fault D2655 found where slots share a place. *End only what the program reads by `load.indet`* —
