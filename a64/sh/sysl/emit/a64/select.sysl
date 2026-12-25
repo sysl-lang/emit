@@ -175,6 +175,8 @@ struct Selector
     // The location of the IR operation being selected, as the IR had it; `loc` is that with the
     // locations of the operations selection folds into it fused in (D1479).
     src_loc: LocId = NOWHERE
+    // By IR `ValueId`: a pick reads it, so its register holds it as its operation says.
+    named: Buf[bool] = buf()
 
     // -- types and values -------------------------------------------------------------------------
 
@@ -492,6 +494,18 @@ struct Selector
         // A subtraction from 0 reads the zero register, which `neg` and `negs` are.
         if (k == AlSub || k == AlSubs) && self.imm(x) == Some(0) then return self.emit1(MNeg(sz, SkLsl, k == AlSubs, 0), [self.reg(y)], class_of(sz))
 
+        // An operand extended from 32 bits, perhaps shifted, is extended by the operation (D2600): the second,
+        // or either of an `add`.
+        if sz == SzX && (k == AlAdd || k == AlSub)
+            self.extended(y) match
+                Some(e) -> return self.emit1(MAluX(k == AlSub, e.signed, e.amount), [self.reg(x), self.reg(e.from)], RcGpr64)
+                None -> ()
+
+            if k == AlAdd
+                self.extended(x) match
+                    Some(e) -> return self.emit1(MAluX(false, e.signed, e.amount), [self.reg(y), self.reg(e.from)], RcGpr64)
+                    None -> ()
+
         val rx = self.reg(x)
         val ry = self.reg(y)
 
@@ -517,13 +531,23 @@ struct Selector
             None -> ()
 
         val ra = self.reg(a)
+
+        if sz == SzX
+            self.extended(b) match
+                Some(e) ->
+                    val rm = self.reg(e.from)
+
+                    self.emit0(MCmpX(e.signed, e.amount), [ra, rm])
+                    return
+                None -> ()
+
         val rb = self.reg(b)
 
         self.emit0(MCmp(sz, SkLsl, 0), [ra, rb])
     end cmp
 
     // Emits comparison `i` (an IR `cmp` or `cmp.borrow`) and answers the condition its result is true
-    // under. A constant first operand is swapped to the second.
+    // under. A constant first operand is swapped to the second, and so is one the comparison may extend.
     compare(*self, i: InstId) -> Cond
         val cc = self.src.inst_at(i).op match
             OpCmp(cc) -> cc
@@ -532,7 +556,7 @@ struct Selector
         val b = self.arg(i, 1)
         val sz = self.sz(self.aty(i, 0))
         val saved = self.enter(i)
-        val swap = self.imm(a).is_some() && self.imm(b).is_none()
+        val swap = self.imm(b).is_none() && (self.imm(a).is_some() || (self.extension(a).is_some() && self.extension(b).is_none()))
         val joined = (cc == CcEq || cc == CcNe) && self.imm(b) == Some(0) && self.same_all(a, sz)
 
         if joined then () else if swap then self.cmp(sz, b, a) else self.cmp(sz, a, b)
@@ -542,20 +566,33 @@ struct Selector
     end compare
 
     // Sets the flags so that the returned condition holds exactly when the `i1` `v` is 1: a pending
-    // comparison is folded; anything else is compared with zero.
+    // comparison is folded, and so is a chain of them (`conds.sysl`); a pending `not` inverts the condition
+    // and is no instruction (D2598); anything else is compared with zero.
     cond_of(*self, v: ValueId) -> Cond
+        val (x, inverted) = self.strip_nots(v)
+        val c = self.flags_of_cond(x)
+
+        if inverted then invert(c) else c
+
+    // `cond_of` a value that is no waiting `not`.
+    private flags_of_cond(*self, v: ValueId) -> Cond
         self.pending_def(v) match
             Some(i) ->
                 if compares(self.src.inst_at(i).op)
                     self.pending[i.ix()] = false
 
                     return if self.src.inst_at(i).op is OpFCmp(_, _, _) then self.fcompare(i) else self.compare(i)
+
+                self.joined(v) match
+                    Some(c) -> return c
+                    None -> ()
             None -> ()
 
         val r = self.reg(v)
 
         self.emit0(MCmpI(SzW, 0), [r])
         CoNe
+    end flags_of_cond
 
     // Emits float comparison `i` (an IR `fcmp`) and answers the one condition its result is true under
     // (D367). After `fcmp a, b` twelve of the fourteen predicates are a condition of the flags. `one`
@@ -586,7 +623,7 @@ struct Selector
     // The addressing mode and its operands for an access of `bytes` bytes at IR pointer `p`: an
     // `addr` folds into its frame object, a `ptr.add` of a constant into the offset (of a frame object
     // too), a `ptr.add` of an index into the register-offset form, scaled when the index is shifted or
-    // multiplied by the access size.
+    // multiplied by the access size and extended when it is an extension of 32 bits.
     address(*self, p: ValueId, bytes: u32) -> (AMode, Buf[ValueId])
         var ops: Buf[ValueId] = buf()
 
@@ -628,6 +665,16 @@ struct Selector
                             val (sh, idx) = self.scaled(off, bytes)
 
                             ops.push(self.reg(base))
+
+                            // An index extended from 32 bits is extended by the access (D2600).
+                            self.extension(idx) match
+                                Some((x, signed)) ->
+                                    self.fold(x)
+                                    ops.push(self.reg(self.arg(x, 0)))
+
+                                    return (AmExt(signed, sh), ops)
+                                None -> ()
+
                             ops.push(self.reg(idx))
 
                             return (AmIdx(sh), ops)
@@ -678,6 +725,11 @@ struct Selector
     // back session picked one for it, else by the hand rules.
     select(*self, i: InstId) -> string
         val before = self.emitted
+
+        // A chain of comparisons is dearer as the operations it is made of, whatever forms they take.
+        if self.chain_value(i)
+            self.by_hand += self.emitted - before
+            return ""
 
         if i.ix() < self.chosen.len() && self.chosen[i.ix()] != NO_ID && self.select_picked(i, self.picked[usize(self.chosen[i.ix()])])
             self.by_rule += self.emitted - before
@@ -938,6 +990,12 @@ select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], picks: 
 
     var c = Selector(m, f, g, vals, zext, blocks, uses, use_block, pending, g.entry(), NOWHERE, buf(), buf(), pats, own, None, 0, "",
         chosen, picks, rules)
+
+    c.named = buf_filled(f.values.len(), false)
+
+    for p in picks
+        for v in p.ops
+            c.named[v.ix()] = true
 
     // Every block is made first, in reverse postorder, so a branch may name one selected after it.
     for b in order

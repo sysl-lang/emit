@@ -1,0 +1,299 @@
+module sh.sysl.emit.a64
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.*
+
+// Conditions joined in the flags (`docs/aarch64.md § Conditions`, D2599): `a && b && …` and `a || b || …` of
+// comparisons as one `cmp` and a `ccmp` for each further one.
+//
+// `ccmp n, m, nzcv, c` compares where `c` holds and sets the flags to `nzcv` elsewhere. With `c` the condition
+// the chain so far holds under, an `and` goes on where it held, and elsewhere `nzcv` makes the next condition
+// fail; an `or` goes on where it failed, and elsewhere `nzcv` makes the next one hold. Either way the next
+// comparison's own condition says the whole chain so far, so a chain may mix the two in any order.
+//
+// Every comparison joined is one that waits for its user, so it is pure and used here alone: running it, or
+// not, where the source would have done the other is seen by nobody. What traps, reads memory or may raise a
+// floating-point flag that somebody reads never waits, so it is never moved into a chain. The `select`s
+// that `&&` and `||` become where the second side may be poison are chains too: a machine comparison of a
+// register holding anything is still a comparison, and where the first side has decided, its outcome is not
+// looked at.
+
+// Two conditions joined: both (`all`) or either, the first inverted where `inv`.
+private struct Joint
+    a: ValueId
+    b: ValueId
+    all: bool
+    inv: bool
+
+// One further condition of a chain: how `leaf` joins what is before it, and whether the outcome is inverted.
+private struct Step
+    leaf: ValueId
+    all: bool
+    flip: bool
+
+// A comparison ready to be made: every value it reads is in a register, and it holds under `cond`. `m` or the
+// constant `imm`, negated where `neg`, is the second operand; `float` the format of a floating-point one; `at`
+// the operation it is the instruction of.
+private struct Test
+    cond: Cond
+    sz: Sz
+    n: ValueId
+    m: Option[ValueId]
+    imm: u64
+    neg: bool
+    float: Option[Fz]
+    at: Option[InstId]
+
+// The most conditions a chain joins: each after the first holds a register or two until the chain is made.
+val JOIN_MOST: usize = 8
+
+// The flags `ccmp` leaves where it does not compare: the least four bits `c` holds for (`held`), or fails for.
+nzcv_where(c: Cond, held: bool) -> u8
+    for v in u8(0)..<16
+        if cond_holds(c, v) == held then return v
+
+    0
+
+impl Selector
+    // `v` without the waiting `not`s around it, and whether they invert it; nothing is folded. A waiting
+    // `freeze` is dropped too: its one reader reads the one value the machine computes, whatever it is.
+    private bare(self, v: ValueId) -> (ValueId, bool)
+        var x = v
+        var inverted = false
+
+        loop
+            val i = self.pending_def(x) match
+                Some(i) -> i
+                None -> return (x, inverted)
+
+            val op = self.src.inst_at(i).op
+
+            if op != OpNot && op != OpFreeze then return (x, inverted)
+
+            x = self.arg(i, 0)
+
+            if op == OpNot then inverted = !inverted
+    end bare
+
+    // `bare`, the `not`s folded into the instruction being selected.
+    strip_nots(*self, v: ValueId) -> (ValueId, bool)
+        val (x, inverted) = self.bare(v)
+        var at = v
+
+        while at != x
+            self.pending_def(at) match
+                Some(i) ->
+                    self.fold(i)
+                    at = self.arg(i, 0)
+                None -> at = x
+
+        (x, inverted)
+    end strip_nots
+
+    // The two conditions operation `i` joins, if it joins two: an `and` or an `or` of `i1`s, or a `select`
+    // between a condition and a constant one.
+    private joint_at(self, i: InstId) -> Option[Joint]
+        if self.cls(self.rty(i, 0)) != ScBool then return None
+
+        self.src.inst_at(i).op match
+            OpBit(BwAnd) -> Some(Joint(self.arg(i, 0), self.arg(i, 1), true, false))
+            OpBit(BwOr) -> Some(Joint(self.arg(i, 0), self.arg(i, 1), false, false))
+            OpSelect ->
+                val c = self.arg(i, 0)
+                val x = self.arg(i, 1)
+                val y = self.arg(i, 2)
+
+                // `c ? x : 0`, `c ? 1 : y`, `c ? 0 : y` and `c ? x : 1`.
+                if self.imm(y) == Some(0) then Some(Joint(c, x, true, false))
+                else if self.imm(x) == Some(1) then Some(Joint(c, y, false, false))
+                else if self.imm(x) == Some(0) then Some(Joint(c, y, true, true))
+                else if self.imm(y) == Some(1) then Some(Joint(c, x, false, true))
+                else None
+            _ -> None
+    end joint_at
+
+    // The two conditions `v` joins where it waits and is, but for `not`s, such an operation.
+    private joint_of(self, v: ValueId) -> Option[Joint] = self.pending_def(self.bare(v).0) match
+        Some(i) -> self.joint_at(i)
+        None -> None
+
+    // How many waiting comparisons the conditions `j` joins hold.
+    private comparisons(self, j: Joint) -> usize = self.comparisons_in(j.a) + self.comparisons_in(j.b)
+
+    private comparisons_in(self, v: ValueId) -> usize = self.pending_def(self.bare(v).0) match
+        Some(i) ->
+            if compares(self.src.inst_at(i).op) then 1
+            else self.joint_at(i) match
+                Some(j) -> self.comparisons(j)
+                None -> 0
+        None -> 0
+
+    // Whether `v` is best read from the flags: a comparison that waits, inverted or not, or a chain with one.
+    on_flags(self, v: ValueId) -> bool = self.comparisons_in(v) > 0
+
+    // Whether `v` is a comparison dearer as a `ccmp` than as the first `cmp` of a chain: with a constant of more
+    // than five bits, two comparisons in one, or one that takes a borrow.
+    private better_first(self, v: ValueId) -> bool = self.pending_def(self.bare(v).0) match
+        Some(i) -> self.src.inst_at(i).op match
+            OpCmp(_) ->
+                val n = sz_bits(self.sz(self.aty(i, 0)))
+                val a = self.imm(self.arg(i, 0))
+                val b = self.imm(self.arg(i, 1))
+                val k = if b.is_some() then b else a
+
+                k.is_some() && k.unwrap() > 31 && negate(k.unwrap(), n) > 31
+            OpFCmp(p, _, _) -> p == FpOne || p == FpUeq
+            OpCmpBorrow(_) -> true
+            _ -> false
+        None -> false
+
+    // The flags set for the chain `j`, whose operation the caller has folded or is selecting, and the condition
+    // it holds under. Every register is made before the first comparison writes the flags.
+    private chain(*self, j: Joint) -> Cond
+        var steps: Buf[Step] = buf()
+        var tests: Buf[Test] = buf()
+        var at = j
+        var flip = false
+        var base = j.a
+        var base_flip = false
+
+        loop
+            // The deeper side is what comes before; where neither is a chain, the one that is better first.
+            val deep_a = self.joint_of(at.a).is_some()
+            val deep_b = self.joint_of(at.b).is_some()
+            val swap = if deep_a || deep_b then deep_b && !deep_a && !at.inv else !at.inv && self.better_first(at.b) && !self.better_first(at.a)
+            val (inner, leaf) = if swap then (at.b, at.a) else (at.a, at.b)
+
+            steps.push(Step(leaf, at.all, flip))
+
+            val (x, inverted) = self.strip_nots(inner)
+
+            base = x
+            base_flip = inverted != at.inv
+
+            val next = if steps.len() + 1 < JOIN_MOST then self.joint_of(x) else None
+
+            next match
+                Some(k) ->
+                    self.pending_def(x) match
+                        Some(i) -> self.fold(i)
+                        None -> ()
+
+                    at = k
+                    flip = base_flip
+                None -> break
+
+        for s in steps
+            tests.push(self.test_of(s.leaf))
+
+        // A chain cut short is one condition in a register.
+        if self.joint_of(base).is_some() then self.reg(base)
+
+        var c = self.cond_of(base)
+
+        if base_flip then c = invert(c)
+
+        for k in 0..<steps.len()
+            val s = steps[steps.len() - 1 - k]
+
+            c = self.join(tests[steps.len() - 1 - k], s.all, c)
+
+            if s.flip then c = invert(c)
+
+        c
+    end chain
+
+    // The condition `v`, a chain that waits and holds a comparison, holds under, its flags set.
+    joined(*self, v: ValueId) -> Option[Cond]
+        val i = self.pending_def(v) match
+            Some(i) -> i
+            None -> return None
+        val j = self.joint_at(i) match
+            Some(j) -> j
+            None -> return None
+
+        if self.comparisons(j) == 0 then return None
+
+        self.fold(i)
+        Some(self.chain(j))
+    end joined
+
+    // Selects operation `i`, a chain whose value is wanted in a register, as one: `cset` after it. Whether it
+    // was: a chain of one comparison is as short with its `cset` and an `and`.
+    chain_value(*self, i: InstId) -> bool
+        if self.src.inst_at(i).nresults != 1 then return false
+
+        val j = self.joint_at(i) match
+            Some(j) -> j
+            None -> return false
+
+        if self.comparisons(j) < 2 then return false
+
+        val c = self.chain(j)
+
+        self.bind_result(i, 0, self.emit1(MCset(c, SzW), [], RcGpr32))
+        true
+    end chain_value
+
+    // Condition `v` as a comparison a `ccmp` makes, its registers made: its own where it is an integer's or a
+    // float's that one condition says, and otherwise that its register is not 0.
+    private test_of(*self, v: ValueId) -> Test
+        val (x, inverted) = self.strip_nots(v)
+        val as_is = (c: Cond) -> if inverted then invert(c) else c
+
+        self.pending_def(x) match
+            Some(i) -> self.src.inst_at(i).op match
+                OpCmp(cc) ->
+                    val a = self.arg(i, 0)
+                    val b = self.arg(i, 1)
+                    val sz = self.sz(self.aty(i, 0))
+                    val swap = self.imm(a).is_some() && self.imm(b).is_none()
+                    val (n, m) = if swap then (b, a) else (a, b)
+                    val c = as_is(cc_cond(if swap then cc_swap(cc) else cc))
+
+                    self.pending[i.ix()] = false
+
+                    val rn = self.reg(n)
+
+                    self.imm(m) match
+                        Some(k) ->
+                            val neg = negate(k, sz_bits(sz))
+
+                            if k <= 31 then return Test(c, sz, rn, None, k, false, None, Some(i))
+
+                            if neg <= 31 then return Test(c, sz, rn, None, neg, true, None, Some(i))
+                        None -> ()
+
+                    return Test(c, sz, rn, Some(self.reg(m)), 0, false, None, Some(i))
+                OpFCmp(p, _, _) ->
+                    if p != FpOne && p != FpUeq
+                        self.pending[i.ix()] = false
+
+                        val rn = self.reg(self.arg(i, 0))
+                        val rm = self.reg(self.arg(i, 1))
+
+                        return Test(as_is(fpred_cond(p)), SzW, rn, Some(rm), 0, false, Some(self.fz(self.aty(i, 0))), Some(i))
+                _ -> ()
+            None -> ()
+
+        Test(as_is(CoNe), SzW, self.reg(x), None, 0, false, None, None)
+    end test_of
+
+    // Joins `t` to a chain that holds under `c`: the condition both, or either, hold under.
+    private join(*self, t: Test, all: bool, c: Cond) -> Cond
+        val on = if all then c else invert(c)
+        val nzcv = nzcv_where(t.cond, !all)
+        val saved = (self.loc, self.src_loc)
+
+        if t.at.is_some() then self.enter(t.at.unwrap())
+
+        t.m match
+            Some(m) -> t.float match
+                Some(z) -> self.emit0(MFCcmp(on, nzcv, z), [t.n, m])
+                None -> self.emit0(MCcmp(on, nzcv, t.sz), [t.n, m])
+            None -> self.emit0(if t.neg then MCcmnI(on, nzcv, t.sz, u8(t.imm)) else MCcmpI(on, nzcv, t.sz, u8(t.imm)), [t.n])
+
+        self.leave(saved)
+        t.cond
+    end join
+end Selector
