@@ -19016,13 +19016,14 @@ D1657 does not reach them. *Define them in every edition* — the names are a pr
 `__STDC_WANT_IEC_60559_BFP_EXT__`*, TS 18661-1's switch — nothing on this platform asks for it. *Define only where
 undefined* — an SDK's later definition would call its own functions, which D777 already replaces.
 
-## D2662. `iseqsig` is `__builtin_iseqsig`, a signaling equality
+## D2662. `iseqsig` is `__cmit_iseqsig`, a signaling equality
 *2026-12-25 · `cmit.md` § Floating point · Decided (Claude, 2026-12-25, D2662)*
 
 **Question:** clang 21 has no builtin for `iseqsig`. What is the macro?
-**Decision:** cmit's `__builtin_iseqsig`, GCC's name, checked as the other comparison builtins are; `fcmp.oeq`,
-signaling where `FENV_ACCESS` is on, and not folded there when an operand is a NaN of either kind.
+**Decision:** a builtin private to cmit's header, `__cmit_iseqsig`, checked as the other comparison builtins are;
+`fcmp.oeq`, signaling where `FENV_ACCESS` is on, and not folded there when an operand is a NaN of either kind.
 **Alternatives:** *`x >= y && x <= y`*, which raises the same flag — a macro of it evaluates its arguments twice.
+*GCC's `__builtin_iseqsig`* — clang has no builtin of that name, so `__has_builtin` must answer 0 for it.
 **Why:** the IR states a signaling comparison of any predicate, so one operation says it exactly.
 
 ## D2663. `__auto_type` is C23's inference in every edition, with clang's rules

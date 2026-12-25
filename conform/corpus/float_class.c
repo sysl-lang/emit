@@ -6,7 +6,7 @@
 #include "conform.h"
 
 #define CLASS(x) (__builtin_iszero(x) | __builtin_issubnormal(x) << 1 | __builtin_issignaling(x) << 2 | \
-    __builtin_isfpclass(x, 1023) << 3 | __builtin_iseqsig(x, x) << 4)
+    __builtin_isfpclass(x, 1023) << 3 | __cmit_iseqsig(x, x) << 4)
 
 static volatile uint64_t wide[] = {0, 0x8000000000000000u, 1, 0x3ff0000000000000u, 0x7ff0000000000000u,
     0x7ff8000000000000u, 0x7ff4000000000000u};

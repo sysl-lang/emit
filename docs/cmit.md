@@ -700,7 +700,7 @@ type and rounded to it.
   Under C23 `<math.h>` also defines the macros the SDK lacks, each examining its argument once in its
   own type, an integer as a `double`: `issignaling`, `issubnormal` and `iszero` over the builtins of
   those names; `iscanonical` as `__builtin_isfpclass(x, 1023)`, true of every value, since every
-  binary32 and binary64 encoding is canonical; and `iseqsig` over `__builtin_iseqsig`, GCC's name,
+  binary32 and binary64 encoding is canonical; and `iseqsig` over `__cmit_iseqsig`, private to this header,
   which is `==` raising invalid for any NaN where `FENV_ACCESS` is on (D2662). Before C23 the five
   names are the program's (**Decided (Claude, 2026-12-25, D2661):**).
 
