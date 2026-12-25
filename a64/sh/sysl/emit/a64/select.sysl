@@ -177,6 +177,13 @@ struct Selector
     src_loc: LocId = NOWHERE
     // By IR `ValueId`: a pick reads it, so its register holds it as its operation says.
     named: Buf[bool] = buf()
+    // The IR operation being selected is volatile or atomic, and by MIR `InstId`, whether one was: its
+    // accesses stay as many as they are, and where they are (D2609).
+    steady: bool = false
+    fixed: Buf[bool] = buf()
+    // By IR `InstId`: how many conditions are still to read a comparison only conditions of its own block
+    // read (`share_comparisons`), or 0 for any other operation.
+    shared: Buf[u32] = buf()
 
     // -- types and values -------------------------------------------------------------------------
 
@@ -290,8 +297,38 @@ struct Selector
     // Pending IR operation `i` is folded into the instruction being selected, which covers it: it is
     // selected nowhere else, and its location is fused into the current one (D1479).
     fold(*self, i: InstId)
-        self.pending[i.ix()] = false
+        self.taken(i)
         self.loc = self.f.fuse(self.loc, self.src.inst_at(i).loc)
+
+    // A user has taken pending IR operation `i`, which waits on only where it is a comparison with more to come.
+    taken(*self, i: InstId)
+        if i.ix() < self.shared.len() && self.shared[i.ix()] > 1 then self.shared[i.ix()] -= 1 else self.pending[i.ix()] = false
+
+    // Emits `op`, which does nothing but set the flags, unless they are still what the same comparison of the
+    // same registers left them (D2610).
+    set_flags(*self, op: MOp, args: []const ValueId)
+        val insts = self.f.block_at(self.cur).insts
+        var k = insts.len()
+
+        while k > 0 && k + FLAGS_REACH > insts.len()
+            k -= 1
+
+            val n = self.f.inst_at(insts[k])
+
+            if n.op == op && n.args_len == u32(args.len)
+                var same = true
+
+                for j in 0..<args.len
+                    if self.f.arg(insts[k], u32(j)) != args[j] then same = false
+
+                if same then return
+
+            val st = op_state(n.op)
+
+            if !st.sets.is_empty() || !st.clobbers.is_empty() then break
+
+        self.emit0(op, args)
+    end set_flags
 
     // The pending operation defining IR value `v`, if it waits for its user.
     pending_def(self, v: ValueId) -> Option[InstId] = self.src.value_at(v).def match
@@ -405,7 +442,16 @@ struct Selector
 
     emit(*self, op: MOp, args: []const ValueId, results: []const RegClass) -> InstId
         self.emitted += 1
-        self.f.inst(self.cur, op, args, results, [], 0, "", self.loc)
+
+        val i = self.f.inst(self.cur, op, args, results, [], 0, "", self.loc)
+
+        if self.steady
+            while self.fixed.len() < i.ix()
+                self.fixed.push(false)
+
+            self.fixed.push(true)
+
+        i
 
     emit1(*self, op: MOp, args: []const ValueId, c: RegClass) -> ValueId = self.f.inst_at(self.emit(op, args, [c])).result(0)
 
@@ -520,13 +566,13 @@ struct Selector
         self.imm(b) match
             Some(v) ->
                 if is_arith_imm(v)
-                    self.emit0(MCmpI(sz, v), [self.reg(a)])
+                    self.set_flags(MCmpI(sz, v), [self.reg(a)])
                     return
 
                 val neg = negate(v, n)
 
                 if v != 0 && neg != v && is_arith_imm(neg)
-                    self.emit0(MCmnI(sz, neg), [self.reg(a)])
+                    self.set_flags(MCmnI(sz, neg), [self.reg(a)])
                     return
             None -> ()
 
@@ -543,7 +589,7 @@ struct Selector
 
         val rb = self.reg(b)
 
-        self.emit0(MCmp(sz, SkLsl, 0), [ra, rb])
+        self.set_flags(MCmp(sz, SkLsl, 0), [ra, rb])
     end cmp
 
     // Emits comparison `i` (an IR `cmp` or `cmp.borrow`) and answers the condition its result is true
@@ -579,7 +625,7 @@ struct Selector
         self.pending_def(v) match
             Some(i) ->
                 if compares(self.src.inst_at(i).op)
-                    self.pending[i.ix()] = false
+                    self.taken(i)
 
                     return if self.src.inst_at(i).op is OpFCmp(_, _, _) then self.fcompare(i) else self.compare(i)
 
@@ -991,6 +1037,7 @@ select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], picks: 
     var c = Selector(m, f, g, vals, zext, blocks, uses, use_block, pending, g.entry(), NOWHERE, buf(), buf(), pats, own, None, 0, "",
         chosen, picks, rules)
 
+    c.shared = share_comparisons(&c, order)
     c.named = buf_filled(f.values.len(), false)
 
     for p in picks
@@ -1034,6 +1081,7 @@ select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], picks: 
 
             c.loc = n.loc
             c.src_loc = n.loc
+            c.steady = is_steady(n.op)
 
             val err = c.select_or_drop(i)
 
@@ -1054,10 +1102,56 @@ select_counted(m: &Module, f: &Function, pats: Patterns[Selector, SKey], picks: 
         if c.pending[k] then g.drop_loc(f.insts[k].loc)
 
     g.regions[0] = Region(None, c.order, "")
+
+    // Where nothing is optimised every access stays its own, at its own place in the source.
+    if !rules.is_empty() then pair_accesses(g, c.fixed)
+
     Ok((g, c.by_rule, c.by_hand))
 end select_counted
 
-// Whether IR operation `i` of block `b` waits for its user: pure, one result, used once, in `b`.
+// How far back `set_flags` looks for the comparison that set the flags.
+val FLAGS_REACH: usize = 16
+
+// The integer comparisons more than one operation reads, every one of them a `select` or a `br.if` of the
+// comparison's own block reading it as its condition, each with how many (D2610): by IR `InstId`, 0 for any other
+// operation. Such a comparison is made where it is read — once, while nothing between writes the flags — and
+// never put in a register to be compared again: a wide `select` is a `cmp` and a `csel` a limb. Its operands
+// are read more than once by that, so they are counted once more and each is in a register before.
+private share_comparisons(c: *Selector, order: Buf[BlockId]) -> Buf[u32]
+    val f = c.src
+    var shared: Buf[u32] = buf_filled(f.insts.len(), 0)
+
+    for b in order
+        var read: Buf[InstId] = buf()
+
+        for i in f.block_at(b).insts
+            val op = f.inst_at(i).op
+
+            if op != OpSelect && op != OpBrIf then continue
+
+            f.value_at(f.arg(i, 0)).def match
+                DResult(d, _) ->
+                    if f.inst_at(d).block == b && f.inst_at(d).op is OpCmp(_) && c.cls(f.type_of(f.arg(i, 0))) == ScBool
+                        if shared[d.ix()] == 0 then read.push(d)
+
+                        shared[d.ix()] += 1
+                _ -> ()
+
+        for d in read
+            if shared[d.ix()] < 2 || shared[d.ix()] != c.uses[f.inst_at(d).result(0).ix()] then shared[d.ix()] = 0
+            else
+                for v in f.args(d)
+                    c.uses[v.ix()] += 1
+
+    shared
+end share_comparisons
+
+// Whether the accesses of IR operation `op` stay as they are: it is volatile, or it synchronises, as every
+// atomic does.
+private is_steady(op: Op) -> bool = (desc(op).effects & EFF_SYNC) != 0
+
+// Whether IR operation `i` of block `b` waits for its user: pure, one result, used once, in `b`, or a
+// comparison `share_comparisons` found.
 private deferred(c: *Selector, b: BlockId, i: InstId) -> bool
     val n = c.src.inst_at(i)
 
@@ -1065,6 +1159,8 @@ private deferred(c: *Selector, b: BlockId, i: InstId) -> bool
 
     // A link of a chain stands right after the one whose carry it takes, where C still holds it (D2538).
     if n.op is OpCarry(_, _) then return false
+
+    if c.shared[i.ix()] != 0 then return true
 
     val r = n.result(0)
 

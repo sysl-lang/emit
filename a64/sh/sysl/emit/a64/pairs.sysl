@@ -1,0 +1,174 @@
+module sh.sysl.emit.a64
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sh.sysl.emit.ir.*
+import sh.sysl.emit.backend.{takeBlock, keep}
+
+// Two accesses of neighbouring bytes as one `ldp` or `stp` (`docs/aarch64.md § Pairs`, D2609), over selected
+// MIR: the limbs of a wide value, the fields of a struct, the elements of an unrolled loop.
+//
+// A second load joins the first where the first stands, and a first store the second where the second stands.
+// Each moves over what is between them, so nothing there may care: for a load no write that may touch its
+// bytes, for a store no access that may touch its, and for either no call, fence or change of the
+// floating-point environment. Two accesses are known apart where they are from one base, their bytes not
+// overlapping; anything else may touch anything. A volatile access and an atomic one stay as they are, and
+// where they are: selection names them (`fixed`).
+
+// A load or a store that may be one of a pair: from register `base`, or from frame object `frame`, `off`
+// bytes in.
+private struct Access2
+    load: bool
+    k: Pair
+    base: Option[ValueId]
+    frame: FrameRef
+    off: i64
+
+// How many instructions past the first of a pair its second is looked for. A pair found from far away would
+// hold a register over everything between.
+val PAIR_REACH: usize = 12
+
+// Instruction `i` as one that may be paired: a load or a store of a whole register of 4 bytes or more, at an
+// offset.
+private pairable(f: &MFunc, i: InstId, fixed: Buf[bool]) -> Option[Access2]
+    if i.ix() < fixed.len() && fixed[i.ix()] then return None
+
+    val n = f.inst_at(i)
+    val (load, k, mode, first) = n.op match
+        MLdr(a, sz, m) -> (true, pair_of(a, sz), m, u32(0))
+        MStr(a, m) -> (false, pair_of(a, if a == AcX then SzX else SzW), m, u32(1))
+        _ -> return None
+
+    if k.is_none() then return None
+
+    mode match
+        AmOff(off) -> Some(Access2(load, k.unwrap(), Some(f.arg(i, first)), FrSp, off))
+        AmFrame(o, off) -> Some(Access2(load, k.unwrap(), None, o, off))
+        _ -> None
+end pairable
+
+private from_one_base(a: Access2, b: Access2) -> bool = a.base == b.base && (a.base.is_some() || a.frame == b.frame)
+
+// Whether `a` and `b` surely touch no byte in common.
+private apart(a: Access2, b: Access2) -> bool =
+    from_one_base(a, b) && (a.off + i64(pair_bytes(a.k)) <= b.off || b.off + i64(pair_bytes(b.k)) <= a.off)
+
+// Whether `a` and `b` are the two halves of a pair the instruction can address.
+private halves(a: Access2, b: Access2) -> bool
+    if a.load != b.load || a.k != b.k || !from_one_base(a, b) then return false
+
+    val bytes = i64(pair_bytes(a.k))
+    val lo = if a.off < b.off then a.off else b.off
+
+    if a.off - b.off != bytes && b.off - a.off != bytes then return false
+
+    // A frame object's distance from `sp` is not known yet; the frame pass reaches one too far through its scratch register.
+    if a.base.is_some() then is_pair_offset(lo, pair_bytes(a.k)) else lo % bytes == 0
+end halves
+
+// The instruction of `insts` after the `at`th, which is access `a`, that pairs with it, if any.
+private mate(f: &MFunc, insts: Buf[InstId], gone: Buf[bool], at: usize, a: Access2, fixed: Buf[bool]) -> Option[usize]
+    var stores: Buf[Access2] = buf()
+    var j = at + 1
+
+    while j < insts.len() && j <= at + PAIR_REACH
+        val k = j
+
+        j += 1
+
+        if gone[k] then continue
+
+        pairable(f, insts[k], fixed) match
+            Some(x) ->
+                if halves(a, x)
+                    // A second load moves up over the writes passed; a first store has been held to each access.
+                    for s in stores
+                        if !apart(x, s) then return None
+
+                    return Some(k)
+
+                if a.load
+                    if !x.load then stores.push(x)
+                elif !apart(a, x) then return None
+            None ->
+                val op = f.inst_at(insts[k]).op
+                val e = op_effects(op)
+
+                // An argument is in its register until its `arg`, so nothing new is made before one.
+                if op is MArg(_) then return None
+
+                if a.load && e != 0 && e != EFF_READS then return None
+
+                if !a.load && e != 0 then return None
+
+    None
+end mate
+
+// Pairs the accesses of `f`, but those of the instructions `fixed` names.
+pair_accesses(f: &MFunc, fixed: Buf[bool])
+    var alias: Buf[u32] = buf()
+    var any = false
+
+    for v in 0..<f.values.len()
+        alias.push(u32(v))
+
+    for bi in 0..<f.blocks.len()
+        val b = BlockId(u32(bi))
+        var insts = takeBlock(f, b)
+        var gone: Buf[bool] = buf_filled(insts.len(), false)
+
+        for i in 0..<insts.len()
+            if gone[i] then continue
+
+            val a = pairable(f, insts[i], fixed) match
+                Some(a) -> a
+                None -> continue
+            val j = mate(f, insts, gone, i, a, fixed) match
+                Some(j) -> j
+                None -> continue
+            val x = pairable(f, insts[j], fixed).unwrap()
+            val (lo, hi) = if a.off < x.off then (insts[i], insts[j]) else (insts[j], insts[i])
+            val at = if a.off < x.off then a.off else x.off
+            val place = if a.base.is_some() then PaOff(at) else PaFrame(a.frame, at)
+            val loc = f.fuse(f.inst_at(lo).loc, f.inst_at(hi).loc)
+            var args: Buf[ValueId] = buf()
+
+            if !a.load
+                args.push(f.arg(lo, 0))
+                args.push(f.arg(hi, 0))
+
+            if a.base.is_some() then args.push(a.base.unwrap())
+
+            if a.load
+                val c = pair_class(a.k)
+                val n = f.inst(b, MLdPair(a.k, place), args.view(), [c, c], [], 0, "", loc)
+
+                while alias.len() < f.values.len()
+                    alias.push(u32(alias.len()))
+
+                for (old, r) in [(lo, u32(0)), (hi, u32(1))]
+                    val was = f.inst_at(old).result(0)
+                    val now = f.inst_at(n).result(r)
+
+                    if f.value_at(was).name != "" then f.name_value(now, f.value_at(was).name)
+
+                    alias[was.ix()] = u32(now)
+
+                insts[i] = n
+                gone[j] = true
+            else
+                insts[j] = f.inst(b, MStPair(a.k, place), args.view(), [], [], 0, "", loc)
+                gone[i] = true
+
+            any = true
+
+        // What `inst` appended is already where it belongs in `insts`.
+        takeBlock(f, b)
+
+        for i in 0..<insts.len()
+            if !gone[i] then keep(f, b, insts[i])
+
+    if !any then return
+
+    for k in 0..<f.operands.len()
+        f.operands[k] = ValueId(alias[f.operands[k].ix()])
+end pair_accesses
