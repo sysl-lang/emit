@@ -48,6 +48,12 @@ struct Promised
         if self.is_const then "const" elif self.is_pure then "pure" elif self.unsequenced then "unsequenced" else ""
 end Promised
 
+// What an argument of `nonnull` names: a parameter, from 0; one that is no pointer; or none, an error.
+private enum NonnullArg
+    NnParam(index: usize)
+    NnNoPointer
+    NnRefused
+
 // The attributes written after the parameters of the function `d` declares: what appertains to that
 // function's type (§6.7.7.4). Those of a function it returns a pointer to are not among them.
 function_attrs(d: Decl) -> Buf[Attr] = d.kind match
@@ -62,6 +68,12 @@ private has_standard(attrs: Buf[Attr], name: string) -> bool
         if a.std_syntax && a.prefix == "" && attr_name(a.name) == name then return true
 
     false
+
+// Functions of macOS that its headers declare `pure` and whose answer another thread may change between two
+// calls, which GNU says a `pure` function's may not (D2636): a loop that polls one of the first three would ask
+// once. Each looks at memory that others write under the library's own lock or atomically.
+private val WATCHED = ["dispatch_testcancel", "dispatch_source_testcancel", "dispatch_block_testcancel", "dispatch_source_get_data",
+    "dispatch_get_specific", "dispatch_queue_get_specific", "os_log_type_enabled", "os_signpost_enabled"]
 
 impl TypeTables
     // Whether a value of `t` holds a pointer, in a member or an element of it too.
@@ -99,7 +111,7 @@ impl TypeTables
 
         if p.is_const then e = e & (if given then looks else 0)
 
-        if p.is_pure then e = e & looks
+        if p.is_pure then e = e & (if WATCHED.contains(s.name) then looks | ir.EFF_SYNC else looks)
 
         // It may write through a pointer it is given (§6.7.13.8.3), and read an object nothing changes.
         if p.unsequenced then e = e & (looks | ir.EFF_TRAPS | ir.EFF_CONTROL | (if given then ir.EFF_WRITES else 0))
@@ -111,9 +123,9 @@ impl TypeTables
     end promised_effects
 
 impl Checker
-    // What `asks`, on the declaration `d` of the function `s` with type `ty`, promises of it, each misuse told
-    // of in clang's words.
-    make_promises(*self, s: &Sym, ty: CType, asks: AttrAsks, d: Decl)
+    // What `asks`, on the declaration `d` of the function `s` with type `ty`, whose name is at `name`, promises
+    // of it, each misuse told of in clang's words and places.
+    make_promises(*self, s: &Sym, ty: CType, asks: AttrAsks, d: Decl, name: Span)
         val (ret, params, variadic) = ty.kind match
             TFunc(r, ps, v, _) if s.kind == SymKind.Function -> (r, ps, v)
             _ -> return
@@ -122,15 +134,15 @@ impl Checker
         val none = is_void(ret)
 
         p.const_at match
-            Some(at) ->
-                if none then self.promise_warned(at, "'const' attribute on function returning 'void'; attribute ignored")
+            Some(_) ->
+                if none then self.promise_warned(name, "'const' attribute on function returning 'void'; attribute ignored")
                 else out.is_const = true
             None -> ()
 
         p.pure_at match
-            Some(at) ->
-                if none then self.promise_warned(at, "'pure' attribute on function returning 'void'; attribute ignored")
-                elif p.const_at.is_some() then self.promise_warned(at, "'const' attribute imposes more restrictions; 'pure' attribute ignored")
+            Some(_) ->
+                if none then self.promise_warned(name, "'pure' attribute on function returning 'void'; attribute ignored")
+                elif p.const_at.is_some() then self.promise_warned(name, "'const' attribute imposes more restrictions; 'pure' attribute ignored")
                 else out.is_pure = true
             None -> ()
 
@@ -145,25 +157,28 @@ impl Checker
                 if !is_ptr(ret) && !is_error(ret) then self.promise_warned(at, "'malloc' attribute only applies to return values that are pointers")
             None -> ()
 
+        var pointers = variadic
+
+        for t in params
+            if is_ptr(decayed(t)) then pointers = true
+
         for a in p.nonnull
-            if a.values.is_empty() then
-                var any = variadic
+            var all = out.nonnull.copy()
+            var refused = false
 
-                for t in params
-                    if is_ptr(decayed(t)) then any = true
+            for k in 0..<a.values.len()
+                self.nonnull_argument(a, k, params, variadic) match
+                    NnParam(x) -> if !all.contains(x) then all.push(x)
+                    NnNoPointer -> ()
+                    NnRefused -> refused = true
 
-                if any then out.nonnull_all = true
-                else self.promise_warned(a.span, "'nonnull' attribute applied to function with no pointer arguments")
-            else
-                for k in 0..<a.values.len()
-                    self.nonnull_argument(a, k, params, variadic) match
-                        Some(x) ->
-                            if !out.nonnull.contains(x)
-                                var all = out.nonnull.copy()
+            out.nonnull = all
 
-                                all.push(x)
-                                out.nonnull = all
-                        None -> ()
+            // One that names nothing it can be said of is told of that too.
+            if !pointers && !refused then
+                self.promise_warned(a.span, "'nonnull' attribute applied to function with no pointer arguments")
+            elif a.values.is_empty() then
+                out.nonnull_all = true
 
         val own = function_attrs(d)
 
@@ -174,25 +189,24 @@ impl Checker
         s.promised = out
     end make_promises
 
-    // The parameter, from 0, that argument `k` of the `nonnull` attribute `a` names, on a function of parameters
-    // `params`; `None` where it names none that is a pointer.
-    private nonnull_argument(*self, a: Attr, k: usize, params: Buf[CType], variadic: bool) -> Option[usize]
+    // What argument `k` of the `nonnull` attribute `a` names, on a function of parameters `params`.
+    private nonnull_argument(*self, a: Attr, k: usize, params: Buf[CType], variadic: bool) -> NonnullArg
         val e = a.values[k]
         val n = self.typed_constant(e, "an argument of 'nonnull'", strict = true) match
             Some((n, _)) -> n
-            None -> return None
+            None -> return NnRefused
 
         if n < 1 || (n > i64(params.len()) && !variadic) then
             self.err(a.span, s"'nonnull' attribute parameter ${k + 1} is out of bounds")
-            return None
+            return NnRefused
 
         val x = usize(n - 1)
 
         if x < params.len() && !is_ptr(decayed(params[x])) then
             self.promise_warned(a.span, "'nonnull' attribute only applies to pointer arguments")
-            return None
+            return NnNoPointer
 
-        Some(x)
+        NnParam(x)
     end nonnull_argument
 
     // A misused promise of the unit's own: a header's is not this program's to mend.
@@ -205,7 +219,7 @@ impl Checker
             self.promise_warned(a.span, "'nonnull' attribute only applies to functions, methods, and parameters")
 
         h.returns_nonnull_at match
-            Some(at) -> self.promise_warned(at, "'returns_nonnull' attribute only applies to functions")
+            Some(at) -> self.promise_warned(at, "'returns_nonnull' attribute only applies to Objective-C methods and functions")
             None -> ()
 
         h.malloc_at match

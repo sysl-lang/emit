@@ -19077,7 +19077,7 @@ serve calls through pointers, where `effects` has no place in the IR either.
 **Question:** what does the optimiser learn from them?
 **Choice:** the caller assumes each such argument, and the result, not null. The function's own body does not: one
 that tests its parameter is answered.
-**Alternatives:** *assume in the body too, as GCC does* — it deletes the null checks people write on purpose, the
+**Alternatives:** *assume in the body too, as GCC and clang do* — it deletes the null checks people write on purpose, the
 best-known harm this attribute does. *Build the reserved `nonnull` promise* — `assume` already has its meaning, its
 check and its use.
 
@@ -19090,6 +19090,9 @@ check and its use.
 function, and a null constant passed or returned against the promise. Beyond clang: an assignment by name to an
 object that outlives the call, in a function declared `const`, `pure` or `unsequenced`. Nothing is said in a header.
 **Alternatives:** *an error for the last* — the assignment may be on a path never taken.
+**Where cmit differs from clang:** `malloc(f)` draws nothing, where clang says it does not support it; `nonnull(1)`
+of a parameter that is no pointer promises nothing, where clang then takes every pointer; and no test of a
+`nonnull` parameter against null is warned of, since cmit keeps the test (D2631).
 
 ## D2633. `malloc` is checked and does nothing
 *2026-12-25 · `check_promises.sysl` · `ir.md` § Reserved promises and attributes · Decided (Claude, 2026-12-25, D2633)*
@@ -19121,3 +19124,20 @@ that be used?
 memory and results. `effects` can not say it, so `reproducible` gains only the loss of `sync`.
 **Alternatives:** *treat it as `pure`* — wrong for one that writes through its pointers.
 **Revisit when:** programs use the attribute.
+
+## D2636. Eight functions of macOS are not taken to be as `pure` as its headers say
+*2026-12-25 · `check_promises.sysl` (`WATCHED`) · `c23.md` § 3.6 · Decided (Claude, 2026-12-25, D2636)*
+
+**Question:** the SDK's headers now give real effects to system functions. Is each promise true?
+**Choice:** `const` is, on all there are: `abs`, `labs`, `div`, `ldiv`, `getpagesize`, `dispatch_get_main_queue` and
+`dispatch_get_global_queue`. None sets `errno`, reads the floating-point environment or takes a pointer, and arm64's
+division does not trap. No header of the C library says `pure`. libdispatch and `os/log.h` do, of functions whose
+answer another thread may change: `dispatch_testcancel` and its source and block forms, `dispatch_source_get_data`,
+`dispatch_get_specific`, `dispatch_queue_get_specific`, `os_log_type_enabled` and `os_signpost_enabled`. Those keep
+`sync` as well, so a call of one is neither shared, moved nor deleted.
+**Why:** GNU says a function whose answer may change between two calls with nothing written between is not `pure`.
+`while (!dispatch_source_testcancel(s)) x = step(x);` would ask once and never end, and the program is right.
+Apple clang 21 at -O2 deletes such a loop whole, asking not even once.
+**Alternatives:** *believe the header* — correct programs hang. *No `pure` from any header* — a program's own
+headers are where its promises are written.
+**Revisit when:** the SDK changes; the list is of its declarations at macOS 27.
