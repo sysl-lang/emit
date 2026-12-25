@@ -19002,3 +19002,129 @@ excess. *Size a union by its largest initialized member* — the bytes past the 
 **Where cmit differs from clang:** `double _Complex z = {1, 2}` is refused, where clang takes the two as its parts;
 `int x = { {1, 2}, 3 }` draws no word about its braces; and for an anonymous struct alone with a flexible array
 only the nesting is told under `-pedantic-errors`.
+
+## D2563. Loops are vectorised by one pass, at `-O2`, before the session that tidies them
+*2026-12-25 · `opt/…/vectorise.sysl`, `manager.sysl` (`passes_of`) · `optimizer.md` § (f) Vectorisation · Decided (Claude, 2026-12-25, D2563) · builds the second half of D268*
+
+**Question:** where does the pass stand, and what does it take?
+**Choice:** after `unroll` and before anything that copies a loop's body for speed (D2596), then the mid session. It takes an innermost loop of
+one block with one way out, whose loads and stores go up an element a trip and all stand before that way out. The loop of
+vectors is written before the loop as it was, which does the trips left over, or every trip where a test before them
+says no. A function's callers receive it without vectors (D2593).
+**Alternatives:** *a masked loop with no remainder* — A64's fixed registers have no masked load, so it would read past the
+end. *Peel to align the stores* — unaligned accesses cost nothing on the cores we target.
+**Why better than LLVM:** its vectoriser is a plan language of its own with a cost model beside it. Here the pass writes
+ordinary IR, and the session, legalisation and extraction do the rest.
+**Revisit when:** a target with masked or scalable registers is written (D11), or `if`s in a body are to be vectorised.
+
+## D2564. A loop is judged by counting instructions as the target's table prices them
+*2026-12-25 · `opt/…/vectorise.sysl` (`VecCosts`, `pays`), `legal/…/vector.sysl` (`vec_price`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2564) · amends D268's "extract both"*
+
+**Question:** D268 has the scalar and the vector body extracted and compared. Extraction runs on legal IR, two stages on.
+**Choice:** legalisation answers what each vector operation becomes, from the table it legalises by, and the pass counts
+that against the scalar operations the lanes stand for. The vector body must cost less. An operation done lane by lane has no price, and
+a loop holding one is left. Lanes that are given up are tried again by half, to one register.
+**Alternatives:** *legalise and extract both* — it decides the same for bodies this plain, at several times the compile time.
+*A cost table of the pass's own* — the guess D268 is there to avoid: it would drift from what legalisation does.
+**Revisit when:** a loop is found slower than its scalar form.
+
+## D2565. The vectoriser reads a function as a session leaves it, and without the loop phase
+*2026-12-25 · `opt/…/manager.sysl` (`vectorise_pass`), `graph.sysl` (`Budget.loops`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2565)*
+
+**Question:** before the mid session a C loop still holds a `block`, `if`s that pick a value, and its limit worked out on
+every trip. After it, addresses may step beside the counter, and `spread` can no longer count the trips.
+**Choice:** the pass runs a session of its own over a function that has a loop to look at, with the loop phase off, and
+works on what that gives. Where a loop is vectorised the function so written is kept, as one validated rewrite; where none is, the
+function is left exactly as it was.
+**Alternatives:** *teach the pass every shape a front end writes* — it would do again, badly, what the session does.
+*Run after the mid session* — then nothing tidies what the pass writes.
+**Cost:** a second session for functions with an innermost loop, at `-O2`. To be measured.
+
+## D2566. Lanes are widened and narrowed in registers, by `zip1`, `zip2` and `uzp1`
+*2026-12-25 · `legal/…/vector.sysl` (`vec_perm`, `v_widths`), `a64/…/ops.sysl` (`MVPerm`) · `mir.md` § Vectors, `aarch64.md` § Vectors · Decided (Claude, 2026-12-25, D2566) · amends D2505*
+
+**Question:** D2505 converts between widths a lane at a time, which costs a sum of bytes all it gains.
+**Choice:** three shuffles of two registers are legal: their low halves lane by lane, their high halves, and every other
+lane. A lane is widened by pairing it with zero, or with itself and an arithmetic shift down, and halved by taking the
+even lanes of both registers read at half the width.
+**Alternatives:** *`ushll`, `sshll` and `xtn`* — one instruction fewer for a signed widening, but each needs an IR form of
+half a register. The three shuffles are operations the IR has, and serve any other use of them.
+**Revisit when:** the instruction count of a signed widening shows in a benchmark: a rule can then pick `sshll`.
+
+## D2567. The trips are counted exactly before the loop, and a loop that might not end is left
+*2026-12-25 · `opt/…/vectorise.sysl` (`counts`, `before_last`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2567)*
+
+**Choice:** the way out is a comparison of a counter, a power of two a step, with a value the loop does not change, that
+is met by counting that way. Whatever the count relies on — the first test failing, the last step staying in range, the
+difference being a multiple of the step — is a test before the loop, unless the counter's mode already says it. The count wraps to
+0 where every value of the counter is a trip, and then the loop of vectors is not entered. A number known
+at compile time is tested nowhere: the loop of vectors stands alone, and the counter leaves it as a number.
+**Poison:** the tests branch on the limit and the counter before the first trip. That is no new undefined behaviour: the
+body has no call and no way to stop before its own test, so a program whose limit is poison was undefined on its first trip.
+
+## D2568. A reduction of integers is done in wrapping arithmetic
+*2026-12-25 · `opt/…/vectorise.sysl` (`WideFold`, `in_any_order`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2568)*
+
+**Question:** C's `s += a[i]` is `add.poison.s`. Lanes that sum every eighth element may overflow where the program's sum does not.
+**Choice:** each link of a reduction (`add`, `sub`, `and`, `or`, `xor`, and the minimums and maximums, also as a comparison and a
+pick) loses its mode. The result is the program's wherever the program's is not poison, and a number where it is, which refines it.
+The lanes start from what changes nothing, the first from the program's value; a minimum starts from that value in every lane.
+
+## D2569. What is vectorised is known by what it holds and where it starts
+*2026-12-25 · `opt/…/vectorise.sysl` (`in_vectors`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2569)*
+
+**Question:** a pass that copies loop bodies should leave the loop of vectors and the loop of what is left over. How does it know them?
+**Choice:** from the function. A loop of vectors holds an operation on vectors. The loop after it starts from a result of
+that loop, or of the `if` that holds it. `in_vectors` answers both, and the vectoriser asks it too, so a second run
+writes nothing. Where the trips are known, the loop left over starts at a number and ends at one, and how
+often it goes round is counted as for any loop; it may well be worth writing whole.
+**Alternatives:** *a mark on the `loop`* — every pass that writes a loop would have to carry it, and one that forgot would
+be found by nothing but slower code. *A second scalar loop for the arguments the tests refuse*, so that the first has a bound of `lanes - 1` — it
+doubles the scalar code for a path that is rare, and the bound says no more than the start does.
+
+## D2570. A float operation is vectorised only where nothing can see how it was done
+*2026-12-25 · `opt/…/vectorise.sysl` (`wide_shape`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2570)*
+
+**Choice:** elementwise float operations in a rounding mode the program states and with flags it ignores, which is what C gives
+outside `#pragma STDC FENV_ACCESS ON`. Each lane then rounds as the scalar operation does. One in `dyn` or `observe` reads
+or writes the environment, an effect, so its loop is left: a loop of vectors would raise the flags of
+a trip before an access of an earlier one.
+
+## D2571. A sum of floats is vectorised only where every link says `reassoc`
+*2026-12-25 · `opt/…/vectorise.sysl` (`link`), `validate.sysl` (`reassociable`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2571)*
+
+**Question:** what does "the program allows reordering" mean here?
+**Choice:** the `reassoc` flag of the IR on each `fadd` of the chain, and nothing weaker. cmit never sets it, since C does not
+allow it, so a sum of `float`s in C stays as written, as clang's does without `-ffast-math`. The idle lanes start at minus zero, which
+no sum changes; plus zero would turn a sum of minus zeros into plus zero.
+**Validation:** a run does such sums in one order of the many permitted, so a function with a `reassoc` operation
+proves nothing by being run before and after, and is given no samples. The verifier and every other check still hold.
+**Revisit when:** cmit takes `-fassociative-math`, or minimums and maximums of floats are wanted.
+
+## D2572. What only the low bits of a result need is computed in lanes of those bits
+*2026-12-25 · `opt/…/vectorise.sysl` (`low`, `lowered`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2572)*
+
+**Question:** `b[i] = b[i] + c[i]` over bytes is 32-bit arithmetic in C, cut to a byte: four registers of `int`s for one of bytes.
+**Choice:** a `trunc` asks for the low bits of its operand, and `add`, `sub`, `mul`, `neg`, the bitwise operations and a shift
+left by a constant below the width pass the question on to theirs. They are done in the narrow lanes, wrapping. Anything
+else is computed whole and cut.
+**Alternatives:** *a rule of the session's* — it would hold for scalars too, where narrow arithmetic gains nothing and costs an extension.
+
+## D2573. Two accesses may move past each other only by distance, by allocation, by promise or by a test
+*2026-12-25 · `opt/…/vectorise.sysl` (`clashes`, `apart`, `no_overlap`) · `optimizer.md` § (f), (g) · Decided (Claude, 2026-12-25, D2573)*
+
+**Choice:** of two accesses, one a store, the earlier in the body comes before the later one's of up to `lanes - 1` trips before.
+At a constant distance, that distance settles it, and may ask for fewer lanes. In different allocations, or one of them an allocation whose
+address never escapes, nothing does. A `noalias` promise is enough only where the later one is the store that moves:
+the promise makes an access of what another pointer wrote undefined, and says nothing of two orders of a read and a later write (D2330).
+Otherwise the bytes each reaches in all the trips are compared before the loop, six pairs at most.
+**Alternatives:** *compare only the bytes of `lanes` trips* — it admits more overlaps, and must be asked for each direction.
+**Revisit when:** a kernel with more arrays is left for the limit of six.
+
+## D2574. Vectorised poison and unwritten bytes stay in their lane
+*2026-12-25 · `opt/…/vectorise.sysl` (`each`, `body`) · `optimizer.md` § (f) · Decided (Claude, 2026-12-25, D2574)*
+
+**Choice:** poison in the IR is of a lane, so an elementwise operation keeps its mode and each lane is what the scalar was. A
+`load.indet` becomes a `load.indet` of a vector, whose unwritten bytes are chosen lane by lane, and a plain load a plain load. The
+counter as lanes is a run of numbers added without a mode: a number where the program had poison. `freeze` keeps its loop as it was: it is a
+choice of the trip that makes it, and the scalar loop makes it.

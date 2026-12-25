@@ -5,7 +5,7 @@ written and proved, how a target's instructions become selection rules without a
 what gets built in which order, and how it is kept correct. **Status:** most of it is built, and each
 section says which part by a **Built** or **Not built** marker (promotion, the e-graph core, facts,
 loops, selection by extraction, `-O1` inlining and the module phase, memory partitions and alias
-rules 1 to 3, proved rules, the back session on legal IR); what is not built is vectorisation (f),
+rules 1 to 3, proved rules, the back session on legal IR); what is not built is the packing of straight-line code (f),
 profile hooks (h), `-O2`'s inlining trials, alias rules 4 and 5, and selection rules inside the back
 session's graph. Where a
 section has no marker, read it as design. Every choice is logged in [`decisions.md`](decisions.md) and cited as `D<n>`; the IR it works on is
@@ -379,7 +379,8 @@ conventional passes, a short fixed list, run in a fixed order before the build.
 | `carry` | keeps a location a loop reads and writes at one address in a register round the loop (§ (c) Loops, D2445) | `-O1` |
 | `share` | makes slots that are never live together one slot, on legal IR (§ Slot sharing, D2556) | `-O1` |
 | `dse` | deletes a store whose version is overwritten before any read; a `copy` overwrites only with bytes known to be written, since one of bytes nobody wrote may leave poison where it lands (`ir.md § Memory`) | `-O1` |
-| `unswitch`, `unroll`, `vectorise` | loop transformations that copy a body | `-O2`, later |
+| `vectorise` | does several trips of a loop over arrays at a time (§ (f), D2563) | `-O2` |
+| `unswitch`, `unroll` | loop transformations that copy a body | `-O2`, later |
 
 **Decided (Claude, 2026-12-13, D750–D755):** a branch whose condition a session writes as a
 constant — an `if`, a `br.if`, a `switch`, settled by a constant, a rule, a fact where it stands, an
@@ -1283,6 +1284,40 @@ VPlan is a decade-long rewrite of the first.
   recurrences and trip counts from (c), and dependence from (g). One addition is foreseen and not
   yet decided in detail: a front end's promise that a loop's iterations are independent, as an
   attribute of the `loop` operation.
+
+**Built (2026-12-25, D2563–D2574): loop vectorisation (`opt/vectorise.sysl`).** The pass `vectorise` runs at `-O2` only,
+between `unroll` and the mid session, on a target whose table prices vector operations. SLP is not built.
+
+*What it takes:* an innermost loop of one block that leaves by one test of a counter, whose loads and stores go up an element a
+trip and stand before that test, and whose other values are elementwise operations, integer reductions, or
+values the loop does not change. A front end's own shapes (a `block` for a body, an `if` that picks a maximum) are gone by then: the
+pass reads the function as a session leaves it (D2565).
+
+*What it writes:*
+
+    %done = if (at least n trips, and no two arrays meet) {
+        loop of vectors, n trips at a time            -- reductions folded into one value after it
+        yield (whether no trip is left)
+    } else { yield false }
+    if %done { } else { the loop as it was, from where the vectors stopped }
+
+Each test is written only where the IR does not settle it. Where the trips are a known number none is (D2567).
+
+*What must hold:*
+
+- **order:** two accesses change places only by a constant distance, by lying in different allocations, by a `noalias` promise that covers the
+  store that moves, or by a test before the loop (D2573);
+- **poison:** a mode on an elementwise operation is kept, lane for lane; one on a link of a reduction is dropped (D2568, D2574);
+- **unwritten bytes:** `load.indet` stays `load.indet` (D2574);
+- **the float environment:** an operation that reads the rounding mode or raises flags that are looked at keeps its loop scalar (D2570), and so does a
+  sum of floats without `reassoc` on every link (D2571);
+- **no effect but plain memory:** a volatile or atomic access, a call, a `freeze` and a `trap` mode each keep the loop as it was.
+
+*What it is worth* is counted with the prices legalisation gives (D2564). A loop already in vectors and the one for what it
+left over can be told from any other (`in_vectors`, D2569).
+
+**Not built, each sound to leave out:** a body with an `if` that stores, a stride but one element up, a loop with a second way out, minimums and
+maximums of floats, `clz` and the like, and division.
 
 ### (g) Alias analysis and dependence
 

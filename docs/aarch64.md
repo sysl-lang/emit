@@ -407,6 +407,7 @@ reads, which costs nothing and halves the number of forms.
 | `vec.splat` | `dup` |
 | `vec.extract` | `umov`, `smov` where its sign is wanted, `dup` for a float; nothing for a float's lane 0 |
 | `vec.insert` | `ins` |
+| `vec.shuffle` of two registers: low halves, high halves, every other lane | `zip1` `zip2` `uzp1`, which widen and halve lanes (D2566) |
 | a constant | `movi` for a repeated byte (zero is one), `dup` of a general register for a repeated lane, and otherwise its two halves by `fmov` and `ins` |
 
 A mask is a register of all-ones and all-zeros lanes, which is what the comparisons give and `bsl` reads.
