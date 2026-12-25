@@ -564,11 +564,21 @@ its GOT entry and the offset added after (D173). The probe is `mov w9, #bytes` a
 ___chkstk_darwin` (D174).
 
 Blocks are laid out in the body's order; a jump to the next block is dropped, a conditional branch whose
-taken target is next is inverted, and one with neither next is followed by a `b` (D175).
+taken target is next is inverted, and one with neither next is followed by a `b` (D175). The body's order is a pass's to
+choose (`mir.md` § The order of the blocks, D2613).
 
 Branch ranges: `b`/`bl` ±128 MiB, `b.cond`/`cbz` ±1 MiB, `tbz` ±32 KiB. A conditional branch that cannot
 reach becomes its inverse over a `b`, repeated to a fixed point (lengths only grow); a `b` that cannot
 reach, in a function over 128 MiB, is refused (D176). Selection uses `tbz` without regard to its range (D2612).
+
+**A block that asks for an alignment** (`mir.md` § The alignment of loops) has `nop`s before it, up to the next multiple or none if
+that is too far. The padding is a piece of the function's code like any other, so distances, fixups, labels and the function's size
+count it, and it is measured again each time a branch becomes long. It may shrink then; a long branch stays long, so
+the rounds still end, and they end only with every short branch in reach of its target as the padding finally is. Offsets
+are from the function's start, so a function with such a block starts at a multiple of the largest alignment in it, behind
+`nop`s that belong to no function, and the text section has the largest of its functions'. A linker that moves functions
+apart keeps each one's place modulo the section's alignment. **Decided (Claude, 2026-12-25, D2621).** AArch64 asks for 32
+bytes, the eight instructions a wide core decodes at once, with at most 16 of padding (D2620).
 
 ## Mach-O
 

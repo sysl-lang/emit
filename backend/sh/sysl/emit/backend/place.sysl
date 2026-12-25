@@ -1,0 +1,412 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.math.{max, min}
+import sh.sysl.emit.ir.{Func, BlockId, InstId, ValueId}
+
+// The order of a function's blocks (`docs/mir.md § The order of the blocks`, D2613–D2619). Code is written in the
+// body's order and a branch to the next block is free, so the order decides how many branches a path takes. This
+// pass, over final code, orders the body by how often each way is estimated to be taken (`freq.sysl`):
+//
+// - each loop's blocks stand together, the innermost loops laid out first and each then moved as one;
+// - blocks are joined into chains, the way whose fall-through saves most first (Pettis and Hansen's method);
+// - a loop's chains may begin anywhere, so it is turned to end where that saves most: at its test, mostly, which
+//   then falls out of the loop and branches back to its top;
+// - cold blocks stand after all the others, so outside every loop.
+//
+// The new order is taken only where it is better by the measure it was made by, so code a front end or the
+// optimiser already ordered well stays as it was. Moving a block changes no value, register or source place: an
+// instruction carries its place with it. Two edits go with it: a branch neither of whose targets is next takes the way
+// more often taken itself and leaves the other to the jump after it, and where the machine's branch has no second target
+// (D1497) a block with that jump is made.
+//
+// Last, the top of each small innermost loop asks for an alignment, where the target wants one (D2620).
+
+// How the top of a loop is aligned: to a multiple of `bytes`, a power of two, unless that takes more than `skip` bytes
+// of padding.
+struct LoopAlign derives Eq
+    bytes: u32
+    skip: u32
+
+// The most operations a loop has whose top is aligned: a longer one spans many fetches wherever it starts.
+val LOOP_ALIGN_OPS: usize = 64
+
+// How a block ends, as far as its order goes: a jump, with how often it runs; a branch of two ways, with how often each
+// is taken and whether the target can turn it round; or anything else, which costs the same whatever follows it.
+enum BlockEnd
+    BeOther
+    BeJump(to: usize, runs: u64)
+    BeBranch(yes: usize, no: usize, yes_runs: u64, no_runs: u64, turns: bool)
+
+// What the way out `e` of a block costs, summed over its runs, with block `next` after it (-1 for none of its
+// targets). A taken branch costs 1, and a jump 2, as it is an instruction of its own too. A branch neither of whose ways is
+// next is followed by a jump for the way less often taken, or for the second where the target cannot turn the branch.
+follow_cost(e: BlockEnd, next: i64) -> u64 = e match
+    BeOther -> 0
+    BeJump(to, runs) -> if i64(to) == next then 0 else 2 * runs
+    BeBranch(yes, no, y, n, turns) ->
+        if i64(no) == next then y
+        else if i64(yes) == next && turns then n
+        else if turns then min(y + 2 * n, n + 2 * y)
+        else y + 2 * n
+
+struct Placing
+    g: Cfg
+    ls: LoopForest
+    freq: Freq
+    ends: Buf[BlockEnd]
+    // Each block's place in the body, or -1.
+    at: Buf[i64]
+
+// Each block's end. A way to a cold block from one that is not counts for nothing: it must not keep the cold block
+// where the code that does run would have to go round it.
+private ends_of[T: Stages](f: &Func[T::L], g: Cfg, freq: Freq) -> Buf[BlockEnd]
+    var out: Buf[BlockEnd] = buf()
+    val runs = (b: usize, k: usize) -> if freq.cold[g.succs[b][k]] && !freq.cold[b] then u64(0) else freq.ways[b][k]
+
+    for b in 0..<g.succs.len()
+        val i = f.last(BlockId(u32(b))) match
+            Some(x) -> x
+            None ->
+                out.push(BeOther)
+                continue
+
+        val op = f.inst_at(i).op
+        val ss = g.succs[b]
+
+        // A block nothing reaches has no estimate, and costs nothing; its branch must still be one that can be written.
+        if T.names_blocks(op)
+            out.push(BeOther)
+        elif g.index[b] < 0
+            out.push(if ss.len() == 2 then BeBranch(ss[0], ss[1], 0, 0, T.turned(op).is_some()) else BeOther)
+        elif ss.len() == 1
+            out.push(BeJump(ss[0], freq.ways[b][0]))
+        elif ss.len() == 2
+            out.push(BeBranch(ss[0], ss[1], runs(b, 0), runs(b, 1), T.turned(op).is_some()))
+        else
+            out.push(BeOther)
+
+    out
+end ends_of
+
+placing_of[T: Stages](f: &Func[T::L]) -> Placing
+    val g = cfg_of(f)
+    val ls = forest_of(g)
+    val freq = frequencies[T](f, g, ls)
+    var at: Buf[i64] = buf_filled(g.succs.len(), -1)
+    var k: i64 = 0
+
+    for b in f.regions[0].blocks
+        at[b.ix()] = k
+        k += 1
+
+    Placing(g, ls, freq, ends_of[T](f, g, freq), at)
+
+// What having `y` straight after `x` saves.
+private saved(p: Placing, x: usize, y: usize) -> u64 = follow_cost(p.ends[x], -1) - follow_cost(p.ends[x], i64(y))
+
+// What order `order` costs.
+order_cost(p: Placing, order: Buf[usize]) -> u64
+    var out: u64 = 0
+
+    for k in 0..<order.len()
+        out += follow_cost(p.ends[order[k]], if k + 1 < order.len() then i64(order[k + 1]) else -1)
+
+    out
+
+// How many blocks stand between a loop's first and last that are not of the loop, summed over the loops. A cold block
+// of a loop belongs outside it, so there it is as one that is not of it.
+strangers(p: Placing, order: Buf[usize]) -> usize
+    var out: usize = 0
+
+    for l in p.ls.all
+        var begun = false
+        var passed: usize = 0
+
+        for b in order
+            if l.inside[b] && !p.freq.cold[b]
+                out += passed
+                passed = 0
+                begun = true
+            elif begun then passed += 1
+
+    out
+
+// -- chains -------------------------------------------------------------------------------------------------
+
+// A pair of pieces that may be joined: the last block of one, the first of another, what that saves, and whether the
+// body has them so.
+private struct Join
+    last: usize
+    first: usize
+    saves: u64
+    near: bool
+
+// The pieces `units` in one order: joined end to start, the join that saves most first — of equals one the body has,
+// then the earlier piece's — and the chains that makes in the order of the pieces they begin with. Nothing is joined before
+// the function's start, so that a piece it begins stays where it is.
+private chained(p: Placing, units: Buf[Buf[usize]]) -> Buf[usize]
+    // The unit each block starts, and the chain each block ends.
+    var starts: Buf[i64] = buf_filled(p.ends.len(), -1)
+    var stops: Buf[i64] = buf_filled(p.ends.len(), -1)
+    var joins: Buf[Join] = buf()
+
+    for u in 0..<units.len()
+        starts[units[u][0]] = i64(u)
+        stops[units[u][units[u].len() - 1]] = i64(u)
+
+    for u in units
+        val x = u[u.len() - 1]
+
+        for y in p.g.succs[x]
+            if starts[y] < 0 || y == p.g.rpo[0] then continue
+
+            val s = saved(p, x, y)
+
+            if s > 0 then joins.push(Join(x, y, s, p.at[y] == p.at[x] + 1))
+
+    joins.sort_stable_by((a, b) -> a.saves > b.saves || (a.saves == b.saves && a.near && !b.near))
+
+    for j in joins
+        val a = stops[j.last]
+        val b = starts[j.first]
+
+        // `j.last` is still a chain's end and `j.first` another's start.
+        if a < 0 || b < 0 || a == b then continue
+
+        val tail = units[usize(b)]
+
+        units[usize(a)].extend(tail.view())
+        stops[j.last] = -1
+        starts[j.first] = -1
+        stops[tail[tail.len() - 1]] = a
+        units[usize(b)] = buf()
+
+    var out: Buf[usize] = buf()
+
+    for u in units
+        out.extend(u.view())
+
+    out
+end chained
+
+// The loop directly inside loop `l` that block `b` of `l` is in, or -1.
+private child_of(ls: LoopForest, l: i64, b: usize) -> i64
+    var x = ls.inner[b]
+
+    if x == l then return -1
+
+    while ls.outer[usize(x)] != l
+        x = ls.outer[usize(x)]
+
+    x
+
+// The most that a block after `x`, going out of loop `l`, saves; a cold block never stands there.
+private leaving(p: Placing, l: LoopBody, x: usize) -> u64
+    var out: u64 = 0
+
+    for y in p.g.succs[x]
+        if !l.inside[y] && !p.freq.cold[y] then out = max(out, saved(p, x, y))
+
+    out
+
+// The blocks of loop `l`, in order `seq`, beginning where that costs least. Beginning at `k`, the last block falls to
+// the first and the block at `k - 1` may fall out of the loop, but the join between `k - 1` and `k` is gone, and nothing falls into
+// the head unless it is at `k`. A loop inside is never cut, and the function's own start never moves.
+private turned_loop(p: Placing, l: i64, seq: Buf[usize]) -> Buf[usize]
+    val loop_ = p.ls.all[usize(l)]
+    val n = seq.len()
+
+    if loop_.head == p.g.rpo[0] then return seq
+
+    var entering: u64 = 0
+
+    for x in p.g.preds[loop_.head]
+        if !loop_.inside[x] then entering = max(entering, saved(p, x, loop_.head))
+
+    val around = saved(p, seq[n - 1], seq[0])
+    var best: usize = 0
+    // What the best order so far saves. A cut's loss is compared on this side, so that no difference goes below 0.
+    var most = leaving(p, loop_, seq[n - 1]) + (if seq[0] == loop_.head then entering else 0)
+
+    for k in 1..<n
+        val c = child_of(p.ls, l, seq[k])
+
+        if c >= 0 && c == child_of(p.ls, l, seq[k - 1]) then continue
+
+        val lost = saved(p, seq[k - 1], seq[k])
+        val gains = around + leaving(p, loop_, seq[k - 1]) + (if seq[k] == loop_.head then entering else 0)
+
+        if gains > most + lost
+            best = k
+            most = gains - lost
+
+    var out: Buf[usize] = buf()
+
+    out.extend(seq.view()[best..<n])
+    out.extend(seq.view()[0..<best])
+    out
+end turned_loop
+
+private one(b: usize) -> Buf[usize]
+    var out: Buf[usize] = buf()
+
+    out.push(b)
+    out
+
+// The blocks of loop `l`, or for -1 the blocks of the function that are not cold, in their order.
+private group(p: Placing, l: i64) -> Buf[usize]
+    var units: Buf[Buf[usize]] = buf()
+
+    for b in p.g.rpo
+        if p.freq.cold[b] then continue
+
+        val of = p.ls.inner[b]
+
+        if of == l
+            units.push(one(b))
+        elif of >= 0 && p.ls.all[usize(of)].head == b && p.ls.outer[usize(of)] == l
+            units.push(group(p, of))
+
+    val seq = chained(p, units)
+
+    if l < 0 then seq else turned_loop(p, l, seq)
+
+// The order the pass proposes for `body`: the function's code, its cold blocks, and what nothing reaches as it stood.
+proposed(p: Placing, body: Buf[usize]) -> Buf[usize]
+    var out = group(p, -1)
+    var units: Buf[Buf[usize]] = buf()
+
+    for b in p.g.rpo
+        if p.freq.cold[b] then units.push(one(b))
+
+    out.extend(chained(p, units).view())
+
+    for b in body
+        if p.g.index[b] < 0 then out.push(b)
+
+    out
+
+// -- the edits ------------------------------------------------------------------------------------------------
+
+// Whether `op`, a branch of two ways, has a target for the first alone and falls to the second (D1497).
+private falls[T: Stages](op: T::L::Op) -> bool
+    var labels = 0
+
+    for o in desc_of(T.description(), op).operands
+        if o.kind is OkLabel(_) then labels += 1
+
+    labels == 1
+
+// Branch `i` of `f` turned round: `op` in its place, its ways exchanged.
+private turn[T: Stages](f: &Func[T::L], i: InstId, op: T::L::Op)
+    var n = f.insts[i.ix()]
+    val at = usize(n.succ_at)
+    val yes = f.succs[at]
+
+    n.op = op
+    f.insts[i.ix()] = n
+    f.succs[at] = f.succs[at + 1]
+    f.succs[at + 1] = yes
+
+    // Its weights are its ways', and change places with them.
+    if n.weights != 0
+        val (w, v) = (f.weights_of(i)[0], f.weights_of(i)[1])
+
+        f.weigh(i, [v, w])
+
+// A new block of `f` that goes where way 1 of branch `i` went, with what it passed; that way goes to it now.
+private stop_over[T: Stages](f: &Func[T::L], i: InstId) -> BlockId
+    val s = f.succ(i, 1)
+    var passed: Buf[ValueId] = buf()
+
+    passed.extend(f.succ_args(s))
+
+    val b = f.block(f.body(), [], "")
+
+    f.inst(b, T.jump_op(), [], [], [(s.block, passed.view())], 0, "", f.inst_at(i).loc)
+    retarget(f, i, 1, b)
+    b
+
+// Orders the blocks of `f`, a flat function of final code, and, where `align` says so, asks for the alignment of its
+// small innermost loops. Whether the order changed.
+place_blocks[T: Stages](f: &Func[T::L], align: bool) -> bool
+    if !f.is_defined() || f.regions.len() != 1 then return false
+
+    val p = placing_of[T](f)
+    var body: Buf[usize] = buf()
+
+    for b in f.regions[0].blocks
+        body.push(b.ix())
+
+    val other = proposed(p, body)
+    val (was, now) = (order_cost(p, body), order_cost(p, other))
+    val moved = now < was || (now == was && strangers(p, other) < strangers(p, body))
+    val order = if moved then other else body
+    var blocks: Buf[BlockId] = buf()
+
+    for k in 0..<order.len()
+        val b = BlockId(u32(order[k]))
+        val next = if k + 1 < order.len() then i64(order[k + 1]) else -1
+
+        blocks.push(b)
+
+        p.ends[order[k]] match
+            BeBranch(yes, no, y, n, turns) ->
+                if i64(no) == next then continue
+
+                val i = f.last(b).unwrap()
+                val op = f.inst_at(i).op
+
+                if turns
+                    if i64(yes) != next && n > y then turn[T](f, i, T.turned(op).unwrap())
+                elif falls[T](op)
+                    blocks.push(stop_over[T](f, i))
+            _ -> ()
+
+    var r = f.regions[0]
+
+    r.blocks = blocks
+    f.regions[0] = r
+
+    if align
+        T.loop_align() match
+            Some(a) -> align_loops[T](f, p, order, a)
+            None -> ()
+
+    moved
+end place_blocks
+
+// Asks for alignment `a` of the first block in `order` of each innermost loop that is small and calls nothing, its cold
+// blocks not counted: they are neither what is fetched each trip nor where the loop starts. The block before it is
+// no other of those, so the padding never runs in a trip that keeps to them.
+private align_loops[T: Stages](f: &Func[T::L], p: Placing, order: Buf[usize], a: LoopAlign)
+    val ls = p.ls
+
+    for l in 0..<ls.all.len()
+        if ls.outer.contains(i64(l)) || p.freq.cold[ls.all[l].head] then continue
+
+        var top: i64 = -1
+        var ops: usize = 0
+        var calls = false
+
+        for b in order
+            if !ls.all[l].inside[b] || p.freq.cold[b] then continue
+
+            if top < 0 then top = i64(b)
+
+            for i in f.block_at(BlockId(u32(b))).insts
+                ops += 1
+
+                if T.is_call(f.inst_at(i).op) then calls = true
+
+        // The function's start is where its symbol is.
+        if calls || ops > LOOP_ALIGN_OPS || top == i64(f.entry().ix()) then continue
+
+        var blk = f.blocks[usize(top)]
+
+        blk.align = a.bytes
+        blk.skip = a.skip
+        f.blocks[usize(top)] = blk
+    end for
+end align_loops

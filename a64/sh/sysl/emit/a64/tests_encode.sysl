@@ -35,6 +35,7 @@ private piece_text(p: Piece) -> string = p match
     PcWord(w) -> hx(w)
     PcFix(w, k, t, a) -> hx(w) + "/" + fix_kind_name(k) + ":" + target_text(t) + addend_text(a)
     PcBranch(k, w, to) -> hx(w) + "/" + br_name(k) + s"^${to}"
+    PcAlign(to, skip) -> s"align ${to}/${skip}"
 
 private pieces_text(ps: Buf[Piece]) -> string
     var out = ""
@@ -1241,6 +1242,119 @@ encode_fixups_are_at_section_offsets_after_relaxation()
 @test
 encode_an_empty_body_is_no_words()
     assert_eq(resolved(Body("f", buf(), buf(), buf())).words.len(), 0)
+
+// -- alignment (D2620, D2621) ---------------------------------------------------------------------------------
+
+@test
+encode_padding_goes_to_the_next_multiple_or_nowhere()
+    assert_eq(align_bytes(0, 16, 12), 0)
+    assert_eq(align_bytes(4, 16, 12), 12)
+    assert_eq(align_bytes(4, 16, 8), 0)
+    assert_eq(align_bytes(8, 16, 8), 8)
+    assert_eq(align_bytes(12, 16, 8), 4)
+    assert_eq(align_bytes(16, 16, 8), 0)
+    assert_eq(align_bytes(20, 32, 0), 0)
+
+@test
+encode_padding_is_nops_before_the_block()
+    val at = (before: u32, skip: u32) ->
+        var ps: Buf[Piece] = buf()
+
+        for _ in 0..<before
+            ps.push(PcWord(0x91000400))
+
+        ps.push(PcAlign(16, skip))
+        ps.push(PcWord(0xd65f03c0))
+        ps.push(PcBranch(BkB, 0x14000000, 1))
+        words_text(resolved(body(ps, [0, before + 1])).words)
+
+    assert_eq(at(3, 12), "91000400 91000400 91000400 d503201f d65f03c0 17ffffff")
+    assert_eq(at(1, 12), "91000400 d503201f d503201f d503201f d65f03c0 17ffffff")
+    assert_eq(at(1, 8), "91000400 d65f03c0 17ffffff")
+    assert_eq(at(4, 12), "91000400 91000400 91000400 91000400 d65f03c0 17ffffff")
+
+// A forward branch whose target is within reach but for the padding before it. The branch made long takes a word of
+// the padding, so the target stays where it was.
+@test
+encode_padding_counts_in_a_branch_s_reach()
+    val over = (n: u32) ->
+        var ps: Buf[Piece] = buf()
+
+        ps.push(PcBranch(BkBcond, 0x54000003, 1))
+        pad(ps, n)
+        ps.push(PcAlign(32, 28))
+        ps.push(PcWord(NOP))
+        resolved(body(ps, [0, n + 2]))
+
+    assert_eq(head(over(262129), 1), "547fff03 (262137)")
+    assert_eq(head(over(262136), 2), "54000042 1403ffff (262145)")
+
+// Fixups after padding, and the labels, are where the code is.
+@test
+encode_padding_moves_a_fixup_and_a_label()
+    var ps: Buf[Piece] = buf()
+
+    ps.push(PcWord(NOP))
+    ps.push(PcAlign(16, 12))
+    ps.push(PcFix(0x94000000, FkCall26, FtName("g"), 0))
+
+    var b = body(ps, [0, 2])
+
+    b.labels.push(2)
+
+    val r = resolve(b, 32).unwrap()
+
+    assert_eq(fixes_text(r.fixups), "48:call26:g")
+    assert_eq(r.labels[0], 16)
+
+// `text` as final code whose block `k`, in the body's order, of its last function asks for `align` and `skip`, encoded.
+private aligned_section(text: string, k: usize, align: u32, skip: u32) -> TextSection
+    val fm = final_module(text).unwrap()
+    val f = fm.mm.funcs[fm.mm.funcs.len() - 1]
+    val at = f.regions[0].blocks[k].ix()
+    var blk = f.blocks[at]
+
+    blk.align = align
+    blk.skip = skip
+    f.blocks[at] = blk
+    encode_module(fm).unwrap()
+
+private val COUNTDOWN = "func @main(%n: i64) -> i64 {\n    br ^head(%n, i64 0)\n^head(%i: i64, %s: i64):\n    %d = cmp.eq %i, i64 0\n    br.if %d, ^done, ^body\n^body:\n    %s1 = add.wrap %s, %i\n    %i1 = sub.wrap %i, i64 1\n    br ^head(%i1, %s1)\n^done:\n    ret %s\n}\n"
+
+private val COUNTDOWN_LOOP = "f100001f 540000a0 d1000402 8b000021 aa0203e0 17fffffb aa0103e0 d65f03c0"
+
+@test
+encode_an_aligned_block_is_padded_and_so_is_its_function()
+    val alone = aligned_section("emit 1\n" + COUNTDOWN, 1, 16, 12)
+
+    assert_eq(section_words(alone), "d2800001 d503201f d503201f d503201f " + COUNTDOWN_LOOP)
+    assert_eq(funcs_text(alone), "@main 0 48")
+    assert_eq(alone.align, 16)
+
+    // After another function: the padding between them is neither's.
+    val after = aligned_section("emit 1\nfunc @g(%a: i64) -> i64 {\n    %r = add.wrap %a, i64 1\n    ret %r\n}\n" + COUNTDOWN, 1, 16, 12)
+
+    assert_eq(section_words(after), "91000400 d65f03c0 d503201f d503201f d2800001 d503201f d503201f d503201f " + COUNTDOWN_LOOP)
+    assert_eq(funcs_text(after), "@g 0 8; @main 16 48")
+    assert_eq(after.align, 16)
+
+@test
+encode_a_block_too_far_from_its_alignment_is_not_padded()
+    assert_eq(section_words(aligned_section("emit 1\n" + COUNTDOWN, 1, 16, 8)), "d2800001 " + COUNTDOWN_LOOP)
+
+@test
+encode_a_module_that_asks_for_no_alignment_has_four()
+    assert_eq(section_of("emit 1\n" + COUNTDOWN).align, 4)
+    assert_eq(aligned_section("emit 1\n" + COUNTDOWN, 1, 4, 0).align, 4)
+
+// A label whose block has no code, before an aligned one that takes no padding: their addresses still differ (D2458).
+@test
+encode_an_aligned_label_is_apart_from_the_one_before_it()
+    val t = aligned_section("emit 1\nfunc @main(%p: ptr) -> i32 {\n    br.label %p [0: ^a, 1: ^b]\n^a:\n    br ^b\n^b:\n    ret i32 2\n}\n", 2, 16, 4)
+
+    assert_eq(section_words(t), "d61f0000 d503201f 52800040 d65f03c0")
+    assert_eq(t.funcs[0].labels[0], 4)
+    assert_eq(t.funcs[0].labels[1], 8)
 
 // -- functions and modules ------------------------------------------------------------------------------------
 

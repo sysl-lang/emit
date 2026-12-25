@@ -19901,7 +19901,8 @@ every reuse of a register. Spills are left single.
 
 **Question:** a `select` of a wide value is one per limb, on one condition. It was a `cset` and a test for each.
 **Choice:** an integer comparison read only as a condition, in its own block, is not put in a register; its first
-reader makes it, and a later one makes it again only if the flags have been written since.
+reader makes it, and a later one makes it again only if the flags have been written since. Another comparison of the
+same registers that sets the same flags is not made either, and its place is fused into the one that stands (D1479).
 **Alternatives:** *a wide `select` operation in MIR* — it serves that case alone.
 
 ## D2606. An `and` compared with 0 is `tst`, for the conditions that do not read C
@@ -19948,3 +19949,153 @@ function?
 what `tst` and `b.cond` would have been. It is never worse in size, and only the layout knows the distance.
 **Alternatives:** *an estimate of the function's size at selection* — wrong in both directions. *A pass before the
 encoder that puts `tst` and `b.cond` back* — the same two instructions, and it would have to know the flags are free.
+
+## D2613. The order of a function's blocks is chosen once, on final code
+*2026-12-25 · `mir.md` § The order of the blocks · `backend/place.sysl` · Decided (Claude, 2026-12-25, D2613)*
+
+**Question:** D175 writes blocks in the body's order and leaves the choice of it to a pass. Where does that pass run?
+**Choice:** at `-O1` and above, over final code, after the branches past empty blocks (D2547): the body's own list of blocks
+is reordered, so the MIR printer, the MIR interpreter and every encoder see one order.
+**Alternatives:** *Before allocation* — the blocks made for an edge's moves do not exist yet, and they are half of the loops
+worth turning. *In the encoder* — each target's own, and D175 keeps choices out of it. *In the IR* — structured regions have no
+order to choose.
+**Why:** after allocation an order changes no value and no register, so nothing else has to be right for it to be right, and the
+checkers of final code run after it.
+
+## D2614. How often a block runs is estimated in one place, from structure
+*2026-12-25 · `mir.md` § The order of the blocks · `backend/freq.sysl` · Decided (Claude, 2026-12-25, D2614) · follows D269*
+
+**Question:** the IR says nothing of how likely a branch is. What stands in for it?
+**Choice:** integers from the shape of the function: 8 trips a loop, 7 to 1 for staying in it, 1 in 1024 into a block that can only
+end in a trap, and halves otherwise. A block that could go round a loop again is never cold, and in a function where everything
+ends in a trap nothing is. Final code asks `frequencies` alone, which is where `weights` would be read.
+**What it cannot see:** `__builtin_expect`, whose hint cmit drops (D765), and a call that does not return, after which cmit writes
+nothing, so that the code behind it looks reachable. The first needs D269's `weights` carried through every pass that writes a branch
+again. The second needs only an `unreachable` after the call, which makes its block cold here with no further work.
+**Alternatives:** *Ball and Larus's other rules* (a pointer is seldom null, a path that returns is seldom taken) — they read what
+the source compared, which machine code no longer shows. *Floating-point frequencies* (LLVM's old ones) — an order that depends on
+rounding.
+**Why:** 8 is what the optimiser already counts a loop level as, so the two agree about what is hot.
+
+## D2615. An order is measured by the branches it takes
+*2026-12-25 · `mir.md` § The order of the blocks · `backend/place.sysl` (`follow_cost`) · Decided (Claude, 2026-12-25, D2615)*
+
+**Question:** what makes one order better than another?
+**Choice:** a taken branch costs 1 and a jump 2, times how often each runs; a branch that falls through costs nothing. A way from
+hot code to a cold block counts as never taken.
+**Alternatives:** *Ext-TSP's score* (Newell and Pupyrev), which also pays for short jumps by their distance — it needs each block's size
+and tuned constants, and gains most on code too large for the instruction cache. *Taken branches alone* — a loop ending in
+`b.gt exit; b head` then costs what one ending in `b.le head` does, and that instruction is what turning the loop saves.
+**Revisit when:** a program whose code misses the instruction cache is measured.
+
+## D2616. Loops are laid out from the inside, each as one piece turned to end where it costs least
+*2026-12-25 · `mir.md` § The order of the blocks · `backend/place.sysl` (`chained`, `turned_loop`) · Decided (Claude, 2026-12-25, D2616)*
+
+**Question:** how is the order made?
+**Choice:** Pettis and Hansen's chains, made within each loop, innermost first. The chains of a loop are one cycle, cut where
+the fall-through lost is worth less than what is won at both ends; a loop inside is never cut. Ties go to the pair the body has together.
+**Alternatives:** *Chains over the whole function* — a loop's blocks end up apart whenever a branch out of it looks hot. *LLVM's
+walk from the entry*, which picks each block's best successor as it comes to it — it commits early, and needs a separate
+rotation with cases of its own. *An exact search* — the problem is a travelling salesman's.
+**Why:** turning a loop is then no special case: a test at the top, a way back with moves and a test in the middle are one rule.
+
+## D2617. The pass, not the encoder, decides which way a branch takes
+*2026-12-25 · `backend/place.sysl` (`turn`), `Stages.turned` · Decided (Claude, 2026-12-25, D2617)*
+
+**Question:** with neither target next, the encoder writes the first target as the branch and the second as the `b` after it (D175). In
+a loop the wrong one of the two costs an instruction a trip. Who chooses?
+**Choice:** the pass turns the branch round in final MIR, through a target's hook that names each branch's opposite. The
+encoder still only spells.
+**Alternatives:** *Give the encoder the frequencies* — it would then choose, and `-S` would not show what was chosen.
+
+## D2618. A new order must be better than the one the body has
+*2026-12-25 · `backend/place.sysl` (`place_blocks`) · Decided (Claude, 2026-12-25, D2618)*
+
+**Question:** the method is greedy. What if its order is no better than the one it was given?
+**Choice:** the body keeps its own order unless the new one costs less by D2615, or as much with fewer blocks standing inside
+loops they are not of. The second is what moves a cold block that costs a loop no branch and only spreads it.
+**Alternatives:** *Always take the new one* — a guess about halves would then reorder code for nothing, and a greedy mistake would ship.
+**Why:** the pass cannot make its own estimate worse, and that can be tested.
+
+## D2619. A jump is made where a branch must fall into a block that is not next
+*2026-12-25 · `backend/place.sysl` (`stop_over`) · Decided (Claude, 2026-12-25, D2619) · completes D1497*
+
+**Question:** D1497 refuses a branch that falls to a block that is not next, and leaves the missing jump to block placement. Where is it made?
+**Choice:** here, at `-O1` and above, for a branch whose form has one label for its two targets: a block of one jump, which passes what the
+branch passed. AArch64's branches name both targets and never need it.
+**What stays:** at `-O0` no pass places blocks, and D1497's refusal stands.
+
+## D2620. The top of a small innermost loop is aligned at `-O2`
+*2026-12-25 · `mir.md` § The alignment of loops · `backend/place.sysl` (`align_loops`), `Stages.loop_align` · Decided (Claude, 2026-12-25, D2620)*
+
+**Question:** which loops are aligned, to what, and at which level?
+**Choice:** innermost loops of at most 64 operations with no call, at `-O2`. AArch64 asks for 32 bytes with at most 16 of padding. `-O1`
+aligns nothing. The block aligned is the first in the order, which a turned loop's head is not.
+**Alternatives:** *At `-O1` too* — it makes code larger for what is at best a cycle a trip, and `-O1` is the level that grows nothing for
+speed. *Every loop* — a long loop fetches the same whole blocks wherever it starts, and a call costs more than a fetch. *64
+bytes* — twice the padding, for a cache line's boundary that a loop of a few instructions seldom crosses.
+**What it costs:** 168 bytes over the 6,960 of the bench programs, and 1% more instructions in `crc32` (`bench.md`).
+**Not measured yet:** what it saves. 32 and 16 come from the width of the decoders, not from a run, and the machine has been too busy for cycles.
+**Revisit when:** the bench programs' cycles are measured with none, 32 and 64, over several places of the code. If none is as fast, the
+alignment goes: it is not kept for a gain nobody has seen.
+
+## D2621. Padding is a piece of the code, and a function is as aligned as what is in it
+*2026-12-25 · `aarch64.md` § Encoding · `a64/encode.sysl` (`PcAlign`) · Decided (Claude, 2026-12-25, D2621)*
+
+**Question:** how do the encoder, the sizes, the branches' reach and the object agree on the padding?
+**Choice:** it is an entry in the list of pieces the encoder measures, its length worked out from its offset in each round of relaxation.
+A function with one starts at its alignment and the section has the largest, so an offset in the function settles the padding,
+and a function's bytes are the same wherever it lies.
+**Alternatives:** *Pad by the address in the section, functions at 4 bytes* — saves the padding between functions, but then a function's
+size depends on what is before it. *A fixed number of `nop`s chosen before relaxation* — wrong as soon as a branch becomes long.
+**Why:** one list means there is nothing to keep in step. It ends because long branches stay long (D176), though padding may shrink.
+
+## D2622. Weights belong to the operation that chooses, one for each way out
+*2026-12-25 · `ir.md` § Weights · `ir/func.sysl` (`weights_of`, `weigh`, `keep_weights`), `ir/check.sysl` · Decided (Claude, 2026-12-25, D2622) · builds part of D269*
+
+**Question:** D269 wants weights on `br.if`, `switch` and `if`. Where do they live, and what do they look like?
+**Choice:** a list on the operation, in the order of its ways, at every level from the IR to final MIR; written `weights(a, b)`, and not at
+all where there are none. `br.label` may have them too. They are 32-bit counts whose ratio is what matters. The verifier holds them to the number of
+ways and to not being all 0.
+**Alternatives:** *A weight on each target* — an `if` has no targets, only arms. *Metadata beside the instruction, like LLVM's `!prof`* — a
+pass that does not know it drops it, and nothing tells. *A probability in fixed point* — counts from a run would be rounded on the way in, and
+the sum would be one more thing to keep right.
+**What is not checked:** that a pass keeps them. A branch may rightly go, so a missing weight is no error in itself; each pass has a test
+instead (D2624).
+
+## D2623. What cmit reads as a hint
+*2026-12-25 · `cmit.md` § Hints · `cmit/lower_hints.sysl` · Decided (Claude, 2026-12-25, D2623) · supersedes D765 where it drops the hint*
+
+**Question:** how likely is what `__builtin_expect` expects, and how far from the branch may the hint stand?
+**Choice:** 999900 in a million, written as weights in millionths. The hint is found in the condition's tree through casts, `!`, `&&`, `||`, and
+`==` and `!=` with a constant, and one around an `&&` or `||` goes inwards to the operands it settles. A `switch` gives it to the case expected.
+**Alternatives:** *LLVM's 2000 to 1* — two unlikely conditions joined by `||` are then more than the one in 1024 that the back end takes for rare
+(D2614), and `if (unlikely(a) || unlikely(b))` is common; here nine still are. *Certainty* — a chance of 0 cannot be combined with anything. *A
+pass over the IR that looks for the call*, as LLVM lowers `llvm.expect` — by then `!` and `&&` are values and branches, and the IR would need an operation that means nothing.
+**Why the tree:** cmit has the condition whole, and nothing has to be recognised again.
+**What it does not see:** a hint kept in a variable first (`int ok = __builtin_expect(…); if (ok)`).
+
+## D2624. A pass keeps, exchanges, shares out or removes a branch's weights, and says which
+*2026-12-25 · `optimizer.md` § Weights · Decided (Claude, 2026-12-25, D2624) · follows D269*
+
+**Question:** D269 rejects what passes silently drop. What does each pass that writes a branch do with its weights?
+**Choice:** the table in `optimizer.md § Weights`: kept where the branch is, in a rotated loop's guard and latches too; exchanged where the branch is
+turned round; shared out over the chain a `switch` becomes; removed with a branch that is decided or becomes a value. A branch a pass invents has none.
+**Alternatives:** *Scale the weights of a loop's guard*, which runs once where the test ran eight times — ratios need no scaling, and how much rarer it
+is to skip a loop than to leave it is not known. *Spread a `switch`'s weights evenly over its chain* — the last tests of a chain are met
+only when the likely ones have failed.
+**Why:** a function whose table is copied whole keeps its weights with no line of code, and every other writer has one line, on the
+operation it writes.
+
+## D2671. The estimate believes weights, except of a loop's only way out
+*2026-12-25 · `mir.md` § The order of the blocks · `backend/freq.sysl` (`believed`, `rare_blocks`) · Decided (Claude, 2026-12-25, D2671) · supersedes D2614 where the IR says nothing*
+
+**Question:** what do weights change in how often blocks are taken to run, and when is a block that does not trap cold?
+**Choice:** a branch with weights divides its runs by them. A way of one in 1024 or less is rare, and a block reached only by rare ways, or from cold
+blocks, is cold and so is laid out after the code that is not, out of its loop. A loop still goes round eight times. A rare way out of a loop with no
+other way out but a trap or one as rare is read as if it had no weights.
+**Alternatives:** *Trips from the weights* — `likely` would then make every loop run ten thousand times, which says the loop matters more than its
+neighbours, not what the program said. *Believe every rare way* — `while (likely(x))` makes everything after the loop cold, `return`
+included. *Cold by runs against the entry's* — a block's coldness would then change with the loops around it.
+**What follows:** a cold block may be in a loop, so what counts the blocks of a loop for its order and its alignment (D2618, D2620) counts those that are not cold.
+**Revisit when:** weights are counts from a run: a loop's trips are then known.

@@ -1,0 +1,182 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir
+
+// What `__builtin_expect` and `__builtin_expect_with_probability` say of a condition, as the weights of the branch made for it
+// (`docs/cmit.md` § Hints, D2623). A chance is that of a condition being true, in millionths. It is read from the
+// condition's tree, where the hint still stands beside the `!`, `&&` and `||` around it, and is never more than a hint:
+// nothing is evaluated for it, and no value depends on it.
+
+// The chance of what is sure.
+val SURE: u32 = 1000000
+
+// The chance that `__builtin_expect` gives the value it names. Nine conditions with one chance in ten thousand each, joined by
+// `||`, are still rarer together than what the back end takes for rare (D2614).
+val EXPECTED: u32 = 999900
+
+private val EVEN: u32 = 500000
+
+// How deep in a condition a hint is looked for: far past what is written by hand, and little enough that a long chain
+// of `&&` costs its length.
+private val DEEPEST = 32
+
+// The chance that two conditions both hold. Where nothing is said of one, the pair is unlikely if the other is, and otherwise
+// nothing is known.
+both_chance(a: Option[u32], b: Option[u32]) -> Option[u32] = (a, b) match
+    (Some(p), Some(q)) -> Some(u32(u64(p) * u64(q) / u64(SURE)))
+    (Some(p), None) -> if p < EVEN then Some(p / 2) else None
+    (None, Some(q)) -> if q < EVEN then Some(q / 2) else None
+    (None, None) -> None
+
+// The chance that a condition whose chance is `p` does not hold.
+other_chance(p: Option[u32]) -> Option[u32] = p match
+    Some(x) -> Some(SURE - x)
+    None -> None
+
+// The chance that at least one of two conditions holds.
+either_chance(a: Option[u32], b: Option[u32]) -> Option[u32] = other_chance(both_chance(other_chance(a), other_chance(b)))
+
+// The weights of a `switch` on a value expected to be `v` with chance `p`: the default's and then each case's, `cases` being
+// their values. What `p` leaves is shared by the other ways alike.
+switch_weights(v: i64, p: u32, cases: []const i64) -> Buf[u32]
+    var out: Buf[u32] = buf()
+
+    if cases.len == 0 then return out
+
+    var hit: usize = 0
+
+    for k in 0..<cases.len
+        if cases[k] == v then hit = k + 1
+
+    for k in 0..<cases.len + 1
+        out.push(if k == hit then p else (SURE - p) / u32(cases.len))
+
+    out
+
+impl Lowerer
+    // The value a call of either builtin expects its first argument to have, and with what chance; through casts.
+    private expected(self, e: Expr) -> Option[(i64, u32)]
+        e.kind match
+            Cast(_, x) -> self.expected(x)
+            Call(callee, args) ->
+                callee.kind match
+                    Name(n) ->
+                        if n == "__builtin_expect" && args.len() == 2
+                            self.value_of(args[1]).map(v -> (v, EXPECTED))
+                        elif n == "__builtin_expect_with_probability" && args.len() == 3
+                            self.value_of(args[1]).map(v -> (v, self.probability(args[2])))
+                        else None
+                    _ -> None
+            _ -> None
+
+    // The constant `e`, from 0 to 1 as the checker saw to, in millionths.
+    private probability(self, e: Expr) -> u32
+        self.c.typed_of(e) match
+            Some(t) ->
+                t.fval match
+                    Some(x) -> u32(x * 1000000.0 + 0.5)
+                    None -> if self.value_of(e).unwrap_or(0) != 0 then SURE else 0
+            None -> EVEN
+
+    // The chance that condition `e` is true, or none where nothing in it says.
+    chance(self, e: Expr) -> Option[u32] = self.chance_in(e, 0)
+
+    private chance_in(self, e: Expr, depth: int) -> Option[u32]
+        // A condition that is folded is decided, whatever is expected of it.
+        if depth == DEEPEST || self.value_of(e).is_some() then return None
+
+        e.kind match
+            Cast(_, x) -> self.chance_in(x, depth + 1)
+            Unary(op, x) -> if op == "!" then other_chance(self.chance_in(x, depth + 1)) else None
+            Binary(op, l, r) ->
+                if op == "&&" || op == "||"
+                    val told = self.leans.get(e.kind)
+
+                    if told.is_some() then return told
+
+                    val a = self.chance_in(l, depth + 1)
+                    val b = self.chance_in(r, depth + 1)
+
+                    if op == "&&" then both_chance(a, b) else either_chance(a, b)
+                elif op == "==" || op == "!="
+                    val equal = self.chance_equal(l, r, depth)
+
+                    if op == "==" then equal else other_chance(equal)
+                else None
+            Call(_, _) ->
+                self.expected(e) match
+                    Some((v, p)) -> Some(if v != 0 then p else SURE - p)
+                    None -> None
+            _ -> None
+    end chance_in
+
+    // The chance that `l`, of which something may be expected, equals the constant `r`.
+    private chance_equal(self, l: Expr, r: Expr, depth: int) -> Option[u32]
+        val k = self.value_of(r) match
+            Some(x) -> x
+            None -> return None
+
+        if k == 0 then return other_chance(self.chance_in(l, depth + 1))
+
+        self.expected(l) match
+            Some((v, p)) -> Some(if v == k then p else SURE - p)
+            None -> None
+
+    // Says that `e`, about to be lowered, is true with chance `p`: kept for an `&&` or `||` it is, under any `!` and casts,
+    // whose operands have tests of their own.
+    lean(*self, e: Expr, p: u32)
+        var x = e
+        var at = p
+
+        loop
+            x.kind match
+                Cast(_, y) -> x = y
+                Unary(op, y) ->
+                    if op != "!" then return
+
+                    x = y
+                    at = SURE - at
+                Binary(op, _, _) ->
+                    if op == "&&" || op == "||" then self.leans.put(x.kind, at)
+
+                    return
+                _ -> return
+    end lean
+
+    // The chance that `l`, the first operand of `op` in `e`, is true. Where `e` is known to be likely, both operands of its `&&`
+    // are, and where it is known to be unlikely both of its `||` are too; so each is told, before either is lowered.
+    // Out of line, as `hint` and `hint_of` are, so that a deep nest of operators or conditionals holds none of their stack.
+    @noinline
+    first_chance(*self, op: string, l: Expr, r: Expr, e: Expr) -> Option[u32]
+        val told = self.leans.get(e.kind) match
+            Some(p) -> if (op == "&&") == (p >= EVEN) then Some(p) else None
+            None -> None
+
+        told match
+            Some(p) ->
+                self.lean(l, p)
+                self.lean(r, p)
+            None -> ()
+
+        val own = self.chance(l)
+
+        if own.is_some() then own else told
+
+    // Gives `i`, a branch or an `if` whose first way is taken with chance `p`, the weights that says, if anything.
+    @noinline
+    hint(*self, i: ir.InstId, p: Option[u32])
+        p match
+            Some(x) -> self.b.weigh(i, [x, SURE - x])
+            None -> ()
+
+    // Gives `i`, a branch or an `if` whose first way is taken where `c` is true, the weights `c` says, if any.
+    @noinline
+    hint_of(*self, i: ir.InstId, c: Expr) = self.hint(i, self.chance(c))
+
+    // Gives `switch` `i` on `v` with cases `cases` the weights a value expected of `v` says.
+    hint_switch(*self, i: ir.InstId, v: Expr, cases: []const i64)
+        self.expected(v) match
+            Some((x, p)) -> self.b.weigh(i, switch_weights(x, p, cases).view())
+            None -> ()
+end Lowerer

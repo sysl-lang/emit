@@ -1075,7 +1075,7 @@ families of recurrences sharing one parameter; dropped parameters; the audit and
 D690–D700), and scoped unions (D401; not needed, D697); a recurrence whose step is computed in the loop, an unsigned count down, and
 anything of higher degree (D402); trip counts for steps other than ±1 and for loose tests against
 a value, and exits of plain-block loops (D403); rotation of plain-block cycles and of tests with
-effects (D400); a rotated latch that holds moves as one branch, which is block placement (one that holds none is, D2547).
+effects (D400), though the order of the blocks still ends such a loop in its test (D2616).
 
 **Calls that differ only from trip to trip. Decided and built (Claude, 2026-12-24, D2543), in `opt/`'s
 `unroll.sysl`.** The skeleton pass `unroll` runs between `carry` and `egraph`. A counted loop inside another, whose body does
@@ -1531,10 +1531,29 @@ a base pointer read from memory inside the loop — and the tests show each.
 inlining, block layout, spill weights — reads one interface: an estimated execution count per
 block. Without a profile it is computed from structure (ten times per loop level, `cold`
 functions and arms leading to `trap` or `unreachable` rare). With one, it is the profile. So
-profile-guided optimisation changes numbers and no pass. **Proposed IR change**: a `weights`
-annotation on `br.if`, `switch` and `if`, and an entry count on a function, written by a front
-end or by a profile reader; instrumentation is counters as ordinary IR inserted by a pass. Both
-are built when the first profile is.
+profile-guided optimisation changes numbers and no pass. The IR's part is a `weights`
+annotation on `br.if`, `switch` and `if`, which is built (`ir.md § Weights`, D2622) and written by cmit for
+`__builtin_expect`, and an entry count on a function, which is not. Instrumentation is counters as ordinary IR
+inserted by a pass. The count and the counters are built when the first profile is. Block layout is the first to read
+weights (`mir.md § The order of the blocks`); the passes here do not yet.
+
+### Weights
+
+**Decided (Claude, 2026-12-25, D2624).** No pass drops a branch's weights silently. What each does with them:
+
+| what happens to the branch | its weights | where |
+|---|---|---|
+| copied or written again as it is | kept | the module phase, a peeled trip and a self call made a loop, `promote`, `rotate`, a session's elaboration, `carry`, `reach`, `share`, flattening, legalisation, selection |
+| copied into another function | kept | `inline` |
+| an `if` gains an `else` | kept: it had two ways already | `promote` |
+| an `if` becomes a `br.if` | kept: its arms are the ways | flattening |
+| a loop's top test becomes a guard and a test before each `continue` | each has the test's own, whose first way leaves in all of them | `rotate` |
+| its condition is turned round | exchanged with its ways | the shared selector, block placement |
+| a `switch` becomes a chain of tests | each test has its case's weight against the sum of the later cases' and the default's; none where that is 0 against 0 | legalisation of a selector past a register, A64's selection |
+| decided, or its `if` becomes a `select` or does nothing | removed with it | a session |
+| new, made by a pass | none: nothing is known of it | `carry`'s flags, the guards and tests of `vectorise` and `spread`, the loops made for atomics |
+
+A sum past 32 bits is halved, with the weight beside it, until it fits; a way that is ever taken keeps at least 1.
 
 ## Correctness
 
@@ -1718,7 +1737,8 @@ form's cost and its size, and the growth budget; the graph and the rules are the
    promises and the IR cannot otherwise say.
 2. **The exact `noalias` promise** (D265), replacing the one-line statement. **Done (Claude, 2026-12-23,
    D2330).**
-3. **`weights` on `br.if`, `switch` and `if`, and a function entry count** (D269), with PGO.
+3. **`weights` on `br.if`, `switch` and `if`** (D269). **Done (Claude, 2026-12-25, D2622).** A function's entry count comes with
+   PGO.
 4. **A rematerialisation recipe on MIR values** (D276), in `mir.md`.
 5. **Foreseen, undecided:** an independence promise on `loop`, with (f).
 

@@ -317,3 +317,37 @@ place, `matmul` took 398 to 495 before and 397 to 513 after, with medians of 476
 553, `smallarr`'s 113 and 112, `vec3`'s 56 and 56. So a difference of one placement says little on this
 processor, and a claim of a few percent needs the sweep. The fast places of `matmul` are those where its loop begins four bytes
 past a multiple of eight, in both builds; what in the loop wants that is not established.
+
+## The order of the blocks — 2026-12-25
+
+The blocks of a function in the order that costs least (D2613–D2619, D2671), and at `-O2` the top of a small innermost loop aligned
+(D2620), against the base `e8e8ca0`. Retired instructions in millions, the least of two runs. The machine was busy, which instructions do not
+show and cycles do, so there are no cycles here: **what the order and the alignment are worth in time is not measured yet.**
+
+| program | `-O1` before | after | clang -O1 | `-O2` before | order alone | order and alignment | clang -O2 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `bits` | 2110 | 1915 | 1117 | 2111 | 1916 | 1915 | 1117 |
+| `bytes` | 1996 | 1713 | 932 | 1997 | 1713 | 1713 | 378 |
+| `collatz` | 1212 | 1215 | 946 | 1211 | 1212 | 1212 | 947 |
+| `crc32` | 1605 | 1548 | 1194 | 1606 | 1548 | 1566 | 819 |
+| `fib` | 1165 | 1166 | 750 | 1166 | 1167 | 1166 | 889 |
+| `interp` | 4426 | 4407 | 2792 | 4426 | 4408 | 4407 | 2792 |
+| `matmul` | 2664 | 2343 | 2348 | 2666 | 2345 | 2343 | 992 |
+| `queens` | 260 | 266 | 666 | 261 | 266 | 266 | 229 |
+| `sieve` | 2229 | 2139 | 1425 | 2232 | 2140 | 2140 | 1067 |
+| `smallarr` | 201 | 201 | 123 | 201 | 202 | 201 | 123 |
+| `sort` | 735 | 691 | 714 | 736 | 691 | 691 | 711 |
+| `strhash` | 2062 | 1978 | 1722 | 2063 | 1980 | 1979 | 1723 |
+| `swap` | 165 | 162 | 108 | 165 | 162 | 162 | 108 |
+| `trees` | 3167 | 3168 | 2327 | 3164 | 3164 | 3164 | 2389 |
+| `vec3` | 140 | 136 | 148 | 140 | 136 | 136 | 148 |
+
+The order takes 3.8% fewer instructions at `-O1`, by the geometric mean. What it takes away is the jump at the end of a trip, so the programs of
+short loops gain most. `queens` runs 2% more, which has not been looked into; its loops may go round less often than the eight times the estimate takes for every loop.
+The alignment's own cost shows in `crc32`, whose outer loop runs through the inner one's padding each time.
+
+The code of the fifteen is 6,924 bytes before, 6,960 in the new order and 7,128 with the alignment. Compiling them takes 6,973 million
+instructions where it took 6,968 at `-O1`, and 7,008 where it took 6,974 at `-O2`.
+
+`ld` keeps what the alignment needs: in the programs that have an aligned loop, every function is at the same address modulo 32 in the program as in
+its object, linked after an odd word and with `-dead_strip` too.

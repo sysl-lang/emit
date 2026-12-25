@@ -575,6 +575,52 @@ to a block that is only a jump goes to where the block goes, and the block leave
 parameters each branch passes on. The entry stays, and so does a block that an operation goes to by its address
 (`Stages.names_blocks`: `br.label`'s labels). A loop whose way back needed no moves then ends in one branch.
 
+### The order of the blocks
+
+Code is written in the order of the function's body, and a branch to the next block costs nothing. At `-O0` that is the
+order flattening, selection and allocation left: the source's order, a block made on an edge after the block it leaves,
+and the blocks that trap wherever selection made them. **Decided (Claude, 2026-12-25, D2613–D2619;
+`backend/freq.sysl`, `backend/place.sysl`):** at `-O1` and above a pass over final code, after the one above, orders the body.
+
+**How often a block runs** is estimated from the function's shape, in integers (D2614). A block is **cold** if it ends in a
+trap (`trap`, `unreachable`, a failed check) or can go only to cold blocks; a way into it from other code is taken once in 1024.
+A loop's head runs 8 times for each time the loop is entered, and a way out of a loop is taken once for 7 times a way that
+stays is. Any other branch goes each way as often.
+
+**A branch with weights** (`ir.md § Weights`) goes each way as they say instead (D2671). MIR's branches carry them from selection on, in
+the order of their targets, and print them. A way of no more than one in 1024 is **rare**, and a block is cold too if every way into
+it is rare or from a cold block, the ways round a loop back to its head not counted. A rare way out of a loop is not believed if the
+loop has no other way out but to a trap or by a way as rare: the loop is left once each time it is entered, whatever its test says, so
+`while (likely(x))` does not make the code after it cold.
+
+**What an order costs** (D2615) is, summed over the runs, 1 for a branch taken and 2 for a jump, which is an instruction of its
+own as well. A way to a cold block counts for nothing.
+
+**The order** is made from the innermost loop outwards (D2616). Blocks are joined end to start into chains, the pair whose
+fall-through saves most first. A loop's blocks are then laid in one run, beginning where that costs least: a loop tested at its top
+ends in its test, and the moves of a way back stand before the body, so either has one branch a trip. The loop is one piece of the
+loop around it. The cold blocks follow everything else, those of a loop too, so a rare side of a loop is out of its way. The function's first block stays first. Equal savings go to the pair the body
+already has together, and then to the earlier, so one function has one order.
+
+The new order is taken only if it costs less than the body's own, or as much with fewer blocks standing inside
+loops they are not of (D2618). So the pass never makes the estimate worse, and code already in a good order is not disturbed.
+
+**Two edits go with it.** Where neither way of a branch is next, a jump follows the branch, and the way taken more often must
+be the branch's own: the pass turns the branch round if it is not (`Stages.turned`, D2617). Where the machine's branch has one
+target and falls to the other, which must be next (D1497), and is not, a block with a jump to it is made after the branch (D2619).
+
+Nothing else about a block changes. Each instruction carries its source place with it, the prologue is in the first block and each
+epilogue in the block that returns, so locations and frames are right in any order.
+
+### The alignment of loops
+
+**Decided (Claude, 2026-12-25, D2620):** at `-O2`, the block that comes first of an innermost loop asks to start at a multiple
+of `Stages.loop_align`'s bytes, unless that takes more than its `skip` bytes of padding. The loop has at most 64 operations and no
+call. The request is a property of the block in final code (`Block.align`, `Block.skip`), printed after its parameters:
+`^l(%x1:gpr64) align 32 skip 16:`. A loop's cold blocks count for none of this, and a loop that is cold is not aligned. The block
+before is never one of the loop's others, so the padding does not run in the loop; it runs at most once each time the loop is
+entered. The encoder makes the padding (`aarch64.md` § Encoding).
+
 **Machine state is values (D992, D1180–D1185; `backend/state.sysl`).** Each instruction uses and
 defines units of state (`nzcv.z`, Bitty8's `f.c`) as **implicit operands**, derived from its form's
 effects and never stored or printed. A read is a use, a set is a definition, and a clobber is the

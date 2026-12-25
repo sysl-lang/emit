@@ -1,6 +1,9 @@
 module sh.sysl.emit.a64
 
 import sysl.buf.{Buf, buf, buf_filled}
+import sysl.encoding.push_u32_le
+import sysl.math.max
+import sysl.slices.align_up
 import sh.sysl.emit.ir.{Module, Sym, SymGlobal, SymFunc, SymLabel, BlockId}
 import sh.sysl.emit.backend.{NOREG, Field, fl, encode_pattern, signed_field}
 
@@ -186,11 +189,13 @@ struct FuncCode derives Eq
     // Where each of its labels is, in bytes from its start.
     labels: Buf[u32] = buf()
 
-// A module's code: its bytes, the fixups in them by ascending offset, and each defined function's place.
+// A module's code: its bytes, the fixups in them by ascending offset, each defined function's place, and the alignment the
+// section needs for its functions to have theirs.
 struct TextSection
     bytes: Buf[u8]
     fixups: Buf[Fixup]
     funcs: Buf[FuncCode]
+    align: u32 = 4
 
 // -- a function before its branches are resolved -----------------------------------------------------------
 
@@ -243,6 +248,15 @@ enum Piece
     PcWord(w: u32)
     PcFix(w: u32, kind: FixKind, target: FixTarget, addend: i64)
     PcBranch(k: BrKind, w: u32, to: u32)
+    // The `nop`s up to the next multiple of `to` bytes from the function's start, or none where that is more than
+    // `skip` bytes away (D2620, D2621).
+    PcAlign(to: u32, skip: u32)
+
+// How many bytes of padding a `PcAlign(to, skip)` at `at` bytes from the function's start is.
+align_bytes(at: i64, to: u32, skip: u32) -> i64
+    val n = i64(align_up(u64(at), u64(to))) - at
+
+    if n > i64(skip) then 0 else n
 
 // A function's code in pieces: `starts[b]` is the first piece of the `b`th block of the layout.
 struct Body
@@ -252,6 +266,9 @@ struct Body
     names: Buf[string]
     // The piece each of the function's labels is at, by number.
     labels: Buf[u32] = buf()
+    // What the function's start is a multiple of in the section: 4, or the largest alignment one of its blocks asks for, so
+    // that a multiple of it from the function's start is one in memory.
+    align: u32 = 4
 
 // A function's resolved code, its fixups at section offsets, and its labels in bytes from its start.
 struct Resolved
@@ -259,14 +276,17 @@ struct Resolved
     fixups: Buf[Fixup]
     labels: Buf[u32] = buf()
 
-// The offset of every piece and, last, the end, with the branches `long` marks taking two words.
+// The offset of every piece and, last, the end, with the branches `long` marks taking two words and each alignment
+// the padding it needs there.
 private offsets(b: Body, long: Buf[bool]) -> Buf[i64]
     var out: Buf[i64] = buf()
     var at: i64 = 0
 
     for p in 0..<b.pieces.len()
         out.push(at)
-        at += if long[p] then 8 else 4
+        at += b.pieces[p] match
+            PcAlign(to, skip) -> align_bytes(at, to, skip)
+            _ -> if long[p] then 8 else 4
 
     out.push(at)
     out
@@ -275,8 +295,9 @@ private offsets(b: Body, long: Buf[bool]) -> Buf[i64]
 private block_at(b: Body, offs: Buf[i64], t: u32) -> i64 = offs[usize(b.starts[usize(t)])]
 
 // Resolves `b`'s branches at section offset `at`: a short conditional branch that cannot reach becomes the
-// inverted branch over a `b`, until no branch changes (lengths only grow, so this ends); a `b` that cannot
-// reach is refused.
+// inverted branch over a `b`, until no branch changes; a `b` that cannot reach is refused. Padding is measured anew each
+// round and may shrink, but a branch once long stays long, so this ends, and it ends only when every short branch reaches with
+// the padding as it is written.
 resolve(b: Body, at: u32) -> Result[Resolved, string]
     var long: Buf[bool] = buf()
 
@@ -306,6 +327,9 @@ resolve(b: Body, at: u32) -> Result[Resolved, string]
     for p in 0..<b.pieces.len()
         b.pieces[p] match
             PcWord(w) -> words.push(w)
+            PcAlign(_, _) ->
+                for _ in 0..<(offs[p + 1] - offs[p]) / 4
+                    words.push(W_NOP)
             PcFix(w, kind, target, addend) ->
                 fixups.push(Fixup(at + u32(offs[p]), kind, target, addend))
                 words.push(w)
@@ -1156,6 +1180,14 @@ body_of(m: &Module, f: &MFunc, reg: Buf[PReg]) -> Result[Body, string]
     for p in 0..<order.len()
         val blk = f.block_at(order[p])
 
+        // The padding stands before the block's labels and its start, so that whatever goes to the block passes it by. It may
+        // be nothing, so a label just before it has its `nop` first (D2458).
+        if blk.align > 4
+            if last == Some(u32(body.pieces.len())) then body.pieces.push(PcWord(W_NOP))
+
+            body.pieces.push(PcAlign(blk.align, blk.skip))
+            body.align = max(body.align, blk.align)
+
         // Each label is an address of its own (D2458), so where two would be one place, a `nop` parts them:
         // before a block that is several labels, and after one that has no code.
         if dispatch.is_some()
@@ -1298,19 +1330,28 @@ private cond_pieces(out: Buf[Piece], k: BrKind, w: u32, p: u32, taken: u32, fall
         cond_branch(out, k, w, falls_to(p, dispatch) - 1, taken, fall)
 end cond_pieces
 
-// The module's text section: each defined function's code, one after the other at 4-byte alignment.
+// The module's text section: each defined function's code, one after the other, each at the alignment its body has and
+// `nop`s of no function between them.
 encode_module(fm: FinalModule) -> Result[TextSection, string]
     var bytes: Buf[u8] = buf()
     var fixups: Buf[Fixup] = buf()
     var funcs: Buf[FuncCode] = buf()
+    var align: u32 = 4
 
     for k in 0..<fm.mm.funcs.len()
         val f = fm.mm.funcs[k]
 
         if !f.is_defined() then continue
 
+        val body = body_of(fm.mm.m, f, fm.regs[k])?
+
+        while u32(bytes.len()) % body.align != 0
+            push_u32_le(bytes, W_NOP)
+
+        align = max(align, body.align)
+
         val at = u32(bytes.len())
-        val r = resolve(body_of(fm.mm.m, f, fm.regs[k])?, at)?
+        val r = resolve(body, at)?
 
         for w in r.words
             bytes.push(u8(w & 0xff))
@@ -1321,4 +1362,4 @@ encode_module(fm: FinalModule) -> Result[TextSection, string]
         fixups.extend(r.fixups.view())
         funcs.push(FuncCode(f.name, at, u32(bytes.len()) - at, r.labels))
 
-    Ok(TextSection(bytes, fixups, funcs))
+    Ok(TextSection(bytes, fixups, funcs, align))
