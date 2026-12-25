@@ -19098,7 +19098,8 @@ the pass), by what a kept register is said to cost:
 
 From 1 to 2 is 37 instructions more for 53 fewer accesses of memory; from 0 to 1, 43 more for 194 fewer. The
 instructions a program runs hardly change (Lua, 1,607 to 1,609 million by every variant; the benchmark programs keep
-no constant across a call): the gain is loads and stores that became moves of a constant.
+no constant across a call): the gain is loads and stores that became moves of a constant. The pass made cmit retire
+1 to 9 % more instructions on those files, nearly all in one more run of liveness, which D2658 made cheap.
 **Revisit when** the allocator can say which registers are saved anyway.
 
 ## D2655. A life in a shared place begins in bytes nobody wrote
@@ -19153,3 +19154,21 @@ gain would go: one array declared in a loop's body would keep all that is read t
 *Only a pointer known to be into the slot* — a `select` of two pointers is known to be into neither.
 **Why:** a pointer that came back from memory or a call was given away, and D2554 makes it dead at the end: reading
 through it after is undefined, so there is no later read to be wrong. That is all of the case D2560 was made for.
+
+## D2658. Liveness follows each read back to its definition
+*2026-12-25 · `backend/…/live.sysl` (`liveness`) · `mir.md` § SSA in MIR, and register allocation · Decided (Claude, 2026-12-25, D2658)*
+
+**Question:** liveness went over every value of every block until nothing changed. It was the most expensive function of
+a compile of redis's `rdb.c`, and D2654 runs it once more. How should it be found?
+**Choice:** a value has one definition. So each read not preceded by it in its own block is followed back through the
+predecessors until the block that defines the value, and stops at a block it was already found live into. The
+answer keeps its form, a flag for each value and block.
+**Alternatives:** *keep the sweep and go over the values a word at a time* — cheaper by a constant, and still a cost for
+every value in every block. *A list of live values for each block instead of flags* — less memory for a large function,
+but every reader of the answer asks about one value. *Keep the answer across passes and mend it* — each pass that
+moves an operation would have to say what it changed.
+**Why:** most values are read in the block that makes them, and cost nothing this way beyond that one look.
+**Measured** in instructions retired by cmit over the same six files as D2654, base being the compiler before D2649:
+the six together took 93.5 thousand million at `-O1` on the base, 98.7 with D2649–D2657 and the sweep, and 83.2 with
+this; at `-O2` 99.9, 105.5 and 89.8. `rdb.c` alone went from 29.4 to 19.8. The objects are the same byte for byte.
+**Revisit when** the flags themselves, blocks times values of them, show in a profile.

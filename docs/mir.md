@@ -437,7 +437,8 @@ is SSA-based, in the decoupled style of Hack, Braun and others:
 1. **Spill** first. Walk each block with the next-use distance of every live value (Braun and Hack's
    MIN-based spiller), so that at no point do more values live in a class than it has registers.
    Spills and reloads are inserted as SSA values; reloads may be rematerialised (constants, frame
-   addresses) instead of loaded.
+   addresses) instead of loaded. Which values are live where is found by following each read back to
+   its definition, so a value read only in its own block costs nothing in the others (D2658).
 2. **Assign**. With pressure at most k everywhere, the SSA interference graph is chordal: walking the
    dominator tree in order and giving each definition a free register never fails. No graph is built.
 3. **Coalesce**. Affinities (a copy's two sides, a block argument and its parameter, tied operands,
