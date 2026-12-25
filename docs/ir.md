@@ -1201,13 +1201,13 @@ will have, but not part of the IR, and a parser refuses them. Each enters with i
 
 | reserved | intended meaning | what the parser says today |
 |---|---|---|
-| parameter `nonnull` | the pointer is not null (UB item 7) | `` `,` expected, found `nonnull` `` (after a parameter's type) |
+| parameter `nonnull` | the pointer is not null (UB item 7). cmit says it with an `assume` before the call (D2631) | `` `,` expected, found `nonnull` `` (after a parameter's type) |
 | parameter `align A` | the pointer is a multiple of `A` | `` `,` expected, found `align` `` |
 | parameter `deref N` | at least `N` bytes are dereferenceable | `` `,` expected, found `deref` `` |
 | parameter `readonly` | the callee does not write through it (UB item 7) | `` `,` expected, found `readonly` `` |
 | parameter `nocapture` | the callee does not keep the pointer | `` `,` expected, found `nocapture` `` |
 | memory `!class N` | accesses of different classes do not alias; C's type rules would become classes. It needs its UB item before alias rule 4 of D265 can use it | `this character has no meaning here` (at the `!`) |
-| function `noreturn` | the function does not return (reaching its return is UB) | on a `func`, `` `{` expected, found `noreturn` ``; on a `decl`, `` `layout`, `global`, `init`, `fini`, `decl` or `func` expected, found `noreturn` `` |
+| function `noreturn` | the function does not return (reaching its return is UB). A front end says it with an `unreachable` after the call, as cmit does (D2634) | on a `func`, `` `{` expected, found `noreturn` ``; on a `decl`, `` `layout`, `global`, `init`, `fini`, `decl` or `func` expected, found `noreturn` `` |
 | function `allocates` | a returned pointer is a fresh allocation | the same, at `allocates` |
 | function `cold` | the function is rarely run; D269's frequency estimate names it. Not a promise, reserved because unbuilt. (`cc cold` is a different thing and is built: a calling convention) | the same, at `cold` |
 | function `denormals(preserve \| flush)` | the function's floating-point denormal mode. Not a promise | the same, at `denormals` |
