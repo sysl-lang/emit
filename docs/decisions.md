@@ -19048,9 +19048,14 @@ trip for a shape that is rare.
 **Question:** each activation has slots of its own, and the loop has one set. When can the program tell?
 **Choice:** only where an address outlives its activation's own use of it: given to a call (the self call among them), stored,
 returned, chosen between, carried by a block, or made a number. A function with such a slot keeps its calls. A slot
-used only in place is shared: a trip that reads what it did not write read bytes nobody wrote, which may be anything.
-`alloca`, `stack.save`, a struct passed by value and one given back in memory keep the calls as well.
-**Alternatives:** *end each slot at the `continue`* — it makes the escape no safer, and costs the back end a move.
+used only in place is shared, and **ended before each `continue`** (`slot.end`, D2554), whether the answer is gathered or not:
+every slot whose address the function takes, on every way back, last before the `continue`. An end the program
+has between the call and the `ret` is that one. `alloca`, `stack.save`, a struct passed by value and one given
+back in memory keep the calls as well.
+**Alternatives:** *share the slots with no end* — a trip that reads by `load.indet` what it has not written is
+promised some value, and would be given what the last trip stored. Poison that was stored is read as
+poison, and a rule may use it: the fault D2655 found where slots share a place. *End only what the program reads by `load.indet`* —
+the end costs no instruction, and says to every later pass that nothing lives round the loop (D2652).
 
 ## D2587. Which functions, by what they are declared
 *2026-12-25 · `opt/…/self_calls.sysl` (`trips_share`, `trips_of`) · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-25, D2587)*
@@ -19129,6 +19134,8 @@ that leaves at equality needs a step of one, and `n - i` more than four. The sec
 make: it gives the results, and what the program does in a loop that is wrong or endless is its own doing.
 The limit and the first number are **frozen** for the guard: the program tests them after its first trip, which may never
 end, so a guard on poison would be undefined behaviour of EMIT's own making.
+A copy holds the trip's operations in their order, a `slot.end` among them, so each still begins with the slots the
+one before it ended. What stands on the way out by the test is left out of the copies with the test: they go on.
 **Alternatives:** *the odd trips first* — it needs the count, a division for a step that is no power of two, and a count
 that does not exist for a loop that never ends. *Keep every test* — it saves the branch back alone.
 **Not taken:** a counter that is a pointer, a counter widened before its test, a limit the loop changes.

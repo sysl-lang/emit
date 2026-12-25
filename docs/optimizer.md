@@ -1060,7 +1060,8 @@ func @f(%n: i32) -> i32 {              func @f(%n: i32) -> i32 {
 ```
 
 Nothing with an effect may stand between the call and the `ret` (D2584). The numbers are gathered in the mode that wraps,
-since they are added in another order (D2585), and a sum of floats is never one. A function whose slots' addresses get
+since they are added in another order (D2585), and a sum of floats is never one. Each activation had slots of its own,
+which began as bytes nobody wrote, so every slot is ended before each `continue` (`slot.end`, D2586). A function whose slots' addresses get
 out, that has an `alloca`, that is `weak` or variadic, or that is `inline.never` and calls what may return twice keeps
 its calls (D2586, D2587).
 
