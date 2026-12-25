@@ -135,11 +135,12 @@ pure_op(m: &Module, f: &Function, i: InstId) -> bool
     x.nresults == 1 && x.nregions == 0 && graph_kind(x.op) && m.inst_effects(f, i) == 0
 
 // `op` over the constants `args`, of integer type `ty`, as the interpreter gives it; `None` where an
-// operand is no integer or the interpreter's integer semantics do not cover `op`.
+// operand is no integer or the interpreter's integer semantics do not cover `op`. Where a vector is among
+// them, what `folded_lanes` gives.
 folded(m: &Module, op: Op, args: Buf[ConstId], ty: TypeId) -> Option[ConstId]
     val n = m.int_bits(ty)
 
-    if !int_op(op) || n == 0 then return None
+    if !int_op(op) || n == 0 then return folded_lanes(m, op, args, ty)
 
     var xs: Buf[IVal] = buf()
 
@@ -306,6 +307,10 @@ struct Session
     choices: Map[u32, bool] = map()
     // By graph value, its rank in the canonical order of commutative operands (`canon.sysl`, D1610).
     rank: Buf[Rank] = buf()
+    // Vectors (`lanes.sysl`): the first of `rules` only a vector is offered, `NONE` in a module without
+    // vectors; and whether the rule being matched takes a constant with poison lanes (D2638).
+    lane_rules_at: u32 = NONE
+    loose: bool = false
 
     // Selection by extraction on a session held as a reference (`select.sysl`): its machine nodes added,
     // how often value `v`'s place runs, and what writing node `v` by hand costs.
@@ -350,6 +355,9 @@ struct Session
     bits(self, t: TypeId) -> u32 = self.m.type_at(t) match
         TInt(n) -> n
         _ -> 0
+
+    // The width of a lane of `t`, or of `t` itself where it is no vector; 0 for what is no integer.
+    lane_bits(self, t: TypeId) -> u32 = self.bits(self.m.lanes(t).1)
 
     // The width of `t` as a recurrence and a sample count it: an integer's bits, a pointer's the
     // target's, 0 for any other type.
@@ -420,7 +428,8 @@ struct Session
         self.consts.put(c, id)
         id
 
-    const_int(*self, ty: TypeId, v: i64) -> u32 = self.constant(self.m.const_int(ty, v))
+    // `v` as a constant of type `ty`, in every lane where that is a vector.
+    const_int(*self, ty: TypeId, v: i64) -> u32 = self.constant(if self.m.is_vec(ty) then splat_int(self.m, ty, v) else self.m.const_int(ty, v))
 
     // The graph value of the function's value `v`: a constant, a structured operation's result its
     // exits give (D910), or a leaf made the first time.
@@ -687,7 +696,7 @@ struct Session
         var alts: u32 = 1
 
         for k in 0..<self.rules.len()
-            if !self.offered(k, op) then continue
+            if !self.offered(k, op, ty) then continue
 
             if u64(self.nodes) > u64(self.budget.nodes) * u64(self.f.insts.len())
                 self.capped = self.capped | CAP_NODES
@@ -707,6 +716,18 @@ struct Session
                 cur = self.union(cur, rep, u32(k))
                 alts += 1
 
+        // What following a lane through the operations that move lanes makes of it (`lanes.sysl`).
+        if self.lane_rules_at != NONE && alts < self.budget.alternatives
+            self.depth += 1
+
+            val rep = lane_rewrite(self, id)
+
+            self.depth -= 1
+
+            if rep != NONE && !self.has_alternative(cur, rep)
+                cur = self.union(cur, rep, RULE_LANES)
+                alts += 1
+
         // An integer its facts pin to one number is that number, wherever it is not poison (D695). A
         // pointer is not: an address says nothing of what the pointer may reach.
         val known = self.x.ranges[usize(cur)]
@@ -723,14 +744,20 @@ struct Session
         cur
     end node
 
-    // Whether rule `k` may rewrite a node of `op` here: its left side is of that operation, and a rule that
-    // only offers another way to compute one is for a session whose target prices the two (D2431).
-    private offered(self, k: usize, op: Op) -> bool
+    // Whether rule `k` may rewrite a node of `op`, of type `ty`, here: its left side is of that operation, and
+    // a rule that only offers another way to compute one is for a scalar in a session whose target prices the
+    // two (D2431). The rules of `lane_rules` are for vectors alone.
+    private offered(self, k: usize, op: Op, ty: TypeId) -> bool
         val of_op = self.rules[k].lhs match
             XOp(p, _) -> like(p, op)
             _ -> false
 
-        of_op && (!self.rules[k].priced || (self.legal match
+        if !of_op then return false
+
+        val of_lanes = k >= usize(self.lane_rules_at)
+
+        if self.m.is_vec(ty) then !self.rules[k].priced
+        else !of_lanes && (!self.rules[k].priced || (self.legal match
             Some(l) -> l.table.is_some()
             None -> false))
 
@@ -776,7 +803,7 @@ struct Session
         b[usize(k)] == v
 
     // Whether `v` is `t` under the bindings `b`, which it adds to.
-    private matches(self, t: Term, v: u32, b: Buf[u32]) -> bool = t match
+    private matches(*self, t: Term, v: u32, b: Buf[u32]) -> bool = t match
         XVar(k) -> self.bind(b, k, v)
         XConst(k) ->
             val c = self.const_in(v)
@@ -784,8 +811,9 @@ struct Session
             if c == NONE then false
             else
                 val x = self.ival(c)
+                val may = if self.m.is_vec(self.type_of(c)) then lanes_const(self, c) else x.is_some() && !x.unwrap().poison
 
-                x.is_some() && !x.unwrap().poison && self.bind(b, k, c)
+                may && self.bind(b, k, c)
         XLit(lit) ->
             val c = self.const_in(v)
 
@@ -793,13 +821,14 @@ struct Session
             else
                 val x = self.ival(c)
 
-                x.is_some() && !x.unwrap().poison && same(x.unwrap().w, int_words(x.unwrap().bits, lit))
+                if self.m.is_vec(self.type_of(c)) then lanes_are(self, c, lit)
+                else x.is_some() && !x.unwrap().poison && same(x.unwrap().w, int_words(x.unwrap().bits, lit))
         // A left side names no width.
         XWidth(_) -> false
         XOp(op, ts) -> self.matches_op(op, ts, v, b)
 
     // Whether some alternative of `v` is `op` over terms `ts`. A failed attempt leaves `b` as it was.
-    private matches_op(self, op: Op, ts: Buf[Term], v: u32, b: Buf[u32]) -> bool
+    private matches_op(*self, op: Op, ts: Buf[Term], v: u32, b: Buf[u32]) -> bool
         val g = self.vals[usize(v)]
 
         if g.kind == K_UNION then return self.matches_op(op, ts, g.b, b) || self.matches_op(op, ts, g.a, b)
@@ -831,7 +860,7 @@ struct Session
         false
     end matches_op
 
-    private matches_args(self, ts: Buf[Term], x: u32, y: u32, z: u32, b: Buf[u32]) -> bool
+    private matches_args(*self, ts: Buf[Term], x: u32, y: u32, z: u32, b: Buf[u32]) -> bool
         for k in 0..<ts.len()
             val v = if k == 0 then x else if k == 1 then y else z
 
@@ -848,7 +877,7 @@ struct Session
         XVar(k) -> b[usize(k)]
         XConst(k) -> b[usize(k)]
         XLit(v) -> self.const_int(want, v)
-        XWidth(slot) -> self.const_int(want, i64(self.bits(self.slot_type(slot, b))))
+        XWidth(slot) -> self.const_int(want, i64(self.lane_bits(self.slot_type(slot, b))))
         XOp(op, ts) ->
             var args: Buf[u32] = buf()
             var types: Buf[TypeId] = buf()
@@ -878,25 +907,32 @@ struct Session
     end build
 
     // What rule `k` makes of node `id`, or `NONE` where it does not match, a condition fails, or a
-    // type it touches is one the rule is not proved at.
+    // type it touches is one the rule is not proved at. A vector is taken lane by lane, at the width of a
+    // lane (`lanes.sysl`, D2637).
     private apply(*self, k: usize, id: u32) -> u32
         val r = self.rules[k]
+        val vector = self.m.is_vec(self.type_of(id))
+        val loose = vector && !has_select(r.lhs)
         var b: Buf[u32] = buf_filled(6, NONE)
+
+        self.loose = loose
 
         if !self.matches(r.lhs, id, b) then return NONE
 
+        if vector && !fits_lanes(self, r, b, self.type_of(id)) then return NONE
+
         var widths: Buf[u32] = buf()
 
-        widths.push(self.bits(self.type_of(id)))
+        widths.push(self.lane_bits(self.type_of(id)))
 
         // A rule that takes pointers proves them as integers of their width (D698).
         for v in 0..<r.vars
             val t = self.type_of(b[usize(v)])
 
-            widths.push(if r.ptrs then self.width(t) else self.bits(t))
+            widths.push(if r.ptrs then self.width(self.m.lanes(t).1) else self.lane_bits(t))
 
         for s in 0..<r.tos
-            widths.push(self.bits(TypeId(b[usize(SLOT_TO + s)])))
+            widths.push(self.lane_bits(TypeId(b[usize(SLOT_TO + s)])))
 
         for w in widths
             if w == 0 then return NONE
@@ -906,12 +942,17 @@ struct Session
         self.root_ty = self.type_of(id)
 
         for c in r.conds
+            // The facts are of scalars: they say nothing of a vector but that it is never poison.
+            if vector && (c is CZero(_, _) || c is CDisjoint(_, _) || c is CHolds(_, _, _)) then return NONE
+
             val ok = c match
                 CTrue(t) ->
-                    val x = self.ival(self.build(t, b, self.m.bool_type()))
+                    val y = self.build(t, b, self.m.bool_type())
+                    val x = self.ival(y)
 
-                    x.is_some() && !x.unwrap().poison && x.unwrap().bits == 1 && x.unwrap().w[0] == 1
-                CNarrower(x, y) -> self.bits(self.slot_type(x, b)) < self.bits(self.slot_type(y, b))
+                    if vector then lanes_true(self, y, b, loose)
+                    else x.is_some() && !x.unwrap().poison && x.unwrap().bits == 1 && x.unwrap().w[0] == 1
+                CNarrower(x, y) -> self.lane_bits(self.slot_type(x, b)) < self.lane_bits(self.slot_type(y, b))
                 CSame(x, y) -> self.slot_type(x, b) == self.slot_type(y, b)
                 // Facts are read, never worked out here (D693).
                 CZero(k, m) ->
@@ -932,6 +973,7 @@ struct Session
                     self.type_of(x) == self.type_of(y) && facts_say(self, cc, x, y)
                 CSound(k) -> self.x.sound[usize(b[usize(k)])]
                 CVaries(k) -> self.const_in(b[usize(k)]) == NONE
+                CBool(k) -> self.lane_bits(self.type_of(b[usize(k)])) == 1
 
             if !ok then return NONE
 
@@ -1402,7 +1444,7 @@ struct Session
                 else if x.kind == K_NODE
                     // With machine rules an IR node is priced as the hand selector's and weighed by
                     // how often it runs, as a machine node is (D1293); without, one a node.
-                    cost = if self.mtable.is_some() then ir_own(self, u32(v), needed[v]) else if needed[v] then 0 else 1
+                    cost = if self.mtable.is_some() then ir_own(self, u32(v), needed[v]) else if needed[v] then 0 else node_weight(self, x)
                     cost += self.operand_costs(x)
 
                     if cost > COST_MAX then cost = COST_MAX
@@ -2039,7 +2081,7 @@ struct Session
             _ -> false
 
     // What rule `k` is called; the loop phase's unions are by no rule of the table.
-    rule_name(self, k: u32) -> string = if k == RULE_REC then "recurrence" else if k == RULE_EXIT then "exit" else if k == RULE_SHARE then "share" else if k == RULE_KNOWN then "known" else self.rules[usize(k)].name
+    rule_name(self, k: u32) -> string = if k == RULE_REC then "recurrence" else if k == RULE_EXIT then "exit" else if k == RULE_SHARE then "share" else if k == RULE_KNOWN then "known" else if k == RULE_LANES then "lanes" else self.rules[usize(k)].name
 
     // The graph as text, a line a value: `g3 = add.wrap g0 g1`, `g5 = union g3 g4 by <rule>`.
     text(self) -> string
@@ -2118,7 +2160,9 @@ struct Session
 
                 self.depth = 0
 
-                if self.apply(usize(x.c), root) != x.b then return s"g${v}: rule '${self.rules[usize(x.c)].name}' does not make g${x.b} of g${root}"
+                if x.c == RULE_LANES
+                    if lane_rewrite(self, root) != x.b then return s"g${v}: following lanes does not make g${x.b} of g${root}"
+                else if self.apply(usize(x.c), root) != x.b then return s"g${v}: rule '${self.rules[usize(x.c)].name}' does not make g${x.b} of g${root}"
 
         val reached = reach_audit(self)
 
@@ -2154,7 +2198,7 @@ struct Session
 
     // The value sample `k` gives leaf `v` of `n` bits: 0, 1, all ones, the least signed value and
     // poison each in turn, and otherwise bits that depend on both.
-    private sample(self, v: usize, k: u32, n: u32) -> IVal
+    sample(self, v: usize, k: u32, n: u32) -> IVal
         val turn = (v + usize(k)) % 8
 
         if turn == 0 then return int_val(n, int_words(n, 0))
@@ -2303,6 +2347,10 @@ struct Session
                 known.push(ok)
                 got.push(value)
 
+            val laned = lanes_sampled(self, k, known, got)
+
+            if laned != "" then return laned
+
             val judged = claims_sampled(self, k, known, got)
 
             if judged != "" then return judged
@@ -2409,7 +2457,15 @@ private one_session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: 
     for k in 0..<f.insts.len()
         if choice[k] != NONE && f.insts[k].op == OpIf && choice[k] < f.insts[k].nregions then flat[f.insts[k].region(choice[k]).ix()] = true
 
-    val s: &Session = Session(m, f, flow, dom, forest, rules, budget, buf(), map(), map(), buf_filled(f.values.len(), NONE),
+    // A module with vectors has the rules of their lanes after the table's.
+    val laned = has_vectors(m)
+    val table: Buf[Rule] = if laned then buf() else rules
+
+    if laned
+        table.extend(rules.view())
+        table.extend(lane_rules().view())
+
+    val s: &Session = Session(m, f, flow, dom, forest, table, budget, buf(), map(), map(), buf_filled(f.values.len(), NONE),
         buf_filled(f.insts.len(), NONE), buf(), NOWHERE, 0, m.bool_type(), 0, 0, 0, buf(), buf(), buf(), buf(), buf(), buf(), f, reach,
         buf_filled(f.blocks.len(), NONE), buf_filled(f.regions.len(), NONE), 0, f.entry(), false, map(), buf(),
         buf_filled(f.insts.len(), false), 0, memory_of(m, f, flow, globals, budget.partitions), phase(costs), choice, buf(),
@@ -2418,6 +2474,9 @@ private one_session(m: &Module, f: &Function, flow: Flow, dom: DomTree, forest: 
         buf_filled(f.insts.len(), false), buf())
 
     s.legal = legal
+
+    if laned then s.lane_rules_at = u32(rules.len())
+
     s.moved = buf_filled(f.insts.len(), NONE)
 
     for _ in 0..<flow.len()
