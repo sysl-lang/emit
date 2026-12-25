@@ -186,6 +186,15 @@ end call_cost
 // every use of which is the address of a load or a store, when the target takes such an address for
 // nothing.
 body_cost(f: &Function, c: Costs) -> u64
+    var cost: u64 = 0
+
+    for n in op_costs(f, c)
+        cost += n
+
+    cost
+
+// The same of each operation of `f`, by `InstId`, 0 for one no block lists.
+private op_costs(f: &Function, c: Costs) -> Buf[u64]
     // How many uses each value has, and how many of them are a load's or a store's address.
     var uses: Buf[u32] = buf_filled(f.values.len(), 0)
     var addressed: Buf[u32] = buf_filled(f.values.len(), 0)
@@ -210,7 +219,7 @@ body_cost(f: &Function, c: Costs) -> u64
                 for v in f.succ_args(f.succ(i, s))
                     uses[v.ix()] = uses[v.ix()] + 1
 
-    var cost: u64 = 0
+    var costs: Buf[u64] = buf_filled(f.insts.len(), 0)
 
     for b in f.blocks
         for i in b.insts
@@ -227,10 +236,10 @@ body_cost(f: &Function, c: Costs) -> u64
                 OpAddr(_) -> taken_free(c.offset) && folded(uses, addressed, n.result(0))
                 _ -> false
 
-            if !free then cost += 1
+            if !free then costs[i.ix()] = 1
 
-    cost
-end body_cost
+    costs
+end op_costs
 
 // Whether a load or a store costs no more through address form `form` (D2370).
 private taken_free(form: Option[Price]) -> bool = form match
@@ -246,23 +255,69 @@ private folded(uses: Buf[u32], addressed: Buf[u32], v: ValueId) -> bool = uses[v
 // What function `f` costs under `c` as a caller (D2466): its body, each call in it at what its call costs, and a
 // `copy` or a `fill` of a known length at a load and a store, or a store, a word.
 function_cost(m: &Module, f: &Function, c: Costs) -> u64
+    var cost: u64 = 0
+
+    for n in caller_costs(m, f, c)
+        cost += n
+
+    cost
+
+// The same of each operation of `f`, by `InstId`.
+caller_costs(m: &Module, f: &Function, c: Costs) -> Buf[u64]
     val word = u64(m.ptr_bits / 8)
-    var cost = body_cost(f, c)
+    val costs = op_costs(f, c)
 
     for b in f.blocks
         for i in b.insts
-            // `body_cost` counted each of these one.
-            val whole = f.inst_at(i).op match
-                OpCall(g) -> call_cost(m, m.sig_at(m.func_at(g).sig), c)
-                OpCallIndirect(s) -> call_cost(m, m.sig_at(s), c)
-                OpCopy(_, _) -> 2 * words_of(m, f, i, word)
-                OpFill(_) -> words_of(m, f, i, word)
-                _ -> 1
+            f.inst_at(i).op match
+                OpCall(g) -> costs[i.ix()] = call_cost(m, m.sig_at(m.func_at(g).sig), c)
+                OpCallIndirect(s) -> costs[i.ix()] = call_cost(m, m.sig_at(s), c)
+                OpCopy(_, _) -> costs[i.ix()] = 2 * words_of(m, f, i, word)
+                OpFill(_) -> costs[i.ix()] = words_of(m, f, i, word)
+                _ -> ()
 
-            cost = cost + whole - 1
+    costs
+end caller_costs
+
+// How many loops each operation of `f` is in, by `InstId`: 0 for one no block lists.
+op_depths(f: &Function) -> Buf[u32]
+    val flow = flow_of(f)
+    val forest = loop_forest(flow, dominators(flow))
+    var out: Buf[u32] = buf_filled(f.insts.len(), 0)
+
+    for n in 0..<flow.len()
+        val node = flow.nodes[n]
+        val is = f.block_at(node.block).insts
+        val d = forest.depth_of(u32(n))
+
+        // Its plain operations and the one that ends it.
+        for k in node.first..node.last
+            if usize(k) < is.len() then out[is[usize(k)].ix()] = d
+
+    out
+end op_depths
+
+// How many times an operation in `depth` loops is taken to run for one outside them all (D2589): eight a loop,
+// and no more past the fourth, as the back end weighs them.
+runs_of(depth: u32) -> u64 = u64(1) << u64(3 * min(depth, 4))
+
+// What a run of function `f` costs under `c` (D2589): each operation `function_cost` counts, as many times as it is
+// taken to run, a call of function `g` with `inside[g]`, what its body costs, on top of the call.
+running_cost(m: &Module, f: &Function, c: Costs, inside: Buf[u64]) -> u64
+    val costs = caller_costs(m, f, c)
+    val depths = op_depths(f)
+    var cost: u64 = 0
+
+    for i in 0..<costs.len()
+        val body = f.inst_at(InstId(u32(i))).op match
+            OpCall(g) -> inside[g.ix()]
+            _ -> 0
+
+        // An operation no block lists costs nothing, whatever it calls.
+        if costs[i] != 0 then cost += (costs[i] + body) * runs_of(depths[i])
 
     cost
-end function_cost
+end running_cost
 
 // The words of `word` bytes the `copy` or `fill` `i` of `f` moves: at least one, and one where its
 // length is not a constant.
@@ -403,6 +458,17 @@ inline_calls(m: &Module, level: OptLevel, costs: Costs, verify: bool, rules: Buf
     var costs_of: Buf[u64] = buf_filled(n, 0)
     // What a trial made of the body its function has now, which is the copy its callers receive.
     var ready: Buf[Option[&Function]] = buf_filled(n, None)
+    // Whether each function can reach itself by calls; and how much longer the module's code may still be
+    // made for speed (D2590): a share of what it costs, and what one caller may take beside it.
+    var round: Buf[bool] = buf_filled(n, false)
+    var spare: u64 = 0
+
+    for f in 0..<n
+        round[f] = comps[usize(comp[f])].len() > 1 || edges[f].contains(u32(f))
+
+        if pm.budget.growth != 0 && m.funcs[f].is_defined() then spare += function_cost(m, m.funcs[f], costs)
+
+    spare = spare * pm.budget.share / 100 + pm.budget.growth
 
     for members in comps
         for f in members
@@ -425,11 +491,10 @@ inline_calls(m: &Module, level: OptLevel, costs: Costs, verify: bool, rules: Buf
                         any = true
 
             // The rest that are worth the asking are tried (D2465).
-            var asked = candidates(m, k, edges[k], take, bodies, costs_of, comp, callers, costs, pm.budget)
+            var asked = candidates(m, k, edges[k], take, bodies, costs_of, comp, callers, costs, pm.budget, round)
 
             if !asked.is_empty()
-                val recursive = comps[usize(comp[k])].len() > 1 || edges[k].contains(f)
-                val (won, body, refused) = tried(pm, k, level, globals, take, any, bodies, &asked, callers, recursive, &report)
+                val (won, body, refused) = tried(pm, k, level, globals, take, any, bodies, &asked, callers, round, &spare, &report)
 
                 if refused != "" then return (refused, report)
 
@@ -458,7 +523,7 @@ inline_calls(m: &Module, level: OptLevel, costs: Costs, verify: bool, rules: Buf
             ready[k] match
                 Some(g) -> pm.replace(k, g)
                 None ->
-                    for name in passes_of(level)
+                    for name in copy_passes_of(level)
                         val refused = run_pass_on(pm, name, k, globals)
 
                         if refused != "" then return (refused, report)
@@ -477,9 +542,10 @@ end inline_calls
 // The callees of function `k`, by index, worth asking the optimiser about (D2467), the one whose body
 // costs least beside its call first: each has a body `k` does not already take, of no more than
 // `budget.reach` times its call's cost, and some call of it in `k` hands it something the optimiser can
-// work on. A callee absorption takes (`sole`) is left to it.
+// work on; or, where code may grow for speed, it is called in a loop and is not recursive (D2591), as `round`
+// says of each function. A callee absorption takes (`sole`) is left to it.
 private candidates(m: &Module, k: usize, edges: Buf[u32], take: Buf[bool], bodies: Buf[Option[&Function]], costs_of: Buf[u64], comp: Buf[u32], callers: Callers,
-    costs: Costs, budget: Budget) -> Buf[u32]
+    costs: Costs, budget: Budget, round: Buf[bool]) -> Buf[u32]
     var out: Buf[(i64, u32)] = buf()
     val f = m.funcs[k]
 
@@ -490,7 +556,9 @@ private candidates(m: &Module, k: usize, edges: Buf[u32], take: Buf[bool], bodie
 
         val call = call_cost(m, m.sig_at(m.funcs[j].sig), costs)
 
-        if costs_of[j] > budget.reach * call || !tells(m, f, g) then continue
+        if costs_of[j] > budget.reach * call then continue
+
+        if !tells(m, f, g) && (budget.growth == 0 || round[j] || !called_in_a_loop(f, g)) then continue
 
         val entry = (i64(costs_of[j]) - i64(call), g)
 
@@ -505,6 +573,15 @@ private candidates(m: &Module, k: usize, edges: Buf[u32], take: Buf[bool], bodie
 
     gs
 end candidates
+
+// Whether some call of function `g` in `f` is in a loop.
+private called_in_a_loop(f: &Function, g: u32) -> bool
+    val depths = op_depths(f)
+
+    for i in 0..<f.insts.len()
+        if depths[i] != 0 && f.insts[i].op == OpCall(FuncId(g)) then return true
+
+    false
 
 // Whether some call of function `g` in `f` passes a number, a null, a struct by value, or the address
 // of `f`'s own memory: what the optimiser can carry into the body (D2467).
@@ -545,8 +622,12 @@ end tells
 // A body that would leave more of its own memory in `k`'s frame than D2469 allows is refused with them.
 // With them, what the optimiser made of `k` with those bodies in it, and the audit's refusal, or "". One whose
 // calls leave a loop while they are calls (D2546) is taken out of `asked` first.
+//
+// Where code may grow for speed (`budget.growth`), a caller that costs more with them may have them as well (D2590):
+// by no more than that, nor than `spare`, which it is taken from; where none of them is recursive; and where a
+// run costs less by at least as much as the code is longer.
 private tried(pm: &Manager, k: usize, level: OptLevel, globals: Buf[bool], take: Buf[bool], any: bool, bodies: Buf[Option[&Function]], asked: *Buf[u32],
-    callers: Callers, recursive: bool, report: *InlineReport) -> (usize, &Function, string)
+    callers: Callers, round: Buf[bool], spare: *u64, report: *InlineReport) -> (usize, &Function, string)
     val m = pm.m
     val own = m.funcs[k]
     val start = if any then inlined_into(m, own, take, bodies, pm.budget.places).0 else own
@@ -580,16 +661,39 @@ private tried(pm: &Manager, k: usize, level: OptLevel, globals: Buf[bool], take:
 
         if wrong != "" then return (0, plain, wrong)
 
-        val room = if recursive then 0 else u64(n) * pm.budget.frame
+        val room = if round[k] then 0 else u64(n) * pm.budget.frame
 
         report.trials += 1
 
-        if after <= before + gone && (holds <= held || holds - held <= room) then return (n, body, "")
+        if holds <= held || holds - held <= room
+            if after <= before + gone then return (n, body, "")
+
+            val longer = after - (before + gone)
+
+            if longer <= min(pm.budget.growth, *spare) && saves(pm, plain, body, bodies, asked.view()[0..<n], round, longer)
+                *spare = *spare - longer
+                return (n, body, "")
 
         n = n / 2
 
     (0, plain, "")
 end tried
+
+// Whether a run of a caller costs less by at least `longer` when it is `body`, which has the bodies of `asked`, than
+// when it is `plain`, which calls them (D2590). A recursive one is no such callee: a call of it is one of
+// many, and the rest stay calls.
+private saves(pm: &Manager, plain: &Function, body: &Function, bodies: Buf[Option[&Function]], asked: []const u32, round: Buf[bool], longer: u64) -> bool
+    val nothing: Buf[u64] = buf_filled(pm.m.funcs.len(), 0)
+    var inside = nothing.copy()
+
+    for g in asked
+        if round[usize(g)] then return false
+
+        inside[usize(g)] = running_cost(pm.m, bodies[usize(g)].unwrap(), pm.costs, nothing)
+
+    // A call of one of them that is still in `body` stands in a body it was given, and costs what it did.
+    running_cost(pm.m, body, pm.costs, inside) + longer <= running_cost(pm.m, plain, pm.costs, inside)
+end saves
 
 // How many loops of `f` the call of function `g` in the most of them is in.
 private depth_of_calls(f: &Function, g: u32) -> u32
@@ -633,7 +737,7 @@ private measured(pm: &Manager, k: usize, f: &Function, level: OptLevel, globals:
     pm.validation = validation_off()
     pm.replace(k, f)
 
-    for name in passes_of(level)
+    for name in copy_passes_of(level)
         wrong = run_pass_on(pm, name, k, globals)
 
         if wrong != "" then break

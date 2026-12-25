@@ -595,8 +595,29 @@ blocks_in_order(f: &Function, r: RegionId) -> Buf[BlockId]
     order
 end blocks_in_order
 
+// A loop's last test, just before its `continue` (D2594): `if` operation `leave`, on whether parameter `param`
+// stepped by `step`, a constant of its type, has come to `limit`, which the loop does not change. The loop
+// goes round while the number stepped to stands in relation `stay` to the limit.
+struct Stride
+    leave: InstId
+    param: u32
+    step: i64
+    stay: Cc
+    limit: ValueId
+
+// How `with_forms` writes a `loop`.
+enum LoopForm
+    LfKept
+    // Its first `trips` trips a time each before it (D2543).
+    LfWhole(trips: u32)
+    // `by` trips at a time while more than that many are left, and the loop itself for the rest (D2594).
+    LfStrided(by: u32, test: Stride)
+
+// The label `loop` operation `i` has in a copy that is written to be judged: no program's, for the space.
+judged_label(i: InstId) -> string = s" ${u32(i)}"
+
 // A function written again with each load `folds` names replaced by its constant, and the first `trips` trips
-// of `loop` operation `peel` written before it (D2543).
+// of `loop` operation `peel` written before it (D2543), or each loop in its form of `forms`.
 private struct Folder
     m: &Module
     f: &Function
@@ -614,6 +635,10 @@ private struct Folder
     listed: Buf[bool] = buf()
     copying: bool = false
     copied: Buf[InstId] = buf()
+    // By operation, how each `loop` is written, where any is but as it stands; and whether each is labelled so
+    // that it can be found again (`judged_label`): one written several trips at a time where it does that.
+    forms: Buf[LoopForm] = buf()
+    marked: bool = false
 
     value(*self, v: ValueId) -> ValueId
         if self.vals[v.ix()] != NONE then return ValueId(self.vals[v.ix()])
@@ -675,7 +700,7 @@ private struct Folder
                     self.inst(j)
                     self.copying = false
 
-        val rest = self.g.inst(into, OpLoop, given.view(), ts.view(), [], 1, label, x.loc)
+        val rest = self.g.inst(into, OpLoop, given.view(), ts.view(), [], 1, if self.marked then judged_label(i) else label, x.loc)
 
         self.region(r, self.g.inst_at(rest).region(0))
 
@@ -688,6 +713,136 @@ private struct Folder
         for k in 0..<x.nresults
             self.bind(x.result(k), self.g.inst_at(whole).result(k))
     end peeled
+
+    // The result of `op` over `args`, of type `t`, written at the end of the block being written.
+    private made(*self, op: Op, args: []const ValueId, t: TypeId, loc: LocId) -> ValueId =
+        self.g.inst_at(self.g.inst(self.at, op, args, [t], [], 0, "", loc)).result(0)
+
+    // Number `v`, or some number where it is poison: a test of it is then a choice and no undefined behaviour.
+    private settled(*self, v: ValueId, loc: LocId) -> ValueId =
+        if self.g.value_at(v).def is DConst(_) then v else self.made(OpFreeze, [v], self.g.type_of(v), loc)
+
+    // How many steps of test `s` there are from `from` to `limit`, as an unsigned number, where a step is one.
+    private apart(*self, s: Stride, from: ValueId, limit: ValueId, loc: LocId) -> ValueId
+        val t = self.g.type_of(from)
+
+        if s.step > 0 then self.made(OpArith(ArSub, OvWrap), [limit, from], t, loc) else self.made(OpArith(ArSub, OvWrap), [from, limit], t, loc)
+
+    // `loop` operation `i`, whose body is one block ending in test `s` and its `continue`, written `by` trips at
+    // a time (D2594):
+    //
+    //     block 'l -> T {
+    //         %far = the limit less `by` steps
+    //         if (%far is `by` steps from the limit, and the first number may go on to %far) {
+    //             loop 'l (...) { the body `by` times with no test; if (the number may not go on to %far) { break }; continue }
+    //         } else { what the loop was given }
+    //         %r = loop 'l (what that gave) -> T { as it was }
+    //         break 'l %r
+    //     }
+    //
+    // A trip of the first loop begins only where each of its `by` tests would have gone on, so the second
+    // always has one to make, and gives the results.
+    private strided(*self, i: InstId, by: u32, s: Stride)
+        val x = self.f.inst_at(i)
+        val r = x.region(0)
+        val at = self.at
+        val label = self.f.region_at(r).label
+        val body = self.f.block_at(self.f.region_at(r).entry())
+        val last = body.insts[body.insts.len() - 1]
+        val given = self.values(self.f.args(i))
+        val t = self.f.type_of(s.limit)
+        val truth = self.m.int(1)
+        val loc = self.f.inst_at(s.leave).loc
+        var ts: Buf[TypeId] = buf()
+        var ps: Buf[TypeId] = buf()
+        var results: Buf[ValueId] = buf()
+
+        for k in 0..<x.nresults
+            ts.push(self.f.type_of(x.result(k)))
+
+        for k in 0..<body.nparams
+            ps.push(self.f.type_of(body.param(k)))
+
+        val whole = self.g.inst(at, OpBlock, [], ts.view(), [], 1, label, x.loc)
+        val out = self.g.inst_at(whole).region(0)
+        val into = self.g.block(out, [], "")
+
+        self.at = into
+
+        val limit = self.settled(self.value(s.limit), loc)
+        val from = self.settled(given[usize(s.param)], loc)
+        val count = self.g.constant(self.m.const_int(t, i64(by)), t)
+        var far = limit
+        var ok = limit
+
+        if s.stay == CcNe
+            ok = self.made(OpCmp(CcUgt), [self.apart(s, from, limit, loc), count], truth, loc)
+        else
+            far = self.made(OpArith(ArSub, OvWrap), [limit, self.g.constant(self.m.const_int(t, i64(by) * s.step), t)], t, loc)
+
+            val fits = self.made(OpCmp(strict_cc(s.stay)), [far, limit], truth, loc)
+            val goes = self.made(OpCmp(s.stay), [from, far], truth, loc)
+
+            ok = self.made(OpBit(BwAnd), [fits, goes], truth, loc)
+
+        val split = self.g.inst(into, OpIf, [ok], ps.view(), [], 2, "", x.loc)
+        val taken = self.g.block(self.g.inst_at(split).region(0), [], "")
+        val not_taken = self.g.block(self.g.inst_at(split).region(1), [], "")
+        val round = self.g.inst(taken, OpLoop, given.view(), ps.view(), [], 1, if self.marked then judged_label(i) else label, x.loc)
+        val inner = self.g.inst_at(round).region(0)
+        val first = self.g.block(inner, ps.view(), "")
+        var next: Buf[ValueId] = buf()
+        var gave: Buf[ValueId] = buf()
+
+        for k in 0..<body.nparams
+            next.push(self.g.block_at(first).param(k))
+            gave.push(self.g.inst_at(round).result(k))
+            self.g.name_value(next[usize(k)], self.f.value_at(body.param(k)).name)
+
+        // Leaving from a copy, but by the test, is leaving the block, with the same values.
+        self.regions[r.ix()] = u32(out)
+        self.at = first
+
+        for _ in 0..<by
+            for k in 0..<body.nparams
+                self.vals[body.param(k).ix()] = u32(next[usize(k)])
+
+            for j in body.insts
+                if j == last then next = self.values(self.f.args(j))
+                else if j != s.leave then self.inst(j)
+
+        val stepped = next[usize(s.param)]
+        var done = stepped
+
+        if s.stay == CcNe then done = self.made(OpCmp(CcUle), [self.apart(s, stepped, limit, loc), count], truth, loc)
+        else done = self.made(OpCmp(inverse_cc(s.stay)), [stepped, far], truth, loc)
+
+        val leave = self.g.inst(first, OpIf, [done], [], [], 1, "", loc)
+        val arm = self.g.block(self.g.inst_at(leave).region(0), [], "")
+
+        self.g.inst(arm, OpBreak(inner), next.view(), [], [], 0, "", loc)
+        self.g.inst(first, OpContinue(inner), next.view(), [], [], 0, "", self.f.inst_at(last).loc)
+        self.g.inst(taken, OpYield, gave.view(), [], [], 0, "", x.loc)
+        self.g.inst(not_taken, OpYield, given.view(), [], [], 0, "", x.loc)
+
+        var rests: Buf[ValueId] = buf()
+
+        for k in 0..<body.nparams
+            rests.push(self.g.inst_at(split).result(k))
+
+        val rest = self.g.inst(into, OpLoop, rests.view(), ts.view(), [], 1, label, x.loc)
+
+        self.region(r, self.g.inst_at(rest).region(0))
+
+        for k in 0..<x.nresults
+            results.push(self.g.inst_at(rest).result(k))
+
+        self.g.inst(into, OpBreak(out), results.view(), [], [], 0, "", x.loc)
+        self.at = at
+
+        for k in 0..<x.nresults
+            self.bind(x.result(k), self.g.inst_at(whole).result(k))
+    end strided
 
     // Original region `sr` written into `dr`: its blocks a path reaches, each made first so a branch may
     // name one written after it, then their operations in reverse postorder, so every operand is
@@ -741,6 +896,17 @@ private struct Folder
             self.peeled(i)
             return
 
+        if !self.forms.is_empty()
+            self.forms[i.ix()] match
+                LfKept -> ()
+                LfWhole(n) ->
+                    self.trips = n
+                    self.peeled(i)
+                    return
+                LfStrided(by, test) ->
+                    self.strided(i, by, test)
+                    return
+
         val op = x.op match
             OpBreak(r) -> OpBreak(RegionId(self.regions[r.ix()]))
             OpContinue(r) -> OpContinue(RegionId(self.regions[r.ix()]))
@@ -760,7 +926,7 @@ private struct Folder
         for k in 0..<x.nresults
             ts.push(self.f.type_of(x.result(k)))
 
-        val label = if x.nregions == 0 then "" else self.f.region_at(x.region(0)).label
+        val label = if x.nregions == 0 then "" else if self.marked && x.op == OpLoop then judged_label(i) else self.f.region_at(x.region(0)).label
         val at = self.at
         val j = self.g.inst(at, op, args.view(), ts.view(), succs.view(), x.nregions, label, x.loc)
 
@@ -785,7 +951,21 @@ folded_copy(m: &Module, f: &Function, folds: Buf[u32]) -> &Function = copied_wit
 peeled_copy(m: &Module, f: &Function, i: InstId, trips: u32, listed: Buf[bool]) -> (&Function, Buf[InstId]) =
     copied_with(m, f, buf_filled(f.insts.len(), NONE), u32(i), trips, listed)
 
-private copied_with(m: &Module, f: &Function, folds: Buf[u32], peel: u32, trips: u32, listed: Buf[bool] = buf()) -> (&Function, Buf[InstId])
+// `f` written again with each `loop` in its form of `forms`, by operation, and each labelled by `judged_label`
+// where `marked`. The body of one that is not kept is one block that ends in its `continue`, the one there is.
+with_forms(m: &Module, f: &Function, forms: Buf[LoopForm], marked: bool) -> &Function =
+    copied_with(m, f, buf_filled(f.insts.len(), NONE), NONE, 0, buf_filled(f.insts.len(), false), forms, marked).0
+
+// `cc` with equality left out: what an order says of two different numbers.
+private strict_cc(cc: Cc) -> Cc = cc match
+    CcSle -> CcSlt
+    CcSge -> CcSgt
+    CcUle -> CcUlt
+    CcUge -> CcUgt
+    _ -> cc
+
+private copied_with(m: &Module, f: &Function, folds: Buf[u32], peel: u32, trips: u32, listed: Buf[bool] = buf(), forms: Buf[LoopForm] = buf(),
+    marked: bool = false) -> (&Function, Buf[InstId])
     val g = new_function(f.name, f.sig, f.linkage, m.sig_at(f.sig).params.view())
 
     g.inherit(f)
@@ -796,6 +976,8 @@ private copied_with(m: &Module, f: &Function, folds: Buf[u32], peel: u32, trips:
     var p = Folder(m, f, g, folds, peel, trips, buf_filled(f.values.len(), NONE), buf_filled(f.blocks.len(), NONE), buf_filled(f.regions.len(), NONE), g.entry())
 
     p.listed = listed
+    p.forms = forms
+    p.marked = marked
     p.region(f.body(), g.body())
     (g, p.copied)
 end copied_with
