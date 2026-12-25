@@ -8,11 +8,14 @@ import sh.sysl.emit.ir.*
 // slot `promote` makes values of their own, and what becomes of the rest.
 //
 // **Which slots split (D735).** A slot splits when every use of its address, and of every `ptr.add` of
-// it by a constant, is the address of a `load` or `store` that is not volatile, or a pointer of a `copy`
-// or `fill` whose length is a constant, every access inside the slot. Anything else — the address
-// stored, passed, compared, handed to a block, offset by a variable, used by an atomic or by any
-// operation this pass has never heard of, a `copy` from the slot to itself — keeps the whole slot in
-// memory, as it was.
+// it by a constant, is the address of a `load` or `store`, or a pointer of a `copy` or `fill` whose length
+// is a constant, every access inside the slot. Anything else — the address stored, passed, compared,
+// handed to a block, offset by a variable, used by an atomic or by any operation this pass has never heard
+// of, a `copy` from the slot to itself — keeps the whole slot in memory, as it was.
+//
+// **Volatile accesses (D2651).** A piece a volatile `load` or `store` touches stays in memory whatever else
+// reads or writes it, and that access is made of its slot at its own width; the other pieces are split as
+// any are. A volatile access is never cut, so it keeps its joined range whole.
 //
 // **Pieces (D730).** The byte ranges the loads and stores of a slot touch are joined where they overlap;
 // each joined range is a piece. A `copy` or `fill` cuts the slot at its two ends, and what it covers
@@ -21,9 +24,9 @@ import sh.sysl.emit.ir.*
 // gains one.
 //
 // **Loosened clusters (D791).** A joined range that a store writes in part, or that a copy or fill cuts
-// inside, is loosened when every load and store of it is an integer or a float as wide as its bytes: its
-// ranges become cuts, each byte range between two cuts a piece, and a load or store over several pieces
-// is cut into integer parts, assembled or split.
+// inside, is loosened when every load and store of it is an integer or a float as wide as its bytes, and
+// none is volatile: its ranges become cuts, each byte range between two cuts a piece, and a load or store
+// over several pieces is cut into integer parts, assembled or split.
 //
 // **Fates (D732, D790).** A piece nothing reads is dead and its writes go; one nothing writes is poison.
 // Every other piece is a value — its type fixed as D731 says and every access converting exactly — or is
@@ -66,7 +69,7 @@ enum AccKind
 // each segment's `dst` the piece it touches. A `copy` moves `size` bytes from
 // `soff` of slot `sslot` to `doff` of `dslot`, a side that is no split slot being `NONE`; a `fill` writes
 // `byte` (`NONE` when it is not a constant) over `size` bytes at `doff`. A `copy` or `fill` is cut into
-// `segs[first ..< first + count]`.
+// `segs[first ..< first + count]`. `volatile` is a volatile `load`'s or `store`'s (D2651).
 struct Acc
     inst: InstId
     kind: AccKind
@@ -81,6 +84,7 @@ struct Acc
     rel: u64
     first: u32
     count: u32
+    volatile: bool = false
 
 // Bytes `[lo, hi)` of a `copy` or `fill`, counted from its start, lying in one piece on each split side:
 // `dst` and `src` are pieces, or `NONE` for a side that is no split slot (a `fill`'s `src` always).
@@ -278,7 +282,8 @@ private clusters_of(rs: Buf[(u64, u64)]) -> Buf[(u64, u64)]
 is_scalar(m: &Module, t: TypeId) -> bool = is_int(m, t) || is_float(m, t)
 
 // Loosens each cluster of slot `s`'s ranges that a store of its own covers in part, or that a cut falls
-// inside, where every load and store of the slot inside it is a scalar (D791); whether one was.
+// inside, where every load and store of the slot inside it is a scalar (D791) and none is volatile, which is
+// one access of its width and never cut (D2651); whether one was.
 private loosen_clusters(m: &Module, accs: Buf[Acc], s: u32, solids: Buf[(u64, u64)], cuts: Buf[u64], loose: Buf[(u64, u64)]) -> bool
     var any = false
 
@@ -292,7 +297,7 @@ private loosen_clusters(m: &Module, accs: Buf[Acc], s: u32, solids: Buf[(u64, u6
 
         for a in accs
             if (a.kind == AkLoad || a.kind == AkStore) && a.dslot == s && a.doff >= lo && a.doff + a.size <= hi
-                if !is_scalar(m, a.ty) then scalar = false
+                if a.volatile || !is_scalar(m, a.ty) then scalar = false
 
                 if a.kind == AkStore && (a.doff != lo || a.doff + a.size != hi) then part = true
 
@@ -380,10 +385,10 @@ split_slots(m: &Module, f: &Function) -> Split
                 val n = m.store_size(t)
 
                 if s != NONE
-                    if volatile || voff[p.ix()] + n > f.slots[usize(s)].size
+                    if voff[p.ix()] + n > f.slots[usize(s)].size
                         refuse(refused, s)
                     else
-                        kept_acc = Acc(i, AkLoad, s, voff[p.ix()], NONE, 0, n, t, NONE, NONE, 0, 0, 0)
+                        kept_acc = Acc(i, AkLoad, s, voff[p.ix()], NONE, 0, n, t, NONE, NONE, 0, 0, 0, volatile)
                         record = true
             OpStore(_, volatile) ->
                 val v = f.arg(i, 0)
@@ -395,10 +400,10 @@ split_slots(m: &Module, f: &Function) -> Split
                 refuse(refused, vslot[v.ix()])
 
                 if s != NONE
-                    if volatile || voff[p.ix()] + n > f.slots[usize(s)].size
+                    if voff[p.ix()] + n > f.slots[usize(s)].size
                         refuse(refused, s)
                     else
-                        kept_acc = Acc(i, AkStore, s, voff[p.ix()], NONE, 0, n, t, NONE, NONE, 0, 0, 0)
+                        kept_acc = Acc(i, AkStore, s, voff[p.ix()], NONE, 0, n, t, NONE, NONE, 0, 0, 0, volatile)
                         record = true
             OpCopy(_, _) ->
                 val dp = f.arg(i, 0)
@@ -649,12 +654,21 @@ private whole(sp: Split, p: u32, off: u64, g: Seg) -> bool =
 // The integer type as wide as segment `g`'s bytes: what a `load` or `store` cut there moves (D791).
 private seg_type(m: &Module, g: Seg) -> TypeId = m.int(u32(8 * (g.hi - g.lo)))
 
-// Each piece's fate and type (D731–D734, D790, D791).
+// Each piece's fate and type (D731–D734, D790, D791, D2651).
 private fates_of(m: &Module, f: &Function, sp: Split)
     val np = sp.pieces.len()
     var written: Buf[bool] = buf_filled(np, false)
     var read: Buf[bool] = buf_filled(np, false)
     var partial: Buf[bool] = buf_filled(np, false)
+    // The pieces a volatile access touches. Each stays in memory, neither dead nor unwritten: the access
+    // is made whatever else reads or writes the piece. None is cut, so each access is inside one piece.
+    var pinned: Buf[bool] = buf_filled(np, false)
+
+    for a in sp.accs
+        if a.volatile && a.dslot != NONE
+            pinned[usize(a.piece)] = true
+            read[usize(a.piece)] = true
+            written[usize(a.piece)] = true
 
     for a in sp.accs
         if (a.kind == AkLoad || a.kind == AkStore) && a.dslot != NONE
@@ -713,7 +727,7 @@ private fates_of(m: &Module, f: &Function, sp: Split)
     for p in 0..<np
         val pc = sp.pieces[p]
 
-        if pc.fate == FaValue && (partial[p] || !pc.typed || m.store_size(pc.ty) != pc.hi - pc.lo) then bad[p] = true
+        if pc.fate == FaValue && (pinned[p] || partial[p] || !pc.typed || m.store_size(pc.ty) != pc.hi - pc.lo) then bad[p] = true
 
     changed = true
 
@@ -781,7 +795,7 @@ private fates_of(m: &Module, f: &Function, sp: Split)
                     bad[p] = true
                     changed = true
 
-    val fwd = forwarded(m, f, sp, bad)
+    val fwd = forwarded(m, f, sp, bad, pinned)
 
     for p in 0..<np
         if bad[p]
@@ -794,15 +808,19 @@ end fates_of
 // Whether operation `i` may write the `mn` bytes at value `mp` moved on `mo` (`mp` being `NONE` where they
 // are not known), or order a write of them from another thread (D790): a `store`, `copy` or `fill` not
 // shown apart from them, anything else with the `writes` or `sync` effect, or an operation holding one
-// in its regions. A `load`, and an access writing only split slots, may not.
-private clobbers(m: &Module, f: &Function, sp: Split, i: InstId, mp: u32, mo: u64, mn: u64) -> bool
+// in its regions. A `load`, and an access writing only split slots, may not, unless it is volatile.
+// `own` is the slot whose piece holds a copy of them: its end leaves the piece bytes nobody wrote, which
+// for a `load.indet` the bytes copied from are not (D2652).
+private clobbers(m: &Module, f: &Function, sp: Split, i: InstId, own: u32, mp: u32, mo: u64, mn: u64) -> bool
     val a = sp.acc_of[i.ix()]
 
-    if a != NONE && sp.accs[usize(a)].kind != AkLoad && sp.accs[usize(a)].dslot != NONE then return false
+    if a != NONE && sp.accs[usize(a)].kind != AkLoad && sp.accs[usize(a)].dslot != NONE && !sp.accs[usize(a)].volatile then return false
 
     // A `slot.end` writes its own slot and no other. Memory of a split slot is never read where it is.
     f.inst_at(i).op match
         OpSlotEnd(s) ->
+            if u32(s) == own then return true
+
             if sp.split[s.ix()] then return false
 
             if mp != NONE
@@ -830,7 +848,7 @@ private clobbers(m: &Module, f: &Function, sp: Split, i: InstId, mp: u32, mo: u6
     for k in 0..<x.nregions
         for b in f.region_at(x.region(k)).blocks
             for j in f.block_at(b).insts
-                if clobbers(m, f, sp, j, mp, mo, mn) then return true
+                if clobbers(m, f, sp, j, own, mp, mo, mn) then return true
 
     false
 
@@ -838,7 +856,7 @@ private clobbers(m: &Module, f: &Function, sp: Split, i: InstId, mp: u32, mo: u6
 // `mp` moved on `mo` (D790): `r` is after `w` in its block, or inside the entry block of an `if`'s or
 // `block`'s region there, however deep, with nothing that clobbers before it in each block on the way.
 // `pos` is each operation's place in its block.
-private untouched_between(m: &Module, f: &Function, sp: Split, pos: Buf[u32], w: InstId, r: InstId, mp: u32, mo: u64, mn: u64) -> bool
+private untouched_between(m: &Module, f: &Function, sp: Split, pos: Buf[u32], w: InstId, r: InstId, own: u32, mp: u32, mo: u64, mn: u64) -> bool
     val wb = f.inst_at(w).block
     var i = r
     var b = f.inst_at(r).block
@@ -849,7 +867,7 @@ private untouched_between(m: &Module, f: &Function, sp: Split, pos: Buf[u32], w:
         if reg.entry() != b then return false
 
         for k in 0..<pos[i.ix()]
-            if clobbers(m, f, sp, f.block_at(b).insts[usize(k)], mp, mo, mn) then return false
+            if clobbers(m, f, sp, f.block_at(b).insts[usize(k)], own, mp, mo, mn) then return false
 
         reg.parent match
             None -> return false
@@ -865,7 +883,7 @@ private untouched_between(m: &Module, f: &Function, sp: Split, pos: Buf[u32], w:
     if pos[w.ix()] >= pos[i.ix()] then return false
 
     for k in pos[w.ix()] + 1..<pos[i.ix()]
-        if clobbers(m, f, sp, f.block_at(b).insts[usize(k)], mp, mo, mn) then return false
+        if clobbers(m, f, sp, f.block_at(b).insts[usize(k)], own, mp, mo, mn) then return false
 
     true
 
@@ -925,8 +943,8 @@ private slot_of(f: &Function, v: ValueId) -> u32 = f.value_at(v).def match
 // forwarded when one `copy` writes it whole, from memory no split slot holds or from a piece forwarded in
 // turn, and nothing that may write that memory runs between the copy and any read of the piece. A copy
 // out of it into memory no split slot holds that may overlap the source must move that piece alone, so
-// that it is one `copy.overlap`.
-private forwarded(m: &Module, f: &Function, sp: Split, bad: Buf[bool]) -> Buf[bool]
+// that it is one `copy.overlap`. One of `pinned` never is: its volatile accesses are of the slot itself.
+private forwarded(m: &Module, f: &Function, sp: Split, bad: Buf[bool], pinned: Buf[bool]) -> Buf[bool]
     val np = sp.pieces.len()
     var ok: Buf[bool] = buf_filled(np, false)
     var writes: Buf[u32] = buf_filled(np, 0)
@@ -958,7 +976,7 @@ private forwarded(m: &Module, f: &Function, sp: Split, bad: Buf[bool]) -> Buf[bo
     for p in 0..<np
         val w = sp.from[p]
 
-        ok[p] = bad[p] && writes[p] == 1 && w != NONE && whole(sp, u32(p), sp.accs[usize(w)].doff, sp.segs[usize(sp.from_seg[p])])
+        ok[p] = bad[p] && !pinned[p] && writes[p] == 1 && w != NONE && whole(sp, u32(p), sp.accs[usize(w)].doff, sp.segs[usize(sp.from_seg[p])])
 
     // The memory each piece would be forwarded from, where a chain of copies reaches some: its pointer
     // (`NONE` where none does), the bytes past it, and how many.
@@ -993,7 +1011,7 @@ private forwarded(m: &Module, f: &Function, sp: Split, bad: Buf[bool]) -> Buf[bo
             val q = usize(p)
             val pc = sp.pieces[q]
 
-            if ok[q] && !untouched_between(m, f, sp, pos, sp.accs[usize(sp.from[q])].inst, a.inst, mp[q], mo[q], pc.hi - pc.lo) then ok[q] = false
+            if ok[q] && !untouched_between(m, f, sp, pos, sp.accs[usize(sp.from[q])].inst, a.inst, pc.slot, mp[q], mo[q], pc.hi - pc.lo) then ok[q] = false
 
     // A source that is itself a piece must be forwarded; a copy out that may overlap must be one part.
     var changed = true
