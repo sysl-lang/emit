@@ -229,6 +229,34 @@ parameter `noalias` as well. Nothing is recorded while no such activation is in 
 that may start one. The run may make 16,777,215 tags, the most a fragment holds (`Options.max_tags` sets
 fewer); a run that needs more is inconclusive: `the limit of N noalias tags was reached`.
 
+## The effects promise
+
+**Decided (Claude, 2026-12-25, D2626).** A call of a function with fewer than all effects (`ir.md` § Effects) is
+held to them while it is in progress (`promise.sysl`), a function outside the module and the target of a
+`tail call` included. Broken, the report names the function and the effect it lacks: `@f is called without the
+effect `writes`, and leaves byte 0 of @x changed`.
+
+| effect | what needs it |
+|---|---|
+| `reads` | a read of memory from before the call that is not `constant` |
+| `writes` | a byte from before the call holding something else at the return; heap memory made and left; heap memory from before that it frees |
+| `exposes` | exposing an allocation from before the call that was not exposed |
+| `sync` | an atomic, a fence, a volatile access, `ptr.from_exposed`, a thread function, output |
+| `fpenv` | another environment at the return than at the call; an operation reading one that is not the default, unless the function has `reads` |
+| `traps` | a trap |
+| `control` | ending the program or the thread |
+
+- **A write is judged at the return**, against what the byte held at the call: nobody can see a change that was
+  put back.
+- **The struct a call returns through memory and the ones passed by value are the caller's**, as `ir.md` gives them
+  to the call and not to the function.
+- **The function a run starts in** is held to nothing, as nothing called it.
+- **A call that never returns** is not seen, since no finite run can: the run is inconclusive, as any that reaches
+  the step limit. A promise to return is the one part of this that is believed without a check.
+
+**The cost.** Nothing of it exists until a run calls such a function. After that an access looks at the innermost
+call that may not make it and no others, whatever the depth, unless it reaches a struct being returned.
+
 ## Undefined behaviour and traps
 
 The run ends with one of: the function's results, a **trap** (with its location and kind), or an
@@ -244,7 +272,7 @@ and every one is built except item 7's reserved promises, `nonnull` and `readonl
 | 4 data race | in a run of several threads, every access against the earlier ones of the same bytes, by a vector clock per thread; both accesses are named (§ Threads) |
 | 5 `unreachable` | reaching it |
 | 6 a call that does not match its callee, or a jump to no label | the call's signature against the callee's; the address `br.label` is given against its function's labels |
-| 7 a broken promise | `assume`; the ranges of a `copy` and a `memcpy` against each other; a runtime division's zero divisor and MIN / −1; every write against the last write of each byte and the `noalias` parameters in force (§ The noalias promise). `nonnull` and `readonly` are reserved (`ir.md` § Reserved promises and attributes, D970), so nothing checks them |
+| 7 a broken promise | `assume`; the ranges of a `copy` and a `memcpy` against each other; a runtime division's zero divisor and MIN / −1; every write against the last write of each byte and the `noalias` parameters in force (§ The noalias promise); what a call does against its function's effects (§ The effects promise). `nonnull` and `readonly` are reserved (`ir.md` § Reserved promises and attributes, D970), so nothing checks them |
 | 8 poison in a trap mode | every operand of a `trap`-mode operation, a division's dividend and divisor included, before any overflow or zero check; the report names the first poison operand (`add.trap.s: operand 1 is poison`) |
 
 A trap's kind is `overflow` (a `trap`-mode operation), `division by zero`, `division overflow` (MIN /

@@ -1,0 +1,421 @@
+module sh.sysl.emit.cmit
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.replace_all
+import sh.sysl.emit.ir as ir
+import sh.sysl.emit.opt.{O0, O1, optimise, module_phase}
+
+// What a C program promises of a function (`check_promises.sysl`, `docs/c23.md` § 3.6, D2625, D2630–D2634): the
+// effects its IR has, what is assumed of its arguments and its result, how a wrong promise is caught, and where
+// control goes after a call that does not return.
+
+private val n23 = with_std(darwin_arm64(), CStd.C23)
+private val n17 = with_std(darwin_arm64(), CStd.C17)
+
+// `text` lowered for `t`, verified, printed; or its diagnostics.
+private module_of(text: string, t: Target = n17) -> string
+    val l = lowered_unit(text, LowerOptions(), t, false)
+
+    if !l.ok() then return l.diagnostics()
+
+    assert_eq(ir.verify_text(l.m), "")
+    ir.print_module(l.m)
+
+// The effects of `@f` in `text`, which defines or calls it: `effects(reads)`, or "every" where none is written.
+private effects(text: string, t: Target = n17) -> string
+    val l = lowered_unit(text, LowerOptions(), t, false)
+
+    if !l.ok() then return l.diagnostics()
+
+    for f in l.m.funcs
+        if f.name == "f" then return if f.effects == ir.EFF_ALL then "every" else ir.effects_text(f.effects)
+
+    "no @f"
+
+// The same of the declaration `d` of `f`, which a function takes the address of.
+private declared(d: string, t: Target = n17) -> string = effects(d + "\nvoid *use(void) { return (void *)f; }\n", t)
+
+// Every diagnostic of `text`, `line:column: message` one a line.
+private told(text: string, t: Target = n17) -> string = replace_all(diagnostics_for(t, text), "t.c:", "")
+
+// Each `(name, got, want)`, the name told where they differ.
+private check_all(cases: []const (string, string, string))
+    for (name, got, want) in cases
+        assert_eq(s"${name}: ${got}", s"${name}: ${want}")
+
+private val POINTED = "effects(reads, exposes)"
+
+// -- GNU's const and pure ----------------------------------------------------------------------------
+
+@test
+promises_const_has_no_effects()
+    assert_eq(declared("int f(int a) __attribute__((const));"), "effects()")
+    assert_eq(declared("__attribute__((__const__)) int f(void);"), "effects()")
+    assert_eq(declared("int f(int a);"), "every")
+    assert_eq(declared("[[gnu::const]] int f(int a);", n23), "effects()")
+
+// What a `const` function is given a pointer to it may read, and so may one that does not say what it is given.
+@test
+promises_const_with_a_pointer_may_read()
+    for ps in ["const int *p", "int a, char **p", "int a[]", "int (*g)(void)", "struct s v", "struct t v", "int a, ...", ""]
+        assert_eq(declared(s"struct s { int n; int *p; }; struct t { int n; struct s in[2]; }; int f(${ps}) __attribute__((const));"), POINTED)
+
+    assert_eq(declared("struct u { int n; double d[2]; }; int f(struct u v, double x) __attribute__((const));"), "effects()")
+
+@test
+promises_pure_may_read()
+    assert_eq(declared("int f(int a) __attribute__((pure));"), POINTED)
+    assert_eq(declared("int f(const char *p) __attribute__((__pure__));"), POINTED)
+    // With both, the stricter.
+    assert_eq(effects("int f(int a) __attribute__((pure));\nint f(int a) __attribute__((const));\nint g(void) { return f(1); }\n"), "effects()")
+
+// Any declaration's promise is the function's, before its use or after it.
+@test
+promises_add_up_over_declarations()
+    assert_eq(effects("int f(int);\nint g(void) { return f(1); }\nint f(int) __attribute__((const));\n"), "effects()")
+    assert_eq(effects("int f(int) __attribute__((const));\nint f(int);\nint g(void) { return f(1); }\n"), "effects()")
+    assert_eq(effects("int g(void) { int f(int) __attribute__((const)); return f(1); }\n"), "effects()")
+
+// A body in the unit is declared with what cmit's own code for it may do as well: a number read from a pointer's
+// bytes exposes it, and a pointer made from a number reads what is exposed.
+@test
+promises_of_a_definition_leave_room_for_casts()
+    assert_eq(effects("__attribute__((const)) int f(int a) { return a; }\n"), "effects(exposes)")
+    assert_eq(effects("__attribute__((const)) int f(long a) { return (int *)a == 0; }\n"), "effects(sync, exposes)")
+    assert_eq(effects("int f(int a) { return a; }\n"), "every")
+
+// -- C23's unsequenced and reproducible ---------------------------------------------------------------
+
+@test
+promises_unsequenced()
+    assert_eq(declared("int f(int a) [[unsequenced]];", n23), "effects(traps, reads, control, exposes)")
+    // It may write through a pointer it is given.
+    assert_eq(declared("int f(int *p) [[unsequenced]];", n23), "effects(traps, reads, writes, control, exposes)")
+    assert_eq(declared("int f(int a) [[__unsequenced__]];", n23), "effects(traps, reads, control, exposes)")
+
+@test
+promises_reproducible()
+    assert_eq(declared("int f(int a) [[reproducible]];", n23), "effects(traps, reads, writes, fpenv, control, exposes)")
+    assert_eq(declared("int f(int a) [[reproducible]] [[unsequenced]];", n23), "effects(traps, reads, control, exposes)")
+
+// The composite type has the property where either type has it (C23 6.7.13.8.1), whichever is written first.
+@test
+promises_of_the_composite_type()
+    val with = "effects(traps, reads, control, exposes)"
+
+    assert_eq(effects("int f(int);\nint f(int) [[unsequenced]];\nint g(void) { return f(1); }\n", n23), with)
+    assert_eq(effects("int f(int) [[unsequenced]];\nint f(int);\nint g(void) { return f(1); }\n", n23), with)
+    assert_eq(effects("int f(int) [[reproducible]];\nint f(int) [[unsequenced]];\nint g(void) { return f(1); }\n", n23), with)
+
+// They belong to a function type. Written before the declaration, on the type of a function returned, or on a
+// pointer or a typedef, they say nothing of `f`.
+@test
+promises_only_after_the_parameters_of_the_function()
+    assert_eq(declared("[[unsequenced]] int f(int a);", n23), "every")
+    assert_eq(declared("int (*f(int a))(int) [[unsequenced]];", n23), "every")
+    assert_eq(declared("int (*f(int a) [[unsequenced]])(int);", n23), "effects(traps, reads, control, exposes)")
+    assert_eq(declared("int *f(int a) [[unsequenced]];", n23), "effects(traps, reads, control, exposes)")
+    assert_eq(declared("int (f)(int a) [[unsequenced]];", n23), "effects(traps, reads, control, exposes)")
+    assert_eq(declared("typedef int T(int) [[unsequenced]]; T f;", n23), "every")
+
+// C17 has no such attribute, and GNU's spelling of it is unknown.
+@test
+promises_c17_has_neither()
+    assert_eq(told("int f(int a) __attribute__((unsequenced));\n"), "1:29: unknown attribute 'unsequenced' ignored\n")
+    assert(told("int f(int a) [[unsequenced]];\n").contains("C23 feature"))
+
+// -- a struct returned and passed ---------------------------------------------------------------------
+
+// Writing the struct it returns is the call's, not the function's.
+@test
+promises_const_with_a_struct_result()
+    val t = "struct s { long a, b, c; };\n__attribute__((const)) struct s f(int a) { struct s r = { a, a + 1, a + 2 }; return r; }\n"
+
+    assert_eq(effects(t), "effects(exposes)")
+    assert_eq(ran_with(t + "int main(void) { return (int)(f(1).c + f(2).b); }\n", LowerOptions(), n17), "ret i32 6")
+
+// -- nonnull and returns_nonnull ----------------------------------------------------------------------
+
+// How many `assume`s the call in `text` has before it and after it: `1 0`.
+private assumed(text: string) -> string
+    val lines = module_of(text).split("\n")
+    var before = 0
+    var after = 0
+    var called = false
+
+    for l in lines
+        if l.contains("call @f(") then called = true
+        elif l.contains("assume ") then
+            if called then after += 1 else before += 1
+
+    s"${before} ${after}"
+
+@test
+promises_nonnull_assumes_each_argument_it_names()
+    assert_eq(assumed("void f(int *a, int b, int *c) __attribute__((nonnull));\nvoid g(int *p) { f(p, 1, p); }\n"), "2 0")
+    assert_eq(assumed("void f(int *a, int b, int *c) __attribute__((nonnull(3)));\nvoid g(int *p) { f(p, 1, p); }\n"), "1 0")
+    assert_eq(assumed("void f(int *a, int b, int *c) __attribute__((nonnull(1, 1 + 2)));\nvoid g(int *p) { f(p, 1, p); }\n"), "2 0")
+    assert_eq(assumed("void f(int *a, int b, int *c) __attribute__((nonnull(1)));\nvoid f(int *a, int b, int *c) __attribute__((nonnull(3)));\nvoid g(int *p) { f(p, 1, p); }\n"), "2 0")
+    assert_eq(assumed("void f(int *a, ...) __attribute__((nonnull));\nvoid g(int *p) { f(p, 1, p); }\n"), "2 0")
+    assert_eq(assumed("void f(int *a);\nvoid g(int *p) { f(p); }\n"), "0 0")
+
+@test
+promises_returns_nonnull_assumes_the_result()
+    assert_eq(assumed("int *f(void) __attribute__((returns_nonnull));\nint *g(void) { return f(); }\n"), "0 1")
+    assert_eq(assumed("int *f(void);\nint *g(void) { return f(); }\n"), "0 0")
+
+// A body is believed over the promise: one that asks whether its parameter is null is answered.
+@test
+promises_nonnull_leaves_the_functions_own_test()
+    val t = "__attribute__((nonnull)) static int f(int *p) { return p ? *p : 7; }\n"
+
+    assert(!module_of(t + "int g(int *p) { return 1; }\n").contains("assume "))
+    assert_eq(ran_with(t + "int main(void) { int x = 3; return f(&x); }\n", LowerOptions(), n17), "ret i32 3")
+
+@test
+promises_a_null_where_none_may_be_is_undefined()
+    val at = (text: string) -> ran_with(text, LowerOptions(), n17)
+
+    assert(at("__attribute__((nonnull)) static int f(int *p) { return p ? *p : 7; }\nint main(void) { int *q = 0; return f(q); }\n").starts_with("UB 7 (a broken promise)"))
+    assert(at("__attribute__((returns_nonnull)) static int *f(int *p) { return p; }\nint main(void) { return f(0) == 0; }\n").starts_with("UB 7 (a broken promise)"))
+
+// Apple clang 21's words and places.
+@test
+promises_a_null_written_out_is_warned_of()
+    val say = "null passed to a callee that requires a non-null argument\n"
+
+    assert_eq(told("void f(int *a, int b) __attribute__((nonnull));\nvoid g(void) { f(0, 0); }\n"), "2:18: " + say)
+    assert_eq(told("void f(int *a, int *b) __attribute__((nonnull(2)));\nvoid g(int *p) { f((void *)0, p); f(p, (int *)0); }\n"), "2:40: " + say)
+    assert_eq(told("int *f(void) __attribute__((returns_nonnull));\nint *f(void) { return 0; }\n"), "2:23: null returned from function that requires a non-null return value\n")
+    assert_eq(told("int *f(void) { return 0; }\n"), "")
+    // An address that is another number is not null.
+    assert_eq(told("void f(int *a) __attribute__((nonnull));\nvoid g(void) { f((int *)4); }\nint *h(void) __attribute__((returns_nonnull));\nint *h(void) { return (int *)4; }\n"), "")
+
+// -- a promise misused ---------------------------------------------------------------------------------
+
+// Apple clang 21's words and places, each with the promise it leaves unmade.
+@test
+promises_misused_are_told_of()
+    check_all([
+        ("const of void", told("void f(int a) __attribute__((const));\n"), "1:6: 'const' attribute on function returning 'void'; attribute ignored\n"),
+        ("pure of void", told("void f(int a) __attribute__((pure));\n"), "1:6: 'pure' attribute on function returning 'void'; attribute ignored\n"),
+        ("both", told("int f(int a) __attribute__((const, pure));\n"), "1:5: 'const' attribute imposes more restrictions; 'pure' attribute ignored\n"),
+        ("returns_nonnull of int", told("int f(int a) __attribute__((returns_nonnull));\n"), "1:29: 'returns_nonnull' attribute only applies to return values that are pointers\n"),
+        ("malloc of int", told("int f(int a) __attribute__((malloc));\n"), "1:29: 'malloc' attribute only applies to return values that are pointers\n"),
+        ("nonnull of none", told("void f(int a) __attribute__((nonnull));\n"), "1:30: 'nonnull' attribute applied to function with no pointer arguments\n"),
+        ("nonnull of no pointer", told("void f(int a) __attribute__((nonnull(1)));\n"), "1:30: 'nonnull' attribute only applies to pointer arguments\n1:30: 'nonnull' attribute applied to function with no pointer arguments\n"),
+        ("one past", told("void f(int *a) __attribute__((nonnull(2)));\n"), "1:31: 'nonnull' attribute parameter 1 is out of bounds\n"),
+        ("zero", told("void f(int *a) __attribute__((nonnull(0)));\n"), "1:31: 'nonnull' attribute parameter 1 is out of bounds\n"),
+        ("the second", told("void f(int *a) __attribute__((nonnull(1, 9)));\n"), "1:31: 'nonnull' attribute parameter 2 is out of bounds\n"),
+        ("nonnull object", told("int v __attribute__((nonnull));\n"), "1:22: 'nonnull' attribute only applies to functions, methods, and parameters\n"),
+        ("returns_nonnull object", told("int v __attribute__((returns_nonnull));\n"), "1:22: 'returns_nonnull' attribute only applies to Objective-C methods and functions\n"),
+        ("malloc object", told("int v __attribute__((malloc));\n"), "1:22: 'malloc' attribute only applies to functions\n"),
+        ("nonnull parameter", told("void f(int a __attribute__((nonnull)));\n"), "1:29: 'nonnull' attribute only applies to pointer arguments\n"),
+        ("malloc pointer to function", told("void (*q)(int *) __attribute__((malloc));\n"), "1:33: 'malloc' attribute only applies to functions\n"),
+        ("returns_nonnull pointer to function", told("int *(*q)(int *) __attribute__((returns_nonnull));\n"), "1:33: 'returns_nonnull' attribute only applies to Objective-C methods and functions\n"),
+        ("nonnull member", told("struct s { int m __attribute__((nonnull)); };\n"), "1:33: 'nonnull' attribute only applies to functions, methods, and parameters\n"),
+        ("malloc struct", told("struct __attribute__((malloc)) s { int m; };\n"), "1:23: 'malloc' attribute only applies to functions\n"),
+        ("const with an argument", told("int f(int a) __attribute__((const(1)));\n"), "1:29: 'const' attribute takes no arguments\n"),
+        ("pure with an argument", told("int f(int a) __attribute__((pure(1)));\n"), "1:29: 'pure' attribute takes no arguments\n"),
+    ])
+    assert_eq(declared("void f(int a) __attribute__((const));"), "every")
+
+// Another pointer among the parameters: only the argument refused is told of, and it is promised nothing.
+@test
+promises_nonnull_of_one_that_is_no_pointer_leaves_the_others()
+    assert_eq(told("void f(int a, int *p) __attribute__((nonnull(1)));\n"), "1:38: 'nonnull' attribute only applies to pointer arguments\n")
+    assert_eq(assumed("void f(int a, int *p) __attribute__((nonnull(1)));\nvoid g(int *p) { f(1, p); }\n"), "0 0")
+
+// A header's misuse is not the program's to mend, and its promise is as it would be.
+@test
+promises_misused_in_a_header_are_quiet()
+    var mem = memory_files()
+
+    mem.add("inc/h.h", "void f(int a) __attribute__((const));\nint v __attribute__((malloc));\n")
+    mem.add("t.c", "#include <h.h>\nint k;\n")
+
+    var dirs: Buf[string] = buf()
+
+    dirs.push("inc")
+    assert_eq(check_file(&mem, "t.c", dirs, target = n17).report().len(), 0)
+
+@test
+promises_well_used_are_quiet()
+    assert_eq(told("void *f(unsigned long n) __attribute__((malloc));\nvoid *g(unsigned long n) __attribute__((malloc, returns_nonnull));\nvoid h(int *p __attribute__((nonnull)));\nvoid (*q)(int *) __attribute__((nonnull));\nint v __attribute__((const, pure));\ntypedef void t(int *) __attribute__((nonnull));\n"), "")
+    // GNU's `malloc` may name what frees the memory, which clang says it does not support.
+    assert_eq(told("void done(void *);\nvoid *f(unsigned long n) __attribute__((malloc(done)));\n"), "")
+
+// An assignment by name to what outlives the call, in a function that says it makes none. The words are cmit's.
+@test
+promises_a_definition_that_assigns_is_warned_of()
+    val say = (what: string, at: string, o: string) -> s"${at}: function 'f' is declared '${what}', and this changes '${o}', which outlives the call\n"
+
+    assert_eq(told("int n;\n__attribute__((const)) int f(int a) { n = a; return a; }\n"), say("const", "2:39", "n"))
+    assert_eq(told("int n;\n__attribute__((pure)) int f(int a) { n += a; return a; }\n"), say("pure", "2:38", "n"))
+    assert_eq(told("__attribute__((pure)) int f(int a) { static int n; ++n; return a; }\n"), say("pure", "1:52", "n"))
+    // A local, a parameter, what a pointer reaches, and a function that says nothing.
+    assert_eq(told("__attribute__((pure)) int f(int a, int *p) { int n = 1; n = a; a = 2; *p = n; return a; }\nint k;\nint g(void) { return k++; }\n"), "")
+
+// -- a wrong promise is caught --------------------------------------------------------------------------
+
+@test
+promises_broken_are_reported()
+    val broken = (def: string, want: string) ->
+        val got = ran_with(def + "int main(void) { int x = 1; return f(&x) + x; }\n", LowerOptions(), n17)
+
+        assert(got.contains(want), got)
+
+    broken("__attribute__((pure)) static int f(int *p) { *p = 5; return 0; }\n", "@f is called without the effect `writes`")
+    broken("static int n;\n__attribute__((pure)) static int f(int *p) { int *q = &n; *q = 3; return *p; }\n", "@f is called without the effect `writes`")
+    // A read is told of where it happens, before the caller's own promise is looked at.
+    broken("static int n;\n__attribute__((const)) static int g(void) { return n; }\n__attribute__((pure)) static int f(int *p) { int *q = &n; *q = 3; return *p + g(); }\n",
+        "@g is called without the effect `reads`")
+    broken("extern int putchar(int);\n__attribute__((pure)) static int f(int *p) { return putchar(65); }\n", "@f is called without the effect `sync`")
+    // What is kept is quiet.
+    assert_eq(ran_with("__attribute__((pure)) static int f(int *p) { return *p * 2; }\nint main(void) { int x = 4; return f(&x) + f(&x); }\n", LowerOptions(), n17), "ret i32 16")
+
+// -- what the optimiser does with it ----------------------------------------------------------------------
+
+// How many calls of `f` are left of `body`, in `g`, at `-O1`, `f` being declared by `d`.
+private calls_left(d: string, body: string, t: Target = n17) -> usize
+    val m = lowered_unit(s"${d}\nint k;\nint g(int a, int *p, int n) { ${body} }\n", LowerOptions(), t, false).m
+
+    module_phase(m, O1)
+    assert_eq(optimise(m, O1, (name: string) -> ir.verify_text(m)), "")
+    ir.print_module(m).split("call @f(").len - 1
+
+@test
+promises_equal_calls_are_one()
+    assert_eq(calls_left("int f(int) __attribute__((const));", "int x = f(a); *p = 1; return x + f(a);"), 1)
+    assert_eq(calls_left("int f(int) __attribute__((pure));", "return f(a) + f(a);"), 1)
+    // One that reads is made again after a write.
+    assert_eq(calls_left("int f(int) __attribute__((pure));", "int x = f(a); *p = 1; return x + f(a);"), 2)
+    assert_eq(calls_left("int f(int);", "return f(a) + f(a);"), 2)
+    assert_eq(calls_left("int f(int) [[unsequenced]];", "return f(a) + f(a);", n23), 1)
+    assert_eq(calls_left("int f(int) [[reproducible]];", "return f(a) + f(a);", n23), 2)
+
+// macOS declares these `pure`, and another thread may change what each answers (D2636).
+@test
+promises_what_another_thread_changes_is_asked_again()
+    for name in ["dispatch_testcancel", "dispatch_source_testcancel", "dispatch_block_testcancel", "dispatch_source_get_data",
+            "dispatch_get_specific", "dispatch_queue_get_specific", "os_log_type_enabled", "os_signpost_enabled"]
+        val got = module_of(s"long ${name}(void *) __attribute__((pure));\nlong g(void *p) { return ${name}(p); }\n")
+
+        assert(got.contains(s"decl @${name}(ptr) -> i64 effects(reads, sync, exposes)"), got)
+
+    // A name that only begins as one of them is as pure as it says.
+    assert(module_of("long dispatch_testcancel2(void *) __attribute__((pure));\nlong g(void *p) { return dispatch_testcancel2(p); }\n").contains("effects(reads, exposes)"))
+
+@test
+promises_an_unused_call_goes_where_it_must_return()
+    assert_eq(calls_left("int f(int) __attribute__((const));", "f(a); return a;"), 0)
+    // A `pure` one may have exposed a pointer it read, which an address made later may need.
+    assert_eq(calls_left("int f(int) __attribute__((pure));", "f(a); return a;"), 1)
+    // C23's do not say that it returns.
+    assert_eq(calls_left("int f(int) [[unsequenced]];", "f(a); return a;", n23), 1)
+    assert_eq(calls_left("int f(int);", "f(a); return a;"), 1)
+
+// -- calls that do not return (D2634) ---------------------------------------------------------------------
+
+// The operation after each call of `f` in `text`, by its name.
+private after_calls(text: string, t: Target = n17) -> string
+    val lines = module_of(text, t).split("\n")
+    var out = ""
+    var next = false
+
+    for l in lines
+        if next then out = out + (if out == "" then "" else " ") + l.trim().split(" ")[0]
+
+        next = l.contains("call @f(")
+
+    out
+
+@test
+noreturn_ends_the_block_in_every_spelling()
+    for d in ["_Noreturn void f(void);", "void f(void) __attribute__((noreturn));", "__attribute__((__noreturn__)) void f(void);", "void f(void); _Noreturn void f(void);"]
+        assert_eq(after_calls(d + "\nvoid g(void) { f(); }\n"), "unreachable")
+
+    assert_eq(after_calls("[[noreturn]] void f(void);\nvoid g(void) { f(); }\n", n23), "unreachable")
+    assert_eq(after_calls("[[gnu::noreturn]] void f(void);\nvoid g(void) { f(); }\n", n23), "unreachable")
+    assert_eq(after_calls("void f(void);\nvoid g(void) { f(); }\n"), "ret")
+
+// As a statement it ends the statement: what follows is not lowered, nor a block for it.
+@test
+noreturn_statement_leaves_no_code_after_it()
+    val decls = "_Noreturn void f(void);\nvoid h(void);\n"
+
+    for call in ["f();", "(void)f();", "(f());", "{ f(); }", "_Generic(1, int: f());"]
+        val got = module_of(decls + s"void g(void) { ${call} h(); }\n")
+
+        assert(!got.contains("call @h("), got)
+        assert_eq(got.split("unreachable").len, 2)
+        assert(!got.contains("    ret"), got)
+
+// The last statement of a function that returns a value: there is no value to make one up for.
+@test
+noreturn_last_in_a_function_with_a_result()
+    val got = module_of("_Noreturn void f(void);\nint g(int a) { if (a) return 1; f(); }\n")
+
+    assert(!got.contains("ret poison"), got)
+    assert_eq(after_calls("_Noreturn void f(void);\nint g(int a) { if (a) return 1; f(); }\n"), "unreachable")
+
+@test
+noreturn_result_is_never_used()
+    assert_eq(after_calls("_Noreturn int f(void);\nint g(int a) { return a + f(); }\n"), "unreachable")
+    assert_eq(after_calls("struct s { long a, b, c; };\n_Noreturn struct s f(void);\nlong g(void) { return f().b; }\n"), "unreachable")
+
+// An argument that does not return, of a call that does not either: only the outer call ends the statement.
+@test
+noreturn_inside_a_call_that_does_not_return()
+    val decls = "_Noreturn void f(int);\n_Noreturn int h(void);\nvoid k(void);\n"
+
+    for call in ["f(h());", "f(({ h(); 1; }));", "(void)f(h() + 1);"]
+        val got = module_of(decls + s"void g(void) { ${call} k(); }\n")
+
+        assert_eq(got.split("call @h(").len, 2)
+        assert_eq(got.split("call @f(").len, 2)
+        assert_eq(got.split("    unreachable").len, 3)
+        assert(!got.contains("call @k("), got)
+
+// Inside an expression only the way through the call ends.
+@test
+noreturn_inside_an_expression()
+    val decls = "_Noreturn static int f(void) { for (;;) ; }\n"
+    val runs = (e: string) -> ran_with(decls + s"static int g(int a) { ${e} }\nint main(void) { return g(3); }\n", LowerOptions(), n17)
+
+    assert_eq(runs("return a || f();"), "ret i32 1")
+    assert_eq(runs("return !a && f();"), "ret i32 0")
+    assert_eq(runs("return a ? a + 1 : f();"), "ret i32 4")
+    assert_eq(runs("return a ? a + 1 : (f(), 9);"), "ret i32 4")
+    assert_eq(runs("return a ? ({ int x = a * 2; x; }) : ({ f(); 5; });"), "ret i32 6")
+    assert_eq(runs("return a ? ({ int x = a * 2; x; }) : ({ f(); });"), "ret i32 6")
+    assert_eq(runs("if (!a) f(); return a;"), "ret i32 3")
+    assert_eq(runs("int i = 0; for (;;) { if (i > 4) return i; if (i > 9) f(); i++; }"), "ret i32 5")
+
+// Code after the call that a label reaches is there, and reached.
+@test
+noreturn_a_label_after_the_call_is_reached()
+    val decls = "_Noreturn static void f(void) { for (;;) ; }\n"
+    val runs = (body: string) -> ran_with(decls + s"static int g(int a) { ${body} }\nint main(void) { return g(3); }\n", LowerOptions(), n17)
+
+    assert_eq(runs("if (a) goto out; f(); a = 9; out: return a;"), "ret i32 3")
+    assert_eq(runs("switch (a) { case 1: f(); case 3: return 8; default: f(); }"), "ret i32 8")
+    assert_eq(runs("goto in; { f(); in: a++; } return a;"), "ret i32 4")
+
+// C puts `_Noreturn` on no type, and cmit's types carry no attribute, so a call through a pointer is any call.
+@test
+noreturn_says_nothing_through_a_pointer()
+    assert(!module_of("void g(void (*p)(void) __attribute__((noreturn))) { p(); }\n").contains("unreachable"))
+    assert(!module_of("_Noreturn void f(void);\nvoid g(void) { void (*p)(void) = f; p(); }\n").contains("unreachable"))
+
+// One that returns all the same is told of by the interpreter, and stops compiled code where it returned.
+@test
+noreturn_that_returns_stops_there()
+    val text = "_Noreturn static void f(void) { }\nint main(void) {\n    f();\n    return 3;\n}\n"
+    val got = ran_with(text, LowerOptions(), n17)
+
+    assert(got.contains("UB 5 (unreachable) at \"t.c\":3:"), got)
+
+    for level in [O0, O1]
+        assert(native_ran_at(lowered_unit(text, LowerOptions(), n17, false).m, level).starts_with("signal 5"))

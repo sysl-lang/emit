@@ -1254,7 +1254,12 @@ caller's frame, or any in a caller that recurses (D2469). A function that calls 
 
 **Decided (Claude, 2026-12-24, D2541, D2542):** of D267's summaries, the **effect set** is built (`opt/summary.sysl`).
 `summarise` runs before inlining and again after it, and declares on each function the effects its body and
-its callees have; a call has its callee's. A `weak` definition and a declaration keep what they declare. A call
+its callees have; a call has its callee's. A `weak` definition and a declaration keep what they declare. What a
+visible body does is believed over what the function declares; the declaration takes out only what the body
+cannot settle, which is whether a trap is reached, whether a loop or a recursion ends, and what a function elsewhere
+does (**Decided (Claude, 2026-12-25, D2627)**). A call whose results are not used is deleted before each session where its
+effects are at most `reads`, with the pure operations that only served it (`opt/unused.sysl`, **Decided (Claude,
+2026-12-25, D2629)**). A call
 that only computes (it may read, trap or not return, and does nothing else) is then a node of the session's graph: an equal
 call before it gives its result, and it leaves a loop that is certain to reach it. Parameter promises and the
 partitions a function touches are not built. The trial of D2465 and the absorption of D2468 leave such a call a call where it

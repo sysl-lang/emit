@@ -19052,3 +19052,151 @@ is no pointer is refused. The object is `int`'s width whatever was converted to 
 **Alternatives:** *generic over every integer type* — a program clang refuses or warns of would mean something
 else here. **Where cmit differs from clang:** a sign difference is told in cmit's words for an incompatible pointer,
 where clang names the signs.
+
+## D2625. What a C program promises of a function becomes the `effects` of its IR function
+*2026-12-25 · `cmit/…/check_promises.sysl` (`promised_effects`) · `c23.md` § 3.6 · Decided (Claude, 2026-12-25, D2625) · supersedes D1636 and D1873 where they keep `unsequenced` and `reproducible` from EMIT*
+
+**Question:** `const`, `pure`, `[[unsequenced]]` and `[[reproducible]]` were read and dropped, since a wrong promise
+would be a silent miscompile the checker cannot see. Do they reach the optimiser?
+**Choice:** yes, as `effects`. `const` has none; `pure` reads; `unsequenced` reads and may trap or not return;
+`reproducible` loses `sync` alone. A `const` function that may be given a pointer may also read, and an
+`unsequenced` one write. A definition in the unit also keeps `exposes`, and `sync` where its body makes a pointer
+of a number, since cmit's own code may do either.
+**Why D1636's argument no longer holds:** a visible body is believed over the promise (D2627), the interpreter
+reports a call that breaks one (D2626), and a definition that plainly breaks one is warned of (D2632).
+**What is left of it:** a wrong promise about a function in another unit is believed. So is GNU's that a `const` or
+`pure` function returns, of a body in this unit too: a run that never ends is reported by nothing.
+**Alternatives:** *infer only* — nothing can be inferred of a function in another unit, which is where the promise
+is worth most. *`const` with a pointer as no effects, as LLVM's `memory(none)`* — programs do read through it, and
+the cost of allowing it is only a call's place among the writes.
+**What it gains:** a loop calling three such functions of another unit retires 160 million instructions at -O1 and
+-O2 where it took 440 million, and clang's takes 20 and 16. The rest is that a call is not moved out of a loop whose
+body may not run, which clang gets by testing for that before the loop. The bench's objects do not change.
+**Revisit when:** units are optimised together, and a promise can be checked against a body elsewhere.
+
+## D2626. A call is held to its function's `effects`, and breaking them is undefined behaviour
+*2026-12-25 · `interp/…/promise.sysl` · `ir.md` § Undefined behaviour item 7, § Effects; `interpreter.md` § The effects promise · Decided (Claude, 2026-12-25, D2626)*
+
+**Question:** the optimiser believes `effects`; what checks them?
+**Choice:** the interpreter. While a call of a function with fewer than all effects runs, each access, fence,
+environment change, exposure, trap and way out is checked against what every such call on the stack allows. Memory
+the call made itself is its own. The report names the function, the effect and the object.
+**Alternatives:** *check in the verifier* — a body may be written to break a promise only on a path not taken.
+*A run-time check in compiled code* — it would need the interpreter's memory.
+**Cost:** `cmit -O2 --validate` retires 3.8% more instructions over the 15 bench programs and four of the corpus,
+11.8% at worst, for a program that does little but call (`fib`); 1.3% is there with no call held. Summaries give
+most functions fewer than all effects (D2541), so most calls are held, whether or not the C promised anything.
+**Revisit when:** a run needs more calls held at once than it can log writes for.
+
+## D2627. A visible body is believed over its declaration
+*2026-12-25 · `opt/…/summary.sysl` · `optimizer.md` § (e) · Decided (Claude, 2026-12-25, D2627)*
+
+**Question:** a function declared `effects()` whose body writes: which does the summary follow?
+**Choice:** the body, for what it reads, writes, synchronises, exposes and does to the environment. The declaration
+still limits what the body cannot show: calls of unknown functions, traps, and whether it returns.
+**Alternatives:** *the smaller of the two* — a wrong promise the compiler can see to be wrong would still break
+the program.
+
+## D2628. The floating-point environment is memory a function with `reads` may read
+*2026-12-25 · `opt/…/memory.sysl` (`writes_of`), `interp/…/promise.sysl` · `ir.md` § Effects · Decided (Claude, 2026-12-25, D2628)*
+
+**Question:** GNU's `pure` allows a result that depends on the rounding mode. Must such a function have `fpenv`?
+**Choice:** no: `reads` covers reading the environment, and what changes the environment counts as a write for a
+call that reads. `effects()` covers neither.
+**Alternatives:** *give `pure` `fpenv`* — it also means changing it, and no call of a `pure` function could be shared.
+
+## D2629. An unused call is deleted where its effects are at most `reads`
+*2026-12-25 · `opt/…/unused.sysl` · `ir.md` § Effects, `optimizer.md` § (e) · Decided (Claude, 2026-12-25, D2629)*
+
+**Question:** when may a call go, be shared, or be moved?
+**Choice:** it is deleted when no result is used and its effects are within `reads`: with `control` it may not return,
+and with `traps` it may stop the program, so it stays. Sharing and hoisting keep D2541 and D2542's conditions: an
+equal call must come before it with no write between, and a call that may not return is not moved to where it
+would not have run.
+So an unused C `const` call goes, and a `pure` one stays: it keeps `exposes` (D2625), since it may read a pointer's
+bytes as a number, and an address made from a number later may rest on that.
+**Alternatives:** *delete one that may trap* — a trap is defined behaviour in EMIT, not undefined. *Delete one that
+exposes* — it takes away what a later `ptr.from_exposed` may name.
+
+## D2630. `unsequenced` and `reproducible` are kept on the function, not in cmit's types
+*2026-12-25 · `check_promises.sysl` (`function_attrs`, `make_promises`) · `c23.md` § 3.6 · Decided (Claude, 2026-12-25, D2630) · builds on D1873*
+
+**Question:** §6.7.13.8 puts the two on function types, and gives the composite type the attribute where either
+type has it. Do cmit's types carry them?
+**Choice:** no. Types that differ in them alone are compatible, so no diagnostic needs them, and the union over a
+function's declarations is the composite type's. Only an attribute after the parameters of the declared function
+itself counts. A call through a pointer promises nothing.
+**Alternatives:** *a flag on `TFunc`* — every place that builds or compares a function type would carry it, to
+serve calls through pointers, where `effects` has no place in the IR either.
+**Revisit when:** an indirect call can state effects.
+
+## D2631. `nonnull` and `returns_nonnull` are assumed where the function is called
+*2026-12-25 · `lower_expr.sysl` (`call`) · `c23.md` § 3.6 · Decided (Claude, 2026-12-25, D2631)*
+
+**Question:** what does the optimiser learn from them?
+**Choice:** the caller assumes each such argument, and the result, not null. The function's own body does not: one
+that tests its parameter is answered.
+**Alternatives:** *assume in the body too, as GCC and clang do* — it deletes the null checks people write on purpose, the
+best-known harm this attribute does. *Build the reserved `nonnull` promise* — `assume` already has its meaning, its
+check and its use.
+
+## D2632. A misused promise is warned of in clang's words, and a definition that breaks one in cmit's
+*2026-12-25 · `check_promises.sysl` · `c23.md` § 3.6 · Decided (Claude, 2026-12-25, D2632)*
+
+**Question:** which misuses are told of?
+**Choice:** clang's: `const` or `pure` on a `void` function, both together, `nonnull` of no pointer or out of range,
+`returns_nonnull` and `malloc` on a result that is no pointer, any of the last three on something that is no
+function, and a null constant passed or returned against the promise. Beyond clang: an assignment by name to an
+object that outlives the call, in a function declared `const`, `pure` or `unsequenced`. Nothing is said in a header.
+**Alternatives:** *an error for the last* — the assignment may be on a path never taken.
+**Where cmit differs from clang:** `malloc(f)` draws nothing, where clang says it does not support it; `nonnull(1)`
+of a parameter that is no pointer promises nothing, where clang then takes every pointer; and no test of a
+`nonnull` parameter against null is warned of, since cmit keeps the test (D2631).
+
+## D2633. `malloc` is checked and does nothing
+*2026-12-25 · `check_promises.sysl` · `ir.md` § Reserved promises and attributes · Decided (Claude, 2026-12-25, D2633)*
+
+**Question:** may the result be taken to alias nothing?
+**Choice:** not yet. The reserved `allocates` needs its item of undefined behaviour, the interpreter's check that the
+memory was reachable by no other pointer, and a rule for memory that is freed and handed out again. Alias analysis
+would then treat the call as it does a stack object.
+**Alternatives:** *use it unchecked* — it would be the promise D1636 warned of.
+**Revisit when:** measurements show loads kept alive across an allocator's result.
+
+## D2634. A call of a function that does not return ends its block with `unreachable`
+*2026-12-25 · `lower_stmt.sysl` (`call_ends`), `lower_expr.sysl` (`call`) · `c17.md` part 3 · Decided (Claude, 2026-12-25, D2634)*
+
+**Question:** what follows such a call, and what happens if it does return?
+**Choice:** `unreachable`, for every spelling, on a call by name. If it returns, the interpreter reports the call and
+compiled code stops at `brk #0` at every level. As a whole statement it ends the statement; inside an expression
+the rest goes into a block nothing reaches, so each side of `&&`, `||` and `?:` still joins as before.
+**Alternatives:** *fall through into whatever follows, as clang does* — it runs another function's code. *`trap` at
+-O0* — `unreachable` already stops there, and says that the program was wrong. *Carry it on pointers, as clang
+does for GNU's spelling* — cmit's types carry no attribute (D2630); such a call is compiled as any other.
+
+## D2635. That a call may be repeated is not in the IR
+*2026-12-25 · `c23.md` § 3.6 · Decided (Claude, 2026-12-25, D2635)*
+
+**Question:** `reproducible` says that calling twice in a row is calling once, even for a function that writes. Can
+that be used?
+**Choice:** not now. It would be an `idempotent` promise on a function, checked by making the call twice and comparing
+memory and results. `effects` can not say it, so `reproducible` gains only the loss of `sync`.
+**Alternatives:** *treat it as `pure`* — wrong for one that writes through its pointers.
+**Revisit when:** programs use the attribute.
+
+## D2636. Eight functions of macOS are not taken to be as `pure` as its headers say
+*2026-12-25 · `check_promises.sysl` (`WATCHED`) · `c23.md` § 3.6 · Decided (Claude, 2026-12-25, D2636)*
+
+**Question:** the SDK's headers now give real effects to system functions. Is each promise true?
+**Choice:** `const` is, on all there are: `abs`, `labs`, `div`, `ldiv`, `getpagesize`, `dispatch_get_main_queue` and
+`dispatch_get_global_queue`. None sets `errno`, reads the floating-point environment or takes a pointer, and arm64's
+division does not trap. No header of the C library says `pure`. libdispatch and `os/log.h` do, of functions whose
+answer another thread may change: `dispatch_testcancel` and its source and block forms, `dispatch_source_get_data`,
+`dispatch_get_specific`, `dispatch_queue_get_specific`, `os_log_type_enabled` and `os_signpost_enabled`. Those keep
+`sync` as well, so a call of one is neither shared, moved nor deleted.
+**Why:** GNU says a function whose answer may change between two calls with nothing written between is not `pure`.
+`while (!dispatch_source_testcancel(s)) x = step(x);` would ask once and never end, and the program is right.
+Apple clang 21 at -O2 deletes such a loop whole, asking not even once.
+**Alternatives:** *believe the header* — correct programs hang. *No `pure` from any header* — a program's own
+headers are where its promises are written.
+**Revisit when:** the SDK changes; the list is of its declarations at macOS 27.
