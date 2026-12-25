@@ -2,7 +2,7 @@ module sh.sysl.emit.backend
 
 import sysl.buf.{Buf, buf, buf_filled}
 import sysl.math.{max, min}
-import sh.sysl.emit.ir.{Func, BlockId, EFF_TRAPS}
+import sh.sysl.emit.ir.{Func, Level, BlockId, EFF_TRAPS}
 
 // How often each block of a function runs and each branch is taken, estimated from its shape (`docs/mir.md §
 // The order of the blocks`, D269, D2614). The estimate is integers and reads nothing but the function, so one
@@ -12,6 +12,8 @@ import sh.sysl.emit.ir.{Func, BlockId, EFF_TRAPS}
 // The rules, for a function entered `ENTRY_RUNS` times:
 // - a block that ends in a trap, and one that can go only to such blocks, is **cold**: a way into it from code that is
 //   not has one run in `RARE`;
+// - a branch with weights goes each way as they say, and a block reached only by ways they make rarer than one in `RARE` is
+//   cold too (D2671);
 // - a loop goes round `TRIPS` times, so each way out of the loop a branch is in has one run to `TRIPS - 1` of each way that
 //   stays;
 // - any other branch goes each way as often.
@@ -55,7 +57,7 @@ struct Freq
     ways: Buf[Buf[u64]]
     cold: Buf[bool]
 
-// The cold blocks of `f`. Where the function's start would be one, every path ends in a trap and none is rarer
+// The blocks of `f` that can only end in a trap. Where the function's start would be one, every path ends in a trap and none is rarer
 // than the rest, so none is.
 cold_blocks[T: Stages](f: &Func[T::L], g: Cfg) -> Buf[bool]
     var cold: Buf[bool] = buf_filled(g.succs.len(), false)
@@ -81,8 +83,91 @@ cold_blocks[T: Stages](f: &Func[T::L], g: Cfg) -> Buf[bool]
     if cold[g.rpo[0]] then buf_filled(g.succs.len(), false) else cold
 end cold_blocks
 
-// The part of the runs of `b`, among the parts of its other ways, that its way to `s` has.
-private part_of(ls: LoopForest, cold: Buf[bool], b: usize, s: usize) -> u64
+// Whether way `k` of a branch of weights `ws` is taken no more than once in `RARE` times.
+rare_way(ws: Buf[u32], k: usize) -> bool
+    var total: u64 = 0
+
+    for w in ws
+        total += u64(w)
+
+    ws.len() > 0 && u64(ws[k]) * RARE <= total
+
+// The weights of each block's branch that the estimate believes (D2671), none for one that has none. A way out of a loop
+// that is said to be rare is still taken once each time the loop is entered if it is the only one, so such a
+// branch is read as one of no weights.
+believed[L: Level](f: &Func[L], g: Cfg, ls: LoopForest, trap: Buf[bool]) -> Buf[Buf[u32]]
+    var said: Buf[Buf[u32]] = buf()
+    var out: Buf[Buf[u32]] = buf()
+
+    for b in 0..<g.succs.len()
+        var ws: Buf[u32] = buf()
+
+        f.last(BlockId(u32(b))) match
+            Some(i) -> ws.extend(f.weights_of(i))
+            None -> ()
+
+        said.push(ws)
+
+    for b in 0..<g.succs.len()
+        var kept = true
+
+        for k in 0..<said[b].len()
+            if rare_way(said[b], k) && only_way_out(g, ls, trap, said, b, k) then kept = false
+
+        out.push(if kept then said[b] else buf())
+
+    out
+end believed
+
+// Whether way `k` out of block `b` leaves a loop that nothing else leaves but to a trap or by a rare way.
+private only_way_out(g: Cfg, ls: LoopForest, trap: Buf[bool], said: Buf[Buf[u32]], b: usize, k: usize) -> bool
+    var l = ls.inner[b]
+
+    while l >= 0 && !ls.all[usize(l)].inside[g.succs[b][k]]
+        var other = false
+
+        for x in g.rpo
+            if !ls.all[usize(l)].inside[x] then continue
+
+            for j in 0..<g.succs[x].len()
+                val y = g.succs[x][j]
+
+                if !ls.all[usize(l)].inside[y] && !trap[y] && !rare_way(said[x], j) then other = true
+
+        if !other then return true
+
+        l = ls.outer[usize(l)]
+
+    false
+end only_way_out
+
+// The cold blocks: `trap`'s, and each block every way into which is rare or from a cold one. The ways round a loop
+// back to it say nothing of how it is entered.
+private rare_blocks(g: Cfg, ws: Buf[Buf[u32]], trap: Buf[bool]) -> Buf[bool]
+    var cold = trap.copy()
+
+    for b in g.rpo
+        if b == g.rpo[0] || cold[b] then continue
+
+        var rare = true
+
+        for p in g.preds[b]
+            if g.index[p] < 0 || g.index[p] >= g.index[b] || cold[p] then continue
+
+            for k in 0..<g.succs[p].len()
+                if g.succs[p][k] == b && !rare_way(ws[p], k) then rare = false
+
+        cold[b] = rare
+
+    cold
+end rare_blocks
+
+// The part of the runs of `b`, among the parts of its other ways, that its way `k` has.
+private part_of(g: Cfg, ls: LoopForest, cold: Buf[bool], ws: Buf[u32], b: usize, k: usize) -> u64
+    if ws.len() > 0 then return u64(ws[k])
+
+    val s = g.succs[b][k]
+
     if cold[s] && !cold[b] then return 0
 
     val l = ls.inner[b]
@@ -90,7 +175,9 @@ private part_of(ls: LoopForest, cold: Buf[bool], b: usize, s: usize) -> u64
     if l >= 0 && ls.all[usize(l)].inside[s] then TRIPS - 1 else 1
 
 frequencies[T: Stages](f: &Func[T::L], g: Cfg, ls: LoopForest) -> Freq
-    val cold = cold_blocks[T](f, g)
+    val trap = cold_blocks[T](f, g)
+    val ws = believed(f, g, ls, trap)
+    val cold = rare_blocks(g, ws, trap)
     var runs: Buf[u64] = buf_filled(g.succs.len(), 0)
     var ways: Buf[Buf[u64]] = buf()
 
@@ -110,12 +197,14 @@ frequencies[T: Stages](f: &Func[T::L], g: Cfg, ls: LoopForest) -> Freq
 
         var total: u64 = 0
 
-        for s in g.succs[b]
-            total += part_of(ls, cold, b, s)
+        for k in 0..<g.succs[b].len()
+            total += part_of(g, ls, cold, ws[b], b, k)
 
-        for s in g.succs[b]
-            val part = part_of(ls, cold, b, s)
-            val taken = max(if part == 0 then runs[b] / RARE else runs[b] * part / total, 1)
+        for k in 0..<g.succs[b].len()
+            val s = g.succs[b][k]
+            val part = part_of(g, ls, cold, ws[b], b, k)
+            // Runs of 40 bits by a weight of 32 pass 64.
+            val taken = max(if part == 0 then runs[b] / RARE else u64(u128(runs[b]) * u128(part) / u128(total)), 1)
 
             ways[b].push(taken)
 
