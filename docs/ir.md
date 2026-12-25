@@ -1075,6 +1075,57 @@ global @zero : %pair = {}, align 8
   written last (`%p: ptr noalias`, `%s: byval %L noalias`, `sret %L into %d noalias`): a promise of the
   function's body, not of its signature (§ The noalias promise).
 
+### Aliases
+
+```
+decl @log(ptr) -> i32 weak alias @default_log
+global @limit : i32, align 4, export, alias @default_limit
+```
+
+**Decided (Claude, 2026-12-24, D2520).** `alias @b` on a `decl` or on a `global` with no initialiser makes
+it a second name for `@b`, at the same address. `@b` is a definition in this module, of the same kind, and
+no alias itself, so a chain is written as each name's own alias of the one definition. The two have one
+signature, or one value type or layout and one `thread_local`; an alias's effects cover its target's; it is
+`constant` only where its target is, and no more strictly aligned. Neither is `common`. The verifier checks
+each of these. The linkage is the alias's own: `internal`, `export` or `weak`.
+
+An alias is a declaration on purpose. It has no body and no initialiser, so whatever a pass concludes from
+those it cannot conclude of an alias, and one that has never heard of aliases treats it as a symbol defined
+elsewhere, which is right: a `weak` alias may be exactly that, since another object's definition of the name
+replaces it. What is left to say is said in four places:
+
+- the module phase keeps `@b` while `@a` is reached, and counts a name for it as a way to reach it: the
+  function does not go when its last call does, and the global may be written from elsewhere;
+- memory analysis takes the address of an alias for an unknown pointer, never for an object apart from
+  every other;
+- above `-O0` the module phase writes `@b` for `@a` where that is sure: neither of them is `weak`. A `weak`
+  `@a` may be another object's, and `@a` of a `weak` `@b` is this module's `@b` even where another's
+  replaces it, so neither is resolved, and a weak body is relied on through no name;
+- the interpreter runs the module as the whole program, so an alias there is its target.
+
+### Functions run around the program
+
+```
+init @setup, priority 101
+init @start
+fini @finish
+```
+
+**Decided (Claude, 2026-12-24, D2519).** `init @f` has the platform call `@f` before the program's entry
+function, and `fini @f` as the program ends, by a return from the entry function or by `exit`. `@f` is
+defined in the module, with the convention `c`, and is called by the platform's rules for such a function:
+what it passes, if anything, is the platform's, and a result is dropped. A function may be named by several
+hooks. The priority is 0 to 65535, 65535 where none is written.
+
+Within a module an `init` of a lower priority runs before one of a higher, and those of one priority run in
+the order written; `fini`s run in just the opposite order, so what was set up first is taken down last.
+Between modules the order is the linker's. Hooks are roots of the module phase's reachability, and no pass
+changes them.
+
+They are items of the module, not a table in a global of a reserved name: nothing has to be kept from
+taking the table for data, and no target's layout is in the IR. How each is written is the object format's
+business (`toolchain.md § Functions run around the program`).
+
 ### The noalias promise
 
 **Decided (Claude, 2026-12-23, D2330–D2335).** `noalias` on a parameter of a function definition says that
@@ -1140,7 +1191,7 @@ will have, but not part of the IR, and a parser refuses them. Each enters with i
 | parameter `readonly` | the callee does not write through it (UB item 7) | `` `,` expected, found `readonly` `` |
 | parameter `nocapture` | the callee does not keep the pointer | `` `,` expected, found `nocapture` `` |
 | memory `!class N` | accesses of different classes do not alias; C's type rules would become classes. It needs its UB item before alias rule 4 of D265 can use it | `this character has no meaning here` (at the `!`) |
-| function `noreturn` | the function does not return (reaching its return is UB) | on a `func`, `` `{` expected, found `noreturn` ``; on a `decl`, `` `layout`, `global`, `decl` or `func` expected, found `noreturn` `` |
+| function `noreturn` | the function does not return (reaching its return is UB) | on a `func`, `` `{` expected, found `noreturn` ``; on a `decl`, `` `layout`, `global`, `init`, `fini`, `decl` or `func` expected, found `noreturn` `` |
 | function `allocates` | a returned pointer is a fresh allocation | the same, at `allocates` |
 | function `cold` | the function is rarely run; D269's frequency estimate names it. Not a promise, reserved because unbuilt. (`cc cold` is a different thing and is built: a calling convention) | the same, at `cold` |
 | function `denormals(preserve \| flush)` | the function's floating-point denormal mode. Not a promise | the same, at `denormals` |

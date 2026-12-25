@@ -515,7 +515,7 @@ EMIT writes **relocatable object files** (`MH_OBJECT`, `CPU_TYPE_ARM64`), one pe
 
 - `__TEXT,__text` (code), `__TEXT,__const` (read-only data, jump tables, switch tables),
   `__TEXT,__cstring`, `__DATA,__data`, `__DATA,__bss`, `__DATA,__thread_vars` / `__thread_data` /
-  `__thread_bss` for thread-locals;
+  `__thread_bss` for thread-locals, `__DATA,__mod_init_func` for the functions run before the program (D2519);
 - symbols prefixed `_` (C's `main` is `_main`), local labels `l`-prefixed;
 - `.subsections_via_symbols` set, so the linker may drop and reorder functions;
 - relocations: `ARM64_RELOC_BRANCH26`, `PAGE21`, `PAGEOFF12`, `GOT_LOAD_PAGE21`, `GOT_LOAD_PAGEOFF12`,

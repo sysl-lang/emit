@@ -2,9 +2,10 @@ module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
 import sysl.math.max
-import sysl.math.bigint.from_int
+import sysl.math.bigint.{from_int, shl}
 import sysl.text.{Text, from_utf8_lossy}
 import sh.sysl.parsing.Span
+import sh.sysl.emit.ir.HOOK_LAST
 
 // GNU attributes and assembler labels as the checker reads them (D766–D770).
 //
@@ -43,6 +44,9 @@ struct AttrAsks
     ms_at: Option[Span] = None
     weak_at: Option[Span] = None
     weak_import_at: Option[Span] = None
+    // `constructor` and `destructor` (D2523): the first of each written, as clang has it.
+    ctor: Option[HookAsk] = None
+    dtor: Option[HookAsk] = None
 
     // Both lists' asks together.
     with(self, o: AttrAsks) -> AttrAsks = AttrAsks(max(self.aligned, o.aligned), latest(self.aligned_at, o.aligned_at),
@@ -50,7 +54,8 @@ struct AttrAsks
         self.gnu_inline || o.gnu_inline, latest(self.gnu_inline_at, o.gnu_inline_at), latest(self.transparent_at, o.transparent_at),
         if o.section_at.is_some() then o.section else self.section, latest(self.section_at, o.section_at), latest(self.internal_at, o.internal_at),
         latest(self.always_inline_at, o.always_inline_at), latest(self.noinline_at, o.noinline_at), self.std.with(o.std), latest(self.ms_at, o.ms_at),
-        latest(self.weak_at, o.weak_at), latest(self.weak_import_at, o.weak_import_at))
+        latest(self.weak_at, o.weak_at), latest(self.weak_import_at, o.weak_import_at), if self.ctor.is_some() then self.ctor else o.ctor,
+        if self.dtor.is_some() then self.dtor else o.dtor)
 
     // The same with `transparent_union` taken: what it was written on has applied it.
     without_transparent(self) -> AttrAsks
@@ -60,6 +65,13 @@ struct AttrAsks
         h
     end without_transparent
 end AttrAsks
+
+// A `constructor` or `destructor` attribute: where it was written, its priority, and what clang calls it,
+// `constructor` or `gnu::constructor`.
+struct HookAsk
+    at: Span
+    priority: u32
+    shown: string
 
 // What the standard attributes of §6.7.13 (`[[deprecated]]` and the rest) asked, as `attributes` read
 // them: where each was written, and a `deprecated` or `nodiscard`'s message. They are checked for the
@@ -101,7 +113,8 @@ private val MACHO_TYPES = ["regular", "zerofill", "cstring_literals", "4byte_lit
 
 // The sections cmit's own code, data and strings go in, and the linker's, which no `section` may name.
 private val OWN_SECTIONS = ["__TEXT,__text", "__TEXT,__const", "__TEXT,__cstring", "__TEXT,__stubs", "__DATA,__const", "__DATA,__data",
-    "__DATA,__bss", "__DATA,__thread_data", "__DATA,__thread_bss", "__DATA,__thread_vars", "__DATA_CONST,__const", "__DATA_CONST,__got"]
+    "__DATA,__bss", "__DATA,__thread_data", "__DATA,__thread_bss", "__DATA,__thread_vars", "__DATA,__mod_init_func",
+    "__DATA_CONST,__const", "__DATA_CONST,__got", "__DATA_CONST,__mod_init_func"]
 
 // The text of the string literals `toks`, adjacent ones joined; `None` for no tokens or any other. An
 // encoding prefix changes nothing (`Checker.prefixes_ignored`).
@@ -177,6 +190,10 @@ impl Checker
             // A calling convention means something to a type alone (`conventions`).
             if is_convention(name) then continue
 
+            if name == "alias" && self.tables.target.platform == Platform.DarwinArm64 then
+                self.alias_refused(a)
+                continue
+
             attr_use(a.name) match
                 Refused(why) -> self.err(a.span, s"the '${name}' attribute is not supported: ${why}")
                 Unknown -> self.warn(a.span, s"unknown attribute '${shown}' ignored")
@@ -207,6 +224,16 @@ impl Checker
                                             h.section = s
                                             h.section_at = Some(a.span)
                                         Err(why) -> self.err(a.span, why)
+                    elif name == "constructor" || name == "destructor" then
+                        self.hook_priority(a, name) match
+                            Some(p) ->
+                                val ask = Some(HookAsk(a.span, p, shown))
+
+                                if name == "constructor" then
+                                    if h.ctor.is_none() then h.ctor = ask
+                                elif h.dtor.is_none() then
+                                    h.dtor = ask
+                            None -> ()
                     elif name == "deprecated" then
                         // GNU's form takes a message and a replacement, each a string literal; the
                         // replacement is not shown.
@@ -264,6 +291,45 @@ impl Checker
 
         h
     end attributes
+
+    // The priority the `constructor` or `destructor` attribute `a` (`name`) gives, the last there is where it
+    // gives none, or `None` after clang's error. Clang takes any constant whose bits in its own type fit 32,
+    // so `-1` and not `-1L`, and one past 65535 runs where 65535 does (D2523).
+    private hook_priority(*self, a: Attr, name: string) -> Option[u32]
+        if a.args.len() > 1 then
+            self.err(a.span, s"'${name}' attribute takes no more than 1 argument")
+            return None
+
+        val e = a.value match
+            Some(e) -> e
+            None -> return Some(HOOK_LAST)
+        val v = self.rvalue(e)
+
+        if is_error(v.ty) then return None
+
+        if !is_integer(v.ty) || v.value.is_none() || v.arith then
+            self.err(a.span, s"'${name}' attribute requires an integer constant")
+            return None
+
+        val own = v.value.unwrap()
+        val n = if own < from_int(0) then own + shl(from_int(1), usize(8 * self.tables.size_of(v.ty).unwrap_or(8))) else own
+
+        if n >= shl(from_int(1), 32) then
+            self.err(e.span, s"integer constant expression evaluates to value ${n} that cannot be represented in a 32-bit unsigned integer type")
+            return None
+
+        Some(if n > from_int(i64(HOOK_LAST)) then HOOK_LAST else u32(low64(n)))
+    end hook_priority
+
+    // The refusal of GNU's `alias`, in clang's words for Darwin.
+    private alias_refused(*self, a: Attr)
+        if a.args.len() != 1 || a.args[0].is_empty() then
+            self.err(a.span, "'alias' attribute takes one argument")
+        elif message_text(a.args[0]).is_none() then
+            self.err(a.args[0][0].span, "expected string literal as argument of 'alias' attribute")
+        else
+            self.err(a.span, "aliases are not supported on darwin")
+    end alias_refused
 
     // The string literals among an attribute's argument `toks` that hold a byte that is not UTF-8, each
     // warned of.
@@ -540,7 +606,12 @@ impl Checker
     // A `section` where it cannot apply is an error, as clang has it, and `internal_linkage` clang's
     // warning; a declaration that takes them says so with `section_ok` and `internal_ok`.
     ignored(*self, h: AttrAsks, aligned_ok: bool, packed_ok: bool, noreturn_ok: bool, gnu_inline_ok: bool, section_ok: bool = false,
-            internal_ok: bool = false, nodiscard_ok: bool = false, ms_ok: bool = false, weak_ok: bool = false)
+            internal_ok: bool = false, nodiscard_ok: bool = false, ms_ok: bool = false, weak_ok: bool = false, hook_ok: bool = false)
+        if !hook_ok then
+            for ask in [h.ctor, h.dtor] do ask match
+                Some(k) -> self.warn(k.at, s"'${k.shown}' attribute only applies to functions")
+                None -> ()
+
         if !ms_ok then
             h.ms_at match
                 Some(at) -> self.warn(at, "'ms_struct' attribute only applies to structs, unions, and classes")
@@ -640,10 +711,124 @@ impl Checker
             None -> ()
     end make_weak
 
+    // The function `s` run before or after `main` where `asks`, on a declaration of it, asks for it (D2523):
+    // each declaration's own priority takes the place of an earlier one's. A declaration after the
+    // definition is too late, as clang has it; `was_defined` says it is one.
+    make_hook(*self, s: &Sym, asks: AttrAsks, was_defined: bool)
+        for (ask, ctor) in [(asks.ctor, true), (asks.dtor, false)]
+            val k = ask match
+                Some(k) -> k
+                None -> continue
+
+            if was_defined then
+                self.warn(k.at, "attribute declaration must precede definition")
+            elif ctor then
+                s.ctor = Some(k.priority)
+            else
+                s.dtor = Some(k.priority)
+    end make_hook
+
+    // What each `#pragma weak` of the unit asked for, once every declaration has been read: where one is
+    // written says nothing of what it applies to, as GCC has it (D2524).
+    weak_pragmas(*self, ws: Buf[WeakName])
+        for w in ws
+            if w.target == "" then self.weak_name(w)
+
+        for k in 0..<ws.len()
+            if ws[k].target != "" then self.weak_alias(ws, k)
+    end weak_pragmas
+
+    // `#pragma weak a = b`, the `k`th of `ws` (D2524): the symbol `a` is another name of the function or
+    // object `b`, which this unit defines, and weak. The refusals are clang's, at the name `a`.
+    private weak_alias(*self, ws: Buf[WeakName], k: usize)
+        val w = ws[k]
+        // The one definition an alias of an alias comes to.
+        var to = w.target
+        var steps = 0
+
+        while to != "" && steps <= ws.len()
+            ws.position((o) -> o.name == to && o.target != "") match
+                Some(j) ->
+                    if steps == 0 && to != w.name then
+                        self.warn(w.span, s"alias will always resolve to ${ws[j].target} even if weak definition of ${to} is overridden")
+
+                    to = ws[j].target
+                None -> break
+
+            steps += 1
+
+        if to == w.name || steps > ws.len() then
+            self.err(w.span, "alias definition is part of a cycle")
+            return
+
+        for o in self.aliases
+            if o.name == w.name then
+                if o.target.name != to then self.err(w.span, s"redefinition of '${w.name}'")
+
+                return
+
+        val target = self.linked_name(to) match
+            Some(s) if s.linkage == Linkage.External -> s
+            Some(_) ->
+                self.warn(w.span, s"weak identifier '${to}' never declared")
+                return
+            None ->
+                if self.names.lookup(to).is_some() then
+                    self.warn(w.span, "'weak' attribute only applies to variables and functions")
+                else
+                    self.warn(w.span, s"weak identifier '${to}' never declared")
+
+                return
+
+        if !self.defines(target) || target.is_inline_definition() then
+            self.err(w.span, "alias must point to a defined variable or function")
+            return
+
+        val alias = self.linked_name(w.name)
+
+        alias match
+            None ->
+                if self.names.lookup(w.name).is_some() then
+                    self.err(w.span, s"redefinition of '${w.name}' as different kind of symbol")
+                    return
+            Some(s) ->
+                if s.linkage != Linkage.External then
+                    self.err(w.span, "weak declaration cannot have internal linkage")
+                    return
+
+                if s.kind != target.kind then
+                    self.err(w.span, s"redefinition of '${w.name}' as different kind of symbol")
+                    return
+
+                if self.defines(s) then
+                    self.err(if s.span.start > w.span.start then s.span else w.span, s"redefinition of '${w.name}'")
+                    return
+
+                if s.is_thread != target.is_thread || !self.tables.compatible(s.ty, target.ty) then
+                    self.err(w.span, s"conflicting types for '${w.name}': '${self.show(s.ty)}' and '${self.show(target.ty)}'")
+                    return
+
+                s.ty = self.tables.composite(s.ty, target.ty)
+                s.weak_seen = true
+
+        self.aliases.push(Alias(w.name, alias, target))
+    end weak_alias
+
+    // The function or object with linkage the unit declares by the name `name`.
+    private linked_name(self, name: string) -> Option[&Sym]
+        for i in self.linked
+            if self.syms[i].name == name then return Some(self.syms[i])
+
+        None
+    end linked_name
+
+    // Whether the unit defines `s`, an object tentatively or not.
+    private defines(self, s: &Sym) -> bool = s.defined || self.tentative.any((i) -> self.syms[i].name == s.name)
+
     // What `#pragma weak` named, `w`, made weak: the function or object with external linkage some
     // declaration in the unit gives that name. One with none has no symbol to make weak, and a name
     // nothing declares is warned of.
-    weak_name(*self, w: WeakName)
+    private weak_name(*self, w: WeakName)
         var found = self.names.lookup(w.name).is_some()
 
         for i in self.linked

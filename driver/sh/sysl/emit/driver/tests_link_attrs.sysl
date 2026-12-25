@@ -1,0 +1,153 @@
+module sh.sysl.emit.driver
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{remove_dir_all}
+
+// Functions run before and after `main` (D2523) and weak aliases (D2524) against the platform's own
+// compiler: one program in two units, each built by cmit or by clang, linked by the system's linker and
+// run. Every mix must print what clang alone does.
+
+// The aliases are declared after their targets, which is the only order clang reads them in.
+private val MAIN = raw"""
+    #include <stdio.h>
+    static int trail;
+    __attribute__((constructor)) static void late(void) { printf("late %d\n", ++trail); }
+    __attribute__((constructor(200))) static void early(void) { printf("early %d\n", ++trail); }
+    __attribute__((destructor)) static void leave(void) { printf("leave %d\n", ++trail); }
+    __attribute__((destructor(200))) static void last(void) { printf("last %d\n", ++trail); }
+    int own(void) { return 1; }
+    #pragma weak soft = own
+    int soft(void);
+    extern int total;
+    int bump(void);
+    int main(void) {
+        total = 5;
+        printf("%d %d %d\n", soft(), bump(), total);
+        printf("%d\n", soft == own);
+        return 7;
+    }
+    """ + "\n"
+
+private val LIB = raw"""
+    #include <stdio.h>
+    __attribute__((constructor)) static void lib_in(void) { printf("lib_in\n"); }
+    __attribute__((constructor, destructor)) static void lib_both(void) { printf("lib_both\n"); }
+    int total;
+    int twice(int x) { return 2 * x; }
+    #pragma weak other_total = total
+    #pragma weak other_twice = twice
+    extern int other_total;
+    int other_twice(int x);
+    int bump(void) { other_total += 2; return other_twice(total); }
+    """ + "\n"
+
+private val PRINTS = "exit 7\nearly 1\nlate 2\nlib_in\nlib_both\n1 14 7\n1\nlib_both\nleave 3\nlast 4\n"
+
+// Unit `name` of `d` compiled to `name.o` by cmit at `level`, or by clang: "" or what went wrong.
+private compiled(d: string, name: string, by_cmit: bool, level: string) -> string
+    if by_cmit
+        val r = cmit_in(d, ["-c", level, name + ".c", "-o", name + ".o"])
+
+        return if r.code == 0 && r.err == "" then "" else s"cmit ${name}.c: ${r.err}"
+
+    val got = run_tool("clang", ["-arch", "arm64", level, "-w", "-c", d + "/" + name + ".c", "-o", d + "/" + name + ".o"])
+
+    if got == "exit 0\n" then "" else s"clang ${name}.c: ${got}"
+
+// The program of `main` and `lib`, each by cmit or by clang, linked by the system's linker and run.
+private built(main: string, lib: string, main_by_cmit: bool, lib_by_cmit: bool, level: string) -> string
+    val d = dir_with([("main.c", main), ("lib.c", lib)])
+    var got = compiled(d, "main", main_by_cmit, level)
+
+    if got == "" then got = compiled(d, "lib", lib_by_cmit, level)
+
+    if got == ""
+        val l = run_tool("clang", ["-arch", "arm64", d + "/main.o", d + "/lib.o", "-o", d + "/p"])
+
+        got = if l == "exit 0\n" then run_tool(d + "/p", []) else s"link: ${l}"
+
+    remove_dir_all(d).unwrap()
+    got
+end built
+
+@test
+link_attrs_clang_prints_the_expected_output()
+    assert_eq(built(MAIN, LIB, false, false, "-O1"), PRINTS)
+
+@test
+link_attrs_emit_main_agrees_with_clang_library()
+    assert_eq(built(MAIN, LIB, true, false, "-O0"), PRINTS)
+    assert_eq(built(MAIN, LIB, true, false, "-O2"), PRINTS)
+
+@test
+link_attrs_clang_main_agrees_with_emit_library()
+    assert_eq(built(MAIN, LIB, false, true, "-O0"), PRINTS)
+    assert_eq(built(MAIN, LIB, false, true, "-O2"), PRINTS)
+
+@test
+link_attrs_emit_agrees_with_itself_through_both_linkers()
+    val d = dir_with([("main.c", MAIN), ("lib.c", LIB)])
+
+    for level in ["-O0", "-O1", "-O2"]
+        assert_eq(both_ways(d, [level, "main.c", "lib.c"]), PRINTS)
+
+    remove_dir_all(d).unwrap()
+
+private val FAR = "extern int far_total;\nint far_twice(int);\nint main(void) { return far_twice(3) + far_total; }\n"
+private val NEAR = "int total = 1;\nint twice(int x) { return 2 * x; }\n#pragma weak far_total = total\n#pragma weak far_twice = twice\n"
+
+// Clang's own object reaches an alias cmit defines, and its strong definition of the name takes its place,
+// which is what the pragma is for. Clang 21's alias is a symbol of its object alone, so no other object links
+// with it (D2524).
+@test
+link_attrs_an_alias_of_emits_is_reached_and_overridden_by_clangs_object()
+    assert_eq(built(FAR, NEAR, false, true, "-O1"), "exit 7\n")
+    assert_eq(built("int far_twice(int x) { return 9 * x; }\n" + FAR, NEAR, false, true, "-O1"), "exit 28\n")
+    assert_eq(built(NEAR + "extern int far_total;\nint far_twice(int);\nint main(void) { return far_total + far_twice(4); }\n", "int far_total = 50;\n", true, false, "-O2"), "exit 58\n")
+
+    val clang = built(FAR, NEAR, false, false, "-O1")
+
+    assert(clang.contains("\"_far_twice\", referenced from:"), clang)
+
+// `nm -m`'s line for each of `names` in the object of `NEAR`, without its address.
+private symbols(by_cmit: bool, names: []const string) -> string
+    val d = dir_with([("near.c", NEAR)])
+
+    assert_eq(compiled(d, "near", by_cmit, "-O1"), "")
+
+    val lines = run_tool("nm", ["-m", d + "/near.o"]).split("\n")
+    var out: Buf[string] = buf()
+
+    for n in names
+        for l in lines
+            if l.ends_with(" _" + n) then out.push(l[17..])
+
+    remove_dir_all(d).unwrap()
+    out.join("\n")
+end symbols
+
+@test
+link_attrs_the_symbols_nm_lists()
+    assert_eq(symbols(true, ["total", "twice"]), symbols(false, ["total", "twice"]))
+    assert_eq(symbols(true, ["total", "far_total", "twice", "far_twice"]),
+        "(__DATA,__data) external _total\n(__DATA,__data) weak external _far_total\n(__TEXT,__text) external _twice\n(__TEXT,__text) weak external _far_twice")
+    assert_eq(symbols(false, ["far_twice"]), "(__TEXT,__text) non-external _far_twice")
+
+// The section and the symbols that run a function around the program are clang's.
+@test
+link_attrs_the_sections_are_clangs()
+    for by_cmit in [true, false]
+        val d = dir_with([("lib.c", LIB)])
+
+        assert_eq(compiled(d, "lib", by_cmit, "-O1"), "")
+
+        val headers = run_tool("otool", ["-l", d + "/lib.o"])
+        val undefined = run_tool("nm", ["-u", d + "/lib.o"])
+
+        assert(headers.contains("sectname __mod_init_func\n   segname __DATA\n"), headers)
+        assert(!headers.contains("__mod_term_func"))
+        assert(undefined.contains("___cxa_atexit"), undefined)
+        assert(undefined.contains("___dso_handle"), undefined)
+        remove_dir_all(d).unwrap()
+end link_attrs_the_sections_are_clangs
