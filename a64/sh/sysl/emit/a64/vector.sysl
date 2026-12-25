@@ -4,53 +4,114 @@ import sysl.buf.{Buf, buf}
 import sh.sysl.emit.ir.*
 import sh.sysl.emit.legal.{vec_perm, VmZipLow, VmZipHigh, VmEven}
 
-// Selection's rules for vectors (`docs/aarch64.md § Vectors`, D2506). What reaches selection is what the
+// Selection's rules for vectors (`docs/aarch64.md § Vectors`, D2506, D2644–D2648). What reaches selection is what the
 // vector step of legalisation leaves (`docs/mir.md § Vectors`, D2505): registers of 128 bits, masks, which
 // are registers whose lanes are all ones or all zeros, and carriers of 64 and 32 bits, which are the `d` and
 // `s` views and are only loaded, stored, passed, and widened to a register or cut from one.
 
-// A vector constant as its 128 bits, two words, low first: each lane at its place, a poison one zero, and a
-// mask's lane all ones where it is true.
-private vector_words(m: &Module, c: ConstId, t: TypeId) -> (u64, u64)
+// The 128 bits of a vector constant, two words, low first, and which of them are given: a poison lane's are
+// zero and not given.
+struct Bits128
+    lo: u64
+    hi: u64
+    klo: u64
+    khi: u64
+
+// Vector constant `c`: each lane at its place, and a mask's lane all ones where it is true.
+private vector_words(m: &Module, c: ConstId, t: TypeId) -> Bits128
     val (n, e) = m.lanes(t)
     val own = m.int_bits(e)
     val w = if own == 1 then 128 / n else u32(m.store_size(e)) * 8
-    var lo: u64 = 0
-    var hi: u64 = 0
+    var b = Bits128(0, 0, 0, 0)
 
     m.const_at(c) match
         CVec(_, ls) ->
             for k in 0..<n
                 val x = m.const_at(ls[usize(k)]) match
-                    CInt(_, v) -> if own == 1 then (if v[0] == 0 then u64(0) else low(~u64(0), w)) else low(v[0], w)
-                    CFloat(_, v) -> low(v[0], w)
-                    _ -> 0
-                val at = k * w
+                    CInt(_, v) -> Some(if own == 1 then (if v[0] == 0 then u64(0) else low(~u64(0), w)) else low(v[0], w))
+                    CFloat(_, v) -> Some(low(v[0], w))
+                    CPoison(_) -> None
+                    _ -> Some(u64(0))
+                val at = u64(k * w)
 
-                if at < 64 then lo = lo | (x << u64(at)) else hi = hi | (x << u64(at - 64))
+                x match
+                    Some(v) ->
+                        if at < 64
+                            b.lo = b.lo | (v << at)
+                            b.klo = b.klo | (low(~u64(0), w) << at)
+                        else
+                            b.hi = b.hi | (v << (at - 64))
+                            b.khi = b.khi | (low(~u64(0), w) << (at - 64))
+                    None -> ()
         _ -> ()
 
-    (lo, hi)
+    b
 end vector_words
 
-// The narrowest lane, of 8 bits or more, that the two halves of a constant repeat, and its bits; none where
-// the halves differ.
-private repeated(lo: u64, hi: u64) -> Option[(Lane, u64)]
-    if lo != hi then return None
-
-    for l in [LnB, LnH, LnS]
+// The narrowest lane, of 8 bits or more, that `b` repeats, and its bits: a bit no lane is given is zero. None
+// where the halves are given different bits.
+repeated(b: Bits128) -> Option[(Lane, u64)]
+    for l in [LnB, LnH, LnS, LnD]
         val w = lane_bits(l)
+        var got: u64 = 0
+        var given: u64 = 0
         var same = true
-        var k = w
 
-        while k < 64
-            if low(lo >> u64(k), w) != low(lo, w) then same = false
+        for (x, k) in [(b.lo, b.klo), (b.hi, b.khi)]
+            var at: u32 = 0
 
-            k += w
+            while at < 64
+                val v = low(x >> u64(at), w)
+                val g = low(k >> u64(at), w)
 
-        if same then return Some((l, low(lo, w)))
+                if ((v ^ got) & g & given) != 0 then same = false
 
-    Some((LnD, lo))
+                got = got | v
+                given = given | g
+                at += w
+
+        if same then return Some((l, got))
+
+    None
+end repeated
+
+// The one instruction that puts `v` in every lane `l`, the narrowest lane the vector repeats, if there is one
+// (D2644): `movi` of a byte, of a byte shifted within a lane or of bytes of ones and zeros, `mvni`, or `fmov`.
+splat_op(l: Lane, v: u64) -> Option[MOp]
+    val w = lane_bits(l)
+
+    if l == LnB then return Some(MVMovI(u8(v)))
+
+    if l != LnD
+        for (x, inv) in [(v, false), (low(~v, w), true)]
+            var sh: u32 = 0
+
+            while sh < w
+                if (x & ~(u64(255) << u64(sh))) == 0
+                    val imm = u8(x >> u64(sh))
+
+                    return Some(if l == LnH then MVMovH(inv, imm, u8(sh)) else MVMovS(inv, imm, u8(sh)))
+
+                sh += 8
+
+    if l != LnH
+        val z = if l == LnS then FzS else FzD
+
+        fp_imm8(v, z) match
+            Some(imm) -> return Some(MVFMovI(z, imm))
+            None -> ()
+
+    var mask: u8 = 0
+
+    for k in 0..<8
+        val b = low(v >> u64((u32(k) * 8) % w), 8)
+
+        if b != 0 && b != 255 then return None
+
+        if b == 255 then mask = mask | (u8(1) << u8(k))
+
+    Some(MVMovD(mask))
+end splat_op
 
 impl Selector
     // The lane a vector type's elements are, as an instruction names them.
@@ -60,24 +121,167 @@ impl Selector
     vfz(self, t: TypeId) -> Fz = if self.lane(t) == LnS then FzS else FzD
 
     // Constant `c` of vector type `t` in a register: a carrier as the float with its bits; a register whose
-    // bytes are one byte by `movi`, whose lanes are one lane by `dup`, and any other a half at a time.
+    // lanes are one lane, wherever a lane is given, by `every_lane_is`, and any other a half at a time.
     vector_const(*self, c: ConstId, t: TypeId) -> ValueId
-        val (lo, hi) = vector_words(self.m, c, t)
+        val b = vector_words(self.m, c, t)
         val k = self.cls(t)
 
-        if k == ScV32 then return self.float_const(lo, FzS)
+        if k == ScV32 then return self.float_const(b.lo, FzS)
 
-        if k == ScV64 then return self.float_const(lo, FzD)
+        if k == ScV64 then return self.float_const(b.lo, FzD)
 
-        repeated(lo, hi) match
-            Some((LnB, b)) -> return self.emit1(MVMovI(u8(b)), [], RcFpr128)
-            Some((l, v)) -> return self.emit1(MVDup(l), [self.materialise(v, lane_sz(l))], RcFpr128)
+        repeated(b) match
+            Some((l, v)) -> return self.every_lane_is(l, v)
             None -> ()
 
-        val r = self.emit1(MVFromX, [self.materialise(lo, SzX)], RcFpr128)
+        val r = self.emit1(MVFromX, [self.materialise(b.lo, SzX)], RcFpr128)
 
-        if hi == 0 then r else self.emit1(MVIns(LnD, 1), [r, self.materialise(hi, SzX)], RcFpr128)
+        if b.hi == 0 then r else self.emit1(MVIns(LnD, 1), [r, self.materialise(b.hi, SzX)], RcFpr128)
     end vector_const
+
+    // A register with `v` in every lane `l`, the narrowest it repeats: one instruction where one does it, else
+    // `dup` of a general register.
+    private every_lane_is(*self, l: Lane, v: u64) -> ValueId = splat_op(l, v) match
+        Some(op) -> self.emit1(op, [], RcFpr128)
+        None -> self.emit1(MVDup(l), [self.materialise(v, lane_sz(l))], RcFpr128)
+
+    // A register with `v` in every lane `l`, whatever narrower lane it repeats.
+    private splat_const(*self, l: Lane, v: u64) -> ValueId
+        var x = low(v, lane_bits(l))
+        var w = lane_bits(l)
+
+        while w < 64
+            x = x | (x << u64(w))
+            w *= 2
+
+        val (narrow, y) = repeated(Bits128(x, x, ~u64(0), ~u64(0))).unwrap()
+
+        self.every_lane_is(narrow, y)
+
+    // The low bits of the constant IR value `v` is, through the truncation a constant narrower than a register
+    // is legalised to, which is folded into the reader.
+    narrow_imm(*self, v: ValueId) -> Option[u64]
+        self.pending_def(v) match
+            Some(j) ->
+                if self.src.inst_at(j).op is OpTrunc(TrWrap, _)
+                    val x = self.imm(self.arg(j, 0))
+
+                    if x.is_some() then self.fold(j)
+
+                    return x
+
+                None
+            None -> self.imm(v)
+
+    // Whether each lane IR value `v` gives, and it gives one, is the integer zero or a zero of either sign: a
+    // float compares with both alike.
+    zero_lanes(self, v: ValueId) -> bool = self.src.value_at(v).def match
+        DConst(c) -> self.m.const_at(c) match
+            CVec(t, ls) ->
+                val w = u64(self.bits(t) / self.m.lanes(t).0)
+                var some = false
+
+                for l in ls
+                    self.m.const_at(l) match
+                        CInt(_, x) ->
+                            if x[0] != 0 then return false
+
+                            some = true
+                        CFloat(_, x) ->
+                            if low(x[0] << 1, u32(w)) != 0 then return false
+
+                            some = true
+                        CPoison(_) -> ()
+                        _ -> return false
+
+                some
+            _ -> false
+        _ -> false
+
+    // The register and the lane that hold what every lane of IR value `v` is, where `v` is a splat that waits
+    // for its user, of a lane of a register that waits for it too, or of a float, which is lane 0 of its own
+    // register: the splat, and the extract, are then selected nowhere else (D2646).
+    private element_of(*self, v: ValueId) -> Option[(ValueId, u8)]
+        val (i, x) = self.pending_def(v) match
+            Some(i) ->
+                if !(self.src.inst_at(i).op is OpVecSplat(_)) then return None
+
+                (i, self.arg(i, 0))
+            None -> return None
+
+        self.pending_def(x) match
+            Some(j) ->
+                if self.src.inst_at(j).op == OpVecExtract && self.cls(self.aty(j, 0)) == ScV
+                    self.imm(self.arg(j, 1)) match
+                        Some(k) ->
+                            self.fold(i)
+                            self.fold(j)
+                            return Some((self.reg(self.arg(j, 0)), u8(k)))
+                        None -> ()
+            None -> ()
+
+        if !self.is_float(self.src.type_of(x)) || self.fimm(x).is_some() then return None
+
+        self.fold(i)
+        Some((self.emit1(MCopy, [self.reg(x)], RcFpr128), 0))
+    end element_of
+
+    // Operation `i`, a product, as `op` of one operand and a lane of the other, or nothing where neither is a
+    // splat such an instruction reads.
+    private by_element(*self, i: InstId, op: &Fn(u8) -> MOp) -> Option[ValueId]
+        for k in [u32(1), 0]
+            self.element_of(self.arg(i, k)) match
+                Some((m, lane)) -> return Some(self.emit1(op(lane), [self.reg(self.arg(i, 1 - k)), m], RcFpr128))
+                None -> ()
+
+        None
+
+    // Whether `v`'s register is free to be written over once its reader, the one being selected, has read it:
+    // nothing else reads it, or it is a constant, which each reader makes.
+    private last_read(self, v: ValueId, reads: u32) -> bool = self.uses[v.ix()] <= reads || self.src.value_at(v).def is DConst(_)
+
+    // Each bit of `a` where mask `m` is set and of `b` where it is clear, `m` being read `reads` times by what
+    // is selected here (D2647). Each of the three instructions writes over one operand, and the one whose
+    // operand nothing else reads saves the copy: the mask's `bsl` first.
+    private blend(*self, m: ValueId, a: ValueId, b: ValueId, reads: u32) -> ValueId
+        val (rm, ra, rb) = (self.reg(m), self.reg(a), self.reg(b))
+
+        if !self.last_read(m, reads)
+            if self.last_read(b, 1) then return self.emit1(MVBit(false), [rb, ra, rm], RcFpr128)
+
+            if self.last_read(a, 1) then return self.emit1(MVBit(true), [ra, rb, rm], RcFpr128)
+
+        self.emit1(MVBsl, [rm, ra, rb], RcFpr128)
+
+    // The `and` waiting for its user that gives `v`, if one does.
+    private pending_and(self, v: ValueId) -> Option[InstId] = self.pending_def(v) match
+        Some(i) -> if self.src.inst_at(i).op == OpBit(BwAnd) then Some(i) else None
+        None -> None
+
+    // Operation `i`, an `or` or an `xor` of `m & a` and `~m & b`, as a blend by `m`, all three operations and
+    // the `not` waiting for it: no bit is set in both sides.
+    private blended(*self, i: InstId) -> Option[ValueId]
+        val (p, q) = (self.pending_and(self.arg(i, 0)), self.pending_and(self.arg(i, 1)))
+
+        if p.is_none() || q.is_none() then return None
+
+        for (j, k) in [(p.unwrap(), q.unwrap()), (q.unwrap(), p.unwrap())]
+            for x in [u32(0), 1]
+                self.pending_def(self.arg(k, x)) match
+                    Some(n) ->
+                        if self.src.inst_at(n).op == OpNot
+                            val m = self.arg(n, 0)
+
+                            for y in [u32(0), 1]
+                                if self.arg(j, y) == m
+                                    self.fold(j)
+                                    self.fold(k)
+                                    self.fold(n)
+                                    return Some(self.blend(m, self.arg(j, 1 - y), self.arg(k, 1 - x), 2))
+                    None -> ()
+
+        None
+    end blended
 
     // The value every lane of the constant IR value `v` holds, a lane that is poison holding any.
     splat_of(self, v: ValueId) -> Option[u64] = self.src.value_at(v).def match
@@ -112,28 +316,46 @@ impl Selector
         self.emit1(op, if swap then [b, a] else [a, b], RcFpr128)
 end Selector
 
-// `add`, `sub` and `mul` of the lanes, modulo their width.
+// `add`, `sub` and `mul` of the lanes, modulo their width; `mul` by one lane of a register, of 32 bits, reads
+// it where it is.
 v_arith(c: *Selector, i: InstId) -> string
     val k = c.src.inst_at(i).op match
         OpArith(ArSub, _) -> VkSub
         OpArith(ArMul, _) -> VkMul
         _ -> VkAdd
+    val l = c.lane(c.aty(i, 0))
 
-    c.lanewise(i, MVAlu(k, c.lane(c.aty(i, 0))))
+    if k == VkMul && l == LnS
+        c.by_element(i, lane -> MVMulLane(lane)) match
+            Some(r) ->
+                c.bind_result(i, 0, r)
+                return ""
+            None -> ()
+
+    c.lanewise(i, MVAlu(k, l))
 
 v_neg(c: *Selector, i: InstId) -> string = c.lanewise(i, MVNeg(c.lane(c.aty(i, 0))))
 
+// `and`, `orr` and `eor`, and a choice of each bit written with them as the blend it is.
 v_bit(c: *Selector, i: InstId) -> string
     val k = c.src.inst_at(i).op match
         OpBit(BwOr) -> VlOrr
         OpBit(BwXor) -> VlEor
         _ -> VlAnd
 
+    if k != VlAnd
+        c.blended(i) match
+            Some(r) ->
+                c.bind_result(i, 0, r)
+                return ""
+            None -> ()
+
     c.lanewise(i, MVLogic(k))
 
 v_not(c: *Selector, i: InstId) -> string = c.lanewise(i, MVNot)
 
-// A shift by one constant is `shl`, `sshr` or `ushr`, and by nothing its operand; by a vector, `ushl`, or for
+// A shift by one constant is `shl`, `sshr` or `ushr`, and its operand where it is by nothing, or by the lane's
+// width or more, which is poison and has no encoding; by a vector, `ushl`, or for
 // a right shift `sshl` or `ushl` of the amounts negated.
 v_shift(c: *Selector, i: InstId) -> string
     val k = c.src.inst_at(i).op match
@@ -149,7 +371,7 @@ v_shift(c: *Selector, i: InstId) -> string
                 ShShrS -> VsSshr
                 ShShrU -> VsUshr
 
-            c.bind_result(i, 0, if n == 0 then a else c.emit1(MVShI(by, l, u8(n)), [a], RcFpr128))
+            c.bind_result(i, 0, if n == 0 || n >= u64(lane_bits(l)) then a else c.emit1(MVShI(by, l, u8(n)), [a], RcFpr128))
             return ""
         None -> ()
 
@@ -161,11 +383,34 @@ v_shift(c: *Selector, i: InstId) -> string
     ""
 end v_shift
 
-// `cmeq`, `cmgt`, `cmge`, `cmhi` and `cmhs`, the operands swapped for the other orders, and `mvn` for `ne`.
+// How lanes compared by `cc` with zero, on the right, are compared by one instruction with none in a register,
+// if they are: an unsigned order but `ule`, which is equality, has none.
+private zero_cmp(cc: Cc) -> Option[VZero] = cc match
+    CcEq -> Some(VzEq)
+    CcNe -> Some(VzEq)
+    CcUle -> Some(VzEq)
+    CcSgt -> Some(VzGt)
+    CcSge -> Some(VzGe)
+    CcSle -> Some(VzLe)
+    CcSlt -> Some(VzLt)
+    _ -> None
+
+// `cmeq`, `cmgt`, `cmge`, `cmhi` and `cmhs`, the operands swapped for the other orders, and `mvn` for `ne`;
+// with zero on either side, the forms that compare with it.
 v_cmp(c: *Selector, i: InstId) -> string
     val cc = c.src.inst_at(i).op match
         OpCmp(cc) -> cc
         _ -> CcEq
+
+    for at in [u32(1), 0]
+        if c.zero_lanes(c.arg(i, at))
+            zero_cmp(if at == 1 then cc else cc_swap(cc)) match
+                Some(z) ->
+                    val r = c.emit1(MVCmpZ(z, c.lane(c.aty(i, 0))), [c.reg(c.arg(i, 1 - at))], RcFpr128)
+
+                    c.bind_result(i, 0, if cc == CcNe then c.emit1(MVNot, [r], RcFpr128) else r)
+                    return ""
+                None -> ()
     val (k, swap) = cc match
         CcEq -> (VkCmeq, false)
         CcNe -> (VkCmeq, false)
@@ -188,8 +433,16 @@ v_fbin(c: *Selector, i: InstId) -> string
         OpFBin(FbMul, _) -> VfMul
         OpFBin(FbDiv, _) -> VfDiv
         _ -> VfAdd
+    val z = c.vfz(c.aty(i, 0))
 
-    c.lanewise(i, MVFAlu(k, c.vfz(c.aty(i, 0))))
+    if k == VfMul
+        c.by_element(i, lane -> MVFMulLane(z, lane)) match
+            Some(r) ->
+                c.bind_result(i, 0, r)
+                return ""
+            None -> ()
+
+    c.lanewise(i, MVFAlu(k, z))
 
 v_fun(c: *Selector, i: InstId) -> string
     val k = c.src.inst_at(i).op match
@@ -213,19 +466,50 @@ v_fcmp(c: *Selector, i: InstId) -> string
         FpOle -> (VfCmge, true)
         _ -> return c.refuse(i, "compares lanes in a way no instruction does; legalisation writes it with those that do")
 
+    // A zero on either side is compared with by the forms that hold it.
+    val zero = p match
+        FpOeq -> VzEq
+        FpOgt -> VzGt
+        FpOge -> VzGe
+        FpOle -> VzLe
+        _ -> VzLt
+    val turned = zero match
+        VzEq -> VzEq
+        VzGt -> VzLt
+        VzGe -> VzLe
+        VzLe -> VzGe
+        VzLt -> VzGt
+
+    for at in [u32(1), 0]
+        if c.zero_lanes(c.arg(i, at))
+            c.bind_result(i, 0, c.emit1(MVFCmpZ(if at == 1 then zero else turned, z), [c.reg(c.arg(i, 1 - at))], RcFpr128))
+            return ""
+
     c.bind_result(i, 0, c.paired(i, MVFAlu(k, z), swap))
     ""
+end v_fcmp
 
-// `bsl` over the mask.
-v_select(c: *Selector, i: InstId) -> string = c.lanewise(i, MVBsl)
+// `bsl`, `bit` or `bif` by the mask.
+v_select(c: *Selector, i: InstId) -> string
+    c.bind_result(i, 0, c.blend(c.arg(i, 0), c.arg(i, 1), c.arg(i, 2), 1))
+    ""
 
 // A mask, frozen or sign-extended to its own lanes, and a register read as other lanes: the same register.
 v_same(c: *Selector, i: InstId) -> string
     c.bind_result(i, 0, c.reg(c.arg(i, 0)))
     ""
 
+// A constant in every lane as the vector constant it is, and `dup` of anything else.
 v_splat(c: *Selector, i: InstId) -> string
     val from = c.aty(i, 0)
+    val known = if c.is_float(from) then c.fimm(c.arg(i, 0)) else c.narrow_imm(c.arg(i, 0))
+
+    known match
+        Some(v) ->
+            c.bind_result(i, 0, c.splat_const(c.lane(c.rty(i, 0)), v))
+            return ""
+        None -> ()
+
     val op = if c.is_float(from) then MVDupF(c.fz(from)) else MVDup(c.lane(c.rty(i, 0)))
 
     c.lanewise(i, op)

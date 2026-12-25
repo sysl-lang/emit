@@ -651,6 +651,37 @@ or subtracted are each one operation. The result keeps `poison.s` only where bot
 side had it; a `poison.u` or `poison.su` negation is not poison only for 0, so nothing is stated for those
 two beyond the spelling. The loop phase and the memory analysis read `neg` as they read `sub`.
 
+### Vectors
+
+**Decided (Claude, 2026-12-25, D2637):** a rule proved of one integer applies to every lane of a vector
+(`opt/lanes.sysl`). An operation that works lane by lane is defined as the scalar one on each lane (D2503), no
+such rule holds an operation that reads another lane, and one vector refines another where each lane does. So the
+proof for a lane is the proof for the vector, and the table is not written twice: a rule's literal is a vector
+of that literal, a side condition on constants holds of every lane, and a rule fires where it is proved at the
+lane's width. Rules whose condition is a fact are not offered, since facts are kept of integers and not of
+vectors, and nor are those a target must price (`mul` against shifts and additions), since the prices are those
+of the scalar forms.
+
+- **Constants (D2638, D2639).** An operation over constant vectors is a constant, lane by lane, unless a lane's
+  operation has no value, as a division by 0. A constant may have some lanes poison: a poison lane matches any
+  literal or condition, unless the rule's left side holds a `select`, which need not read the operand that
+  is poison, so that the left side may be a value there.
+- **Rules only vectors take (D2640).** C's comparison of vectors gives lanes of all ones and all zeros,
+  `ext.s` of the `i1`s. 32 rules bring tests, inversions, joins and choices by such a mask back to the `i1`s,
+  `(m & a) | (~m & b)` and `((a ^ b) & m) ^ b` to a `select`, and a signed division or remainder by a power of
+  two to shifts. They are proved by the exhaustive tier and by z3 like the table's.
+- **Lanes followed (D2642).** A lane is traced through `vec.insert`, `vec.splat`, `vec.shuffle` and constants:
+  `vec.extract` of a known lane is the value put there, an insert over an insert at the same lane drops the
+  first, a vector whose every lane is in place in another is that one, a shuffle of shuffles is one shuffle, an
+  extract from an operation whose lanes are known is the scalar operation, and an operation over splats is a
+  splat of it. A `bitcast` of a `bitcast` is one. No identity of arithmetic is used, so this holds of floats bit
+  for bit, a NaN's payload and a zero's sign included. The audit and the class check run over these unions as
+  over the rules'.
+- **Floats.** No float rule is lifted, because the table has none: `x + 0.0` is not `x` for `-0.0`, nor
+  `x * 0.0` zero for a NaN, in a lane as in a scalar.
+- **Weight (D2641).** A division of integer lanes counts as three operations a lane, since no target divides
+  them together, and so gives way to the shifts.
+
 ### Why EMIT's modes make this cleaner than LLVM's history
 
 - **One deferred-error value.** LLVM proved rules against `undef` (each use may see a different

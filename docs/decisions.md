@@ -19689,3 +19689,111 @@ index does not wrap, and the address is worked out again on every trip.
 for is in range, and so is their sum: the step of vectors has the mode they had. Where it compares the trip's own value, the last next
 value may be poison that nothing reads, and the step wraps. A step down in an unsigned mode is a `sub`, since the amount is unsigned.
 **What it gives:** the addresses of a loop of vectors step beside its counter, as a scalar loop's do.
+
+## D2637. A rule proved of one integer applies to every lane of a vector
+*2026-12-25 · `opt/lanes.sysl`, `opt/graph.sysl` (`offered`, `apply`) · `optimizer.md` § Vectors · supersedes D2504's "no rule"*
+
+**Question:** vector code got numbering and no rules. Is the table written again for vectors, proved again, or lifted?
+**Choice:** lifted. A rule fires on a vector where it is proved at the lane's width, its literals being vectors
+of the literal and its conditions on constants asked of every lane.
+**Why a lane's proof is enough:** a lanewise operation is by definition the scalar one on each lane (D2503), with that
+lane's own poison; no operation of a rule reads another lane; the operations are pure, or a trap or undefined
+behaviour of the left side in any lane is one of the whole; and a vector refines another where every lane does. So the
+claim for `<n x iW>` is `n` independent copies of the claim for `iW`, which D262's and D1296's tiers prove.
+**Not lifted:** rules whose condition is a fact, as facts are of integers; and the rules a target prices, as the
+prices are of its scalar forms.
+**Alternatives:** *prove each rule again over two lanes* — it can find nothing the lane's proof does not, at the
+square of the cost. *A second table* — two statements of each rule, which drift.
+
+## D2638. A poison lane of a constant matches any literal, except under a left side with a `select`
+*2026-12-25 · `opt/lanes.sysl` (`lanes_are`, `lanes_true`, `has_select`)*
+
+**Question:** does `x + <0, _>` match `x + 0`?
+**Choice:** yes: in the poison lane the left side is poison, and anything refines it. That needs every operand of the
+left side to make it poison, which `select` does not: the arm not chosen is not read. A rule with a `select` on its left
+takes a constant only where every lane is given.
+**Alternatives:** *refuse every partly poison constant* — legalisation and shuffles make them often.
+
+## D2639. An operation over constant vectors is folded lane by lane, by the interpreter's own operation
+*2026-12-25 · `opt/lanes.sysl` (`folded_lanes`, `lanes_op`)*
+
+**Choice:** each lane is what `eval_int` gives, so folding and the oracle cannot differ. Where any lane has no value (a
+division by 0) nothing is folded and the operation stays. Moves of lanes are folded at any lane type, `bitcast` up to
+4096 bits; float arithmetic is not, as in scalars.
+**Alternatives:** *fold the lanes that have a value* — the operation would stay beside the constant and gain nothing.
+
+## D2640. Thirty-two rules only a vector is offered
+*2026-12-25 · `opt/lanes.sysl` (`lane_rules`), `opt/rules.sysl` (`CBool`) · `driver/tests_solver.sysl`*
+
+**Question:** C's vector comparison is `ext.s` of `i1`s, so a test, an inversion or a choice by it is several operations.
+**Choice:** rules of their own that return to the `i1`s, and make a `select` of the two ways a choice is written with
+bits. They are proved by the same tiers as the table, and a session loads them only where the module has a vector type.
+`CBool` says that a variable is an `i1`.
+**Alternatives:** *put them in the table* — they are sound for scalars too, but would be tried at every scalar node, and
+the scalar selection of a comparison is another item's.
+
+## D2641. A division of integer lanes weighs three operations a lane
+*2026-12-25 · `opt/lanes.sysl` (`node_weight`)*
+
+**Choice:** the optimiser's cost counts operations. No target here divides integer lanes, so the division is a lane out, a
+division and a lane in, for each. With that weight the shifts of a division by a power of two win.
+**Alternatives:** *ask the target* — its table prices forms, and there is no form to price.
+
+## D2642. Lanes are followed by code, not by rules, and floats with them
+*2026-12-25 · `opt/lanes.sysl` (`lane_rewrite`), `opt/graph.sysl` (`audit_round`, `consistent_round`)*
+
+**Question:** `extract` of `insert`, shuffles of shuffles and splats depend on lane numbers and counts, which the rule
+language cannot say.
+**Choice:** one function finds where a lane comes from, through the operations that move lanes, and the rewrites are
+stated on its answer. It computes nothing, so it is exact for every lane type: no float identity is used. Its unions
+are named `lanes` and are checked by the union audit and by sampling, as a rule's are.
+A back session makes shuffles a target may not do, two of its own joined into one from a carrier to a carrier, so
+`op_legal` judges a shuffle's lanes, as `legal_errors` does, and extraction never picks such a one (D1251).
+**Alternatives:** *a rule for each count of lanes* — hundreds. *Extend the term language with lane indices* — every tier
+would need vectors in its proofs, for a dozen rewrites that have no arithmetic to prove.
+
+## D2643. A constant with a poison lane is not free of poison
+*2026-12-25 · `opt/facts.sysl`*
+
+**Question:** `freeze <2 x i32> [1, _]` was dropped, since every constant but `poison` itself counted as sound.
+**Choice:** a constant is sound where no lane is poison. This was a miscompile.
+
+## D2644. A vector whose lanes are alike is one instruction where an immediate holds it
+*2026-12-25 · `a64/vector.sysl` (`repeated`, `splat_op`), `a64/ops.sysl` · `aarch64.md` § Vectors*
+
+**Choice:** the narrowest repeated lane is found first, a poison lane agreeing with any, and then `movi`, `mvni` or
+`fmov` tried in that lane before a general register and `dup`. `movi.2d`'s bytes of ones and zeros come last, being the
+only one that fits few constants. The forms with `msl` are left out: they hold 0x..ffff patterns programs do not write.
+**Alternatives:** *load constants from memory* — a page address and a load, for what two or three moves do.
+
+## D2645. Comparisons with zero have forms of their own
+*2026-12-25 · `a64/vector.sysl` (`v_cmp`, `v_fcmp`)*
+
+**Choice:** zero on either side, the order turned round for the left. `ule 0` is `eq 0`. For floats `-0.0` is the same zero,
+since a comparison takes the two as equal; equality stays the quiet comparison and the orders the signalling ones.
+**Alternatives:** *one form with the zero as an operand* — the register is what the form saves.
+
+## D2646. A product by a lane reads the lane where it is, at 32 and 64 bits
+*2026-12-25 · `a64/vector.sysl` (`element_of`)*
+
+**Choice:** `mul.4s`, `fmul.4s` and `fmul.2d` by element where the splat, and the extract under it, have no other reader. A
+scalar float is lane 0 of its own register. A splat with two readers is made once by `dup`, which costs the same.
+**Left out:** `mul.8h` by element reads only `v0`–`v15`, a register class the allocator would need for one form.
+
+## D2647. `bsl`, `bit` or `bif`, by which operand dies
+*2026-12-25 · `a64/vector.sysl` (`blend`, `blended`)*
+
+**Question:** the three do one thing and differ in the operand they write over; the wrong one costs a copy.
+**Choice:** the mask's where nothing else reads the mask, else the last arm's, else the first's, by the count of readers in
+the IR; a constant arm is always free. `(m & a) | (~m & b)` over any bits is the same choice.
+**Alternatives:** *let the allocator choose among tied forms* — better, since it knows what is live, and needs a notion of
+interchangeable forms the description has not.
+
+## D2648. The new forms are checked by templates that select each of them
+*2026-12-25 · `a64/rule_check.sysl` (`vector_templates`), `a64/semantics.sysl`*
+
+**Choice:** each form has its meaning in the description, and the rule check (D2510) runs a template for each constant
+shape, each comparison with zero on each side, each lane of a product, and a choice with its mask and arms read again.
+The comparison is of the whole register's 128 bits.
+**Alternatives:** *trust the lane proof here too* — a form's lane number and byte place are the mistakes to be made, and
+only a whole register shows them.
