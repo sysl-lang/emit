@@ -18312,14 +18312,16 @@ element type; a list of one keeps the standard's meaning. A third item and a des
 not.
 
 ## D2533. The classification builtins read bits, raise nothing and are constants
-*2026-12-24 · `cmit.md` § Floating point · Decided (Claude, 2026-12-24, D2533)*
+*2026-12-24 · `cmit.md` § Floating point · Decided (Claude, 2026-12-24, D2533) · supersedes D765's NaN of payload 0 alone*
 
 **Question:** how are `__builtin_issignaling`, `issubnormal`, `iszero`, `isinf_sign` and `isfpclass` computed,
 and may a comparison serve?
 **Decision:** by integer tests of the value's bits. Under `FENV_ACCESS ON` the older ones (`isnan`, `isinf`,
 `isfinite`, `isnormal`, `fpclassify`) are computed so too; elsewhere they keep their comparisons. With a
 constant argument each is an integer constant expression, as clang has it. `isfpclass`'s mask is a constant
-from 0 to 1023.
+from 0 to 1023. `__builtin_nan` and `__builtin_nans` make the NaN of any payload, the low bits of the
+string's integer, as clang does: LLVM's classification test is written with them. A string that is no
+integer is an error, where clang calls the library's `nan`.
 **Alternatives:** *comparisons everywhere* — `x == 0` of a signaling NaN raises invalid, which IEC 60559
 says a classification never does. *Bits everywhere* — the optimiser and the back end know the comparisons,
 and with the pragma off nobody can see the flag.
