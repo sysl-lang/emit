@@ -19002,3 +19002,104 @@ excess. *Size a union by its largest initialized member* — the bytes past the 
 **Where cmit differs from clang:** `double _Complex z = {1, 2}` is refused, where clang takes the two as its parts;
 `int x = { {1, 2}, 3 }` draws no word about its braces; and for an anonymous struct alone with a flexible array
 only the nesting is told under `-pedantic-errors`.
+
+## D2598. A widened condition compared with one of its two values is the condition, and a `not` is the opposite condition
+*2026-12-25 · `opt/rules.sysl` (`conditions`), `a64/conds.sysl` · `aarch64.md` § Conditions · Decided (Claude, 2026-12-25, D2598)*
+
+**Question:** C's `_Bool` and `int` conditions reach a branch as `cmp.ne (ext.u i1), 0`. Where is that undone?
+**Choice:** in the optimiser, for every target: twelve rules, `cmp.eq` and `cmp.ne` of an extended `i1` with 0 and
+with the value a 1 extends to, each proved as every rule is. What is left, a `not`, is no instruction where it is
+read as a condition: selection takes the opposite one.
+**Alternatives:** *a selection rule* — each target would need it, and the graph could not go on from the `i1`.
+
+## D2599. `&&` and `||` of comparisons are chains of `ccmp`, over comparisons that wait
+*2026-12-25 · `a64/conds.sysl` · `aarch64.md` § Conditions · Decided (Claude, 2026-12-25, D2599)*
+
+**Question:** when may the second side of `a && b` be compared early, and what is the code?
+**Choice:** a chain joins the comparisons that already wait for their one user, which are the pure ones, so
+nothing that loads, traps or raises an observed flag moves. Each `ccmp` leaves flags that decide the outcome
+where it does not compare, so one chain mixes `and` and `or` and is at most 8 long.
+**Alternatives:** *join blocks in the control-flow graph, as LLVM's `AArch64ConditionalCompares` does after
+selection* — it needs its own legality and its own cost model; here the optimiser's `select`s are the one form.
+Two blocks it leaves apart stay two branches.
+
+## D2600. An unsigned extension of a value computed in a `w` register is a copy, and the MIR checker proves it
+*2026-12-25 · `a64/extend.sysl`, `a64/level.sysl` (`upper_clear`) · `aarch64.md` § Extensions · Decided (Claude, 2026-12-25, D2600)*
+
+**Question:** a `w` write clears the upper half; how is that used without trusting it?
+**Choice:** the extension is an `MCopy` from `gpr32` to `gpr64`, which allocation deletes, and the MIR checker
+refuses such a copy unless the instruction that made the value clears the upper half. Arguments, calls' results
+and block parameters do not count.
+**Alternatives:** *an assumption in the selector alone*, as LLVM's `SUBREG_TO_REG` is — a wrong one is a silent
+miscompile.
+
+## D2601. An operand or an index the instruction extends is a form of its own
+*2026-12-25 · `a64/ops.sysl` (`MAluX`, `MCmpX`, `AmExt`) · `aarch64.md` § Extensions · Decided (Claude, 2026-12-25, D2601)*
+
+**Question:** how are `add x0, x1, w2, sxtw #3` and `ldr x0, [x1, w2, sxtw #3]` described?
+**Choice:** as forms with semantics, from 32 bits only; level 0 then derives the rules of `add` and `sub`.
+**Alternatives:** *extensions from 8 and 16 bits too* — C's promotions make those values `i32` first, where the
+load or the narrowing has done it.
+
+## D2602. A load read by one extension is the extending load
+*2026-12-25 · `a64/extend.sysl` · `aarch64.md` § Extensions · Decided (Claude, 2026-12-25, D2602)*
+
+**Question:** what does `(long)*p` cost?
+**Choice:** one instruction, `ldrsw` and its kin, where the extension is the load's only reader. The load stays
+where it is and reads the same bytes, so a volatile one may be it too; an atomic one is left alone.
+**Alternatives:** *move the load to its extension* — it would cross stores.
+
+## D2603. The high half of a product is an IR operation, and a row says which target has it
+*2026-12-25 · `ir/ops.sysl` (`OpMulHigh`), `legal/table.sysl` (`FmMulHigh`), `legal/high.sysl` · `ir.md` § Integer arithmetic, `mir.md` § Legalisation · Decided (Claude, 2026-12-25, D2603)*
+
+**Question:** a wide product was four products of halves a limb. How does legalisation ask for `umulh`?
+**Choice:** `mul.high.s` and `mul.high.u`, of any width, with a legalisation row like the carries' (D2537). Limb
+products use it, and operands extended from one limb take one `mul` and one high half.
+**Alternatives:** *match the 128-bit product in selection* — the types are gone by then. *Two results, as LLVM's
+`UMUL_LOHI`* — a pair is worse to share and to schedule, and A64 has two instructions.
+**Vectors are refused:** no lane width has it on every target, and nothing makes one.
+
+## D2604. Division by a constant is a multiplication where the row for the high half exists, at every level
+*2026-12-25 · `legal/high.sysl` (`quick_divisor`), `legal/rows.sysl` (`r_div`) · `mir.md` § Division by a constant · Decided (Claude, 2026-12-25, D2604)*
+
+**Question:** where is `x / 7` turned into a product, and when does it pay?
+**Choice:** in legalisation, after the optimiser has used `div` as `div`, on the table's word. A target without
+the row keeps its division or its routine. It is done at `-O0` too, so a constant that can neither trap nor
+overflow is not checked there; 0, 1 and −1 are left as they were (D1039).
+**Alternatives:** *in the optimiser, as `optimizer.md` had it (level 2)* — range and remainder rules would no
+longer see a division. *Only above `-O0`* — two paths to test, for slower code.
+
+## D2605. The multiplier is the least that meets the bound, and the tests check it against division
+*2026-12-25 · `legal/high.sysl` (`reciprocal`, `signed_reciprocal`) · `mir.md` § Division by a constant · Decided (Claude, 2026-12-25, D2605)*
+
+**Question:** which multiplier, and why is it right?
+**Choice:** the least shift for which m·d − 2ⁿ⁺ᵖ meets Granlund and Montgomery's bound, searched in 256-bit
+arithmetic, so the code is the theorem's hypothesis. The functions take the width, and the tests run every
+divisor and dividend up to 8 bits, and the edges at 16, 32 and 64.
+**Alternatives:** *Hacker's Delight's word-sized loops* — quicker, and nobody can read the bound in them.
+
+## D2608. `ldp` and `stp` are forms over an offset or a frame object
+*2026-12-25 · `a64/ops.sysl` (`MLdPair`, `MStPair`) · `aarch64.md` § Pairs · Decided (Claude, 2026-12-25, D2608)*
+
+**Question:** what does a pair look like in MIR?
+**Choice:** two registers of one class at one address, a base and a scaled offset or a frame object; a frame
+offset out of the form's reach is built by the frame pass, as a single access's is.
+**Alternatives:** *a bundle of two accesses* — each pass would have to keep them together.
+
+## D2609. Accesses are paired over selected MIR, before allocation
+*2026-12-25 · `a64/pairs.sysl` · `aarch64.md` § Pairs · Decided (Claude, 2026-12-25, D2609) · supersedes D35's place for it*
+
+**Question:** D35 put pairing in a peephole after allocation, which was never built. Where does it go?
+**Choice:** after selection and before allocation, where every value has one name, so moving an access can break
+no register. The second load moves up and the first store down, at most 12 instructions, over what is known not
+to touch its bytes. Volatile and atomic accesses stay.
+**Alternatives:** *after allocation, as LLVM's load/store optimizer* — it sees the spills too, and must track
+every reuse of a register. Spills are left single.
+
+## D2610. A comparison several conditions of a block read is made once, in the flags
+*2026-12-25 · `a64/select.sysl` (`share_comparisons`, `set_flags`) · `aarch64.md` § Conditions · Decided (Claude, 2026-12-25, D2610)*
+
+**Question:** a `select` of a wide value is one per limb, on one condition. It was a `cset` and a test for each.
+**Choice:** an integer comparison read only as a condition, in its own block, is not put in a register; its first
+reader makes it, and a later one makes it again only if the flags have been written since.
+**Alternatives:** *a wide `select` operation in MIR* — it serves that case alone.

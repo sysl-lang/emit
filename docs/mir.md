@@ -137,6 +137,31 @@ their low limbs do. Where the row does not list it, each link is written out: tw
 and an `or` of their carries. A wide operation in a `poison` mode gives the wrapped value, which is one of
 the values poison may be, and computes no overflow. **Decided (Claude, 2026-12-24, D2537, D2540).**
 
+**The high half of a product.** A table row, `mul.high`, lists the widths at which an instruction gives it.
+Where it lists the limb's, each limb product of a wide `mul` is `mul` and `mul.high.u`, and the product of two
+operands that are each one limb extended the same way is that one pair, signed or unsigned. Elsewhere the
+high half is a shift of the product at twice the width, where that is one instruction, or is made from the
+products of halves. **Decided (Claude, 2026-12-25, D2603).**
+
+#### Division by a constant
+
+A division or remainder at a register's width, up to 64 bits, by a constant that is not 0, 1 or, signed, −1
+is a multiplication where the table has the `mul.high` row. **Decided (Claude, 2026-12-25, D2604, D2605).**
+
+- **A power of two** is a shift, or for the remainder an `and`; signed, 2ᵏ − 1 is first added to a negative
+  dividend, so the shift goes towards zero.
+- **Any other d** has the least p for which m = ⌈2ⁿ⁺ᵖ/d⌉ is close enough: m·d − 2ⁿ⁺ᵖ ≤ 2ᵖ for unsigned
+  dividends, ≤ 2ᵖ⁺¹ for signed ones, whose magnitude has a bit less. Then ⌊m·x/2ⁿ⁺ᵖ⌋ is ⌊x/d⌋ for every
+  x ≥ 0, and one less than the quotient for every x < 0. An unsigned m may need n + 1 bits: an even d is
+  then divided by its power of two first, which spares that bit, and an odd one adds x to the high half in
+  a sum that cannot carry.
+- **The remainder** is x − q·d.
+
+What makes a constant special is that the division can neither trap nor be poison, so both modes give the same
+code and no check is left. The bound is the theorem's hypothesis, and the choice of m and p is by that bound
+alone, so the tests check it against division itself: every divisor and dividend up to 8 bits, and the edges at
+16, 32 and 64.
+
 **Softening.** A table may instead list float formats it computes in software (`soft.formats`: 32 and
 64 on Bitty8 and the 48K, 32 alone on Bitty8 under `-mdouble=32`). A step of its own, `soften`, runs
 before the type step and rewrites every function so that a value of such a format is the integer of
@@ -608,9 +633,10 @@ is optional.
   register, flags and effect dependences. Wide out-of-order cores (Apple's) gain little from it; it
   exists for in-order targets (Bitty8, CRAFT-2).
 
-**Decided (Claude, 2026-12-10, D35):** peephole on by default on every target — on AArch64 it is
-where `ldp`/`stp` pairing happens (`aarch64.md § Selection`), and its rules are proved and cheap —
-and scheduling optional, off by default on AArch64.
+**Decided (Claude, 2026-12-10, D35):** peephole on by default on every target, since its rules are proved
+and cheap, and scheduling optional, off by default on AArch64. D35 put AArch64's `ldp`/`stp` pairing in this
+stage; it is done over selected MIR instead, before allocation (`aarch64.md § Pairs`). **Decided (Claude,
+2026-12-25, D2609).**
 
 ## Encoding and fixups
 
