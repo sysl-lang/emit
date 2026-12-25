@@ -70,6 +70,9 @@ struct EInfo
     // type, when every one is known.
     lane: bool = false
     lanes: Option[Buf[EInfo]] = None
+    // The imaginary part, when it is an arithmetic constant of a complex integer type, whose real part is
+    // `value`; `arith` is then set, since no constant of a complex type is an integer constant expression.
+    ivalue: Option[BigInt] = None
 end EInfo
 
 einfo(ty: CType) -> EInfo = EInfo(ty)
@@ -126,9 +129,9 @@ fenv_builtin(name: string) -> Option[usize] = name match
 
 // clang's builtins that are a floating value, `<math.h>`'s `HUGE_VAL`, `INFINITY` and `NAN` (D553): the
 // type and the value. A value is no operation, so where `FENV_ACCESS` is on it raises nothing, where
-// the quotients the macros once were raised divide-by-zero and invalid. A NaN builtin takes the empty
-// string, the payload of the canonical quiet NaN; `__builtin_nans` and its kin, `<float.h>`'s
-// `*_SNAN`, give the signaling NaN of the same empty string.
+// the quotients the macros once were raised divide-by-zero and invalid. A NaN builtin takes a
+// string, its payload: the empty one is the canonical quiet NaN's, and for `__builtin_nans` and its kin,
+// `<float.h>`'s `*_SNAN`, the signaling NaN's here.
 float_value_builtin(name: string) -> Option[(FloatKind, real)]
     val inf = real.from_bits(0x7FF0_0000_0000_0000)
     val nan = real.from_bits(CANONICAL_NAN)
@@ -149,11 +152,39 @@ float_value_builtin(name: string) -> Option[(FloatKind, real)]
         "__builtin_nanl" -> Some((LDouble, nan))
         _ -> None
 
+// The builtin `__builtin_complex(re, im)`: the complex number of those two parts (D2532).
+val COMPLEX_OF_PARTS = "__builtin_complex"
+
+// The classes of a floating value `__builtin_isfpclass` numbers, one bit each, as clang and LLVM have
+// them, and those each builtin that asks for some tests; `None` for every other name.
+val FP_SNAN = 1
+val FP_QNAN = 2
+val FP_NEG_INF = 4
+val FP_POS_INF = 512
+val FP_ALL = 1023
+
+fp_classes(name: string) -> Option[int] = name match
+    "__builtin_isnan" -> Some(3)
+    "__builtin_isinf" -> Some(516)
+    "__builtin_isfinite" -> Some(504)
+    "__builtin_isnormal" -> Some(264)
+    "__builtin_issubnormal" -> Some(144)
+    "__builtin_iszero" -> Some(96)
+    "__builtin_issignaling" -> Some(1)
+    _ -> None
+
+// The real floating type a builtin of the sign takes its argument in: `__builtin_signbitf`'s is
+// converted to `float` and `__builtin_signbitl`'s to `long double`. `None` for any other name.
+signbit_kind(name: string) -> Option[FloatKind] = name match
+    "__builtin_signbitf" -> Some(Float)
+    "__builtin_signbitl" -> Some(LDouble)
+    _ -> None
+
 // Whether `name` is one of clang's floating-point classification builtins, or one of its quiet
 // comparisons.
 is_float_builtin(name: string) -> bool =
-    name == "__builtin_isnan" || name == "__builtin_isinf" || name == "__builtin_isfinite" || name == "__builtin_isnormal" ||
-        name == "__builtin_signbit" || name == "__builtin_fpclassify" || is_float_comparison_builtin(name)
+    fp_classes(name).is_some() || name == "__builtin_signbit" || signbit_kind(name).is_some() || name == "__builtin_isinf_sign" ||
+        name == "__builtin_isfpclass" || name == "__builtin_fpclassify" || is_float_comparison_builtin(name)
 
 // Whether `name` is one of the six comparisons of C17 §7.12.14 as clang's builtins.
 is_float_comparison_builtin(name: string) -> bool =
@@ -195,9 +226,12 @@ private truth(v: EInfo) -> Option[bool]
         None -> ()
 
     v.value match
-        Some(n) -> Some(!n.is_zero())
+        Some(n) -> Some(!n.is_zero() || v.ivalue.is_some() && !v.ivalue.unwrap().is_zero())
         None -> None
 end truth
+
+// Whether `op` is GNU's `__real__` or `__imag__`, which take an lvalue as it is, unconverted.
+is_part_op(op: string) -> bool = op == "__real__" || op == "__imag__"
 
 // Operand `k` of a binary operator, an assignment, a conditional or a prefix `* ! - + ~`, counting in
 // the order they are checked; `None` past the last, and for every other node.
@@ -206,7 +240,7 @@ private operand(e: Expr, k: usize) -> Option[Expr] = e.kind match
     Assign(_, t, v) -> if k == 0 then Some(t) elif k == 1 then Some(v) else None
     Cond(c, y, n) -> if k == 0 then Some(c) elif k == 1 then Some(y) elif k == 2 then Some(n) else None
     CondOmitted(c, n, _) -> if k == 0 then Some(c) elif k == 1 then Some(n) else None
-    Unary(op, x) -> if k == 0 && op != "&" && op != "++" && op != "--" then Some(x) else None
+    Unary(op, x) -> if k == 0 && op != "&" && op != "++" && op != "--" && !is_part_op(op) then Some(x) else None
     _ -> None
 
 // The `undef` the operator `e` has from its operands (`v`): the first of those it evaluates that has one.
@@ -292,7 +326,7 @@ impl Checker
     // `r`, the value of `e`, recorded against the node.
     private record(*self, e: Expr, r: EInfo) -> EInfo
         self.nodes.put(e.kind, self.typed.len())
-        self.typed.push(Typed(e.span, r.ty, r.value, r.sym, r.fval, r.ival, r.is_null && (is_ptr(r.ty) || is_nullptr(r.ty)), r.gap))
+        self.typed.push(Typed(e.span, r.ty, r.value, r.sym, r.fval, r.ival, r.is_null && (is_ptr(r.ty) || is_nullptr(r.ty)), r.gap, r.ivalue))
         r
     end record
 
@@ -309,11 +343,14 @@ impl Checker
 
             self.binary(op, self.convert(v[0]), self.convert(v[1]), e.span)
         Assign(op, _, _) -> self.assign(op, v[0], self.convert(v[1]), e.span)
-        Cond(test, _, _) -> self.conditional(test, self.convert(v[0]), self.convert(v[1]), self.convert(v[2]), e.span)
-        CondOmitted(test, _, _) ->
+        Cond(test, yes, no) ->
+            val y = self.convert(v[1])
+
+            self.conditional(test, self.convert(v[0]), y, self.convert(v[2]), if is_void(y.ty) then yes.span else no.span, e.span)
+        CondOmitted(test, no, _) ->
             val c = self.convert(v[0])
 
-            self.conditional(test, c, c, self.convert(v[1]), e.span)
+            self.conditional(test, c, c, self.convert(v[1]), no.span, e.span)
         Unary(op, x) ->
             val r = self.unary_of(op, self.convert(v[0]), e.span)
 
@@ -348,6 +385,33 @@ impl Checker
     // The `int` 1 or 0 a comparison or a logical operator gives.
     private flag(self, b: bool, arith: bool) -> EInfo = self.int_result(t_int(), from_int(if b then 1 else 0), arith)
 
+    // The constant `c` of the complex integer type of `k`, each part wrapped to `k`.
+    private complex_int_value(self, k: IntKind, c: Cz) -> EInfo
+        val target = self.tables.target
+
+        EInfo(t_complex_int_of(k), value = Some(target.wrap_value(k, c.re)), ivalue = Some(target.wrap_value(k, c.im)), arith = true)
+    end complex_int_value
+
+    private holds_parts(self, k: IntKind, c: Cz) -> bool =
+        self.tables.target.wrap_value(k, c.re) == c.re && self.tables.target.wrap_value(k, c.im) == c.im
+
+    // The arithmetic constant `v` as a complex integer of the kind `k`, when it is one: each part
+    // converted as a real number of its type is, the part it lacks zero.
+    as_complex_int(self, v: EInfo, k: IntKind) -> Option[Cz]
+        val target = self.tables.target
+
+        v.value match
+            Some(n) -> return Some(Cz(target.wrap_value(k, n), target.wrap_value(k, v.ivalue.unwrap_or(from_int(0)))))
+            None -> ()
+
+        v.fval match
+            Some(x) ->
+                val (re, im) = if is_imaginary(v.ty) then (0.0, x) else (x, v.ival.unwrap_or(0.0))
+
+                Some(Cz(value_of_float(target, k, re), value_of_float(target, k, im)))
+            None -> None
+    end as_complex_int
+
     convert(*self, v: EInfo) -> EInfo
         // A `constexpr` object whose value a fold did not give is read from memory.
         if !v.cfold then self.needs_memory(v)
@@ -356,7 +420,7 @@ impl Checker
             TArray(of, _, _) -> if v.whole then self.refuse_decay(v.reg) else EInfo(ptr_to(of), addr = v.stat)
             TFunc(_, _, _, _) -> EInfo(ptr_to(v.ty), addr = true, sym = v.sym)
             _ -> EInfo(unqual(v.ty), value = v.value, addr = v.addr, bits = v.bits, sym = v.sym, is_null = v.is_null, fval = v.fval, arith = v.arith,
-                ival = v.ival, cfold = v.cfold, undef = v.undef, label = v.label, gap = v.gap, lanes = v.lanes)
+                ival = v.ival, cfold = v.cfold, undef = v.undef, label = v.label, gap = v.gap, lanes = v.lanes, ivalue = v.ivalue)
     end convert
 
     // `r`, a constant whose computation is undefined for the reason `why`.
@@ -481,6 +545,11 @@ impl Checker
         val single = self.tables.target.single(k)
         val from = self.tables.target.single(float_kind(v.ty))
 
+        if is_complex_int(v.ty) then
+            return (v.value, v.ivalue) match
+                (Some(x), Some(y)) -> Some(Cx(float_of_value(x, single), float_of_value(y, single)))
+                _ -> None
+
         if is_complex(v.ty) then
             return (v.fval, v.ival) match
                 (Some(x), Some(y)) -> Some(Cx(convert_float_value(from, single, x), convert_float_value(from, single, y)))
@@ -498,7 +567,14 @@ impl Checker
 
     private expr_kind(*self, e: Expr) -> EInfo = e.kind match
         Name(name) -> self.name(name, e.span)
-        IntLit(text, value) -> self.int_literal(text, value, e.span)
+        IntLit(text, value) ->
+            val r = self.int_literal(text, value, e.span)
+
+            if !is_imaginary_constant(text) || is_error(r.ty) then
+                r
+            else
+                self.extension(e.span, "imaginary constants are a C2y extension")
+                self.complex_int_value(self.tables.int_kind(r.ty), Cz(from_int(0), r.value.unwrap()))
         // Its digit separators, which `convert` has checked, say nothing of its value.
         FloatLit(text) ->
             val digits = without_separators(text)
@@ -508,7 +584,13 @@ impl Checker
                 Some(w) -> self.warn(e.span, w)
                 None -> ()
 
-            float_value(t_float_of(k), v)
+            // `1.0i` is complex, a zero and the value, as GCC and clang have it; `I` alone is imaginary
+            // (D2529).
+            if is_imaginary_constant(digits) then
+                self.extension(e.span, "imaginary constants are a C2y extension")
+                complex_value(t_complex_of(k), Cx(0.0, v))
+            else
+                float_value(t_float_of(k), v)
         // An `int` (§6.4.4.4p10), its value worked out by `convert` for the target: `'\xff'` is 255, or
         // -1 where plain `char` is signed, and a multi-character constant is clang's. A wide one is a
         // `wchar_t` (§6.4.4.4p11), its value the code unit; a `u` one is a `char16_t` and a `U` one a
@@ -861,7 +943,7 @@ impl Checker
             elif (c == u8('b') || c == u8('B')) && n > 1 && (text.bytes[n - 2] | 0x20) == u8('w') then
                 bitprecise = true
                 n -= 1
-            else
+            elif !is_unit(c) then
                 break
 
             n -= 1
@@ -923,14 +1005,78 @@ impl Checker
             // The address of a `constexpr` object, or of a part of one, is the object's own.
             self.needs_memory(v)
 
-            v.sym match
+            self.whole_of(x) match
                 Some(i) -> self.syms[i].addressed = true
                 None -> ()
 
             return EInfo(ptr_to(v.ty), addr = v.stat, undef = v.undef)
 
+        if is_part_op(op) then return self.part_of(op, x, at)
+
         self.unary_of(op, self.rvalue(x), at)
     end unary
+
+    // The symbol the checked lvalue `x` names, or names a part of with `__real__` or `__imag__`, when it
+    // is one.
+    private whole_of(self, x: Expr) -> Option[usize]
+        val e = self.selected(x)
+
+        e.kind match
+            Unary(op, y) if is_part_op(op) -> self.whole_of(y)
+            _ -> self.nodes.get(e.kind) match
+                Some(i) -> self.typed[i].sym
+                None -> None
+    end whole_of
+
+    // GNU's `__real__ x` and `__imag__ x` (D2531): the part of a complex number, an lvalue where `x` is
+    // one, with `x`'s qualifiers, and a constant where `x` is. A real operand is its own real part, in its
+    // own type, and its imaginary part is a zero of that type and no lvalue; an imaginary one the other
+    // way round. clang's refusal of any other operand.
+    private part_of(*self, op: string, x: Expr, at: Span) -> EInfo
+        val v = self.expr(x)
+
+        if is_error(v.ty) then return bad()
+
+        if !is_arithmetic(v.ty) || is_atomic(v.ty) then
+            self.err(at, s"invalid type '${self.show(v.ty)}' to ${op[0..<6]} operator")
+            return bad()
+
+        val imaginary = op == "__imag__"
+
+        if is_complex(v.ty) then
+            val of = part_type(v.ty)
+            var r = v
+
+            r.ty = CType(of.kind, v.ty.q)
+            r.sym = None
+            r.whole = false
+            r.ival = None
+            r.ivalue = None
+
+            if imaginary then
+                r.fval = v.ival
+                r.value = v.ivalue
+
+            return if v.lvalue then r else self.convert(r)
+
+        if is_imaginary(v.ty) == imaginary && v.bits.is_none() && v.lvalue then
+            var r = v
+
+            if imaginary then r.ty = CType(part_type(v.ty).kind, v.ty.q)
+
+            r.sym = None
+            return r
+
+        // What is left is a value: the operand's own, or the zero it has for the other part.
+        val c = self.convert(v)
+        val t = if is_fp(c.ty) then part_type(c.ty) else c.ty
+
+        if is_imaginary(c.ty) == imaginary then return EInfo(t, value = c.value, fval = c.fval, arith = c.arith, is_null = c.is_null, undef = c.undef)
+
+        if c.value.is_some() then return self.int_result(t, from_int(0), c.arith)
+
+        EInfo(t, fval = if c.fval.is_some() then Some(0.0) else None)
+    end part_of
 
     // `op v` for `op` one of `* ! - + ~`, the operand checked and converted.
     unary_of(*self, op: string, v: EInfo, at: Span) -> EInfo
@@ -959,8 +1105,27 @@ impl Checker
                 Some(x) -> self.int_result(t_int(), from_int(if x then 0 else 1), v.arith || v.fval.is_some())
                 None -> einfo(t_int())
 
+        // GNU's `~` of a complex number is its conjugate, in its own type (D2530); of an imaginary one,
+        // which GNU C has not, nothing.
+        if is_complex(v.ty) && op == "~" then
+            self.extension(at, s"ISO C does not support '~' for complex conjugation of '${self.show(v.ty)}'")
+
+            if is_complex_int(v.ty) && v.value.is_some() then
+                return self.complex_int_value(self.tables.int_kind(part_type(v.ty)), Cz(v.value.unwrap(), -v.ivalue.unwrap()))
+
+            return v.fval match
+                Some(x) -> complex_value(v.ty, Cx(x, -v.ival.unwrap()))
+                None -> einfo(v.ty)
+
+        if is_complex_int(v.ty) then
+            if v.value.is_none() then return einfo(v.ty)
+
+            val c = Cz(v.value.unwrap(), v.ivalue.unwrap())
+
+            return self.complex_int_value(self.tables.int_kind(part_type(v.ty)), if op == "-" then Cz(-c.re, -c.im) else c)
+
         // `-` and `+` keep a floating operand's type; `-` flips its sign, a NaN's too, and each
-        // part's of a complex operand. `~` is no conjugate (§6.5.3.3p1 wants an integer; D443).
+        // part's of a complex operand.
         if is_fp(v.ty) && op != "~" then
             return v.fval match
                 Some(x) -> EInfo(v.ty, fval = Some(if op == "-" then -x else x), ival = v.ival match
@@ -1019,10 +1184,13 @@ impl Checker
             self.err(at, s"'${op}' needs an integer or a pointer, not '${self.show(v.ty)}'")
             return bad()
 
-        // §6.5.2.4p1, §6.5.3.1p1: a real or pointer type. Clang takes a complex one as an extension.
-        if is_complex(v.ty) || is_imaginary(v.ty) then
+        // §6.5.2.4p1, §6.5.3.1p1: a real or pointer type; and a complex one, whose real part it steps,
+        // as clang takes it (D2530).
+        if is_imaginary(v.ty) then
             self.err(at, s"'${op}' needs a real or pointer type, not '${self.show(v.ty)}'")
             return bad()
+
+        if is_complex(v.ty) then self.extension(at, s"'${op}' on an object of complex type is a C2y extension")
 
         bit_read(unqual(v.ty), if prefix then v.bits else None)
     end incdec
@@ -1059,6 +1227,29 @@ impl Checker
             return (self.as_complex(a, k), self.as_complex(b, k)) match
                 (Some(x), Some(y)) -> complex_value(t, fold_complex(self.tables.target.single(k), op, domain_of(a.ty), x, domain_of(b.ty), y))
                 _ -> einfo(t)
+
+        // The same over integers, either of them complex (D2530).
+        if !floating && is_arithmetic(a.ty) && is_arithmetic(b.ty) && !both_int then
+            if op == "+" || op == "-" || op == "*" || op == "/" || op == "==" || op == "!=" then
+                val t = self.common_of(a, b)
+                val k = self.tables.int_kind(part_type(t))
+                val equality = op == "==" || op == "!="
+
+                return (self.as_complex_int(a, k), self.as_complex_int(b, k)) match
+                    (Some(x), Some(y)) ->
+                        if equality then
+                            self.flag((x.re == y.re && x.im == y.im) == (op == "=="), true)
+                        else
+                            // A signed quotient its type does not hold is undefined, and no constant.
+                            fold_complex_int(op, x, y) match
+                                Some(c) if op == "/" && self.tables.target.signed(k) && !self.holds_parts(k, c) -> einfo(t)
+                                Some(c) -> self.complex_int_value(k, c)
+                                None -> einfo(t)
+                    _ -> einfo(if equality then t_int() else t)
+
+            if op == "<" || op == ">" || op == "<=" || op == ">=" then
+                self.err(at, s"'${op}' needs real operands, not '${self.show(a.ty)}' and '${self.show(b.ty)}'")
+                return bad()
 
         val arith = a.arith || b.arith
 
@@ -1369,8 +1560,9 @@ impl Checker
         self.err(arg.span, s"incompatible type in ${what}: '${self.show(v.ty)}' is neither the transparent union '${self.show(to)}' nor assignable to any of its members")
     end argument
 
-    // `test ? yes : no`, the operands' values checked and converted.
-    private conditional(*self, test: Expr, c: EInfo, y: EInfo, n: EInfo, at: Span) -> EInfo
+    // `test ? yes : no`, the operands' values checked and converted; `void_at` is where the one that is
+    // `void` stands, when one is.
+    private conditional(*self, test: Expr, c: EInfo, y: EInfo, n: EInfo, void_at: Span, at: Span) -> EInfo
         if is_error(c.ty) || is_error(y.ty) || is_error(n.ty) then return bad()
 
         if is_vector(c.ty) then
@@ -1395,13 +1587,25 @@ impl Checker
 
         if is_arithmetic(y.ty) && is_arithmetic(n.ty) then
             val t = self.common_of(y, n)
+
+            if is_complex_int(t) then
+                val k = self.tables.int_kind(part_type(t))
+
+                return (truth(c), self.as_complex_int(y, k), self.as_complex_int(n, k)) match
+                    (Some(p), Some(a), Some(b)) -> self.complex_int_value(k, if p then a else b)
+                    _ -> einfo(t)
+
             val k = float_kind(t)
 
             return (truth(c), self.as_complex(y, k), self.as_complex(n, k)) match
                 (Some(p), Some(a), Some(b)) -> complex_value(t, if p then a else b)
                 _ -> einfo(t)
 
-        if is_void(y.ty) && is_void(n.ty) then return einfo(t_void())
+        // GNU C lets one side alone be `void`, whatever the other is, and the whole is `void` (D2534).
+        if is_void(y.ty) || is_void(n.ty) then
+            if !is_void(y.ty) || !is_void(n.ty) then self.extension(void_at, "C99 forbids conditional expressions with only one void side")
+
+            return einfo(t_void())
 
         if is_record(y.ty) && self.tables.compatible_unqual(y.ty, n.ty) then return einfo(y.ty)
 
@@ -1477,25 +1681,28 @@ impl Checker
             self.err(at, s"cannot cast 'nullptr_t' to '${self.show(to)}'")
             return bad()
 
-        // C99 §6.5.4p4: no conversion between a pointer and a floating type.
-        if is_ptr(t) && is_fp(v.ty) then
+        // C99 §6.5.4p4: no conversion between a pointer and a floating type, nor a complex one.
+        if is_ptr(t) && (is_fp(v.ty) || is_complex_int(v.ty)) then
             self.err(at, s"operand of type '${self.show(v.ty)}' cannot be cast to a pointer type")
             return bad()
 
-        if is_fp(t) && is_ptr(v.ty) then
+        if (is_fp(t) || is_complex_int(t)) && is_ptr(v.ty) then
             self.err(at, s"pointer cannot be cast to type '${self.show(to)}'")
             return bad()
 
         if is_integer(t) then
             val k = self.tables.int_kind(t)
 
-            if is_integer(v.ty) && v.value.is_some() then return self.int_result(t, v.value.unwrap(), v.arith)
+            // A complex integer gives its real part, but as a `_Bool` whether either part is nonzero.
+            if is_complex_int(v.ty) && v.value.is_some() && k == Bool then return self.int_result(t, from_int(if truth(v).unwrap() then 1 else 0), true)
+
+            if v.value.is_some() then return self.int_result(t, v.value.unwrap(), v.arith)
 
             // A floating constant converted at once is an integer constant expression (§6.6p6); any
             // other floating constant converted makes an arithmetic constant. A `constexpr` object's name,
             // or a part of one, is a named constant or a compound literal constant, which a cast takes
             // as it takes a literal (C23 §6.6p8).
-            val immediate = v.cfold || self.selected(x).kind is FloatLit(_)
+            val immediate = v.cfold || self.selected(x).kind is FloatLit(_) && !is_complex(v.ty)
 
             // A complex constant gives its real part's conversion and an imaginary one zero
             // (§6.3.1.7p2, §G.4.2p1), but as a `_Bool` each is 1 unless it compares equal to 0
@@ -1506,17 +1713,27 @@ impl Checker
 
                     val part = if is_imaginary(v.ty) then 0.0 else f
                     val r = self.int_result(t, value_of_float(self.tables.target, k, part), !immediate)
-                    // The integral part must be a value of the type, an unsigned one too (§6.3.1.4p1).
-                    val held = from_real(part) match
-                        Some(n) -> self.tables.target.wrap_value(k, n) == n
-                        None -> false
 
-                    return if held then r else self.undefined_by(r, self.outside(f"${part}%e", t))
+                    return self.truncated(r, part, k, t)
                 None -> ()
 
             val kept = self.keeps_label(v, t)
 
             return EInfo(t, label = kept && v.label, gap = kept && v.gap)
+
+        if is_complex_int(t) then
+            val of = part_type(t)
+            val k = self.tables.int_kind(of)
+            val r = self.as_complex_int(v, k) match
+                Some(c) -> self.complex_int_value(k, c)
+                None -> return einfo(t)
+
+            return v.fval match
+                Some(x) ->
+                    val q = self.truncated(r, if is_imaginary(v.ty) then 0.0 else x, k, of)
+
+                    if q.undef != 0 then q else self.truncated(r, if is_imaginary(v.ty) then x else v.ival.unwrap_or(0.0), k, of)
+                None -> r
 
         if is_fp(t) then
             return self.as_complex(v, float_kind(t)) match
@@ -1529,6 +1746,16 @@ impl Checker
         EInfo(t, addr = v.addr || (is_integer(v.ty) && v.value.is_some() && !v.arith) || (is_nullptr(v.ty) && v.is_null), is_null = is_null,
             label = v.label)
     end converted_to
+
+    // `r`, the constant the floating value `x` converted to the integer type `t` of kind `k` makes: its
+    // integral part must be a value of the type, an unsigned one too (§6.3.1.4p1).
+    private truncated(*self, r: EInfo, x: real, k: IntKind, t: CType) -> EInfo
+        val held = from_real(x) match
+            Some(n) -> self.tables.target.wrap_value(k, n) == n
+            None -> false
+
+        if held then r else self.undefined_by(r, self.outside(f"${x}%e", t))
+    end truncated
 
     // The cast `(to)x` to a struct or union, neither of which C lets a cast name (§6.5.4p2) and GNU C
     // does twice over: to the value's own type, which changes nothing, and to a union with a member of
@@ -1898,15 +2125,16 @@ impl Checker
     // `__builtin_isnan(x)` and its kin, called by name as clang has them, which `<math.h>`'s
     // classification macros are made of (C17 §7.12.3): the last argument a value of a floating type,
     // examined in that type and evaluated once; `__builtin_fpclassify` takes before it the five `int`
-    // values it answers for a NaN, an infinity, a normal, a subnormal and a zero. Each is an `int`.
-    // Clang's messages.
+    // values it answers for a NaN, an infinity, a normal, a subnormal and a zero, and
+    // `__builtin_isfpclass` after it the classes to test for. Each is an `int`, and an integer constant
+    // expression where its arguments are constants, as clang has it (D2533). Clang's messages.
     private float_builtin(*self, name: string, args: Buf[Expr], at: Span) -> EInfo
         var vs: Buf[EInfo] = buf()
 
         for i in 0..<args.len()
             vs.push(self.rvalue(args[i]))
 
-        val wanted: usize = if name == "__builtin_fpclassify" then 6 elif is_float_comparison_builtin(name) then 2 else 1
+        val wanted: usize = if name == "__builtin_fpclassify" then 6 elif is_float_comparison_builtin(name) || name == "__builtin_isfpclass" then 2 else 1
 
         if args.len() != wanted
             self.err(at, s"too ${if args.len() < wanted then "few" else "many"} arguments to function call, expected ${wanted}, have ${args.len()}")
@@ -1919,7 +2147,7 @@ impl Checker
 
         // A comparison takes two arithmetic operands, one of them floating, compared in their common
         // type.
-        if wanted == 2
+        if is_float_comparison_builtin(name)
             for i in 0..<2
                 if !is_arithmetic(vs[i].ty)
                     self.err(args[i].span, s"argument ${i + 1} of '${name}' must be an arithmetic value ('${self.show(vs[i].ty)}' invalid)")
@@ -1933,7 +2161,26 @@ impl Checker
                 self.err(at, "floating point classification requires argument of floating point type")
                 ok = false
 
-            return if ok then einfo(t_int()) else bad()
+            if !ok then return bad()
+
+            val k = self.tables.common_kind(vs[0].ty, vs[1].ty)
+
+            return (self.as_float(vs[0], k), self.as_float(vs[1], k)) match
+                (Some(x), Some(y)) -> self.flag(quietly_compared(name, x, y), false)
+                _ -> einfo(t_int())
+
+        signbit_kind(name) match
+            Some(k) ->
+                if !is_arithmetic(vs[0].ty)
+                    self.err(args[0].span, s"argument 1 of '${name}' must be an arithmetic value ('${self.show(vs[0].ty)}' invalid)")
+                    return bad()
+
+                return self.as_complex(vs[0], k) match
+                    Some(c) -> self.flag((c.re.bits() >> 63) != 0, false)
+                    None -> einfo(t_int())
+            None -> ()
+
+        if name == "__builtin_isfpclass" then return self.class_call(vs, args)
 
         for i in 0..<wanted - 1
             if !is_integer(vs[i].ty)
@@ -1944,8 +2191,83 @@ impl Checker
             self.err(args[wanted - 1].span, "floating point classification requires argument of floating point type")
             ok = false
 
-        if ok then einfo(t_int()) else bad()
+        if !ok then return bad()
+
+        val x = vs[wanted - 1].fval match
+            Some(x) -> x
+            None -> return einfo(t_int())
+        val c = fp_class(self.tables.target.single(float_kind(vs[wanted - 1].ty)), x)
+
+        fp_classes(name) match
+            Some(mask) -> return self.flag((c & mask) != 0, false)
+            None -> ()
+
+        if name == "__builtin_signbit" then return self.flag((x.bits() >> 63) != 0, false)
+
+        if name == "__builtin_isinf_sign" then
+            return self.int_result(t_int(), from_int(if c == FP_POS_INF then 1 elif c == FP_NEG_INF then -1 else 0), false)
+
+        // `__builtin_fpclassify`: a constant where the value it chooses is one, and the others are.
+        for i in 0..<5
+            if vs[i].value.is_none() then return einfo(t_int())
+
+        val which: usize = if (c & 3) != 0 then 0 elif (c & 516) != 0 then 1 elif (c & 264) != 0 then 2 elif (c & 144) != 0 then 3 else 4
+
+        self.int_result(t_int(), vs[which].value.unwrap(), vs[which].arith)
     end float_builtin
+
+    // `__builtin_isfpclass(x, classes)`: whether `x` is of one of the classes, an integer constant.
+    private class_call(*self, vs: Buf[EInfo], args: Buf[Expr]) -> EInfo
+        if !is_floating(vs[0].ty)
+            self.err(args[0].span, "floating point classification requires argument of floating point type")
+            return bad()
+
+        val mask = if is_integer(vs[1].ty) && !vs[1].arith then vs[1].value else None
+
+        if mask.is_none()
+            self.err(args[1].span, "argument to '__builtin_isfpclass' must be a constant integer")
+            return bad()
+
+        val n = mask.unwrap()
+
+        if n.sign() < 0 || n > from_int(FP_ALL)
+            self.err(args[1].span, s"argument value ${n} is outside the valid range [0, ${FP_ALL}]")
+            return bad()
+
+        vs[0].fval match
+            Some(x) -> self.flag((from_int(fp_class(self.tables.target.single(float_kind(vs[0].ty)), x)) & n).sign() != 0, false)
+            None -> einfo(t_int())
+    end class_call
+
+    // `__builtin_complex(re, im)`: two values of one real floating type, neither of them computed with,
+    // so an infinity, a NaN or a negative zero is the part it is given as. Clang's messages.
+    private make_complex(*self, args: Buf[Expr], at: Span) -> EInfo
+        var vs: Buf[EInfo] = buf()
+
+        for i in 0..<args.len()
+            vs.push(self.rvalue(args[i]))
+
+        if args.len() != 2
+            self.err(at, s"too ${if args.len() < 2 then "few" else "many"} arguments to function call, expected 2, have ${args.len()}")
+            return bad()
+
+        for i in 0..<2
+            if is_error(vs[i].ty) then return bad()
+
+            if !is_floating(vs[i].ty)
+                self.err(args[i].span, s"argument type '${self.show(vs[i].ty)}' is not a real floating point type")
+                return bad()
+
+        if !self.tables.same_type(vs[0].ty, vs[1].ty)
+            self.err(at, s"arguments are of different types ('${self.show(vs[0].ty)}' vs '${self.show(vs[1].ty)}')")
+            return bad()
+
+        val t = t_complex_of(float_kind(vs[0].ty))
+
+        (vs[0].fval, vs[1].fval) match
+            (Some(x), Some(y)) -> complex_value(t, Cx(x, y))
+            _ -> einfo(t)
+    end make_complex
 
     // `__builtin_creal(z)`, `__builtin_cimag(z)` and `__builtin_conj(z)` in the real type `k` (what
     // `<complex.h>`'s `creal`, `cimag` and `conj` are, §7.3.9): one arithmetic argument, converted to
@@ -2006,28 +2328,31 @@ impl Checker
             self.err(at, s"too ${if args.len() < wanted then "few" else "many"} arguments to function call, expected ${wanted}, have ${args.len()}")
             return bad()
 
-        // The string is the NaN's payload as a C integer, which the quiet NaN's significand takes below
-        // its quiet bit: the SDK's `NAN` is `__builtin_nanf("0x7fc00000")`, whose payload there is 0
-        // (D765). Only the canonical quiet NaN, whose payload is 0, is made.
-        if nan
-            val canonical = args[0].kind match
-                StrLit(bytes, _) ->
-                    if bytes.is_empty() then true
-                    else parse_int(from_utf8_lossy(bytes.view()), self.tables.target.std) match
-                        Ok(n) ->
-                            val bits: u64 = if self.tables.target.single(k) then 22 else 51
+        if !nan then return float_value(t_float_of(k), v)
 
-                            (n.value & from_u64((u64(1) << bits) - 1)).is_zero()
-                        Err(_) -> false
-                _ -> false
+        // The string is the NaN's payload as a C integer, which the significand takes below its quiet bit:
+        // the SDK's `NAN` is `__builtin_nanf("0x7fc00000")`, whose payload there is 0 (D765, D2533). A
+        // signaling NaN of payload 0 is `v`, since no bit set would make an infinity.
+        val payload = args[0].kind match
+            StrLit(bytes, _) ->
+                if bytes.is_empty() then Some(from_int(0))
+                else parse_int(from_utf8_lossy(bytes.view()), self.tables.target.std) match
+                    Ok(n) if !n.imaginary -> Some(n.value)
+                    _ -> None
+            _ -> None
 
-            if !canonical
-                val made = if is_signaling(v) then "signaling NaN of an empty payload" else "canonical quiet NaN"
+        if payload.is_none()
+            self.err(args[0].span, s"'${name}' takes a string that is empty or an integer constant, the NaN's payload")
+            return bad()
 
-                self.err(args[0].span, s"'${name}' takes the empty string or a payload of 0 here: cmit makes only the ${made}")
-                return bad()
+        val single = self.tables.target.single(k)
+        val held = to_u64(payload.unwrap() & from_u64((u64(1) << (if single then 22 else 51)) - 1)).unwrap()
 
-        float_value(t_float_of(k), v)
+        if held == 0 then return float_value(t_float_of(k), v)
+
+        val quiet: u64 = if is_signaling(v) then 0x7FF0_0000_0000_0000 else 0x7FF8_0000_0000_0000
+
+        float_value(t_float_of(k), real.from_bits(quiet | (if single then held << 29 else held)))
     end value_builtin
 
     // A call of the plain builtin `name`, which takes `arity` arguments (D765): each converted to its
@@ -2105,6 +2430,8 @@ impl Checker
                 float_value_builtin(n) match
                     Some((k, v)) -> return self.value_builtin(n, k, v, args, at)
                     None -> ()
+
+                if n == COMPLEX_OF_PARTS then return self.make_complex(args, at)
 
                 complex_builtin(n) match
                     Some((what, k)) -> return self.part_builtin(n, what, k, args, at)
@@ -2383,12 +2710,21 @@ impl Checker
                     self.vector_initializer(ty, items, init.span, is_static)
                     return ty
 
+                if is_complex(ty) && items.len() > 1 then return self.parts_init(ty, items, init.span, is_static)
+
                 if !is_array(ty) && !is_record(ty) then
                     if !items[0].designators.is_empty() then
                         self.err(init.span, s"a designator in the initializer of the scalar type '${self.show(ty)}'")
                         return ty
 
-                    if items.len() > 1 then self.err(init.span, s"excess elements in the initializer of '${self.show(ty)}'")
+                    // `{ { re, im } }` surrounds one item, the real part's, which clang takes `re` of.
+                    val excess = items.len() > 1 || is_complex(ty) && (items[0].init.kind match
+                        IList(inner) -> inner.len() > 1
+                        _ -> false)
+
+                    if excess
+                        self.err(init.span, s"excess elements in the initializer of '${self.show(ty)}'")
+                        return ty
 
                     return self.initializer(ty, items[0].init, is_static)
 
@@ -2405,6 +2741,34 @@ impl Checker
                     TArray(of, None, None) -> CType(TArray(of, Some(n), None), ty.q)
                     _ -> ty
     end initializer
+
+    // clang's `{ re, im }` for an object of the complex type `ty` (D2532): each item initializes one part,
+    // as an object of the parts' type.
+    private parts_init(*self, ty: CType, items: Buf[InitItem], at: Span, is_static: bool) -> CType
+        for i in items
+            if !i.designators.is_empty() then
+                self.err(at, s"a designator in the initializer of the scalar type '${self.show(ty)}'")
+                return ty
+
+        if items.len() > 2 then
+            self.err(at, s"excess elements in the initializer of '${self.show(ty)}'")
+            return ty
+
+        self.extension(at, "complex initialization specifying real and imaginary components is an extension")
+
+        val of = CType(part_type(ty).kind, ty.q)
+        val size = self.tables.size_of(of).unwrap_or(0)
+
+        for k in 0..<2
+            val saved = self.cx_enter(u64(k) * size)
+            val _ = self.initializer(of, items[k].init, is_static)
+
+            self.cx_leave(saved)
+
+        if self.cx then self.cx_join(ty)
+
+        ty
+    end parts_init
 
     // Whether `e` is a string literal that initializes the array `ty` (§6.7.8p14-15): a narrow one a
     // character array, a wide one an array of `wchar_t`, a `u` one of `char16_t` and a `U` one of

@@ -388,6 +388,15 @@ impl Lowerer
                     self.put_leaf(Leaf(off, t, LVector(items, init.span)), out)
                     return
 
+                // clang's `{ re, im }`: each item initializes one part (D2532).
+                if is_complex(t) && items.len() > 1
+                    val of = CType(part_type(t).kind, t.q)
+
+                    for k in 0..<2
+                        self.init_obj(of, off + u64(k) * self.size_of(of), None, items[k].init, out)
+
+                    return
+
                 if !self.is_aggregate(t)
                     // A scalar's braces: its first item initializes it (§6.7.8p11), and `{}` leaves it zero.
                     if !items.is_empty() then self.init_obj(t, off, bf, items[0].init, out)
@@ -626,6 +635,12 @@ impl Lowerer
                     self.store_v(LV(addr, t), self.conv_v(v, unqual(t), e.span), e.span)
                 IList(items) if is_vector(t) ->
                     val _ = self.store(LV(addr, t), self.vec_of_items(t, items, init.span), init.span)
+                IList(items) if is_complex(t) && items.len() > 1 ->
+                    val of = CType(part_type(t).kind, t.q)
+
+                    self.initialize(addr, of, items[0].init)
+                    self.at(init.span.start)
+                    self.initialize(self.offset(addr, self.size_of(of)), of, items[1].init)
                 IList(items) -> if !items.is_empty() then self.initialize(addr, t, items[0].init)
                 // An `IEmbed` is kept only for an array.
                 IEmbed(_) -> ()
@@ -638,7 +653,7 @@ impl Lowerer
                     val v = self.rv(e)
 
                     self.at(init.span.start)
-                    self.copy_whole(addr, v.v, t, false)
+                    self.copy_whole(addr, v.v, t, false, self.place_align(e))
 
                     return
             _ -> ()
@@ -655,7 +670,8 @@ impl Lowerer
 
         for leaf in leaves
             // A leaf in designator ranges has its address worked out in their loops, after its value.
-            val once = if leaf.spread.is_empty() then Some(self.leaf_lv(addr, leaf)) else None
+            val align = self.leaf_align(t, leaf)
+            val once = if leaf.spread.is_empty() then Some(self.leaf_lv(addr, leaf, align)) else None
 
             leaf.kind match
                 LScalar(e) ->
@@ -667,21 +683,22 @@ impl Lowerer
 
                     once match
                         Some(x) -> self.store_at(x, c, e.span)
-                        None -> self.each_place(addr, leaf, (base: ir.ValueId, here: Leaf) -> self.store_at(self.leaf_lv(base, here), c, e.span))
+                        None -> self.each_place(addr, leaf, (base: ir.ValueId, here: Leaf) -> self.store_at(self.leaf_lv(base, here, align), c, e.span))
                 LVector(items, span) ->
                     val c = V(self.vec_of_items(leaf.ty, items, span), unqual(leaf.ty))
 
                     once match
                         Some(x) -> self.store_at(x, c, span)
-                        None -> self.each_place(addr, leaf, (base: ir.ValueId, here: Leaf) -> self.store_at(self.leaf_lv(base, here), c, span))
+                        None -> self.each_place(addr, leaf, (base: ir.ValueId, here: Leaf) -> self.store_at(self.leaf_lv(base, here, align), c, span))
                 LCopy(e) ->
                     val v = self.rv(e)
+                    val both = min(align, self.place_align(e))
 
                     self.at(e.span.start)
 
                     once match
-                        Some(x) -> self.copy_leaf(x.addr, leaf, v.v)
-                        None -> self.each_place(addr, leaf, (base: ir.ValueId, here: Leaf) -> self.copy_leaf(self.offset(base, here.offset), here, v.v))
+                        Some(x) -> self.copy_whole(x.addr, v.v, unqual(leaf.ty), false, both)
+                        None -> self.each_place(addr, leaf, (base: ir.ValueId, here: Leaf) -> self.copy_whole(self.offset(base, here.offset), v.v, unqual(here.ty), false, both))
                 LString(bytes, enc, span) ->
                     val n = self.string_len(leaf.ty, bytes, unit_size(enc))
 
@@ -706,18 +723,29 @@ impl Lowerer
             self.each_copy(addr, box.dims, 0, (base: ir.ValueId) -> write(base, here))
     end each_place
 
-    // The lvalue of the scalar `leaf` of the object at `base`.
-    private leaf_lv(*self, base: ir.ValueId, leaf: Leaf) -> LV = leaf.bf match
+    // The alignment `leaf` of an object of type `t` is at, which a packed record puts below its type's: what
+    // the object's own, the leaf's offset and the length of every element it repeats over leave certain.
+    private leaf_align(self, t: CType, leaf: Leaf) -> u64
+        var a = u64(self.align_of(t))
+
+        if leaf.spread.is_empty() then a = held_to(a, leaf.offset)
+
+        for box in leaf.spread
+            a = held_to(a, box.at)
+
+            for (_, stride) in box.dims
+                a = held_to(a, stride)
+
+        min(a, u64(self.align_of(leaf.ty)))
+    end leaf_align
+
+    // The lvalue of the scalar `leaf`, at the alignment `align`, of the object at `base`.
+    private leaf_lv(*self, base: ir.ValueId, leaf: Leaf, align: u64) -> LV = leaf.bf match
         Some(bf) -> self.bit_lv(base, leaf.offset, leaf.ty, bf)
-        None -> LV(self.offset(base, leaf.offset), leaf.ty)
+        None -> LV(self.offset(base, leaf.offset), leaf.ty, None, align)
 
     private store_at(*self, x: LV, v: V, at: Span)
         val _ = self.store_v(x, v, at)
-
-    // The struct or union at `from` copied into `leaf`, at `at`: an atomic one's own bytes, whose padding was
-    // zeroed with the rest.
-    private copy_leaf(*self, at: ir.ValueId, leaf: Leaf, from: ir.ValueId)
-        self.copy_whole(at, from, unqual(leaf.ty), false)
 
     // Runs `write` on the object at `addr` shifted up to each element of the ranges `reps` from the `k`th
     // on: a loop for each, so the code is the same size however long the range. Once, at `addr`, with none.
@@ -946,7 +974,10 @@ impl Lowerer
 
             given match
                 Some(i) ->
-                    val (re, im) = self.complex_consts(t, scalar_init(i))
+                    val pt = part_type(t)
+                    val (re, im) = pair_init(i) match
+                        Some((x, y)) -> (self.part_init_const(pt, x), self.part_init_const(pt, y))
+                        None -> self.complex_consts(t, scalar_init(i))
 
                     pieces.push(ir.Piece(0, ir.PvConst(re)))
                     pieces.push(ir.Piece(self.size_of(part_type(t)), ir.PvConst(im)))
@@ -1034,6 +1065,10 @@ impl Lowerer
         self.array_layouts.put(key, l)
         Some(l)
     end flexible_layout
+
+    // The constant the initializer `i` gives the part of type `pt` of a static complex object.
+    private part_init_const(*self, pt: CType, i: Init) -> ir.ConstId =
+        if gives_nothing(i) then self.zero_const(pt) else self.scalar_const(pt, scalar_init(i))
 
     // The zero value of the scalar type `t` in memory.
     zero_const(*self, t: CType) -> ir.ConstId =
@@ -1130,6 +1165,10 @@ impl Lowerer
         if is_fp(self.type_of(e))
             self.const_parts(e, float_kind(self.type_of(e))) match
                 Some(c) -> return value_of_float(self.t, k, c.re)
+                None -> ()
+        elif is_complex_int(self.type_of(e))
+            self.const_int_parts(e, k) match
+                Some(c) -> return c.re
                 None -> ()
         else
             self.big_of(e) match
@@ -1266,7 +1305,18 @@ impl Lowerer
                         None -> None
                     _ -> None
                 None -> None
-        Unary(op, x) -> if op == "*" then self.address_const(x) else None
+        Unary(op, x) ->
+            if op == "*" then return self.address_const(x)
+
+            if !is_part_op(op) then return None
+
+            // The imaginary part is one part's size into a complex object.
+            val t = self.type_of(x)
+            val n = if op == "__imag__" && is_complex(t) then i64.wrap(self.size_of(part_type(t))) else 0
+
+            self.lvalue_const(x) match
+                Some((s, off)) -> Some((s, off + n))
+                None -> None
         CompoundLit(_, init) -> Some((ir.SymGlobal(self.literal_global(e, init)), 0))
         Generic(_, _) -> self.lvalue_const(self.c.checker.selected(e))
         _ -> None
@@ -1388,6 +1438,12 @@ impl Lowerer
                 self.put_bits(spans, at, (bit % 8 + x.width + 7) / 8, bit % 8, x.width, x.value.unwrap())
             elif x.nullp
                 self.put_span(spans, at, self.size_of(x.ty), ir.PvConst(self.m.null_ptr(self.m.ptr())))
+            elif is_complex_int(x.ty)
+                val part = part_type(x.ty)
+                val n = self.size_of(part)
+
+                self.put_span(spans, at, n, ir.PvConst(self.part_const(part, x.value.unwrap())))
+                self.put_span(spans, at + n, n, ir.PvConst(self.part_const(part, x.ivalue.unwrap())))
             elif is_complex(x.ty)
                 val part = part_type(x.ty)
                 val n = self.size_of(part)
@@ -1679,10 +1735,28 @@ private run_of(bs: Buf[u8], from: u64, n: u64) -> Buf[u8]
     out
 end run_of
 
+// The alignment of a place `offset` bytes into an object aligned `align`: the most of it `offset` keeps.
+held_to(align: u64, offset: u64) -> u64
+    var a = align
+
+    while a > 1 && offset % a != 0
+        a /= 2
+
+    a
+
 // Whether a scalar's initializer is an empty list, `{}` or one in more braces.
 gives_nothing(i: Init) -> bool = i.kind match
-    IList(items) -> items.is_empty() || gives_nothing(items[0].init)
+    IList(items) -> items.is_empty() || items.len() == 1 && gives_nothing(items[0].init)
     _ -> false
+
+// The two items of a complex object's initializer `{ re, im }`, in any more braces around them; `None`
+// where it is one expression.
+private pair_init(i: Init) -> Option[(Init, Init)] = i.kind match
+    IList(items) ->
+        if items.is_empty() then None
+        elif items.len() == 1 then pair_init(items[0].init)
+        else Some((items[0].init, items[1].init))
+    _ -> None
 
 // The expression of an initializer `{ e }` or `e`, for a scalar.
 scalar_init(i: Init) -> Expr = i.kind match

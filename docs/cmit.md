@@ -659,7 +659,11 @@ type and rounded to it.
   (`fcmp.uno x, x`), `__builtin_isinf` and `__builtin_isfinite` (`fabs` against the infinity),
   `__builtin_isnormal`, `__builtin_signbit` (the sign bit of the value's bits),
   `__builtin_fpclassify` (selects), and `__builtin_isgreater` … `__builtin_isunordered` — each
-  evaluating its argument once, in the argument's own type, an integer as a `double` (D384). The
+  evaluating its argument once, in the argument's own type, an integer as a `double` (D384).
+  `__builtin_issubnormal`, `__builtin_iszero`, `__builtin_issignaling`, `__builtin_isinf_sign`,
+  `__builtin_isfpclass`, `__builtin_signbitf` and `__builtin_signbitl` are there too, and read the value's
+  bits; under `FENV_ACCESS ON` so do all the classifications, so none raises an exception, for a
+  signaling NaN either. Each is an integer constant expression when its argument is constant (D2533). The
   interpreter hosts `sqrt`, `fmod` and `fabs` and their `f` forms; a program calling another
   function of `<math.h>` runs only on the machine.
 
@@ -678,8 +682,8 @@ exceptions cmit's `ignore` environment does not keep and whose library rules are
 meet (D449). Clang and GCC have no imaginary type; everything below that names one is cmit's alone.
 
 **Types.** `_Complex` or `_Imaginary` goes with `float`, `double` or `long double`, in any order
-among the specifiers; alone, or with anything else, it is `'… ' is not a type` (clang assumes
-`double` for a lone `_Complex`, with a warning; C has no such default). A complex type is two of
+among the specifiers; GNU's integer complex types and a lone `_Complex` are below (D2529); anything
+else is `'… ' is not a type`. A complex type is two of
 its real type, real part first, with the real type's alignment; an imaginary type is one. The six
 are distinct types, and `long double _Complex` is not `double _Complex` though they share a format.
 
@@ -734,8 +738,8 @@ written a part at a time.
 - **`#pragma STDC CX_LIMITED_RANGE ON`** is read and dropped: it permits the plain formulas
   (§7.3.4) and cmit does not take the permission.
 - **Refused**, each a constraint of the standard: `<` `<=` `>` `>=` with a complex or imaginary
-  operand (`'<' needs real operands`, §6.5.8p2); `++` and `--` (`needs a real or pointer type`,
-  §6.5.2.4p1 — clang takes them as an extension); `~`, which is not GNU's conjugate (D443); `%`, the
+  operand (`'<' needs real operands`, §6.5.8p2); `++`, `--` and `~` of an imaginary one, and only of
+  that (`needs a real or pointer type`, `needs an integer`, §6.5.2.4p1, §6.5.3.3p1); `%`, the
   shifts and the bitwise operators; a cast to or from a pointer; `__builtin_isnan` and its kin.
 - **Constants.** The checker folds complex and imaginary constant expressions in the operands'
   format with the same steps lowering emits — the same `+0`s, the same un-widened operands, and
@@ -771,6 +775,42 @@ written a part at a time.
   macros of §7.25 as generic selections; an imaginary argument is taken as the complex one of its
   type, not by §G.7's finer rule (D448).
 
+### GNU's complex extensions
+
+**Decided (Claude, 2026-12-24, D2529–D2535).** What clang 21 takes silently is silent here, in every
+edition, and `-pedantic-errors` refuses it in clang's words.
+
+- **Imaginary constants.** A suffix `i`, `j`, `I` or `J`, once, before or after an integer or floating
+  constant's other suffix, makes the constant complex: `1.0i` is a `double _Complex` whose real part is
+  `+0`, `2ui` an `unsigned _Complex` (D2529). It is **not** imaginary: only `I` has Annex G's type, so
+  `x + 1.0i * y` is computed as GCC and clang compute it, and `x + I * y` is exactly the pair. `#if`
+  refuses one.
+- **Integer complex types.** `_Complex` goes with `char`, `short`, `int`, `long` and `long long`, signed or
+  unsigned; alone it is `double _Complex`, with clang's warning. A value is two IR integers, and an
+  object `%complex.i32 = struct { i32 @0, i32 @4 }`.
+- **Their arithmetic** (D2530). Two complex integers meet in the wider element, the unsigned one of two
+  equal ones, with no promotion: `char` parts stay `char`. A real integer is promoted first, and a
+  floating operand of either kind makes the result floating. `+`, `-`, `*` and negation wrap in the
+  element. A quotient by a real integer divides each part. A quotient by a complex one is the exact
+  quotient, each part truncated toward zero and then wrapped: the products are formed at twice a signed
+  element's width, and at two bits more for an unsigned one. A quotient by zero, or a signed one the
+  element cannot hold, is no constant. `~z` is the conjugate of any complex number, and `++` and `--`
+  step its real part.
+- **Conversions** go part by part, by the rules for the real types; `_Bool` asks whether either part is
+  not zero.
+- **Calls** (D2531). A complex integer is passed as the struct of its two parts is, `byval %complex.iN`, and
+  returned `sret %complex.iN`: one general register up to eight bytes, two up to sixteen. That is what
+  clang does and what AAPCS64 says of the struct, so it takes no floating register.
+- **`__real__` and `__imag__`** (D2531), of any arithmetic operand: a part of the operand's element type,
+  which may be assigned, stepped and pointed to when the operand may. `__real__` of a real object is the
+  object; `__imag__` of one is the value zero.
+- **`{ re, im }`** initializes a complex object, static or automatic, wherever its initializer may stand
+  in braces; `{ x }` is the ordinary conversion of `x`. `__builtin_complex(x, y)` makes the number of
+  two values of one real floating type, each as it is, a negative zero or an infinity too (D2532).
+- **Deliberate differences from clang** (D2535): a part keeps its object's `const`, a `constexpr` complex
+  integer refuses a floating initializer, as a `constexpr int` does, and the pedantic text for an
+  integer complex type is said of `_Complex unsigned` as well.
+
 ## Vectors
 
 `__attribute__((vector_size(N)))` makes of an arithmetic type a vector of `N` bytes of it, as clang 21 has it
@@ -801,8 +841,9 @@ for them. **Decided (Claude, 2026-12-24, D2508).**
 
 **Where cmit differs from clang** (**Decided (Claude, 2026-12-24, D2509)**): an `_Atomic` vector is refused
 ("_Atomic cannot be applied to vector type"), as are lanes of a `_BitInt` narrower than 8 bits and a vector of
-more than 65536 bytes, or of a negative size, which clang reads as a huge one; and a type is printed without
-the typedef it was written with.
+more than 65536 bytes, or of a negative size, which clang reads as a huge one; a complex
+number beside a vector is refused, an integer one too, which clang takes in silence; and a type is printed
+without the typedef it was written with.
 
 ## Atomics
 

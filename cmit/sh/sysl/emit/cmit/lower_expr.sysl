@@ -1,6 +1,7 @@
 module sh.sysl.emit.cmit
 
 import sysl.buf.{Buf, buf}
+import sysl.math.min
 import sysl.math.bigint.{BigInt, from_int, from_u64, shl, shr}
 import sh.sysl.parsing.Span
 import sh.sysl.emit.ir as ir
@@ -129,7 +130,7 @@ impl Lowerer
         None -> None
 
     // Whether the checker gave `e` a constant value, integer or floating.
-    folded(self, e: Expr) -> bool = self.value_of(e).is_some() || self.fvalue_of(e).is_some() || self.cvalue_of(e).is_some()
+    folded(self, e: Expr) -> bool = self.value_of(e).is_some() || self.fvalue_of(e).is_some() || self.cvalue_of(e).is_some() || self.zvalue_of(e).is_some()
 
     // -- folds where `FENV_ACCESS` is on (F.8.4, D555) --------------------------------------------
 
@@ -172,11 +173,11 @@ impl Lowerer
         // whose operators it computed.
         Member(_, _, _) -> true
         Index(b, _) -> !self.computed_vector(b)
-        Call(_, _) -> true
+        Call(callee, args) -> self.call_fold_ok(callee, args)
         SizeofExpr(_) -> true
         SizeofType(_) -> true
         AlignofType(_) -> true
-        Unary(op, x) -> (op == "+" || op == "-" || op == "~" || op == "!") && self.int_fold_ok(x) && self.exact_fold(x)
+        Unary(op, x) -> (op == "+" || op == "-" || op == "~" || op == "!" || is_part_op(op)) && self.int_fold_ok(x) && self.exact_fold(x)
         Cast(_, x) -> self.exact_fold(x) && self.int_fold_ok(x) && (!is_floating(unqual(self.type_of(e))) || self.converts_exactly(x, unqual(self.type_of(e))))
         Binary(op, l, r) ->
             val t = unqual(self.type_of(e))
@@ -220,6 +221,7 @@ impl Lowerer
             k == Bool || (v == v.trunc() && float_of_value(value_of_float(self.t, k, v), false) == v)
         Unary(op, x) -> if op == "!" && is_floating(unqual(self.type_of(x))) then self.exact_fold(x) else true
         Index(b, _) -> !self.computed_vector(b)
+        Call(callee, args) -> self.call_fold_ok(callee, args)
         _ -> true
 
     // Whether `e` is a vector no object holds, so an operator may have computed its lanes.
@@ -228,6 +230,29 @@ impl Lowerer
         Member(_, _, _) -> true
         Index(_, _) -> true
         _ -> false)
+
+    // Whether the constant the checker folded a call of `callee` to stands for it: a builtin over
+    // floating values' does where theirs do, where it converts none of them inexactly, and where it
+    // compares no signaling NaN, which raises invalid. Any other folded call evaluates nothing.
+    private call_fold_ok(*self, callee: Expr, args: Buf[Expr]) -> bool
+        val name = callee.kind match
+            Name(n) -> n
+            _ -> return true
+
+        if !is_float_builtin(name) && name != COMPLEX_OF_PARTS && complex_builtin(name).is_none() then return true
+
+        for a in args
+            if !self.exact_fold(a) || !self.int_fold_ok(a) then return false
+
+            if is_float_comparison_builtin(name)
+                self.fvalue_of(a) match
+                    Some(x) -> if is_signaling(x) then return false
+                    None -> ()
+
+        signbit_kind(name) match
+            Some(k) -> !is_real(self.type_of(args[0])) || self.converts_exactly(args[0], t_float_of(k))
+            None -> true
+    end call_fold_ok
 
     // Whether the floating C type `t` is binary32 on the target.
     single(self, t: CType) -> bool = self.t.single(float_kind(t))
@@ -467,6 +492,10 @@ impl Lowerer
             Some(c) -> return Some(self.complex_constant(unqual(ty), c))
             None -> ()
 
+        self.zvalue_of(e) match
+            Some(c) -> return Some(self.complex_int_constant(unqual(ty), c))
+            None -> ()
+
         // A `constexpr` pointer or `nullptr_t` object, or a part of one, is the null pointer.
         if self.null_of(e) then return Some(V(self.b.null_ptr(), unqual(ty)))
 
@@ -589,7 +618,9 @@ impl Lowerer
                 if m.width.is_some() || self.size_of(mt) < self.size_of(ty) then self.b.fill(slot, self.b.int(8, 0), self.size_value(ty), self.align_of(ty))
 
                 if is_record(mt)
-                    self.copy_whole(slot, v.v, mt, false)
+                    self.copy_whole(slot, v.v, mt, false, e.kind match
+                        Cast(_, x) -> self.place_align(x)
+                        _ -> u64(self.align_of(mt)))
                 else
                     val x = if m.width.is_some() then self.bit_lv(slot, m.bit / 8, mt, self.bit_field(id, m)) else LV(slot, mt)
                     val _ = self.store_v(x, self.conv_v(v, mt, e.span), e.span)
@@ -598,10 +629,36 @@ impl Lowerer
             _ -> V(v.v, ty)
     end record_cast
 
-    // Copies the object of type `t` at `from` to `to`, which may be the same object where `same`. One of
-    // size 0 has no bytes to copy, and takes no operation.
-    copy_whole(*self, to: ir.ValueId, from: ir.ValueId, t: CType, same: bool)
-        if self.size_of(t) > 0 then self.b.copy(to, from, self.size_value(t), self.align_of(t), same)
+    // Copies the object of type `t` at `from` to `to`, which may be the same object where `same`; both are
+    // aligned `align`, where that is below the type's (`place_align`). One of size 0 has no bytes to copy,
+    // and takes no operation.
+    copy_whole(*self, to: ir.ValueId, from: ir.ValueId, t: CType, same: bool, align: u64)
+        if self.size_of(t) > 0 then self.b.copy(to, from, self.size_value(t), min(self.align_of(t), u32(align)), same)
+
+    // The alignment of the object `x` names, or of the record whose value `x` is: its type's, but where the
+    // object is inside a packed record, or one `#pragma pack` capped, what the record's own alignment and
+    // the way to the object promise, through every member and element on that way (D768).
+    place_align(self, x: Expr) -> u64
+        val own = u64(self.align_of(self.type_of(x)))
+        val at = x.kind match
+            Member(base, name, arrow) ->
+                val bt = self.type_of(base)
+                val rt = if !arrow then bt elif is_array(bt) then element(bt) else pointee(bt)
+
+                rt.kind match
+                    TRecord(id) -> held_to(if arrow then self.tables.records[id].align else self.place_align(base), self.tables.find_member(id, name).unwrap().offset)
+                    _ -> own
+            Index(base, _) -> if is_array(self.type_of(base)) then held_to(self.place_align(base), self.stride(self.type_of(x))) else own
+            Generic(_, _) -> self.place_align(self.c.checker.selected(x))
+            Cond(_, y, n) -> min(self.place_align(y), self.place_align(n))
+            CondOmitted(c, n, _) -> min(self.place_align(c), self.place_align(n))
+            Binary(",", _, y) -> self.place_align(y)
+            Assign("=", target, _) -> self.place_align(target)
+            Cast(_, y) -> if is_record(self.type_of(x)) && self.c.checker.cast_members.get(y.kind).is_none() then self.place_align(y) else own
+            _ -> own
+
+        min(own, at)
+    end place_align
 
     // How far a pointer to `t`, whose size is constant, moves by one.
     stride(self, t: CType) -> u64 = self.tables.stride(t).unwrap_or(0)
@@ -804,10 +861,12 @@ impl Lowerer
                 LV(self.object_addr(idx, e.span), ty, certain = self.is_certain(idx))
             StrLit(bytes, enc) -> LV(self.string_addr(bytes, enc), ty)
             Unary(op, p) ->
+                if is_part_op(op) then return self.part_lv(op, p)
+
                 if op != "*" then return LV(self.rv(e).v, ty)
 
                 LV(self.rv(p).v, ty)
-            Index(base, index) -> if is_vector(self.type_of(base)) then self.lane_lv(base, index, e) else LV(self.element_addr(base, index, e, false), ty)
+            Index(base, index) -> if is_vector(self.type_of(base)) then self.lane_lv(base, index, e) else LV(self.element_addr(base, index, e, false), ty, None, self.under(e))
             Member(base, name, arrow) -> self.member(base, name, arrow, e)
             Generic(_, _) -> self.lv(self.c.checker.selected(e))
             CompoundLit(_, init) ->
@@ -883,17 +942,14 @@ impl Lowerer
 
                 self.bit_lv(from.v, first, ty, bf)
             None ->
-                // A member of a packed record, or one `#pragma pack` capped, may sit below its type's
-                // alignment: it is accessed at what its record's alignment and its offset promise (D768).
-                var a = self.tables.records[id].align
-
-                while a > 1 && mb.offset % a != 0
-                    a /= 2
-
-                val under = if a < u64(self.align_of(ty)) then a else 0
-
-                LV(self.offset(from.v, mb.offset), ty, None, under)
+                LV(self.offset(from.v, mb.offset), ty, None, self.under(e))
     end member
+
+    // `LV.align` of the lvalue `e`: its alignment where that is below its type's, else 0.
+    private under(self, e: Expr) -> u64
+        val a = self.place_align(e)
+
+        if a < u64(self.align_of(self.type_of(e))) then a else 0
 
     // The bit-field `m`, a direct member of record `id`: the bytes holding it and its access unit.
     bit_field(self, id: usize, m: Member) -> BitField
@@ -1012,6 +1068,8 @@ impl Lowerer
 
         if op == "*" then return self.load_value(self.lv(e), e.span)
 
+        if is_part_op(op) then return self.part_value(op, x, e)
+
         if op == "++" || op == "--" then return self.incdec(op, x, true, e)
 
         if op == "!"
@@ -1062,8 +1120,13 @@ impl Lowerer
         if op == "+" then return v
 
         // `fneg` flips the sign bit and nothing else: of a zero, an infinity and a NaN too; of each
-        // part of a complex number.
-        if is_complex(v.ty) then return V(self.b.fun(ir.FuNeg, ir.fp_default(), v.v), v.ty, self.b.fun(ir.FuNeg, ir.fp_default(), v.im))
+        // part of a complex number. GNU's `~` of one is its conjugate: the imaginary part's alone. A
+        // complex integer's negation wraps (D2530).
+        if is_complex_int(v.ty)
+            return V(if op == "-" then self.b.neg(ir.OvWrap, v.v) else v.v, v.ty, self.b.neg(ir.OvWrap, v.im))
+
+        if is_complex(v.ty)
+            return V(if op == "-" then self.b.fun(ir.FuNeg, ir.fp_default(), v.v) else v.v, v.ty, self.b.fun(ir.FuNeg, ir.fp_default(), v.im))
 
         if is_fp(v.ty) then return V(self.b.fun(ir.FuNeg, ir.fp_default(), v.v), v.ty)
 
@@ -1323,7 +1386,7 @@ impl Lowerer
         // false.
         if is_floating(v.ty) then return self.b.fcmp(if want then ir.FpUne else ir.FpOeq, self.fenv(), v.v, self.float_value(v.ty, 0.0))
 
-        if is_fp(v.ty) then return self.complex_truth(v, want)
+        if is_fp(v.ty) || is_complex_int(v.ty) then return self.complex_truth(v, want)
 
         val zero = if is_ptr_like(v.ty) then self.b.null_ptr() else self.int_value(v.ty, 0)
 
@@ -1488,7 +1551,7 @@ impl Lowerer
             self.at(where)
 
             if is_record(t)
-                self.copy_whole(x.addr, v.v, t, true)
+                self.copy_whole(x.addr, v.v, t, true, min(self.place_align(target), self.place_align(value)))
 
                 return V(x.addr, t)
 
@@ -1557,7 +1620,7 @@ impl Lowerer
 
         val next = if is_ptr(t) then V(self.step(old.v, V(self.b.int(32, 1), t_int()), pointee(t), op == "--", e.span), t)
             else self.arith_of(if op == "++" then "+" else "-", old, V(self.int_value(t_int(), 1), t_int()), t, e.span)
-        val now = self.stored(x, self.conv(next, t, e.span), e.span)
+        val now = self.store_v(x, self.conv_v(next, t, e.span), e.span)
 
         if prefix then now else old
     end incdec
@@ -1706,6 +1769,12 @@ impl Lowerer
 
                 if fenv_builtin(n).is_some() then return self.fenv_call(n, args, e)
 
+                if n == COMPLEX_OF_PARTS
+                    val re = self.rv(args[0])
+                    val im = self.rv(args[1])
+
+                    return V(re.v, ret, im.v)
+
                 complex_builtin(n) match
                     Some((what, k)) -> return self.part_builtin(what, k, args[0], e)
                     None -> ()
@@ -1806,7 +1875,7 @@ impl Lowerer
                 // A `byval` argument is the address of a copy the call owns.
                 val copy = self.temp(pt)
 
-                self.copy_whole(copy, v.v, pt, false)
+                self.copy_whole(copy, v.v, pt, false, self.place_align(args[i]))
                 ops.push(copy)
 
                 val _ = regs.takes(self.tables, pt)
@@ -1854,6 +1923,7 @@ impl Lowerer
         if is_record(ret) then return V(dst, ret)
 
         if self.by_address(ret) then return V(self.load(LV(dst, ret), e.span), unqual(ret))
+        if is_complex_int(ret) then return self.load_complex(LV(dst, ret), e.span)
 
         if is_complex(ret) then return V(self.b.result(inst, 0), ret, self.b.result(inst, 1))
 
@@ -1865,7 +1935,7 @@ impl Lowerer
     // converted to the member the checker chose and read back as the first, through a slot of the
     // union's own, whose members all have one size.
     transparent_arg(*self, v: V, pt: CType, first: CType, arg: Expr) -> ir.ValueId
-        if is_record(v.ty) then return self.load(LV(v.v, first), arg.span)
+        if is_record(v.ty) then return self.load(LV(v.v, first, None, self.place_align(arg)), arg.span)
 
         val k = self.c.checker.transparent.get(arg.kind).unwrap_or(0)
         val mt = pt.kind match
@@ -1887,9 +1957,12 @@ impl Lowerer
     // - `signbit` is the sign bit, read from the value's bits (`bitcast`, `cmp.slt` zero), so a
     //   negative zero and a negative NaN have it;
     // - `fpclassify` selects among its five values by those tests, each value evaluated;
-    // - `isgreater` and its five kin compare in the common type.
+    // - `isgreater` and its five kin compare in the common type;
+    // - the others, and all of them but the comparisons where `FENV_ACCESS` is on, test the value's bits
+    //   as an integer (`class_test`), since a comparison of floating values raises invalid for a
+    //   signaling NaN whatever it is told to ignore, and these raise nothing (D2533).
     //
-    // The answer is an `int`, 0 or 1 but for `fpclassify`.
+    // The answer is an `int`, 0 or 1 but for `fpclassify` and `isinf_sign`.
     classify(*self, name: string, args: Buf[Expr], e: Expr) -> V
         var vs: Buf[V] = buf()
 
@@ -1916,17 +1989,41 @@ impl Lowerer
 
         // The classifications raise nothing, a signalling NaN's invalid included (IEEE 754 § 5.7.2), so
         // they ignore the flags wherever they are.
-        val x = vs[vs.len() - 1]
+        val x = if name == "__builtin_isfpclass" then vs[0] else signbit_kind(name) match
+            Some(k) -> V(self.conv(vs[0], t_float_of(k), e.span), t_float_of(k))
+            None -> vs[vs.len() - 1]
         val single = self.single(x.ty)
+
+        if name == "__builtin_isfpclass" then return self.truth_value(self.class_test(x, int(self.value_of(args[1]).unwrap_or(0))))
+
+        fp_classes(name) match
+            Some(mask) -> if self.strict || (mask & 3) == 1 || mask == 144 || mask == 96 then return self.truth_value(self.class_test(x, mask))
+            None -> ()
+
+        if name == "__builtin_isinf_sign"
+            val below = self.b.select(self.class_test(x, FP_NEG_INF), self.int_value(t_int(), -1), self.int_value(t_int(), 0))
+
+            return V(self.b.select(self.class_test(x, FP_POS_INF), self.int_value(t_int(), 1), below), t_int())
+
         val inf = self.float_value(x.ty, real.from_bits(0x7FF0_0000_0000_0000))
         val least = self.float_value(x.ty, if single then real(f32.from_bits(0x0080_0000)) else real.from_bits(0x0010_0000_0000_0000))
 
         if name == "__builtin_isnan" then return self.truth_value(self.b.fcmp(ir.FpUno, env, x.v, x.v))
 
-        if name == "__builtin_signbit"
+        if name == "__builtin_signbit" || signbit_kind(name).is_some()
             val bits: u32 = if single then 32 else 64
 
             return self.truth_value(self.b.cmp(ir.CcSlt, self.b.bitcast(self.m.int(bits), x.v), self.b.int(bits, 0)))
+
+        if self.strict && name == "__builtin_fpclassify"
+            var pick = self.conv(vs[4], t_int(), e.span)
+            // Each chosen over what the tests before it left: a subnormal over a zero, up to a NaN.
+            val tests = [(144, 3), (264, 2), (516, 1), (3, 0)]
+
+            for (mask, k) in tests
+                pick = self.b.select(self.class_test(x, mask), self.conv(vs[usize(k)], t_int(), e.span), pick)
+
+            return V(pick, t_int())
 
         val mag = self.b.fun(ir.FuAbs, env, x.v)
 
@@ -1951,6 +2048,61 @@ impl Lowerer
 
         V(self.b.select(self.b.fcmp(ir.FpUno, env, x.v, x.v), given[0], ordered), t_int())
     end classify
+
+    // Whether the floating value `x` is of one of the classes `mask` (`fp_class`), as an `i1`, found from its
+    // bits alone. Read as an unsigned integer they put the classes in order — zero, the subnormals, the
+    // normals, infinity, the signaling NaNs, the quiet NaNs, then the same with the sign set — so each run
+    // of classes side by side is one range test. Classes wanted whatever the sign are looked for in the
+    // bits below the sign.
+    class_test(*self, x: V, mask: int) -> ir.ValueId
+        val single = self.single(x.ty)
+        val width: u32 = if single then 32 else 64
+        val raw = self.b.bitcast(self.m.int(width), x.v)
+        val top = if single then 0x7FFF_FFFFu64 else 0x7FFF_FFFF_FFFF_FFFFu64
+        // Where each class above zero begins.
+        val starts: [5]u64 = if single then [1, 0x0080_0000, 0x7F80_0000, 0x7F80_0001, 0x7FC0_0000]
+            else [1, 0x0010_0000_0000_0000, 0x7FF0_0000_0000_0000, 0x7FF0_0000_0000_0001, 0x7FF8_0000_0000_0000]
+        val positive: [6]int = [64, 128, 256, 512, 1, 2]
+        val negative: [6]int = [32, 16, 8, 4, 1, 2]
+        var t = NO_VALUE
+
+        if mask == 0 then return self.b.int(1, 0)
+
+        if (mask & FP_ALL) == FP_ALL then return self.b.int(1, 1)
+
+        var even = true
+
+        for k in 0..<6
+            if ((mask & positive[k]) != 0) != ((mask & negative[k]) != 0) then even = false
+
+        val bits = if even then self.b.bit(ir.BwAnd, raw, self.b.int(width, i64.wrap(top))) else raw
+
+        for side in 0..<(if even then 1 else 2)
+            val classes = if side == 0 then positive else negative
+            val base = if side == 0 then 0u64 else top + 1
+            var k: usize = 0
+
+            while k < 6
+                if (mask & classes[k]) == 0 then
+                    k += 1
+                    continue
+
+                val lo = base + (if k == 0 then 0u64 else starts[k - 1])
+
+                while k < 6 && (mask & classes[k]) != 0
+                    k += 1
+
+                val hi = base + (if k == 6 then top else starts[k - 1] - 1)
+                val c = if lo == hi then self.b.cmp(ir.CcEq, bits, self.b.int(width, i64.wrap(lo)))
+                    else
+                        val from = if lo == 0 then bits else self.b.sub(ir.OvWrap, bits, self.b.int(width, i64.wrap(lo)))
+
+                        self.b.cmp(ir.CcUle, from, self.b.int(width, i64.wrap(hi - lo)))
+
+                t = if t == NO_VALUE then c else self.b.bit(ir.BwOr, t, c)
+
+        t
+    end class_test
 
     // The `i1` `t` as an `int`: 0 or 1.
     truth_value(*self, t: ir.ValueId) -> V = V(self.b.ext(false, self.value_type(t_int(), Span(0, 0)), t), t_int())
