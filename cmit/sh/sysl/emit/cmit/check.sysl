@@ -168,6 +168,36 @@ struct Typed
     ivalue: Option[BigInt] = None
 end Typed
 
+// What an expression that gives an object its whole value, as part of an initializer, is taken as there: the
+// object is initialized in place, and what the expression would make is never an object of its own (D2513).
+enum Placed
+    // A compound literal: the object takes its initializer.
+    PlList(init: Init)
+    // A cast to a union: the member numbered `member` takes the value of `value`.
+    PlMember(member: usize, value: Expr)
+end Placed
+
+// What the checker keeps for the initializers of static objects. A `Checker` holds it by reference: lowering
+// copies the checker's own fields at each level of a nested expression, so what is added there is host stack.
+struct Inits
+    // What the operand of each cast to a union is, converted, by the operand's identity.
+    cast_values: Map[&ExprKind, EInfo] = map()
+    // What each expression that initializes a static object or subobject whole, or an array, is taken as
+    // there, by its identity (D2513).
+    placed: Map[&ExprKind, Placed] = map()
+    // The address each pointer constant that points into no object is, `(int *)8`, as an unsigned integer of
+    // a pointer's width (`EInfo.place`, D2514).
+    addresses: Map[&ExprKind, BigInt] = map()
+    // The compound literals in a function that are the value of a static object's initializer, or an operand
+    // of it: theirs hold constants too.
+    static_literals: Map[&ExprKind, bool] = map()
+    // The constant the scalar initialized last was given, `None` where it was given none.
+    given: Option[EInfo] = None
+    // Whether the initializer expression checked last took the value of a compound literal or of an address
+    // for a constant: a static object's initializer may, a `constexpr` one's may not.
+    loose: bool = false
+end Inits
+
 // The parameters of the function a declarator declares, for its body: each with the symbol it was
 // declared as in the prototype's scope, and whether its declarator holds a `[*]`.
 struct ParamInfo
@@ -251,6 +281,8 @@ struct Checker
     transparent: Map[&ExprKind, usize] = map()
     // The member each cast to a union type gives its value to, by the operand's identity (D2496).
     cast_members: Map[&ExprKind, usize] = map()
+    // What static objects' initializers are taken as.
+    inits: &Inits = Inits()
     // The operands of `&` and `sizeof`, by identity: a `*p` among them reads nothing, so one through a
     // `void *` is not warned of.
     unread: Map[&ExprKind, bool] = map()
@@ -781,7 +813,8 @@ impl Checker
     // found as this record's (`TypeTables.find_member`). It is laid out where a named member of its
     // type would be, `_Alignas` included, and no name may be declared twice across the levels. When
     // this record is one (`self.anonymous`), it may end in a flexible array member with no named
-    // member before it, the enclosing struct ending in it and holding another (DR 502).
+    // member before it, the enclosing struct ending in it and holding another (DR 502). A union may have
+    // such arrays as members, and a struct or union hold a record with one (D2517, `holds_flexible`).
     //
     // `rules` adds GCC's and clang's layout controls (D768, D2490, D2491), which `Layout` follows: a
     // `packed` record lays its members out as Bitty8 does every record, `#pragma pack(n)` caps each
@@ -856,9 +889,7 @@ impl Checker
 
                 if !inner.complete then continue
 
-                if inner.flexible && (rec.is_union || i + 1 < ms.len()) then
-                    self.err(md.span, "an anonymous struct ending in a flexible array member must be the last member of a struct")
-                    continue
+                if inner.flexible then self.holds_flexible("", base, i + 1 == ms.len(), rec.is_union, md.span)
 
                 named += names.len()
 
@@ -875,7 +906,7 @@ impl Checker
                 if inner.flexible then
                     rec.flexible = true
 
-                    if !anonymous && named < 2 then
+                    if !anonymous && !rec.is_union && !inner.is_union && i + 1 == ms.len() && named < 2 then
                         val last = names[names.len() - 1]
 
                         self.extension(last.span, s"flexible array member '${last.name}' in otherwise empty struct is a GNU extension")
@@ -925,10 +956,15 @@ impl Checker
                     self.err(dd.span, "fields must have a constant size: 'variable length array in structure' extension will never be supported")
                     continue
 
-                val flexible = !rec.is_union && last && dd.ty.kind is TArray(_, None, None)
+                // Any member of a union may be one, as clang and GCC have it (D2517).
+                val flexible = (rec.is_union || last) && dd.ty.kind is TArray(_, None, None)
 
-                if flexible && named == 0 && !anonymous then
+                if flexible && rec.is_union then
+                    self.extension(dd.span, s"flexible array member '${dd.name}' in a union is a GNU extension")
+                elif flexible && named == 0 && !anonymous then
                     self.extension(dd.span, s"flexible array member '${dd.name}' in otherwise empty struct is a GNU extension")
+
+                if dd.folded then self.pedwarn(dd.span, "variable length array folded to constant array as an extension")
 
                 if !flexible && !self.tables.is_complete(dd.ty) then
                     self.err(dd.span, s"member '${dd.name}' has the incomplete type '${self.show(dd.ty)}'")
@@ -938,7 +974,8 @@ impl Checker
                     dd.ty.kind match
                         TRecord(rid) ->
                             if self.tables.records[rid].flexible then
-                                self.err(dd.span, s"member '${dd.name}' is a struct ending in a flexible array member")
+                                self.holds_flexible(dd.name, dd.ty, last, rec.is_union, dd.span)
+                                rec.flexible = true
                         _ -> ()
 
                 item.width match
@@ -1005,6 +1042,18 @@ impl Checker
 
         if rec.size > self.object_limit() then self.err(at, s"the record is too large for the ${self.address_bits()}-bit address space")
     end define_members
+
+    // The member `name` at `at` is of the type `t`, a struct or union with a flexible array member: silent in
+    // a union and at the end of a struct, though C lets neither hold one (§6.7.2.1p3), and warned of before
+    // another member, whose bytes the array's elements would share. clang's words (D2517).
+    private holds_flexible(*self, name: string, t: CType, last: bool, in_union: bool, at: Span)
+        if in_union then return
+
+        if last then
+            self.extension(at, s"'${name}' may not be nested in a struct due to flexible array member")
+        else
+            self.pedwarn(at, s"field '${name}' with variable sized type '${self.show(t)}' not at the end of a struct or class is a GNU extension")
+    end holds_flexible
 
     // The width of the bit-field `dd` from `w`, or `None` after a diagnostic.
     private bit_width(*self, dd: Declared, w: Expr) -> Option[u64]
@@ -1490,6 +1539,12 @@ impl Checker
                     self.err(d.span, s"an array of the incomplete type '${self.show(t)}'")
                     return self.derive(inner, t_error(), is_param, out)
 
+                t.kind match
+                    TRecord(rid) ->
+                        if self.tables.records[rid].flexible then
+                            self.extension(d.span, s"'${self.show(t)}' may not be used as an array element due to flexible array member")
+                    _ -> ()
+
                 var len: Option[u64] = None
                 var vla: Option[usize] = None
 
@@ -1684,7 +1739,7 @@ impl Checker
             self.dep_depth += item_dep
 
             if inferred then
-                self.infer_auto(d, item) match
+                self.infer_auto(d, item, file_scope || storage == "static") match
                     Some(r) ->
                         val (t, v) = r
 
@@ -1733,7 +1788,8 @@ impl Checker
                     self.err(d.specs.thread_span, "'_Thread_local' variables must have global storage")
                     thread = false
 
-            if file_scope && dd.folded then
+            // In a block an array clang could make a variable-length one is taken as that, in silence.
+            if dd.folded && (file_scope || storage == "static" || storage == "extern" || (item.init.is_some() && storage != "typedef")) then
                 self.pedwarn(dd.span, "variable length array folded to constant array as an extension")
 
             if !is_func(dd.ty) then
@@ -1863,7 +1919,7 @@ impl Checker
     // a declarator of pointers, `auto *p = &x`, what the pointers point to. Answers it with the
     // initializer's checked value, converted unless it is a struct or union, or `None` after a refusal.
     // Each refusal takes clang's text.
-    private infer_auto(*self, d: Declaration, item: InitDeclarator) -> Option[(CType, EInfo)]
+    private infer_auto(*self, d: Declaration, item: InitDeclarator, is_static: bool) -> Option[(CType, EInfo)]
         var depth = 0
         var inner = item.decl
 
@@ -1899,7 +1955,7 @@ impl Checker
 
         self.auto_pending = Some((name, self.syms.len()))
 
-        val raw = self.expr(e)
+        val raw = self.init_expr(e, is_static)
 
         self.auto_pending = None
 
@@ -2003,7 +2059,7 @@ impl Checker
                 None -> ()
 
             a.value match
-                Some(e) -> self.typed_constant(e, "an alignment") match
+                Some(e) -> self.typed_constant(e, "an alignment", strict = true) match
                     Some(c) ->
                         val (n, ty) = c
                         // An unsigned value past `LLONG_MAX` reads as negative (`Target.wrap`).

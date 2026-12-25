@@ -85,7 +85,8 @@ first group another way (D2100); the second has no stand-in.
 - Wide string literals on Darwin (rows 4 and 5): done since (D2325). Wide literals are decoded and laid
   out at the target's `wchar_t` width, 32 bits on Darwin and 16 on Bitty8. The suite has not been run
   again.
-- An integer converted to a pointer in a static initializer (row 6).
+- An integer converted to a pointer in a static initializer (row 6): done since (D2514). The suite has not
+  been run again.
 - *(Done, D2350–D2356.)* D2102's known limit, a store through a named union member of a union, and the
   IR question it left, whether a load of a partly poison integer should be poison bitwise: a
   `load.indet` keeps every written byte, and the front end's freezes are gone.
