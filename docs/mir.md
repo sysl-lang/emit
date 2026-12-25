@@ -492,6 +492,31 @@ own, and a move from slot to slot has a register because the plan leaves one. An
 only where its branch has other targets and there is something to do. A parameter nothing reads is dropped.
 Where a bank has no register that a call keeps, what lives across a call is in memory while it runs.
 
+### Constants out of loops
+
+**Decided (Claude, 2026-12-24, D2544; `backend/hoist.sysl`).** Selection makes a constant's register where the
+constant is read. At `-O1` and above a pass over selected MIR, before allocation, makes the constants of
+loops once, before them: an address (`adr @g`), a number with no immediate form, a chain such as `movk` over `movz`. The
+stage it ends is the **hoisted MIR**, checked by the MIR verifier and by the survival check.
+
+- A **constant** has no effects, touches no machine state, has no fixed result register and reads only constants, so it may run
+  anywhere.
+- It moves only for a read that takes a register of any number. A read in a fixed register, or one tied to a result, takes a
+  copy anyway.
+- Loops are taken outermost first. The new place is the end of the nearest block that dominates the loop's head and is in
+  no loop the head is not in.
+- It moves only while every point it would then live through has a register to spare in its part of the file, two kept
+  back. Across a call that is a register the function saves, which only a constant of two instructions or more is worth
+  (`Stages.constant_cost`), and only one a call keeps whole: a 128-bit vector would wait in memory (D2506).
+- A file with registers made of others is left alone: nothing lives there in a register from block to block (D1571).
+
+### Branches past empty blocks
+
+**Decided (Claude, 2026-12-24, D2547; `backend/straight.sysl`).** At `-O1` and above, once a function is framed, a branch
+to a block that is only a jump goes to where the block goes, and the block leaves the body. What the block had as
+parameters each branch passes on. The entry stays, and so does a block that an operation goes to by its address
+(`Stages.names_blocks`: `br.label`'s labels). A loop whose way back needed no moves then ends in one branch.
+
 **Machine state is values (D992, D1180–D1185; `backend/state.sysl`).** Each instruction uses and
 defines units of state (`nzcv.z`, Bitty8's `f.c`) as **implicit operands**, derived from its form's
 effects and never stored or printed. A read is a use, a set is a definition, and a clobber is the

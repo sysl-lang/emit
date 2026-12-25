@@ -1,0 +1,241 @@
+module sh.sysl.emit.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sh.sysl.emit.ir.*
+
+// Effect summaries (`docs/optimizer.md § (e)`, D267, D2541): what calling each function may do, read off
+// its body and stored on it as the `effects` a call of it has.
+//
+// **What a body does** is what its operations do, less what no caller can see:
+//
+// - an access to a slot of the function's own, whose life ends with the call;
+// - a read of a `constant` global this module defines for good, which reads the same always;
+// - what a load exposes where the slot or the global it reads never held a pointer;
+// - the transfers of control within the body.
+//
+// A call adds its callee's summary and what passing its arguments does (`Sig.passing`). A call of an address
+// adds everything.
+//
+// **`control`** is left out where the function always returns or traps: its flow graph has no cycle, it is not
+// part of a recursion, and every function it calls returns. A loop is not followed further than that.
+//
+// **Whose body counts.** A `weak` function's says nothing, since the link may keep another definition, and a
+// declaration has none: each keeps the effects it was declared with. Every other function's summary is
+// what its body does and its declaration allows. A summary stays true of what the passes make of the
+// function, since they add no behaviour, so none is worked out again after a pass.
+
+// The effects a call may have and still give the same results as an equal call before it, where no memory
+// it reads was written between (D2542).
+val EFF_COMPUTES: Effects = EFF_TRAPS | EFF_CONTROL | EFF_READS | EFF_EXPOSES
+
+// Whether `op` only moves control about inside its function, whose callers see none of it.
+private moves_within(op: Op) -> bool = op match
+    OpIf -> true
+    OpLoop -> true
+    OpBlock -> true
+    OpBr -> true
+    OpBrIf -> true
+    OpSwitch -> true
+    OpBrLabel -> true
+    OpRet -> true
+    OpUnreachable -> true
+    OpYield -> true
+    OpBreak(_) -> true
+    OpContinue(_) -> true
+    _ -> false
+
+// By slot of `f`: whether a pointer, or bytes that may hold one, may be written to it by a use of its
+// address the summary follows, or its address leaves what the summary follows.
+private pointers_in(m: &Module, f: &Function) -> Buf[bool]
+    var out: Buf[bool] = buf_filled(f.slots.len(), false)
+
+    for a in escapes_of(m, f)
+        if usize(a) < out.len() then out[usize(a)] = true
+
+    for k in 0..<f.insts.len()
+        val i = InstId(u32(k))
+        val at = f.inst_at(i).op match
+            OpStore(_, _) -> if m.holds_ptrs(f.type_of(f.arg(i, 0))) then alloc_key(m, f, f.arg(i, 1)) else NONE
+            OpCopy(_, _) -> alloc_key(m, f, f.arg(i, 0))
+            _ -> NONE
+
+        if at != NONE && usize(at) < out.len() then out[usize(at)] = true
+
+    out
+end pointers_in
+
+// Whether global `g` is `constant` and this module's definition of it is the one that is read.
+private fixed_constant(g: Global) -> bool
+    val stays = g.linkage match
+        LkInternal -> true
+        LkExport -> true
+        _ -> false
+
+    g.constant && stays && !g.is_extern()
+
+// Whether `g`'s initialiser holds no address.
+private holds_no_address(m: &Module, g: Global) -> bool
+    val lone = g.init match
+        Some(c) -> !(m.const_at(c) is CAddr(_, _, _)) && !(m.const_at(c) is CLabelDiff(_, _, _, _))
+        None -> true
+
+    if !lone then return false
+
+    g.pieces match
+        Some(ps) ->
+            for p in ps
+                p.value match
+                    PvConst(c) -> if m.const_at(c) is CAddr(_, _, _) || m.const_at(c) is CLabelDiff(_, _, _, _) then return false
+                    _ -> ()
+        None -> ()
+
+    true
+end holds_no_address
+
+// What reading through address `v` of `f` does that a caller sees, of `e`, the effects of the reading
+// operation; `held` is `pointers_in`.
+private reading(m: &Module, f: &Function, v: ValueId, e: Effects, held: Buf[bool]) -> Effects
+    val a = alloc_key(m, f, v)
+
+    if a == NONE then return e
+
+    if usize(a) < held.len() then return if held[usize(a)] then e & ~EFF_READS else e & ~(EFF_READS | EFF_EXPOSES)
+
+    val g = m.globals[usize(a) - held.len()]
+
+    if !fixed_constant(g) then return e
+
+    if holds_no_address(m, g) then e & ~(EFF_READS | EFF_EXPOSES) else e & ~EFF_READS
+end reading
+
+// Whether address `v` of `f` is in one of its slots.
+private own(m: &Module, f: &Function, v: ValueId) -> bool
+    val a = alloc_key(m, f, v)
+
+    a != NONE && usize(a) < f.slots.len()
+
+// What operation `i` of `f` does that `f`'s caller sees, where function `g` does what `known[g]` says.
+private seen(m: &Module, f: &Function, i: InstId, known: Buf[Effects], held: Buf[bool]) -> Effects
+    val x = f.inst_at(i)
+
+    if moves_within(x.op) then return 0
+
+    x.op match
+        OpCall(g) -> known[g.ix()] | m.sig_at(m.func_at(g).sig).passing()
+        OpTailCall(g) -> known[g.ix()] | m.sig_at(m.func_at(g).sig).passing()
+        OpLoad(_, _, volatile, _) ->
+            val e = m.inst_effects(f, i)
+
+            if volatile then e else reading(m, f, f.arg(i, 0), e, held)
+        OpStore(_, volatile) -> if !volatile && own(m, f, f.arg(i, 1)) then 0 else m.inst_effects(f, i)
+        OpFill(_) -> if own(m, f, f.arg(i, 0)) then 0 else m.inst_effects(f, i)
+        // What it gives depends on what was exposed before it, by this thread or another, so a function that
+        // does it keeps its place among whatever may expose: `sync` says so, and `exposes` without it is
+        // said only of a function that adds to the set.
+        OpPtrFromExposed(_) -> EFF_EXPOSES | EFF_SYNC
+        OpCopy(_, _) -> (if own(m, f, f.arg(i, 0)) then 0 else EFF_WRITES) | reading(m, f, f.arg(i, 1), EFF_READS, held)
+        _ -> m.inst_effects(f, i)
+end seen
+
+// Whether a path of `f` may come round to where it was.
+private cyclic(f: &Function) -> bool
+    // A computed jump may go to any label, in any order.
+    for x in f.insts
+        if x.op == OpBrLabel then return true
+
+    val g = flow_of(f)
+    // The nodes a path reaches, and for each on the current path how many of its successors were followed.
+    var seen: Buf[bool] = buf_filled(g.len(), false)
+    var on: Buf[bool] = buf_filled(g.len(), false)
+    var walk: Buf[(u32, usize)] = buf()
+
+    walk.push((0, 0))
+    seen[0] = true
+    on[0] = true
+
+    while !walk.is_empty()
+        val top = walk.len() - 1
+        val (n, k) = walk[top]
+
+        if k == g.succs[usize(n)].len()
+            on[usize(n)] = false
+            walk.pop()
+            continue
+
+        walk[top] = (n, k + 1)
+
+        val to = g.succs[usize(n)][k]
+
+        if on[usize(to)] then return true
+
+        if !seen[usize(to)]
+            seen[usize(to)] = true
+            on[usize(to)] = true
+            walk.push((to, 0))
+
+    false
+end cyclic
+
+// Whether a body of `f` says what a call of `f` does: it has one, and the link keeps it.
+private speaks(f: &Function) -> bool = f.is_defined() && f.linkage != LkWeak
+
+// What a call of each function of `m` may do, by function, callees first.
+summaries_of(m: &Module) -> Buf[Effects]
+    val edges = call_edges(m, true)
+    val (comps, _) = components(edges)
+    var known: Buf[Effects] = buf()
+
+    for f in m.funcs
+        known.push(f.effects)
+
+    for members in comps
+        val recursive = members.len() > 1 || edges[usize(members[0])].contains(members[0])
+        var held: Buf[Buf[bool]] = buf()
+
+        // A recursion does what its members' own operations do: each starts at nothing and gains until none
+        // does. It may never return, whatever its members say.
+        for f in members
+            val g = m.funcs[usize(f)]
+
+            held.push(if speaks(g) then pointers_in(m, g) else buf())
+
+            if speaks(g) then known[usize(f)] = g.effects & (if recursive || cyclic(g) then EFF_CONTROL else 0)
+
+        var more = true
+
+        while more
+            more = false
+
+            for k in 0..<members.len()
+                val f = usize(members[k])
+                val g = m.funcs[f]
+
+                if !speaks(g) then continue
+
+                var e = known[f]
+
+                for b in g.blocks
+                    for i in b.insts
+                        e = e | seen(m, g, i, known, held[k])
+
+                e = e & g.effects
+
+                if e != known[f]
+                    known[f] = e
+                    more = recursive
+
+    known
+end summaries_of
+
+// Every function of `m` given its summary; how many now say less than they did.
+summarise(m: &Module) -> usize
+    val known = summaries_of(m)
+    var n: usize = 0
+
+    for k in 0..<m.funcs.len()
+        if known[k] != m.funcs[k].effects
+            m.funcs[k].effects = known[k]
+            n += 1
+
+    n
+end summarise

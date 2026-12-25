@@ -253,3 +253,67 @@ loop's start from the outer counter, which the cost now counts (D952). `bytes` i
 end-pointer test (`strb`, `cmp`, `b.eq`, `add`, `b`). The end pointer `p + (n - 1)` is worked out once
 before the loop, and those three instructions are the 8 bytes. That trades bytes for time, and the
 loop phase takes it by its cost model.
+
+## What loops do over and over — 2026-12-24
+
+Calls that only compute out of loops (D2541–D2543, D2546), constants out of loops (D2544), an `if` that picks as a
+`csel` (D2545) and branches past empty blocks (D2547), against the base `71868ef`. Cycles and retired instructions
+are `/usr/bin/time -l`'s, in millions, the median of seven runs.
+
+| `-O1` | cycles before | after | clang -O1 | instructions before | after | clang -O1 | size before | after | clang -O1 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bits` | 588 | 570 | 313 | 2214 | 2110 | 1118 | 408 | 400 | 260 |
+| `bytes` | 473 | 454 | 313 | 2375 | 1997 | 933 | 676 | 660 | 476 |
+| `collatz` | 636 | 583 | 449 | 1211 | 1213 | 945 | 248 | 240 | 204 |
+| `crc32` | 924 | 922 | 734 | 2162 | 1610 | 1197 | 488 | 464 | 444 |
+| `fib` | 379 | 380 | 180 | 1167 | 1167 | 751 | 256 | 252 | 244 |
+| `interp` | 791 | 729 | 452 | 5273 | 4430 | 2793 | 640 | 620 | 548 |
+| `matmul` | 493 | 523 | 522 | 2690 | 2667 | 2348 | 472 | 460 | 432 |
+| `queens` | 418 | 143 | 358 | 771 | 262 | 668 | 436 | 656 | 348 |
+| `sieve` | 707 | 577 | 450 | 3256 | 2234 | 1427 | 380 | 324 | 380 |
+| `smallarr` | 120 | 114 | 91 | 204 | 201 | 124 | 360 | 356 | 276 |
+| `sort` | 656 | 657 | 608 | 762 | 737 | 717 | 784 | 772 | 708 |
+| `strhash` | 762 | 759 | 759 | 2485 | 2064 | 1724 | 476 | 452 | 380 |
+| `swap` | 30 | 31 | 42 | 167 | 165 | 108 | 384 | 380 | 288 |
+| `trees` | 796 | 802 | 656 | 3168 | 3168 | 2329 | 588 | 592 | 456 |
+| `vec3` | 55 | 62 | 64 | 152 | 140 | 148 | 304 | 296 | 280 |
+| geometric mean, or total | 1.26× | 1.16× | 1.00× | 1.53× | 1.29× | 1.00× | 6,900 | 6,924 | 5,724 |
+
+| `-O2` | cycles before | after | clang -O2 | instructions before | after | clang -O2 | size before | after | clang -O2 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bits` | 584 | 577 | 294 | 2213 | 2110 | 1117 | 408 | 400 | 252 |
+| `bytes` | 474 | 452 | 218 | 2375 | 1998 | 377 | 676 | 660 | 1,052 |
+| `collatz` | 634 | 589 | 453 | 1210 | 1213 | 946 | 248 | 240 | 196 |
+| `crc32` | 923 | 923 | 703 | 2161 | 1609 | 822 | 488 | 464 | 612 |
+| `fib` | 382 | 381 | 207 | 1168 | 1167 | 890 | 256 | 252 | 256 |
+| `interp` | 799 | 750 | 447 | 5274 | 4431 | 2792 | 640 | 620 | 540 |
+| `matmul` | 496 | 524 | 324 | 2690 | 2668 | 994 | 472 | 460 | 540 |
+| `queens` | 424 | 142 | 120 | 772 | 261 | 231 | 436 | 656 | 612 |
+| `sieve` | 702 | 573 | 365 | 3256 | 2231 | 1067 | 380 | 324 | 964 |
+| `smallarr` | 120 | 117 | 90 | 204 | 202 | 123 | 360 | 356 | 268 |
+| `sort` | 659 | 659 | 612 | 763 | 738 | 715 | 784 | 772 | 652 |
+| `strhash` | 764 | 760 | 757 | 2486 | 2064 | 1723 | 476 | 452 | 372 |
+| `swap` | 30 | 47 | 42 | 166 | 165 | 108 | 384 | 380 | 280 |
+| `trees` | 798 | 799 | 656 | 3167 | 3168 | 2391 | 588 | 592 | 788 |
+| `vec3` | 61 | 59 | 65 | 152 | 140 | 148 | 304 | 296 | 272 |
+| geometric mean, or total | 1.47× | 1.37× | 1.00× | 1.90× | 1.61× | 1.00× | 6,900 | 6,924 | 7,656 |
+
+Each level is set beside clang's same level. At `-O1` the mean goes from 1.26 to 1.16 times clang's cycles, and at `-O2` from
+1.47 to 1.37. `queens`, which made its calls again on every trip, takes 0.40 of `clang -O1`'s cycles and 1.18 of `clang -O2`'s.
+Furthest behind now are `fib` (2.1×) and `bits` (1.8×) at `-O1`, and `bytes` (2.1×) and `bits` (2.0×) at `-O2`. EMIT's two levels
+give each of these programs code of the same size and nearly the same instruction count, so the second table's wider gap is
+what `clang -O2` does beyond its `-O1`.
+
+Compiling the fifteen takes 623 ms where it took 591 at `-O1` and 615 where it took 590 at `-O2` (clang: 669 and 710), the best of
+five each. Every set of runs had it three to five percent more.
+
+**`swap` takes about 31 or about 47 million cycles, before the change and after it.** Six measurements of the code after gave 47, 33, 31,
+29, 31 and 47, and five of the code before 47, 31, 46, 30 and 30, for the same instructions each time. Its 30 and 47 in the second
+table are that and no change of the code's speed.
+
+**Where a loop lands moves its cycles by up to a fifth.** `matmul` reads as slower above, and `bits` did in an earlier set of runs, though `matmul`'s
+inner loop is the same eight instructions. Linked after 0 to 15 words of padding, the least of three runs at each
+place, `matmul` took 398 to 495 before and 397 to 513 after, with medians of 476 and 473; `bits`' medians are 546 and
+553, `smallarr`'s 113 and 112, `vec3`'s 56 and 56. So a difference of one placement says little on this
+processor, and a claim of a few percent needs the sweep. The fast places of `matmul` are those where its loop begins four bytes
+past a multiple of eight, in both builds; what in the loop wants that is not established.
