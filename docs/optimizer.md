@@ -1071,8 +1071,11 @@ parameter. What it decides is about memory alone:
 - **Which locations** (D2446): an address the loop does not change, of one type, where every other access of
   the loop is apart by rules 1, 2, 3 or 5 below or both only read. Volatile and atomic accesses, fences, calls and
   exposes block all but a slot whose address never escapes. A `slot.end` (D2554) is a write of its slot to a
-  location the loop stores, whose store after the loop would come too late, and nothing to one it only reads
-  (D2560).
+  location the loop stores, whose store after the loop would come too late (D2560). To one it only reads by plain
+  loads it is nothing: after it they give poison, and any value will do for that. A `load.indet` gives some value
+  there, never the poison the slot may have held, so the end is a write to a location read by one, if its address may
+  be the function's own into that slot. A pointer that came from memory or a call is dead after the end, and is carried
+  past it (**Decided (Claude, 2026-12-25, D2657)**).
 - **The store after** (D2447) is made on each way out, only where the loop stored. If only some paths there did,
   an `i1` beside the value says which, and the store is under an `if`. So a loop that stores nothing writes
   nothing: the memory may be read-only or another thread's. A location this thread stored just before the loop needs no flag.

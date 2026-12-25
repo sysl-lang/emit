@@ -19106,3 +19106,35 @@ and a slot never given away may have none. *`freeze` what is stored* — a calle
 *An end on each edge where a life is over* — needs edges split, for the few slots that now keep their own place.
 **Why:** an end is what says that bytes are nobody's, and costs no instruction. D2554 said that leaving an end out only
 says less; that is so of a front end's, and not of a pass that deletes one.
+**From C:** what cmit makes poison of is undefined in C already — an overflow, a shift too far, a read of an
+uninitialized local whose address is never taken — so no C program of defined behaviour is known to show the fault. The
+IR defines such a program, and another front end may write one; the fault is of the IR's own rules.
+
+## D2656. A slot aligned above the stack that ends has storage of its own
+*2026-12-25 · `legal/…/align.sysl` · `mir.md` § Legalisation · Decided (Claude, 2026-12-25, D2656) · narrows D2553*
+
+**Question:** the slots aligned above the stack's alignment shared `$aligned`, and the end of each was deleted. Reused
+round a loop, one then read by a `load.indet` the poison its last trip stored (D2655).
+**Choice:** a slot some `slot.end` names has its own storage, A − S bytes larger than it, and its ends end that. The
+rest share `$aligned` as before.
+**Alternatives:** *an end of part of a slot* — exact, and no padding for each slot; but it is a new form of the
+operation, which every pass, the interpreter and the text form must know, for a rare kind of slot. *End
+`$aligned` where none in it is live* — `share`'s analysis again, before `share`, and no answer where two lives
+overlap. *Keep one storage for a slot no loop reuses* — its bytes would be right, but a `goto` back is a loop too,
+and the rule would need the flow.
+**Why:** it costs at most A − S bytes and four instructions at the entry for each such slot, and no pass learns anything.
+**Revisit when** a program with many over-aligned locals shows the stack it costs.
+
+## D2657. The end of a slot disturbs a location read by `load.indet`, if the pointer may be the function's own into it
+*2026-12-25 · `opt/…/carry.sysl` (`block`), `share.sysl` (`lives_of`) · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-25, D2657) · corrects D2560*
+
+**Question:** D2560 held a location the loop only reads in a register past a `slot.end`, because after an end the value
+read before is as good as any. Is it?
+**Choice:** for a plain load, yes: what it reads there is poison. For a `load.indet`, no: it gives some value, and the value
+read before may be poison that was stored. So the end counts as a write where the location is read by one and
+its address may be reached from an `addr` of that slot through this function's own operations.
+**Alternatives:** *every end a write to what a `load.indet` reads* — cmit reads nearly everything by one, so D2560's
+gain would go: one array declared in a loop's body would keep all that is read through loaded pointers in memory.
+*Only a pointer known to be into the slot* — a `select` of two pointers is known to be into neither.
+**Why:** a pointer that came back from memory or a call was given away, and D2554 makes it dead at the end: reading
+through it after is undefined, so there is no later read to be wrong. That is all of the case D2560 was made for.

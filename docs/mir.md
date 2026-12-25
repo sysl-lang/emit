@@ -105,7 +105,8 @@ must give the same results.
 pointer always has, and A what a slot asks for. The slots of a function with A > S share one slot of
 alignment S, `$aligned`, sorted by alignment and then size and A − S bytes larger than they need (A the
 largest). The entry computes `ptr.with_addr %p, (ptr.addr %p + (A − S)) & −A` once, and each slot is a
-`ptr.add` from it. An `alloca` with A > S allocates A − S bytes more and answers the aligned address the
+`ptr.add` from it. One that some `slot.end` names is instead alone in storage of its own, aligned the same way, so
+that its end stays (**Decided (Claude, 2026-12-25, D2656)**). An `alloca` with A > S allocates A − S bytes more and answers the aligned address the
 same way; a size too near the top of the address space for that is clamped, never wrapped, so it fails
 where the original would. A size narrower than an address is zero-extended first. The result is ordinary
 IR: the interpreter runs it, and no target writes anything for it. A table whose `slot_align` is 0 places
