@@ -32,6 +32,10 @@ import sh.sysl.emit.ir.*
 // any harm; where the later is a store and a `noalias` promise parts them, a program that could tell was
 // undefined already (D2330); and anywhere else a test before the loop compares the bytes the two reach.
 //
+// **What is known already** is not tested. Where the number of trips is, the loop of vectors stands alone, and what is
+// left over is a loop of a number of trips that can be read off it, or nothing. Neither loop is one to do this to
+// again (`in_vectors`, D2569).
+//
 // **Judged by its count** (D2564): the operations the target does on registers, as the target's own table
 // prices them (`VecCosts`), against `n` times the scalar ones they stand for. A loop holding an operation the
 // target has no instruction for is left as it was.
@@ -1302,8 +1306,81 @@ private struct Widener
                 _ -> ()
     end body
 
+    // Writes the loop of vectors in the block `at`, the parameters starting as `inits` and its counter ending at `stop`:
+    // what each parameter comes to, a reduction folded into one value. The counter's is `stop` itself, so that a
+    // number known before the loop is known after it.
+    private rounds(*self, inits: Buf[ValueId], stop: ValueId) -> Buf[ValueId]
+        val loc = self.loc
+        val np = self.w.params.len()
+        val c = self.w.count
+        val ahead = self.at
+        var starts: Buf[ValueId] = buf()
+        var ts: Buf[TypeId] = buf()
+
+        for k in 0..<np
+            starts.push(self.w.params[k] match
+                WpStep(_, _) -> inits[k]
+                WpFold(w) -> self.started(w, inits[k]))
+            ts.push(self.g.type_of(starts[k]))
+
+        val round = self.g.inst(ahead, OpLoop, starts.view(), ts.view(), [], 1, "", loc)
+        val into = self.g.inst_at(round).region(0)
+        val b = self.g.block(into, ts.view(), "")
+        var nexts: Buf[ValueId] = buf()
+
+        self.at = b
+
+        for k in 0..<np
+            val v = self.g.block_at(b).param(u32(k))
+
+            if self.w.params[k] is WpFold(_) then self.vecs.put(u32(self.param(k)), u32(v))
+            else self.lane0.put(u32(self.param(k)), u32(v))
+
+        self.body()
+
+        for k in 0..<np
+            nexts.push(self.w.params[k] match
+                WpStep(s, _) -> self.moved_by(self.g.block_at(b).param(u32(k)), s * i64(self.w.lanes))
+                WpFold(_) -> self.wide(self.next(k)))
+
+        self.loc = loc
+
+        val leave = self.g.inst(b, OpIf, [self.make(OpCmp(CcEq), [nexts[usize(c.param)], stop])], [], [], 1, "", loc)
+        val arm = self.g.block(self.g.inst_at(leave).region(0), [], "")
+
+        self.g.inst(arm, OpBreak(into), nexts.view(), [], [], 0, "", loc)
+        self.g.inst(b, OpContinue(into), nexts.view(), [], [], 0, "", loc)
+        self.at = ahead
+
+        var ends: Buf[ValueId] = buf()
+
+        for k in 0..<np
+            val v = self.g.inst_at(round).result(u32(k))
+
+            ends.push(self.w.params[k] match
+                WpStep(_, _) -> if u32(k) == c.param then stop else v
+                WpFold(w) -> self.finished(w, v))
+
+        ends
+    end rounds
+
+    // Writes the loop as it was, in the block `at`, from `given`: what it leaves with, of types `rs`.
+    private one_by_one(*self, given: Buf[ValueId], rs: Buf[TypeId]) -> Buf[ValueId]
+        val at = self.at
+        val scalar = self.g.inst(at, OpLoop, given.view(), rs.view(), [], 1, self.f.region_at(self.w.region).label, self.loc)
+        var out: Buf[ValueId] = buf()
+
+        self.p.region(self.w.region, self.g.inst_at(scalar).region(0))
+
+        for k in 0..<rs.len()
+            out.push(self.g.inst_at(scalar).result(u32(k)))
+
+        out
+
     // Writes the loop, or nothing that counts and answers false where no trips could be done at once. On the way
-    // each part of it is counted, and `w.why` says why it was given up, if it was.
+    // each part of it is counted, and `w.why` says why it was given up, if it was. What is known already is not
+    // tested: where the number of trips is, the loop of vectors stands alone, and the one after it goes round a
+    // number of times that can be read off it, or is not written.
     write(*self) -> bool
         val x = self.f.inst_at(self.w.at)
         val loc = x.loc
@@ -1337,12 +1414,29 @@ private struct Widener
         val c = self.w.count
         val far = self.shifted(ShShl, done, c.shift)
         val stop = self.moved(inits[usize(c.param)], if c.down then self.minus(self.int(ct, 0), far) else far)
-        var go = self.int(bool, 1)
-
-        for k in 0..<self.needs.len()
-            go = if k == 0 then self.needs[k] else self.make(OpBit(BwAnd), [go, self.needs[k]])
-
         val out = self.at
+
+        if self.needs.is_empty()
+            val ends = self.rounds(inits, stop)
+            val none_left = self.true_already(self.make(OpCmp(CcEq), [done, trips]))
+            val results = if none_left then self.left_with(ends) else self.one_by_one(ends, rs)
+
+            // The loop as it was is not written again, so what only it held is gone.
+            if none_left then drop_inst_locs(self.g, self.f, self.w.at)
+
+            self.p.at = out
+
+            // One of them may be a value that has its own name.
+            for k in 0..<x.nresults
+                self.p.vals[x.result(k).ix()] = u32(results[usize(k)])
+
+            self.judge()
+            return true
+
+        var go = self.needs[0]
+
+        for k in 1..<self.needs.len()
+            go = self.make(OpBit(BwAnd), [go, self.needs[k]])
 
         ts.push(bool)
 
@@ -1351,56 +1445,10 @@ private struct Widener
         // Where they are: the loop of vectors.
         self.at = self.g.block(self.g.inst_at(whole).region(0), [], "")
 
-        val ahead = self.at
-        var starts: Buf[ValueId] = buf()
-        var vts: Buf[TypeId] = buf()
-
-        for k in 0..<np
-            starts.push(self.w.params[k] match
-                WpStep(_, _) -> inits[k]
-                WpFold(w) -> self.started(w, inits[k]))
-            vts.push(self.g.type_of(starts[k]))
-
-        val round = self.g.inst(ahead, OpLoop, starts.view(), vts.view(), [], 1, "", loc)
-        val into = self.g.inst_at(round).region(0)
-        val b = self.g.block(into, vts.view(), "")
-        var nexts: Buf[ValueId] = buf()
-
-        self.at = b
-
-        for k in 0..<np
-            val v = self.g.block_at(b).param(u32(k))
-
-            if self.w.params[k] is WpFold(_) then self.vecs.put(u32(self.param(k)), u32(v))
-            else self.lane0.put(u32(self.param(k)), u32(v))
-
-        self.body()
-
-        for k in 0..<np
-            nexts.push(self.w.params[k] match
-                WpStep(s, _) -> self.moved_by(self.g.block_at(b).param(u32(k)), s * i64(self.w.lanes))
-                WpFold(_) -> self.wide(self.next(k)))
-
-        self.loc = loc
-
-        val leave = self.g.inst(b, OpIf, [self.make(OpCmp(CcEq), [nexts[usize(c.param)], stop])], [], [], 1, "", loc)
-        val arm = self.g.block(self.g.inst_at(leave).region(0), [], "")
-
-        self.g.inst(arm, OpBreak(into), nexts.view(), [], [], 0, "", loc)
-        self.g.inst(b, OpContinue(into), nexts.view(), [], [], 0, "", loc)
-        self.at = ahead
-
-        var ends: Buf[ValueId] = buf()
-
-        for k in 0..<np
-            val v = self.g.inst_at(round).result(u32(k))
-
-            ends.push(self.w.params[k] match
-                WpStep(_, _) -> v
-                WpFold(w) -> self.finished(w, v))
+        val ends = self.rounds(inits, stop)
 
         ends.push(self.make(OpCmp(CcEq), [done, trips]))
-        self.g.inst(ahead, OpYield, ends.view(), [], [], 0, "", loc)
+        self.g.inst(self.at, OpYield, ends.view(), [], [], 0, "", loc)
 
         // Where they are not, everything is still to do.
         self.at = self.g.block(self.g.inst_at(whole).region(1), [], "")
@@ -1423,13 +1471,7 @@ private struct Widener
         self.g.inst(self.at, OpYield, self.left_with(given).view(), [], [], 0, "", loc)
         self.at = self.g.block(self.g.inst_at(rest).region(1), [], "")
 
-        val scalar = self.g.inst(self.at, OpLoop, given.view(), rs.view(), [], 1, self.f.region_at(self.w.region).label, loc)
-        var results: Buf[ValueId] = buf()
-
-        self.p.region(self.w.region, self.g.inst_at(scalar).region(0))
-
-        for k in 0..<x.nresults
-            results.push(self.g.inst_at(scalar).result(k))
+        val results = self.one_by_one(given, rs)
 
         self.g.inst(self.at, OpYield, results.view(), [], [], 0, "", loc)
         self.p.at = out
@@ -1437,10 +1479,20 @@ private struct Widener
         for k in 0..<x.nresults
             self.p.bind(x.result(k), self.g.inst_at(rest).result(k))
 
-        if self.w.why == "" && self.spent >= self.stands * u64(self.w.lanes) then self.w.why = "it costs no less"
-
+        self.judge()
         true
     end write
+
+    // Gives the loop up where its vectors cost as much as the operations they stand for.
+    private judge(*self)
+        if self.w.why == "" && self.spent >= self.stands * u64(self.w.lanes) then self.w.why = "it costs no less"
+
+    // Whether `v` is a constant that is true.
+    private true_already(self, v: ValueId) -> bool = self.g.value_at(v).def match
+        DConst(k) -> self.m.const_at(k) match
+            CInt(_, x) -> x[0] != 0
+            _ -> false
+        _ -> false
 
     // What the loop leaves with where the trips done at once were all of them: each value as the last trip had
     // it, that trip's parameters being a step before `given`, and a reduction finished.
@@ -1483,24 +1535,78 @@ write_widened(p: *Folder, w: &Widening, costs: VecCosts) -> bool
     w.why = ""
     x.write()
 
-// Function `k` of `pm`'s module with each loop this pass takes written `lanes` trips at a time, and how many there
-// are, or `None` where there is none. `globals` is which globals escape. A loop that is given up is tried with half
-// the lanes, down to one register of its widest.
-vectorise_func(pm: &Manager, k: usize, globals: Buf[bool]) -> Option[(&Function, u32)]
-    val m = pm.m
-    val f = pm.func(k)
-    val costs = pm.costs.vector match
-        Some(c) -> c
-        None -> return None
+// Whether some loop of `f` might be one this pass takes: it holds no loop, no vector, and no call but of a
+// function that only computes, which a session may yet take out of it.
+may_vectorise(m: &Module, f: &Function) -> bool
     var any = false
 
     for x in f.insts
         // A region-holding operation this pass does not know could hold a `break` it cannot see.
-        if x.nregions != 0 && !is_structured(x.op) then return None
+        if x.nregions != 0 && !is_structured(x.op) then return false
 
-        if x.op == OpLoop then any = true
+    for b in f.blocks
+        for i in b.insts
+            if f.inst_at(i).op == OpLoop && !some_inside(f, i, (j: InstId) -> stops_vectors(m, f, j)) then any = true
 
-    if !any then return None
+    any
+
+// Whether `loop` with operation `i` of `f` in it is none this pass takes.
+private stops_vectors(m: &Module, f: &Function, i: InstId) -> bool
+    f.inst_at(i).op match
+        OpLoop -> true
+        OpCall(_) -> m.inst_effects(f, i) & ~EFF_COMPUTES != 0
+        OpCallIndirect(_) -> true
+        _ -> of_vectors(m, f, i)
+
+// Whether operation `i` of `f` reads or gives a vector.
+private of_vectors(m: &Module, f: &Function, i: InstId) -> bool
+    val x = f.inst_at(i)
+
+    for v in f.args(i)
+        if m.is_vec(f.type_of(v)) then return true
+
+    for k in 0..<x.nresults
+        if m.is_vec(f.type_of(x.result(k))) then return true
+
+    false
+
+// Whether `test` holds of an operation inside operation `i` of `f`, at any depth.
+private some_inside(f: &Function, i: InstId, test: &Fn(InstId) -> bool) -> bool
+    val x = f.inst_at(i)
+
+    for k in 0..<x.nregions
+        for b in f.region_at(x.region(k)).blocks
+            for j in f.block_at(b).insts
+                if test(j) || some_inside(f, j, test) then return true
+
+    false
+
+// Whether `loop` operation `i` of `f` does several trips at a time already, or does what such a loop left over
+// (D2569), read off the function itself: it holds an operation on vectors, or something it starts from is a result
+// of a loop that does, or of an operation such a loop is in. Where the loop of vectors ran, the trips left are fewer
+// than its lanes, so neither loop is worth going round fewer times for.
+in_vectors(m: &Module, f: &Function, i: InstId) -> bool
+    val wide = (j: InstId) -> f.inst_at(j).op == OpLoop && some_inside(f, j, (h: InstId) -> of_vectors(m, f, h))
+
+    if wide(i) then return true
+
+    for v in f.args(i)
+        f.value_at(v).def match
+            DResult(j, _) -> if wide(j) || some_inside(f, j, wide) then return true
+            _ -> ()
+
+    false
+end in_vectors
+
+// Function `f` of `m` with each loop this pass takes written `lanes` trips at a time, for a target of `target`, and how
+// many there are, or `None` where there is none. `globals` is which globals escape. A loop that is given up is tried
+// with half the lanes, down to one register of its widest.
+vectorise_func(m: &Module, f: &Function, target: Costs, globals: Buf[bool]) -> Option[(&Function, u32)]
+    val costs = target.vector match
+        Some(c) -> c
+        None -> return None
+
+    if !may_vectorise(m, f) then return None
 
     val nslots = f.slots.len()
     var escaped: Buf[bool] = buf_filled(nslots + m.globals.len(), false)
@@ -1515,7 +1621,7 @@ vectorise_func(pm: &Manager, k: usize, globals: Buf[bool]) -> Option[(&Function,
     var plans: Buf[&Widening] = buf()
 
     for i in 0..<f.insts.len()
-        if f.insts[i].op == OpLoop
+        if f.insts[i].op == OpLoop && !in_vectors(m, f, InstId(u32(i)))
             widening_of(m, f, InstId(u32(i)), costs, origins, escaped) match
                 Some(w) -> plans.push(w)
                 None -> ()
