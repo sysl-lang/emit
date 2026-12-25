@@ -1028,7 +1028,7 @@ families of recurrences sharing one parameter; dropped parameters; the audit and
 D690–D700), and scoped unions (D401; not needed, D697); a recurrence whose step is computed in the loop, an unsigned count down, and
 anything of higher degree (D402); trip counts for steps other than ±1 and for loose tests against
 a value, and exits of plain-block loops (D403); rotation of plain-block cycles and of tests with
-effects (D400); a rotated latch that holds moves as one branch, which is block placement (one that holds none is, D2547).
+effects (D400), though the order of the blocks still ends such a loop in its test (D2616).
 
 **Calls that differ only from trip to trip. Decided and built (Claude, 2026-12-24, D2543), in `opt/`'s
 `unroll.sysl`.** The skeleton pass `unroll` runs between `carry` and `egraph`. A counted loop inside another, whose body does

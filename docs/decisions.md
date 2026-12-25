@@ -19002,3 +19002,101 @@ excess. *Size a union by its largest initialized member* — the bytes past the 
 **Where cmit differs from clang:** `double _Complex z = {1, 2}` is refused, where clang takes the two as its parts;
 `int x = { {1, 2}, 3 }` draws no word about its braces; and for an anonymous struct alone with a flexible array
 only the nesting is told under `-pedantic-errors`.
+
+## D2613. The order of a function's blocks is chosen once, on final code
+*2026-12-25 · `mir.md` § The order of the blocks · `backend/place.sysl` · Decided (Claude, 2026-12-25, D2613)*
+
+**Question:** D175 writes blocks in the body's order and leaves the choice of it to a pass. Where does that pass run?
+**Choice:** at `-O1` and above, over final code, after the branches past empty blocks (D2547): the body's own list of blocks
+is reordered, so the MIR printer, the MIR interpreter and every encoder see one order.
+**Alternatives:** *Before allocation* — the blocks made for an edge's moves do not exist yet, and they are half of the loops
+worth turning. *In the encoder* — each target's own, and D175 keeps choices out of it. *In the IR* — structured regions have no
+order to choose.
+**Why:** after allocation an order changes no value and no register, so nothing else has to be right for it to be right, and the
+checkers of final code run after it.
+
+## D2614. How often a block runs is estimated in one place, from structure
+*2026-12-25 · `mir.md` § The order of the blocks · `backend/freq.sysl` · Decided (Claude, 2026-12-25, D2614) · follows D269*
+
+**Question:** the IR says nothing of how likely a branch is. What stands in for it?
+**Choice:** integers from the shape of the function: 8 trips a loop, 7 to 1 for staying in it, 1 in 1024 into a block that can only
+end in a trap, and halves otherwise. A block that could go round a loop again is never cold, and in a function where everything
+ends in a trap nothing is. Final code asks `frequencies` alone, which is where `weights` would be read.
+**What it cannot see:** `__builtin_expect`, whose hint cmit drops (D765), and a call that does not return, after which cmit writes
+nothing, so that the code behind it looks reachable. The first needs D269's `weights` carried through every pass that writes a branch
+again. The second needs only an `unreachable` after the call, which makes its block cold here with no further work.
+**Alternatives:** *Ball and Larus's other rules* (a pointer is seldom null, a path that returns is seldom taken) — they read what
+the source compared, which machine code no longer shows. *Floating-point frequencies* (LLVM's old ones) — an order that depends on
+rounding.
+**Why:** 8 is what the optimiser already counts a loop level as, so the two agree about what is hot.
+
+## D2615. An order is measured by the branches it takes
+*2026-12-25 · `mir.md` § The order of the blocks · `backend/place.sysl` (`follow_cost`) · Decided (Claude, 2026-12-25, D2615)*
+
+**Question:** what makes one order better than another?
+**Choice:** a taken branch costs 1 and a jump 2, times how often each runs; a branch that falls through costs nothing. A way from
+hot code to a cold block counts as never taken.
+**Alternatives:** *Ext-TSP's score* (Newell and Pupyrev), which also pays for short jumps by their distance — it needs each block's size
+and tuned constants, and gains most on code too large for the instruction cache. *Taken branches alone* — a loop ending in
+`b.gt exit; b head` then costs what one ending in `b.le head` does, and that instruction is what turning the loop saves.
+**Revisit when:** a program whose code misses the instruction cache is measured.
+
+## D2616. Loops are laid out from the inside, each as one piece turned to end where it costs least
+*2026-12-25 · `mir.md` § The order of the blocks · `backend/place.sysl` (`chained`, `turned_loop`) · Decided (Claude, 2026-12-25, D2616)*
+
+**Question:** how is the order made?
+**Choice:** Pettis and Hansen's chains, made within each loop, innermost first. The chains of a loop are one cycle, cut where
+the fall-through lost is worth less than what is won at both ends; a loop inside is never cut. Ties go to the pair the body has together.
+**Alternatives:** *Chains over the whole function* — a loop's blocks end up apart whenever a branch out of it looks hot. *LLVM's
+walk from the entry*, which picks each block's best successor as it comes to it — it commits early, and needs a separate
+rotation with cases of its own. *An exact search* — the problem is a travelling salesman's.
+**Why:** turning a loop is then no special case: a test at the top, a way back with moves and a test in the middle are one rule.
+
+## D2617. The pass, not the encoder, decides which way a branch takes
+*2026-12-25 · `backend/place.sysl` (`turn`), `Stages.turned` · Decided (Claude, 2026-12-25, D2617)*
+
+**Question:** with neither target next, the encoder writes the first target as the branch and the second as the `b` after it (D175). In
+a loop the wrong one of the two costs an instruction a trip. Who chooses?
+**Choice:** the pass turns the branch round in final MIR, through a target's hook that names each branch's opposite. The
+encoder still only spells.
+**Alternatives:** *Give the encoder the frequencies* — it would then choose, and `-S` would not show what was chosen.
+
+## D2618. A new order must be better than the one the body has
+*2026-12-25 · `backend/place.sysl` (`place_blocks`) · Decided (Claude, 2026-12-25, D2618)*
+
+**Question:** the method is greedy. What if its order is no better than the one it was given?
+**Choice:** the body keeps its own order unless the new one costs less by D2615, or as much with fewer blocks standing inside
+loops they are not of. The second is what moves a cold block that costs a loop no branch and only spreads it.
+**Alternatives:** *Always take the new one* — a guess about halves would then reorder code for nothing, and a greedy mistake would ship.
+**Why:** the pass cannot make its own estimate worse, and that can be tested.
+
+## D2619. A jump is made where a branch must fall into a block that is not next
+*2026-12-25 · `backend/place.sysl` (`stop_over`) · Decided (Claude, 2026-12-25, D2619) · completes D1497*
+
+**Question:** D1497 refuses a branch that falls to a block that is not next, and leaves the missing jump to block placement. Where is it made?
+**Choice:** here, at `-O1` and above, for a branch whose form has one label for its two targets: a block of one jump, which passes what the
+branch passed. AArch64's branches name both targets and never need it.
+**What stays:** at `-O0` no pass places blocks, and D1497's refusal stands.
+
+## D2620. The top of a small innermost loop is aligned at `-O2`
+*2026-12-25 · `mir.md` § The alignment of loops · `backend/place.sysl` (`align_loops`), `Stages.loop_align` · Decided (Claude, 2026-12-25, D2620)*
+
+**Question:** which loops are aligned, to what, and at which level?
+**Choice:** innermost loops of at most 64 operations with no call, at `-O2`. AArch64 asks for 32 bytes with at most 16 of padding. `-O1`
+aligns nothing. The block aligned is the first in the order, which a turned loop's head is not.
+**Alternatives:** *At `-O1` too* — it makes code larger for what is at best a cycle a trip, and `-O1` is the level that grows nothing for
+speed. *Every loop* — a long loop fetches the same whole blocks wherever it starts, and a call costs more than a fetch. *64
+bytes* — twice the padding, for a cache line's boundary that a loop of a few instructions seldom crosses.
+**Not measured yet:** 32 and 16 come from the width of the decoders, not from a run.
+**Revisit when:** the bench programs have been run with 16, 32 and none.
+
+## D2621. Padding is a piece of the code, and a function is as aligned as what is in it
+*2026-12-25 · `aarch64.md` § Encoding · `a64/encode.sysl` (`PcAlign`) · Decided (Claude, 2026-12-25, D2621)*
+
+**Question:** how do the encoder, the sizes, the branches' reach and the object agree on the padding?
+**Choice:** it is an entry in the list of pieces the encoder measures, its length worked out from its offset in each round of relaxation.
+A function with one starts at its alignment and the section has the largest, so an offset in the function settles the padding,
+and a function's bytes are the same wherever it lies.
+**Alternatives:** *Pad by the address in the section, functions at 4 bytes* — saves the padding between functions, but then a function's
+size depends on what is before it. *A fixed number of `nop`s chosen before relaxation* — wrong as soon as a branch becomes long.
+**Why:** one list means there is nothing to keep in step. It ends because long branches stay long (D176), though padding may shrink.
