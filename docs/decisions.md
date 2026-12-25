@@ -19087,8 +19087,10 @@ aligns nothing. The block aligned is the first in the order, which a turned loop
 **Alternatives:** *At `-O1` too* — it makes code larger for what is at best a cycle a trip, and `-O1` is the level that grows nothing for
 speed. *Every loop* — a long loop fetches the same whole blocks wherever it starts, and a call costs more than a fetch. *64
 bytes* — twice the padding, for a cache line's boundary that a loop of a few instructions seldom crosses.
-**Not measured yet:** 32 and 16 come from the width of the decoders, not from a run.
-**Revisit when:** the bench programs have been run with 16, 32 and none.
+**What it costs:** 168 bytes over the 6,960 of the bench programs, and 1% more instructions in `crc32` (`bench.md`).
+**Not measured yet:** what it saves. 32 and 16 come from the width of the decoders, not from a run, and the machine has been too busy for cycles.
+**Revisit when:** the bench programs' cycles are measured with none, 32 and 64, over several places of the code. If none is as fast, the
+alignment goes: it is not kept for a gain nobody has seen.
 
 ## D2621. Padding is a piece of the code, and a function is as aligned as what is in it
 *2026-12-25 · `aarch64.md` § Encoding · `a64/encode.sysl` (`PcAlign`) · Decided (Claude, 2026-12-25, D2621)*
