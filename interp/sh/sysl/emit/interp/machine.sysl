@@ -342,6 +342,15 @@ private struct Machine
     // a float or a pointer is sampled: zero, or the seeded random value; a pointer chosen so has no
     // provenance.
     private freeze(*self, x: IVal) -> IVal
+        // Each lane of a vector is a choice of its own.
+        if x.lanes is Some(l)
+            var out: Buf[IVal] = buf()
+
+            for v in l.of
+                out.push(self.freeze(v))
+
+            return vec_val(out)
+
         if !x.poison then return x
 
         val what = () -> s"a freeze of poison ${type_name(x)} ${self.here_text()}"
@@ -380,6 +389,14 @@ private struct Machine
 
     // `v`, with the bits of its NaN decided if it is an arithmetic NaN not yet read (D1432).
     private settled(*self, v: IVal) -> IVal
+        if v.lanes is Some(l)
+            var out: Buf[IVal] = buf()
+
+            for x in l.of
+                out.push(self.settled(x))
+
+            return vec_val(out)
+
         if v.nan == 0 then return v
 
         float_val(v.bits, of_u64(v.bits, signed_as(v.bits, self.decide((v.nan >> 2) - 1), v.nan & 3)))
@@ -619,18 +636,13 @@ private struct Machine
 
     // `va.arg t`: the next argument of the list at `ap`, read as a `t` from its slot, and the list moved
     // past the slot.
-    private va_arg(self, t: TypeId, ap: IVal) -> Res
+    private va_arg(*self, t: TypeId, ap: IVal) -> Res
         val p = self.va_list_at(ap) match
             Ok(p) -> p
             Err(r) -> return r
         val (align, slot) = self.va_slot(t)
         val at = self.mem.moved(p, (align - addr_of(p) % align) % align)
-        val got = self.m.type_at(t) match
-            TInt(n) -> self.mem.load(n, false, at, 1)
-            TPtr(_) -> self.mem.load(self.pb(), true, at, 1)
-            TFloat(F32) -> floated(self.mem.load(32, false, at, 1))
-            TFloat(F64) -> floated(self.mem.load(64, false, at, 1))
-            _ -> return RNotYet(s"`va.arg` of ${type_text(self.m, t)} is not interpreted yet")
+        val got = self.load_of(OpVaArg(t), t, at, 1, false)
 
         if !(got is RVals(_)) then return got
 
@@ -1509,18 +1521,39 @@ private struct Machine
     end same_bytes
 
     // The value of type `t` at `p`, read by `op` at alignment `align`, its poison bytes chosen if
-    // `indet`: an integer, a pointer, or an `f32` or `f64`; any other type is refused by name.
+    // `indet`: an integer, a pointer, an `f32` or `f64`, or a vector of one of them; any other type is
+    // refused by name.
     private load_of(*self, op: Op, t: TypeId, p: IVal, align: u32, indet: bool) -> Res
         val (bits, ptr, fp) = self.m.type_at(t) match
             TInt(n) -> (n, false, false)
             TPtr(_) -> (self.pb(), true, false)
             TFloat(F32) -> (u32(32), false, true)
             TFloat(F64) -> (u32(64), false, true)
+            TVec(n, e) -> return self.load_lanes(op, n, e, p, align, indet)
             _ -> return RNotYet(s"`${op_name(op)}` of ${type_text(self.m, t)} is not interpreted yet")
         val r = if indet then self.load_indet(bits, ptr, fp, p, align) else self.mem.load(bits, ptr, p, align)
 
         if fp then floated(r) else r
     end load_of
+
+    // `load_of` a vector of `n` lanes of type `e`: one access of the whole width, each lane then read as a
+    // value of its own.
+    private load_lanes(*self, op: Op, n: u32, e: TypeId, p: IVal, align: u32, indet: bool) -> Res
+        val step = self.m.store_size(e)
+
+        self.mem.check(p, u64(n) * step, align, false, "") match
+            ABad(item, detail) -> return RUb(item, detail)
+            ANotYet(what) -> return RNotYet(what)
+            AOk(_, _) -> ()
+
+        var lanes: Buf[IVal] = buf()
+
+        for k in 0..<n
+            self.load_of(op, e, self.mem.moved(p, u64(k) * step), 1, indet) match
+                RVals(vs) -> lanes.push(vs[0])
+                r -> return r
+
+        one(vec_val(lanes))
 
     // `load.indet` of a value of `bits` bits, a pointer if `ptr`, a float if `fp`: `load`'s value where
     // every byte was written, poison where poison was stored in any, and else one whose unwritten bytes
@@ -1790,6 +1823,144 @@ private struct Machine
             eval_int(op, args, to)
     end eval
 
+    // What `op` over `args`, none of them read lane by lane, gives.
+    private eval_one(*self, op: Op, args: Buf[IVal]) -> Res =
+        self.pend(op, args, if self.many then self.eval_shared(op, args) else self.eval(op, args))
+
+    // Whether `op` over `args` is `eval_lanes`' to run: an operation that makes or reads a vector, but for
+    // the ones that move one to or from memory, which `eval` runs as the one access they are.
+    private is_laned(self, op: Op, args: Buf[IVal]) -> bool
+        op match
+            OpVecSplat(_) -> return true
+            OpStore(_, _) -> return false
+            OpBitcast(t) -> if self.m.is_vec(t) then return true
+            _ -> ()
+
+        for a in args
+            if a.lanes.is_some() then return true
+
+        false
+
+    // What `op`, which makes or reads a vector, gives (`docs/ir.md § Vectors`): the vector operations and
+    // `bitcast` by their own rules, a `select` on one `i1` a whole vector, and anything else lane by
+    // lane, each as the scalar operation of its lanes (D2503). The first lane that traps or is undefined
+    // ends the operation.
+    private eval_lanes(*self, op: Op, args: Buf[IVal]) -> Res
+        op match
+            OpVecSplat(t) ->
+                val out: Buf[IVal] = buf_filled(usize(self.m.lanes(t).0), args[0])
+
+                return one(vec_val(out))
+            OpVecExtract ->
+                val lanes = lanes_of(args[0])
+
+                return one(lane_index(args[1], lanes.len()) match
+                    Some(k) -> lanes[k]
+                    None -> poison_like(lanes[0]))
+            OpVecInsert ->
+                val lanes = lanes_of(args[0])
+                val at = lane_index(args[2], lanes.len()) match
+                    Some(k) -> k
+                    None -> return one(poison_like(args[0]))
+                var out: Buf[IVal] = buf()
+
+                for k in 0..<lanes.len()
+                    out.push(if k == at then args[1] else lanes[k])
+
+                return one(vec_val(out))
+            OpVecShuffle(mask) ->
+                val (a, b) = (lanes_of(args[0]), lanes_of(args[1]))
+                var out: Buf[IVal] = buf()
+
+                for k in lanes_of(self.consts[mask.ix()])
+                    val j = usize(k.w[0])
+
+                    out.push(if k.poison then poison_like(a[0]) else if j < a.len() then a[j] else b[j - a.len()])
+
+                return one(vec_val(out))
+            OpBitcast(t) -> return self.recast(args[0], t)
+            OpSelect if args[0].lanes.is_none() -> return eval_int(op, args, 0)
+            _ -> ()
+
+        val scalar = self.lane_op(op)
+        var n: usize = 1
+
+        for a in args
+            if a.lanes.is_some() then n = lanes_of(a).len()
+
+        // By result, its lanes.
+        val outs: Buf[Buf[IVal]] = buf()
+
+        for k in 0..<n
+            var given: Buf[IVal] = buf()
+
+            for a in args
+                given.push(a.lanes match
+                    Some(l) -> l.of[k]
+                    None -> a)
+
+            val vs = self.eval_one(scalar, given) match
+                RVals(vs) -> vs
+                r -> return r
+
+            for j in 0..<vs.len()
+                if k == 0 then outs.push(buf())
+
+                outs[j].push(vs[j])
+
+        var got: Buf[IVal] = buf()
+
+        for lanes in outs
+            got.push(vec_val(lanes))
+
+        RVals(got)
+    end eval_lanes
+
+    // `op` as each lane does it: a conversion to the target's lane type.
+    private lane_op(self, op: Op) -> Op
+        val lane = (t: TypeId) -> self.m.lanes(t).1
+
+        op match
+            OpExt(s, t) -> OpExt(s, lane(t))
+            OpTrunc(mode, t) -> OpTrunc(mode, lane(t))
+            OpFExt(t, env) -> OpFExt(lane(t), env)
+            OpFTrunc(t, env) -> OpFTrunc(lane(t), env)
+            OpIToF(s, t, env) -> OpIToF(s, lane(t), env)
+            OpFToI(s, mode, t, env) -> OpFToI(s, mode, lane(t), env)
+            OpPtrFromExposed(t) -> OpPtrFromExposed(lane(t))
+            o -> o
+
+    // `v`, a vector or to be one, read as a `t` of the same width, lane 0 the least significant: a lane is
+    // poison when any bit of it was.
+    private recast(self, v: IVal, t: TypeId) -> Res
+        val from = lanes_of(v)
+        val (count, e) = self.m.lanes(t)
+        val (total, w) = (v.bits, v.bits / count)
+        val fw = from[0].bits
+        var all = zeros(total)
+
+        for k in 0..<from.len()
+            all = or_bits(all, shl(zext(from[k].w, total), total, u32(k) * fw))
+
+        var out: Buf[IVal] = buf()
+
+        for j in 0..<count
+            var bad = false
+
+            for k in j * w / fw..<((j + 1) * w + fw - 1) / fw
+                if from[usize(k)].poison then bad = true
+
+            val x = if bad then poison_val(w) else int_val(w, trunc(lshr(all, total, j * w), w))
+
+            self.m.type_at(e) match
+                TInt(_) -> out.push(x)
+                TFloat(F32) -> out.push(as_float(x))
+                TFloat(F64) -> out.push(as_float(x))
+                _ -> return RNotYet(s"`bitcast` to ${type_text(self.m, t)} is not interpreted yet")
+
+        one(if self.m.is_vec(t) then vec_val(out) else out[0])
+    end recast
+
     // What float operation `op` gives in the machine's environment: a `dyn` one rounds in the mode in
     // force, and an `observe` one raises its flags there; an `ignore` one's flags are dropped (D545).
     private float_op(*self, op: Op, args: Buf[IVal], to: u32) -> Res
@@ -1830,7 +2001,7 @@ private struct Machine
         // only move it or whose answer does not depend on its payload and sign (D1432). One decided
         // already may stay marked where it is only moved: every later read goes through its set.
         for k in 0..<args.len()
-            if args[k].nan != 0 && !self.keeps_nans(n.op) then args[k] = self.settled(args[k])
+            if (args[k].nan != 0 || args[k].lanes.is_some()) && !self.keeps_nans(n.op) then args[k] = self.settled(args[k])
 
         n.op match
             OpIf ->
@@ -1891,7 +2062,7 @@ private struct Machine
             OpVaCopy -> return self.settle(fr, i, self.va_copy(args[0], args[1]))
             // An ended list holds poison, so reading or copying it again is caught.
             OpVaEnd -> return self.settle(fr, i, self.mem.store(poison_ptr(self.pb()), args[0], 1))
-            op -> return self.settle(fr, i, self.pend(op, args, if self.many then self.eval_shared(op, args) else self.eval(op, args)))
+            op -> return self.settle(fr, i, if self.is_laned(op, args) then self.eval_lanes(op, args) else self.eval_one(op, args))
 
         None
     end step
@@ -1947,8 +2118,8 @@ private struct Machine
                 None -> ()
     end run
 
-    // The value of constant `c`: an integer, an `f32` or `f64`, a pointer, poison of any of them, or a
-    // value of another type.
+    // The value of constant `c`: an integer, an `f32` or `f64`, a pointer, poison of any of them, a vector
+    // of them, or a value of another type.
     private const_val(self, c: Const) -> IVal = c match
         CInt(t, ws) -> int_val(self.m.int_bits(t), ws)
         CNull(_) -> ptr_val(self.pb(), 0, 0)
@@ -1957,7 +2128,15 @@ private struct Machine
             TPtr(_) -> poison_ptr(self.pb())
             TFloat(F32) -> poison_float(32)
             TFloat(F64) -> poison_float(64)
+            TVec(n, e) -> vec_val(buf_filled(usize(n), self.const_val(CPoison(e))))
             _ -> OTHER_VAL
+        CVec(_, lanes) ->
+            var out: Buf[IVal] = buf()
+
+            for c in lanes
+                out.push(self.const_val(self.m.const_at(c)))
+
+            vec_val(out)
         CFloat(t, ws) -> self.m.type_at(t) match
             TFloat(F32) -> float_val(32, ws)
             TFloat(F64) -> float_val(64, ws)
@@ -1974,12 +2153,22 @@ private struct Machine
 
             int_val(n, int_words(n, (i64(to) - i64(from)) * i64(LABEL_STEP)))
 
-    // The bytes constant `c` fills in memory, or none for a type not interpreted yet.
-    private const_bytes(self, c: Const) -> Option[u64] = self.m.type_at(const_type(c)) match
-        TInt(n) -> Some(store_bytes(n))
-        TFloat(f) -> Some(store_bytes(float_bits(f)))
-        TPtr(_) -> Some(store_bytes(self.pb()))
-        _ -> None
+    // Writes constant `c` to `a` at `off`, a float's bits as an integer's and each lane of a vector in turn.
+    private put_const(self, a: Alloc, off: u64, c: ConstId) -> () = self.m.const_at(c) match
+        CFloat(t, ws) ->
+            val n = self.m.store_size(t)
+
+            write_val(a, off, int_val(u32(n) * 8, ws), n)
+        CVec(t, lanes) ->
+            val step = self.m.store_size(self.m.lanes(t).1)
+
+            for k in 0..<lanes.len()
+                self.put_const(a, off + u64(k) * step, lanes[k])
+        CPoison(t) ->
+            val n = self.m.store_size(t)
+
+            write_val(a, off, poison_val(u32(n) * 8), n)
+        x -> write_val(a, off, self.consts[c.ix()], self.m.store_size(const_type(x)))
 
     // By function, how many labels it has: its `br.label`'s, or, where it has none, as many as the
     // module's constants name.
@@ -2019,11 +2208,7 @@ private struct Machine
             // A layout global takes its layout's size.
             val size = g.layout match
                 Some(l) -> self.m.layout_at(l).size
-                None -> self.m.type_at(g.ty) match
-                    TInt(n) -> store_bytes(n)
-                    TFloat(f) -> store_bytes(float_bits(f))
-                    TPtr(_) -> store_bytes(self.pb())
-                    _ -> return Some(EError(s"@${g.name} is ${type_text(self.m, g.ty)}, which is not interpreted yet"))
+                None -> self.m.store_size(g.ty)
 
             self.mem.alloc(s"@${g.name}", AkGlobal, size, self.global_align(g), 0) match
                 Ok(k) -> self.globals.push(k)
@@ -2080,25 +2265,11 @@ private struct Machine
                         PvBytes(bs) ->
                             for j in 0..<bs.len()
                                 a.data[usize(p.offset) + j] = bs[j]
-                        PvConst(c) ->
-                            val n = self.const_bytes(self.m.const_at(c)) match
-                                Some(n) -> n
-                                None -> return Some(EError(s"@${g.name} holds a piece of ${type_text(self.m, const_type(self.m.const_at(c)))}, which is not interpreted yet"))
-                            val v = self.m.const_at(c) match
-                                CFloat(_, ws) -> int_val(u32(n) * 8, ws)
-                                _ -> self.consts[c.ix()]
-
-                            write_val(a, p.offset, v, n)
+                        PvConst(c) -> self.put_const(a, p.offset, c)
             None -> ()
 
         g.init match
-            Some(c) ->
-                // A float's bits are written as an integer's.
-                val v = self.m.const_at(c) match
-                    CFloat(_, ws) -> int_val(u32(a.size) * 8, ws)
-                    _ -> self.consts[c.ix()]
-
-                write_val(a, 0, v, a.size)
+            Some(c) -> self.put_const(a, 0, c)
             None -> if g.pieces.is_none() then a.external = true
 
         self.mem.allocs[usize(k)] = a
@@ -2385,6 +2556,14 @@ private length(v: IVal) -> u64 = to_u64(v.w) match
     Some(x) -> x
     None -> ~u64(0)
 
+// The lane integer `i` names of a vector of `n`, or none when it is poison or past the last.
+private lane_index(i: IVal, n: usize) -> Option[usize]
+    if i.poison then return None
+
+    to_u64(i.w) match
+        Some(k) if k < u64(n) -> Some(usize(k))
+        _ -> None
+
 // How a value is written where a parameter's type is: `ptr`, `i8`.
 private arg_type(v: IVal) -> string = type_name(v)
 
@@ -2487,17 +2666,21 @@ private runnable(m: &Module, name: string, args: Buf[RunArg]) -> Result[&Functio
     if params.len() != args.len() then return Err(s"@${name} takes ${params.len()} parameters, and ${args.len()} were given")
 
     for k in 0..<params.len()
-        val (bits, ptr, fp) = m.type_at(params[k]) match
-            TInt(n) -> (n, false, false)
-            TPtr(_) -> (pb, true, false)
-            TFloat(F32) -> (u32(32), false, true)
-            TFloat(F64) -> (u32(64), false, true)
-            _ -> return Err(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, which is not interpreted yet")
-        val (given, is_ptr, is_fp, text) = args[k] match
-            RaValue(v) -> (v.bits, v.ptr, v.fp, arg_type(v))
-            _ -> (pb, true, false, "ptr")
+        if m.type_at(m.lanes(params[k]).1) is TFloat(f) && f != F32 && f != F64
+            return Err(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, which is not interpreted yet")
 
-        if bits != given || ptr != is_ptr || fp != is_fp
+        // Its type, and whether it is a pointer, or a vector of them, of a width that is not the target's.
+        val (text, narrow) = args[k] match
+            RaValue(v) -> (arg_type(v), lanes_of(v)[0].ptr && lanes_of(v)[0].bits != pb)
+            _ -> ("ptr", false)
+
+        // Pointers of every address space are given alike.
+        val want = m.type_at(params[k]) match
+            TPtr(_) -> "ptr"
+            TVec(n, e) if m.type_at(e) is TPtr(_) -> s"<${n} x ptr>"
+            _ -> type_text(m, params[k])
+
+        if text != want || narrow
             return Err(s"parameter ${k} of @${name} is ${type_text(m, params[k])}, and the argument is ${text}")
 
     Ok(f)

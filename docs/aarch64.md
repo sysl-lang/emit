@@ -42,7 +42,7 @@ helpers that pick LSE at run time, unless a feature flag names LSE.
 | `x29` | | frame pointer — **always maintained** (Darwin) |
 | `x30` | | link register |
 | `sp` / `xzr` | | register 31 is the stack pointer or zero by instruction |
-| `v0`–`v7` | `fpr64` / `fpr32` (`d0`–`d7`, `s0`–`s7`); `b`, `h` and `q` views with the vector work | float and vector arguments and results |
+| `v0`–`v7` | `fpr64` / `fpr32` (`d0`–`d7`, `s0`–`s7`); `fpr128` (`q0`–`q7`) | float and vector arguments and results |
 | `v8`–`v15` | | callee-saved, **low 64 bits only** |
 | `v16`–`v31` | | scratch |
 | `nzcv` | flags | not allocated (`mir.md § SSA in MIR`) |
@@ -55,7 +55,10 @@ in leaves that call nothing through a stub) and 32 vector registers.
 and `x` are. The `v` registers are a second bank for the shared allocator, all 32 allocatable, the
 24 a call destroys handed out first; a value live across a call takes one of `d8`–`d15`, whose low
 64 bits — all an `s` or a `d` value has — a callee keeps. One number names one register in either
-file: `x0`–`x30` are 0–30 and `v0`–`v31` are 64–95. **Decided (Claude, 2026-12-12, D362).**
+file: `x0`–`x30` are 0–30 and `v0`–`v31` are 64–95. **Decided (Claude, 2026-12-12, D362).** A vector
+lives in the `q` view (`fpr128`), all 128 bits. A callee keeps no such register whole, so a vector live
+across a call is in memory while the call runs (D2487), and `d8`–`d15` are saved and restored as 64 bits
+however they were used. **Decided (Claude, 2026-12-24, D2506).**
 
 ## Data layout
 
@@ -67,11 +70,12 @@ file: `x0`–`x30` are 0–30 and `v0`–`v31` are 64–95. **Decided (Claude, 2
 | `long double` | **8, 8 — the same as `double`** (Darwin; checked: a `long double` to `double` conversion compiles to nothing). On Linux it is `f128` |
 | `_Float16`, `__bf16` | 2, 2 |
 | `i128` | 16, 16 |
-| vectors | their size, up to 16 |
+| vectors | in C, their lanes' bytes rounded up to a power of two; aligned to that size, up to 16 |
 | stack | 16-byte aligned at every call |
 
 The legal value types after legalisation: `i32`, `i64` (in `gpr`), `f16`, `f32`, `f64` (in `fpr`),
-and the 64- and 128-bit vectors of those and of `i8`/`i16` (NEON). `i128` is legal for loads, stores
+and the 128-bit vectors of `i8`, `i16`, `i32`, `i64`, `f32` and `f64` (NEON), with their masks and carriers
+(§ Vectors). `i128` is legal for loads, stores
 and atomics (`ldp`/`stp`, `casp`) and expanded for arithmetic. `bf16` is converted through `f32`.
 `f128` is softened into calls.
 
@@ -202,10 +206,9 @@ member into those registers; a result is built in a slot and returned a member a
 copied into the stack-argument area at its own size and alignment (three `float`s: 12 bytes at 4)
 and closes the `v` bank. Any other struct holding floats travels as a struct of its size does: 16
 bytes or fewer in `x` registers and `x0`/`x1`, a larger one by the address of a copy and through
-`x8`. A layout holding `f16`, `bf16`, `f128` or a vector is refused by the type's name, passed or
-returned or read by `va.arg`: the vector half of the rule above (the HVA) is not placed yet, and
-such a struct sent through `x` registers as bytes would be a silent disagreement with every other
-compiler. One C program in two translation units prints the same with each unit compiled by cmit
+`x8`. A layout holding `f16`, `bf16` or `f128` is refused by the type's name, passed or
+returned or read by `va.arg`: such a struct sent through `x` registers as bytes would be a silent
+disagreement with every other compiler. One C program in two translation units prints the same with each unit compiled by cmit
 or by clang, in all four pairings, at `-O0` and `-O1` (`driver/…/tests_struct_abi.sysl`).
 
 **As built, floats** (D372): an `f32` or `f64` parameter is an `arg` from `v0`–`v7`, counted apart
@@ -218,6 +221,27 @@ an 8-byte slot of `$out` and no `v` register carries it; `va.arg f64` loads the 
 register. A variadic `f32` is stored and read as its 4 bytes: C's promotion to `double` is the
 front end's. libSystem's `sqrt`, `fmod` and `printf` with `%f` are called this way and run natively
 (`driver/…/tests_float_native.sysl`).
+
+**As built, vectors** (each row checked against clang 21 on Darwin):
+
+| a vector of | as an argument | as a result |
+|---|---|---|
+| 4 bytes or fewer | an `i32` in a `w` register, the lanes from bit 0 up | one lane: `s0`; two: a `<2 x i32>` in `d0`; four: a `<4 x i16>` in `d0`; three: an `i32` each in `w0`–`w2` |
+| 5 to 8 bytes | a `d` register | `d0` |
+| 9 to 16 bytes | a `q` register | `q0` |
+| one `__int128` | a `q` register | `x0` and `x1` |
+| more | the address of a copy | through `x8` |
+
+After the `...`, one of 4 bytes or fewer is an `i32` in an 8-byte slot, one of 8 bytes has an 8-byte slot, one
+of 16 is aligned to 16, and a larger one is its copy's address. A struct of one to four vectors, all of 8 bytes
+or all of 16, is an HVA, whatever the lanes of each; with a float or an integer beside them it is not, and
+travels as any struct of its size. The IR passes a vector as a value up to 16 bytes and the front end passes a
+larger one `byval` and `sret`; the vector step puts each into the types above (`mir.md § Vectors`), so the
+convention itself sees only integers, floats and vectors of 8 and 16 bytes. **Decided (Claude, 2026-12-24,
+D2507).** One program in two units prints the same with either unit compiled by either compiler, over 41
+types (`driver/…/tests_vector_abi.sysl`), but for one case clang has two answers to: it passes an HVA of 16-byte
+vectors after the `...` at the next multiple of 8 and its `va_arg` reads the next multiple of 16. EMIT passes it
+at 16, so either compiler's callee reads it; a clang caller's callee, clang's own included, may not.
 
 **Decided (Claude, 2026-12-10, D40):** all of the above. **Decided (Claude, 2026-12-10, D41):** how
 far `cc fast` departs, and in what order, as above. **Decided (Claude, 2026-12-10, D73):** the HFA
@@ -358,6 +382,30 @@ setter it reads. A link's operands are made before its carry is set. `0 + 0 + c`
 
 **Decided (Claude, 2026-12-24, D2538; equality D2539):** as above; it supersedes D2476, which matched
 `ngc` alone.
+
+### Vectors
+
+Every NEON instruction is used in its 128-bit form; a shorter vector is a register whose upper lanes nobody
+reads, which costs nothing and halves the number of forms.
+
+| IR on a register | AArch64 |
+|---|---|
+| `add` `sub` `neg` `mul` (8–32 bits) | `add` `sub` `neg` `mul` |
+| `and` `or` `xor` `not` | `and` `orr` `eor` `mvn` |
+| shifts by one constant | `shl` `sshr` `ushr` |
+| shifts by a vector | `ushl`; right, `sshl` or `ushl` of the amounts negated |
+| `cmp` | `cmeq` `cmgt` `cmge` `cmhi` `cmhs`, operands swapped for the others, `mvn` for `ne` |
+| `fadd` `fsub` `fmul` `fdiv` `fsqrt` `fneg` `fabs` | their own |
+| `fcmp` `oeq` `ogt` `oge` `olt` `ole` | `fcmeq` `fcmgt` `fcmge` |
+| `select` by a mask | `bsl` |
+| `ext.s` of a mask, `bitcast` between registers | nothing: the same register |
+| `vec.splat` | `dup` |
+| `vec.extract` | `umov`, `smov` where its sign is wanted, `dup` for a float; nothing for a float's lane 0 |
+| `vec.insert` | `ins` |
+| a constant | `movi` for a repeated byte (zero is one), `dup` of a general register for a repeated lane, and otherwise its two halves by `fmov` and `ins` |
+
+A mask is a register of all-ones and all-zeros lanes, which is what the comparisons give and `bsl` reads.
+**Decided (Claude, 2026-12-24, D2506).**
 
 **Global addresses**:
 

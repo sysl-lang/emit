@@ -89,9 +89,9 @@ target's **legality table**:
 |---|---|
 | an integer narrower than a register (`i1`, `i13`) | **promote**: computed in the next legal width, with an explicit `ext` or mask where the narrower width shows (comparisons, division, shifts right, stores, calls) |
 | an integer wider than a register (`i128`, `i1000`) | **expand**: split into register-width limbs; `add` becomes a carry chain, `mul` a schoolbook product of limbs, `div`/`rem` a call into EMIT's runtime |
-| a vector narrower than a register | **widen**: pad with poison lanes, or, for an operation that could trap (a `trap` mode, a division), with a neutral value — zero, or one for a divisor — so a padding lane never traps |
-| a vector wider than a register | **split** into halves until legal |
-| a vector of an illegal element type | **scalarise** |
+| a vector narrower than a register | **widen**: pad with poison lanes; an operation that could trap or raise a flag is done a lane at a time, on the vector's own lanes alone (§ Vectors) |
+| a vector wider than a register | **split** into registers |
+| a vector of an illegal element type, or an operation no vector instruction does | **scalarise** |
 | a float type with no hardware (`f32` and `f64` on Bitty8 and the 48K) | **soften**: the integer of its bits, and a call into the runtime per operation (below) |
 | an operation with no instruction (`popcnt` on Bitty8, `frem`) | **expand** into other operations, or **call** the runtime |
 | an atomic wider than the target's lock-free width | **call** the runtime |
@@ -112,9 +112,9 @@ never traps; EMIT's own runtime library (`emitrt`, in sysl and assembly, shipped
 calls. **Decided (Claude, 2026-12-10, D27):** the established symbol names, as above.
 
 The pass is the member `legal/` (module `sh.sysl.emit.legal`). It covers integers, pointers and the
-float formats the table lists; a vector, and a float format the table does not list, are refused by
-name (`the pass legalises integers, pointers, f32 and f64; f128 is outside it`) until their rows of
-the table exist.
+float formats the table lists, and vectors of them; a float format the table does not list is refused by
+name (`the pass legalises integers, pointers, f32 and f64; f128 is outside it`) until its row of
+the table exists.
 
 **Carry chains.** A table row, `add with a carry`, lists the widths at which a register adds and subtracts
 with a carry in. Where it lists the limb's, a wide `add`, `sub`, `neg` and order, and the sums inside a
@@ -255,6 +255,37 @@ access of exactly two limbs aligned to its size is the relaxed `.pair` access, o
   feeding `ext` or a `trunc.wrap` feeding a store or a fill; `legal_errors` checks it. A `volatile`
   access the table cannot move in one is refused, since a volatile access is one access; a wide
   length saturates. **Decided (Claude, 2026-12-10, D101; the register widths 2026-12-17, D1210).**
+
+### Vectors
+
+The vector step is legalisation's first (`legal/…/vector.sysl`), and runs only on a module that has a vector
+type. Two entries of the table drive it: `vec_bits`, the width of the target's one vector register or 0, and
+`vec_abi`, how C passes a vector. With a register, these vector types are legal, and nothing else is:
+
+- **a register**, `<k x T>` of exactly that width, `T` an `i8`, `i16`, `i32`, `i64` or a float of 32 or 64
+  bits the target computes. A vector of `n` lanes is ⌈n/k⌉ registers, the lanes past its own poison;
+- **a mask**, `<k x i1>` for each such `k`: a register whose lanes are all ones or all zeros. `k` alone says
+  how wide its lanes are. A mask passed on, to a block, a call or a return, is its lanes as `i1`s;
+- **a carrier**, two lanes or more in 32 or 64 bits, which is only loaded, stored, passed, and widened to a
+  register or cut from one, by a `vec.shuffle` that moves no lane. So a short vector's access touches its own
+  bytes and no more.
+
+Every other lane type (`i1`, `i128`, `i24`), and every vector where the table has no register, is held as its
+lanes, and the steps after this one see scalars only. Bitty8 and the 48K run vectors so, with no code of
+their own.
+
+**An operation is done to whole registers** where an instruction does it: wrapping `add`, `sub`, `neg`, and
+`mul` up to 32 bits; the bitwise ones; the shifts in `poison` mode; every `cmp`; `fadd`, `fsub`, `fmul`, `fdiv`
+and `fsqrt` in an environment not observed; `fneg` and `fabs`; the five ordered `fcmp`s, which the other nine
+are made of; and `select` by a mask. **Any other is done a lane at a time**, on the vector's own lanes only:
+division, a `trap` mode, 64-bit `mul`, the conversions. That is why nothing pads with a neutral value (this
+page once asked for one): a padding lane is never computed where it could be seen.
+
+A lane named by a constant is one `vec.extract` or `vec.insert`. One named by a value goes through a slot of
+the frame, its index kept within the slot, since a lane past the last is poison and not an access.
+
+`legal_errors` refuses a vector that is none of the three shapes and an operation outside the list.
+**Decided (Claude, 2026-12-24, D2505).**
 
 ## Selection
 

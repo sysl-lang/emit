@@ -1,0 +1,336 @@
+module sh.sysl.emit.cmit
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.parsing.Span
+import sh.sysl.emit.ir as ir
+
+// GNU's vector types lowered (D2508). A vector is one IR value, `<4 x i32>`, and each operator on it one IR
+// operation: what the target has no register for is legalisation's to take apart.
+//
+// Arithmetic on integer lanes wraps, signed ones too, as clang's does; a count at or past a lane's width, and a
+// division C leaves undefined, make the lane poison, or trap under `-fcheck`.
+
+impl Lowerer
+    // -- types --------------------------------------------------------------------------------------
+
+    vec_type(*self, t: CType, at: Span) -> ir.TypeId
+        val lane = self.value_type(lane_type(t), at)
+
+        self.m.ty(ir.TVec(u32(lane_count(t)), lane))
+
+    // Whether the vector type `t` has bytes past its lanes: C rounds its size up to a power of 2.
+    is_padded_vector(self, t: CType) -> bool = is_vector(t) && self.size_of(t) != lane_count(t) * self.size_of(lane_type(t))
+
+    // Whether a vector of type `t` crosses a call as the address of a copy: no register holds one of over 16
+    // bytes, and the platform's convention splits none (AAPCS64 §6.8.2 B.4, as clang reads it for a vector).
+    by_address(self, t: CType) -> bool = is_vector(t) && self.size_of(t) > 16
+
+    // The layout of an object of the vector type `t`: its lanes, and the bytes after them.
+    vec_layout(*self, t: CType, at: Span) -> ir.LayoutId
+        val key = s"vec.${self.array_name(t)}"
+
+        self.array_layouts.get(key) match
+            Some(l) -> return l
+            None -> ()
+
+        var fields: Buf[ir.Field] = buf()
+
+        fields.push(ir.Field(ir.LeType(self.vec_type(t, at)), 0))
+
+        val l = self.m.layout(ir.Layout(key, ir.ShStruct(fields), self.size_of(t), self.align_of(t)))
+
+        self.array_layouts.put(key, l)
+        l
+    end vec_layout
+
+    // -- conversions --------------------------------------------------------------------------------
+
+    // The bits a value of type `t` has in its IR type.
+    private value_bits(*self, t: CType) -> u64 =
+        if is_vector(t) then lane_count(t) * self.size_of(lane_type(t)) * 8
+        elif is_integer(t) then u64(self.bits_of(t))
+        else self.size_of(t) * 8
+
+    // The bytes of `x` read as a `to`, a type of its size, one of the two a vector.
+    vec_conv(*self, x: V, to: CType, at: Span) -> V
+        val t = unqual(to)
+        val ty = self.value_type(t, at)
+
+        if self.b.type_of(x.v) == ty then return V(x.v, t)
+
+        if self.value_bits(x.ty) == self.value_bits(t) then return V(self.b.bitcast(ty, x.v), t)
+
+        // Bytes that are no lane's are some value: the object's, in memory.
+        val tmp = self.temp(t)
+        val _ = self.store(LV(tmp, x.ty), x.v, at)
+
+        V(self.load(LV(tmp, t), at), t)
+    end vec_conv
+
+    // The operand `x`, which `e` wrote, beside a vector of type `t`: a vector of its size read as it, a scalar
+    // its lanes hold in every lane, and any other scalar its bits (`TypeTables.fits_lane`).
+    vec_operand(*self, x: V, e: Expr, t: CType, at: Span) -> ir.ValueId
+        if is_vector(x.ty) then return self.vec_conv(x, t, at).v
+
+        val fits = self.c.typed_of(e) match
+            Some(s) -> self.tables.fits_lane(lane_type(t), unqual(s.ty), s.value, s.fval)
+            None -> true
+
+        if !fits then return self.vec_conv(x, t, at).v
+
+        self.in_every_lane(x, t, at)
+    end vec_operand
+
+    // The scalar `x`, converted to `t`'s lanes, in each of them.
+    private in_every_lane(*self, x: V, t: CType, at: Span) -> ir.ValueId
+        val lane = self.conv(x, lane_type(t), at)
+
+        self.b.splat(self.vec_type(t, at), lane)
+
+    // -- operators ----------------------------------------------------------------------------------
+
+    // `a op b`, one of the two a vector, for the expressions `l` and `r`, with the result type `ty`.
+    vec_binary(*self, op: string, a: V, b: V, l: Expr, r: Expr, ty: CType, at: Span) -> V
+        val t = unqual(if is_vector(a.ty) then a.ty else b.ty)
+
+        if op == "<<" || op == ">>" then return self.vec_shift(op, a, b, t, at)
+
+        val x = self.vec_operand(a, l, t, at)
+        val y = self.vec_operand(b, r, t, at)
+
+        op match
+            "<" | ">" | "<=" | ">=" | "==" | "!=" -> V(self.b.ext(true, self.value_type(ty, at), self.vec_compare(op, x, y, t)), ty)
+            _ -> V(self.vec_arith(op, x, y, t), t)
+    end vec_binary
+
+    private vec_arith(*self, op: string, x: ir.ValueId, y: ir.ValueId, t: CType) -> ir.ValueId
+        if is_floating(lane_type(t))
+            val k = op match
+                "+" -> ir.FbAdd
+                "-" -> ir.FbSub
+                "*" -> ir.FbMul
+                _ -> ir.FbDiv
+
+            return self.b.fbin(k, self.fenv(), x, y)
+
+        op match
+            "+" -> self.b.add(ir.OvWrap, x, y)
+            "-" -> self.b.sub(ir.OvWrap, x, y)
+            "*" -> self.b.mul(ir.OvWrap, x, y)
+            _ -> self.arith(op, x, y, lane_type(t))
+    end vec_arith
+
+    // `x op y` lane by lane, as a mask. A floating relational operator signals where `FENV_ACCESS` is on.
+    private vec_compare(*self, op: string, x: ir.ValueId, y: ir.ValueId, t: CType) -> ir.ValueId
+        if is_floating(lane_type(t))
+            val p = op match
+                "==" -> ir.FpOeq
+                "!=" -> ir.FpUne
+                "<" -> ir.FpOlt
+                "<=" -> ir.FpOle
+                ">" -> ir.FpOgt
+                _ -> ir.FpOge
+
+            if self.strict && op != "==" && op != "!=" then return self.b.fcmp_signal(p, self.fenv(), x, y)
+
+            return self.b.fcmp(p, self.fenv(), x, y)
+
+        val signed = self.signed(lane_type(t))
+        val cc = op match
+            "==" -> ir.CcEq
+            "!=" -> ir.CcNe
+            "<" -> if signed then ir.CcSlt else ir.CcUlt
+            "<=" -> if signed then ir.CcSle else ir.CcUle
+            ">" -> if signed then ir.CcSgt else ir.CcUgt
+            _ -> if signed then ir.CcSge else ir.CcUge
+
+        self.b.cmp(cc, x, y)
+    end vec_compare
+
+    // `a << b` or `a >> b` in vectors of type `t`, the counts converted to the lanes shifted.
+    private vec_shift(*self, op: string, a: V, b: V, t: CType, at: Span) -> V
+        val lane = lane_type(t)
+        val bits = self.bits_of(lane)
+        val x = if is_vector(a.ty) then a.v else self.in_every_lane(a, t, at)
+
+        if self.opts.check then self.check_counts(b, bits)
+
+        // Two vectors have lanes of one width here: the checker refuses any others.
+        val n = if is_vector(b.ty) then b.v else self.in_every_lane(b, t, at)
+        val k = if op == "<<" then ir.ShShl elif self.signed(lane) then ir.ShShrS else ir.ShShrU
+
+        V(self.b.shift(k, ir.AmPoison, x, n), t)
+    end vec_shift
+
+    // Traps where the count `n`, or a lane of it, is not less than `bits`.
+    private check_counts(*self, n: V, bits: u32)
+        val w = self.bits_of(lane_type(n.ty))
+
+        if !is_vector(n.ty)
+            self.trap_if(self.b.cmp(ir.CcUge, n.v, self.b.int(w, i64(bits))))
+            return
+
+        for k in 0..<lane_count(n.ty)
+            val x = self.b.extract(n.v, self.b.int(64, i64(k)))
+
+            self.trap_if(self.b.cmp(ir.CcUge, x, self.b.int(w, i64(bits))))
+    end check_counts
+
+    // `op x` for `+`, `-` or `~`.
+    vec_unary(*self, op: string, x: V) -> V
+        if op == "+" then return x
+
+        if op == "~" then return V(self.b.bit_not(x.v), x.ty)
+
+        if is_floating(lane_type(x.ty)) then return V(self.b.fun(ir.FuNeg, ir.fp_default(), x.v), x.ty)
+
+        V(self.b.neg(ir.OvWrap, x.v), x.ty)
+
+    // -- lanes --------------------------------------------------------------------------------------
+
+    // The index `i` of a lane of a vector of type `t`, which under `-fcheck` traps past the last.
+    lane_index(*self, i: Expr, t: CType, at: Span) -> ir.ValueId
+        val v = self.rv(i)
+
+        self.at(at.start)
+
+        val n = self.conv(v, t_int_of(self.t.ptrdiff_type), at)
+
+        if self.opts.check
+            val inside = self.const_word(n) match
+                Some(w) -> w < lane_count(t)
+                None -> false
+
+            if !inside then self.trap_if(self.b.cmp(ir.CcUge, n, self.b.int(self.m.ptr_bits, i64(lane_count(t)))))
+
+        n
+    end lane_index
+
+    // The value of `base[index]`, a lane of a vector.
+    lane_value(*self, base: Expr, index: Expr, e: Expr) -> V
+        val x = self.rv(base)
+        val i = self.lane_index(index, x.ty, e.span)
+
+        V(self.b.extract(x.v, i), unqual(self.type_of(e)))
+
+    // The lvalue `base[index]`: the vector's own object, and which lane of it.
+    lane_lv(*self, base: Expr, index: Expr, e: Expr) -> LV
+        var x = self.lv(base)
+        val i = self.lane_index(index, x.ty, e.span)
+
+        x.lane = Some((x.ty, i))
+        x.ty = self.type_of(e)
+        x
+    end lane_lv
+
+    // The object the lane `x` is of.
+    lane_owner(self, x: LV, t: CType) -> LV = LV(x.addr, t, align = x.align, certain = x.certain)
+
+    // -- initializers -------------------------------------------------------------------------------
+
+    // The vector of type `t` the braced `items` make: one vector, or a value for each lane and zero for the rest.
+    vec_of_items(*self, t: CType, items: Buf[InitItem], at: Span) -> ir.ValueId
+        self.whole_item(items) match
+            Some(e) ->
+                val v = self.rv(e)
+
+                self.at(e.span.start)
+                return self.vec_conv(v, t, e.span).v
+            None -> ()
+
+        val lane = lane_type(t)
+        var consts: Buf[ir.ConstId] = buf()
+        var computed: Buf[(i64, ir.ValueId)] = buf()
+
+        for k in 0..<usize(lane_count(t))
+            if k >= items.len() || gives_nothing(items[k].init)
+                consts.push(self.zero_const(lane))
+                continue
+
+            val e = scalar_init(items[k].init)
+            val v = self.rv(e)
+
+            self.at(e.span.start)
+
+            val x = self.conv(v, lane, e.span)
+
+            self.b.f.value_at(x).def match
+                ir.DConst(c) -> consts.push(c)
+                _ ->
+                    consts.push(self.m.poison(self.value_type(lane, at)))
+                    computed.push((i64(k), x))
+
+        self.at(at.start)
+
+        var acc = self.b.constant(self.m.vector(self.vec_type(t, at), consts))
+
+        for (k, x) in computed
+            acc = self.b.insert(acc, x, self.b.int(64, k))
+
+        acc
+    end vec_of_items
+
+    // The expression that is a vector's whole value among its braced `items`, where the first is one.
+    private whole_item(self, items: Buf[InitItem]) -> Option[Expr]
+        if items.is_empty() then return None
+
+        items[0].init.kind match
+            IExpr(e) if is_vector(self.type_of(e)) -> Some(e)
+            _ -> None
+
+    // The constant the braced `items` give a static vector of type `t`.
+    vec_items_const(*self, t: CType, items: Buf[InitItem], at: Span) -> ir.ConstId
+        self.whole_item(items) match
+            Some(e) -> return self.vec_const(t, e)
+            None -> ()
+
+        val lane = lane_type(t)
+        var out: Buf[ir.ConstId] = buf()
+
+        for k in 0..<usize(lane_count(t))
+            out.push(if k >= items.len() || gives_nothing(items[k].init) then self.zero_const(lane) else self.scalar_const(lane, scalar_init(items[k].init)))
+
+        self.m.vector(self.vec_type(t, at), out)
+    end vec_items_const
+
+    // The constant the expression `e` gives a static vector of type `t`: the lanes the checker folded it to, or
+    // those of the `constexpr` object it names.
+    vec_const(*self, t: CType, e: Expr) -> ir.ConstId
+        val lane = lane_type(t)
+        var out: Buf[ir.ConstId] = buf()
+
+        self.c.checker.vectors.get(e.kind) match
+            Some(ls) ->
+                for x in ls
+                    out.push(if is_floating(lane) then self.float_const(lane, x.fval.unwrap()) else self.wide_const(self.value_type(lane, e.span), x.value.unwrap()))
+
+                return self.m.vector(self.vec_type(t, e.span), out)
+            None -> ()
+
+        for _ in 0..<lane_count(t)
+            out.push(self.zero_const(lane))
+
+        self.c.checker.copies.get(e.kind) match
+            Some((i, from)) ->
+                var spans: Buf[(u64, u64, ir.PieceVal)] = buf()
+
+                self.put_folded(&spans, 0, self.size_of(t), i, from)
+
+                for (off, _, v) in spans
+                    v match
+                        ir.PvConst(c) -> out[usize(off / self.size_of(lane))] = c
+                        ir.PvBytes(_) -> ()
+            None -> self.nyi(e.span, "this static initializer")
+
+        self.m.vector(self.vec_type(t, e.span), out)
+    end vec_const
+
+    // The constant `init` gives the static vector `t`.
+    vec_init_const(*self, t: CType, init: Init) -> ir.ConstId = init.kind match
+        IExpr(e) -> self.vec_const(t, e)
+        IList(items) -> self.vec_items_const(t, items, init.span)
+        IEmbed(_) -> self.zero_const(t)
+
+    // The zero of the vector type `t`.
+    vec_zero(*self, t: CType) -> ir.ConstId = self.vec_items_const(t, buf(), Span(0, 0))
+end Lowerer

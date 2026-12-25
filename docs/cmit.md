@@ -224,6 +224,7 @@ data layout cannot disagree. Bitty8's 16-bit-`int` target stays available, for E
 | a struct, union or array | a `layout`, used in memory and in signatures only |
 | a bit-field | an integer of its own width (`unsigned v : 13` is an `i13`), read from just the bytes holding it — a load of `i(8n)` at its first byte, a shift, a `trunc.wrap` — and promoted; a store reads those bytes with `load.indet`, masks in the new bits and stores them, so a fresh struct's other fields do not turn the stored one to poison and a field written before keeps its value (D2356). Its layout names each byte a bit-field holds as an `i8` (D105) |
 | a `volatile` bit-field | the same integer, through its **access unit** (§ Volatile bit-fields) |
+| GNU's vector type | a vector of its lanes' type, `<4 x i32>` (§ Vectors) |
 
 ### Volatile bit-fields
 
@@ -769,6 +770,39 @@ written a part at a time.
   not a host function this interpreter provides`. **`<tgmath.h>`** defines the 60 type-generic
   macros of §7.25 as generic selections; an imaginary argument is taken as the complex one of its
   type, not by §G.7's finer rule (D448).
+
+## Vectors
+
+`__attribute__((vector_size(N)))` makes of an arithmetic type a vector of `N` bytes of it, as clang 21 has it
+(`check_vector.sysl`, `lower_vector.sysl`). `N` is any multiple of the element's size up to 65536; `sizeof` is
+`N` rounded up to a power of two, and the alignment that, up to 16.
+
+- **An operator** is applied to each lane, and is one IR operation on whole vectors. The two sides are of one
+  size, and the result has the left one's type; a signed lane wraps, as clang's does. A comparison gives
+  signed lanes of the same width, −1 where it holds and 0 where not. A count of a shift is not reduced to
+  its lane's width, and one past it is undefined.
+- **A scalar beside a vector** becomes each of its lanes, if its type — or, for a constant, its value — fits
+  a lane exactly; clang's truncation error is given otherwise. A scalar that does not fit but has the whole
+  vector's size gives its bits.
+- **A conversion** between two vectors whose lanes have as many bytes, written or not, keeps the bits; so does
+  a cast to and from an integer of the vector's size. No conversion converts a lane's value.
+- **`v[i]`** is a lvalue where `v` is, without an address. Under `-fcheck` an index past the last lane traps, as
+  do a shift's count past the lane's width and the divisions C leaves undefined.
+- **An initializer** in braces gives the lanes in order, zero for the ones it does not reach; a list may run
+  on through vectors of an array or a struct.
+- **A constant vector** is folded a lane at a time, so it is a static initializer, and a `constexpr` object.
+- **Neither `!`, `&&`, `||` nor the condition of `?:`, `if` or a loop** takes a vector: clang takes these only in
+  C++. The two arms of `?:` may be vectors.
+- **A vector of more than 16 bytes** is passed by the address of a copy and returned through one
+  (`aarch64.md § The calling convention`); any other is a value of the signature.
+
+`ext_vector_type`, `neon_vector_type` and `matrix_type` are refused by name, and `__has_attribute` answers 0
+for them. **Decided (Claude, 2026-12-24, D2508).**
+
+**Where cmit differs from clang** (**Decided (Claude, 2026-12-24, D2509)**): an `_Atomic` vector is refused
+("_Atomic cannot be applied to vector type"), as are lanes of a `_BitInt` narrower than 8 bits and a vector of
+more than 65536 bytes, or of a negative size, which clang reads as a huge one; and a type is printed without
+the typedef it was written with.
 
 ## Atomics
 

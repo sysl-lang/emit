@@ -95,6 +95,10 @@ struct LV
     // a named automatic object whose address is never taken (§6.3.2.1p2). Any other object may hold
     // bytes C calls unspecified, and a load of it is a `load.indet` (D2353).
     certain: bool = false
+    // A lane of a vector: the type of the vector at `addr`, and the lane's index. Reading it reads the vector,
+    // and writing it writes the vector with that lane replaced.
+    lane: Option[(CType, ir.ValueId)] = None
+end LV
 
 struct BitField
     bytes: u64
@@ -291,6 +295,7 @@ impl Lowerer
         TFloat(k) -> self.float_type(k)
         TComplex(k) -> self.float_type(k)
         TImaginary(k) -> self.float_type(k)
+        TVector(_, _) -> self.vec_type(t, at)
         _ -> self.m.ptr()
 
     // The IR type of the floating type `k`: `f32` where the target holds it in binary32, else `f64`
@@ -318,15 +323,20 @@ impl Lowerer
     // Whether values of `t` live only in memory: a struct, a union or an array.
     is_aggregate(self, t: CType) -> bool = is_record(t) || is_array(t)
 
-    // Whether an object of `t` is described by a layout: an aggregate, or a complex number, whose two
-    // parts no one IR type holds.
-    has_layout(self, t: CType) -> bool = self.is_aggregate(t) || is_complex(t)
+    // Whether an object of `t` is described by a layout: an aggregate, a complex number, whose two parts no
+    // one IR type holds, or a vector with bytes past its lanes.
+    has_layout(self, t: CType) -> bool = self.is_aggregate(t) || is_complex(t) || self.is_padded_vector(t)
+
+    // Whether a value of type `t` crosses a call by its address: a struct or union, or a large vector.
+    crosses_in_memory(self, t: CType) -> bool = is_record(t) || self.by_address(t)
 
     // What a field, an element or a global of C type `t` is in a layout.
     elem_of(*self, t: CType, at: Span) -> ir.LElem
         if is_record(t) || is_array(t) then return ir.LeLayout(self.layout_of(t, at))
 
         if is_complex(t) then return ir.LeLayout(self.complex_layout(t))
+
+        if self.is_padded_vector(t) then return ir.LeLayout(self.vec_layout(t, at))
 
         ir.LeType(self.mem_type(t, at))
 
@@ -402,6 +412,7 @@ impl Lowerer
         TArray(of, n, _) -> s"a${n.unwrap_or(0)}.${self.array_name(of)}"
         TRecord(_) -> self.m.layouts[self.layout_of(t, Span(0, 0)).ix()].name
         TComplex(_) -> self.m.layouts[self.complex_layout(t).ix()].name
+        TVector(of, n) -> s"v${n}.${self.array_name(of)}"
         TInt(_) | TEnum(_) -> if self.tables.is_bool(t) then "i8" else ir.type_text(self.m, self.value_type(t, Span(0, 0)))
         _ -> ir.type_text(self.m, self.value_type(t, Span(0, 0)))
 
@@ -476,7 +487,12 @@ impl Lowerer
 
             return (self.m.ptr(), if result then ir.PaSret(l) else ir.PaByval(l))
 
-        val ty = self.value_type(t, at)
+        if self.by_address(t)
+            val l = self.vec_layout(t, at)
+
+            return (self.m.ptr(), if result then ir.PaSret(l) else ir.PaByval(l))
+
+        val ty =self.value_type(t, at)
 
         // A bit-precise integer narrower than `int` travels as an `int` (`crosses_as_int`); a wider one
         // unmarked, the bits above its width unspecified, its receiver assuming nothing of them (D1628).
@@ -518,7 +534,7 @@ impl Lowerer
 
         if atomic_aggregate then self.nyi(at, "an atomic struct, union or complex number as a parameter or result")
 
-        if is_record(ret)
+        if self.crosses_in_memory(ret)
             val (t, a) = self.param_of(ret, at, true)
 
             ps.push(t)
@@ -682,18 +698,27 @@ struct FloatRegs
     end takes
 end FloatRegs
 
-// How many floating members the struct, union or array `t` is made of when it has no other and they
-// share one format (whether it is binary32 is the second answer): AAPCS64's homogeneous aggregate
-// (§5.9.5.1), as clang reads it on Darwin, where `long double` is `double`'s format. A complex member
-// counts two, an array its length times its element's; a union's count is its largest member's. A
-// bit-field, being of an integer type, makes it none, and so does an array of size 0; a zero-width
-// bit-field is no member, and an empty record holds none, so either leaves the rest homogeneous, as
-// clang has it.
-homogeneous(tables: TypeTables, t: CType) -> Option[(u64, bool)]
+// What a vector's size is added to in `homogeneous`'s second answer, which tells it from a float as large.
+private val VEC_KEY: u64 = 1024
+
+// How many floating or vector members the struct, union or array `t` is made of when it has no other and
+// they share one format, the second answer: a float's size, or, over `VEC_KEY`, a vector's, of 8 or 16
+// bytes, whatever its lanes. It is AAPCS64's homogeneous aggregate (§5.9.5.1), as clang reads it on
+// Darwin, where `long double` is `double`'s format. A complex member counts two, an array its length times
+// its element's; a union's count is its largest member's. A bit-field, being of an integer type, makes it
+// none, and so does an array of size 0; a zero-width bit-field is no member, and an empty record holds none,
+// so either leaves the rest homogeneous, as clang has it.
+homogeneous(tables: TypeTables, t: CType) -> Option[(u64, u64)]
+    val float = (k: FloatKind) -> if tables.target.single(k) then u64(4) else 8
+
     t.kind match
-        TFloat(k) -> return Some((1, tables.target.single(k)))
-        TImaginary(k) -> return Some((1, tables.target.single(k)))
-        TComplex(k) -> return Some((2, tables.target.single(k)))
+        TFloat(k) -> return Some((1, float(k)))
+        TImaginary(k) -> return Some((1, float(k)))
+        TComplex(k) -> return Some((2, float(k)))
+        TVector(_, _) ->
+            val n = tables.size_of(t).unwrap_or(0)
+
+            return if n == 8 || n == 16 then Some((1, VEC_KEY + n)) else None
         TArray(of, len, _) ->
             val n = len.unwrap_or(0)
 
@@ -705,7 +730,7 @@ homogeneous(tables: TypeTables, t: CType) -> Option[(u64, bool)]
         TRecord(id) ->
             val r = tables.records[id]
             var count: u64 = 0
-            var single = false
+            var format: u64 = 0
 
             if !r.complete then return None
 
@@ -716,12 +741,12 @@ homogeneous(tables: TypeTables, t: CType) -> Option[(u64, bool)]
                     Some(x) -> x
                     None -> return None
 
-                if count > 0 && s != single then return None
+                if count > 0 && s != format then return None
 
-                single = s
+                format = s
                 count = if r.is_union then (if c > count then c else count) else count + c
 
-            return if count == 0 then None else Some((count, single))
+            return if count == 0 then None else Some((count, format))
         _ -> return None
 end homogeneous
 

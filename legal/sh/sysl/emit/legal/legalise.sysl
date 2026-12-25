@@ -58,6 +58,9 @@ enum Family
     FaSoftBitcast
     FaSoftRmw
     FaSwitch
+    // `vec.extract`, judged by the lane it gives, and `vec.insert` and `vec.splat`, by the one they take.
+    FaLane
+    FaPutLane
     // The atomic accesses, whatever their type (`atomic.sysl`); a fence only passes along.
     FaAtomic
     // Everything that only passes values along: calls, returns, branches, structured operations,
@@ -98,6 +101,8 @@ struct Legaliser
     // Whether this is the softening step (D1400): every integer is taken as it is, and a softened float
     // format becomes the integer of its width.
     soft: bool = false
+    // Whether this is the vector step (D2505): everything but a vector is taken as it is.
+    vec: bool = false
 
     // -- types ------------------------------------------------------------------------------------
 
@@ -135,6 +140,9 @@ struct Legaliser
     // The one value original `v` became (a legal, condition or promoted value).
     one(*self, v: ValueId) -> ValueId = self.get(v)[0]
 
+    // What original value `v` is handed on as, to a branch or a region: a mask by its lanes (D2505).
+    handed(*self, v: ValueId) -> Buf[ValueId] = if self.vec then self.passed(v) else self.get(v)
+
     // Operand `k` of original operation `i`, as what it became.
     arg(*self, i: InstId, k: u32) -> Buf[ValueId] = self.get(self.src.arg(i, k))
 
@@ -167,6 +175,8 @@ struct Legaliser
                 _ -> self.b.poison(self.soft_ty(t)))
 
             return out
+
+        if self.vec && self.m.is_vec(t) then return self.vec_constant(c, t)
 
         self.hold(t) match
             HLegal -> out.push(self.b.constant(c))
@@ -240,6 +250,14 @@ struct Legaliser
             for p in 0..<dblk.nparams
                 params.push(dblk.param(p))
 
+            // A function's own parameters come as its convention passes them: the vector step writes what
+            // makes them its values at the start of the entry, before any use of one.
+            if self.vec && made.is_some()
+                self.b.at(db)
+                self.b.loc = NOWHERE
+                self.vec_params(sb, params)
+                continue
+
             var at = 0
 
             for p in 0..<blk.nparams
@@ -274,7 +292,7 @@ struct Legaliser
     // How many values a value of type `t` becomes.
     width_of(self, t: TypeId) -> u32 = self.hold(t) match
         HExpand(k) -> k
-        _ -> 1
+        _ -> if self.vec then self.vec_width(t) else 1
 
     // The new parameter types of original block `b`.
     param_types(*self, b: BlockId) -> Result[Buf[TypeId], string]
@@ -291,6 +309,10 @@ struct Legaliser
 
     // Appends the types a value of type `t` becomes to `out`, or answers why it cannot become any.
     legal_types(*self, t: TypeId, out: Buf[TypeId]) -> string
+        if self.vec
+            self.vec_types(t, out)
+            return ""
+
         val e = self.outside_of(t)
 
         if e != "" then return e
@@ -445,6 +467,8 @@ struct Legaliser
 
         self.b.loc = n.loc
 
+        if self.vec then return self.vec_inst(i)
+
         val bad = self.unheld(i)
 
         if bad != "" then return bad
@@ -530,6 +554,10 @@ struct Legaliser
             OpExt(_, to) -> Key(FaExt, wider(self.class_at(i, 0), class_of(self.hold(to))))
             OpTrunc(_, to) -> Key(FaTrunc, wider(self.class_at(i, 0), class_of(self.hold(to))))
             OpFreeze -> a0(FaFreeze)
+            // A lane narrower than a register is widened where it is read and cut where it is written.
+            OpVecExtract -> Key(FaLane, class_of(self.hold(self.m.lanes(self.arg_ty(i, 0)).1)))
+            OpVecInsert -> Key(FaPutLane, self.class_at(i, 1))
+            OpVecSplat(_) -> Key(FaPutLane, self.class_at(i, 0))
             OpLoad(t, _, _, _) ->Key(FaLoad, class_of(self.hold(t)))
             OpStore(_, _) -> a0(FaStore)
             OpPtrAdd(_) -> Key(FaAddress, self.class_at(i, 1))
@@ -576,12 +604,12 @@ limb_bits(w: Buf[u64], lo: u32, bits: u32) -> u64
 val NO_ID: u32 = 0xffffffff
 
 // Why a value of type `ty` is outside what the pass legalises for table `t` ("" when it is inside):
-// a float format the target does not compute (`f16`, `bf16` and `f128` where the table computes `f32` and `f64` only, D361), and every
-// vector (D100).
+// a float format the target does not compute (`f16`, `bf16` and `f128` where the table computes `f32` and `f64` only, D361). The
+// vector step leaves no vector that is not one of its legal types (D2505).
 outside(m: &Module, t: LegalTable, ty: TypeId) -> string
     val inside = m.type_at(ty) match
         TFloat(f) -> t.holds_float(float_bits(f)) && f != BF16
-        TVec(_, _) -> false
+        TVec(_, _) -> vec_held(m, t, ty)
         _ -> true
 
     if inside then "" else s"the pass legalises integers, pointers, ${t.float_names()}; ${type_text(m, ty)} is outside it"
@@ -606,13 +634,17 @@ legalise(m: &Module, t: LegalTable) -> string
     for k in 0..<n0
         given.push(m.funcs[k])
 
+    val undo = (e: string) -> undo_to(m, given, e)
+    val vec = lower_vectors(m, t)
+
+    if vec != "" then return undo(vec)
+
     val soft = soften(m, t)
 
-    if soft != "" then return soft
+    if soft != "" then return undo(soft)
 
     // The routines softening declared are legalised with the functions.
     val n = m.funcs.len()
-    val undo = (e: string) -> undo_to(m, given, e)
     var sigs: Buf[SigId] = buf()
 
     for k in 0..<n
@@ -656,6 +688,32 @@ private undo_to(m: &Module, given: Buf[&Function], e: string) -> string
 
     e
 
+// The vector step (`vector.sysl`, D2505): every function of `m` is replaced by its copy with each vector in
+// registers of the target's shape or in lanes. A module with no vector is left as it is. Answers "" or the
+// first refusal, the functions written until then in place.
+private lower_vectors(m: &Module, t: LegalTable) -> string
+    if !has_vectors(m) then return ""
+
+    val n = m.funcs.len()
+    var sigs: Buf[SigId] = buf()
+
+    for k in 0..<n
+        sigs.push(vec_sig(m, t, m.funcs[k].sig))
+
+    val none: Patterns[Legaliser, Key] = patterns()
+    var out: Buf[&Function] = buf()
+
+    for k in 0..<n
+        legalise_func(m, t, none, sigs, k, StVector) match
+            Ok(g) -> out.push(g)
+            Err(e) -> return e
+
+    for k in 0..<n
+        m.funcs[k] = out[k]
+
+    ""
+end lower_vectors
+
 // The softening step (D1400): where the table softens a format, every function of `m` is replaced by its
 // copy with each value of a softened format the integer of its width and each operation on one a call or
 // its integer equivalent (`soft.sysl`). A table that softens nothing leaves `m` as it is. Answers "" or
@@ -692,6 +750,8 @@ end soften
 
 // Which step of legalisation a function is written by.
 enum Phase
+    // Vectors (D2505).
+    StVector
     // Softening (D1400).
     StSoft
     // The types made legal.
@@ -801,7 +861,7 @@ private legalise_func(m: &Module, t: LegalTable, pats: Patterns[Legaliser, Key],
     val g = new_function(f.name, s, f.linkage, m.sig_at(s).params.view())
 
     g.inherit(f)
-    g.noalias = held_promises(m, t, f, s != f.sig)
+    g.noalias = if step is StVector then vec_promises(m, t, f) else held_promises(m, t, f, s != f.sig)
 
     for sl in f.slots
         g.slot(sl.name, sl.size, sl.align)
@@ -819,6 +879,9 @@ private legalise_func(m: &Module, t: LegalTable, pats: Patterns[Legaliser, Key],
     var c = Legaliser(m, t, f, Builder(m, g, g.entry(), NOWHERE), vals, blocks, regions, sigs, pats)
 
     step match
+        StVector ->
+            c.asis = true
+            c.vec = true
         StSoft ->
             c.asis = true
             c.soft = true
@@ -864,7 +927,7 @@ copy_plain(c: *Legaliser, i: InstId) -> string
     for k in 0..<n.args_len
         val v = c.src.arg(i, k)
         val t = c.src.type_of(v)
-        val got = c.get(v)
+        val got = c.handed(v)
 
         if boundary then args.extend(c.at_boundary(got, t, c.boundary_attr(i, k) == PaSext).view()) else args.extend(got.view())
 
@@ -881,7 +944,7 @@ copy_plain(c: *Legaliser, i: InstId) -> string
         var sa: Buf[ValueId] = buf()
 
         for v in c.src.succ_args(s)
-            sa.extend(c.get(v).view())
+            sa.extend(c.handed(v).view())
 
         keep.push(sa)
         succs.push((BlockId(c.blocks[s.block.ix()]), sa.view()))

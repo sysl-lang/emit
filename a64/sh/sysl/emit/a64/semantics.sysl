@@ -4,7 +4,7 @@ import sysl.buf.{Buf, buf}
 import sh.sysl.emit.backend.{Sem, SV, new_sem, mask, FrameBase, BaSlot, BaIn, BaOut, BaSp, BaFp, SemFloat, SfBin, SfSqrt, SfFma,
     SfCvt, SfIToF, SfFToI, SfCmp, StateDesc, state_desc, entry_state}
 import sh.sysl.emit.ir.{DvDivS, DvDivU, CtClz, CtBitrev, CtBswap, CtPopcnt, CcEq, CcNe, CcSlt, CcSle, CcSge, CcUlt, CcUle, CcUge, FBin,
-    FbAdd, FbSub, FbMul, FbDiv, FbMax, FbMin, FbMaxNum, FbMinNum, FPred, FpOlt, FpOeq, FpUge, FpUno}
+    FbAdd, FbSub, FbMul, FbDiv, FbMax, FbMin, FbMaxNum, FbMinNum, FPred, FpOlt, FpOeq, FpOge, FpOgt, FpUge, FpUno}
 
 // What each AArch64 form does (`docs/backends.md § The semantic vocabulary`, D930–D939), in the IR's own
 // operations over the form's operands and the named state: the flags `nzcv` (N, Z, C, V from bit 3 down),
@@ -29,7 +29,85 @@ a64_states() -> Buf[StateDesc]
     out
 
 // The bits a value of class `c` has.
-class_bits(c: RegClass) -> u32 = if c == RcGpr32 || c == RcFpr32 then 32 else 64
+class_bits(c: RegClass) -> u32 = if c == RcGpr32 || c == RcFpr32 then 32 else if c == RcFpr128 then 128 else 64
+
+// -- vectors (D2506) --------------------------------------------------------------------------------------
+
+// Lane `k` of `w` bits of the 128-bit `x`.
+private lane_at(s: Sem, x: SV, w: u32, k: u32) -> SV = s.extract(x, k * w, w)
+
+// The 128-bit vector whose lanes of `w` bits are what `f` gives for each lane's number.
+private lanes_of(s: Sem, w: u32, f: &Fn(u32) -> SV) -> SV
+    var r = f(0)
+
+    for k in 1..<128 / w
+        r = s.concat(f(k), r)
+
+    r
+
+// A lane of ones where the bit `c` is set and of zeros where not.
+private all_ones(s: Sem, c: SV, w: u32) -> SV = if w == 1 then c else s.sext(c, w)
+
+// `sshl` (`signed`) or `ushl` of the lane `x` by the lane `y`, whose low byte is the signed amount.
+private lane_shift(s: Sem, signed: bool, x: SV, y: SV) -> SV
+    val w = x.w
+    val b = s.extract(y, 0, 8)
+    val neg = s.cmp(CcSlt, b, s.k(0, 8))
+    val n = s.select(neg, s.sub(s.k(0, 8), b), b)
+    val far = s.cmp(CcUge, n, s.k(u128(w), 8))
+    val amt = fit(s, n, w, false)
+    val zero = s.k(0, w)
+    val left = s.select(far, zero, s.shl(x, amt))
+    val right = if signed then s.ashr(x, s.select(far, s.k(u128(w - 1), w), amt)) else s.select(far, zero, s.lshr(x, amt))
+
+    s.select(neg, right, left)
+
+// What lane operation `k` makes of the lanes `x` and `y`.
+private valu_sem(s: Sem, k: VAlu, x: SV, y: SV) -> SV = k match
+    VkAdd -> s.add(x, y)
+    VkSub -> s.sub(x, y)
+    VkMul -> s.mul(x, y)
+    VkCmeq -> all_ones(s, s.cmp(CcEq, x, y), x.w)
+    VkCmgt -> all_ones(s, s.cmp(CcSlt, y, x), x.w)
+    VkCmge -> all_ones(s, s.cmp(CcSge, x, y), x.w)
+    VkCmhi -> all_ones(s, s.cmp(CcUlt, y, x), x.w)
+    VkCmhs -> all_ones(s, s.cmp(CcUge, x, y), x.w)
+    VkSshl -> lane_shift(s, true, x, y)
+    VkUshl -> lane_shift(s, false, x, y)
+
+// The lanes of `z` that `f` gives with the flags each raises, which are ORed into `FPSR` together.
+private flanes_sem(s: Sem, z: Fz, f: &Fn(SV, SV) -> SV, raised: &Fn(SV) -> SV, two: bool)
+    val w = fz_bits(z)
+    val n = s.r("n", 128)
+    val m = if two then s.r("m", 128) else n
+    var r: Option[SV] = None
+    var fl = s.k(0, 5)
+
+    for k in 0..<128 / w
+        val x = f(lane_at(s, n, w, k), lane_at(s, m, w, k))
+        val lane = if x.w == w then x else all_ones(s, x, w)
+
+        fl = s.bor(fl, raised(x))
+        r = Some(r match
+            None -> lane
+            Some(lo) -> s.concat(lane, lo))
+
+    s.set("d", r.unwrap())
+    raise(s, fl)
+
+// The vector `x` with lane `lane` of `w` bits, an immediate of the form, replaced by the low bits of `n`.
+private insert_sem(s: Sem, l: Lane, n: SV)
+    val w = lane_bits(l)
+    val at = s.mul(s.r("lane", 128), s.k(u128(w), 128))
+    val kept = s.band(s.r("s", 128), s.bnot(s.shl(s.k(mask(w), 128), at)))
+
+    s.set("d", s.bor(kept, s.shl(s.zext(fit(s, n, w, false), 128), at)))
+
+// Lane `lane` of `n`, an immediate of the form.
+private lane_sem(s: Sem, l: Lane) -> SV
+    val w = lane_bits(l)
+
+    s.trunc(s.lshr(s.r("n", 128), s.mul(s.r("lane", 128), s.k(u128(w), 128))), w)
 
 // `n`, `z`, `c` and `v` as the four flags.
 private flags_of(s: Sem, n: SV, z: SV, c: SV, v: SV) -> SV = s.concat(n, s.concat(z, s.concat(c, v)))
@@ -406,6 +484,97 @@ semantics(op: MOp) -> Sem
         MGFromF(z) -> s.set("d", s.r("n", fz_bits(z)))
         MCnt(z) -> s.set("d", byte_counts(s, s.r("n", fz_bits(z)), fz_bits(z)))
         MAddv(z) -> s.set("d", byte_sum(s, s.r("n", fz_bits(z)), fz_bits(z)))
+        MVMov -> s.set("d", s.r("n", 128))
+        MVAlu(k, l) ->
+            if k == VkMul && l == LnD
+                s.model("there is no such instruction: it " + NO_MUL64)
+                return s
+
+            val w = lane_bits(l)
+            val x = s.r("n", 128)
+            val y = s.r("m", 128)
+
+            s.set("d", lanes_of(s, w, j -> valu_sem(s, k, lane_at(s, x, w, j), lane_at(s, y, w, j))))
+        MVLogic(k) ->
+            val x = s.r("n", 128)
+            val y = s.r("m", 128)
+
+            s.set("d", if k == VlAnd then s.band(x, y) else if k == VlOrr then s.bor(x, y) else s.bxor(x, y))
+        MVNot -> s.set("d", s.bnot(s.r("n", 128)))
+        MVNeg(l) ->
+            val w = lane_bits(l)
+            val x = s.r("n", 128)
+
+            s.set("d", lanes_of(s, w, j -> s.sub(s.k(0, w), lane_at(s, x, w, j))))
+        MVBsl ->
+            val c = s.r("c", 128)
+
+            s.set("d", s.bor(s.band(c, s.r("n", 128)), s.band(s.bnot(c), s.r("m", 128))))
+        MVShI(k, l, _) ->
+            val w = lane_bits(l)
+            val x = s.r("n", 128)
+            val amt = s.r("amount", w)
+            // A right shift by the whole width leaves the sign's copies, or nothing.
+            val far = s.cmp(CcEq, amt, s.k(u128(w), w))
+            val zero = s.k(0, w)
+
+            s.set("d", lanes_of(s, w, j ->
+                val y = lane_at(s, x, w, j)
+
+                k match
+                    VsShl -> s.shl(y, amt)
+                    VsSshr -> s.ashr(y, s.select(far, s.k(u128(w - 1), w), amt))
+                    VsUshr -> s.select(far, zero, s.lshr(y, amt))))
+        MVFAlu(k, z) ->
+            val w = fz_bits(z)
+
+            if vfalu_compares(k)
+                // The quiet comparison for equality, and the signalling ones for order (`FCMGE`, `FCMGT`).
+                val p = if k == VfCmeq then FpOeq else if k == VfCmge then FpOge else FpOgt
+
+                flanes_sem(s, z, (x, y) -> s.float(SfCmp(p, k != VfCmeq), 1, x, Some(y), None, None), x -> s.raised(x), true)
+            else
+                val b = if k == VfAdd then FbAdd else if k == VfSub then FbSub else if k == VfMul then FbMul else FbDiv
+                val rm = rmode(s)
+
+                flanes_sem(s, z, (x, y) -> s.float(SfBin(b), w, x, Some(y), None, Some(rm)), x -> s.raised(x), true)
+        MVFUn(k, z) ->
+            val w = fz_bits(z)
+            val sign = u128(1) << u128(w - 1)
+
+            if k == FnSqrt
+                val rm = rmode(s)
+
+                flanes_sem(s, z, (x, y) -> s.float(SfSqrt, w, x, None, None, Some(rm)), x -> s.raised(x), false)
+            else
+                val x = s.r("n", 128)
+
+                s.set("d", lanes_of(s, w, j ->
+                    val y = lane_at(s, x, w, j)
+
+                    if k == FnNeg then s.bxor(y, s.k(sign, w)) else s.band(y, s.k(mask(w) ^ sign, w))))
+        MVDup(l) ->
+            val x = fit(s, s.r("n", sz_bits(lane_sz(l))), lane_bits(l), false)
+
+            s.set("d", lanes_of(s, lane_bits(l), j -> x))
+        MVDupF(z) ->
+            val x = s.r("n", fz_bits(z))
+
+            s.set("d", lanes_of(s, fz_bits(z), j -> x))
+        MVIns(l, _) -> insert_sem(s, l, s.r("n", sz_bits(lane_sz(l))))
+        MVInsF(z, _) -> insert_sem(s, flane(z), s.r("n", fz_bits(z)))
+        MVLane(signed, l, _) ->
+            if signed && lane_bits(l) >= 32
+                s.model("there is no such instruction: it " + NO_SMOV)
+                return s
+
+            s.set("d", fit(s, lane_sem(s, l), sz_bits(lane_sz(l)), signed))
+        MVLaneF(z, _) -> s.set("d", lane_sem(s, flane(z)))
+        MVMovI(_) ->
+            val b = s.r("imm", 8)
+
+            s.set("d", lanes_of(s, 8, j -> b))
+        MVFromX -> s.set("d", s.zext(s.r("n", 64), 128))
         MMrs(r) -> s.set("d", s.state(if r == SrFpcr then FPCR else FPSR, 64))
         MMsr(r) -> s.set_state(if r == SrFpcr then FPCR else FPSR, s.r("s", 64))
         MLdr(a, sz, mode) ->

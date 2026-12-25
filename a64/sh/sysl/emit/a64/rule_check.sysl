@@ -21,6 +21,10 @@ rule_key(name: string, k: SCls) -> string = k match
     ScX -> name + "@x"
     ScF32 -> name + "@f32"
     ScF64 -> name + "@f64"
+    ScV -> name + "@v128"
+    ScM -> name + "@mask"
+    ScV64 -> name + "@v64"
+    ScV32 -> name + "@v32"
     ScOther -> name + "@other"
 
 // The rule table, each rule recording its key in `log` (once) before it runs.
@@ -259,6 +263,7 @@ rule_templates() -> Buf[(string, string)]
     float_templates(out)
     memory_templates(out)
     control_templates(out)
+    vector_templates(out)
     out
 
 private int_templates(out: Buf[(string, string)])
@@ -573,6 +578,110 @@ private memory_templates(out: Buf[(string, string)])
         out.push((s"fence ${o}", tpl("%a: i64", "i64", s"fence ${o}\nret %a")))
         out.push((s"fence.signal ${o}", tpl("%a: i64", "i64", s"fence.signal ${o}\nret %a")))
 end memory_templates
+
+// A template over two registers read as `ty`: `%x`, whose halves are the inputs `%a` and `%b`, and `%y`, whose
+// halves are `%b` and `%a`; `lines` give what `tail` returns as `result`. The frame object `$s` is of 16 bytes.
+private over_two(ty: string, lines: string, result: string, tail: string) -> string =
+    tpl("%a: i64, %b: i64", result, (if lines.contains(SLOT_s) then s"slot ${SLOT_s} : 16 align 16\n" else "") +
+        "%x0 = vec.splat <2 x i64>, %a\n%x1 = vec.insert %x0, %b, i32 1\n%y0 = vec.splat <2 x i64>, %b\n%y1 = vec.insert %y0, %a, i32 1\n" +
+        s"%x = bitcast ${ty}, %x1\n%y = bitcast ${ty}, %y1\n${lines}\n${tail}")
+
+// `text` of each number below `n`, a list.
+private numbered(n: int, text: &Fn(int) -> string) -> string
+    var parts: Buf[string] = buf()
+
+    for k in 0..<n
+        parts.push(text(k))
+
+    parts.join(", ")
+
+// The same giving the register `%r` as its two halves.
+private halves_of(ty: string, lines: string) -> string =
+    over_two(ty, lines, "(i64, i64)", "%s = bitcast <2 x i64>, %r\n%s0 = vec.extract %s, i32 0\n%s1 = vec.extract %s, i32 1\nret %s0, %s1")
+
+// The same giving the first and the last of `%r`'s `n` lanes of the float `e`, so that a NaN is seen to be one.
+private ends_of(n: int, e: string, lines: string) -> string =
+    over_two(s"<${n} x ${e}>", lines, s"(${e}, ${e})", s"%s0 = vec.extract %r, i32 0\n%s1 = vec.extract %r, i32 ${n - 1}\nret %s0, %s1")
+
+// What legalisation leaves of vectors (`docs/mir.md § Vectors`): registers of 128 bits, masks, and the
+// carriers of 64 and 32 bits.
+private vector_templates(out: Buf[(string, string)])
+    for (n, e) in [(16, "i8"), (8, "i16"), (4, "i32"), (2, "i64")]
+        val ty = s"<${n} x ${e}>"
+        val mask = s"<${n} x i1>"
+
+        for op in ["add.wrap", "sub.wrap", "and", "or", "xor"]
+            out.push((s"${op} ${ty}", halves_of(ty, s"%r = ${op} %x, %y")))
+
+        if e != "i64" then out.push((s"mul.wrap ${ty}", halves_of(ty, "%r = mul.wrap %x, %y")))
+
+        for op in ["neg.wrap", "not", "freeze"]
+            out.push((s"${op} ${ty}", halves_of(ty, s"%r = ${op} %x")))
+
+        for sh in ["shl", "shr.s", "shr.u"]
+            out.push((s"${sh}.poison ${ty}", halves_of(ty, s"%r = ${sh}.poison %x, %y")))
+
+            for k in [0, 1, 7]
+                val by = numbered(n, _ -> s"${k}")
+
+                out.push((s"${sh}.poison ${ty} by ${k}", halves_of(ty, s"%r = ${sh}.poison %x, ${ty} [${by}]")))
+
+        for cc in CCS
+            out.push((s"cmp.${cc} ${ty}", halves_of(ty, s"%m = cmp.${cc} %x, %y\n%r = ext.s ${ty}, %m")))
+
+        out.push((s"select ${ty}", halves_of(ty, "%m = cmp.slt %x, %y\n%r = select %m, %y, %x")))
+
+        for op in ["and", "or", "xor"]
+            out.push((s"${op} ${mask}", halves_of(ty, s"%m = cmp.slt %x, %y\n%k = cmp.ult %x, %y\n%j = ${op} %m, %k\n%r = ext.s ${ty}, %j")))
+
+        for op in ["not", "freeze"]
+            out.push((s"${op} ${mask}", halves_of(ty, s"%m = cmp.slt %x, %y\n%j = ${op} %m\n%r = ext.s ${ty}, %j")))
+
+        out.push((s"select ${mask}", halves_of(ty, s"%m = cmp.slt %x, %y\n%k = cmp.ult %x, %y\n%h = cmp.eq %x, %y\n%j = select %m, %k, %h\n%r = ext.s ${ty}, %j")))
+
+        for k in [0, n - 1]
+            out.push((s"insert ${ty} at ${k}", halves_of(ty, s"%e = vec.extract %y, i32 ${k}\n%r = vec.insert %x, %e, i32 ${k}")))
+            out.push((s"splat ${ty} of lane ${k}", halves_of(ty, s"%e = vec.extract %x, i32 ${k}\n%r = vec.splat ${ty}, %e")))
+
+            if n > 4 then out.push((s"ext.s of ${ty}'s lane ${k}", over_two(ty, s"%e = vec.extract %x, i32 ${k}\n%r = ext.s i32, %e", "i32", "ret %r")))
+
+        out.push((s"store and load ${ty}", halves_of(ty, s"%p = addr ${SLOT_s}\nstore %x, %p, align 16\n%r = load ${ty}, %p, align 16")))
+
+    out.push(("br <2 x i64>", halves_of("<2 x i64>", "br ^b(%x)\n^b(%r: <2 x i64>):")))
+
+    // A constant by each of its forms: bytes alike, lanes alike, a low half alone, two halves.
+    for k in ["16843009, 16843009, 16843009, 16843009", "7, 7, 7, 7", "1, 2, 0, 0", "1, 2, 3, 4"]
+        out.push((s"add.wrap <4 x i32> [${k}]", halves_of("<4 x i32>", s"%r = add.wrap %x, <4 x i32> [${k}]")))
+
+    for (n, e, i) in [(4, "f32", "i32"), (2, "f64", "i64")]
+        val ty = s"<${n} x ${e}>"
+
+        for op in ["fadd", "fsub", "fmul", "fdiv"]
+            out.push((s"${op} ${ty}", ends_of(n, e, s"%r = ${op} %x, %y")))
+
+        for op in ["fneg", "fabs", "fsqrt", "freeze"]
+            out.push((s"${op} ${ty}", ends_of(n, e, s"%r = ${op} %x")))
+
+        for p in ["oeq", "olt", "ole", "ogt", "oge"]
+            out.push((s"fcmp.${p} ${ty}", halves_of(ty, s"%m = fcmp.${p} %x, %y\n%r = ext.s <${n} x ${i}>, %m")))
+
+        out.push((s"select ${ty}", ends_of(n, e, "%m = fcmp.olt %x, %y\n%r = select %m, %y, %x")))
+
+        for k in [0, n - 1]
+            out.push((s"insert ${ty} at ${k}", ends_of(n, e, s"%e = vec.extract %y, i32 ${k}\n%r = vec.insert %x, %e, i32 ${k}")))
+            out.push((s"splat ${ty} of lane ${k}", ends_of(n, e, s"%e = vec.extract %x, i32 ${k}\n%r = vec.splat ${ty}, %e")))
+
+    // The carriers: a register's low bits cut out, stored, loaded and widened back.
+    for (n, small, bits) in [(4, 2, 64), (16, 4, 32)]
+        val e = if n == 4 then "i32" else "i8"
+        val ty = s"<${small} x ${e}>"
+        val cut = numbered(small, k -> s"${k}")
+        val fill = numbered(n, k -> if k < small then s"${k}" else "_")
+
+        out.push((s"a register as ${ty} and back, through memory", over_two(s"<${n} x ${e}>",
+            s"%c = vec.shuffle %x, %x, [${cut}]\n%p = addr ${SLOT_s}\nstore %c, %p, align 8\n%d = load ${ty}, %p, align 8\n%w = vec.shuffle %d, %d, [${fill}]\n" +
+                s"%v = bitcast <${128 / bits} x i${bits}>, %w\n%r = vec.extract %v, i32 0", s"i${bits}", "ret %r")))
+end vector_templates
 
 private control_templates(out: Buf[(string, string)])
     out.push(("br", tpl("%a: i64", "i64", "br ^b(%a)\n^b(%x: i64):\nret %x")))

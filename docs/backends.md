@@ -476,6 +476,12 @@ clobbered register listed twice, also callee-saved or in no class of its bank, a
 in neither set, a register named twice or with an empty name, a class naming a different number of
 registers than it holds, and one name for two registers of a bank.
 
+**Decided (Claude, 2026-12-24, D2506):** a callee may keep only the low part of a register, as an AArch64 one
+keeps 64 bits of `v8`–`v15`. A bank says so with `saved_bits`, 0 where a kept register is kept whole. A frame then
+saves and restores that many bits, and a value wider than that is, across a call, like one the bank keeps no
+register for: in memory while the call runs (D2487). The checks refuse a `saved_bits` that is not fewer than the
+widest class of the bank has, or that no class's width is.
+
 ## Calling conventions
 
 A CC is a list of **rules**, read by one generic classifier in the shared member (D157). A rule's
