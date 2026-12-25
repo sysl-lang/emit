@@ -1,0 +1,1554 @@
+module sh.sysl.emit.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
+import sh.sysl.emit.ir.*
+
+// Loop vectorisation (`docs/optimizer.md § (f)`, D2563): an innermost `loop` that does the same to each
+// element of its arrays is written so that one trip does what `n` did, with the loop as it was after it for
+// the trips left over.
+//
+//     loop 'l (%i = %a) {                   %go = ...                      at least `n` trips, and no overlap
+//         %x = load i32, %i                 %q, %done = if %go {
+//         store %x, %j                          loop (%i = %a) {           `n` trips at a time
+//         %i1 = ptr.add %i, 4         =>            %x = load <n x i32>, %i ...
+//         if %c { break 'l }                    }
+//         continue 'l %i1                       yield %i.last, (no trip is left)
+//     }                                     } else { yield %a, 0 }
+//                                           if %done { } else { loop 'l (%i = %q) { as it was } }
+//
+// **Which loops.** The body is one block that ends in the loop's `continue` and leaves by one `if`; every load
+// and store stands before that `if`, so each trip makes all of them, the last one too. Everything else in it
+// is an operation without an effect: a call, an atomic or volatile access, a `trap` mode, a `freeze`, and a
+// float operation that reads the rounding mode or raises flags that are looked at each keep the loop as it was.
+// Each value the loop carries steps by a constant, or is one reduction (`WideFold`).
+//
+// **How many trips** (`WideCount`) is worked out before the loop, exactly, from the test it leaves by. What
+// that needs is computed without a mode, so it is never poison where the first trip decided nothing on poison.
+//
+// **What may move** (`WideAccess`). A trip of `n` does its first access `n` times, then its second. So of two
+// accesses the earlier in the body now comes before the later one's of up to `n - 1` trips before it. Where the
+// two are at a constant distance that distance settles it; where they are of different objects nothing does
+// any harm; where the later is a store and a `noalias` promise parts them, a program that could tell was
+// undefined already (D2330); and anywhere else a test before the loop compares the bytes the two reach.
+//
+// **Judged by its count** (D2564): the operations the target does on registers, as the target's own table
+// prices them (`VecCosts`), against `n` times the scalar ones they stand for. A loop holding an operation the
+// target has no instruction for is left as it was.
+
+// What a target's vector registers do for a loop: their width in bits, and how many instructions an operation
+// takes for each register of lanes of a type, 0 where it has none. An `ext` or a `trunc` is asked of one step,
+// to lanes twice or half as wide, and answers for each register it gives.
+struct VecCosts
+    bits: u32
+    price: &Fn(&Module, Op, TypeId) -> u32
+
+// The most lanes one trip does, the most tests of overlap made before a loop, and how many registers of the
+// widest lanes a trip fills: more where a reduction waits for the trip before it.
+private val MOST_LANES: u32 = 32
+private val MOST_CHECKS: usize = 6
+private val SPREAD: u32 = 2
+private val FOLD_SPREAD: u32 = 4
+
+// The most a coefficient and an offset of an address may be, so that sums of them are exact.
+private val MOST_BY: i64 = 1048576
+private val MOST_OFF: i64 = 68719476736
+
+// The operation a reduction folds its values with. Each may be done in any order.
+enum WideFold derives Eq
+    WfAdd
+    WfBit(k: Bitwise)
+    WfMinMax(k: MinMax)
+    // `fadd` whose every link carries `reassoc`, in the first one's environment (D2571).
+    WfFAdd(env: FpEnv)
+
+// How a parameter of a loop goes from one trip to the next.
+enum WideParam
+    // By the constant `s`, in overflow mode `m`.
+    WpStep(s: i64, m: Ovf)
+    WpFold(k: WideFold)
+
+// One part of an address: `by` times the value `key` names, itself or read through an `ext`.
+struct WideTerm derives Eq
+    // A `ValueId`; or a slot or a global, marked.
+    key: u32
+    // 0 for the value itself, 1 where it is read signed, 2 unsigned.
+    ext: u8
+    by: i64
+
+private val SLOT_KEY: u32 = 0x40000000
+private val GLOBAL_KEY: u32 = 0x80000000
+
+// An address on some trip: its terms, a constant, and how far it goes each trip.
+struct WideLin
+    terms: Buf[WideTerm] = buf()
+    k: i64 = 0
+    step: i64 = 0
+
+    private add_k(*self, c: i64) -> bool
+        if c > MOST_OFF * MOST_BY || c < -(MOST_OFF * MOST_BY) then return false
+
+        self.k += c
+        self.k <= MOST_OFF * MOST_BY && self.k >= -(MOST_OFF * MOST_BY)
+
+    // Adds `by` times the constant `c`.
+    add_const(*self, c: i64, by: i64) -> bool = c <= MOST_OFF && c >= -MOST_OFF && self.add_k(c * by)
+
+    // Adds `by` times `key` read as `ext` says.
+    add_term(*self, key: u32, ext: u8, by: i64)
+        for j in 0..<self.terms.len()
+            if self.terms[j].key == key && self.terms[j].ext == ext
+                self.terms[j] = WideTerm(key, ext, self.terms[j].by + by)
+                return
+
+        self.terms.push(WideTerm(key, ext, by))
+end WideLin
+
+// Whether two addresses are the same but for their constants.
+private same_terms(a: Buf[WideTerm], b: Buf[WideTerm]) -> bool
+    if a.len() != b.len() then return false
+
+    for t in a
+        var found = false
+
+        for u in b
+            if t == u then found = true
+
+        if !found then return false
+
+    true
+
+// One load or store of the body: `size` bytes, `off` from what its group's terms come to.
+struct WideAccess
+    inst: InstId
+    store: bool
+    size: i64
+    group: u32
+    off: i64
+
+// Accesses at constant distances from each other.
+struct WideGroup
+    terms: Buf[WideTerm]
+    // The address operand furthest down, its offset, and the end of the bytes furthest up.
+    low: ValueId
+    lo: i64
+    hi: i64
+    size: i64
+    // The allocation it lies in (`alloc_key`), or `NONE`, and the `noalias` parameter it is derived from.
+    alloc: u32
+    origin: u32
+
+// When a loop leaves: at the first trip where `cc(v, limit)` holds, `v` the parameter `param` steps, on the
+// trip's own value or, `ahead`, on the next trip's.
+struct WideCount
+    param: u32
+    ahead: bool
+    cc: Cc
+    limit: ValueId
+    // Each trip adds 2^shift, or takes it away where `down`.
+    shift: u32
+    down: bool
+    width: u32
+
+// One loop as the pass will write it.
+struct Widening
+    at: InstId
+    region: RegionId
+    body: BlockId
+    // The `if` the loop leaves by.
+    exit: InstId
+    params: Buf[WideParam]
+    count: WideCount
+    accesses: Buf[WideAccess]
+    groups: Buf[WideGroup]
+    // The groups a test before the loop keeps apart.
+    checks: Buf[(u32, u32)]
+    // The parameters narrower than an address that one is computed from, read signed or not, and whose own step
+    // does not say they stay in that sign's range.
+    fits: Buf[(u32, bool)]
+    // The links of the reductions, which are done in wrapping arithmetic.
+    links: Buf[InstId]
+    // The lanes of a trip, and the fewest worth trying.
+    lanes: u32
+    least: u32
+    // Why the last attempt to write it was given up, or "".
+    why: string = ""
+
+// The base-2 logarithm of `v`, where it is a power of two.
+private log2_of(v: u64) -> Option[u32]
+    for k in 0..<64u32
+        if v == u64(1) << u64(k) then return Some(k)
+
+    None
+
+// Whether overflow mode `m` makes a result out of the signed range (`ext` 1) or the unsigned one (2) poison.
+private keeps_range(m: Ovf, ext: u8) -> bool = m match
+    OvPoison(s) -> s == SgSU || (ext == 1 && s == SgS) || (ext == 2 && s == SgU)
+    _ -> false
+
+// Whether `t` is a type a lane may have: an integer of 8, 16, 32 or 64 bits, an `f32` or an `f64`. Its bits, or 0.
+private wide_lane(m: &Module, t: TypeId) -> u32 = m.type_at(t) match
+    TInt(n) -> if n == 8 || n == 16 || n == 32 || n == 64 then n else 0
+    TFloat(f) -> if f == F32 || f == F64 then float_bits(f) else 0
+    _ -> 0
+
+// The analysis of one loop of `f`, whose body is the block `body` and whose `if` holds the block `arm`.
+private struct WideFinder
+    m: &Module
+    f: &Function
+    origins: Origins
+    escaped: Buf[bool]
+    region: RegionId
+    body: BlockId
+    arm: BlockId
+    // The operation that ends the body.
+    last: InstId
+    params: Buf[WideParam] = buf()
+    fits: Buf[(u32, bool)] = buf()
+    links: Buf[InstId] = buf()
+    // By value: how many operands of the body and of the arm it is.
+    uses: Buf[u32] = buf()
+    left: Buf[u32] = buf()
+
+    // Whether the loop defines `v`.
+    inside(self, v: ValueId) -> bool = self.f.value_at(v).def match
+        DConst(_) -> false
+        DParam(b, _) -> b == self.body
+        DResult(i, _) -> self.f.inst_at(i).block == self.body || self.f.inst_at(i).block == self.arm
+
+    // Integer constant `v`, read signed or not.
+    number(self, v: ValueId, signed: bool) -> Option[i64] = self.f.value_at(v).def match
+        DConst(c) -> self.m.const_at(c) match
+            CInt(t, w) ->
+                val bits = self.m.int_bits(t)
+
+                if bits > 64 then None
+                else if signed then Some(signed_of(w[0], bits))
+                else if w[0] <= u64(MOST_OFF) then Some(i64(w[0]))
+                else None
+            _ -> None
+        _ -> None
+
+    // The operation of the body that gives `v`.
+    made_by(self, v: ValueId) -> Option[InstId] = self.f.value_at(v).def match
+        DResult(i, _) -> if self.f.inst_at(i).block == self.body then Some(i) else None
+        _ -> None
+
+    // -- what the loop carries --------------------------------------------------------------------
+
+    // The constant parameter `k` steps by, and in which mode, where that is how it goes.
+    private step_of_param(self, k: u32) -> Option[(i64, Ovf)]
+        val p = self.f.block_at(self.body).param(k)
+        val i = self.made_by(self.f.arg(self.last, k)) match
+            Some(i) -> i
+            None -> return None
+        val bits = self.m.int_bits(self.f.type_of(p))
+        val (by, mode, down) = self.f.inst_at(i).op match
+            OpPtrAdd(_) -> if self.f.arg(i, 0) == p then (self.f.arg(i, 1), OvWrap, false) else return None
+            OpArith(ArAdd, o) ->
+                if self.f.arg(i, 0) == p then (self.f.arg(i, 1), o, false)
+                else if self.f.arg(i, 1) == p then (self.f.arg(i, 0), o, false)
+                else return None
+            OpArith(ArSub, o) -> if self.f.arg(i, 0) == p then (self.f.arg(i, 1), o, true) else return None
+            _ -> return None
+
+        // A pointer has no width of its own here, and an integer needs one the tests before the loop fit in.
+        if bits > 64 || (bits == 0 && !(self.m.type_at(self.f.type_of(p)) is TPtr(_))) then return None
+
+        self.number(by, true) match
+            Some(s) ->
+                if s == 0 || s > MOST_BY || s < -MOST_BY then return None
+
+                // An amount that is negative read signed is a large one to an unsigned mode, so that mode says
+                // nothing about a step of `s`.
+                Some((if down then -s else s, if s < 0 && mode != OvPoison(SgS) then OvWrap else mode))
+            None -> None
+    end step_of_param
+
+    // The minimum or maximum that `select` operation `i` is: which, the two it picks from, and the comparison.
+    private picked(self, i: InstId) -> Option[(MinMax, ValueId, ValueId, InstId)]
+        val (c, a, b) = (self.f.arg(i, 0), self.f.arg(i, 1), self.f.arg(i, 2))
+        val j = self.made_by(c) match
+            Some(j) -> j
+            None -> return None
+
+        self.f.inst_at(j).op match
+            OpCmp(cc0) ->
+                val straight = self.f.arg(j, 0) == a && self.f.arg(j, 1) == b
+
+                if !straight && !(self.f.arg(j, 0) == b && self.f.arg(j, 1) == a) then return None
+
+                val cc = if straight then cc0 else swapped_cc(cc0)
+
+                cc match
+                    CcSlt | CcSle -> Some((MmMinS, a, b, j))
+                    CcSgt | CcSge -> Some((MmMaxS, a, b, j))
+                    CcUlt | CcUle -> Some((MmMinU, a, b, j))
+                    CcUgt | CcUge -> Some((MmMaxU, a, b, j))
+                    _ -> None
+            _ -> None
+    end picked
+
+    // What operation `i` folds with, the operands a reduction may come in by, and how many times it reads that one.
+    private link(self, i: InstId) -> Option[(WideFold, ValueId, ValueId, u32)]
+        val x = self.f.inst_at(i)
+
+        x.op match
+            OpArith(ArAdd, _) -> Some((WfAdd, self.f.arg(i, 0), self.f.arg(i, 1), 1))
+            // What is taken away is no way in.
+            OpArith(ArSub, _) -> Some((WfAdd, self.f.arg(i, 0), self.f.arg(i, 0), 1))
+            OpBit(k) -> Some((WfBit(k), self.f.arg(i, 0), self.f.arg(i, 1), 1))
+            OpMinMax(k) -> Some((WfMinMax(k), self.f.arg(i, 0), self.f.arg(i, 1), 1))
+            OpSelect -> self.picked(i) match
+                Some((k, a, b, _)) -> Some((WfMinMax(k), a, b, 2))
+                None -> None
+            OpFBin(FbAdd, env) ->
+                if env.flags & FP_REASSOC != 0 then Some((WfFAdd(env), self.f.arg(i, 0), self.f.arg(i, 1), 1)) else None
+            _ -> None
+
+    // Whether `v` is `p` folded with other values by `k`, in at most `deep` links.
+    private leads(self, v: ValueId, p: ValueId, k: WideFold, deep: u32) -> bool
+        if v == p then return true
+
+        if deep == 0 then return false
+
+        self.made_by(v) match
+            Some(i) -> self.link(i) match
+                Some((j, a, b, _)) -> j == k && (self.leads(a, p, k, deep - 1) || self.leads(b, p, k, deep - 1))
+                None -> false
+            None -> false
+
+    // The reduction parameter `n` is, its links added to `links`: the next trip's value is this one's folded with
+    // values of the trip, and nothing else reads this one's or what lies between.
+    private fold_of_param(*self, n: u32) -> Option[WideFold]
+        val p = self.f.block_at(self.body).param(n)
+        val next = self.f.arg(self.last, n)
+        val kind = self.made_by(next) match
+            Some(i) -> self.link(i) match
+                Some((k, _, _, _)) -> k
+                None -> return None
+            None -> return None
+        var at = next
+        var want: u32 = 1
+
+        if wide_lane(self.m, self.f.type_of(p)) == 0 || !self.leads(next, p, kind, 8) then return None
+
+        loop
+            if self.uses[at.ix()] != want || (at != next && self.left[at.ix()] != 0) then return None
+
+            if at == p then return Some(kind)
+
+            val i = self.made_by(at).unwrap()
+            val (_, a, b, reads) = self.link(i).unwrap()
+
+            // The comparison a minimum picks by is read by nothing else.
+            if self.f.inst_at(i).op == OpSelect
+                if self.uses[self.f.arg(i, 0).ix()] != 1 || self.left[self.f.arg(i, 0).ix()] != 0 then return None
+
+            self.links.push(i)
+            want = reads
+            at = if self.leads(a, p, kind, 8) then a else b
+    end fold_of_param
+
+    // How each parameter goes round, or false where one goes some other way.
+    carried(*self) -> bool
+        for k in 0..<self.f.block_at(self.body).nparams
+            val p = self.step_of_param(k) match
+                Some((s, o)) -> WpStep(s, o)
+                None -> self.fold_of_param(k) match
+                    Some(w) -> WpFold(w)
+                    None -> return false
+
+            self.params.push(p)
+
+        true
+
+    // -- addresses --------------------------------------------------------------------------------
+
+    // Adds `by` times what `v`, which the loop does not change, is worth to `out`, read as `ext` says.
+    private fixed(self, v: ValueId, ext: u8, by: i64, out: *WideLin) -> bool
+        self.f.value_at(v).def match
+            DConst(c) ->
+                self.m.const_at(c) match
+                    CInt(_, _) -> return self.number(v, ext != 2) match
+                        Some(n) -> out.add_const(n, by)
+                        None -> false
+                    CAddr(_, SymGlobal(g), off) ->
+                        out.add_term(GLOBAL_KEY | u32(g.ix()), ext, by)
+                        return out.add_const(off, by)
+                    _ -> ()
+            DResult(i, _) ->
+                self.f.inst_at(i).op match
+                    OpAddr(s) ->
+                        out.add_term(SLOT_KEY | u32(s.ix()), ext, by)
+                        return true
+                    OpPtrAdd(_) ->
+                        self.number(self.f.arg(i, 1), true) match
+                            Some(n) -> return out.add_const(n, by) && self.fixed(self.f.arg(i, 0), ext, by, out)
+                            None -> ()
+                    _ -> ()
+            _ -> ()
+
+        out.add_term(u32(v), ext, by)
+        true
+    end fixed
+
+    // Parameter `k` is read widened, signed or not, and nothing says it stays in range: noted once.
+    private fit(*self, k: u32, signed: bool)
+        for (j, s) in self.fits
+            if j == k && s == signed then return
+
+        self.fits.push((k, signed))
+
+    // Adds `by` times `v` to `out`, as an address of the target's width sees it: itself where `ext` is 0, and
+    // else widened, signed (1) or not (2). False where that is not linear in the trips. A sum taken in fewer
+    // bits is the sum of its widened parts only where its mode makes the other case poison.
+    linear(*self, v: ValueId, ext: u8, by: i64, out: *WideLin) -> bool
+        val t = self.f.type_of(v)
+        val bits = if self.m.type_at(t) is TPtr(_) then self.m.ptr_bits else self.m.int_bits(t)
+
+        if by > MOST_BY || by < -MOST_BY || bits == 0 || (ext == 0 && bits != self.m.ptr_bits) || bits > self.m.ptr_bits then return false
+
+        if !self.inside(v) then return self.fixed(v, ext, by, out)
+
+        self.f.value_at(v).def match
+            DParam(_, k) ->
+                self.params[usize(k)] match
+                    WpStep(s, o) ->
+                        if ext != 0 && !keeps_range(o, ext) then self.fit(k, ext == 1)
+
+                        out.step += s * by
+                        out.add_term(u32(v), ext, by)
+                        true
+                    _ -> false
+            DResult(i, _) ->
+                val a = self.f.arg(i, 0)
+
+                self.f.inst_at(i).op match
+                    OpArith(k, o) ->
+                        val b = self.f.arg(i, 1)
+
+                        if ext != 0 && !keeps_range(o, ext) then return false
+
+                        k match
+                            ArAdd -> self.linear(a, ext, by, out) && self.linear(b, ext, by, out)
+                            ArSub -> self.linear(a, ext, by, out) && self.linear(b, ext, -by, out)
+                            ArMul -> self.number(b, ext != 2) match
+                                Some(n) -> n <= MOST_BY && n >= -MOST_BY && self.linear(a, ext, by * n, out)
+                                None -> self.number(a, ext != 2) match
+                                    Some(n) -> n <= MOST_BY && n >= -MOST_BY && self.linear(b, ext, by * n, out)
+                                    None -> false
+                    OpShift(ShShl, _) -> self.number(self.f.arg(i, 1), false) match
+                        Some(n) -> ext == 0 && n <= 20 && self.linear(a, 0, by << n, out)
+                        None -> false
+                    // What an unsigned widening gives is the same read either way; a signed one's is not, unsigned.
+                    OpExt(signed, _) -> if signed then ext != 2 && self.linear(a, 1, by, out) else self.linear(a, 2, by, out)
+                    OpPtrAdd(_) ->
+                        val b = self.f.arg(i, 1)
+
+                        ext == 0 && self.linear(a, 0, by, out) &&
+                            self.linear(b, if self.m.int_bits(self.f.type_of(b)) == self.m.ptr_bits then 0 else 1, by, out)
+                    _ -> false
+            _ -> false
+    end linear
+
+    // The allocation address `v` lies in, followed through what the loop carries.
+    private allocation(self, v: ValueId, inits: []const ValueId) -> u32
+        var at = v
+
+        loop
+            if !self.inside(at) then return alloc_key(self.m, self.f, at)
+
+            self.f.value_at(at).def match
+                // Stepping keeps a pointer in its allocation.
+                DParam(_, k) -> at = inits[usize(k)]
+                DResult(i, _) -> if self.f.inst_at(i).op is OpPtrAdd(_) then at = self.f.arg(i, 0) else return NONE
+                DConst(_) -> return NONE
+    end allocation
+
+    // The accesses of the body and their groups, in order, or `None` where one is not element after element.
+    accesses(*self, exit: InstId, inits: []const ValueId) -> Option[(Buf[WideAccess], Buf[WideGroup])]
+        var out: Buf[WideAccess] = buf()
+        var groups: Buf[WideGroup] = buf()
+
+        for i in self.f.block_at(self.body).insts
+            if i == exit then return Some((out, groups))
+
+            val (v, t, store) = self.f.inst_at(i).op match
+                OpLoad(t, _, _, _) -> (self.f.arg(i, 0), t, false)
+                OpStore(_, _) -> (self.f.arg(i, 1), self.f.type_of(self.f.arg(i, 0)), true)
+                _ -> continue
+            val size = i64(wide_lane(self.m, t) / 8)
+            var a = WideLin()
+
+            if size == 0 || !self.linear(v, 0, 1, &a) || a.step != size then return None
+
+            var g: u32 = 0
+
+            while usize(g) < groups.len() && !same_terms(groups[usize(g)].terms, a.terms)
+                g += 1
+
+            if usize(g) == groups.len()
+                groups.push(WideGroup(a.terms, v, a.k, a.k + size, size, self.allocation(v, inits), self.origins.at(v)))
+            else
+                var h = groups[usize(g)]
+
+                if a.k < h.lo
+                    h.lo = a.k
+                    h.low = v
+
+                if a.k + size > h.hi then h.hi = a.k + size
+
+                groups[usize(g)] = h
+
+            out.push(WideAccess(i, store, size, g, a.k))
+
+        None
+    end accesses
+
+    // Whether groups `a` and `b` reach no byte in common, whatever the trip: they lie in different allocations,
+    // or one lies in an allocation no unknown pointer reaches and the other is one.
+    apart(self, a: WideGroup, b: WideGroup) -> bool
+        if a.alloc != NONE && b.alloc != NONE then return a.alloc != b.alloc
+
+        (a.alloc != NONE && !self.escaped[usize(a.alloc)]) || (b.alloc != NONE && !self.escaped[usize(b.alloc)])
+
+    // -- leaving ----------------------------------------------------------------------------------
+
+    // The parameter `v` is, or is the next value of, and whether it is the next.
+    private stepped(self, v: ValueId) -> Option[(u32, bool)]
+        for k in 0..<self.f.block_at(self.body).nparams
+            if self.params[usize(k)] is WpStep(_, _)
+                if self.f.block_at(self.body).param(k) == v then return Some((k, false))
+
+                if self.f.arg(self.last, k) == v then return Some((k, true))
+
+        None
+
+    // How the condition `c` counts the loop's trips, where it does.
+    counts(self, c: ValueId) -> Option[WideCount]
+        val i = self.made_by(c) match
+            Some(i) -> i
+            None -> return None
+        val cc0 = self.f.inst_at(i).op match
+            OpCmp(cc) -> cc
+            _ -> return None
+        val (a, b) = (self.f.arg(i, 0), self.f.arg(i, 1))
+        val (v, limit, cc) = if self.inside(a) then (a, b, cc0) else (b, a, swapped_cc(cc0))
+
+        if self.inside(limit) then return None
+
+        val (k, ahead) = self.stepped(v) match
+            Some(s) -> s
+            None -> return None
+        val s = self.params[usize(k)] match
+            WpStep(s, _) -> s
+            _ -> return None
+        val shift = log2_of(u64(if s < 0 then -s else s)) match
+            Some(n) -> n
+            None -> return None
+        val t = self.f.type_of(v)
+        val width = if self.m.type_at(t) is TPtr(_) then self.m.ptr_bits else self.m.int_bits(t)
+        val met = cc match
+            CcEq -> true
+            CcSge | CcSgt | CcUge | CcUgt -> s > 0
+            CcSle | CcSlt | CcUle | CcUlt -> s < 0
+            _ -> false
+
+        // The lanes of a trip and the step both fit in the counter with room to spare.
+        if !met || width < 16 || width > self.m.ptr_bits || shift + 8 > width then return None
+
+        Some(WideCount(k, ahead, cc, limit, shift, s < 0, width))
+    end counts
+
+    // Whether what the loop leaves with, `v`, can be worked out from where the trips done at once end: from the
+    // parameters that step, from a finished reduction, and from what the loop does not change.
+    settled(self, v: ValueId) -> bool
+        if !self.inside(v) then return true
+
+        for k in 0..<self.params.len()
+            if self.params[k] is WpFold(_)
+                if self.f.arg(self.last, u32(k)) == v then return true
+
+                if self.f.block_at(self.body).param(u32(k)) == v then return false
+
+        self.f.value_at(v).def match
+            DResult(i, _) ->
+                if !pure_op(self.m, self.f, i) then return false
+
+                for a in self.f.args(i)
+                    if !self.settled(a) then return false
+
+                true
+            _ -> true
+    end settled
+end WideFinder
+
+// The `if` that is the one way out of the body of `loop` operation `i` of `f`, with the block it holds, where the
+// body is of the shape this pass takes: one block, whose operations have no effect but loads and stores of one
+// element that stand before that `if`, and no vector.
+private wide_shape(m: &Module, f: &Function, i: InstId) -> Option[(InstId, BlockId)]
+    val r = f.inst_at(i).region(0)
+
+    if f.region_at(r).blocks.len() != 1 then return None
+
+    val body = f.block_at(f.region_at(r).entry())
+    val last = body.insts[body.insts.len() - 1]
+    var exit: Option[(InstId, BlockId)] = None
+
+    if f.inst_at(last).op != OpContinue(r) then return None
+
+    for j in body.insts
+        val x = f.inst_at(j)
+
+        for a in f.args(j)
+            if m.is_vec(f.type_of(a)) then return None
+
+        if j == last then continue
+
+        x.op match
+            OpLoad(t, _, volatile, _) -> if volatile || m.is_vec(t) || exit.is_some() then return None
+            OpStore(_, volatile) -> if volatile || exit.is_some() then return None
+            OpIf ->
+                if exit.is_some() || x.nregions != 1 || x.nresults != 0 || f.region_at(x.region(0)).blocks.len() != 1 then return None
+
+                val arm = f.region_at(x.region(0)).entry()
+                val out = f.last(arm).unwrap()
+
+                if f.inst_at(out).op != OpBreak(r) then return None
+
+                for k in f.block_at(arm).insts
+                    if k != out && !pure_op(m, f, k) then return None
+
+                exit = Some((j, arm))
+            _ -> if !pure_op(m, f, j) then return None
+
+    exit
+end wide_shape
+
+// The two accesses of `w` that a trip of `n` lanes does in the wrong order, at a constant distance: whether there
+// are any. The first of two in the body now comes before the second's of fewer than `n` trips earlier.
+private clashes(accesses: Buf[WideAccess], n: u32) -> bool
+    for a in 0..<accesses.len()
+        for b in a + 1..<accesses.len()
+            val (x, y) = (accesses[a], accesses[b])
+
+            if x.group == y.group && (x.store || y.store)
+                for d in 1..<i64(n)
+                    // `x` is `d` trips on from `y`.
+                    if x.off + d * x.size < y.off + y.size && y.off < x.off + d * x.size + x.size then return true
+
+    false
+
+// `loop` operation `i` of `f` as this pass would write it, or `None` where it does not take it.
+widening_of(m: &Module, f: &Function, i: InstId, costs: VecCosts, origins: Origins, escaped: Buf[bool]) -> Option[&Widening]
+    val (exit, arm) = wide_shape(m, f, i) match
+        Some(s) -> s
+        None -> return None
+    val r = f.inst_at(i).region(0)
+    val b = f.region_at(r).entry()
+    val body = f.block_at(b)
+    var w = WideFinder(m, f, origins, escaped, r, b, arm, body.insts[body.insts.len() - 1])
+
+    w.uses = buf_filled(f.values.len(), 0)
+    w.left = buf_filled(f.values.len(), 0)
+
+    for j in body.insts
+        for a in f.args(j)
+            w.uses[a.ix()] = w.uses[a.ix()] + 1
+
+    for j in f.block_at(arm).insts
+        for a in f.args(j)
+            w.left[a.ix()] = w.left[a.ix()] + 1
+
+    if !w.carried() then return None
+
+    val count = w.counts(f.arg(exit, 0)) match
+        Some(c) -> c
+        None -> return None
+
+    for v in f.args(f.last(arm).unwrap())
+        if !w.settled(v) then return None
+
+    val (accesses, groups) = w.accesses(exit, f.args(i)) match
+        Some(p) -> p
+        None -> return None
+    // The widths of what is widened for certain: what memory holds and what is reduced.
+    var narrow: u32 = 0
+    var wide: u32 = 0
+    var folds = false
+
+    for a in accesses
+        val n = u32(a.size) * 8
+
+        if narrow == 0 || n < narrow then narrow = n
+
+        if n > wide then wide = n
+
+    for k in 0..<w.params.len()
+        if w.params[k] is WpFold(_)
+            val n = wide_lane(m, f.type_of(body.param(u32(k))))
+
+            folds = true
+
+            if narrow == 0 || n < narrow then narrow = n
+
+            if n > wide then wide = n
+
+    if narrow == 0 then return None
+
+    var checks: Buf[(u32, u32)] = buf()
+
+    for x in 0..<accesses.len()
+        for y in x + 1..<accesses.len()
+            val (g, h) = (accesses[x].group, accesses[y].group)
+
+            if g == h || (!accesses[x].store && !accesses[y].store) then continue
+
+            val (gx, gy) = (groups[usize(g)], groups[usize(h)])
+
+            // Only the later one's earlier trips move after the earlier one: where they write, a promise that
+            // parts the two makes the earlier one's access of what they wrote undefined or poison.
+            if w.apart(gx, gy) || (accesses[y].store && origins_part(gx.origin, gy.origin, origins.leaked)) then continue
+
+            var known = false
+
+            for (p, q) in checks
+                if (p == g && q == h) || (p == h && q == g) then known = true
+
+            if !known then checks.push((g, h))
+
+    if checks.len() > MOST_CHECKS then return None
+
+    val least = if costs.bits / wide < 2 then 2 else costs.bits / wide
+    var n = (if folds then FOLD_SPREAD else SPREAD) * costs.bits / wide
+
+    if n < costs.bits / narrow then n = costs.bits / narrow
+
+    if n > MOST_LANES then n = MOST_LANES
+
+    while n >= least && clashes(accesses, n)
+        n /= 2
+
+    if n < least then return None
+
+    val out: &Widening = Widening(i, r, b, exit, w.params, count, accesses, groups, checks, w.fits, w.links, n, least)
+
+    Some(out)
+end widening_of
+
+// -- writing it ---------------------------------------------------------------------------------------
+
+// One loop being written through `p`, the copy of the function around it.
+private struct Widener
+    p: *Folder
+    w: &Widening
+    m: &Module
+    f: &Function
+    g: &Function
+    costs: VecCosts
+    // The block being written, and the location of what is.
+    at: BlockId
+    loc: LocId
+    // By value of the loop: its `lanes` lanes; its lanes cut to fewer bits, by the value and those bits; and the
+    // scalar it is on the first of the trips done at once, which is the vector loop's own parameter or computed
+    // from them.
+    vecs: Map[u32, u32] = map()
+    cut: Map[u64, u32] = map()
+    lane0: Map[u32, u32] = map()
+    // By a vector of `i1`s made here: the width of the lanes it was compared in.
+    masks: Map[u32, u32] = map()
+    // What must hold for the trips to be done at once.
+    needs: Buf[ValueId] = buf()
+    // The vector instructions of one trip, and the scalar operations they stand for.
+    spent: u64 = 0
+    stands: u64 = 0
+
+    // -- one operation ----------------------------------------------------------------------------
+
+    private put(*self, op: Op, args: []const ValueId, rs: []const TypeId) -> InstId = self.g.inst(self.at, op, args, rs, [], 0, "", self.loc)
+
+    // Operation `op` without an effect over `args`, or the constant it comes to.
+    make(*self, op: Op, args: []const ValueId) -> ValueId
+        var ts: Buf[TypeId] = buf()
+        var cs: Buf[ConstId] = buf()
+
+        for a in args
+            ts.push(self.g.type_of(a))
+
+            self.g.value_at(a).def match
+                DConst(c) -> cs.push(c)
+                _ -> ()
+
+        val rs = result_types(self.m, op, ts.view())
+
+        if cs.len() == args.len
+            folded(self.m, op, cs, rs[0]) match
+                Some(c) -> return self.g.constant(c, rs[0])
+                None -> ()
+
+        self.g.inst_at(self.put(op, args, rs.view())).result(0)
+    end make
+
+    private int(*self, t: TypeId, v: i64) -> ValueId = self.g.constant(self.m.const_int(t, v), t)
+
+    // Gives the loop up, for `why`; a value of type `t` stands where one was wanted.
+    private give_up(*self, why: string, t: TypeId) -> ValueId
+        if self.w.why == "" then self.w.why = why
+
+        self.g.constant(self.m.poison(t), t)
+
+    // `v` as an integer: itself, or a pointer's address.
+    private num(*self, v: ValueId) -> ValueId = if self.m.type_at(self.g.type_of(v)) is TPtr(_) then self.make(OpPtrAddr, [v]) else v
+
+    private plus(*self, a: ValueId, b: ValueId) -> ValueId = self.make(OpArith(ArAdd, OvWrap), [a, b])
+    private minus(*self, a: ValueId, b: ValueId) -> ValueId = self.make(OpArith(ArSub, OvWrap), [a, b])
+
+    // `v` shifted by the constant `n`, which its width exceeds.
+    private shifted(*self, k: ShiftKind, v: ValueId, n: u32) -> ValueId =
+        if n == 0 then v else self.make(OpShift(k, AmPoison), [v, self.int(self.g.type_of(v), i64(n))])
+
+    // `v` moved by `off`, an integer of its own width or of an address's.
+    private moved(*self, v: ValueId, off: ValueId) -> ValueId =
+        if self.m.type_at(self.g.type_of(v)) is TPtr(_) then self.make(OpPtrAdd(false), [v, off]) else self.plus(v, off)
+
+    // `v` moved by the constant `by`.
+    private moved_by(*self, v: ValueId, by: i64) -> ValueId
+        val t = if self.m.type_at(self.g.type_of(v)) is TPtr(_) then self.m.int(self.m.ptr_bits) else self.g.type_of(v)
+
+        self.moved(v, self.int(t, by))
+
+    // The type of an address as an integer, and `v`, an integer of no more bits, unsigned in it.
+    private word(*self) -> TypeId = self.m.int(self.m.ptr_bits)
+
+    private in_word(*self, v: ValueId) -> ValueId =
+        if self.g.type_of(v) == self.word() then v else self.make(OpExt(false, self.word()), [v])
+
+    // `c` must hold.
+    private need(*self, c: ValueId)
+        self.g.value_at(c).def match
+            DConst(k) -> self.m.const_at(k) match
+                CInt(_, x) -> if x[0] == 0 then self.give_up("it never goes round enough", self.m.bool_type())
+                _ -> self.needs.push(c)
+            _ -> self.needs.push(c)
+
+    // -- scalars ----------------------------------------------------------------------------------
+
+    // Original value `v`, which only parameters in `env` and what is outside the loop go into, computed here.
+    private at_trip(*self, v: ValueId, env: *Map[u32, u32]) -> ValueId
+        env.get(u32(v)) match
+            Some(x) -> return ValueId(x)
+            None -> ()
+
+        val made = self.f.value_at(v).def match
+            DResult(i, _) if self.in_loop(i) ->
+                var args: Buf[ValueId] = buf()
+
+                for a in self.f.args(i)
+                    args.push(self.at_trip(a, env))
+
+                self.make(self.f.inst_at(i).op, args.view())
+            _ -> return self.p.value(v)
+
+        env.put(u32(v), u32(made))
+        made
+    end at_trip
+
+    // Whether operation `i` is in the loop: in its body or in the `if` it leaves by.
+    private in_loop(self, i: InstId) -> bool
+        val b = self.f.inst_at(i).block
+
+        b == self.w.body || b == self.f.region_at(self.f.inst_at(self.w.exit).region(0)).entry()
+
+    private param(self, k: usize) -> ValueId = self.f.block_at(self.w.body).param(u32(k))
+    private next(self, k: usize) -> ValueId
+        val body = self.f.block_at(self.w.body)
+
+        self.f.arg(body.insts[body.insts.len() - 1], u32(k))
+
+    // -- before the loop --------------------------------------------------------------------------
+
+    // How many trips the loop makes, less one, and what must hold for that; `first` gives the parameters as the
+    // loop is entered. With `v` the value tested on the first trip and `s` the step, the trips before the one that
+    // leaves are, going up:
+    //
+    //   - `cc` is `eq`: (limit - v) / s, which must leave nothing over;
+    //   - `ge`: (limit - v) / s rounded up, where v < limit;
+    //   - `gt`: (limit - v) / s rounded down and one, where v <= limit;
+    //
+    // and the last two need the value that leaves to be one the counter reaches without wrapping. Going down each
+    // is its mirror image. The difference is exact taken unsigned, since the first test has put the two in order.
+    private before_last(*self, first: *Map[u32, u32]) -> ValueId
+        val c = self.w.count
+        val v0 = self.at_trip(if c.ahead then self.next(usize(c.param)) else self.param(usize(c.param)), first)
+        val l0 = self.p.value(c.limit)
+        val v = self.num(v0)
+        val l = self.num(l0)
+        val t = self.g.type_of(v)
+        val gap = if c.down then self.minus(v, l) else self.minus(l, v)
+
+        if c.cc == CcEq
+            if c.shift != 0
+                val over = self.make(OpBit(BwAnd), [gap, self.int(t, (i64(1) << i64(c.shift)) - 1)])
+
+                self.need(self.make(OpCmp(CcEq), [over, self.int(t, 0)]))
+
+            return self.shifted(ShShrU, gap, c.shift)
+
+        self.need(self.make(OpCmp(inverse_cc(c.cc)), [v, l]))
+
+        val strict = c.cc == CcSgt || c.cc == CcUgt || c.cc == CcSlt || c.cc == CcUlt
+        val signed = c.cc == CcSgt || c.cc == CcSge || c.cc == CcSlt || c.cc == CcSle
+        val past = (i64(1) << i64(c.shift)) - (if strict then 0 else 1)
+        // A step whose mode makes leaving the range poison leaves the loop on poison there, which is undefined.
+        val kept = self.w.params[usize(c.param)] match
+            WpStep(_, o) -> keeps_range(o, if signed then 1 else 2)
+            _ -> false
+
+        if past != 0 && !kept
+            val end = if c.down then (if signed then smin_of(c.width) else 0) + past else (if signed then smax_of(c.width) else -1) - past
+            val cc = if c.down then (if signed then CcSge else CcUge) else (if signed then CcSle else CcUle)
+
+            self.need(self.make(OpCmp(cc), [l, self.int(t, end)]))
+
+        if strict then return self.plus(self.shifted(ShShrU, gap, c.shift), self.int(t, 1))
+
+        if c.shift == 0 then return gap
+
+        self.plus(self.shifted(ShShrU, self.minus(gap, self.int(t, 1)), c.shift), self.int(t, 1))
+    end before_last
+
+    // The parameters an address reads widened stay in the range of the sign it reads them in for all the trips,
+    // `more` of them after the first.
+    private stay_in_range(*self, first: *Map[u32, u32], more: ValueId)
+        for (k, signed) in self.w.fits
+            val v = self.at_trip(self.param(usize(k)), first)
+            val t = self.g.type_of(v)
+            val bits = self.m.int_bits(t)
+            val s = self.w.params[usize(k)] match
+                WpStep(s, _) -> s
+                _ -> 1
+            val most = self.int(t, if signed then smax_of(bits) else -1)
+            val least = self.int(t, if signed then smin_of(bits) else 0)
+            val room = if s > 0 then self.minus(most, v) else self.minus(v, least)
+            // A step that is no power of two counts as the next one up.
+            var n: u32 = 0
+
+            while (i64(1) << i64(n)) < (if s < 0 then -s else s)
+                n += 1
+
+            if n >= bits
+                self.give_up("a step is as wide as what it steps", t)
+                return
+
+            self.need(self.make(OpCmp(CcUge), [self.in_word(self.shifted(ShShrU, room, n)), self.in_word(more)]))
+    end stay_in_range
+
+    // The groups whose accesses may meet do not: the bytes one reaches in all the trips end before the other's
+    // start. Every address compared is one the first trip accesses, or a constant from it.
+    private no_overlap(*self, first: *Map[u32, u32], more: ValueId)
+        for (a, b) in self.w.checks
+            val (from_a, to_a) = self.reach(first, more, self.w.groups[usize(a)])
+            val (from_b, to_b) = self.reach(first, more, self.w.groups[usize(b)])
+
+            self.need(self.make(OpBit(BwOr), [self.make(OpCmp(CcUle), [to_a, from_b]), self.make(OpCmp(CcUle), [to_b, from_a])]))
+
+    // Where the bytes group `g` reaches start and end.
+    private reach(*self, first: *Map[u32, u32], more: ValueId, g: WideGroup) -> (ValueId, ValueId)
+        val from = self.num(self.at_trip(g.low, first))
+        val far = self.shifted(ShShl, self.in_word(more), log2_of(u64(g.size)).unwrap())
+
+        (from, self.plus(self.plus(from, far), self.int(self.word(), g.hi - g.lo)))
+
+    // -- lanes ------------------------------------------------------------------------------------
+
+    private vec_of(*self, e: TypeId) -> TypeId = self.m.ty(TVec(self.w.lanes, e))
+
+    // How many registers the trip's lanes of type `e` fill.
+    private registers(self, e: TypeId) -> u64 = u64((self.w.lanes * wide_lane(self.m, e) + self.costs.bits - 1) / self.costs.bits)
+
+    // Counts `op`, over lanes of type `e` and giving registers of type `to`; false where there is no such
+    // instruction.
+    private pays(*self, op: Op, e: TypeId, to: TypeId) -> bool
+        val price = self.costs.price
+        val n = if wide_lane(self.m, e) == 0 then 0 else price(self.m, op, e)
+
+        self.spent += u64(n) * self.registers(to)
+        n != 0
+
+    // The constant vector of lanes `from`, `from + step`, and so on.
+    private run(*self, e: TypeId, from: i64, step: i64) -> ValueId
+        var ls: Buf[ConstId] = buf()
+
+        for k in 0..<self.w.lanes
+            ls.push(self.m.const_int(e, from + i64(k) * step))
+
+        val t = self.vec_of(e)
+
+        self.g.constant(self.m.vector(t, ls), t)
+
+    // Every lane `v`, a constant or not.
+    private same(*self, v: ValueId) -> ValueId
+        val t = self.vec_of(self.g.type_of(v))
+
+        self.g.value_at(v).def match
+            DConst(c) -> self.g.constant(self.m.vector(t, buf_filled(usize(self.w.lanes), c)), t)
+            _ -> self.make(OpVecSplat(t), [v])
+
+    // `op` over vectors `args` of lanes of type `e`.
+    private lanewise(*self, op: Op, e: TypeId, args: []const ValueId) -> ValueId
+        if !self.pays(op, e, e) then return self.give_up(s"the target has no vector ${op_word(op)}", self.vec_of(e))
+
+        self.make(op, args)
+
+    // The lanes of original value `v`, one for each of the trips.
+    private wide(*self, v: ValueId) -> ValueId
+        self.vecs.get(u32(v)) match
+            Some(x) -> return ValueId(x)
+            None -> ()
+
+        val made = self.widened(v)
+
+        self.vecs.put(u32(v), u32(made))
+        made
+
+    private widened(*self, v: ValueId) -> ValueId
+        val t = self.f.type_of(v)
+
+        self.f.value_at(v).def match
+            DResult(i, _) if self.in_loop(i) -> return self.each(i)
+            _ -> ()
+
+        if wide_lane(self.m, t) == 0 then return self.give_up("a value is of a type no lane has", self.vec_of(t))
+
+        self.f.value_at(v).def match
+            DParam(b, k) if b == self.w.body ->
+                self.w.params[usize(k)] match
+                    WpStep(s, _) ->
+                        // The parameter as this trip has it and as the ones after do. What a mode would have made
+                        // poison is a number here.
+                        self.lanewise(OpArith(ArAdd, OvWrap), t, [self.same(ValueId(self.lane0.get(u32(v)).unwrap())), self.run(t, 0, s)])
+                    _ -> self.give_up("a reduction is read by itself", self.vec_of(t))
+            _ -> self.same(self.p.value(v))
+    end widened
+
+    // The lanes of what operation `i` of the loop gives.
+    private each(*self, i: InstId) -> ValueId
+        val x = self.f.inst_at(i)
+        val t = self.f.type_of(x.result(0))
+        val a = self.f.arg(i, 0)
+        val e = self.f.type_of(a)
+
+        self.stands += 1
+
+        x.op match
+            OpExt(signed, to) -> if self.m.int_bits(e) == 1 then self.mask_out(signed, a, to) else self.lengthened(signed, self.wide(a), e, to)
+            OpTrunc(_, _) -> self.low(a, self.m.int_bits(t))
+            OpCmp(_) | OpFCmp(_, _, _) ->
+                val made = self.lanewise(x.op, e, [self.wide(a), self.wide(self.f.arg(i, 1))])
+
+                self.masks.put(u32(made), wide_lane(self.m, e))
+                made
+            OpSelect ->
+                val c = self.mask(a, t)
+
+                self.lanewise(OpSelect, t, [c, self.wide(self.f.arg(i, 1)), self.wide(self.f.arg(i, 2))])
+            OpMinMax(k) -> self.min_max(k, t, self.wide(a), self.wide(self.f.arg(i, 1)))
+            OpBit(_) if self.m.int_bits(t) == 1 ->
+                val p = self.wide(a)
+                val q = self.wide(self.f.arg(i, 1))
+                val w = self.masks.get(u32(p)).unwrap_or(0)
+
+                if w == 0 || self.masks.get(u32(q)).unwrap_or(0) != w then return self.give_up("two conditions are of different widths", self.vec_of(t))
+
+                self.of_mask(x.op, w, [p, q])
+            OpNot if self.m.int_bits(t) == 1 ->
+                val p = self.wide(a)
+                val w = self.masks.get(u32(p)).unwrap_or(0)
+
+                if w == 0 then return self.give_up("a condition is of no width", self.vec_of(t))
+
+                self.of_mask(x.op, w, [p])
+            OpArith(_, _) | OpNeg(_) | OpBit(_) | OpNot | OpShift(_, _) | OpFBin(_, _) | OpFUn(_, _) ->
+                var args: Buf[ValueId] = buf()
+
+                for v in self.f.args(i)
+                    args.push(self.wide(v))
+
+                self.lanewise(if self.w.links.contains(i) then in_any_order(x.op) else x.op, t, args.view())
+            o -> self.give_up(s"the target has no vector ${op_word(o)}", self.vec_of(t))
+    end each
+
+    // `op` over masks of lanes `w` bits wide.
+    private of_mask(*self, op: Op, w: u32, args: []const ValueId) -> ValueId
+        if !self.pays(op, self.m.int(w), self.m.int(w)) then return self.give_up(s"the target has no vector ${op_word(op)}", self.g.type_of(args[0]))
+
+        val made = self.make(op, args)
+
+        self.masks.put(u32(made), w)
+        made
+
+    // The lanes of condition `c`, for lanes of type `e`: a mask is as wide as what was compared.
+    private mask(*self, c: ValueId, e: TypeId) -> ValueId
+        val made = self.wide(c)
+
+        if self.masks.get(u32(made)).unwrap_or(0) != wide_lane(self.m, e)
+            return self.give_up("a condition is not as wide as what it picks", self.g.type_of(made))
+
+        made
+
+    // `ext` of condition `c` to `to`.
+    private mask_out(*self, signed: bool, c: ValueId, to: TypeId) -> ValueId
+        val made = self.mask(c, to)
+
+        // A mask is its signed lanes already; unsigned ones take an `and`.
+        if !signed then self.pays(OpBit(BwAnd), to, to)
+
+        self.make(OpExt(signed, self.vec_of(to)), [made])
+
+    // The minimum or maximum `k` of two vectors of lanes of type `e`, as a comparison and a pick.
+    private min_max(*self, k: MinMax, e: TypeId, a: ValueId, b: ValueId) -> ValueId
+        val c = self.lanewise(OpCmp(min_max_cc(k)), e, [a, b])
+
+        self.lanewise(OpSelect, e, [c, a, b])
+
+    // Vector `v` of lanes of type `e` with each widened to `to`, twice as wide at a time as it is counted.
+    private lengthened(*self, signed: bool, v: ValueId, e: TypeId, to: TypeId) -> ValueId
+        var bits = self.m.int_bits(e)
+
+        if wide_lane(self.m, e) == 0 || wide_lane(self.m, to) == 0 then return self.give_up("a value is of a type no lane has", self.vec_of(to))
+
+        while bits < self.m.int_bits(to)
+            if !self.pays(OpExt(signed, self.m.int(bits * 2)), self.m.int(bits), self.m.int(bits * 2))
+                return self.give_up("the target has no vector ext", self.vec_of(to))
+
+            bits *= 2
+
+        self.make(OpExt(signed, self.vec_of(to)), [v])
+    end lengthened
+
+    // The low `bits` bits of each lane of original value `v`. Where the bits above them have no part in it, `v` is
+    // computed in lanes of `bits` bits from the start: the wider ones C's promotions ask for are never made.
+    private low(*self, v: ValueId, bits: u32) -> ValueId
+        val key = (u64(bits) << 32) | u64(u32(v))
+
+        self.cut.get(key) match
+            Some(x) -> return ValueId(x)
+            None -> ()
+
+        val made = self.lowered(v, bits)
+
+        self.cut.put(key, u32(made))
+        made
+
+    private lowered(*self, v: ValueId, bits: u32) -> ValueId
+        val e = self.m.int(bits)
+        val own = self.m.int_bits(self.f.type_of(v))
+
+        if own == bits then return self.wide(v)
+
+        if wide_lane(self.m, e) == 0 then return self.give_up("a value is of a type no lane has", self.vec_of(e))
+
+        self.f.value_at(v).def match
+            DResult(i, _) if self.in_loop(i) ->
+                val a = self.f.arg(i, 0)
+
+                self.f.inst_at(i).op match
+                    OpExt(signed, _) if self.m.int_bits(self.f.type_of(a)) != 1 ->
+                        self.stands += 1
+
+                        val from = self.f.type_of(a)
+
+                        return if self.m.int_bits(from) >= bits then self.low(a, bits) else self.lengthened(signed, self.wide(a), from, e)
+                    OpTrunc(_, _) ->
+                        self.stands += 1
+                        return self.low(a, bits)
+                    OpArith(k, _) ->
+                        self.stands += 1
+                        return self.lanewise(OpArith(k, OvWrap), e, [self.low(a, bits), self.low(self.f.arg(i, 1), bits)])
+                    OpNeg(_) ->
+                        self.stands += 1
+                        return self.lanewise(OpNeg(OvWrap), e, [self.low(a, bits)])
+                    OpBit(k) ->
+                        self.stands += 1
+                        return self.lanewise(OpBit(k), e, [self.low(a, bits), self.low(self.f.arg(i, 1), bits)])
+                    OpNot ->
+                        self.stands += 1
+                        return self.lanewise(OpNot, e, [self.low(a, bits)])
+                    OpShift(ShShl, _) ->
+                        self.constant_of(self.f.arg(i, 1)) match
+                            Some(n) if n < u64(bits) ->
+                                self.stands += 1
+                                return self.lanewise(OpShift(ShShl, AmPoison), e, [self.low(a, bits), self.run(e, i64(n), 0)])
+                            _ -> ()
+                    _ -> ()
+            DParam(b, _) if b == self.w.body -> ()
+            _ -> return self.same(self.make(OpTrunc(TrWrap, e), [self.p.value(v)]))
+
+        // The whole lanes, cut to half as wide at a time as it is counted.
+        val whole = self.wide(v)
+        var w = own
+
+        if wide_lane(self.m, self.f.type_of(v)) == 0 then return self.give_up("a value is of a type no lane has", self.vec_of(e))
+
+        while w > bits
+            if !self.pays(OpTrunc(TrWrap, self.m.int(w / 2)), self.m.int(w), self.m.int(w / 2))
+                return self.give_up("the target has no vector trunc", self.vec_of(e))
+
+            w /= 2
+
+        self.make(OpTrunc(TrWrap, self.vec_of(e)), [whole])
+    end lowered
+
+    // The integer constant original value `v` is.
+    private constant_of(self, v: ValueId) -> Option[u64] = self.f.value_at(v).def match
+        DConst(c) -> self.m.const_at(c) match
+            CInt(_, x) -> Some(x[0])
+            _ -> None
+        _ -> None
+
+    // -- reductions -------------------------------------------------------------------------------
+
+    // `a` and `b`, vectors of lanes of type `e` or two scalars, folded by `k`.
+    private fold(*self, k: WideFold, e: TypeId, a: ValueId, b: ValueId) -> ValueId = k match
+        WfAdd -> self.plus(a, b)
+        WfBit(w) -> self.make(OpBit(w), [a, b])
+        WfFAdd(env) -> self.make(OpFBin(FbAdd, env), [a, b])
+        WfMinMax(w) ->
+            if !self.m.is_vec(self.g.type_of(a)) then self.make(OpMinMax(w), [a, b])
+            else self.make(OpSelect, [self.make(OpCmp(min_max_cc(w)), [a, b]), a, b])
+
+    // The lanes reduction `k` starts with, folded with nothing yet but `init`: it in the first and what changes
+    // nothing in the others; for a minimum or a maximum, which has no such value of every type, `init` in all.
+    private started(*self, k: WideFold, init: ValueId) -> ValueId
+        val e = self.g.type_of(init)
+
+        val idle = k match
+            WfAdd -> self.m.const_int(e, 0)
+            WfBit(BwAnd) -> self.m.const_int(e, -1)
+            WfBit(_) -> self.m.const_int(e, 0)
+            WfMinMax(_) -> return self.same(init)
+            // Minus zero: 0 would turn a sum that is minus zero into it.
+            WfFAdd(_) ->
+                var x: Buf[u64] = buf()
+
+                x.push(u64(1) << u64(wide_lane(self.m, e) - 1))
+                self.m.constant(CFloat(e, x))
+
+        self.make(OpVecInsert, [self.same(self.g.constant(idle, e)), init, self.int(self.m.int(32), 0)])
+    end started
+
+    // The lanes of `v`, reduction `k`'s, folded into one value: half with half while they fill more than one
+    // register, then one by one.
+    private finished(*self, k: WideFold, v: ValueId) -> ValueId
+        val e = self.m.lanes(self.g.type_of(v)).1
+        val bits = wide_lane(self.m, e)
+        var n = self.w.lanes
+        var acc = v
+
+        while n * bits > self.costs.bits
+            val half = n / 2
+
+            acc = self.fold(k, e, self.part(acc, 0, half), self.part(acc, half, half))
+            n = half
+
+        var out = self.make(OpVecExtract, [acc, self.int(self.m.int(32), 0)])
+
+        for j in 1..<n
+            out = self.fold(k, e, out, self.make(OpVecExtract, [acc, self.int(self.m.int(32), i64(j))]))
+
+        out
+    end finished
+
+    // Lanes `from` to `from + n` of `v`.
+    private part(*self, v: ValueId, from: u32, n: u32) -> ValueId
+        val t = self.m.int(32)
+        var ls: Buf[ConstId] = buf()
+
+        for k in 0..<n
+            ls.push(self.m.const_int(t, i64(from + k)))
+
+        self.make(OpVecShuffle(self.m.vector(self.m.ty(TVec(n, t)), ls)), [v, v])
+
+    // -- the whole --------------------------------------------------------------------------------
+
+    // The body of the vector loop: its loads and stores in their order, each of what the trips did.
+    private body(*self)
+        for i in self.f.block_at(self.w.body).insts
+            if i == self.w.exit then return
+
+            self.loc = self.f.inst_at(i).loc
+
+            self.f.inst_at(i).op match
+                OpLoad(t, align, _, indet) ->
+                    val from = self.at_trip(self.f.arg(i, 0), &self.lane0)
+                    val op = OpLoad(self.vec_of(t), align, false, indet)
+
+                    self.stands += 1
+
+                    if !self.pays(op, t, t) then self.give_up("the target has no vector load", t)
+
+                    self.vecs.put(u32(self.f.inst_at(i).result(0)), u32(self.g.inst_at(self.put(op, [from], [self.vec_of(t)])).result(0)))
+                OpStore(align, _) ->
+                    val x = self.wide(self.f.arg(i, 0))
+                    val to = self.at_trip(self.f.arg(i, 1), &self.lane0)
+                    val t = self.f.type_of(self.f.arg(i, 0))
+
+                    self.stands += 1
+
+                    if !self.pays(OpStore(align, false), t, t) then self.give_up("the target has no vector store", t)
+
+                    self.put(OpStore(align, false), [x, to], [])
+                _ -> ()
+    end body
+
+    // Writes the loop, or nothing that counts and answers false where no trips could be done at once. On the way
+    // each part of it is counted, and `w.why` says why it was given up, if it was.
+    write(*self) -> bool
+        val x = self.f.inst_at(self.w.at)
+        val loc = x.loc
+        val np = self.w.params.len()
+        val bool = self.m.bool_type()
+        val inits = self.p.values(self.f.args(self.w.at))
+        var first: Map[u32, u32] = map()
+        var ts: Buf[TypeId] = buf()
+        var rs: Buf[TypeId] = buf()
+
+        for k in 0..<np
+            first.put(u32(self.param(k)), u32(inits[k]))
+            ts.push(self.f.type_of(self.param(k)))
+
+        for k in 0..<x.nresults
+            rs.push(self.f.type_of(x.result(k)))
+
+        // The trips, and how many of them are done `lanes` at a time.
+        val more = self.before_last(&first)
+        val ct = self.g.type_of(more)
+        val trips = self.plus(more, self.int(ct, 1))
+
+        // Where every value the counter has is a trip, their number has wrapped to 0.
+        self.need(self.make(OpCmp(CcUge), [trips, self.int(ct, i64(self.w.lanes))]))
+        self.stay_in_range(&first, more)
+        self.no_overlap(&first, more)
+
+        if self.w.why != "" then return false
+
+        val done = self.make(OpBit(BwAnd), [trips, self.int(ct, -i64(self.w.lanes))])
+        val c = self.w.count
+        val far = self.shifted(ShShl, done, c.shift)
+        val stop = self.moved(inits[usize(c.param)], if c.down then self.minus(self.int(ct, 0), far) else far)
+        var go = self.int(bool, 1)
+
+        for k in 0..<self.needs.len()
+            go = if k == 0 then self.needs[k] else self.make(OpBit(BwAnd), [go, self.needs[k]])
+
+        val out = self.at
+
+        ts.push(bool)
+
+        val whole = self.g.inst(out, OpIf, [go], ts.view(), [], 2, "", loc)
+
+        // Where they are: the loop of vectors.
+        self.at = self.g.block(self.g.inst_at(whole).region(0), [], "")
+
+        val ahead = self.at
+        var starts: Buf[ValueId] = buf()
+        var vts: Buf[TypeId] = buf()
+
+        for k in 0..<np
+            starts.push(self.w.params[k] match
+                WpStep(_, _) -> inits[k]
+                WpFold(w) -> self.started(w, inits[k]))
+            vts.push(self.g.type_of(starts[k]))
+
+        val round = self.g.inst(ahead, OpLoop, starts.view(), vts.view(), [], 1, "", loc)
+        val into = self.g.inst_at(round).region(0)
+        val b = self.g.block(into, vts.view(), "")
+        var nexts: Buf[ValueId] = buf()
+
+        self.at = b
+
+        for k in 0..<np
+            val v = self.g.block_at(b).param(u32(k))
+
+            if self.w.params[k] is WpFold(_) then self.vecs.put(u32(self.param(k)), u32(v))
+            else self.lane0.put(u32(self.param(k)), u32(v))
+
+        self.body()
+
+        for k in 0..<np
+            nexts.push(self.w.params[k] match
+                WpStep(s, _) -> self.moved_by(self.g.block_at(b).param(u32(k)), s * i64(self.w.lanes))
+                WpFold(_) -> self.wide(self.next(k)))
+
+        self.loc = loc
+
+        val leave = self.g.inst(b, OpIf, [self.make(OpCmp(CcEq), [nexts[usize(c.param)], stop])], [], [], 1, "", loc)
+        val arm = self.g.block(self.g.inst_at(leave).region(0), [], "")
+
+        self.g.inst(arm, OpBreak(into), nexts.view(), [], [], 0, "", loc)
+        self.g.inst(b, OpContinue(into), nexts.view(), [], [], 0, "", loc)
+        self.at = ahead
+
+        var ends: Buf[ValueId] = buf()
+
+        for k in 0..<np
+            val v = self.g.inst_at(round).result(u32(k))
+
+            ends.push(self.w.params[k] match
+                WpStep(_, _) -> v
+                WpFold(w) -> self.finished(w, v))
+
+        ends.push(self.make(OpCmp(CcEq), [done, trips]))
+        self.g.inst(ahead, OpYield, ends.view(), [], [], 0, "", loc)
+
+        // Where they are not, everything is still to do.
+        self.at = self.g.block(self.g.inst_at(whole).region(1), [], "")
+
+        var kept: Buf[ValueId] = buf()
+
+        kept.extend(inits.view())
+        kept.push(self.int(bool, 0))
+        self.g.inst(self.at, OpYield, kept.view(), [], [], 0, "", loc)
+
+        // What is left.
+        var given: Buf[ValueId] = buf()
+
+        for k in 0..<np
+            given.push(self.g.inst_at(whole).result(u32(k)))
+
+        val rest = self.g.inst(out, OpIf, [self.g.inst_at(whole).result(u32(np))], rs.view(), [], 2, "", loc)
+
+        self.at = self.g.block(self.g.inst_at(rest).region(0), [], "")
+        self.g.inst(self.at, OpYield, self.left_with(given).view(), [], [], 0, "", loc)
+        self.at = self.g.block(self.g.inst_at(rest).region(1), [], "")
+
+        val scalar = self.g.inst(self.at, OpLoop, given.view(), rs.view(), [], 1, self.f.region_at(self.w.region).label, loc)
+        var results: Buf[ValueId] = buf()
+
+        self.p.region(self.w.region, self.g.inst_at(scalar).region(0))
+
+        for k in 0..<x.nresults
+            results.push(self.g.inst_at(scalar).result(k))
+
+        self.g.inst(self.at, OpYield, results.view(), [], [], 0, "", loc)
+        self.p.at = out
+
+        for k in 0..<x.nresults
+            self.p.bind(x.result(k), self.g.inst_at(rest).result(k))
+
+        if self.w.why == "" && self.spent >= self.stands * u64(self.w.lanes) then self.w.why = "it costs no less"
+
+        true
+    end write
+
+    // What the loop leaves with where the trips done at once were all of them: each value as the last trip had
+    // it, that trip's parameters being a step before `given`, and a reduction finished.
+    private left_with(*self, given: Buf[ValueId]) -> Buf[ValueId]
+        var env: Map[u32, u32] = map()
+        var out: Buf[ValueId] = buf()
+
+        for k in 0..<self.w.params.len()
+            self.w.params[k] match
+                WpStep(s, _) -> env.put(u32(self.param(k)), u32(self.moved_by(given[k], -s)))
+                WpFold(_) -> env.put(u32(self.next(k)), u32(given[k]))
+
+        val arm = self.f.region_at(self.f.inst_at(self.w.exit).region(0)).entry()
+
+        for v in self.f.args(self.f.last(arm).unwrap())
+            out.push(self.at_trip(v, &env))
+
+        out
+    end left_with
+end Widener
+
+// The comparison `cmp.cc a, b` that picks `a` for the minimum or maximum `k` of `a` and `b`.
+private min_max_cc(k: MinMax) -> Cc = k match
+    MmMinS -> CcSlt
+    MmMinU -> CcUlt
+    MmMaxS -> CcSgt
+    MmMaxU -> CcUgt
+
+// Link `op` of a reduction with nothing said of its result: the sums on the way are not the program's own.
+private in_any_order(op: Op) -> Op = op match
+    OpArith(k, _) -> OpArith(k, OvWrap)
+    o -> o
+
+// Writes the loop of `w` through `p`, whose block is the one the loop stood in (`Folder.inst`); false where the loop
+// is still to be copied as it was. Where it is given up `w.why` says why, and the function being written is not one
+// to keep.
+write_widened(p: *Folder, w: &Widening, costs: VecCosts) -> bool
+    var x = Widener(p, w, p.m, p.f, p.g, costs, p.at, p.f.inst_at(w.at).loc)
+
+    w.why = ""
+    x.write()
+
+// Function `k` of `pm`'s module with each loop this pass takes written `lanes` trips at a time, and how many there
+// are, or `None` where there is none. `globals` is which globals escape. A loop that is given up is tried with half
+// the lanes, down to one register of its widest.
+vectorise_func(pm: &Manager, k: usize, globals: Buf[bool]) -> Option[(&Function, u32)]
+    val m = pm.m
+    val f = pm.func(k)
+    val costs = pm.costs.vector match
+        Some(c) -> c
+        None -> return None
+    var any = false
+
+    for x in f.insts
+        // A region-holding operation this pass does not know could hold a `break` it cannot see.
+        if x.nregions != 0 && !is_structured(x.op) then return None
+
+        if x.op == OpLoop then any = true
+
+    if !any then return None
+
+    val nslots = f.slots.len()
+    var escaped: Buf[bool] = buf_filled(nslots + m.globals.len(), false)
+
+    for g in 0..<m.globals.len()
+        if g >= globals.len() || globals[g] then escaped[nslots + g] = true
+
+    for a in escapes_of(m, f)
+        escaped[usize(a)] = true
+
+    val origins = origins_of(m, f)
+    var plans: Buf[&Widening] = buf()
+
+    for i in 0..<f.insts.len()
+        if f.insts[i].op == OpLoop
+            widening_of(m, f, InstId(u32(i)), costs, origins, escaped) match
+                Some(w) -> plans.push(w)
+                None -> ()
+
+    while !plans.is_empty()
+        val g = widened_copy(m, f, plans, costs)
+        var left: Buf[&Widening] = buf()
+        var again = false
+
+        for w in plans
+            if w.why == "" then left.push(w)
+            else
+                again = true
+
+                if w.lanes / 2 >= w.least
+                    w.lanes = w.lanes / 2
+                    left.push(w)
+
+        if !again then return Some((g, u32(plans.len())))
+
+        plans = left
+
+    None
+end vectorise_func
+
+// Every function of `m` with its loops vectorised for a target of `costs`, in place, each rewrite validated (D1380);
+// a refusal is a bug in EMIT and stops the program with its message.
+vectorise(m: &Module, costs: Costs)
+    val pm = manager(m)
+
+    pm.costs = costs
+    pm.validation = validation_on()
+
+    val e = run_pass(pm, "vectorise")
+
+    if e != "" then panic(e)
