@@ -19078,15 +19078,27 @@ written.
 restored. When is it made again?
 **Choice:** over selected MIR, before D2544 moves constants. Reads with a call before them get the constant made
 again. A read that takes a copy anyway (fixed, tied, a copy, an edge's argument) is free; another costs one
-instruction for each stretch of a block between calls. It is done when that comes to at most two, with no
+instruction for each stretch of a block between calls. It is done when that comes to at most one, with no
 such read in a deeper loop than the constant; or whatever it costs where the kept registers are over-subscribed or
 none keeps the value whole.
 **Alternatives:** *rematerialise in the spiller, as LLVM does (D276's recipe)* — it acts only on what does not
 fit, so a value that fits still takes a save and a restore. *Always make it again* — a loop
 that reads it many times would pay each trip. *Weigh the uses by estimated frequency* — there are no
 profiles, and loop depth gives the one distinction that matters.
-**Why:** two is what a kept register costs, its save and its restore. That a register may already be saved for
-another value is not counted: which are is not known before allocation.
+**Why:** one is what a kept register costs: its save and its restore are each half of an instruction that moves two.
+That a register may already be saved for another value is not counted: which are is not known before allocation.
+**Measured** on six files of redis and its Lua at `-O1` (84,722 instructions, 18,164 loads, 6,164 stores without
+the pass), by what a kept register is said to cost:
+
+| cost | instructions | loads | stores |
+|---|---|---|---|
+| 0, so only free reads | −123 | −921 | −241 |
+| **1** | **−80** | **−1,060** | **−296** |
+| 2 | −43 | −1,096 | −313 |
+
+From 1 to 2 is 37 instructions more for 53 fewer accesses of memory; from 0 to 1, 43 more for 194 fewer. The
+instructions a program runs hardly change (Lua, 1,607 to 1,609 million by every variant; the benchmark programs keep
+no constant across a call): the gain is loads and stores that became moves of a constant.
 **Revisit when** the allocator can say which registers are saved anyway.
 
 ## D2655. A life in a shared place begins in bytes nobody wrote
@@ -19108,7 +19120,10 @@ and a slot never given away may have none. *`freeze` what is stored* — a calle
 says less; that is so of a front end's, and not of a pass that deletes one.
 **From C:** what cmit makes poison of is undefined in C already — an overflow, a shift too far, a read of an
 uninitialized local whose address is never taken — so no C program of defined behaviour is known to show the fault. The
-IR defines such a program, and another front end may write one; the fault is of the IR's own rules.
+rewrite itself was reached from C, at `-O1` and `-O2`: a function that stored `x + 1` in one block's array and returned an
+element of the next block's, never written, returned `x + 1` with no load. That is an allowed answer unless the sum
+overflows. The IR defines the program that shows it, and another front end may write one; `share` alone took such a one
+to a result the interpreter refutes.
 
 ## D2656. A slot aligned above the stack that ends has storage of its own
 *2026-12-25 · `legal/…/align.sysl` · `mir.md` § Legalisation · Decided (Claude, 2026-12-25, D2656) · narrows D2553*

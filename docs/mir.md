@@ -534,7 +534,8 @@ A slot's address is the usual one: it is one `add` from `sp`, and it is often pa
 - **Free:** a read in a fixed register, one tied to a result, a copy, and an argument of an edge. Each takes a copy
   wherever the value is, and the constant is made in its place.
 - **Paid:** any other read, one instruction for each stretch of a block between calls. All of a constant's together
-  may cost two, a register's save and restore, and none may be in a deeper loop than the constant.
+  may cost one, and none may be in a deeper loop than the constant. One is what a kept register costs: its save and its
+  restore are each half of an instruction that moves two.
 - Where the registers a call keeps are over-subscribed, or none holds the value whole, keeping it means memory, and
   it is made again whatever that costs.
 - A file with registers made of others is left alone (D1571).
