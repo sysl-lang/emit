@@ -126,7 +126,7 @@ with what cmit does, not what clang does (D760):
 | `__asm("_name")` after a declarator | the symbol's name (D770); other assembly refused except the compiler barrier, a signal fence |
 | `_Nonnull` and the other nullability qualifiers, `__nullable` | change nothing (D771) |
 | `__inline`, `__restrict`, `__signed`, `__const`, `__volatile`, `__alignof`, `__thread`, `__typeof__`, `__extension__` | the keywords they spell (D769) |
-| `__auto_type` | in every edition, the type C23's `auto` would infer: from the initializer, for a plain identifier or a chain of pointers to one, at block or file scope; several declarators must infer one type. Refused as a parameter, a member, a typedef, a result, an array or a type name. A GNU extension, silent unless `-pedantic-errors` (**Decided (Claude, 2026-12-25, D2663):**) |
+| `__auto_type` | in every edition, the type C23's `auto` would infer: from the initializer, for a plain identifier or a chain of pointers to one, at block or file scope; several declarators must infer one type. Refused as a parameter, a member, a typedef, a result (a function pointer's too, which clang deduces) or an array; it is no type name. A GNU extension, silent unless `-pedantic-errors` (**Decided (Claude, 2026-12-25, D2663):**) |
 | `__int128`, `signed` and `unsigned __int128`, `__int128_t`, `__uint128_t` | an integer type in every edition, 16 bytes aligned to 16, ranked above `long long`, with every operation an integer has; `__SIZEOF_INT128__` is 16 and `intmax_t` stays `long` (D2200–D2207). A target without it (Bitty8) refuses the keyword and has neither the typedefs nor the macro |
 | `__builtin_va_list`, `_Float16` | `char *`; an incomplete type (D772, D775) |
 | `__builtin_expect`, `__builtin_constant_p`, `__builtin_bswap*`, `__builtin_fabs*`, `__builtin_trap`, `__builtin_unreachable` | the IR's operations (D765) |
@@ -927,7 +927,7 @@ and `__STDC_NO_ATOMICS__` left undefined.
   the widest atomic.
 - **`__sync_fetch_and_min`, `max`, `umin` and `umax`** are not generic: each is checked as a call of
   clang's declaration, `int (volatile int *, int)`, or `unsigned int` in both places for the `u`
-  forms, takes no size suffix, and is one `rmw.min.s`, `max.s`, `min.u` or `max.u`, `seq_cst`,
+  forms (another pointer is warned of, and refused under `-pedantic-errors`), takes no size suffix, and is one `rmw.min.s`, `max.s`, `min.u` or `max.u`, `seq_cst`,
   answering the value before (**Decided (Claude, 2026-12-25, D2664):**). Where the target has no
   lock-free operation that wide it is a compare-exchange loop through the generic functions.
 - **`<stdatomic.h>`** is cmit's, over the `__c11` builtins, its fences and flag functions also

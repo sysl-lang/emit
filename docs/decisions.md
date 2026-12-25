@@ -19032,15 +19032,22 @@ signaling where `FENV_ACCESS` is on, and not folded there when an operand is a N
 **Decision:** a keyword in every edition, inferring as C23's `auto` does (D1822–D1824) and refused in clang's words.
 Several declarators are taken where they infer one type, as clang takes them; GCC allows one only. Silent but under
 `-pedantic-errors` (D2495).
+Measured against Apple clang 21: it is no type name (`sizeof(__auto_type)` is an expected expression); a
+`signed`, `long` or `_Complex` beside it has its own refusal; an array declarator is refused with the declared
+type written over `__auto_type`; and under C23 `-pedantic` a declarator that is more than a name is an
+extension, `auto`'s too.
 **Alternatives:** *GCC's one declarator* — it would refuse what the platform's compiler accepts.
+**Where cmit differs from clang:** clang also deduces a function pointer's result (`__auto_type (*f)(void) = g;`);
+cmit refuses it, as it does for `auto`.
 
 ## D2664. `__sync_fetch_and_min` and its kin are functions of `int` and `unsigned int`
 *2026-12-25 · `cmit.md` § Atomics · Decided (Claude, 2026-12-25, D2664)*
 
 **Question:** are the four minimum and maximum builtins generic over the pointee as the other `__sync_*` are?
 **Decision:** no, as clang declares them: `int (volatile int *, int)` and `unsigned (volatile unsigned *, unsigned)`,
-no size suffix, exactly two arguments, each converted and refused as a prototype's argument is in cmit; a `void *`
-or a null constant is taken. The object is 4 bytes (`int`'s width) whatever was converted to the parameter.
+no size suffix, exactly two arguments. A `void *` or a null constant is taken; any other pointer, one of another
+sign or one to a `const` object among them, is warned of, and refused under `-pedantic-errors`, as clang does; what
+is no pointer is refused. The object is `int`'s width whatever was converted to the parameter.
 **Alternatives:** *generic over every integer type* — a program clang refuses or warns of would mean something
-else here. **Where cmit differs from clang:** an incompatible pointer, a sign difference and a discarded `const` are
-errors, as they are for any call in cmit, where clang warns.
+else here. **Where cmit differs from clang:** a sign difference is told in cmit's words for an incompatible pointer,
+where clang names the signs.
