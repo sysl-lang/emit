@@ -19057,7 +19057,10 @@ call that reads. `effects()` covers neither.
 and with `traps` it may stop the program, so it stays. Sharing and hoisting keep D2541 and D2542's conditions: an
 equal call must come before it with no write between, and a call that may not return is not moved to where it
 would not have run.
-**Alternatives:** *delete one that may trap* — a trap is defined behaviour in EMIT, not undefined.
+So an unused C `const` call goes, and a `pure` one stays: it keeps `exposes` (D2625), since it may read a pointer's
+bytes as a number, and an address made from a number later may rest on that.
+**Alternatives:** *delete one that may trap* — a trap is defined behaviour in EMIT, not undefined. *Delete one that
+exposes* — it takes away what a later `ptr.from_exposed` may name.
 
 ## D2630. `unsequenced` and `reproducible` are kept on the function, not in cmit's types
 *2026-12-25 · `check_promises.sysl` (`function_attrs`, `make_promises`) · `c23.md` § 3.6 · Decided (Claude, 2026-12-25, D2630) · builds on D1873*
