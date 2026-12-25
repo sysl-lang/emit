@@ -19100,6 +19100,8 @@ grows nothing, as before.
 **Why the eighth:** a callee that loops does nearly all its work in the loop, and is no faster for standing in its caller.
 `bench/programs/bytes.c` took three copies of `compare`, each saving one call for some 65,000 trips; the caller then had
 no registers left to keep the loops' constants out of them, and ran 2006M instructions where 1806M do without.
+**Measured:** no program of `bench/programs` changes. Where a loop calls a hash step of 14 operations, some past what a call
+costs, the program runs 1172M instructions for 2094M (clang 1052M), and is 332 bytes for 252.
 **Alternatives:** *D266's queue by benefit per byte* — each step would make the trials of every caller above it again.
 *Growth by the callee's size alone, as LLVM* — it does not see that a loop's call matters and another does not.
 **Revisit when:** profiles exist (D271's `profile`), or the module's room is seen to go to the wrong callers.
@@ -19154,7 +19156,14 @@ loop goes past 64 operations of copies. One whose trip starts from the last one'
 left: the processor waits for that and the rest is done meanwhile.
 **Alternatives:** *a threshold on size alone, as LLVM's* — it unrolls loops whose steps do not fold. *Split a sum in four* —
 it would help a slow integer product, and belongs with vectorisation.
-**To be measured:** the eighth, the 64 and the 128 are first values, chosen without a run.
+**Measured** over `bench/programs`, in instructions run and bytes of code, each budget alone:
+- *128 written whole:* `crc32` runs 1116M for 1429M at 64, and is 676 bytes for 560. 256 changes nothing.
+- *64 of copies:* against no copies, `bytes` 1810M for 1996M and `sieve` 2070M for 2228M. 128 gives `bytes` 1664M for 220
+bytes more and slows two compiles by 7% and 17%, one of them for nothing. 32 gains `bytes` nothing.
+- *the eighth:* a quarter loses `bytes` (1878M). A twentieth gives it 1712M for 132 bytes more.
+- the other programs run the same at every value.
+**Revisit when:** loops hold one register for one constant. `sieve` runs 1960M at 32, two trips at a time and not four: each
+copy's 0 and each copy's address of the array is a constant of its own to `hoist`, and there are not registers for all.
 
 ## D2596. Vectorisation runs after `unroll` and before `spread`
 *2026-12-25 · `opt/…/manager.sysl` (`passes_of`) · `optimizer.md` § (f) Vectorisation · Decided (Claude, 2026-12-25, D2596)*
