@@ -718,7 +718,7 @@ rules made the rest: calls and their arguments, loads and stores, compares with 
 `csel`s, constants and conversions. The 90 % is level 0 and level 1 together, and level 1 (fused flag
 setters and readers, address forms) is where most of the rest is. **Since (2026-12-25, D2601):** A64
 describes `add` and `sub` with an extended operand (`MAluX`), and level 0 derives them; with them it gives 112
-rules from 96 of 1,393 forms. Level 2's division by a constant is built too, in legalisation, where the
+rules from 96 of 1,399 forms. Level 2's division by a constant is built too, in legalisation, where the
 target's row says a high half exists (`mir.md § Division by a constant`, D2604).
 
 This is how the design serves "easy back ends that work well". A back-end author writes each
