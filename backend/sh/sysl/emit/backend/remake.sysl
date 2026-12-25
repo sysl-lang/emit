@@ -1,0 +1,269 @@
+module sh.sysl.emit.backend
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sh.sysl.emit.ir.{Func, BlockId, InstId, ValueId}
+
+// Constants made again past calls (`docs/mir.md § Constants across calls`, D2654). A value read after a call
+// is in a register the call keeps, which the function saves and restores, or it is written to memory and read
+// back. A constant of one instruction — the address of a slot, a small number — need not be: the instruction
+// that makes it is no dearer than a copy or a load, so it may be run again where the value is read.
+//
+// It runs over selected MIR, before constants leave loops and before allocation, so the value made again is
+// placed as any other is and the one no longer live across the call takes nothing from those that must be.
+//
+// **What.** A constant (`hoist.sysl`) that reads nothing and that `Stages.constant_cost` says is one
+// instruction. It gives the same value wherever it stands.
+//
+// **Which reads.** Those a call lies before on some path from where the constant is made. The others keep
+// reading it as it was.
+//
+// **When.** A read that takes a copy from wherever the value is — in a fixed register, tied to a result, by a
+// copy, or by an edge to a block's parameter — costs nothing more: the constant is made there instead. Any
+// other costs its instruction, once for each stretch of a block no call parts. Together they may cost
+// `REMAKE_PAID`, what saving and restoring a register comes to, and none may be in a deeper loop than the
+// constant. Where the registers calls keep are more wanted than there are, or there is none for such a value,
+// it would be in memory, and is made again whatever that costs: a read from memory is an instruction too.
+
+// What keeping a value across a call costs: a register's save and its restore.
+val REMAKE_PAID: u32 = 2
+
+// How a constant's value comes to a block: not known to, with no call since it was made, or past one.
+private val AWAY: u8 = 0
+private val NEAR: u8 = 1
+private val PAST: u8 = 2
+
+private struct Remaker[T: Stages]
+    f: &Func[T::L]
+    cfg: Cfg
+    live: Live
+    cls: Classes
+    // By block, whether it holds a call.
+    calls: Buf[bool]
+    // By block, the most values of each part of the file it holds.
+    peaks: Buf[Buf[u32]]
+    // By value, how many operands and branch arguments read it, in every block.
+    reads: Buf[u32]
+
+    // How many calls the first `n` operations of `is` hold.
+    calls_in(self, is: Buf[InstId], n: usize) -> u32
+        var c: u32 = 0
+
+        for k in 0..<n
+            if T.is_call(self.f.inst_at(is[k]).op) then c += 1
+
+        c
+
+    // How value `v`, made by operation `at` of block `home`, comes to each block it is live into.
+    comes(self, v: usize, home: usize, at: usize) -> Buf[u8]
+        val is = self.f.block_at(BlockId(u32(home))).insts
+        var how: Buf[u8] = buf_filled(self.f.blocks.len(), AWAY)
+        var work: Buf[(usize, u8)] = buf()
+
+        for s in self.cfg.succs[home]
+            work.push((s, if self.calls_in(is, is.len()) > self.calls_in(is, at + 1) then PAST else NEAR))
+
+        while !work.is_empty()
+            val (b, h) = work[work.len() - 1]
+
+            work.pop()
+
+            // Back where it is made it is made again.
+            if b == home || !self.live.live_in[b][v] || how[b] >= h then continue
+
+            how[b] = h
+
+            for s in self.cfg.succs[b]
+                work.push((s, if self.calls[b] then PAST else h))
+
+        how
+    end comes
+
+    // Whether each place operation `i` reads `v` in takes a copy from wherever `v` is: a fixed register, one
+    // tied to a result, a copy's operand, or an argument of an edge.
+    copied(self, i: InstId, v: usize) -> bool
+        val n = self.f.inst_at(i)
+
+        if T.is_copy(n.op) then return true
+
+        val fixed = T.fixed_uses(n.op, n.args_len)
+        val tied = T.tied_use(n.op)
+        val args = self.f.args(i)
+
+        for k in 0..<args.len
+            if args[k].ix() == v && i32(k) != tied && (k >= fixed.len() || fixed[k] == NOREG) then return false
+
+        true
+
+    // How many times operation `i` reads `v`.
+    times(self, i: InstId, v: usize) -> u32
+        var n: u32 = 0
+
+        for u in usesOf(self.f, i)
+            if u == v then n += 1
+
+        n
+
+    // Whether `v`, live across a call, has no register to be in there: none is kept whole for its type, or
+    // more values want those that are than there are of them, where `v` lives.
+    crowded(self, v: usize, home: usize, how: Buf[u8]) -> bool
+        val key = self.cls.key(v)
+
+        if key % 2 == 0 then return true
+
+        for b in 0..<how.len()
+            if (b == home || how[b] != AWAY) && self.peaks[b][key] > self.cls.cap(key) then return true
+
+        false
+
+    // What the reads of `v` past a call cost made again: an instruction for each stretch of a block between
+    // calls that holds one taking no copy; past `REMAKE_PAID` where one is in a deeper loop than `home`. And
+    // whether there is a read past a call at all.
+    price(self, v: usize, home: usize, at: usize, how: Buf[u8]) -> (u32, bool)
+        var paid: u32 = 0
+        var any = false
+
+        for b in self.cfg.rpo
+            if b != home && how[b] == AWAY then continue
+
+            val is = self.f.block_at(BlockId(u32(b))).insts
+            val first = if b == home then at + 1 else 0
+            var past = b != home && how[b] == PAST
+            var bought = false
+
+            for k in first..<is.len()
+                if past && self.times(is[k], v) != 0
+                    any = true
+
+                    if !self.copied(is[k], v) && !bought
+                        bought = true
+                        paid += if self.cfg.depth[b] > self.cfg.depth[home] then REMAKE_PAID + 1 else 1
+
+                if T.is_call(self.f.inst_at(is[k]).op)
+                    past = true
+                    bought = false
+
+        (paid, any)
+    end price
+
+    // Makes `v` again before each read of it past a call: for a read that takes a copy, for it alone; for any
+    // other, once for the stretch. How many were made.
+    again(*self, v: usize, home: usize, at: usize, how: Buf[u8]) -> u32
+        val made = self.f.inst_at(self.f.block_at(BlockId(u32(home))).insts[at])
+        val ty = self.f.values[v].ty
+        var count: u32 = 0
+
+        for b in self.cfg.rpo
+            if b != home && how[b] == AWAY then continue
+
+            val to = BlockId(u32(b))
+            val old = takeBlock(self.f, to)
+            val first = if b == home then at + 1 else 0
+            var past = b != home && how[b] == PAST
+            var here: Option[ValueId] = None
+
+            for k in 0..<old.len()
+                if past && k >= first && self.times(old[k], v) != 0
+                    val lone = self.copied(old[k], v)
+                    var w = here.unwrap_or(ValueId(0))
+
+                    if lone || here.is_none()
+                        w = makeValue(self.f, to, made.op, buf(), ty, self.f.inst_at(old[k]).loc)
+                        count += 1
+
+                    if !lone then here = Some(w)
+
+                    self.reads[v] -= self.times(old[k], v)
+                    replaceIn(self.f, old[k], ValueId(u32(v)), w)
+
+                keep(self.f, to, old[k])
+
+                if k >= first && T.is_call(self.f.inst_at(old[k]).op)
+                    past = true
+                    here = None
+
+        count
+    end again
+
+    // Constant `v`, made by operation `at` of block `home`, made again where that is no dearer than keeping it;
+    // how many times.
+    settle(*self, v: usize, home: usize, at: usize) -> u32
+        val how = self.comes(v, home, at)
+        val (paid, any) = self.price(v, home, at, how)
+
+        if !any || (paid > REMAKE_PAID && !self.crowded(v, home, how)) then return 0
+
+        val key = self.cls.key(v)
+        val n = self.again(v, home, at, how)
+
+        // It lives across no call now, so it takes none of the registers calls keep.
+        for b in 0..<how.len()
+            if (b == home || how[b] != AWAY) && self.peaks[b][key] > 0 then self.peaks[b][key] -= 1
+
+        if self.reads[v] == 0
+            val old = takeBlock(self.f, BlockId(u32(home)))
+
+            self.f.drop_loc(self.f.inst_at(old[at]).loc)
+
+            for k in 0..<old.len()
+                if k != at then keep(self.f, BlockId(u32(home)), old[k])
+
+        n
+    end settle
+end Remaker
+
+// Makes the one-instruction constants of `f`, a flat function, again past the calls they are wanted after,
+// where that is no dearer than keeping them across; how many were made.
+remake[T: Stages](f: &Func[T::L]) -> u32
+    // A file with registers made of others is allocated a block at a time (D1571): nothing lives in a register
+    // from one block to the next.
+    if !f.is_defined() || f.regions.len() != 1 || has_units[T]() then return 0
+
+    val cfg = cfg_of(f)
+    var calls: Buf[bool] = buf_filled(f.blocks.len(), false)
+    var constants: Buf[(usize, usize)] = buf()
+    var any = false
+
+    for b in cfg.rpo
+        for i in f.block_at(BlockId(u32(b))).insts
+            val op = f.inst_at(i).op
+
+            if T.is_call(op)
+                calls[b] = true
+                any = true
+            elif f.inst_at(i).args_len == 0 && constant_op[T](f, i) && T.constant_cost(op) == 1
+                constants.push((f.inst_at(i).result(0).ix(), b))
+
+    if !any || constants.is_empty() then return 0
+
+    val live = liveness(f, cfg)
+    val cls = classesOf[T](f, cfg, live) match
+        Ok(c) -> c
+        // The allocator says why.
+        Err(_) -> return 0
+    var peaks: Buf[Buf[u32]] = buf()
+    var reads: Buf[u32] = buf_filled(f.values.len(), 0)
+
+    for b in 0..<f.blocks.len()
+        peaks.push(peak_of(f, live, cls, b))
+
+        for i in f.block_at(BlockId(u32(b))).insts
+            for v in usesOf(f, i)
+                reads[v] += 1
+
+    var r = Remaker[T](f, cfg, live, cls, calls, peaks, reads)
+    var made: u32 = 0
+
+    for (v, home) in constants
+        if !cls.across[v] then continue
+
+        // What was made again before it, and what went, moved it in its block.
+        val is = f.block_at(BlockId(u32(home))).insts
+        var at: usize = 0
+
+        while f.inst_at(is[at]).nresults != 1 || f.inst_at(is[at]).result(0).ix() != v
+            at += 1
+
+        made += r.settle(v, home, at)
+
+    made
+end remake

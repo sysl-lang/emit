@@ -583,7 +583,10 @@ through. **Decided (Claude, 2026-12-24, D2557):** where a block is left at its e
 `continue`, cmit writes a `slot.end` (`ir.md § The end of a slot's life`) for each slot made in what is left,
 so objects whose blocks do not meet share the stack (`optimizer.md § Slot sharing`), and a pointer kept past
 its object's block is caught by the interpreter. What a `for` declares, and a literal in one of its clauses,
-ends after the loop. Three ways out write none, which costs stack at most: a `goto`; the end of a statement
+ends after the loop. **Decided (Claude, 2026-12-25, D2653):** a `goto` ends the slots of every block it leaves,
+those around it that are not around its label, and a `goto *` those of every block that is around none of the
+labels whose address the function takes. A jump within a block ends nothing, though C ends a variable jumped
+back over: that costs stack at most. Two ways out write none, at the same cost: the end of a statement
 expression's block, whose value may be read after it, so its slots end with the block around it; and a
 `return`, which ends every slot by itself.
 

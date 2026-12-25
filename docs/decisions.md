@@ -19002,3 +19002,89 @@ excess. *Size a union by its largest initialized member* — the bytes past the 
 **Where cmit differs from clang:** `double _Complex z = {1, 2}` is refused, where clang takes the two as its parts;
 `int x = { {1, 2}, 3 }` draws no word about its braces; and for an anonymous struct alone with a flexible array
 only the nesting is told under `-pedantic-errors`.
+
+## D2649. Promotion repeats over what it made
+*2026-12-25 · `opt/…/manager.sysl` (`promote_layers`), `graph.sysl` (`Budget.layers`) · `optimizer.md` § (a) Promotion · Decided (Claude, 2026-12-25, D2649)*
+
+**Question:** a slot whose address was stored in another slot escapes, until that other slot is a value. One run of
+`promote` sees the store and keeps it.
+**Choice:** `promote` runs again over its own result while it splits or promotes a slot, at most `layers` (8) times.
+The run that finds nothing is the last, and a function with no slot left costs none.
+**Alternatives:** *a worklist of slots inside one run* — each layer needs the types, pieces and joins of what the
+one before made, so it would redo the pass a slot at a time. *Wait for a session between layers* — a session costs
+far more than a scan and is not needed to see through a promoted slot.
+**Why:** each layer removes a slot, so it ends by itself; the budget bounds a chain written to be long.
+**Revisit when** the corpus reaches the cap.
+
+## D2650. A session that frees a slot is followed by promotion, and by another session if that moved an access
+*2026-12-25 · `opt/…/manager.sysl` (`sessions`), `graph.sysl` (`Budget.promotions`) · `optimizer.md` § (a) Promotion · Decided (Claude, 2026-12-25, D2650)*
+
+**Question:** what starts another round of promotion, given that a session folds branches, comparisons and calls
+that were all that held a slot's address?
+**Choice:** the slot itself. After a session over a function `promote` had run on, `promote` is asked again; where a
+load, store, copy or fill of a slot became values, one more session runs over them; and so on up to `promotions`
+rounds, 2 at `-O1` and 4 at `-O2`. Where only slots nothing accesses went, no session follows. Rotation, carrying
+and unrolling do not run again, and the back session, on legal IR, starts no round.
+**Alternatives:** *run the whole list of passes to a fixed point* — it pays for every pass because one had work.
+*Have the session report which rewrites could free an address* — a second statement of what `promote` tests,
+which would drift from it. *Promote inside the session* — the memory values of the graph are built once from the
+slots there are.
+**Why:** LLVM schedules SROA at fixed places and misses what is freed after the last. Here the condition that
+matters is tested, and a function with nothing freed pays one scan of its uses.
+**Revisit when** loops freed by a late promotion are seen to want rotation or carrying.
+
+## D2651. A volatile field stays in memory alone
+*2026-12-25 · `opt/…/split.sysl` · `optimizer.md` § (a) Promotion · Decided (Claude, 2026-12-25, D2651) · supersedes D735 for volatile accesses*
+
+**Question:** D735 kept a whole slot in memory for one volatile access. What does volatile ask for?
+**Choice:** that each volatile access happens, once, in order, at its width. So the range it is in is a piece that
+stays in memory with every access to it, plain ones too; it is not loosened, forwarded, or dropped when nothing
+reads it. The other ranges split. An access that partly overlaps a volatile one is in its range.
+**Alternatives:** *keep D735* — one `volatile` flag in a struct holds the rest of it in memory. *Drop volatile on a
+slot whose address never leaves* — a debugger, a signal handler and `setjmp` see it, and C promises the access.
+**Why:** the promise is of the access, not of its neighbours. Atomic accesses still keep the whole slot.
+
+## D2652. A slot's end makes a piece a `load.indet` reads some value again
+*2026-12-25 · `opt/…/promote.sysl` (`ended`), `split.sysl` (`untouched_between`) · `optimizer.md` § (a) Promotion · Decided (Claude, 2026-12-25, D2652)*
+
+**Question:** `slot.end $s` leaves the bytes of `$s` unwritten. Promotion dropped it, so a later read gave what was
+stored before the end, and the value lived round a loop for nobody.
+**Choice:** for a piece a `load.indet` may read the end is a write of what such a piece starts as: zero, or a frozen
+poison for a vector. For any other piece it is still dropped: a plain load of it is poison, which any value refines. A
+piece forwarded from another slot is not read past that slot's end.
+**Alternatives:** *write `poison`* — `load.indet` promises some value, and poison stored is read as poison (D2354).
+*Reset every piece* — more block parameters for no gain a plain load can show.
+**Why:** the last value stored is allowed as "some value", but only the reset keeps the piece from being live from
+one trip of a loop to the next.
+
+## D2653. A `goto` ends the slots of the blocks it leaves
+*2026-12-25 · `cmit/…/lower_life.sysl`, `lower_vla.sysl` (`scan_labels`), `lower_stmt.sysl` · `cmit.md` § Automatic objects · Decided (Claude, 2026-12-25, D2653) · supersedes D2557 for `goto`*
+
+**Question:** D2557 ended slots at a block's end, `break` and `continue`, not at a `goto`.
+**Choice:** each block has a number, and each label the list of the blocks around it, both found before the body is
+lowered. A `goto` ends the slots of the open blocks that are not in its label's list. A `goto *` ends those of the
+blocks around none of the labels whose address the function takes, since it may go to no other. `switch` needs
+nothing of its own: its body's blocks are left by the ways above. A jump that leaves no block ends nothing.
+**Alternatives:** *end what a jump back over a declaration kills* — the slot is made once for the block and is
+written again before use. *A block of ends for each label a `goto *` may take* — exact, at a branch on every
+dispatch of a threaded interpreter. *Leave it to liveness* — an address given away is live until an end is
+written.
+**Why:** an end is never needed for correctness, so it is written where it is certain.
+
+## D2654. A one-instruction constant is made again past a call, if that is no dearer than keeping it
+*2026-12-25 · `backend/…/remake.sysl`, `hoist.sysl` (`constant_op`), `pipeline.sysl` · `mir.md` § Constants across calls · Decided (Claude, 2026-12-25, D2654) · narrows D140*
+
+**Question:** the address of a slot passed to two calls lived across the first in a register the function saved and
+restored. When is it made again?
+**Choice:** over selected MIR, before D2544 moves constants. Reads with a call before them get the constant made
+again. A read that takes a copy anyway (fixed, tied, a copy, an edge's argument) is free; another costs one
+instruction for each stretch of a block between calls. It is done when that comes to at most two, with no
+such read in a deeper loop than the constant; or whatever it costs where the kept registers are over-subscribed or
+none keeps the value whole.
+**Alternatives:** *rematerialise in the spiller, as LLVM does (D276's recipe)* — it acts only on what does not
+fit, so a value that fits still takes a save and a restore. *Always make it again* — a loop
+that reads it many times would pay each trip. *Weigh the uses by estimated frequency* — there are no
+profiles, and loop depth gives the one distinction that matters.
+**Why:** two is what a kept register costs, its save and its restore. That a register may already be saved for
+another value is not counted: which are is not known before allocation.
+**Revisit when** the allocator can say which registers are saved anyway.
