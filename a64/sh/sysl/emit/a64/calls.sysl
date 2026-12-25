@@ -161,35 +161,47 @@ impl Selector
 
                     self.emit1(MLdr(acc, self.sz(t), AmFrame(FrIn, i64(off))), [], self.rc(t))
                 PsRefStack(off) -> self.emit1(MLdr(AcX, SzX, AmFrame(FrIn, i64(off))), [], RcGpr64)
-                PsStackCopy(off, _) -> self.emit1(MFrameAddr(FrIn, i64(off)), [], RcGpr64)
+                PsStackCopy(off, size) ->
+                    val align = self.struct_align(k, 8)
+                    val from = self.emit1(MFrameAddr(FrIn, i64(off)), [], RcGpr64)
+
+                    // A struct lies at a multiple of its own alignment from the stack pointer, which is itself
+                    // a multiple of 16 and no more.
+                    if align <= 16
+                        from
+                    else
+                        val s = self.struct_slot("byval", size, align)
+
+                        self.move_bytes(s, BReg(from), size)
+                        self.base_reg(s)
                 PsSplit(_, size) ->
-                    val s = self.f.slot("byval", align_up(size, 8), 8)
+                    val s = self.struct_slot("byval", align_up(size, 8), self.struct_align(k, 8))
                     val got = regs[usize(k)]
 
                     for j in 0..<got.len()
-                        self.emit0(MStr(AcX, AmFrame(FrSlot(s), i64(8 * j))), [got[j]])
+                        self.store_member(got[j], 8, AcX, s, j)
 
-                    self.emit1(MFrameAddr(FrSlot(s), 0), [], RcGpr64)
+                    self.base_reg(s)
                 PsHfa(_, bytes) ->
                     val got = regs[usize(k)]
-                    val s = self.f.slot("byval", u64(bytes) * u64(got.len()), bytes)
+                    val s = self.struct_slot("byval", u64(bytes) * u64(got.len()), self.struct_align(k, bytes))
 
                     for j in 0..<got.len()
-                        self.emit0(MStr(member(bytes).0, AmFrame(FrSlot(s), i64(bytes) * i64(j))), [got[j]])
+                        self.store_member(got[j], bytes, member(bytes).0, s, j)
 
-                    self.emit1(MFrameAddr(FrSlot(s), 0), [], RcGpr64)
+                    self.base_reg(s)
                 PsSretRegs(size) ->
-                    val s = self.f.slot("sret", align_up(size, 8), 8)
+                    val s = self.struct_slot("sret", align_up(size, 8), self.struct_align(k, 8))
 
                     self.sret_slot = Some(s)
                     self.sret_size = size
-                    self.emit1(MFrameAddr(FrSlot(s), 0), [], RcGpr64)
+                    self.base_reg(s)
                 PsSretHfa(n, bytes) ->
-                    val s = self.f.slot("sret", u64(n) * u64(bytes), bytes)
+                    val s = self.struct_slot("sret", u64(n) * u64(bytes), self.struct_align(k, bytes))
 
                     self.sret_slot = Some(s)
                     self.sret_size = u64(n) * u64(bytes)
-                    self.emit1(MFrameAddr(FrSlot(s), 0), [], RcGpr64)
+                    self.base_reg(s)
                 // Darwin's convention places no value in several registers and no address on the stack.
                 PsLimbs(_) -> return "a parameter travels in several registers, which A64 does not lower"
                 PsSretStack(_) -> return "an sret address travels on the stack, which A64 does not lower"
@@ -210,12 +222,14 @@ impl Selector
                     val (acc, sz, cls) = member(bytes)
 
                     for j in 0..<n
-                        vals.push(self.emit1(MLdr(acc, sz, AmFrame(FrSlot(s), i64(bytes) * i64(j))), [], cls))
+                        val (mode, ops) = self.at(s, i64(bytes) * i64(j))
+
+                        vals.push(self.emit1(MLdr(acc, sz, mode), ops.view(), cls))
                 _ ->
                     for j in 0..<(self.sret_size + 7) / 8
                         val n = if self.sret_size - 8 * j >= 8 then 8 else u32(self.sret_size - 8 * j)
 
-                        vals.push(self.load_bytes(BFrame(FrSlot(s), 0), i64(8 * j), n))
+                        vals.push(self.load_bytes(s, i64(8 * j), n))
             None -> vals = self.regs(self.src.args(i))
 
         self.emit0(MRet(self.own.results), vals.view())
@@ -358,19 +372,51 @@ impl Selector
         val lay = sig.attr(usize(k - first)) match
             PaByval(l) -> self.m.layout_at(l)
             _ -> self.m.layout_at(LayoutId(0))
-        val s = self.f.slot("byval", lay.size, if lay.align > 8 then lay.align else 8)
-        val src = self.reg(self.arg(i, k))
+        val s = self.struct_slot("byval", lay.size, if lay.align > 8 then lay.align else 8)
 
-        self.copy_to(BFrame(FrSlot(s), 0), src, lay.size, false)
-        self.emit1(MFrameAddr(FrSlot(s), 0), [], RcGpr64)
+        self.copy_to(s, self.reg(self.arg(i, k)), lay.size, false)
+        self.base_reg(s)
+
+    // A struct's `size` bytes in a slot of its own, `name`, and where they are: in a slot of its alignment,
+    // or, above the stack's 16, at an aligned address inside a larger one (D2553).
+    struct_slot(*self, name: string, size: u64, align: u32) -> Base
+        if align <= 16 then return BFrame(FrSlot(self.f.slot(name, size, align)), 0)
+
+        val more = u64(align - 16)
+        val s = self.f.slot(name, size + more, 16)
+        val past = self.emit1(MAlu(AlAdd, SzX, SkLsl, 0), [self.emit1(MFrameAddr(FrSlot(s), 0), [], RcGpr64), self.materialise(more, SzX)], RcGpr64)
+
+        BReg(self.emit1(MAluI(AlAnd, SzX, ~(u64(align) - 1)), [past], RcGpr64))
+
+    // `b` as a register.
+    base_reg(*self, b: Base) -> ValueId = b match
+        BReg(r) -> r
+        BFrame(fr, off) -> self.emit1(MFrameAddr(fr, off), [], RcGpr64)
+
+    // The register `x` stored as member `j` of a struct at `b` whose members are `bytes` wide.
+    store_member(*self, x: ValueId, bytes: u32, acc: Access, b: Base, j: usize)
+        val (mode, ops) = self.at(b, i64(bytes) * i64(j))
+        var all: Buf[ValueId] = buf()
+
+        all.push(x)
+        all.extend(ops.view())
+        self.emit0(MStr(acc, mode), all.view())
+
+    // What the struct that parameter `k` points to is aligned to (`least` at the least): a callee may count
+    // on it however the struct arrived.
+    struct_align(self, k: u32, least: u32) -> u32
+        val a = self.m.sig_at(self.src.sig).attr(usize(k)) match
+            PaByval(l) -> self.m.layout_at(l).align
+            PaSret(l) -> self.m.layout_at(l).align
+            _ -> least
+
+        if a > least then a else least
 
     // `n` bytes from the register `src` to `dst`: inline up to `INLINE_BYTES`, else `memcpy`.
     copy_to(*self, dst: Base, src: ValueId, n: u64, overlap: bool)
         if n <= INLINE_BYTES then return self.move_bytes(dst, BReg(src), n)
 
-        val d = dst match
-            BReg(r) -> r
-            BFrame(fr, off) -> self.emit1(MFrameAddr(fr, off), [], RcGpr64)
+        val d = self.base_reg(dst)
 
         self.runtime(if overlap then "memmove" else "memcpy", [d, src, self.materialise(n, SzX)])
 end Selector

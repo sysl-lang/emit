@@ -112,7 +112,7 @@ with what cmit does, not what clang does (D760):
 | `#warning`, `defined` made by a macro, `#include_next`, `__has_include`, `#import` | as GCC and clang (D763, D789) |
 | `_Pragma(macro(…))` | the operand expanded first (D788) |
 | `, ## __VA_ARGS__` | GNU's: the comma goes with empty arguments (D786) |
-| `__attribute__((…))` | read wherever clang's C grammar takes it, in type names, among a pointer's qualifiers, inside parentheses, on one declarator of a list, after a label and as a statement; `aligned`, `packed`, `ms_struct`, `noreturn`, `gnu_inline`, `section`, `internal_linkage`, `weak`, `weak_import` honoured, the rest ignored or refused, each with its reason: one that would change the program is never ignored (D766–D768, D773, D785, D2492). In a type name it declares nothing and is warned of; on a statement it is refused but for the few clang takes; a calling convention is arm64's one (D2435–D2439). A stack object asking for more than 16 bytes of alignment is refused by the back end, which does not realign a frame |
+| `__attribute__((…))` | read wherever clang's C grammar takes it, in type names, among a pointer's qualifiers, inside parentheses, on one declarator of a list, after a label and as a statement; `aligned`, `packed`, `ms_struct`, `noreturn`, `gnu_inline`, `section`, `internal_linkage`, `weak`, `weak_import` honoured, the rest ignored or refused, each with its reason: one that would change the program is never ignored (D766–D768, D773, D785, D2492). In a type name it declares nothing and is warned of; on a statement it is refused but for the few clang takes; a calling convention is arm64's one (D2435–D2439). An automatic object or a parameter may ask for any alignment a type may (D2553) |
 | a lone `;`, or a lone attribute list | declares nothing, at file scope and among members, as clang (D2435) |
 | `#pragma pack`, `#pragma align=…`, `#pragma options align=…` | as clang, on one stack: a cap on every member's alignment, whatever the member asks for (D768, D2491, D2492) |
 | `#pragma ms_struct`, `ms_struct` | Microsoft's bit-field layout, as clang has it on this target; `gcc_struct` beside it refused (D2490, D2494) |
@@ -557,6 +557,17 @@ running program (C17 §6.7.6.2):
 The spec once said one `stack.save`/`stack.restore` pair around the declaring block (D65). A mark
 for each array replaces it, because a `goto` back to a label between two arrays of one block ends
 the second's life and not the first's (D320).
+
+## Automatic objects
+
+Each object of automatic storage is a slot, and so are a compound literal and the memory a value passes
+through. **Decided (Claude, 2026-12-24, D2557):** where a block is left at its end, or by a `break` or a
+`continue`, cmit writes a `slot.end` (`ir.md § The end of a slot's life`) for each slot made in what is left,
+so objects whose blocks do not meet share the stack (`optimizer.md § Slot sharing`), and a pointer kept past
+its object's block is caught by the interpreter. What a `for` declares, and a literal in one of its clauses,
+ends after the loop. Three ways out write none, which costs stack at most: a `goto`; the end of a statement
+expression's block, whose value may be read after it, so its slots end with the block around it; and a
+`return`, which ends every slot by itself.
 
 ## Bit builtins and alloca
 
