@@ -19088,3 +19088,21 @@ profiles, and loop depth gives the one distinction that matters.
 **Why:** two is what a kept register costs, its save and its restore. That a register may already be saved for
 another value is not counted: which are is not known before allocation.
 **Revisit when** the allocator can say which registers are saved anyway.
+
+## D2655. A life in a shared place begins in bytes nobody wrote
+*2026-12-25 · `opt/…/share.sysl` (`lives_in`, `shares_of`) · `optimizer.md` § Slot sharing, `ir.md` § The end of a slot's life · Decided (Claude, 2026-12-25, D2655) · corrects D2554 and D2556*
+
+**Question:** `share` deleted every `slot.end`. A slot's `load.indet` of bytes nobody wrote then read what the slot
+before it in the place had stored. Stored poison is read as poison, not as some value, and an overflow's result may
+be poison. Can that be seen?
+**Choice:** yes, so it is fixed. The back session runs after `share` and gives a load the value of the last store to its
+address: `store %s, %a` … `load.indet %b` became `%s`, with all that is assumed of an overflow that does not
+happen. A slot reused by itself round a loop had the same fault without sharing. Now a `slot.end` of the place stands
+where a life begins in a place something was left in, and a slot for which no one point does it keeps its own place
+and ends.
+**Alternatives:** *refuse the pair* — nearly every C object is read by `load.indet`, and nearly every signed sum may be
+poison, so little would share. *Keep every end where it was* — one may stand where another slot of its place is live,
+and a slot never given away may have none. *`freeze` what is stored* — a callee's stores and a `copy` cannot be.
+*An end on each edge where a life is over* — needs edges split, for the few slots that now keep their own place.
+**Why:** an end is what says that bytes are nobody's, and costs no instruction. D2554 said that leaving an end out only
+says less; that is so of a front end's, and not of a pass that deletes one.

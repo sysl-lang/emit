@@ -3,7 +3,7 @@ module sh.sysl.emit.opt
 
 import sysl.buf.{Buf, buf}
 import sh.sysl.emit.ir.*
-import sh.sysl.emit.interp.{run_text as interp_text, default_options}
+import sh.sysl.emit.interp.{run_text as interp_text, default_options, enumerate, included, outcome_refines, CHOICE_BUDGET, Behaviours, InProved, InUnknown, InRefuted}
 
 // Slot sharing (`docs/optimizer.md § Slot sharing`, D2556): which slots share a place, and what the
 // function is then.
@@ -199,7 +199,101 @@ share_places_by_size_and_aligns_for_all()
 
     assert_eq(run_pass(pm, "share"), "")
     assert_eq(verify_text(m), "")
-    assert(print_module(m).ends_with("func @f() {\n    slot $t : 64 align 16\n\n    %s = addr $t\n    call @use(%s)\n    %t = addr $t\n    call @use(%t)\n    ret\n}\n"))
+    assert(print_module(m).ends_with("func @f() {\n    slot $t : 64 align 16\n\n    %s = addr $t\n    call @use(%s)\n    %t = addr $t\n    slot.end $t\n    call @use(%t)\n    ret\n}\n"))
+
+// -- what a life finds in its place (D2655) ---------------------------------------------------------------
+
+// `text`, whose last function is `@f`, after the passes `names`.
+private after(text: string, names: []const string) -> string
+    val m = parsed(text)
+    val pm = manager(m)
+
+    for name in names
+        assert_eq(run_pass(pm, name), "")
+
+    assert_eq(verify_text(m), "")
+    print_module(m)
+
+// Whether what `@f` of `after` may do is among what `@f` of `before` may.
+private refines(before: string, after: string) -> string =
+    included(runs_of(before), runs_of(after), outcome_refines) match
+        InProved -> "proved"
+        InRefuted(_, _) -> "refuted"
+        InUnknown(why) -> why
+
+private runs_of(text: string) -> Behaviours = enumerate(parsed(text), "f", buf(), default_options(), CHOICE_BUDGET)
+
+// Poison stored in one slot, and a read of another that nobody wrote and that has its place. The read gives some
+// value, not what the first slot held; nor does a slot's own last life reach the next.
+@test
+share_a_read_of_nothing_written_is_not_what_another_slot_held()
+    val two = (ld: string, ended: string) -> "emit 1\n\nfunc @f() -> i8 {\n    slot $a : 1 align 1\n    slot $b : 1 align 1\n    %a = addr $a\n    %b = addr $b\n    store.volatile poison i8, %a, align 1\n" + ended +
+        s"    %x = ${ld} i8, %b, align 1\n    ret %x\n}\n"
+    val own = "emit 1\n\nfunc @f() -> i8 {\n    slot $a : 1 align 1\n    %a = addr $a\n    store.volatile poison i8, %a, align 1\n    slot.end $a\n    %x = load.indet i8, %a, align 1\n    ret %x\n}\n"
+
+    for text in [two("load.indet", ""), two("load.indet", "    slot.end $a\n"), own]
+        val shared = after(text, ["share"])
+
+        assert_eq(shared.split("    slot $").len, 2)
+        assert(shared.contains("    slot.end $a\n    %x = load.indet i8, %"), shared)
+        assert_eq(refines(text, shared), "proved")
+        assert_eq(refines(text, shared.replace_all("    slot.end $a\n", "")), "refuted")
+
+// The same through the session that follows: a value that may be poison is not what the read becomes.
+@test
+share_no_store_reaches_another_life_s_load()
+    val text = "emit 1\n\nfunc @f(%x: i32, %y: i32) -> i32 {\n    slot $a : 4 align 4\n    slot $b : 4 align 4\n    %a = addr $a\n    %b = addr $b\n    %s = add.poison.s %x, %y\n    store %s, %a, align 4\n" +
+        "    %u = load.indet i32, %b, align 4\n    ret %u\n}\n"
+
+    assert(after(text, ["share", "egraph"]).contains("load.indet"))
+    // What a slot's own life stored still reaches its load.
+    assert(!after(text.replace_all("i32, %b, align", "i32, %a, align"), ["share", "egraph"]).contains("load"))
+
+// One end where the life begins, and none before its later operations or in a place nothing was left in.
+@test
+share_one_end_begins_a_life()
+    val f = (body: string) -> after(HEAD + "func @f(%c: i1) {\n    slot $a : 16 align 8\n    slot $b : 16 align 8\n    %a = addr $a\n    %b = addr $b\n" + body + "}\n", ["share"])
+    val ends = (t: string) -> t.split("slot.end $a").len - 1
+
+    assert_eq(ends(f(A + A + B + B + RET)), 1)
+    assert_eq(ends(f(GIVE_A + END_A + GIVE_B + END_B + GIVE_A + RET)), 2)
+    // Two arms, neither with anything before it, and a life after both.
+    assert_eq(ends(f("    if %c {\n" + A + "        yield\n    } else {\n" + B + "        yield\n    }\n" + RET)), 0)
+    // Each pass of the loop begins both again, and finds what the last pass left.
+    assert_eq(ends(f("    br ^l\n^l:\n" + GIVE_A + END_A + GIVE_B + END_B + "    br.if %c, ^l, ^o\n^o:\n" + RET)), 2)
+
+// An end written late, where the other slot of the place is in use, does not end that one.
+@test
+share_a_late_end_spares_the_slot_in_use()
+    val text = "emit 1\n\nfunc @f() -> i8 {\n    slot $a : 1 align 1\n    slot $b : 1 align 1\n    %a = addr $a\n    %b = addr $b\n    store.volatile i8 1, %a, align 1\n    store.volatile i8 7, %b, align 1\n" +
+        "    slot.end $a\n    %x = load i8, %b, align 1\n    ret %x\n}\n"
+    val shared = after(text, ["share"])
+
+    assert_eq(shared.split("slot.end").len, 2)
+    assert_eq(refines(text, shared), "proved")
+
+// In use on one path and not begun on the other, where its place holds what the first slot left: no one end parts
+// the two, so the slot has its own place.
+@test
+share_a_slot_torn_between_two_paths_keeps_its_own()
+    val arms = (x: string, y: string, after: string) -> "    if %c {\n" + x + "        yield\n    } else {\n" + y + "        yield\n    }\n" + after + RET
+
+    assert_eq(of(arms(A, B, B)), "a b c")
+    assert_eq(of(arms(A, B, A)), "a b c")
+    // The third still shares with the first.
+    assert_eq(of(arms(A, B, B + C)), "a+c b")
+
+    // A slot torn from its own last life keeps the end that parts them.
+    val own = after(HEAD + "func @f(%c: i1) {\n    slot $a : 16 align 8\n    %a = addr $a\n" + A + arms(END_A, "", A) + "}\n", ["share"])
+
+    assert(own.contains("slot.end $a"))
+
+// A function that may hold a call that returns twice keeps every end.
+@test
+share_an_inline_never_function_keeps_its_ends()
+    val m = parsed(HEAD + "func @f() inline.never {\n    slot $a : 8 align 8\n    %a = addr $a\n    call @use(%a)\n    slot.end $a\n    ret\n}\n")
+
+    assert(share_func(manager(m), 2).is_none())
 
 // Ends go even where nothing shares, and a function with neither is left as it is.
 @test

@@ -1143,7 +1143,7 @@ Inner loops, in MIR operations executed per iteration, branches counted (`cmit -
 
 **Decided and built (Claude, 2026-12-24, D2555, D2556), in `opt/share.sysl`:** the pass `share` runs on legal
 IR, before the back session, at `-O1` and above. Two slots that are never live at one point become one slot,
-as large and as aligned as either needs, and every `slot.end` is deleted.
+as large and as aligned as either needs, and each `slot.end` goes, but for those the last item asks for.
 
 - **Live** at a point is a slot that some path to it touched with no `slot.end` since, and that some path from
   it touches before one. For a slot whose address was given away only the first is asked, since a callee or a
@@ -1158,6 +1158,15 @@ as large and as aligned as either needs, and every `slot.end` is deleted.
   is still known to be that.
 - The largest slot is placed first, and each takes the first place where it is live with nobody. Slots of one
   place all start at its first byte, so no address becomes a sum.
+- **A life begins in bytes nobody wrote** (**Decided (Claude, 2026-12-25, D2655)**). What another life left may be
+  poison that was stored, which a `load.indet` reads as poison and the back session would forward to it. So a
+  `slot.end` of the place stands before each operation that begins a life — it touches a slot no path to it has
+  touched since an end — where some path left something there. Nobody else in the place is live at that point, so
+  it ends nothing wanted. A slot in use on one path to such an operation, while on another its place holds what
+  another life left, has a place of its own and keeps its own ends.
+
+Flattening deletes the ends, after the last pass that carries a stored value to a load. From there a load reads
+what the machine's bytes hold, and no stage has a rule for what those once were.
 
 It runs last because the sessions before it tell slots apart by name: a store to one says nothing of another.
 After it the back session sees one slot where there was one place, and orders its accesses as any slot's. The
