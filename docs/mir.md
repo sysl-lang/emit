@@ -105,7 +105,8 @@ must give the same results.
 pointer always has, and A what a slot asks for. The slots of a function with A > S share one slot of
 alignment S, `$aligned`, sorted by alignment and then size and A − S bytes larger than they need (A the
 largest). The entry computes `ptr.with_addr %p, (ptr.addr %p + (A − S)) & −A` once, and each slot is a
-`ptr.add` from it. An `alloca` with A > S allocates A − S bytes more and answers the aligned address the
+`ptr.add` from it. One that some `slot.end` names is instead alone in storage of its own, aligned the same way, so
+that its end stays (**Decided (Claude, 2026-12-25, D2656)**). An `alloca` with A > S allocates A − S bytes more and answers the aligned address the
 same way; a size too near the top of the address space for that is clamped, never wrapped, so it fails
 where the original would. A size narrower than an address is zero-extended first. The result is ordinary
 IR: the interpreter runs it, and no target writes anything for it. A table whose `slot_align` is 0 places
@@ -436,7 +437,8 @@ is SSA-based, in the decoupled style of Hack, Braun and others:
 1. **Spill** first. Walk each block with the next-use distance of every live value (Braun and Hack's
    MIN-based spiller), so that at no point do more values live in a class than it has registers.
    Spills and reloads are inserted as SSA values; reloads may be rematerialised (constants, frame
-   addresses) instead of loaded.
+   addresses) instead of loaded. Which values are live where is found by following each read back to
+   its definition, so a value read only in its own block costs nothing in the others (D2658).
 2. **Assign**. With pressure at most k everywhere, the SSA interference graph is chordal: walking the
    dominator tree in order and giving each definition a free register never fails. No graph is built.
 3. **Coalesce**. Affinities (a copy's two sides, a block argument and its parameter, tied operands,
@@ -472,7 +474,8 @@ register at a call with every other register live must go through the stack.
 **Decided (Claude, 2026-12-11, D130–D140), as built.** The allocator is `backend/`'s, written once over a
 `Target` (D130). **Spilling** is MIN with a store at each spilled value's definition and a fresh reload
 before every later use, so no value is defined twice and nothing needs SSA repair (D131); reloads are
-loads, not rematerialised (D140). A function with calls splits each bank into the registers a call
+loads, not rematerialised (D140); one-instruction constants wanted past calls are made again before allocation
+(§ Constants across calls). A function with calls splits each bank into the registers a call
 keeps, for values live across one, and the rest (D132). **Fixed registers** are parallel copies at the
 operation, a copy after a fixed result that is live across a later call, and a copy before a tied
 operand that is still live (D133). **Assignment** walks the dominator tree with hints; copies whose two
@@ -519,6 +522,24 @@ stage it ends is the **hoisted MIR**, checked by the MIR verifier and by the sur
   back. Across a call that is a register the function saves, which only a constant of two instructions or more is worth
   (`Stages.constant_cost`), and only one a call keeps whole: a 128-bit vector would wait in memory (D2506).
 - A file with registers made of others is left alone: nothing lives there in a register from block to block (D1571).
+
+### Constants across calls
+
+**Decided (Claude, 2026-12-25, D2654; `backend/remake.sysl`).** At `-O1` and above, just before constants leave loops, a
+constant read after a call is made again where it is read, if that is no dearer than keeping it across the call.
+A slot's address is the usual one: it is one `add` from `sp`, and it is often passed to one call after another.
+
+- **What:** a constant, as above, that reads nothing and is one instruction (`Stages.constant_cost`).
+- **Which reads:** those with a call before them on some path from the constant. A call's own arguments are read
+  before it. The other reads keep the first, which goes when it has none.
+- **Free:** a read in a fixed register, one tied to a result, a copy, and an argument of an edge. Each takes a copy
+  wherever the value is, and the constant is made in its place.
+- **Paid:** any other read, one instruction for each stretch of a block between calls. All of a constant's together
+  may cost one, and none may be in a deeper loop than the constant. One is what a kept register costs: its save and its
+  restore are each half of an instruction that moves two.
+- Where the registers a call keeps are over-subscribed, or none holds the value whole, keeping it means memory, and
+  it is made again whatever that costs.
+- A file with registers made of others is left alone (D1571).
 
 ### Branches past empty blocks
 

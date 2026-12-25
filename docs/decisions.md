@@ -19200,3 +19200,173 @@ Apple clang 21 at -O2 deletes such a loop whole, asking not even once.
 **Alternatives:** *believe the header* — correct programs hang. *No `pure` from any header* — a program's own
 headers are where its promises are written.
 **Revisit when:** the SDK changes; the list is of its declarations at macOS 27.
+
+## D2649. Promotion repeats over what it made
+*2026-12-25 · `opt/…/manager.sysl` (`promote_layers`), `graph.sysl` (`Budget.layers`) · `optimizer.md` § (a) Promotion · Decided (Claude, 2026-12-25, D2649)*
+
+**Question:** a slot whose address was stored in another slot escapes, until that other slot is a value. One run of
+`promote` sees the store and keeps it.
+**Choice:** `promote` runs again over its own result while it splits or promotes a slot, at most `layers` (8) times.
+The run that finds nothing is the last, and a function with no slot left costs none.
+**Alternatives:** *a worklist of slots inside one run* — each layer needs the types, pieces and joins of what the
+one before made, so it would redo the pass a slot at a time. *Wait for a session between layers* — a session costs
+far more than a scan and is not needed to see through a promoted slot.
+**Why:** each layer removes a slot, so it ends by itself; the budget bounds a chain written to be long.
+**Revisit when** the corpus reaches the cap.
+
+## D2650. A session that frees a slot is followed by promotion, and by another session if that moved an access
+*2026-12-25 · `opt/…/manager.sysl` (`sessions`), `graph.sysl` (`Budget.promotions`) · `optimizer.md` § (a) Promotion · Decided (Claude, 2026-12-25, D2650)*
+
+**Question:** what starts another round of promotion, given that a session folds branches, comparisons and calls
+that were all that held a slot's address?
+**Choice:** the slot itself. After a session over a function `promote` had run on, `promote` is asked again; where a
+load, store, copy or fill of a slot became values, one more session runs over them; and so on up to `promotions`
+rounds, 2 at `-O1` and 4 at `-O2`. Where only slots nothing accesses went, no session follows. Rotation, carrying
+and unrolling do not run again, and the back session, on legal IR, starts no round.
+**Alternatives:** *run the whole list of passes to a fixed point* — it pays for every pass because one had work.
+*Have the session report which rewrites could free an address* — a second statement of what `promote` tests,
+which would drift from it. *Promote inside the session* — the memory values of the graph are built once from the
+slots there are.
+**Why:** LLVM schedules SROA at fixed places and misses what is freed after the last. Here the condition that
+matters is tested, and a function with nothing freed pays one scan of its uses.
+**Revisit when** loops freed by a late promotion are seen to want rotation or carrying.
+
+## D2651. A volatile field stays in memory alone
+*2026-12-25 · `opt/…/split.sysl` · `optimizer.md` § (a) Promotion · Decided (Claude, 2026-12-25, D2651) · supersedes D735 for volatile accesses*
+
+**Question:** D735 kept a whole slot in memory for one volatile access. What does volatile ask for?
+**Choice:** that each volatile access happens, once, in order, at its width. So the range it is in is a piece that
+stays in memory with every access to it, plain ones too; it is not loosened, forwarded, or dropped when nothing
+reads it. The other ranges split. An access that partly overlaps a volatile one is in its range.
+**Alternatives:** *keep D735* — one `volatile` flag in a struct holds the rest of it in memory. *Drop volatile on a
+slot whose address never leaves* — a debugger, a signal handler and `setjmp` see it, and C promises the access.
+**Why:** the promise is of the access, not of its neighbours. Atomic accesses still keep the whole slot.
+
+## D2652. A slot's end makes a piece a `load.indet` reads some value again
+*2026-12-25 · `opt/…/promote.sysl` (`ended`), `split.sysl` (`untouched_between`) · `optimizer.md` § (a) Promotion · Decided (Claude, 2026-12-25, D2652)*
+
+**Question:** `slot.end $s` leaves the bytes of `$s` unwritten. Promotion dropped it, so a later read gave what was
+stored before the end, and the value lived round a loop for nobody.
+**Choice:** for a piece a `load.indet` may read the end is a write of what such a piece starts as: zero, or a frozen
+poison for a vector. For any other piece it is still dropped: a plain load of it is poison, which any value refines. A
+piece forwarded from another slot is not read past that slot's end.
+**Alternatives:** *write `poison`* — `load.indet` promises some value, and poison stored is read as poison (D2354).
+*Reset every piece* — more block parameters for no gain a plain load can show.
+**Why:** the last value stored is allowed as "some value", but only the reset keeps the piece from being live from
+one trip of a loop to the next.
+
+## D2653. A `goto` ends the slots of the blocks it leaves
+*2026-12-25 · `cmit/…/lower_life.sysl`, `lower_vla.sysl` (`scan_labels`), `lower_stmt.sysl` · `cmit.md` § Automatic objects · Decided (Claude, 2026-12-25, D2653) · supersedes D2557 for `goto`*
+
+**Question:** D2557 ended slots at a block's end, `break` and `continue`, not at a `goto`.
+**Choice:** each block has a number, and each label the list of the blocks around it, both found before the body is
+lowered. A `goto` ends the slots of the open blocks that are not in its label's list. A `goto *` ends those of the
+blocks around none of the labels whose address the function takes, since it may go to no other. `switch` needs
+nothing of its own: its body's blocks are left by the ways above. A jump that leaves no block ends nothing.
+**Alternatives:** *end what a jump back over a declaration kills* — the slot is made once for the block and is
+written again before use. *A block of ends for each label a `goto *` may take* — exact, at a branch on every
+dispatch of a threaded interpreter. *Leave it to liveness* — an address given away is live until an end is
+written.
+**Why:** an end is never needed for correctness, so it is written where it is certain.
+
+## D2654. A one-instruction constant is made again past a call, if that is no dearer than keeping it
+*2026-12-25 · `backend/…/remake.sysl`, `hoist.sysl` (`constant_op`), `pipeline.sysl` · `mir.md` § Constants across calls · Decided (Claude, 2026-12-25, D2654) · narrows D140*
+
+**Question:** the address of a slot passed to two calls lived across the first in a register the function saved and
+restored. When is it made again?
+**Choice:** over selected MIR, before D2544 moves constants. Reads with a call before them get the constant made
+again. A read that takes a copy anyway (fixed, tied, a copy, an edge's argument) is free; another costs one
+instruction for each stretch of a block between calls. It is done when that comes to at most one, with no
+such read in a deeper loop than the constant; or whatever it costs where the kept registers are over-subscribed or
+none keeps the value whole.
+**Alternatives:** *rematerialise in the spiller, as LLVM does (D276's recipe)* — it acts only on what does not
+fit, so a value that fits still takes a save and a restore. *Always make it again* — a loop
+that reads it many times would pay each trip. *Weigh the uses by estimated frequency* — there are no
+profiles, and loop depth gives the one distinction that matters.
+**Why:** one is what a kept register costs: its save and its restore are each half of an instruction that moves two.
+That a register may already be saved for another value is not counted: which are is not known before allocation.
+**Measured** on six files of redis and its Lua at `-O1` (84,722 instructions, 18,164 loads, 6,164 stores without
+the pass), by what a kept register is said to cost:
+
+| cost | instructions | loads | stores |
+|---|---|---|---|
+| 0, so only free reads | −123 | −921 | −241 |
+| **1** | **−80** | **−1,060** | **−296** |
+| 2 | −43 | −1,096 | −313 |
+
+From 1 to 2 is 37 instructions more for 53 fewer accesses of memory; from 0 to 1, 43 more for 194 fewer. The
+instructions a program runs hardly change (Lua, 1,607 to 1,609 million by every variant; the benchmark programs keep
+no constant across a call): the gain is loads and stores that became moves of a constant. The pass made cmit retire
+1 to 9 % more instructions on those files, nearly all in one more run of liveness, which D2658 made cheap.
+**Revisit when** the allocator can say which registers are saved anyway.
+
+## D2655. A life in a shared place begins in bytes nobody wrote
+*2026-12-25 · `opt/…/share.sysl` (`lives_in`, `shares_of`) · `optimizer.md` § Slot sharing, `ir.md` § The end of a slot's life · Decided (Claude, 2026-12-25, D2655) · corrects D2554 and D2556*
+
+**Question:** `share` deleted every `slot.end`. A slot's `load.indet` of bytes nobody wrote then read what the slot
+before it in the place had stored. Stored poison is read as poison, not as some value, and an overflow's result may
+be poison. Can that be seen?
+**Choice:** yes, so it is fixed. The back session runs after `share` and gives a load the value of the last store to its
+address: `store %s, %a` … `load.indet %b` became `%s`, with all that is assumed of an overflow that does not
+happen. A slot reused by itself round a loop had the same fault without sharing. Now a `slot.end` of the place stands
+where a life begins in a place something was left in, and a slot for which no one point does it keeps its own place
+and ends.
+**Alternatives:** *refuse the pair* — nearly every C object is read by `load.indet`, and nearly every signed sum may be
+poison, so little would share. *Keep every end where it was* — one may stand where another slot of its place is live,
+and a slot never given away may have none. *`freeze` what is stored* — a callee's stores and a `copy` cannot be.
+*An end on each edge where a life is over* — needs edges split, for the few slots that now keep their own place.
+**Why:** an end is what says that bytes are nobody's, and costs no instruction. D2554 said that leaving an end out only
+says less; that is so of a front end's, and not of a pass that deletes one.
+**From C:** what cmit makes poison of is undefined in C already — an overflow, a shift too far, a read of an
+uninitialized local whose address is never taken — so no C program of defined behaviour is known to show the fault. The
+rewrite itself was reached from C, at `-O1` and `-O2`: a function that stored `x + 1` in one block's array and returned an
+element of the next block's, never written, returned `x + 1` with no load. That is an allowed answer unless the sum
+overflows. The IR defines the program that shows it, and another front end may write one; `share` alone took such a one
+to a result the interpreter refutes.
+
+## D2656. A slot aligned above the stack that ends has storage of its own
+*2026-12-25 · `legal/…/align.sysl` · `mir.md` § Legalisation · Decided (Claude, 2026-12-25, D2656) · narrows D2553*
+
+**Question:** the slots aligned above the stack's alignment shared `$aligned`, and the end of each was deleted. Reused
+round a loop, one then read by a `load.indet` the poison its last trip stored (D2655).
+**Choice:** a slot some `slot.end` names has its own storage, A − S bytes larger than it, and its ends end that. The
+rest share `$aligned` as before.
+**Alternatives:** *an end of part of a slot* — exact, and no padding for each slot; but it is a new form of the
+operation, which every pass, the interpreter and the text form must know, for a rare kind of slot. *End
+`$aligned` where none in it is live* — `share`'s analysis again, before `share`, and no answer where two lives
+overlap. *Keep one storage for a slot no loop reuses* — its bytes would be right, but a `goto` back is a loop too,
+and the rule would need the flow.
+**Why:** it costs at most A − S bytes and four instructions at the entry for each such slot, and no pass learns anything.
+**Revisit when** a program with many over-aligned locals shows the stack it costs.
+
+## D2657. The end of a slot disturbs a location read by `load.indet`, if the pointer may be the function's own into it
+*2026-12-25 · `opt/…/carry.sysl` (`block`), `share.sysl` (`lives_of`) · `optimizer.md` § (c) Loops · Decided (Claude, 2026-12-25, D2657) · corrects D2560*
+
+**Question:** D2560 held a location the loop only reads in a register past a `slot.end`, because after an end the value
+read before is as good as any. Is it?
+**Choice:** for a plain load, yes: what it reads there is poison. For a `load.indet`, no: it gives some value, and the value
+read before may be poison that was stored. So the end counts as a write where the location is read by one and
+its address may be reached from an `addr` of that slot through this function's own operations.
+**Alternatives:** *every end a write to what a `load.indet` reads* — cmit reads nearly everything by one, so D2560's
+gain would go: one array declared in a loop's body would keep all that is read through loaded pointers in memory.
+*Only a pointer known to be into the slot* — a `select` of two pointers is known to be into neither.
+**Why:** a pointer that came back from memory or a call was given away, and D2554 makes it dead at the end: reading
+through it after is undefined, so there is no later read to be wrong. That is all of the case D2560 was made for.
+
+## D2658. Liveness follows each read back to its definition
+*2026-12-25 · `backend/…/live.sysl` (`liveness`) · `mir.md` § SSA in MIR, and register allocation · Decided (Claude, 2026-12-25, D2658)*
+
+**Question:** liveness went over every value of every block until nothing changed. It was the most expensive function of
+a compile of redis's `rdb.c`, and D2654 runs it once more. How should it be found?
+**Choice:** a value has one definition. So each read not preceded by it in its own block is followed back through the
+predecessors until the block that defines the value, and stops at a block it was already found live into. The
+answer keeps its form, a flag for each value and block.
+**Alternatives:** *keep the sweep and go over the values a word at a time* — cheaper by a constant, and still a cost for
+every value in every block. *A list of live values for each block instead of flags* — less memory for a large function,
+but every reader of the answer asks about one value. *Keep the answer across passes and mend it* — each pass that
+moves an operation would have to say what it changed.
+**Why:** most values are read in the block that makes them, and cost nothing this way beyond that one look.
+**Measured** in instructions retired by cmit over the same six files as D2654, base being the compiler before D2649:
+the six together took 93.5 thousand million at `-O1` on the base, 98.7 with D2649–D2657 and the sweep, and 83.2 with
+this; at `-O2` 99.9, 105.5 and 89.8. `rdb.c` alone went from 29.4 to 19.8. The objects are the same byte for byte.
+**Revisit when** the flags themselves, blocks times values of them, show in a profile.

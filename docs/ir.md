@@ -706,7 +706,9 @@ an ordinary write to the slot, with one thing more:
 - Where a pointer given away before an end is compared as an address with another slot's, they may be equal.
 - It is no access of another thread's concern: like a return, it races with nothing.
 
-So nothing done to a function's code can make an end wrong. Leaving one out is right, since it only says less.
+So nothing done to a function's code can make an end wrong. A front end may leave one out, which only says less. A
+pass that deletes one must see that no `load.indet` or `copy` after it can then read poison stored before it, since the
+bytes were ones nobody wrote (**Decided (Claude, 2026-12-25, D2655)**).
 Doing one twice is doing it once. An operation on the slot's memory does not move across one because it does
 not move across a write to that memory, a rule every pass has already; and if a pass did use the slot past
 an end, the slot would be in use there, not dead, and whoever gives slots their places sees the use. LLVM's

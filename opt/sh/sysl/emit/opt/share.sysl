@@ -5,7 +5,8 @@ import sysl.slices.sort_stable_by
 import sh.sysl.emit.ir.*
 
 // Slot sharing (`docs/optimizer.md § Slot sharing`, D2556): slots that never hold anything a later
-// operation can see at the same time become one slot, and every `slot.end` goes.
+// operation can see at the same time become one slot, and each `slot.end` goes but
+// those that part what one place holds in turn.
 //
 // **When a slot is live.** At a point some path reaches after touching the slot with no `slot.end` of it
 // since, and from which some path touches it again before a `slot.end`. A slot whose address was given away
@@ -26,9 +27,16 @@ import sh.sysl.emit.ir.*
 //
 // Slots sharing one place start at its first byte, so no address becomes a sum. They are placed largest
 // first, each in the first place where it is live with nobody there.
+//
+// **What a life finds in its place (D2655).** Bytes nobody wrote, as before: a `load.indet` of one is some
+// value, where what another life left there may be poison, stored, and is read as poison. So where a life begins
+// — an operation touches the slot, and no path to it touched the slot since an end — in a place that some
+// path left something in, the place is ended first. No other slot of the place is live there, or the two would
+// not share it. Where on one path the slot is in use and on another its place holds what another life left,
+// no one point parts the two: that slot keeps a place of its own, and its own ends.
 
 // Sets of slots, one row of words a node or value.
-private struct Rows
+struct Rows
     words: usize
     w: Buf[u64]
 
@@ -107,11 +115,15 @@ private use_of(op: Op, j: u32) -> Use = op match
 
 // What sharing knows of a function: by value, the slots it may point into; and by slot, whether its address
 // was given away and whether it never shares.
-private struct Lives
+struct Lives
     f: &Function
     from: Rows
     away: Buf[bool]
     alone: Buf[bool]
+
+    // Whether pointer `v` may be one of the activation's own into slot `s`: what an `addr` of it flows to. One
+    // that came back from memory or a call is not, and is dead once the slot has ended (D2554).
+    own_into(self, v: ValueId, s: SlotId) -> bool = self.from.has(v.ix(), s.ix())
 
     // Joins what `vs` may point into to what the parameters or results `to` gives may; whether that added
     // anything.
@@ -186,8 +198,24 @@ private struct Lives
             if use_of(x.op, j) != UsFlows then to.join(r, self.from, self.f.arg(i, j).ix())
 end Lives
 
-// Which slots of `f` are live at one point, two and two; row `s` holds those live with `s`.
-private live_together(f: &Function, g: Flow, l: Lives) -> Rows
+// What each value of `f` may point into, and which slots go away or never share.
+lives_of(f: &Function) -> Lives
+    val n = f.slots.len()
+    var l = Lives(f, rows(f.values.len(), n), buf_filled(n, false), buf_filled(n, false))
+
+    for b in f.blocks
+        for i in b.insts
+            if f.inst_at(i).op is OpAddr(s) then l.from.add(f.inst_at(i).result(0).ix(), s.ix())
+
+    while l.flow_once()
+        ()
+
+    l.judge()
+    l
+
+// Which slots of `f` are live at one point, two and two: row `s` holds those live with `s`. And by node, the
+// slots touched on some path to its start with no end since.
+private live_together(f: &Function, g: Flow, l: Lives) -> (Rows, Rows)
     val n = f.slots.len()
     val nodes = g.nodes.len()
     // By node: the slots touched on some path to its start with no end since, and those some path from its
@@ -268,7 +296,7 @@ private live_together(f: &Function, g: Flow, l: Lives) -> Rows
 
             meet(l, at, later, j + 1, one, &met)
 
-    met
+    (met, before)
 end live_together
 
 // The operations of node `k` in order, the one that ends it included.
@@ -299,28 +327,140 @@ private meet(l: Lives, at: Rows, later: Rows, j: usize, one: Rows, met: *Rows)
         if live.has(0, s) then met.join(s, live, 0)
 end meet
 
-// Where each slot of `f` goes: the slot whose place it takes, itself for one that keeps its own.
-share_plan(f: &Function, g: Flow) -> Buf[u32]
+// What sharing does to a function.
+struct Shares
+    // By slot, the slot whose place it takes, itself for one that keeps its own.
+    to: Buf[u32]
+    // By slot, whether its ends stay where they are.
+    keeps: Buf[bool]
+    // The operations a life begins at in a place something was left in, each with the slot whose life it is.
+    begins: Buf[(InstId, u32)]
+
+// Where each slot of `f` goes: `Shares.to`.
+share_plan(f: &Function, g: Flow) -> Buf[u32] = shares_of(f, g).to
+
+// What a place holds as a node of the flow is walked: the slots touched since an end, and those whose place may
+// hold what is not of their life.
+private struct Places
+    l: Lives
+    // By slot, the others in its place.
+    mates: Rows
+    at: Rows
+    left: Rows
+    one: Rows
+
+    // Operation `i`, with the slots whose life begins there added to row 0 of `begun`, and those both in use and
+    // in a place that may hold what is not theirs to row 0 of `torn`.
+    step(*self, i: InstId, begun: *Rows, torn: *Rows)
+        self.l.f.inst_at(i).op match
+            OpSlotEnd(s) ->
+                // What it wrote is there still.
+                if self.at.has(0, s.ix()) then self.left.add(0, s.ix())
+
+                self.at.drop(0, s.ix())
+            _ ->
+                self.one.clear(0)
+                self.l.touched(i, &self.one, 0)
+
+                for s in 0..<self.l.away.len()
+                    if self.one.has(0, s)
+                        if !self.at.has(0, s)
+                            begun.add(0, s)
+                            self.left.drop(0, s)
+                        elif self.left.has(0, s)
+                            torn.add(0, s)
+
+                for s in 0..<self.l.away.len()
+                    if self.one.has(0, s) then self.left.join(0, self.mates, s)
+
+                self.at.join(0, self.one, 0)
+    end step
+end Places
+
+// The places `to` of `f`'s slots walked, `before` saying what is in use at each node's start: the slots torn
+// between a life of their own and what another left, and each beginning of a life where something was left.
+private lives_in(f: &Function, g: Flow, l: Lives, before: Rows, to: Buf[u32]) -> (Rows, Buf[(InstId, u32)])
+    val n = f.slots.len()
+    val nodes = g.nodes.len()
+    var mates = rows(n, n)
+
+    for s in 0..<n
+        for t in 0..<n
+            if s != t && to[s] == to[t] then mates.add(s, t)
+
+    var p = Places(l, mates, rows(1, n), rows(1, n), rows(1, n))
+    // By node: the slots whose place may hold what is not theirs at its start, those a life of begins in it, and
+    // those whose place is left so at its end, whatever it was at its start.
+    var came = rows(nodes, n)
+    var clears = rows(nodes, n)
+    var leaves = rows(nodes, n)
+    var begun = rows(1, n)
+    var torn = rows(1, n)
+
+    for k in 0..<nodes
+        p.at.clear(0)
+        p.at.join(0, before, k)
+        p.left.clear(0)
+        begun.clear(0)
+
+        for i in ops_of(f, g, k)
+            p.step(i, &begun, &torn)
+
+        clears.join(k, begun, 0)
+        leaves.join(k, p.left, 0)
+
+    var out = rows(1, n)
+    var changed = true
+
+    while changed
+        changed = false
+
+        for k in 0..<nodes
+            out.past(came, clears, leaves, k)
+
+            for t in g.succs[k]
+                if came.join(usize(t), out, 0) then changed = true
+
+    var begins: Buf[(InstId, u32)] = buf()
+
+    torn.clear(0)
+
+    for k in 0..<nodes
+        p.at.clear(0)
+        p.at.join(0, before, k)
+        p.left.clear(0)
+        p.left.join(0, came, k)
+
+        for i in ops_of(f, g, k)
+            out.clear(0)
+            out.join(0, p.left, 0)
+            begun.clear(0)
+            p.step(i, &begun, &torn)
+
+            for s in 0..<n
+                if begun.has(0, s) && out.has(0, s) then begins.push((i, u32(s)))
+
+    (torn, begins)
+end lives_in
+
+// What sharing does to `f`, whose flow is `g`.
+shares_of(f: &Function, g: Flow) -> Shares
     val n = f.slots.len()
     var to: Buf[u32] = buf()
+    var none: Buf[(InstId, u32)] = buf()
+    var ends = false
 
     for s in 0..<n
         to.push(u32(s))
 
-    if n < 2 || f.inline == InlNever then return to
-
-    var l = Lives(f, rows(f.values.len(), n), buf_filled(n, false), buf_filled(n, false))
-
     for b in f.blocks
         for i in b.insts
-            if f.inst_at(i).op is OpAddr(s) then l.from.add(f.inst_at(i).result(0).ix(), s.ix())
+            if f.inst_at(i).op is OpSlotEnd(_) then ends = true
 
-    while l.flow_once()
-        ()
+    if (n < 2 && !ends) || f.inline == InlNever then return Shares(to, buf_filled(n, true), none)
 
-    l.judge()
-
-    val met = live_together(f, g, l)
+    val l = lives_of(f)
+    val (met, before) = live_together(f, g, l)
     var order: Buf[usize] = buf()
 
     // A slot nothing touches is live nowhere, and has no place to share.
@@ -352,20 +492,43 @@ share_plan(f: &Function, g: Flow) -> Buf[u32]
             fresh.push(s)
             places.push(fresh)
 
-    to
-end share_plan
+    val (torn, _) = lives_in(f, g, l, before, to)
+    var keeps: Buf[bool] = buf()
 
-// Function `k` of `pm`'s module with the slots that can sharing places and no `slot.end`, or `None` where
-// it has neither.
+    for s in 0..<n
+        keeps.push(torn.has(0, s))
+
+    // A place goes by the first of those that stay in it. Fewer slots in one leave less there, so none that
+    // stays is torn now.
+    for p in places
+        var first = NONE
+
+        for s in p
+            if keeps[s]
+                to[s] = u32(s)
+                continue
+
+            if first == NONE then first = u32(s)
+
+            to[s] = first
+
+    val (_, begins) = lives_in(f, g, l, before, to)
+
+    Shares(to, keeps, begins)
+end shares_of
+
+// Function `k` of `pm`'s module with the slots that can sharing places, and a `slot.end` only where a place
+// begins another life or a slot keeps its own (D2655); or `None` where that is the function as it is.
 share_func(pm: &Manager, k: usize) -> Option[&Function]
     val f = pm.func(k)
-    val to = share_plan(f, pm.flow(k))
+    val shares = shares_of(f, pm.flow(k))
+    val to = shares.to
     var ends = false
     var moved = false
 
     for b in f.blocks
         for i in b.insts
-            if f.inst_at(i).op is OpSlotEnd(_) then ends = true
+            if f.inst_at(i).op is OpSlotEnd(s) && !shares.keeps[s.ix()] then ends = true
 
     for s in 0..<to.len()
         if to[s] != u32(s) then moved = true
@@ -400,16 +563,37 @@ share_func(pm: &Manager, k: usize) -> Option[&Function]
     for s in 0..<to.len()
         if to[s] == u32(s) then now[s] = u32(g.slot(f.slots[s].name, f.slots[s].size, align[s]))
 
+    // By operation, whether a life begins at it, and whether it is an end that stays.
+    var begins: Buf[bool] = buf_filled(f.insts.len(), false)
+    var stays: Buf[bool] = buf_filled(f.insts.len(), false)
+
+    for (i, _) in shares.begins
+        begins[i.ix()] = true
+
     for b in 0..<f.blocks.len()
         var kept: Buf[InstId] = buf()
+        var blk = g.blocks[b]
+
+        blk.insts = kept
+        g.blocks[b] = blk
 
         for i in f.blocks[b].insts
             var x = g.insts[i.ix()]
 
+            if begins[i.ix()]
+                for (j, s) in shares.begins
+                    // `inst` puts it at the end of the block, which is before `i`.
+                    if j == i then g.inst(BlockId(u32(b)), OpSlotEnd(SlotId(now[usize(to[usize(s)])])), [], [], [], 0, "", NOWHERE)
+
             x.op match
-                OpSlotEnd(_) ->
-                    g.drop_loc(x.loc)
-                    continue
+                OpSlotEnd(s) ->
+                    if !shares.keeps[s.ix()]
+                        g.drop_loc(x.loc)
+                        continue
+
+                    x.op = OpSlotEnd(SlotId(now[s.ix()]))
+                    g.insts[i.ix()] = x
+                    stays[i.ix()] = true
                 OpAddr(s) ->
                     x.op = OpAddr(SlotId(now[usize(to[s.ix()])]))
                     g.insts[i.ix()] = x
@@ -417,14 +601,9 @@ share_func(pm: &Manager, k: usize) -> Option[&Function]
 
             kept.push(i)
 
-        var blk = g.blocks[b]
-
-        blk.insts = kept
-        g.blocks[b] = blk
-
     // An operation no block holds names no slot.
-    for i in 0..<g.insts.len()
-        if g.insts[i].op is OpSlotEnd(_)
+    for i in 0..<f.insts.len()
+        if g.insts[i].op is OpSlotEnd(_) && !stays[i]
             var x = g.insts[i]
 
             x.op = OpUnreachable

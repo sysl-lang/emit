@@ -372,7 +372,7 @@ conventional passes, a short fixed list, run in a fixed order before the build.
 
 | pass | does | at |
 |---|---|---|
-| `promote` | slots to SSA values (§ Promotion) | `-O1` |
+| `promote` | slots to SSA values (§ Promotion); again while it splits a slot, and after a session that freed one (D2649, D2650) | `-O1` |
 | `sccp` | sparse conditional constant propagation: the one optimistic analysis, which an acyclic graph cannot do across a back edge | `-O1` |
 | `simplify-cfg` | removes unreachable blocks, merges straight-line blocks, turns a two-armed `if` of pure values into `select` when the arms are cheap | `-O1` |
 | `rotate` | rewrites a loop tested at the top into a guarded loop tested at the bottom, so the loop has a preheader that runs only when the body does | `-O1` |
@@ -772,10 +772,12 @@ inlining:
   they overlap, each joined range a **piece**; a `copy` or `fill` cuts the slot at its ends, and a
   `copy` between two split slots makes their pieces agree across it. A piece whose accesses do not
   all convert exactly stays in memory as a slot of its own, and the rest of the slot still splits
-  (**Decided (Claude, 2026-12-13, D730)**). Volatile and atomic accesses, a variable offset or
+  (**Decided (Claude, 2026-12-13, D730)**). Atomic accesses, a variable offset or
   length, an access outside the slot and a copy from the slot to itself keep the whole slot
   (**Decided (Claude, 2026-12-13, D735)**); so does an index that is not a constant (**Decided
-  (Claude, 2026-12-13, D737)**).
+  (Claude, 2026-12-13, D737)**). A range with a volatile load or store is a piece that stays in memory,
+  with every access to it, and is never loosened, forwarded or dropped; the rest of the slot splits
+  (**Decided (Claude, 2026-12-25, D2651)**).
 - A `copy` touching a split slot is cut where either side's pieces are cut, and each part becomes a
   move of a value, a load of memory at the piece's type, a store of a value, or a `copy` of that
   part. A part is moved at its piece's type, which never reads a pointer as an integer; bytes no
@@ -804,7 +806,9 @@ inlining:
   not `poison T` where a `load.indet` may read it, itself or after a `copy` of the piece to memory or to
   a piece of which the same is so. A vector, which has no zero, starts as a `freeze` of poison. A read
   that stays in memory, or is forwarded to the memory copied from, stays a `load.indet`; and memory
-  copied into a value that a `load.indet` reads is itself read by one.
+  copied into a value that a `load.indet` reads is itself read by one. A `slot.end` writes such a piece
+  what it started as, since the slot's bytes are then nobody's again, and no read is forwarded past the
+  end of the slot it would read (**Decided (Claude, 2026-12-25, D2652)**).
 - A range read at a different type than it was written stays in memory, unless the read is exact:
   an integer read anywhere inside an integer (`shr.u`, then `trunc` or `ext.u`), or an integer and
   a float of one width (`bitcast`); a store converts by the same two, or as a narrower integer of the
@@ -829,6 +833,14 @@ inlining:
   `copy.overlap` (**Decided (Claude, 2026-12-16, D790)**). So a struct returned into a local that is passed on is
   copied once, from the temporary into the argument, and the local is gone (**Decided (Claude,
   2026-12-16, D792)**).
+
+**Decided (Claude, 2026-12-25, D2649): promotion repeats over what it made.** A slot whose address was kept in
+another slot is free once that one is a value, so the pass runs again as long as it split or promoted a
+slot, up to `layers` times (8). **Decided (Claude, 2026-12-25, D2650): and after a session.** A session folds the
+branch, the comparison or the call argument that held an address. After one, a function that `promote` was
+run on is promoted again, and only if a load or store moved is there another session, up to `promotions`
+rounds: 2 at `-O1`, 4 at `-O2`. Rotation, carrying and unrolling do not run again, and the back session starts
+no round.
 
 Effect: this removes most of matmul's 25 instructions' loads and stores and is the largest single
 step; `-O0`-to-`-O1` gains from register promotion alone are commonly two to three times on loop
@@ -1059,8 +1071,11 @@ parameter. What it decides is about memory alone:
 - **Which locations** (D2446): an address the loop does not change, of one type, where every other access of
   the loop is apart by rules 1, 2, 3 or 5 below or both only read. Volatile and atomic accesses, fences, calls and
   exposes block all but a slot whose address never escapes. A `slot.end` (D2554) is a write of its slot to a
-  location the loop stores, whose store after the loop would come too late, and nothing to one it only reads
-  (D2560).
+  location the loop stores, whose store after the loop would come too late (D2560). To one it only reads by plain
+  loads it is nothing: after it they give poison, and any value will do for that. A `load.indet` gives some value
+  there, never the poison the slot may have held, so the end is a write to a location read by one, if its address may
+  be the function's own into that slot. A pointer that came from memory or a call is dead after the end, and is carried
+  past it (**Decided (Claude, 2026-12-25, D2657)**).
 - **The store after** (D2447) is made on each way out, only where the loop stored. If only some paths there did,
   an `i1` beside the value says which, and the store is under an `if`. So a loop that stores nothing writes
   nothing: the memory may be read-only or another thread's. A location this thread stored just before the loop needs no flag.
@@ -1131,7 +1146,7 @@ Inner loops, in MIR operations executed per iteration, branches counted (`cmit -
 
 **Decided and built (Claude, 2026-12-24, D2555, D2556), in `opt/share.sysl`:** the pass `share` runs on legal
 IR, before the back session, at `-O1` and above. Two slots that are never live at one point become one slot,
-as large and as aligned as either needs, and every `slot.end` is deleted.
+as large and as aligned as either needs, and each `slot.end` goes, but for those the last item asks for.
 
 - **Live** at a point is a slot that some path to it touched with no `slot.end` since, and that some path from
   it touches before one. For a slot whose address was given away only the first is asked, since a callee or a
@@ -1146,6 +1161,15 @@ as large and as aligned as either needs, and every `slot.end` is deleted.
   is still known to be that.
 - The largest slot is placed first, and each takes the first place where it is live with nobody. Slots of one
   place all start at its first byte, so no address becomes a sum.
+- **A life begins in bytes nobody wrote** (**Decided (Claude, 2026-12-25, D2655)**). What another life left may be
+  poison that was stored, which a `load.indet` reads as poison and the back session would forward to it. So a
+  `slot.end` of the place stands before each operation that begins a life — it touches a slot no path to it has
+  touched since an end — where some path left something there. Nobody else in the place is live at that point, so
+  it ends nothing wanted. A slot in use on one path to such an operation, while on another its place holds what
+  another life left, has a place of its own and keeps its own ends.
+
+Flattening deletes the ends, after the last pass that carries a stored value to a load. From there a load reads
+what the machine's bytes hold, and no stage has a rule for what those once were.
 
 It runs last because the sessions before it tell slots apart by name: a store to one says nothing of another.
 After it the back session sees one slot where there was one place, and orders its accesses as any slot's. The
@@ -1542,7 +1566,8 @@ at `-O0`.
 session has a cap on nodes relative to the function's operations, on alternatives per value, on
 the depth of rewriting from one created node, and on memory partitions; the module phase has a
 cap on trials and on growth. Starting values: 4 alternatives and depth 3 at `-O1`, 8 and 5 at
-`-O2`; nodes at most 4× and 16× the function's operations. They live in one table and are tuned
+`-O2`; nodes at most 4× and 16× the function's operations; 8 layers of promotion, and 2 and 4 rounds of
+it after sessions (D2649, D2650). They live in one table and are tuned
 by measurement. Reaching a cap stops rewriting and nothing else: the build continues and the
 result is correct. Each compile can report which caps it reached, and a cap reached on the
 benchmark corpus is investigated.
