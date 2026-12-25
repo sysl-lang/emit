@@ -19002,3 +19002,53 @@ excess. *Size a union by its largest initialized member* — the bytes past the 
 **Where cmit differs from clang:** `double _Complex z = {1, 2}` is refused, where clang takes the two as its parts;
 `int x = { {1, 2}, 3 }` draws no word about its braces; and for an anonymous struct alone with a flexible array
 only the nesting is told under `-pedantic-errors`.
+
+## D2661. `<math.h>`'s C23 classification macros are cmit's own, from C23 on
+*2026-12-25 · `cmit.md` § Floating point, `c23.md` row 49 · Decided (Claude, 2026-12-25, D2661)*
+
+**Question:** the SDK's `math.h` has no `iscanonical`, `issignaling`, `issubnormal`, `iszero` or `iseqsig`
+(D2166). Does cmit supply them, and when?
+**Decision:** yes: cmit's `math.h` wrapper (D777) defines them over builtins, under `__STDC_VERSION__ >= 202311L`
+only, each `#undef`ed first. `iscanonical` is `__builtin_isfpclass(x, 1023)`: every encoding of the target's
+formats is canonical, and the builtin evaluates `x` once, refuses a non-number and folds.
+**Alternatives:** *Leave them to the SDK* — they are macros over operations the compiler has, not library code, so
+D1657 does not reach them. *Define them in every edition* — the names are a program's own before C23. *Also under
+`__STDC_WANT_IEC_60559_BFP_EXT__`*, TS 18661-1's switch — nothing on this platform asks for it. *Define only where
+undefined* — an SDK's later definition would call its own functions, which D777 already replaces.
+
+## D2662. `iseqsig` is `__cmit_iseqsig`, a signaling equality
+*2026-12-25 · `cmit.md` § Floating point · Decided (Claude, 2026-12-25, D2662)*
+
+**Question:** clang 21 has no builtin for `iseqsig`. What is the macro?
+**Decision:** a builtin private to cmit's header, `__cmit_iseqsig`, checked as the other comparison builtins are;
+`fcmp.oeq`, signaling where `FENV_ACCESS` is on, and not folded there when an operand is a NaN of either kind.
+**Alternatives:** *`x >= y && x <= y`*, which raises the same flag — a macro of it evaluates its arguments twice.
+*GCC's `__builtin_iseqsig`* — clang has no builtin of that name, so `__has_builtin` must answer 0 for it.
+**Why:** the IR states a signaling comparison of any predicate, so one operation says it exactly.
+
+## D2663. `__auto_type` is C23's inference in every edition, with clang's rules
+*2026-12-25 · `cmit.md` § the table of GNU C · Decided (Claude, 2026-12-25, D2663)*
+
+**Question:** what does GNU's `__auto_type` take?
+**Decision:** a keyword in every edition, inferring as C23's `auto` does (D1822–D1824) and refused in clang's words.
+Several declarators are taken where they infer one type, as clang takes them; GCC allows one only. Silent but under
+`-pedantic-errors` (D2495).
+Measured against Apple clang 21: it is no type name (`sizeof(__auto_type)` is an expected expression); a
+`signed`, `long` or `_Complex` beside it has its own refusal; an array declarator is refused with the declared
+type written over `__auto_type`; and under C23 `-pedantic` a declarator that is more than a name is an
+extension, `auto`'s too.
+**Alternatives:** *GCC's one declarator* — it would refuse what the platform's compiler accepts.
+**Where cmit differs from clang:** clang also deduces a function pointer's result (`__auto_type (*f)(void) = g;`);
+cmit refuses it, as it does for `auto`.
+
+## D2664. `__sync_fetch_and_min` and its kin are functions of `int` and `unsigned int`
+*2026-12-25 · `cmit.md` § Atomics · Decided (Claude, 2026-12-25, D2664)*
+
+**Question:** are the four minimum and maximum builtins generic over the pointee as the other `__sync_*` are?
+**Decision:** no, as clang declares them: `int (volatile int *, int)` and `unsigned (volatile unsigned *, unsigned)`,
+no size suffix, exactly two arguments. A `void *` or a null constant is taken; any other pointer, one of another
+sign or one to a `const` object among them, is warned of, and refused under `-pedantic-errors`, as clang does; what
+is no pointer is refused. The object is `int`'s width whatever was converted to the parameter.
+**Alternatives:** *generic over every integer type* — a program clang refuses or warns of would mean something
+else here. **Where cmit differs from clang:** a sign difference is told in cmit's words for an incompatible pointer,
+where clang names the signs.
