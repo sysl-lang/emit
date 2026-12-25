@@ -19100,3 +19100,53 @@ and a function's bytes are the same wherever it lies.
 **Alternatives:** *Pad by the address in the section, functions at 4 bytes* — saves the padding between functions, but then a function's
 size depends on what is before it. *A fixed number of `nop`s chosen before relaxation* — wrong as soon as a branch becomes long.
 **Why:** one list means there is nothing to keep in step. It ends because long branches stay long (D176), though padding may shrink.
+
+## D2622. Weights belong to the operation that chooses, one for each way out
+*2026-12-25 · `ir.md` § Weights · `ir/func.sysl` (`weights_of`, `weigh`, `keep_weights`), `ir/check.sysl` · Decided (Claude, 2026-12-25, D2622) · builds part of D269*
+
+**Question:** D269 wants weights on `br.if`, `switch` and `if`. Where do they live, and what do they look like?
+**Choice:** a list on the operation, in the order of its ways, at every level from the IR to final MIR; written `weights(a, b)`, and not at
+all where there are none. `br.label` may have them too. They are 32-bit counts whose ratio is what matters. The verifier holds them to the number of
+ways and to not being all 0.
+**Alternatives:** *A weight on each target* — an `if` has no targets, only arms. *Metadata beside the instruction, like LLVM's `!prof`* — a
+pass that does not know it drops it, and nothing tells. *A probability in fixed point* — counts from a run would be rounded on the way in, and
+the sum would be one more thing to keep right.
+**What is not checked:** that a pass keeps them. A branch may rightly go, so a missing weight is no error in itself; each pass has a test
+instead (D2624).
+
+## D2623. What cmit reads as a hint
+*2026-12-25 · `cmit.md` § Hints · `cmit/lower_hints.sysl` · Decided (Claude, 2026-12-25, D2623) · supersedes D765 where it drops the hint*
+
+**Question:** how likely is what `__builtin_expect` expects, and how far from the branch may the hint stand?
+**Choice:** 999900 in a million, written as weights in millionths. The hint is found in the condition's tree through casts, `!`, `&&`, `||`, and
+`==` and `!=` with a constant, and one around an `&&` or `||` goes inwards to the operands it settles. A `switch` gives it to the case expected.
+**Alternatives:** *LLVM's 2000 to 1* — two unlikely conditions joined by `||` are then more than the one in 1024 that the back end takes for rare
+(D2614), and `if (unlikely(a) || unlikely(b))` is common; here nine still are. *Certainty* — a chance of 0 cannot be combined with anything. *A
+pass over the IR that looks for the call*, as LLVM lowers `llvm.expect` — by then `!` and `&&` are values and branches, and the IR would need an operation that means nothing.
+**Why the tree:** cmit has the condition whole, and nothing has to be recognised again.
+**What it does not see:** a hint kept in a variable first (`int ok = __builtin_expect(…); if (ok)`).
+
+## D2624. A pass keeps, exchanges, shares out or removes a branch's weights, and says which
+*2026-12-25 · `optimizer.md` § Weights · Decided (Claude, 2026-12-25, D2624) · follows D269*
+
+**Question:** D269 rejects what passes silently drop. What does each pass that writes a branch do with its weights?
+**Choice:** the table in `optimizer.md § Weights`: kept where the branch is, in a rotated loop's guard and latches too; exchanged where the branch is
+turned round; shared out over the chain a `switch` becomes; removed with a branch that is decided or becomes a value. A branch a pass invents has none.
+**Alternatives:** *Scale the weights of a loop's guard*, which runs once where the test ran eight times — ratios need no scaling, and how much rarer it
+is to skip a loop than to leave it is not known. *Spread a `switch`'s weights evenly over its chain* — the last tests of a chain are met
+only when the likely ones have failed.
+**Why:** a function whose table is copied whole keeps its weights with no line of code, and every other writer has one line, on the
+operation it writes.
+
+## D2671. The estimate believes weights, except of a loop's only way out
+*2026-12-25 · `mir.md` § The order of the blocks · `backend/freq.sysl` (`believed`, `rare_blocks`) · Decided (Claude, 2026-12-25, D2671) · supersedes D2614 where the IR says nothing*
+
+**Question:** what do weights change in how often blocks are taken to run, and when is a block that does not trap cold?
+**Choice:** a branch with weights divides its runs by them. A way of one in 1024 or less is rare, and a block reached only by rare ways, or from cold
+blocks, is cold and so is laid out after the code that is not, out of its loop. A loop still goes round eight times. A rare way out of a loop with no
+other way out but a trap or one as rare is read as if it had no weights.
+**Alternatives:** *Trips from the weights* — `likely` would then make every loop run ten thousand times, which says the loop matters more than its
+neighbours, not what the program said. *Believe every rare way* — `while (likely(x))` makes everything after the loop cold, `return`
+included. *Cold by runs against the entry's* — a block's coldness would then change with the loops around it.
+**What follows:** a cold block may be in a loop, so what counts the blocks of a loop for its order and its alignment (D2618, D2620) counts those that are not cold.
+**Revisit when:** weights are counts from a run: a loop's trips are then known.

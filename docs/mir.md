@@ -537,8 +537,13 @@ and the blocks that trap wherever selection made them. **Decided (Claude, 2026-1
 **How often a block runs** is estimated from the function's shape, in integers (D2614). A block is **cold** if it ends in a
 trap (`trap`, `unreachable`, a failed check) or can go only to cold blocks; a way into it from other code is taken once in 1024.
 A loop's head runs 8 times for each time the loop is entered, and a way out of a loop is taken once for 7 times a way that
-stays is. Any other branch goes each way as often. Nothing in the IR says how likely a branch is yet; `weights` (D269) would
-be read here and nowhere else.
+stays is. Any other branch goes each way as often.
+
+**A branch with weights** (`ir.md § Weights`) goes each way as they say instead (D2671). MIR's branches carry them from selection on, in
+the order of their targets, and print them. A way of no more than one in 1024 is **rare**, and a block is cold too if every way into
+it is rare or from a cold block, the ways round a loop back to its head not counted. A rare way out of a loop is not believed if the
+loop has no other way out but to a trap or by a way as rare: the loop is left once each time it is entered, whatever its test says, so
+`while (likely(x))` does not make the code after it cold.
 
 **What an order costs** (D2615) is, summed over the runs, 1 for a branch taken and 2 for a jump, which is an instruction of its
 own as well. A way to a cold block counts for nothing.
@@ -546,7 +551,7 @@ own as well. A way to a cold block counts for nothing.
 **The order** is made from the innermost loop outwards (D2616). Blocks are joined end to start into chains, the pair whose
 fall-through saves most first. A loop's blocks are then laid in one run, beginning where that costs least: a loop tested at its top
 ends in its test, and the moves of a way back stand before the body, so either has one branch a trip. The loop is one piece of the
-loop around it. The cold blocks follow everything else. The function's first block stays first. Equal savings go to the pair the body
+loop around it. The cold blocks follow everything else, those of a loop too, so a rare side of a loop is out of its way. The function's first block stays first. Equal savings go to the pair the body
 already has together, and then to the earlier, so one function has one order.
 
 The new order is taken only if it costs less than the body's own, or as much with fewer blocks standing inside
@@ -564,8 +569,9 @@ epilogue in the block that returns, so locations and frames are right in any ord
 **Decided (Claude, 2026-12-25, D2620):** at `-O2`, the block that comes first of an innermost loop asks to start at a multiple
 of `Stages.loop_align`'s bytes, unless that takes more than its `skip` bytes of padding. The loop has at most 64 operations and no
 call. The request is a property of the block in final code (`Block.align`, `Block.skip`), printed after its parameters:
-`^l(%x1:gpr64) align 32 skip 16:`. The block before is never of the same loop, so the padding does not run in the loop; it runs
-at most once each time the loop is entered. The encoder makes the padding (`aarch64.md` § Encoding).
+`^l(%x1:gpr64) align 32 skip 16:`. A loop's cold blocks count for none of this, and a loop that is cold is not aligned. The block
+before is never one of the loop's others, so the padding does not run in the loop; it runs at most once each time the loop is
+entered. The encoder makes the padding (`aarch64.md` § Encoding).
 
 **Machine state is values (D992, D1180–D1185; `backend/state.sysl`).** Each instruction uses and
 defines units of state (`nzcv.z`, Bitty8's `f.c`) as **implicit operands**, derived from its form's

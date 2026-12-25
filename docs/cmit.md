@@ -128,7 +128,8 @@ with what cmit does, not what clang does (D760):
 | `__inline`, `__restrict`, `__signed`, `__const`, `__volatile`, `__alignof`, `__thread`, `__typeof__`, `__extension__` | the keywords they spell (D769) |
 | `__int128`, `signed` and `unsigned __int128`, `__int128_t`, `__uint128_t` | an integer type in every edition, 16 bytes aligned to 16, ranked above `long long`, with every operation an integer has; `__SIZEOF_INT128__` is 16 and `intmax_t` stays `long` (D2200–D2207). A target without it (Bitty8) refuses the keyword and has neither the typedefs nor the macro |
 | `__builtin_va_list`, `_Float16` | `char *`; an incomplete type (D772, D775) |
-| `__builtin_expect`, `__builtin_constant_p`, `__builtin_bswap*`, `__builtin_fabs*`, `__builtin_trap`, `__builtin_unreachable` | the IR's operations (D765) |
+| `__builtin_constant_p`, `__builtin_bswap*`, `__builtin_fabs*`, `__builtin_trap`, `__builtin_unreachable` | the IR's operations (D765) |
+| `__builtin_expect`, `__builtin_expect_with_probability` | the first argument, and weights on the branch it decides (§ Hints, D2623) |
 | `__builtin_os_log_format`, `__builtin_os_log_format_buffer_size` | clang's buffer, byte for byte; the size an integer constant expression; a format clang would warn of refused (D816) |
 | `transparent_union` | a parameter takes any member's type and every argument is passed as the first member, as clang passes it; the members checked as GCC checks them (D814, D815) |
 | an enumerator past `int`, an enum with a fixed underlying type and `{}` before C23 | read in every file, in silence; **Decided (Claude, 2026-12-24, D2495):** one rule for every extension: what clang reads in silence cmit does, what clang warns of by default cmit warns of, and `-pedantic-errors` makes each an error in clang's words, in the unit's own file and never in a header. An enum with a value past `int` has the first of clang's types that holds them all, up to 64 bits, and so has each enumerator (D2208). A fixed enum is C23's, a `bool` one converting as `bool` does, unlike clang (D811) |
@@ -451,6 +452,24 @@ warns of a label's address that is returned.
 
 **Decided (Claude, 2026-12-23, D2460):** the lowering. **Decided (Claude, 2026-12-23, D2461):** arithmetic
 on `void *`. **Decided (Claude, 2026-12-23, D2462):** differences.
+
+### Hints
+
+**Decided (Claude, 2026-12-25, D2623; `lower_hints.sysl`).** `__builtin_expect(x, k)` is `x`, evaluated as ever, and says that `x` is `k`
+999900 times in a million. `__builtin_expect_with_probability(x, k, p)` says it is with probability `p`, a constant from 0 to 1. Where
+one stands in the condition of an `if`, a loop or a `?:`, or decides an operand of `&&` or `||`, the branch made for it has
+weights in millionths (`ir.md § Weights`); in the value of a `switch`, the case expected has them, or the default if no case is that value.
+A hint anywhere else says nothing, nor does one whose `k` is no constant, nor a `switch` with a case range.
+
+The chance that a condition is true is read off its tree, 32 deep:
+
+- through casts and `!`, and through `==` and `!=` with a constant on the right;
+- `a && b` with a hint on each holds with the product, and `a || b` by the same rule on its opposites. With a hint on one, `a && b` is unlikely if
+  that one is, at half its chance, and otherwise nothing is known; `a || b` is likely if that one is;
+- a hint around `a && b` that says it is likely says so of `a` and of `b`, and one around `a || b` that says it is unlikely
+  likewise, unless the operand has its own.
+
+A constant condition has no weights, since its branch is decided. What the back end makes of them is `mir.md § The order of the blocks`.
 
 ### The end of a function
 

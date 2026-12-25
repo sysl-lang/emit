@@ -1021,6 +1021,29 @@ three forms, labels, and the rule that plain branches never cross a region bound
 unwinds is lowered. **Decided (Claude, 2026-12-10, D7):** `loop` does not gain RVSDG-style explicit
 state; state is a derived analysis.
 
+### Weights
+
+**Decided (Claude, 2026-12-25, D2622), after D269.** An operation that chooses where to go may say how often it goes each way
+against the others:
+
+```
+br.if %c, ^a, ^b weights(2000, 1)
+%r = if %c -> i32 weights(1, 9) { … }
+switch %x, ^d [3: ^a, 4: ^b] weights(1, 90, 9)
+br.label %p [0: ^a, 1: ^b] weights(5, 6)
+```
+
+There is one weight for each way out, in the order the ways are written: a `switch`'s default first, and for an `if` its first arm and
+then its second, or with no `else` what follows it. Each is a whole number of at most 32 bits, and only their ratio means anything. The
+text is after the operation's operands and results, before an `if`'s arm or the location.
+
+**A weight is a hint.** It changes no result, makes nothing undefined, and is no promise: a way of weight 0 may be taken. The
+interpreter does not read it. An operation without weights says nothing, and is written as if there were no such thing.
+A pass that writes a branch again keeps them, by the rules of `optimizer.md § Weights`.
+
+The verifier refuses weights on an operation with fewer than two ways, a number of them that is not the number of ways, and
+weights that are all 0.
+
 ## Functions, globals and attributes
 
 ```
@@ -1413,6 +1436,7 @@ The verifier checks, for a module:
   branches stay within their region; `break` and `continue` name an enclosing region whose result
   types match;
 - block arguments match block parameters in number and type;
+- weights are one for each way out of an operation with two or more, and not all 0;
 - calls match their signatures; `byval` and `sret` operands are pointers;
 - an operation's recorded effects are its opcode's (or its callee's) — a pass may not drop an effect;
 - every operation has a location or `nowhere`;
