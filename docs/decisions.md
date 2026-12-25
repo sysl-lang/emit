@@ -19060,6 +19060,8 @@ language cannot say.
 **Choice:** one function finds where a lane comes from, through the operations that move lanes, and the rewrites are
 stated on its answer. It computes nothing, so it is exact for every lane type: no float identity is used. Its unions
 are named `lanes` and are checked by the union audit and by sampling, as a rule's are.
+A back session makes shuffles a target may not do, two of its own joined into one from a carrier to a carrier, so
+`op_legal` judges a shuffle's lanes, as `legal_errors` does, and extraction never picks such a one (D1251).
 **Alternatives:** *a rule for each count of lanes* — hundreds. *Extend the term language with lane indices* — every tier
 would need vectors in its proofs, for a dozen rewrites that have no arithmetic to prove.
 
