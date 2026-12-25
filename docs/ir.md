@@ -155,7 +155,8 @@ memory as poison, and `copy` kept whole until selection.
 ## Undefined behaviour
 
 The IR's undefined behaviour is this list and nothing else. The interpreter detects every item: 1 to 6
-and 8, and the parts of item 7 that exist (`assume`, `copy` overlap, the runtime divisions, `noalias`).
+and 8, and the parts of item 7 that exist (`assume`, `copy` overlap, the runtime divisions, `noalias`,
+`effects` but for a call that never returns, which no finite run shows).
 It finds a data race (item 4) between any two accesses a run makes, whatever schedule made them; one that
 only a weak-memory outcome leads to it does not reach (`interpreter.md` § Threads). The parameter promises
 `nonnull` and `readonly` are reserved (§ Reserved promises and attributes), so nothing yet checks them.
@@ -176,7 +177,8 @@ only a weak-memory outcome leads to it does not reach (`interpreter.md` § Threa
 7. Breaking a promise the IR states: an `assume` whose condition is false, a `copy` (or `memcpy`) whose
    source and destination overlap, a runtime division (`__divti3` and its kin) given a zero divisor
    or the signed MIN / −1 (D95), a **write** to a byte whose last write is on the other side of a
-   `noalias` parameter in force (§ The noalias promise; a *read* of such a byte is poison, not undefined).
+   `noalias` parameter in force (§ The noalias promise; a *read* of such a byte is poison, not undefined), a
+   call doing what its function's `effects` do not say (§ Effects, D2626).
 8. A poison operand of an operation in a `trap` mode: `add`, `sub`, `mul`, `neg` and `abs` in
    `trap.s`, `trap.u` or `trap.su`, `div.*.trap` and `rem.*.trap` (either operand), and `ftoi.*.trap`.
    Compiled code checks whatever bits the register holds, so it may trap or not, and the IR can
@@ -281,8 +283,22 @@ Cranelift-style, needs.)
 
 A call's effects are its callee's (a function attribute, below), or all of them when the callee is
 unknown, with `reads` where it passes a `byval` argument and `writes` where it takes an `sret` result, since
-the call itself copies them. The attribute is what the source declared, a promise its body is held to, or
-less where the optimiser has read the body (`optimizer.md § (e)`).
+the call itself copies them. The attribute is what the source declared, or what the optimiser found where it has
+read the body (`optimizer.md § (e)`).
+
+**Decided (Claude, 2026-12-25, D2626):** the attribute is a promise, and a call that breaks it is undefined
+behaviour (item 7), which the interpreter checks (`interpreter.md § The effects promise`). A call has `writes`
+where memory from before it is changed when it returns, so a function may use what it puts back. A function
+without `control` always returns or traps, and one without `traps` as well always returns.
+
+**Decided (Claude, 2026-12-25, D2628):** the floating-point environment counts as memory a function with `reads`
+may read, because a source language's promise to read state only takes the rounding mode in. So such a call
+keeps its order with `fenv.set.round`, `fenv.set.flags` and a call that has `fpenv`. A function without `reads`
+and `fpenv` gives the same whatever the environment.
+
+**Decided (Claude, 2026-12-25, D2629):** a call may be deleted when no result of it is used and its effects are at
+most `reads`. `traps` or `control` keeps it, since it may be where the program ends, and so does `exposes`, since
+a later `ptr.from_exposed` may need what it exposed.
 
 **Decided (Claude, 2026-12-24, D2541):** a call has `control` only where its callee does. A callee without it
 returns or traps, so what follows the call is reached unless the callee has `traps`. A call without effects may

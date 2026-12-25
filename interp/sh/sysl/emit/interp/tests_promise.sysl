@@ -1,0 +1,305 @@
+module sh.sysl.emit.interp
+@tests
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.emit.ir.{parse_module, verify_text}
+
+// The effects promise (`docs/ir.md § Effects`, D2626) as the interpreter holds a run to it. Most tests call
+// one `@f` with the address of `@x`, first with the effects its body needs, which is defined, and then
+// without one of them, which is item 7 where and as it is broken.
+
+private val HOST = "decl @malloc(i64) -> ptr\ndecl @free(ptr)\ndecl @putchar(i32) -> i32\ndecl @exit(i32)\n"
+
+// `@main` calling `@f`, whose effects are `effects` and whose body is `body`, with `@x`, after `before`.
+private asks(effects: string, body: string, before: string = "", more: string = "") -> string =
+    s"emit 1\n${HOST}global @x : i64 = i64 5, align 8\nglobal @p : ptr = @x, align 8\nglobal @k : i32 = i32 9, align 4, constant\n${more}" +
+        s"func @f(%p: ptr) -> i32 effects(${effects}) {\n${body}}\n" +
+        s"func @main() -> i32 {\n${before}    %r = call @f(@x)\n    ret %r\n}\n"
+
+private ran(text: string) -> string
+    assert_eq(verify_text(parse_module(text, 64).unwrap()), "")
+    run(text)
+
+// What a run that breaks a promise of `@f` ends as.
+private broke(at: string, e: string, what: string) -> string =
+    s"UB 7 (a broken promise) at ${at}: @f is called without the effect `${e}`, and ${what}"
+
+private val RET = "    ret i32 0  #9:1\n"
+private val AT_RET = "9:1 in @f: ret"
+
+// -- reads -------------------------------------------------------------------------------------------
+
+@test
+promise_a_read_of_the_callers_memory_needs_reads()
+    val body = "    %v = load i32, %p, align 4  #2:1\n    ret %v\n"
+
+    assert_eq(ran(asks("reads, exposes", body)), "ret i32 5")
+    assert_eq(ran(asks("exposes", body)), broke("2:1 in @f: load", "reads", "reads 4 bytes at offset 0 of @x"))
+    assert_eq(ran(asks("traps, writes, sync, fpenv, control, exposes", body)), broke("2:1 in @f: load", "reads", "reads 4 bytes at offset 0 of @x"))
+
+@test
+promise_a_constant_and_the_calls_own_memory_are_no_reads()
+    assert_eq(ran(asks("", "    %v = load i32, @k, align 4\n    ret %v\n")), "ret i32 9")
+    assert_eq(ran(asks("", "    slot $s : 4 align 4\n    %s = addr $s\n    store i32 7, %s, align 4\n    %v = load i32, %s, align 4\n    ret %v\n")), "ret i32 7")
+
+@test
+promise_a_copy_reads_its_source()
+    val body = "    slot $s : 8 align 8\n    %s = addr $s\n    copy %s, %p, i64 8, align 8  #2:1\n" + RET
+
+    assert_eq(ran(asks("reads", body)), "ret i32 0")
+    assert_eq(ran(asks("", body)), broke("2:1 in @f: copy", "reads", "reads 8 bytes at offset 0 of @x"))
+
+// What a call reads, the calls around it read too, and the innermost that may not is named.
+@test
+promise_a_read_is_held_against_every_call_around_it()
+    val inner = (e: string) -> s"func @g(%p: ptr) -> i32 effects(${e}) {\n    %v = load i32, %p, align 4  #3:1\n    ret %v\n}\n"
+    val body = "    %v = call @g(%p)\n    ret %v\n"
+
+    assert_eq(ran(asks("reads, exposes", body, "", inner("reads, exposes"))), "ret i32 5")
+    assert_eq(ran(asks("exposes", body, "", inner("reads, exposes"))), broke("3:1 in @g: load", "reads", "reads 4 bytes at offset 0 of @x"))
+    assert_eq(ran(asks("exposes", body, "", inner("exposes"))),
+        "UB 7 (a broken promise) at 3:1 in @g: load: @g is called without the effect `reads`, and reads 4 bytes at offset 0 of @x")
+
+// A slot of `@f` is outside the call `@f` makes, and inside its own.
+@test
+promise_a_callers_slot_is_outside_its_callee()
+    val inner = "func @g(%p: ptr) -> i32 effects(exposes) {\n    %v = load i32, %p, align 4  #3:1\n    ret %v\n}\n"
+    val body = "    slot $s : 4 align 4\n    %s = addr $s\n    store i32 7, %s, align 4\n    %v = call @g(%s)\n    ret %v\n"
+
+    assert_eq(ran(asks("exposes", body, "", inner)),
+        "UB 7 (a broken promise) at 3:1 in @g: load: @g is called without the effect `reads`, and reads 4 bytes at offset 0 of $s in @f")
+
+// Once a call has returned, what is done is no longer held against it.
+@test
+promise_ends_with_its_call()
+    val more = "func @g() -> i32 effects() {\n    ret i32 0\n}\n"
+
+    assert_eq(ran(asks("reads, exposes", "    %u = call @g()\n    %v = load i32, %p, align 4\n    ret %v\n", "", more)), "ret i32 5")
+
+// -- writes ------------------------------------------------------------------------------------------
+
+@test
+promise_a_change_left_behind_needs_writes()
+    val body = "    store i32 6, %p, align 4  #2:1\n" + RET
+
+    assert_eq(ran(asks("writes", body)), "ret i32 0")
+    assert_eq(ran(asks("reads", body)), broke(AT_RET, "writes", "leaves byte 0 of @x changed"))
+
+@test
+promise_a_write_that_changes_nothing_or_is_undone_is_kept()
+    assert_eq(ran(asks("", "    store i32 5, %p, align 4\n" + RET)), "ret i32 0")
+    assert_eq(ran(asks("", "    store i32 6, %p, align 4\n    store i32 5, %p, align 4\n" + RET)), "ret i32 0")
+    // The first value it held is the one that counts, and each byte by itself.
+    assert_eq(ran(asks("", "    store i32 6, %p, align 4\n    store i32 7, %p, align 4\n    store i32 6, %p, align 4\n" + RET)),
+        broke(AT_RET, "writes", "leaves byte 0 of @x changed"))
+    assert_eq(ran(asks("", "    store i32 65541, %p, align 4\n" + RET)), broke(AT_RET, "writes", "leaves byte 2 of @x changed"))
+
+@test
+promise_poison_left_behind_is_a_change()
+    assert_eq(ran(asks("", "    store poison i32, %p, align 4\n" + RET)), broke(AT_RET, "writes", "leaves byte 0 of @x changed"))
+
+// The same address stored as a pointer and as an integer are different bytes: one keeps its provenance.
+@test
+promise_a_pointer_that_loses_its_provenance_is_a_change()
+    val body = "    %a = ptr.addr @x\n    store %a, @p, align 8\n" + RET
+
+    assert_eq(ran(asks("", body)), broke(AT_RET, "writes", "leaves byte 0 of @p changed"))
+    assert_eq(ran(asks("", "    store @x, @p, align 8\n" + RET)), "ret i32 0")
+
+// A call that puts back what the one inside it changed has kept its word, and the one inside has not.
+@test
+promise_an_inner_change_undone_outside_is_the_inner_calls()
+    val inner = (e: string) -> s"func @g(%p: ptr) effects(${e}) {\n    store i32 6, %p, align 4\n    ret  #3:1\n}\n"
+    val body = "    call @g(%p)\n    store i32 5, %p, align 4\n" + RET
+
+    assert_eq(ran(asks("", body, "", inner("writes"))), "ret i32 0")
+    assert_eq(ran(asks("", body, "", inner(""))),
+        "UB 7 (a broken promise) at 3:1 in @g: ret: @g is called without the effect `writes`, and leaves byte 0 of @x changed")
+
+@test
+promise_heap_memory_made_and_freed_is_nobodys_business()
+    val made = "    %m = call @malloc(i64 4)\n    store i32 7, %m, align 4\n    %v = load i32, %m, align 4\n    call @free(%m)\n    ret %v  #9:1\n"
+    val kept = "    %m = call @malloc(i64 4)\n" + RET
+
+    assert_eq(ran(asks("", made)), "ret i32 7")
+    assert_eq(ran(asks("writes", kept)), "ret i32 0")
+    assert(ran(asks("", kept)).starts_with(broke(AT_RET, "writes", "leaves @malloc #")))
+
+@test
+promise_freeing_the_callers_memory_needs_writes()
+    val more = "global @h : ptr = ptr null, align 8\n"
+    val before = "    %m = call @malloc(i64 4)\n    store %m, @h, align 8\n"
+    val body = "    %m = load ptr, @h, align 8\n    call @free(%m)  #2:1\n" + RET
+
+    assert_eq(ran(asks("reads, writes", body, before, more)), "ret i32 0")
+    assert(ran(asks("reads", body, before, more)).starts_with(broke("2:1 in @f: call", "writes", "frees @malloc #")))
+
+// -- a struct returned through memory, and one passed by value ---------------------------------------
+
+private val PAIR = "layout %pair = struct { i32 @0, i32 @4 } size 8 align 4\n"
+
+@test
+promise_the_struct_a_call_returns_is_the_callers_write()
+    val g = (body: string) -> s"${PAIR}func @g(%q: ptr) -> sret %pair into %d effects() {\n${body}    ret  #3:1\n}\n"
+    val body = "    slot $s : 8 align 4\n    %s = addr $s\n    call @g(%s, %p)\n    %v = load i32, %s, align 4\n    ret %v\n"
+
+    // It may write it and read it back.
+    assert_eq(ran(asks("", body, "", g("    store i32 7, %d, align 4\n    %v = load i32, %d, align 4\n    %e = ptr.add %d, i64 4\n    store %v, %e, align 4\n"))), "ret i32 7")
+    assert_eq(ran(asks("", body, "", g("    store i32 7, %d, align 4\n    store i32 7, %q, align 4\n"))),
+        "UB 7 (a broken promise) at 3:1 in @g: ret: @g is called without the effect `writes`, and leaves byte 0 of @x changed")
+
+// The call copies a struct passed by value, so the function called reads only its own copy.
+@test
+promise_a_struct_passed_by_value_is_the_callers_read()
+    val g = PAIR + "func @g(%q: byval %pair) -> i32 effects(exposes) {\n    store i32 8, %q, align 4\n    %v = load i32, %q, align 4\n    ret %v\n}\n"
+    val body = "    %v = call @g(%p)  #2:1\n    ret %v\n"
+
+    assert_eq(ran(asks("reads, exposes", body, "", g)), "ret i32 8")
+    assert_eq(ran(asks("exposes", body, "", g)), broke("2:1 in @f: call", "reads", "reads 8 bytes at offset 0 of @x"))
+
+// -- exposes, sync and fpenv -------------------------------------------------------------------------
+
+@test
+promise_exposing_the_callers_memory_needs_exposes()
+    val body = "    %a = ptr.expose %p  #2:1\n" + RET
+
+    assert_eq(ran(asks("exposes", body)), "ret i32 0")
+    assert_eq(ran(asks("", body)), broke("2:1 in @f: ptr.expose", "exposes", "exposes @x"))
+    // What is exposed already is not exposed again, and a slot of the call's own dies with it.
+    assert_eq(ran(asks("", body, "    %b = ptr.expose @x\n")), "ret i32 0")
+    assert_eq(ran(asks("", "    slot $s : 4 align 4\n    %s = addr $s\n    %a = ptr.expose %s\n" + RET)), "ret i32 0")
+
+@test
+promise_a_pointer_read_as_an_integer_is_exposed()
+    assert_eq(ran(asks("reads", "    %v = load i64, @p, align 8  #2:1\n" + RET)), broke("2:1 in @f: load", "exposes", "exposes @x"))
+    assert_eq(ran(asks("reads", "    %v = load i64, %p, align 8\n" + RET)), "ret i32 0")
+
+@test
+promise_what_another_thread_could_notice_needs_sync()
+    val at = (op: string) -> s"2:1 in @f: ${op}"
+
+    check_all([
+        ("an atomic", ran(asks("reads, exposes", "    %v = load.atomic.relaxed i32, %p, align 4  #2:1\n" + RET)), broke(at("load.atomic"), "sync", "runs `load.atomic`")),
+        ("a fence", ran(asks("", "    fence seq_cst  #2:1\n" + RET)), broke(at("fence"), "sync", "runs `fence`")),
+        ("a volatile load", ran(asks("reads, exposes", "    %v = load.volatile i32, %p, align 4  #2:1\n" + RET)), broke(at("load.volatile"), "sync", "runs `load.volatile`")),
+        ("ptr.from_exposed", ran(asks("exposes", "    %q = ptr.from_exposed ptr, i64 0  #2:1\n" + RET)), broke(at("ptr.from_exposed"), "sync", "runs `ptr.from_exposed`")),
+        ("each with it", ran(asks("reads, sync, exposes", "    %v = load.atomic.relaxed i32, %p, align 4\n    fence seq_cst\n    %q = ptr.from_exposed ptr, i64 0\n" + RET)), "ret i32 0"),
+    ])
+
+@test
+promise_output_needs_sync()
+    val body = "    %c = call @putchar(i32 65)\n" + RET
+    val all_but = "traps, reads, writes, fpenv, control, exposes"
+
+    assert_eq(ran(asks("sync", body)), "wrote \"A\", then ret i32 0")
+    assert_eq(ran(asks(all_but, body)), "wrote \"A\", then " + broke(AT_RET, "sync", "writes 1 byte of output"))
+
+@test
+promise_the_environment_left_changed_needs_fpenv()
+    assert_eq(ran(asks("fpenv", "    fenv.set.round i32 2\n" + RET)), "ret i32 0")
+    assert_eq(ran(asks("", "    fenv.set.round i32 2\n" + RET)), broke(AT_RET, "fpenv", "changes the floating-point environment"))
+    assert_eq(ran(asks("", "    %v = fdiv.rne.observe f64 1, f64 3\n" + RET)), broke(AT_RET, "fpenv", "changes the floating-point environment"))
+    assert_eq(ran(asks("", "    fenv.set.round i32 2\n    fenv.set.round i32 0\n" + RET)), "ret i32 0")
+
+@test
+promise_the_callers_environment_is_read_with_reads_or_fpenv()
+    val body = "    %v = fadd.dyn.ignore f64 1, f64 2  #2:1\n" + RET
+    val set = "    fenv.set.round i32 2\n"
+    val flags = "    %v = fenv.flags  #2:1\n" + RET
+
+    // The default environment tells nothing.
+    assert_eq(ran(asks("", body)), "ret i32 0")
+    assert_eq(ran(asks("", body, set)), broke("2:1 in @f: fadd.dyn.ignore", "fpenv", "reads the floating-point environment it was called in"))
+    assert_eq(ran(asks("reads", body, set)), "ret i32 0")
+    assert_eq(ran(asks("fpenv", body, set)), "ret i32 0")
+    assert_eq(ran(asks("", flags)), "ret i32 0")
+    assert_eq(ran(asks("", flags, "    fenv.set.flags i32 1\n")), broke("2:1 in @f: fenv.flags", "fpenv", "reads the floating-point environment it was called in"))
+
+// -- traps and control -------------------------------------------------------------------------------
+
+@test
+promise_a_trap_needs_traps()
+    assert_eq(ran(asks("traps", "    trap  #2:1\n")), "trap (trap) at 2:1 in @f: trap")
+    assert_eq(ran(asks("control", "    trap  #2:1\n")), broke("2:1 in @f: trap", "traps", "traps (trap)"))
+    assert_eq(ran(asks("", "    %v = add.trap.s i8 127, i8 1  #2:1\n" + RET)), broke("2:1 in @f: add.trap.s", "traps", "traps (overflow)"))
+
+@test
+promise_ending_the_program_needs_control()
+    val body = "    call @exit(i32 3)  #2:1\n" + RET
+
+    assert_eq(ran(asks("control", body)), "exit 3")
+    assert_eq(ran(asks("traps", body)), broke("2:1 in @f: call", "control", "ends the program"))
+
+// The run's own undefined behaviour is told as itself.
+@test
+promise_other_undefined_behaviour_is_reported_as_it_is()
+    assert_eq(ran(asks("", "    unreachable  #2:1\n")), "UB 5 (unreachable) at 2:1 in @f: unreachable: reached")
+
+// -- calls -------------------------------------------------------------------------------------------
+
+// A tail call ends the activation and not the promise.
+@test
+promise_a_tail_call_keeps_the_promise()
+    val g = "func @g(%p: ptr) -> i32 {\n    store i32 6, %p, align 4\n    ret i32 0  #3:1\n}\n"
+
+    assert_eq(ran(asks("writes, control", "    tail call @g(%p)\n", "", g)), "ret i32 0")
+    assert_eq(ran(asks("control", "    tail call @g(%p)\n", "", g)), broke("3:1 in @g: ret", "writes", "leaves byte 0 of @x changed"))
+
+// A tail call of the host returns for both.
+@test
+promise_a_tail_call_of_the_host_ends_the_promise()
+    val text = (e: string) -> s"emit 1\n${HOST}func @f() -> i32 effects(${e}) {\n    tail call @putchar(i32 65)  #2:1\n}\nfunc @main() -> i32 {\n    %r = call @f()\n    ret %r\n}\n"
+
+    assert_eq(ran(text("sync, control")), "wrote \"A\", then ret i32 65")
+    assert_eq(ran(text("control")), "wrote \"A\", then " + broke("2:1 in @f: tail call", "sync", "writes 1 byte of output"))
+
+// What is declared of a function outside the module is checked too.
+@test
+promise_a_host_function_is_held_to_its_declaration()
+    val text = (e: string) -> s"emit 1\ndecl @putchar(i32) -> i32 effects(${e})\nfunc @main() -> i32 {\n    %r = call @putchar(i32 65)  #2:1\n    ret %r\n}\n"
+
+    assert_eq(ran(text("sync")), "wrote \"A\", then ret i32 65")
+    assert_eq(ran(text("reads")), "wrote \"A\", then UB 7 (a broken promise) at 2:1 in @main: call: @putchar is called without the effect `sync`, and writes 1 byte of output")
+
+@test
+promise_a_call_through_an_address_is_held_too()
+    val more = "func @g(%p: ptr) -> i32 effects() {\n    store i32 6, %p, align 4\n    ret i32 0  #3:1\n}\n"
+
+    assert_eq(ran(asks("reads, writes", "    %v = call.indirect (ptr) -> i32, @g(%p)\n    ret %v\n", "", more)),
+        "UB 7 (a broken promise) at 3:1 in @g: ret: @g is called without the effect `writes`, and leaves byte 0 of @x changed")
+
+// The function a run starts in is called by nobody.
+@test
+promise_the_entry_function_promises_nobody()
+    assert_eq(run("emit 1\ndecl @putchar(i32) -> i32\nfunc @main() -> i32 effects() {\n    %r = call @putchar(i32 65)\n    ret %r\n}\n"), "wrote \"A\", then ret i32 65")
+
+// Each thread's calls are its own: `@t` writes while the first thread is inside `@f`, which may not.
+@test
+promise_a_thread_is_held_to_its_own_calls()
+    val threads = "decl @pthread_create(ptr, ptr, ptr, ptr) -> i32\ndecl @pthread_join(ptr, ptr) -> i32\n"
+    val text = (e: string) -> s"emit 1\n${threads}global @x : i32 = i32 5, align 4\n" +
+        s"func @t(%a: ptr) -> ptr effects(${e}) {\n    store i32 6, @x, align 4\n    ret ptr null  #3:1\n}\n" +
+        "func @f(%n: i32) -> i32 effects(control) {\n    %r = loop $l (%i: i32 = %n) -> i32 {\n        %d = cmp.eq %i, i32 0\n        if %d {\n            break $l(%i)\n        }\n        %j = sub.wrap %i, i32 1\n        continue $l(%j)\n    }\n    ret %r\n}\n" +
+        "func @main() -> i32 {\n    slot $h : 8 align 8\n    %h = addr $h\n    %e = call @pthread_create(%h, ptr null, @t, ptr null)\n    %r = call @f(i32 9)\n    %t = load ptr, %h, align 8\n    %j = call @pthread_join(%t, ptr null)\n    ret %r\n}\n"
+    var o = default_options()
+
+    for seed in 0..<20
+        o.seed = u64(seed)
+        assert_eq(run_text(text("writes"), o).text(), "ret i32 0")
+
+// Making a thread is seen by others, and ending one is no return.
+@test
+promise_thread_functions_need_sync_and_control()
+    val text = (e: string) -> s"emit 1\ndecl @pthread_exit(ptr)\nfunc @f() -> i32 effects(${e}) {\n    call @pthread_exit(ptr null)  #2:1\n    ret i32 0\n}\nfunc @main() -> i32 {\n    %r = call @f()\n    ret %r\n}\n"
+
+    assert_eq(ran(text("sync, control")), "exit 0")
+    assert_eq(ran(text("control")), broke("2:1 in @f: call", "sync", "calls @pthread_exit"))
+    assert_eq(ran(text("sync")), broke("2:1 in @f: call", "control", "ends its thread"))
+
+// A deep recursion is held to its promise at each level, and is not slowed by the levels above.
+@test
+promise_a_recursion_is_held_at_every_level()
+    val body = (last: string) -> s"    slot $$s : 8 align 8\n    %s = addr $$s\n    %n = load i64, %p, align 8\n    %z = cmp.eq %n, i64 0\n    if %z {\n${last}        ret i32 0  #9:1\n    }\n   %m = sub.wrap %n, i64 1\n    store %m, %s, align 8\n    %v = call @f(%s)\n    ret %v\n"
+
+    assert_eq(ran(asks("reads, control, exposes", body(""))), "ret i32 0")
+    assert_eq(ran(asks("reads, control, exposes", body("        store i64 1, @x, align 8\n"))), broke(AT_RET, "writes", "leaves byte 0 of @x changed"))

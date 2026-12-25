@@ -320,6 +320,7 @@ private struct Machine
 
     // Ends the innermost call with results `vs`: the caller gets them, or the run ends with them.
     private give_back(*self, vs: Buf[IVal]) -> Option[End]
+        self.over(self.frames[self.frames.len() - 1].serial)
         self.release(self.frames[self.frames.len() - 1])
         self.frames.truncate(self.frames.len() - 1)
 
@@ -327,6 +328,61 @@ private struct Machine
 
         self.finish(self.frames[self.frames.len() - 1], vs)
         None
+
+    // -- the effects promise (`promise.sysl`) ----------------------------------------------------------
+
+    // Holds the call of `g` with `args`, whose activation is `serial`, to `g`'s effects, `first` allocations
+    // having been made before it. A function with every effect promises nothing.
+    private hold(*self, g: &Function, serial: u64, args: Buf[IVal], first: usize)
+        if g.effects == EFF_ALL then return
+
+        if self.mem.promises.is_none() then self.mem.promises = Some(no_promises())
+
+        val ret = self.m.sig_at(g.sig).sret() match
+            Some(l) if !args[0].poison && args[0].prov != 0 ->
+                val k = self.mem.home(args[0].prov)
+
+                Some((k + 1, addr_of(args[0]) -% self.mem.at(k).base, self.m.layout_at(l).size))
+            _ -> None
+
+        self.mem.promises.unwrap().begin(g, serial, first, self.fround, self.fflags, self.out.len(), ret)
+
+    // The call whose activation is `serial` returns, and is checked against its promise.
+    private over(*self, serial: u64) = self.mem.promises match
+        Some(p) -> p.end_of(serial, self.mem.allocs, self.fround, self.fflags, self.out.len())
+        None -> ()
+
+    // Notes that a function of the host does `what`, which needs effect `e`.
+    private promised(self, e: Effects, what: string) = self.mem.promises match
+        Some(p) -> p.needs(e, what)
+        None -> ()
+
+    // Notes what operation `i` of `fr`, which is `op`, does besides reaching memory that a call in progress
+    // promised not to. A call's own operation does nothing: its callee does.
+    private noted(self, p: &Promises, fr: Frame, i: InstId, op: Op)
+        if op is OpCall(_) || op is OpTailCall(_) || op is OpCallIndirect(_) then return
+
+        val e = desc(op).effects
+
+        // What `ptr.from_exposed` gives depends on what another thread exposed (D2541).
+        if (e & EFF_SYNC != 0 || op is OpPtrFromExposed(_)) && p.lacks(EFF_SYNC)
+            p.needs(EFF_SYNC, s"runs `${self.where(fr, i).op}`")
+
+        if e & EFF_FPENV != 0 && !(op is OpFenvSetRound) && !(op is OpFenvSetFlags)
+            p.reads_env(self.fround, op is OpFenvFlags)
+
+    // What ends the run after operation `i` of `fr`, which ended as `e`: a promise it broke, or `e`.
+    private kept(self, fr: Frame, i: InstId, e: Option[End]) -> Option[End] = self.mem.promises match
+        None -> e
+        Some(p) ->
+            e match
+                Some(ETrapped(kind, _)) -> p.needs(EFF_TRAPS, s"traps (${kind})")
+                Some(EExited(_)) -> p.needs(EFF_CONTROL, "ends the program")
+                Some(EReturned(_)) -> ()
+                Some(_) -> return e
+                None -> ()
+
+            if p.broken == "" then e else Some(EUndefined(7, p.broken, self.where(fr, i)))
 
     // -- choices (`choice.sysl`) ----------------------------------------------------------------------
 
@@ -525,7 +581,15 @@ private struct Machine
     // Calls `g` with `args` from operation `i` of `fr`, replacing `fr` if `tail`.
     private call(*self, fr: Frame, i: InstId, g: &Function, args: Buf[IVal], tail: bool) -> Option[End]
         if !g.is_defined()
+            self.hold(g, 0, args, self.mem.allocs.len())
+
+            if g.name.starts_with("pthread_") || g.name.starts_with("__atomic_") then self.promised(EFF_SYNC, s"calls @${g.name}")
+
+            if g.name == "pthread_exit" then self.promised(EFF_CONTROL, "ends its thread")
+
             val r = self.host(fr, i, g, args)
+
+            if r is RVals(_) then self.over(0)
 
             return r match
                 RVals(vs) -> if tail then self.give_back(vs) else self.settle(fr, i, r)
@@ -538,6 +602,7 @@ private struct Machine
         // argument are copied into an allocation of the callee's frame, which its writes go to and which
         // dies with it.
         val sig = self.m.sig_at(g.sig)
+        val first = self.mem.allocs.len()
         var passed: Buf[IVal] = buf()
         var copies: Buf[u32] = buf()
 
@@ -613,6 +678,13 @@ private struct Machine
                     nf.slots.push(c)
                     nf.va.push(self.start(c))
 
+                // The promises of a call that ends in a tail call hold until the function it calls returns.
+                if tail
+                    self.mem.promises match
+                        Some(p) -> p.becomes(fr.serial, nf.serial)
+                        None -> ()
+
+                self.hold(g, nf.serial, passed, first)
                 self.frames.push(nf)
             Err(e) -> return Some(e)
 
@@ -1297,6 +1369,10 @@ private struct Machine
 
         val th = self.crew().threads[usize(t)]
 
+        self.mem.promises match
+            Some(p) -> p.switch(self.crew().now, t)
+            None -> ()
+
         self.crew().now = t
         self.frames = th.frames
         self.consts = th.consts
@@ -1331,6 +1407,10 @@ private struct Machine
             _ -> return e
 
         self.crew().leaving = false
+
+        self.mem.promises match
+            Some(p) -> p.forget()
+            None -> ()
 
         while !self.frames.is_empty()
             self.release(self.frames[self.frames.len() - 1])
@@ -2036,6 +2116,10 @@ private struct Machine
                 al.i = i
             None -> ()
 
+        self.mem.promises match
+            Some(p) -> self.noted(p, fr, i, n.op)
+            None -> ()
+
         // A pending NaN is decided where its bits are read, which is anywhere but the operations that
         // only move it or whose answer does not depend on its payload and sign (D1432). One decided
         // already may stay marked where it is only moved: every later read goes through its set.
@@ -2151,7 +2235,8 @@ private struct Machine
 
             self.steps += 1
 
-            val e = self.step(fr, i)
+            val s = self.step(fr, i)
+            val e = self.kept(fr, i, s)
 
             (if self.many && !self.around then self.after(e) else e) match
                 Some(e) -> return e
