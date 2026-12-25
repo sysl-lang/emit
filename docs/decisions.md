@@ -19103,3 +19103,48 @@ every reuse of a register. Spills are left single.
 **Choice:** an integer comparison read only as a condition, in its own block, is not put in a register; its first
 reader makes it, and a later one makes it again only if the flags have been written since.
 **Alternatives:** *a wide `select` operation in MIR* — it serves that case alone.
+
+## D2606. An `and` compared with 0 is `tst`, for the conditions that do not read C
+*2026-12-25 · `a64/zero.sysl` (`test`), `a64/ops.sysl` (`MTst`) · `aarch64.md` § Conditions · Decided (Claude, 2026-12-25, D2606)*
+
+**Question:** `(a & b) == 0` was `and`, `cmp`. Under which conditions may the two be one `tst`?
+**Choice:** equality and the signed orders, which read N, Z and V; `tst` leaves V clear, as `cmp` with 0 does. C
+differs: clear after `tst`, set after `cmp x, 0`. So unsigned `>` and `<=` are first written as `!=` and `==`, and
+`<` and `>=`, whose answer is constant, stay a `cmp`. `MTst` is a form of its own, beside the immediate's: it has no
+result, so the allocator gives it no register. A comparison shared by several readers keeps its `and` in a register
+only where no `tst` holds the constant, which would be made again for each.
+**Alternatives:** *`ands`, whose result may be read too* — worth it only where the `and` has another reader, which
+the pass, folding one-reader values, does not see. *Every condition, with C mapped* — two more conditions for a
+comparison the optimiser removes.
+
+## D2607. A branch on a comparison with 0, on one bit and on the sign reads the register
+*2026-12-25 · `a64/zero.sysl` (`zero_branch`), `a64/ops.sysl` (`MTb`) · `aarch64.md` § Conditions · Decided (Claude, 2026-12-25, D2607)*
+
+**Question:** what does `br.if` select for `x == 0`, `x & 8` and `x < 0`? MIR had `cbz` and no `tbz`, though the
+encoder knew its pattern (D176).
+**Choice:** `cbz`/`cbnz`, `tbz`/`tbnz` of the bit, and `tbz`/`tbnz` of the top bit, as a new form `MTb(nz, sz, bit)`.
+A single bit is followed through what computed it — a shift by a constant, an extension from 32 bits, a truncation —
+to the register it came from. The case 0 of a `switch` is `cbz`.
+**Alternatives:** *a pass over MIR that rewrites `cmp`, `b.cond`* — it must first prove the flags have no other
+reader, which selection knows. *A bit of `x ^ y` or of `not x`* — left out until a program shows it.
+
+## D2611. `cbz` and `tbz` win unless the flags are already set
+*2026-12-25 · `a64/zero.sysl` (`compared`) · `aarch64.md` § Conditions · Decided (Claude, 2026-12-25, D2611)*
+
+**Question:** a comparison may have other readers (D2610). When is the branch still `b.cond`?
+**Choice:** by the instructions each adds at the branch. `cbz` and `tbz` add one, `cmp` or `tst` and `b.cond` two,
+and `b.cond` alone one. So the register form is chosen, except where the flags still hold this very comparison:
+the counts are equal there, and `b.cond` keeps no register alive to the branch and has the longer reach. A test of
+several bits is `tst` and `b.cond`, equal in count to `and` and `cbnz`, and needs no register for the result.
+**Alternatives:** *always the register form* — it extends a live range for nothing. *`cbz` in a chain* — a chain has
+one branch, and `cbz` cannot be conditional on flags.
+
+## D2612. Selection ignores the range of `tbz`; the encoder extends it
+*2026-12-25 · `a64/encode.sysl` (`resolve`) · `aarch64.md` § Encoding · Decided (Claude, 2026-12-25, D2612)*
+
+**Question:** `tbz` reaches 32 KiB each way, a thirty-second of `cbz`'s range. Should selection avoid it in a large
+function?
+**Choice:** no. The encoder turns one that does not reach into its opposite over a `b`, two instructions, which is
+what `tst` and `b.cond` would have been. It is never worse in size, and only the layout knows the distance.
+**Alternatives:** *an estimate of the function's size at selection* — wrong in both directions. *A pass before the
+encoder that puts `tst` and `b.cond` back* — the same two instructions, and it would have to know the flags are free.

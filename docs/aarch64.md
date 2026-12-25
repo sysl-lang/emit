@@ -282,7 +282,8 @@ The selection rules cover, among others:
 | `rem` | `sdiv`/`udiv` + `msub` |
 | `div`, `rem` by a constant | a multiplication and shifts, `smulh`/`umulh` at 64 bits (`mir.md § Division by a constant`) |
 | `mul.high.s`, `mul.high.u` | `smulh`, `umulh` at 64 bits; at 32 the `x` product shifted |
-| `cmp.*` feeding `br.if` | `cmp` + `b.cond`, or `cbz`/`cbnz` against zero, or `tbz`/`tbnz` for one bit |
+| `cmp.*` feeding `br.if` | `cmp` + `b.cond`; `cbz`/`cbnz` for equality with 0, `tbz`/`tbnz` for one bit or the sign (§ Conditions) |
+| `cmp.*` of an `and` with 0 | `tst` |
 | `and`, `or`, `not` of comparisons, as a condition | `cmp`, then `ccmp`/`ccmn`/`fccmp` for each further one (§ Conditions) |
 | `cmp.*` feeding `select` | `cmp` + `csel`; `select` of 1/0 is `cset`, of x/x+1 is `csinc` |
 | `ext`, `trunc` | `sxtb`/`uxtb`/…, or free (a 32-bit write zeroes the upper half) |
@@ -319,6 +320,17 @@ A comparison joins only if it waits for its one user, so it is pure: what loads,
 floating-point flag never runs early. Integer comparisons that several `select`s and branches of one block read
 are made once, before the first, and stay in the flags while nothing else writes them; so a wide `select` is one
 `cmp` and a `csel` for each limb. **Decided (Claude, 2026-12-25, D2610).**
+
+An `and` that waits and is compared with 0 is `tst`, of a logical immediate or of two registers. `tst` clears C,
+which `cmp` with 0 sets, so only equality and the signed orders are read after one; `x > 0` unsigned is `x != 0`
+first, and `x < 0` and `x >= 0` unsigned are left to `cmp`. No `ccmp` tests bits, so a `tst` goes first in a chain
+where it can, and is an `and` and a `ccmp` where it cannot. **Decided (Claude, 2026-12-25, D2606).**
+
+A branch on a comparison with 0 reads the register: `cbz` or `cbnz` for equality, `tbz` or `tbnz` for one bit of an
+`and` and for the sign (`slt`, `sge`). The bit is found through a shift by a constant, an extension from 32 bits
+and a truncation. These write no flags and need no instruction before them. The branch stays `b.cond` where the
+flags already hold the comparison for an earlier reader, where several bits are tested (`tst`), and in a chain.
+**Decided (Claude, 2026-12-25, D2607, D2611).**
 
 ### Extensions
 
@@ -547,7 +559,7 @@ taken target is next is inverted, and one with neither next is followed by a `b`
 
 Branch ranges: `b`/`bl` ±128 MiB, `b.cond`/`cbz` ±1 MiB, `tbz` ±32 KiB. A conditional branch that cannot
 reach becomes its inverse over a `b`, repeated to a fixed point (lengths only grow); a `b` that cannot
-reach, in a function over 128 MiB, is refused (D176).
+reach, in a function over 128 MiB, is refused (D176). Selection uses `tbz` without regard to its range (D2612).
 
 ## Mach-O
 
