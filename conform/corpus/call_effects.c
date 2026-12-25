@@ -8,13 +8,6 @@
 static int32_t table[4] = {3, 5, 7, 11};
 static int32_t made;
 
-static void show(const char *name, int32_t v) {
-    put_str(name);
-    putchar(' ');
-    put_i32(v);
-    put_nl();
-}
-
 __attribute__((const, noinline)) static int32_t square(int32_t a) {
     return a * a;
 }
