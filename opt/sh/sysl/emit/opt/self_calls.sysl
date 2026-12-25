@@ -1,0 +1,720 @@
+module sh.sysl.emit.opt
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
+import sh.sysl.emit.ir.*
+
+// Self calls (`docs/optimizer.md § (c) Loops`, D2583–D2588): a call a function makes of itself, whose answer
+// is the function's own or is only joined to numbers on its way there, is another trip of a loop.
+//
+//     func @f(%n: i32) -> i32 {              func @f(%n: i32) -> i32 {
+//         %c = cmp.slt %n, i32 2                 %v, %acc = loop 'f (%n.1 = %n, %acc.1 = i32 0) -> (i32, i32) {
+//         if %c { ret %n }                           %c = cmp.slt %n.1, i32 2
+//         %1 = sub.poison.s %n, i32 1                if %c { break 'f %n.1, %acc.1 }
+//         %a = call @f(%1)                 =>        %1 = sub.poison.s %n.1, i32 1
+//         %2 = sub.poison.s %n, i32 2                %a = call @f(%1)
+//         %b = call @f(%2)                           %2 = sub.poison.s %n.1, i32 2
+//         %s = add.poison.s %a, %b                   %acc.2 = add.wrap %acc.1, %a
+//         ret %s                                     continue 'f %2, %acc.2
+//     }                                          }
+//                                                %r = add.wrap %acc, %v
+//                                                ret %r
+//                                            }
+//
+// **Which calls** (D2583, D2584). From the call there is one way to a `ret`: branches that do not choose, `yield`s and
+// `break`s are followed. On it stand only
+//
+// - operations that have no effect and do not read the answer, which are done before the next trip begins;
+// - the **joins** of the answer: `add`, `mul`, `and`, `or`, `xor`, `min`, `max` with a value that is not made
+//   of the answer, or a `sub` of one from it, on integers, in a mode that wraps or gives poison;
+// - ends of slots, which every trip makes for itself, and `assume`s, which are dropped.
+//
+// Then the `ret` gives the answer. A load, a store, a call, a division that may trap or any other effect after
+// the call keeps it a call: the callee would then run after what it ran before.
+//
+// **The joins** of one function are of one kind (sums and differences; products; one bitwise operation; one
+// `min` or `max`). What they join is gathered in a value the loop carries, which starts as the number that
+// changes nothing, and is joined to what the last trip gives. That adds the same numbers in another order, so
+// the gathering is done in the mode that wraps (D2585): where no sum of the program overflowed, the wrapped
+// total is that total, and where one did the program's answer was poison, which any number refines. A
+// mode that traps, or tells of overflow, says something of each step, and floating-point sums depend on
+// their order, so neither is a join. Calls whose joins are of a kind fewer of the function's calls have stay calls.
+//
+// **Which functions** (D2586, D2587). One trip's memory is the next one's, so no slot's address may leave the
+// function, by a call, a store or as a number, and there is no `alloca` and no struct passed by value.
+// Where a struct is given back in memory, its place is a parameter as any other. An activation's slots begin
+// as bytes nobody wrote, and so do a trip's: every slot is ended before each `continue`. Without that a
+// `load.indet` of a slot not written yet would read what the last trip stored, and poison that was stored is
+// read as poison, not as some value.
+//
+// Not a `weak` function, whose name may come to mean another body; not a variadic one, whose further arguments a
+// trip cannot change; and not an `inline.never` one that calls what this module does not define, which may
+// be a function that returns twice (D2470), to a trip that is gone. An exported function
+// keeps its name and its signature, so it is taken as any other.
+
+// How many operations the way from a call to its `ret` may hold.
+val SELF_STEPS: usize = 32
+
+// One join of a call's answer: the operation that gathers, over what was gathered and `other`.
+private struct Join
+    op: Op
+    other: ValueId
+    loc: LocId
+
+// A self call that is a trip, and the way from it to the `ret`.
+private struct SelfTrip
+    call: InstId
+    // What each block parameter and each region's result on the way stands for, by `ValueId`.
+    stands: Map[u32, u32]
+    // The operations on the way that do not read the answer, in order.
+    moved: Buf[InstId]
+    joins: Buf[Join]
+    // The kind its joins are of, or `None` where the answer is given as it is.
+    kind: Option[Op]
+    // The places of every operation on the way, the call's first.
+    locs: Buf[LocId]
+
+    // The value `v` stands for at the call or on the way.
+    of(self, v: ValueId) -> u32 = self.stands.get(u32(v)) match
+        Some(w) -> w
+        None -> u32(v)
+
+    // `to` stands for what `v` does.
+    takes(*self, to: ValueId, v: ValueId)
+        val w = self.of(v)
+
+        self.stands.put(u32(to), w)
+end SelfTrip
+
+// Whether a sum in mode `m` may be made in another order: it wraps, or gives poison where it overflows.
+private reorders(m: Ovf) -> bool = m match
+    OvWrap -> true
+    OvPoison(_) -> true
+    _ -> false
+
+// Where `op` joins a number to the answer, `first` saying the answer is its first operand: the kind it is of, which is
+// the operation that joins what was gathered to the last answer, and the operation that gathers the number.
+join_of(op: Op, first: bool) -> Option[(Op, Op)] = op match
+    OpArith(k, m) ->
+        if !reorders(m) then None
+        else k match
+            ArAdd -> Some((OpArith(ArAdd, OvWrap), OpArith(ArAdd, OvWrap)))
+            ArSub -> if first then Some((OpArith(ArAdd, OvWrap), OpArith(ArSub, OvWrap))) else None
+            ArMul -> Some((OpArith(ArMul, OvWrap), OpArith(ArMul, OvWrap)))
+    OpBit(k) -> Some((OpBit(k), OpBit(k)))
+    OpMinMax(k) -> Some((OpMinMax(k), OpMinMax(k)))
+    _ -> None
+
+// The number of integer type `t` that joins of kind `kind` leave everything as it is with.
+join_identity(m: &Module, kind: Op, t: TypeId) -> ConstId = kind match
+    OpArith(ArMul, _) -> m.const_int(t, 1)
+    OpBit(BwAnd) -> m.const_int(t, -1)
+    OpMinMax(MmMinU) -> m.const_int(t, -1)
+    OpMinMax(MmMinS) -> signed_edge(m, t, -1)
+    OpMinMax(MmMaxS) -> signed_edge(m, t, 0)
+    _ -> m.const_int(t, 0)
+
+// `v`, 0 or -1, with its sign bit the other way: the least signed number of type `t`, or the greatest.
+private signed_edge(m: &Module, t: TypeId, v: i64) -> ConstId
+    val bits = m.int_bits(t)
+    val w = int_words(bits, v)
+    val at = usize((bits - 1) / 64)
+
+    w[at] = w[at] ^ (u64(1) << u64((bits - 1) % 64))
+    m.constant(CInt(t, w))
+
+// Where operation `i` stands in its block.
+private place_in_block(f: &Function, i: InstId) -> usize
+    val is = f.block_at(f.inst_at(i).block).insts
+
+    for k in 0..<is.len()
+        if is[k] == i then return k
+
+    panic(s"internal error (a bug in EMIT): an operation of @${f.name} is not in its block")
+
+// The way from call `call` of `f` to its `ret`, where the call is a trip (D2584).
+private trip_of(m: &Module, f: &Function, call: InstId) -> Option[SelfTrip]
+    val c = f.inst_at(call)
+    var t = SelfTrip(call, map(), buf(), buf(), None, buf())
+    // Every value made of the answer, and the ones that are the answer as joined so far.
+    var made: Buf[u32] = buf()
+    var now: Buf[u32] = buf()
+
+    for r in 0..<c.nresults
+        made.push(u32(c.result(r)))
+        now.push(u32(c.result(r)))
+
+    t.locs.push(c.loc)
+
+    var b = c.block
+    var k = place_in_block(f, call) + 1
+
+    for _ in 0..<SELF_STEPS
+        val i = f.block_at(b).insts[k]
+        val x = f.inst_at(i)
+
+        t.locs.push(x.loc)
+
+        x.op match
+            OpRet ->
+                if usize(x.args_len) != now.len() then return None
+
+                for a in 0..<x.args_len
+                    if t.of(f.arg(i, a)) != now[usize(a)] then return None
+
+                return Some(t)
+            OpBr ->
+                val s = f.succ(i, 0)
+                val vs = f.succ_args(s)
+
+                for a in 0..<vs.len
+                    t.takes(f.block_at(s.block).param(u32(a)), vs[a])
+
+                b = s.block
+                k = 0
+            OpYield ->
+                val h = f.region_at(f.block_at(b).region).parent.unwrap()
+
+                for a in 0..<x.args_len
+                    t.takes(f.inst_at(h).result(a), f.arg(i, a))
+
+                b = f.inst_at(h).block
+                k = place_in_block(f, h) + 1
+            OpBreak(r) ->
+                val h = f.region_at(r).parent.unwrap()
+
+                for a in 0..<x.args_len
+                    t.takes(f.inst_at(h).result(a), f.arg(i, a))
+
+                b = f.inst_at(h).block
+                k = place_in_block(f, h) + 1
+            // The next trip begins with every slot ended, this one among them.
+            OpSlotEnd(_) -> k += 1
+            OpAssume -> k += 1
+            _ ->
+                if !pure_op(m, f, i) then return None
+
+                var reads: u32 = 0
+                var at: u32 = 0
+
+                for a in 0..<x.args_len
+                    if made.contains(t.of(f.arg(i, a)))
+                        reads += 1
+                        at = a
+
+                if reads == 0 then t.moved.push(i)
+                else
+                    // One operand is the whole answer so far, and the other owes it nothing.
+                    if reads != 1 || x.args_len != 2 || now.len() != 1 || t.of(f.arg(i, at)) != now[0] || m.int_bits(f.type_of(x.result(0))) == 0 then return None
+
+                    val j = join_of(x.op, at == 0)
+
+                    if j.is_none() then return None
+
+                    val (kind, gathers) = j.unwrap()
+
+                    if t.kind.is_some() && t.kind.unwrap() != kind then return None
+
+                    t.kind = Some(kind)
+                    t.joins.push(Join(gathers, f.arg(i, 1 - at), x.loc))
+                    made.push(u32(x.result(0)))
+                    now[0] = u32(x.result(0))
+
+                k += 1
+    end for
+
+    None
+end trip_of
+
+// Whether the trips of `f` may share one activation (D2586, D2587).
+trips_share(m: &Module, f: &Function) -> bool
+    val s = m.sig_at(f.sig)
+
+    if f.linkage == LkWeak || s.variadic then return false
+
+    for a in 0..<s.params.len()
+        if s.attr(a) is PaByval(_) then return false
+
+    for q in 0..<f.insts.len()
+        val i = InstId(u32(q))
+        val x = f.inst_at(i)
+
+        // A region-holding operation this pass does not know could hold a `continue` it cannot see.
+        if x.nregions != 0 && !is_structured(x.op) then return false
+
+        val shares = x.op match
+            OpAlloca(_) -> false
+            OpStackSave -> false
+            OpStackRestore -> false
+            // Two activations' slots are two addresses, and here is one that a number tells of.
+            OpPtrAddr -> !names_slot(m, f, f.arg(i, 0))
+            OpCall(g) -> f.inline != InlNever || (m.func_at(g).is_defined() && m.func_at(g).linkage != LkWeak)
+            OpCallIndirect(_) -> f.inline != InlNever
+            _ -> true
+
+        if !shares then return false
+
+    for a in escapes_of(m, f)
+        if usize(a) < f.slots.len() then return false
+
+    true
+end trips_share
+
+// Whether pointer `v` of `f` is into one of its slots, as its definition says.
+private names_slot(m: &Module, f: &Function, v: ValueId) -> bool
+    val a = alloc_key(m, f, v)
+
+    a != NONE && usize(a) < f.slots.len()
+
+// The self calls of `f`, function `k` of `m`, that are trips, by `InstId`, and the kind of their joins, `None` where
+// none joins anything; or nothing where there is none.
+private trips_of(m: &Module, f: &Function, k: usize) -> Option[(Buf[Option[SelfTrip]], Option[Op])]
+    val none: Option[SelfTrip] = None
+    val out = buf_filled(f.insts.len(), none)
+    // How many calls have joins of each kind, in the order the kinds are met.
+    var kinds: Buf[(Op, u32)] = buf()
+    var any = false
+
+    for q in 0..<f.insts.len()
+        val i = InstId(u32(q))
+
+        f.inst_at(i).op match
+            OpCall(g) -> if g.ix() == k then out[q] = trip_of(m, f, i)
+            // The promise of a `noalias` parameter ends where the target of a `tail call` begins, and would
+            // last through the trips.
+            OpTailCall(g) ->
+                if g.ix() == k && f.noalias.is_empty()
+                    var t = SelfTrip(i, map(), buf(), buf(), None, buf())
+
+                    t.locs.push(f.inst_at(i).loc)
+                    out[q] = Some(t)
+            _ -> ()
+
+        if out[q].is_none() then continue
+
+        any = true
+
+        out[q].unwrap().kind match
+            Some(kind) ->
+                var found = false
+
+                for j in 0..<kinds.len()
+                    val (o, n) = kinds[j]
+
+                    if o == kind
+                        kinds[j] = (o, n + 1)
+                        found = true
+
+                if !found then kinds.push((kind, 1))
+            None -> ()
+
+    if !any then return None
+
+    // The kind most of them have, the first met of those that tie.
+    var best: Option[Op] = None
+    var most: u32 = 0
+
+    for (o, n) in kinds
+        if n > most
+            best = Some(o)
+            most = n
+
+    for q in 0..<out.len()
+        if out[q].is_some() && out[q].unwrap().kind.is_some() && out[q].unwrap().kind.unwrap() != best.unwrap() then out[q] = None
+
+    Some((out, best))
+end trips_of
+
+// What of `f` a path still reaches when each trip ends its block.
+private struct Ways
+    f: &Function
+    trips: Buf[Option[SelfTrip]]
+    // By `BlockId`, whether a path reaches it; by `RegionId`, whether one leaves it by a `yield` or a `break`;
+    // by `InstId`, whether one goes on after a structured operation; and whether one reaches a `ret`.
+    blocks: Buf[bool]
+    left: Buf[bool]
+    falls: Buf[bool]
+    returns: bool
+
+    region(*self, r: RegionId)
+        var work: Buf[BlockId] = buf()
+
+        self.reach(self.f.region_at(r).entry(), &work)
+
+        while !work.is_empty()
+            val b = work.pop().unwrap()
+
+            for i in self.f.block_at(b).insts
+                if !self.past(i, &work) then break
+
+    private reach(*self, b: BlockId, work: *Buf[BlockId])
+        if self.blocks[b.ix()] then return
+
+        self.blocks[b.ix()] = true
+        work.push(b)
+
+    // Whether a path goes from operation `i` to the one after it in its block.
+    private past(*self, i: InstId, work: *Buf[BlockId]) -> bool
+        val x = self.f.inst_at(i)
+
+        if self.trips[i.ix()].is_some() then return false
+
+        if x.nregions > 0
+            var out = x.op == OpIf && x.nregions == 1
+
+            for j in 0..<x.nregions
+                self.region(x.region(j))
+
+                if self.left[x.region(j).ix()] then out = true
+
+            self.falls[i.ix()] = out
+            return out
+
+        x.op match
+            OpYield -> self.left[self.f.block_at(x.block).region.ix()] = true
+            OpBreak(r) -> self.left[r.ix()] = true
+            OpRet -> self.returns = true
+            _ -> ()
+
+        for j in 0..<x.succ_len
+            self.reach(self.f.succ(i, j).block, work)
+
+        true
+    end past
+end Ways
+
+// Writes `f` again as a loop.
+private struct Looper
+    m: &Module
+    f: &Function
+    g: &Function
+    trips: Buf[Option[SelfTrip]]
+    ways: Ways
+    // Which parameters some trip changes; the loop carries those, then what is gathered.
+    carried: Buf[bool]
+    // By `SlotId`, whether the function takes the slot's address: any other holds nothing.
+    named: Buf[bool]
+    // The loop's region, and what this trip has gathered, or `NONE`.
+    around: RegionId
+    acc: u32
+    // By original `ValueId`, `BlockId` and `RegionId`, what each became.
+    vals: Buf[u32]
+    blocks: Buf[u32]
+    regions: Buf[u32]
+    // The block being written.
+    at: BlockId
+
+    value(*self, v: ValueId) -> ValueId
+        if self.vals[v.ix()] != NONE then return ValueId(self.vals[v.ix()])
+
+        val made = self.f.value_at(v).def match
+            DConst(c) -> self.g.constant(c, self.f.type_of(v))
+            _ -> panic(s"@${self.f.name}: value ${u32(v)} is used before it is defined")
+
+        self.vals[v.ix()] = u32(made)
+        made
+
+    values(*self, vs: []const ValueId) -> Buf[ValueId]
+        var out: Buf[ValueId] = buf()
+
+        for v in vs
+            out.push(self.value(v))
+
+        out
+
+    bind(*self, v: ValueId, to: ValueId)
+        val name = self.f.value_at(v).name
+
+        if name != "" then self.g.name_value(to, name)
+
+        self.vals[v.ix()] = u32(to)
+
+    // Original region `sr` written into `dr`: its blocks a path still reaches, each made first, `entry` the
+    // first where it is made already with its parameters bound.
+    region(*self, sr: RegionId, dr: RegionId, entry: Option[BlockId])
+        self.regions[sr.ix()] = u32(dr)
+
+        for sb in self.f.region_at(sr).blocks
+            if !self.ways.blocks[sb.ix()]
+                // Dead, or on the way of a trip, whose `continue` has the places of what stood there.
+                drop_block_locs(self.g, self.f, sb)
+                continue
+
+            if entry.is_some() && sb == self.f.region_at(sr).entry()
+                self.blocks[sb.ix()] = u32(entry.unwrap())
+                continue
+
+            val blk = self.f.block_at(sb)
+            var ts: Buf[TypeId] = buf()
+
+            for k in 0..<blk.nparams
+                ts.push(self.f.type_of(blk.param(k)))
+
+            val db = self.g.block(dr, ts.view(), blk.name)
+
+            self.blocks[sb.ix()] = u32(db)
+
+            for k in 0..<blk.nparams
+                self.bind(blk.param(k), self.g.block_at(db).param(k))
+
+        for sb in blocks_in_order(self.f, sr)
+            if !self.ways.blocks[sb.ix()] then continue
+
+            var goes = true
+
+            self.at = BlockId(self.blocks[sb.ix()])
+
+            for i in self.f.block_at(sb).insts
+                if goes then goes = self.inst(i) else self.deleted(i)
+    end region
+
+    // Operation `i`, which no path reaches any more, is deleted with what it holds (D1474).
+    deleted(*self, i: InstId)
+        val x = self.f.inst_at(i)
+
+        self.g.drop_loc(x.loc)
+
+        for k in 0..<x.nregions
+            for b in self.f.region_at(x.region(k)).blocks
+                drop_block_locs(self.g, self.f, b)
+
+    // Original operation `i` written at the end of the block being written; whether what follows it is.
+    inst(*self, i: InstId) -> bool
+        val x = self.f.inst_at(i)
+
+        self.trips[i.ix()] match
+            Some(t) ->
+                self.again(t)
+                return false
+            None -> ()
+
+        val args = self.values(self.f.args(i))
+
+        if x.op == OpRet
+            if self.acc != NONE then args.push(ValueId(self.acc))
+
+            self.g.inst(self.at, OpBreak(self.around), args.view(), [], [], 0, "", x.loc)
+            return true
+
+        val op = x.op match
+            OpBreak(r) -> OpBreak(RegionId(self.regions[r.ix()]))
+            OpContinue(r) -> OpContinue(RegionId(self.regions[r.ix()]))
+            o -> o
+        var succs: Buf[(BlockId, []const ValueId)] = buf()
+        var keep: Buf[Buf[ValueId]] = buf()
+        var ts: Buf[TypeId] = buf()
+
+        for k in 0..<x.succ_len
+            val s = self.f.succ(i, k)
+            val sa = self.values(self.f.succ_args(s))
+
+            keep.push(sa)
+            succs.push((BlockId(self.blocks[s.block.ix()]), sa.view()))
+
+        for k in 0..<x.nresults
+            ts.push(self.f.type_of(x.result(k)))
+
+        val label = if x.nregions == 0 then "" else self.f.region_at(x.region(0)).label
+        val at = self.at
+        val j = self.g.inst(at, op, args.view(), ts.view(), succs.view(), x.nregions, label, x.loc)
+
+        for k in 0..<x.nresults
+            self.bind(x.result(k), self.g.inst_at(j).result(k))
+
+        for k in 0..<x.nregions
+            self.region(x.region(k), self.g.inst_at(j).region(k), None)
+
+        self.at = at
+
+        // Nothing falls out of an operation every path of which leaves the function or goes round.
+        if x.nregions > 0 && !self.ways.falls[i.ix()]
+            self.g.inst(at, OpUnreachable, [], [], [], 0, "", x.loc)
+            return false
+
+        true
+    end inst
+
+    // Trip `t` written at the end of the block being written: what stood between the call and the `ret`, what
+    // its joins gather, the end of every slot, and the `continue`. None of what is written before the ends
+    // reads memory, so all of them may stand last. A slot the program has ended already is ended twice, which is
+    // ending it once.
+    again(*self, t: SelfTrip)
+        var stood: Map[u32, u32] = map()
+        var next: Buf[ValueId] = buf()
+
+        for k in 0..<self.carried.len()
+            if self.carried[k] then next.push(self.value(self.f.arg(t.call, u32(k))))
+
+        for i in t.moved
+            val x = self.f.inst_at(i)
+            var args: Buf[ValueId] = buf()
+            var ts: Buf[TypeId] = buf()
+
+            for a in self.f.args(i)
+                args.push(self.on_the_way(t, stood, a))
+
+            for k in 0..<x.nresults
+                ts.push(self.f.type_of(x.result(k)))
+
+            val j = self.g.inst(self.at, x.op, args.view(), ts.view(), [], 0, "", x.loc)
+
+            for k in 0..<x.nresults
+                stood.put(u32(x.result(k)), u32(self.g.inst_at(j).result(k)))
+                self.g.name_value(self.g.inst_at(j).result(k), self.f.value_at(x.result(k)).name)
+
+        if self.acc != NONE
+            var acc = ValueId(self.acc)
+
+            for q in t.joins
+                val other = self.on_the_way(t, stood, q.other)
+
+                acc = self.g.inst_at(self.g.inst(self.at, q.op, [acc, other], [self.g.type_of(acc)], [], 0, "", q.loc)).result(0)
+
+            next.push(acc)
+
+        val loc = self.g.fuse_all(t.locs.view())
+
+        for q in 0..<self.named.len()
+            if self.named[q] then self.g.inst(self.at, OpSlotEnd(SlotId(u32(q))), [], [], [], 0, "", loc)
+
+        self.g.inst(self.at, OpContinue(self.around), next.view(), [], [], 0, "", loc)
+    end again
+
+    // What value `v`, read on the way of trip `t`, is in the function being written, `stood` holding what the
+    // operations on the way before it gave.
+    private on_the_way(*self, t: SelfTrip, stood: Map[u32, u32], v: ValueId) -> ValueId
+        val w = t.of(v)
+
+        stood.get(w) match
+            Some(to) -> ValueId(to)
+            None -> self.value(ValueId(w))
+end Looper
+
+// Function `k` of `pm`'s module with the self calls that are trips made a loop, or `None` where it has none.
+self_calls_func(pm: &Manager, k: usize) -> Option[&Function]
+    val m = pm.m
+    val f = pm.func(k)
+    var any = false
+
+    for x in f.insts
+        if x.op == OpCall(FuncId(u32(k))) || x.op == OpTailCall(FuncId(u32(k))) then any = true
+
+    if !any || !trips_share(m, f) then return None
+
+    val found = trips_of(m, f, k)
+
+    if found.is_none() then return None
+
+    val (trips, kind) = found.unwrap()
+    val s = m.sig_at(f.sig)
+    val entry = f.block_at(f.entry())
+    var carried: Buf[bool] = buf_filled(s.params.len(), false)
+
+    for t in trips
+        t match
+            Some(x) ->
+                for a in 0..<carried.len()
+                    if f.arg(x.call, u32(a)) != entry.param(u32(a)) then carried[a] = true
+            None -> ()
+
+    var ways = Ways(f, trips, buf_filled(f.blocks.len(), false), buf_filled(f.regions.len(), false), buf_filled(f.insts.len(), false), false)
+
+    ways.region(f.body())
+
+    val g = new_function(f.name, f.sig, f.linkage, s.params.view())
+
+    g.inherit(f)
+
+    var named: Buf[bool] = buf_filled(f.slots.len(), false)
+
+    for q in f.slots
+        g.slot(q.name, q.size, q.align)
+
+    for x in f.insts
+        x.op match
+            OpAddr(q) -> named[q.ix()] = true
+            _ -> ()
+
+    var inits: Buf[ValueId] = buf()
+    var takes: Buf[TypeId] = buf()
+    var gives: Buf[TypeId] = buf()
+
+    gives.extend(s.results.view())
+
+    for a in 0..<carried.len()
+        g.name_value(g.param(u32(a)), f.value_at(entry.param(u32(a))).name)
+
+        if carried[a]
+            inits.push(g.param(u32(a)))
+            takes.push(s.params[a])
+
+    kind match
+        Some(o) ->
+            inits.push(g.constant(join_identity(m, o, s.results[0]), s.results[0]))
+            takes.push(s.results[0])
+            gives.push(s.results[0])
+        None -> ()
+
+    val around = g.inst(g.entry(), OpLoop, inits.view(), gives.view(), [], 1, "self", NOWHERE)
+    val r = g.inst_at(around).region(0)
+    val first = g.block(r, takes.view(), "")
+    var p = Looper(m, f, g, trips, ways, carried, named, r, NONE, buf_filled(f.values.len(), NONE), buf_filled(f.blocks.len(), NONE), buf_filled(f.regions.len(), NONE), first)
+    var at: u32 = 0
+
+    for a in 0..<carried.len()
+        if carried[a]
+            p.bind(entry.param(u32(a)), g.block_at(first).param(at))
+            at += 1
+        else p.vals[entry.param(u32(a)).ix()] = u32(g.param(u32(a)))
+
+    if kind.is_some()
+        p.acc = u32(g.block_at(first).param(at))
+        g.name_value(g.block_at(first).param(at), "acc")
+
+    p.region(f.body(), r, Some(first))
+
+    // The answer of the last trip, joined to what the ones before it gathered.
+    if !ways.returns then g.inst(g.entry(), OpUnreachable, [], [], [], 0, "", NOWHERE)
+    else
+        var out: Buf[ValueId] = buf()
+
+        for a in 0..<s.results.len()
+            out.push(g.inst_at(around).result(u32(a)))
+
+        kind match
+            Some(o) ->
+                var places: Buf[LocId] = buf()
+
+                for t in trips
+                    t match
+                        Some(x) ->
+                            for q in x.joins
+                                places.push(q.loc)
+                        None -> ()
+
+                val total = g.inst(g.entry(), o, [g.inst_at(around).result(1), out[0]], [s.results[0]], [], 0, "", g.fuse_all(places.view()))
+
+                out[0] = g.inst_at(total).result(0)
+            None -> ()
+
+        // Where the function returns is where its `ret`s did.
+        var rets: Buf[LocId] = buf()
+
+        for x in f.insts
+            if x.op == OpRet && ways.blocks[x.block.ix()] then rets.push(x.loc)
+
+        g.inst(g.entry(), OpRet, out.view(), [], [], 0, "", g.fuse_all(rets.view()))
+
+    Some(g)
+end self_calls_func
+
+// Every function of `m` with its self calls that are trips made loops, in place, each rewrite validated (D1380); a
+// refusal is a bug in EMIT and stops the program with its message.
+self_calls(m: &Module)
+    val pm = manager(m)
+
+    pm.validation = validation_on()
+
+    val e = run_pass(pm, "selfcalls")
+
+    if e != "" then panic(e)
