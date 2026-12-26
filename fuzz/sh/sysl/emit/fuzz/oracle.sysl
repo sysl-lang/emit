@@ -7,11 +7,11 @@ import sysl.process.{capture, Exited, Signalled, TimedOut}
 import sh.sysl.emit.ir.{Module, parse_module, verify_text}
 import sh.sysl.emit.interp.{run_func, Options, Outcome, EReturned, EExited, ETrapped, EUndefined, EInconclusive, EError,
     FuncRun, Behaviours, enumerate, included, InProved, InUnknown, InRefuted, Judged, JRefines, JDiffers, JUnknown, CHOICE_BUDGET}
-import sh.sysl.emit.opt.{OptLevel, O0, O1, opt_level_name}
-import sh.sysl.emit.backend.{Stage, StInput, StPromoted, StLooped, StRotated, StCarried, StUnrolled, StVectorised, StSpread, StRewritten, StPacked, StLegalised, StShared, StLegalRewritten, StFlattened}
+import sh.sysl.emit.opt.{OptLevel, O0, O1, O2, opt_level_name, module_phase, validation_on, validation_off}
+import sh.sysl.emit.backend.{Stage, StInput, StPromoted, StLooped, StRotated, StCarried, StUnrolled, StVectorised, StSpread, StRewritten, StPacked, StLegalised, StShared, StLegalRewritten, StFlattened, StSelected, StHoisted, StAllocated}
 import sh.sysl.emit.a64.{Checks, MirModule, PReg,
-    compile_with, allocate_module, finalize_module, run_mir, run_alloc, run_final, MEnd, MReturned, MTrapped, MError, brk_kind,
-    encode_module, text_code_with, emit_reloc, emit_pointer, a64_target, print_mir}
+    compile_with, final_with, AllocModule, run_mir, run_alloc, run_final, MEnd, MReturned, MTrapped, MError, brk_kind,
+    encode_module, text_code_with, emit_reloc, emit_pointer, a64_target, print_mir, address_costs}
 import sh.sysl.emit.obj.{assemble, write_emit, read_emit}
 import sh.sysl.emit.ld.{Sdk, Dylib, find_sdk, libsystem, link, Input, LinkOptions, write_exe, ExeOptions}
 
@@ -20,10 +20,12 @@ import sh.sysl.emit.ld.{Sdk, Dylib, find_sdk, libsystem, link, Input, LinkOption
 // enumerating its choice points (`interp/…/choice.sysl`) up to `Oracle.budget` runs. Every other run
 // must give an outcome of that set:
 //
-// - the interpreter at every IR stage of `-O0` and `-O1` (the input, after `promote`, `rotate` and
-//   `egraph`, after legalisation, after the back session and after flattening), enumerated, the stage's
-//   set included in the reference set; then one run at random under each of `Oracle.seeds` seeds;
-// - the MIR interpreter on the selected, the allocated and the final MIR of each level;
+// - the interpreter at every IR stage of `-O0`, `-O1` and `-O2` (the input, after the module phase where the level
+//   runs it (`Oracle.whole`), after each of the optimiser's passes, after legalisation, after the back session and
+//   after flattening), enumerated, the stage's set included in the reference set; then one run at random under
+//   each of `Oracle.seeds` seeds;
+// - the MIR interpreter on the selected, the hoisted (above `-O0`), the allocated and the final MIR of each level, by
+//   the pipeline `cmit` itself runs (`final_with`), so that what it does to MIR is run too;
 // - the program natively, linked by EMIT's linker with a `@main` that prints the result, at each level.
 //   A native trap is a signal, which says no kind, so it is held to "a trap".
 //
@@ -115,6 +117,10 @@ struct Oracle
     // The same hand on an enumerated stage's set (its run's name, its set), so a test can plant an
     // outcome in a set beside a first run that agrees.
     plant_set: Option[&Fn(string, Behaviours) -> Behaviours] = None
+    // The levels whose run starts with the module phase, as `cmit` compiles a unit: calls inlined, absorbed and
+    // summarised, and what nothing reaches removed. A level not among them compiles the functions as they are, so
+    // a call stays one and a helper is optimised on its own (D2745).
+    whole: Buf[OptLevel] = buf()
 
 // Every level and every run, with `native` for the native ones.
 full_oracle(native: Option[Native]) -> Oracle
@@ -122,7 +128,12 @@ full_oracle(native: Option[Native]) -> Oracle
 
     ls.push(O0)
     ls.push(O1)
-    Oracle(2, ls, true, native)
+    ls.push(O2)
+
+    var o = Oracle(2, ls, true, native)
+
+    o.whole.push(O2)
+    o
 
 hex64(x: u64) -> string = "0x" + fmt.hex(x)
 
@@ -215,45 +226,66 @@ private ir_stage(s: Stage) -> string = s match
     StFlattened -> "flattened IR"
     _ -> ""
 
-// Program `text` run at level `l` everywhere `o` says, each run added to `runs`.
-private run_level(text: string, l: OptLevel, o: Oracle, runs: Buf[Seen])
+// Module `m` through the module phase at level `l`, in place, at the target's costs, every step validated and the
+// result verified, as `cmit --validate` runs it; the refusal, or "". `@fuzz` is kept for the interpreter to run,
+// since the phase would make it part of `@main`, its one caller.
+whole_phase(m: &Module, l: OptLevel, validate: bool = true) -> string
+    for f in m.funcs
+        if f.name == "fuzz" then f.used = true
+
+    val r = module_phase(m, l, address_costs(), validation = if validate then validation_on() else validation_off())
+
+    if r.refused != "" then return r.refused
+
+    val v = verify_text(m)
+
+    if v == "" then "" else "the IR verifier refuses the IR after the module phase: " + v
+
+// Program `text` run at level `l` everywhere `o` says, each run added to `runs`, each rewrite validated where
+// `validate`.
+private run_level(text: string, l: OptLevel, o: Oracle, validate: bool, runs: Buf[Seen])
     val lv = opt_level_name(l)
     val m = parse_module(text, 64) match
         Ok(m) -> m
         Err(d) ->
             runs.push(Seen(s"${lv} parse", "error: " + d.message))
             return
+    val see = (name: string, m: &Module) ->
+        val set = interp_set(m, o)
+
+        runs.push(Seen(s"${lv} ${name}", outcome_line(set.runs[0].outcome), Some(set)))
+
+        for k in 0..<o.seeds
+            runs.push(Seen(s"${lv} ${name}, freeze seed ${k + 1}", outcome_line(interp_run(m, true, u64(k + 1), o.max_steps))))
+
+    if o.whole.contains(l)
+        val refused = whole_phase(m, l, validate)
+
+        if refused != ""
+            runs.push(Seen(s"${lv} module phase", "refused: " + refused))
+            return
+
+        see("whole IR", m)
+
     val hook: &Fn(Stage, MirModule, Buf[Buf[PReg]]) = (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) ->
         val name = ir_stage(s)
 
-        if name != "" && !(s == StInput && l != O0)
-            val set = interp_set(mm.m, o)
+        if name != "" && !(s == StInput && l != O0) then see(name, mm.m)
 
-            runs.push(Seen(s"${lv} ${name}", outcome_line(set.runs[0].outcome), Some(set)))
+        if !o.mir then return
 
-            for k in 0..<o.seeds
-                runs.push(Seen(s"${lv} ${name}, freeze seed ${k + 1}", outcome_line(interp_run(mm.m, true, u64(k + 1), o.max_steps))))
+        s match
+            StSelected -> runs.push(Seen(s"${lv} selected MIR", mend_line(run_mir(mm, "fuzz", []))))
+            StHoisted -> runs.push(Seen(s"${lv} hoisted MIR", mend_line(run_mir(mm, "fuzz", []))))
+            StAllocated -> runs.push(Seen(s"${lv} allocated MIR", mend_line(run_alloc(AllocModule(mm, r), "fuzz", []))))
+            _ -> ()
 
-    val mm = compile_with(m, Checks(true, Some(hook), l)) match
-        Ok(mm) -> mm
+    // The whole pipeline `cmit` runs, the MIR's own passes among it: constants made again and taken out of loops, and
+    // the blocks put in order.
+    val fm = final_with(m, Checks(true, Some(hook), l, validate)) match
+        Ok(fm) -> fm
         Err(e) ->
             runs.push(Seen(s"${lv} compile", "refused: " + e))
-            return
-
-    if o.mir then runs.push(Seen(s"${lv} selected MIR", mend_line(run_mir(mm, "fuzz", []))))
-
-    val am = allocate_module(mm) match
-        Ok(a) -> a
-        Err(e) ->
-            runs.push(Seen(s"${lv} allocation", "refused: " + e))
-            return
-
-    if o.mir then runs.push(Seen(s"${lv} allocated MIR", mend_line(run_alloc(am, "fuzz", []))))
-
-    val fm = finalize_module(am) match
-        Ok(f) -> f
-        Err(e) ->
-            runs.push(Seen(s"${lv} frame", "refused: " + e))
             return
 
     if o.mir then runs.push(Seen(s"${lv} final MIR", mend_line(run_final(fm, "fuzz", []))))
@@ -276,6 +308,12 @@ selected_mir(text: string, l: OptLevel) -> string
     val m = parse_module(text, 64) match
         Ok(m) -> m
         Err(d) -> return "error: " + d.message
+
+    // As `full_oracle` has it compiled.
+    if l == O2
+        val e = whole_phase(m, l)
+
+        if e != "" then return "refused: " + e
 
     compile_with(m, Checks(true, None, l)) match
         Ok(mm) -> print_mir(mm)
@@ -307,12 +345,16 @@ judge(text: string, o: Oracle) -> Judgment
         ETrapped(_, _) -> ()
         _ -> return Judgment(VInvalid, want, buf(), "the reference run is not an outcome: " + want)
 
+    // A program of more choices than are run stays undecided whatever a stage does, and validation would run each of
+    // its functions through all it can for every pass, minutes a program: it is compiled and run without (D2745).
+    val validate = !wanted.unknown.contains("choice budget")
+
     if want == "ret poison" then return Judgment(VInvalid, want, buf(), "the reference run returned poison")
 
     var runs: Buf[Seen] = buf()
 
     for l in o.levels
-        run_level(text, l, o, runs)
+        run_level(text, l, o, validate, runs)
 
     // The first thing that could not be decided, or "".
     var unknown = if wanted.complete() then "" else "the reference set is incomplete: " + wanted.unknown

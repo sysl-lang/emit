@@ -11764,6 +11764,9 @@ made still refute what lies outside them when the other side is complete, and th
 "in the set" for a target's runs, which the fuzzer reports.
 **Why:** a budget makes the cost of a comparison bounded and the same on every machine, and the
 reason keeps "we did not look" apart from "we looked and it holds".
+**Note (2026-12-26, with D2745):** translation validation's sets before a rewrite, which are no use incomplete, now end at
+the first reason and after 200,000 operations in all (`within`, `SET_STEPS`); the set after a rewrite is walked as before,
+since it still refutes. One program the fuzzer wrote had taken five minutes of validation.
 
 ## D1436. Inclusion: an outcome outside a complete set is a refutation; anything undecided is unknown
 *2026-12-17 · `interpreter.md` § What a comparison checks · `choice.sysl` (`included`, `outcome_refines`) · Decided (Claude, 2026-12-17, D1436)*
@@ -20525,3 +20528,62 @@ that only declares such a function learns at the call.
 **Choice:** C17, said outright. With the `c23` programs the corpus holds both editions, whichever is the default.
 **Alternatives:** *Each program in both editions* — twice the runs, of code that lowers alike but for the rules `cmit`'s own tests hold in each edition;
 the outside suites run every program in both. *The default* — C17 would then be run by no program.
+
+## D2745. The fuzzer's `-O2` is the driver's: the module phase, then the whole pipeline
+*2026-12-25 · `interpreter.md` § The fuzzer · `fuzz/…/oracle.sysl` (`whole_phase`, `run_level`) · Decided (Claude, 2026-12-25, D2745)*
+
+**Question:** the oracle compiled function by function and stopped at the frame. Inlining, the summaries and the direct calls
+of the module phase, and the hoisting and block order of the back end, were run by the driver alone. What is `-O2` here?
+**Choice:** what a user gets. `-O2` starts with the validated module phase, whose IR is a stage of its own, and each level
+runs the pipeline to its end, with the hoisted MIR a stage. `@fuzz` is marked `used`, since every interpreter starts there.
+`-O1` keeps to functions, and `--whole` gives it the phase too. A program whose reference has more choices than are run is
+compiled without validation: it stays undecided whatever a stage does, and validation took minutes of each.
+**Alternatives:** *the phase at both levels always* — a pass is then never seen on a function that was not inlined.
+*A separate run with the phase* — twice the time for one more stage.
+
+## D2746. The fuzzer's loops over arrays are run before they are written
+*2026-12-25 · `interpreter.md` § The fuzzer · `fuzz/…/gen_strips.sysl` · Decided (Claude, 2026-12-25, D2746)*
+
+**Question:** the vectoriser asks for counters near the ends of their type, steps other than one, limits it cannot read, and
+places that may overlap. How are such loops written with no undefined behaviour and no loop that never ends?
+**Choice:** a counter is drawn freely and run by the generator (`Count.trips`). One that overflows in a mode that makes that
+poison, or makes more than 48 trips, is drawn again. The places of each access are then chosen from the trips' own numbers,
+so each lies in its object, at any small distance from the one before.
+**Alternatives:** *mask each index*, as other accesses do — the vectoriser reads no stride through a mask. *Only counts from
+zero up* — leaves out the cases the pass gets wrong.
+
+## D2747. Functions that call themselves count down a number they are given
+*2026-12-25 · `interpreter.md` § The fuzzer · `fuzz/…/gen_calls.sysl` · Decided (Claude, 2026-12-25, D2747)*
+
+**Question:** how does the fuzzer write recursion that ends?
+**Choice:** such a function takes a depth, returns where it is zero and passes on less; its callers pass a small constant. Its
+calls are the last thing done, or joined by an operation to what is returned, or two in one body. A budget over nested loops
+and calls bounds how often a call runs.
+**Alternatives:** *the step limit alone* — programs that reach it are not compared.
+
+## D2748. Vectors are a type every family may meet, and weights are text on the operation
+*2026-12-25 · `interpreter.md` § The fuzzer · `fuzz/…/gen_lanes.sysl`, `prog.sysl` (`TVec`) · Decided (Claude, 2026-12-25, D2748)*
+
+**Question:** are vector values a family apart?
+**Choice:** one family makes their operations, and the values then cross calls, arms and loops as any other, observed through
+their bits with each NaN lane made one. Weights are any numbers, 0 and the largest among them: they are advice, so none may
+change what a program does. The reducer takes them away as a step.
+**Alternatives:** *vectors only inside their family* — never carried by a loop, spilled or passed.
+
+## D2749. What the fuzzer reaches is counted by the passes
+*2026-12-25 · `interpreter.md` § The fuzzer · `fuzz/…/reach.sysl` · Decided (Claude, 2026-12-25, D2749)*
+
+**Question:** how is it known that a generator reaches a pass?
+**Choice:** `emit-fuzz reach` compiles seeds and prints each pass's own count of rewrites per thousand programs, and in how
+many programs. A test holds each above zero.
+**Alternatives:** *line coverage* — says a pass ran, not that it rewrote.
+
+## D2750. The flags a C library routine raises break no promise of its callers
+*2026-12-25 · `ir.md` § Effects · `interp/…/promise.sysl` (`raised`) · bug fix (found by the fuzzer) · Decided (Claude, 2026-12-25, D2750)*
+
+**Question:** `frem.ignore` is legalised into a call of `fmod`, whose host routine raises `invalid` for an infinity. A caller
+without `fpenv` was then said to have changed the environment. Which side is wrong?
+**Choice:** the interpreter. The operation it stands for observes no flag, so flags a known routine raises join the state each
+call in progress is held to, unless its function has `fpenv`.
+**Alternatives:** *give the callers `fpenv`* — every function with an `frem` would lose its summary for flags nobody reads.
+*Clear the flags after the routine* — one that does read them would then see too few.

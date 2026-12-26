@@ -1,0 +1,458 @@
+module sh.sysl.emit.fuzz
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.rng
+import sh.sysl.emit.ir.{parse_module, print_module, verify_text}
+import sh.sysl.emit.backend.{Stage, StCarried, StLooped, StUnrolled, StVectorised, StSpread, StRewritten}
+import sh.sysl.emit.opt.{OptLevel, O1, O2}
+import sh.sysl.emit.a64.{Checks, MirModule, PReg, compile_with}
+
+// What the generator writes for `-O2` (D2746–D2748): loops over arrays (`gen_strips.sysl`), functions that call
+// themselves and loops that call one that only computes (`gen_calls.sysl`), vectors (`gen_lanes.sysl`) and weights. Each
+// is shown to be made, and to be rewritten by the pass it is there for, in the IR the pass leaves.
+
+private only(f: string) -> Config = Config(3, 24, 3, f)
+
+// The programs of family `f` alone from the first `n` seeds.
+private programs(f: string, n: u64) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for seed in 0..<n
+        out.push(print_prog(generate(seed, only(f)), true))
+
+    out
+
+// How many of `texts` hold `w`.
+private with_word(texts: Buf[string], w: string) -> u32
+    var n: u32 = 0
+
+    for t in texts
+        if t.contains(w) then n += 1
+
+    n
+
+private each_is_in(texts: Buf[string], words: []const string)
+    for w in words
+        assert_eq(s"${w}: ${with_word(texts, w) > 0}", s"${w}: true")
+
+// The IR of program `text` as stage `at` of a compile at `l` leaves it.
+private stage_ir(text: string, l: OptLevel, at: Stage) -> string
+    val out: Buf[string] = buf()
+    val hook: &Fn(Stage, MirModule, Buf[Buf[PReg]]) = (s: Stage, mm: MirModule, r: Buf[Buf[PReg]]) ->
+        if s == at then out.push(print_module(mm.m))
+
+    val m = parse_module(text, 64).unwrap()
+
+    // What a function only computes is known from the module phase.
+    if l == O2 then assert_eq(whole_phase(m, l), "")
+
+    compile_with(m, Checks(true, Some(hook), l, false)).unwrap()
+    out[0]
+
+// -- counters -----------------------------------------------------------------------------------------
+
+private count_of(n: u32, start: u128, sub: bool, by: u128, mode: string, cc: string, bound: u128, top: bool, on_next: bool) -> string =
+    Count(n, start, sub, by, mode, cc, bound, top, on_next).trips() match
+        None -> "none"
+        Some(at) ->
+            var out: Buf[string] = buf()
+
+            for i in at
+                out.push(s"${i}")
+
+            out.join(" ")
+
+@test
+shapes_a_counter_is_run_as_the_loop_will_run_it()
+    assert_eq(count_of(32, 0, false, 1, "wrap", "eq", 3, false, true), "0 1 2")
+    // Tested on the trip's own number, the last trip is made; at the top it is not.
+    assert_eq(count_of(32, 0, false, 1, "wrap", "eq", 3, false, false), "0 1 2 3")
+    assert_eq(count_of(32, 0, false, 1, "wrap", "eq", 3, true, false), "0 1 2")
+    assert_eq(count_of(32, 3, false, 1, "wrap", "eq", 3, true, false), "")
+    assert_eq(count_of(32, 6, true, 2, "wrap", "ule", 0, false, true), "6 4 2")
+    assert_eq(count_of(32, 0, false, 3, "wrap", "sge", 7, false, true), "0 3 6")
+
+@test
+shapes_a_counter_wraps_only_where_its_mode_does()
+    // Past the end of an `i8`, unsigned and signed.
+    assert_eq(count_of(8, 254, false, 1, "wrap", "eq", 1, false, true), "254 255 0")
+    assert_eq(count_of(8, 254, false, 1, "poison.s", "eq", 1, false, true), "254 255 0")
+    assert_eq(count_of(8, 254, false, 1, "poison.u", "eq", 1, false, true), "none")
+    assert_eq(count_of(8, 126, false, 1, "poison.u", "eq", 129, false, true), "126 127 128")
+    assert_eq(count_of(8, 126, false, 1, "poison.s", "eq", 129, false, true), "none")
+    assert_eq(count_of(8, 1, true, 1, "poison.u", "eq", 255, false, true), "none")
+    assert_eq(count_of(8, 129, true, 1, "poison.s", "eq", 127, false, true), "none")
+    // The step after the last test is made on no trip, so it may overflow.
+    assert_eq(count_of(8, 126, false, 1, "poison.s", "eq", 127, false, false), "126 127")
+
+@test
+shapes_a_counter_that_goes_on_is_refused()
+    assert_eq(count_of(32, 0, false, 2, "wrap", "eq", 5, false, true), "none")
+    assert(count_of(32, 0, false, 1, "wrap", "eq", 48, false, true) != "none")
+    assert_eq(count_of(32, 0, false, 1, "wrap", "eq", 49, false, true), "none")
+
+@test
+shapes_the_comparisons_of_a_counter()
+    // -1 and 1 of 8 bits.
+    for (cc, want) in [("eq", false), ("ne", true), ("slt", true), ("sle", true), ("sgt", false), ("sge", false), ("ult", false), ("ule", false), ("ugt", true), ("uge", true)]
+        assert_eq(s"${cc}: ${holds(cc, 255, 1, 8)}", s"${cc}: ${want}")
+
+    for (cc, want) in [("eq", true), ("ne", false), ("slt", false), ("sle", true), ("sgt", false), ("sge", true), ("ult", false), ("ule", true), ("ugt", false), ("uge", true)]
+        assert_eq(s"${cc}: ${holds(cc, 7, 7, 8)}", s"${cc}: ${want}")
+
+    assert(signed_value(128, 8) == -128)
+    assert(signed_value(127, 8) == 127)
+    assert(signed_value(~u128(0), 128) == -1)
+
+private gen_of(seed: u64) -> Gen = Gen(rng(seed, 0x5eed), only("strip"), one_width(64), buf(), buf(), buf())
+
+private one_width(n: u32) -> Buf[u32]
+    var ws: Buf[u32] = buf()
+
+    ws.push(n)
+    ws
+
+// Of the counters drawn: every width, both ways, steps past one, starts and ends at the ends of the type, across them,
+// no trips, one, and the most there are.
+@test
+shapes_counters_reach_every_edge()
+    var seen: Buf[string] = buf()
+    val note = (what: string) ->
+        if !seen.contains(what) then seen.push(what)
+
+    for seed in 0u64..<1500
+        var g = gen_of(seed)
+        val (c, at) = choose_count(&g)
+        val m = low_mask(c.n)
+
+        assert(at.len() <= MOST_TRIPS)
+        note(s"i${c.n}")
+        note(c.mode)
+        note(c.cc)
+        note(if c.top then "top" else if c.on_next then "next" else "own")
+
+        if at.is_empty()
+            note("no trips")
+            continue
+
+        if at.len() == 1 then note("one trip")
+
+        if at.len() > 40 then note("many trips")
+
+        val by = signed_value((c.step(at[0]).0 -% at[0]) & m, c.n)
+
+        note(if by > 0 then "up" else "down")
+
+        if by > 1 || by < -1 then note("steps past one")
+
+        for k in 1..<at.len()
+            if by > 0 && at[k] < at[k - 1] then note("past the unsigned end")
+
+            if by > 0 && signed_value(at[k], c.n) < signed_value(at[k - 1], c.n) then note("past the signed end")
+
+        if c.bound == low_mask(c.n - 1) then note("to the signed maximum")
+
+        if c.bound == m then note("to the unsigned maximum")
+
+    for w in ["i8", "i16", "i32", "i64", "wrap", "poison.s", "poison.u", "eq", "sge", "uge", "sgt", "ugt", "sle", "ule", "slt", "ult", "top", "next", "own",
+        "no trips", "one trip", "many trips", "up", "down", "steps past one", "past the unsigned end", "past the signed end", "to the signed maximum", "to the unsigned maximum"]
+        assert_eq(s"${w}: ${seen.contains(w)}", s"${w}: true")
+
+// -- loops over arrays ---------------------------------------------------------------------------------
+
+@test
+shapes_loops_over_arrays_have_every_part()
+    val all = programs("strip", 150)
+
+    each_is_in(all, ["loop 's", "= load i8,", "= load i16,", "= load i32,", "= load i64,", "= load f32,", "= load f64,", "    store ", "load.indet ",
+        "load.volatile i64, ", "load.volatile ptr, ", "= ext.s i64, ", "= ext.u i64, ", "= neg.wrap ", "fadd.reassoc ", "= itof.s ", "= mul.poison.s ", "= add.poison.s ",
+        "= select ", "= min.", "= max.", "= xor ", "align 1", "align 2", "align 4", "align 8"])
+
+@test
+shapes_loops_over_arrays_nest()
+    val all = programs("nest", 40)
+
+    each_is_in(all, ["loop 'o", "loop 's"])
+
+    // One inside the other: the outer one's own end comes after the inner one starts.
+    var inside = false
+
+    for t in all
+        val parts = t.split("loop 'o")
+
+        if parts.len > 1 && parts[1].split("continue 'o")[0].contains("loop 's") then inside = true
+
+    assert(inside)
+
+// Two places of one object are at every small distance from each other, so what one trip stores another reads.
+@test
+shapes_accesses_lie_at_every_small_distance()
+    var seen: Buf[i64] = buf()
+
+    for seed in 0u64..<4000
+        var g = gen_of(seed)
+        val at: Buf[u128] = buf()
+        var objs: Buf[Obj] = buf()
+
+        at.push(0)
+        at.push(1)
+        objs.push(Obj("g", "", None, 256, 8, false, None))
+
+        var s = Strip(&g, Count(64, 0, false, 1, "wrap", "eq", 2, false, true), at, None)
+
+        s.track(TInt(8), objs, false) match
+            Some(t) -> s.tracks.push(t)
+            None -> ()
+
+        val first = s.near
+        val _ = s.track(TInt(8), objs, false)
+
+        if !seen.contains(s.near - first) then seen.push(s.near - first)
+
+    for d in -16i64..16
+        assert_eq(s"${d}: ${seen.contains(d)}", s"${d}: true")
+
+// Every program is one the reference defines, and ends within its steps.
+@test
+shapes_every_one_is_defined_and_ends()
+    val o = Oracle(0, buf(), false, None)
+
+    for f in ["strip", "nest", "recur", "table", "lanes"]
+        for seed in 0u64..<150
+            val j = judge(print_prog(generate(seed, only(f)), true), o)
+
+            if j.verdict == VInvalid || j.verdict == VInconclusive then assert_eq(s"${f} seed ${seed}: ${j.first}", "")
+
+// A `fill` ends its slot first in half of them, and never one a loop being written has a pointer into.
+@test
+shapes_a_slot_a_loop_points_into_is_not_ended()
+    val ends = (held: bool) ->
+        var g = gen_of(3)
+        var n: u32 = 0
+
+        g.objs.push(Obj("", "s0", None, 64, 8, false, None))
+
+        if held then g.held.push("s0")
+
+        for _ in 0..<60
+            g.fill()
+
+        for i in g.cur
+            if i.form == "slot.end $s0" then n += 1
+
+        (n, u32(g.cur.len()))
+    val (some, _) = ends(false)
+    val (none, made) = ends(true)
+
+    assert(some > 10)
+    assert_eq(none, 0)
+    assert(made >= 60)
+
+    // A program whose loop held a pointer into a slot that a `fill` in the loop would have ended.
+    assert(judge(print_prog(generate(2280, default_config()), true), Oracle(0, buf(), false, None)).verdict != VInvalid)
+
+// What the vectoriser makes of them: registers of each kind of lane, a sum of floats that may be reordered, and a test
+// of overlap before the loop, which nothing else here compares addresses for.
+@test
+shapes_loops_over_arrays_are_vectorised()
+    // A seed whose loop takes registers of each kind of lane; one that adds up the lanes of a sum that may be reordered
+    // (more additions than the program has); one that tests how far apart two pointers lie before it begins, which
+    // nothing else here compares addresses for; and one that turns the lanes of a loop that counts down.
+    for (seed, w) in [(9u64, "<16 x i8>"), (10, "<8 x i16>"), (2, "<4 x i32>"), (90, "<2 x i64>"), (62, "<4 x f32>"), (116, "<2 x f64>"),
+        (2, "vec.splat "), (15, "vec.extract "), (2, "= ptr.addr "), (15, "vec.shuffle ")]
+        val t = print_prog(generate(seed, only("strip")), true)
+
+        assert(!t.contains("vec."), "a loop over arrays has no vector of its own")
+        assert_eq(s"${seed} ${w}: ${stage_ir(t, O2, StVectorised).contains(w)}", s"${seed} ${w}: true")
+
+    val t = print_prog(generate(15, only("strip")), true)
+
+    assert(stage_ir(t, O2, StVectorised).split("= fadd.reassoc ").len > t.split("= fadd.reassoc ").len)
+
+// `spread` writes loops several trips at a time, or whole.
+@test
+shapes_loops_over_arrays_are_spread()
+    var more: u32 = 0
+    var fewer: u32 = 0
+
+    for t in programs("strip", 40)
+        val before = stage_ir(t, O2, StVectorised).split("loop '").len
+
+        if stage_ir(t, O2, StSpread).split("loop '").len > before then more += 1
+
+        // The session takes away a loop whose every trip was written out before it.
+        if stage_ir(t, O2, StRewritten).split("loop '").len < before then fewer += 1
+
+    assert(more > 0)
+    assert(fewer > 0)
+
+// -- functions that call themselves --------------------------------------------------------------------
+
+// The lines of function `f` of `text`.
+private func_text(text: string, f: string) -> string
+    val parts = text.split(s"func @${f}(")
+
+    if parts.len < 2 then "" else parts[1].split("\n}")[0]
+
+@test
+shapes_self_calls_are_made_and_made_loops()
+    var calls: u32 = 0
+    var gone: u32 = 0
+    var gathered: u32 = 0
+    var kept: u32 = 0
+    var twice: u32 = 0
+
+    for t in programs("recur", 60)
+        val after = stage_ir(t, O1, StLooped)
+
+        for k in 1..4
+            val f = s"f${k}"
+            val (a, b) = (func_text(t, f), func_text(after, f))
+            val call = s"call @${f}("
+
+            if !a.contains(call) then continue
+
+            calls += 1
+
+            if a.split(call).len == 3 then twice += 1
+
+            // One call fewer, and a loop whose carried number is joined after it where there was one.
+            if b.split(call).len < a.split(call).len
+                gone += 1
+
+                if b.split("loop '")[0] != b && !a.contains(s"= ${call}") then kept += 1
+
+                if b.contains(" = loop '") && b.contains(", %") then gathered += 1
+            else
+                kept += 1
+
+    assert(calls >= 60)
+    assert(twice > 0)
+    assert(gone >= 20)
+    assert(gathered > 0)
+    assert(kept > 0)
+
+// Each function that calls itself passes on less than it was given, and ends.
+@test
+shapes_a_function_that_calls_itself_counts_down()
+    for seed in 0u64..<60
+        val p = generate(seed, only("recur"))
+
+        for f in p.funcs.view()[1..<p.funcs.len()]
+            val text = func_text(print_prog(p, false), f.name)
+
+            if text.contains(s"call @${f.name}(") then assert(text.contains("= cmp.ule ") && (text.contains("= sub.poison.u ") || text.contains("= sub.wrap ")), text)
+
+// -- a loop that calls a function that only computes ---------------------------------------------------
+
+@test
+shapes_a_table_is_unrolled()
+    var changed: u32 = 0
+
+    for t in programs("table", 60)
+        if stage_ir(t, O2, StCarried) != stage_ir(t, O2, StUnrolled) then changed += 1
+
+    assert(changed > 0)
+
+// -- vectors --------------------------------------------------------------------------------------------
+
+@test
+shapes_every_vector_operation_is_made()
+    each_is_in(programs("lanes", 200), ["vec.splat ", "vec.insert ", "vec.extract ", "vec.shuffle ", "= load <", "    store %v", "bitcast i128, ", "bitcast i64, ", "bitcast <",
+        "<16 x i8>", "<8 x i8>", "<8 x i16>", "<4 x i16>", "<4 x i32>", "<2 x i32>", "<3 x i32>", "<2 x i64>", "<4 x f32>", "<2 x f64>", "<2 x f32>", "<3 x f32>",
+        "= ext.s <", "= ext.u <", "= trunc.wrap <", "= cmp.", "= fcmp.", "= select ", "= shl.mod ", "= shr.s.mod ", "= shr.u.mod ", "= min.", "= max.", "= mul.wrap ",
+        "= add.poison.s ", "= fadd ", "= fdiv ", "= fmin ", "= fsqrt ", "= neg.wrap ", "= abs.wrap ", "= not ", "load.indet <"])
+
+// Vectors cross calls, the arms of an `if`, and loops, where every family is written.
+@test
+shapes_vectors_cross_calls_and_arms()
+    var signature = false
+    var arm = false
+
+    for seed in 0u64..<400
+        for l in print_prog(generate(seed, default_config()), false).split("\n")
+            if l.starts_with("func @f") && l.contains(" x ") then signature = true
+
+            if l.contains("= if ") && l.contains(" x ") then arm = true
+
+    assert(signature)
+    assert(arm)
+
+@test
+shapes_a_vector_constant_is_written_lane_by_lane()
+    assert_eq(arg_text(AConst(TVec(4, 32, false), (u128(7) << 96) | 5)), "<4 x i32> [5, 0, 0, 7]")
+    assert_eq(arg_text(AConst(TVec(2, 64, true), 0x3ff0000000000000)), "<2 x f64> [0x3ff0000000000000, 0x0000000000000000]")
+    // One of more than 128 bits begins again at its first.
+    assert_eq(arg_text(AConst(TVec(3, 64, false), (u128(2) << 64) | 1)), "<3 x i64> [1, 2, 1]")
+    assert_eq(ty_text(TVec(2, 32, true)), "<2 x f32>")
+    assert_eq(ty_bits(TVec(3, 32, false)), 96)
+    assert_eq(ty_bits(TInt(13)), 13)
+    assert_eq(ty_bits(TF32), 32)
+    assert_eq(ty_bits(TPtr), 64)
+    assert(lane_ty(TVec(2, 64, true)) == TF64)
+    assert(lane_ty(TVec(2, 32, true)) == TF32)
+    assert(lane_ty(TVec(8, 8, false)) == TInt(8))
+    assert(lane_ty(TInt(9)) == TInt(9))
+
+// -- weights --------------------------------------------------------------------------------------------
+
+@test
+shapes_every_choosing_operation_has_weights()
+    var seen: Buf[string] = buf()
+
+    for seed in 0u64..<200
+        for l in print_prog(generate(seed, default_config()), false).split("\n")
+            if !l.contains(" weights(") then continue
+
+            val t = l.trim()
+            val kind = if t.starts_with("br.if") then "br.if" else if t.starts_with("br.label") then "br.label" else if t.starts_with("switch") then "switch" else "if"
+
+            if !seen.contains(kind) then seen.push(kind)
+
+            if l.contains("weights(0, ") && !seen.contains("0 first") then seen.push("0 first")
+
+            if l.contains("4294967295") && !seen.contains("the most") then seen.push("the most")
+
+    for w in ["br.if", "br.label", "switch", "if", "0 first", "the most"]
+        assert_eq(s"${w}: ${seen.contains(w)}", s"${w}: true")
+
+// -- what is reached --------------------------------------------------------------------------------------
+
+// Every pass rewrites something in the first two hundred programs, by its own count.
+@test
+shapes_every_pass_is_reached()
+    val to = Reached()
+
+    for seed in 0u64..<200
+        reach(print_prog(generate(seed, default_config()), true), O2, to)
+
+    for w in ["module: calls inlined", "module: functions absorbed", "module: indirect calls made direct", "module: functions removed", "module: loads folded",
+        "promote: functions rewritten", "selfcalls: functions rewritten", "rotate: functions rewritten", "carry: functions rewritten", "unroll: functions rewritten",
+        "vectorise: functions rewritten", "spread: functions rewritten", "egraph: functions rewritten", "carry: places", "unroll: loops", "vectorise: loops", "spread: loops whole",
+        "spread: loops several trips at a time", "slp: functions rewritten", "slp: blocks", "share: functions rewritten", "back: functions rewritten", "hoist: programs changed"]
+        assert_eq(s"${w}: ${to.count(w) > 0}", s"${w}: true")
+
+@test
+shapes_what_was_reached_is_counted()
+    val to = Reached()
+
+    to.add("a", 3)
+    to.add("b", 0)
+    to.add("a", 0)
+    to.add("a", 2)
+    assert_eq(to.count("a"), 5)
+    assert_eq(to.count("b"), 0)
+    assert_eq(to.count("c"), 0)
+    assert_eq(to.text(4), "  a: 1250 in 500\n  b: 0 in 0\n")
+
+@test
+shapes_a_weight_is_taken_away_by_the_reducer()
+    var insts: Buf[Inst] = buf()
+
+    insts.push(op(buf(), "br.if {0}, {B0}, {B1} weights(1, 9)", buf(), buf()))
+    insts.push(op(buf(), "br {B0}", buf(), buf()))
+    assert(unweighed(At(insts, 0, 0)))
+    assert_eq(insts[0].form, "br.if {0}, {B0}, {B1}")
+    assert(!unweighed(At(insts, 0, 0)))
+    assert(!unweighed(At(insts, 1, 0)))

@@ -1653,8 +1653,8 @@ skeleton pass, each pinning rule and each budget has its own tests. On top of th
    through slots and globals, no undefined behaviour by construction) with the interpreter as the
    oracle and a reducer. It runs each program at every level and compares. The same generator at
    small widths feeds level 3 synthesis. **Built (Claude, 2026-12-16, D1010–D1028)**: the member
-   `fuzz/` and the command `emit-fuzz` (`interpreter.md § The fuzzer`). Each program runs at `-O0`
-   and `-O1` through the interpreter at every stage, under `--freeze=random` too, then the MIR
+   `fuzz/` and the command `emit-fuzz` (`interpreter.md § The fuzzer`). Each program runs at `-O0`,
+   `-O1` and `-O2` (D2745) through the interpreter at every stage, under `--freeze=random` too, then the MIR
    interpreter and natively. Its first campaigns found and fixed D1025 and D1026.
 7. **Facts are tested as claims**: for each fact transfer function, exhaustively at small widths,
    every concrete value the operation can produce from operands satisfying their facts satisfies

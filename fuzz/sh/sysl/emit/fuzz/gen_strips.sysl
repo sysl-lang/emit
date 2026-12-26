@@ -1,0 +1,717 @@
+module sh.sysl.emit.fuzz
+
+import sysl.buf.{Buf, buf}
+
+// Loops over arrays (D2746), which the vectoriser, `spread`, `carry` and the loop phase act on: a counter or a pointer
+// that goes round some elements, loads and stores at an address that moves with it, arithmetic on what was loaded,
+// and values folded over the trips.
+//
+// **Their trips are counted here.** The generator chooses a counter's width, start, step, overflow mode, test and
+// limit, and then runs it (`Count.trips`): a loop that would go round more than `MOST_TRIPS` times, or that would
+// decide anything on a step that overflowed its mode, is another draw. So a counter may start and stop anywhere,
+// the ends of its type and the places where it wraps included, and the program is defined all the same.
+//
+// **Their addresses are placed here.** Knowing the counter on every trip, the generator knows the least and the greatest
+// address an access would have, and puts it in an object that holds both. Two accesses of one object are put a small
+// distance apart as often as not, so what one trip stores another loads.
+//
+// **What the optimiser knows is another matter.** A limit, a start or a base may be passed through a volatile slot
+// (`unknown`), after which no pass knows its value, nor what a pointer points into.
+
+// The most trips a loop over arrays makes: enough for a few rounds of the widest vectors, and few enough that such a loop
+// inside another ends soon.
+val MOST_TRIPS: usize = 48
+
+// `x`, of `n` bits, read signed.
+signed_value(x: u128, n: u32) -> i128 = if n < 128 && (x >> u128(n - 1)) & 1 == 1 then i128.wrap(x) - (i128(1) << i128(n)) else i128.wrap(x)
+
+// Whether `a cc b`, of `n` bits.
+holds(cc: string, a: u128, b: u128, n: u32) -> bool
+    val (sa, sb) = (signed_value(a, n), signed_value(b, n))
+
+    cc match
+        "eq" -> a == b
+        "ne" -> a != b
+        "slt" -> sa < sb
+        "sle" -> sa <= sb
+        "sgt" -> sa > sb
+        "sge" -> sa >= sb
+        "ult" -> a < b
+        "ule" -> a <= b
+        "ugt" -> a > b
+        _ -> a >= b
+end holds
+
+// A loop's counter: it starts at `start`, is stepped by `add.mode` or `sub.mode` of `by`, and the loop is left where
+// `seen cc bound` holds, `seen` the counter, or what it steps to where `on_next`; tested before the body where
+// `top`, and after it otherwise. Every number is of `n` bits.
+struct Count
+    n: u32
+    start: u128
+    sub: bool
+    by: u128
+    mode: string
+    cc: string
+    bound: u128
+    top: bool
+    on_next: bool
+
+    // What `i` steps to, and whether the step is within its mode.
+    step(self, i: u128) -> (u128, bool)
+        val m = low_mask(self.n)
+        val next = (if self.sub then i -% self.by else i +% self.by) & m
+        val (si, sb) = (signed_value(i, self.n), signed_value(self.by, self.n))
+        val exact = if self.sub then si - sb else si + sb
+        val fits = self.mode match
+            "poison.s" -> exact == signed_value(next, self.n)
+            "poison.u" -> if self.sub then i >= self.by else next >= i
+            _ -> true
+
+        (next, fits)
+
+    // The counter on each trip, or `None` where there are more than `MOST_TRIPS` or the loop would be left, or gone
+    // round again, on a number its mode makes poison.
+    trips(self) -> Option[Buf[u128]]
+        var out: Buf[u128] = buf()
+        var i = self.start
+
+        loop
+            if self.top && holds(self.cc, i, self.bound, self.n) then return Some(out)
+
+            if out.len() == MOST_TRIPS then return None
+
+            out.push(i)
+
+            val (next, fits) = self.step(i)
+
+            if !self.top
+                if self.on_next && !fits then return None
+
+                if holds(self.cc, if self.on_next then next else i, self.bound, self.n) then return Some(out)
+
+            if !fits then return None
+
+            i = next
+    end trips
+end Count
+
+// How far a counter may step.
+private val STEPS: [10]u32 = [1, 1, 1, 1, 1, 2, 3, 4, 5, 8]
+
+// A counter and its trips: any that ends, and one from 0 by 1 where sixteen draws gave none.
+choose_count(g: *Gen) -> (Count, Buf[u128])
+    for _ in 0..<16
+        val c = draw_count(g)
+
+        c.trips() match
+            Some(at) -> return (c, at)
+            None -> ()
+
+    val c = Count(64, 0, false, 1, "wrap", "eq", 1 + u128(g.below(40)), false, true)
+
+    (c, c.trips().unwrap())
+
+private draw_count(g: *Gen) -> Count
+    val wide = g.width_at_least(5)
+    val n = g.below(10) match
+        0 | 1 -> 8u32
+        2 -> 16
+        3 | 4 | 5 -> 32
+        6 | 7 | 8 -> 64
+        _ -> if wide > 64 then 64 else wide
+    val m = low_mask(n)
+    val up = g.chance(70)
+    val by = u128(STEPS[usize(g.below(10))])
+    val trips = u128(g.below(10) match
+        0 | 1 | 2 -> g.below(6)
+        3 | 4 | 5 | 6 -> 6 + g.below(20)
+        _ -> 24 + g.below(24))
+    val far = by * trips
+    val little = u128(g.below(6))
+
+    // Where it ends, or where it starts counting down: in the middle, or beside an end of the type.
+    val top_end = g.below(10) match
+        0 -> low_mask(n - 1) -% little
+        1 -> m -% little
+        2 -> little
+        3 -> (u128(1) << u128(n - 1)) +% little
+        _ -> far +% (if g.chance(60) then 0 else little)
+    val start = (if up then top_end -% far else top_end) & m
+    val top = g.chance(30)
+    val on_next = !top && g.chance(75)
+
+    // What the test sees where it should end.
+    val gone = if top || on_next then far else far -% by
+    val last = if up then start +% gone else start -% gone
+    val cc = g.below(6) match
+        0 | 1 -> "eq"
+        2 -> if up then "sge" else "sle"
+        3 -> if up then "uge" else "ule"
+        4 -> if up then "sgt" else "slt"
+        _ -> if up then "ugt" else "ult"
+    val slack = if cc == "eq" then 0 else u128(g.below(u64(by) + 1))
+    val bound = (if g.chance(4) then u128(g.rng.next_u64()) else if up then last -% slack else last +% slack) & m
+
+    // Up by `by` is `add` of it or `sub` of its negative, and down the other way round.
+    val sub = up == g.chance(15)
+
+    Count(n, start, sub, if sub == up then (u128(0) -% by) & m else by & m, ["wrap", "poison.s", "poison.u"][usize(g.below(3))], cc, bound, top, on_next)
+end draw_count
+
+// `a`, of a scalar type of whole bytes, as no pass knows it: stored in a slot and loaded volatile.
+unknown(g: *Gen, a: Arg) -> Arg
+    val t = arg_ty(a)
+    val bytes = ty_bits(t) / 8
+
+    if ty_bits(t) % 8 != 0 || (bytes & (bytes - 1)) != 0 || bytes > 8 then return a
+
+    var have = false
+
+    for s in g.slots
+        if s.name == "un" then have = true
+
+    if !have then g.slots.push(Slot("un", 8, 8))
+
+    val p = g.def(TPtr, false, "addr $un", buf(), buf())
+
+    g.emit(op(buf(), s"store.volatile {0}, {1}, align ${bytes}", buf(), two(a, p)))
+
+    g.def(t, false, s"load.volatile {T0}, {0}, align ${bytes}", one_ty(t), one(p))
+end unknown
+
+// Those of `objs` a loop over memory may be written over.
+arrays_of(objs: Buf[Obj]) -> Buf[Obj]
+    var out: Buf[Obj] = buf()
+
+    for o in objs
+        if o.scalar.is_none() && o.size >= 16 then out.push(o)
+
+    out
+
+// Where a loop's accesses of one kind go: `base`, and on each trip `by` bytes times the counter, read signed or not
+// and `plus` further on, beyond it; or a pointer the loop steps itself, by `by` bytes.
+struct Track
+    o: Obj
+    t: Ty
+    align: u32
+    base: Arg
+    by: i64
+    signed: bool = true
+    plus: u32 = 0
+    // The parameter a pointer the loop steps is, from `base`.
+    moving: Option[Val] = None
+
+// The types a loop's elements are of.
+private val LANES: [8]Ty = [TInt(8), TInt(8), TInt(16), TInt(32), TInt(32), TInt(64), TF32, TF64]
+
+// A value of a loop's body: never poison; its magnitude at most 2^`mag`, read signed, or for a float a whole number
+// of at most that, and 1000 where nothing is known, a NaN included.
+struct Lane
+    a: Arg
+    mag: u32
+
+private val ANY_FLOAT: u32 = 1000
+// Of a float as it was loaded: it may be a NaN, but one whose every bit the load gave, so it may be stored as it is.
+private val LOADED: u32 = 900
+
+private is_float(t: Ty) -> bool = t == TF32 || t == TF64
+
+private least(xs: Buf[i128]) -> i128
+    var out = xs[0]
+
+    for x in xs
+        if x < out then out = x
+
+    out
+
+private most(xs: Buf[i128]) -> i128
+    var out = xs[0]
+
+    for x in xs
+        if x > out then out = x
+
+    out
+
+// One loop over arrays being written.
+struct Strip
+    g: *Gen
+    count: Count
+    at: Buf[u128]
+    // The loop around it: its counter, as an `i64`, and how often it goes round.
+    outer: Option[(Arg, u32)]
+    tracks: Buf[Track] = buf()
+    pool: Buf[Lane] = buf()
+    counter: Option[Arg] = None
+    // Where the track before lies in its object, for the next to be put near.
+    near: i64 = 0
+    // The one type its elements are of, where they are: the vectoriser turns a loop of several widths down more often,
+    // and a float beside anything nearly always.
+    home: Option[Ty] = None
+
+    // The type of what is made next.
+    lane(*self) -> Ty = self.home match
+        Some(t) -> t
+        None -> LANES[usize(self.g.below(8))]
+
+    // A place for the accesses of a `t` in one of `from`, or `None` where the trips span more than there is.
+    track(*self, t: Ty, from: Buf[Obj], moving: bool) -> Option[Track]
+        val g = self.g
+        val size = i64(ty_bits(t) / 8)
+        val again = !self.tracks.is_empty() && g.chance(60)
+        val o = if again then self.tracks[usize(g.below(u64(self.tracks.len())))].o else from[usize(g.below(u64(from.len())))]
+        val every = size * i64([1, 1, 1, 1, 1, 2, 3][usize(g.below(7))]) * (if g.chance(15) then -1 else 1)
+        val signed = g.chance(60)
+        val plus = if g.chance(20) then u32(1 + g.below(3)) else 0u32
+        var where_: Buf[i128] = buf()
+
+        where_.push(0)
+
+        for k in 0..<self.at.len()
+            val v = if moving then i128(k) else
+                val i = (self.at[k] + u128(plus)) & low_mask(self.count.n)
+
+                if signed then signed_value(i, self.count.n) else if self.count.n == 64 then signed_value(i, 64) else i128(i)
+
+            if k == 0 then where_[0] = v * i128(every) else where_.push(v * i128(every))
+
+        // A row of the loop around it, a few elements on from the one before.
+        val row = if self.outer.is_some() && g.chance(60) then size * i64(g.below(9)) else 0
+        val (lo, hi) = (least(where_), most(where_))
+        val rows = self.outer match
+            Some((_, r)) -> row * i64(r - 1)
+            None -> 0
+        val spare = i128(o.size) - (hi - lo) - i128(size) - i128(rows)
+
+        if spare < 0 then return None
+
+        val free = i64(spare)
+
+        // Near the last one, or anywhere; at a multiple of its own size, or at any byte.
+        var place = if again && g.chance(75) then self.near + i64(g.below(41)) - 20 else i64(g.below(u64(free) + 1))
+
+        if g.chance(80) then place = place / size * size
+
+        if place < 0 then place = 0
+
+        if place > free then place = free / size * size
+
+        self.near = place
+
+        val even = place % size == 0 && every % size == 0 && row % size == 0
+        val align = if even && g.chance(80) then min_u32(u32(size), o.align) else 1u32
+        val b = g.base(o)
+        val off = i128(place) - lo
+        var p = if off == 0 then b else g.def2(TPtr, false, "ptr.add {0}, {1}", b, int_const(64, u128.wrap(off)))
+
+        self.outer match
+            Some((j, _)) ->
+                if row != 0
+                    val far = g.hidden2("mul.wrap {0}, {1}", j, int_const(64, u128(row)))
+
+                    p = g.def2(TPtr, false, "ptr.add {0}, {1}", p, far)
+            None -> ()
+
+        if g.chance(35) then p = unknown(g, p)
+
+        Some(Track(o, t, align, p, every, signed, plus, if moving then Some(g.fresh(TPtr)) else None))
+    end track
+
+    // The address `t` stands at on this trip.
+    address(*self, t: Track) -> Arg
+        val g = self.g
+
+        t.moving match
+            Some(v) -> return AVal(v)
+            None -> ()
+
+        var i = self.counter.unwrap()
+        val n = self.count.n
+
+        if t.plus > 0 then i = g.def2(TInt(n), false, "add.wrap {0}, {1}", i, int_const(n, u128(t.plus)))
+
+        if n < 64 then i = g.converted(if t.signed then "ext.s" else "ext.u", TInt(64), i)
+
+        val by = if t.by < 0 then -t.by else t.by
+        val far = if by & (by - 1) == 0 && g.chance(70) then g.def2(TInt(64), false, "shl.mod {0}, {1}", i, int_const(64, u128(log2(u32(by)))))
+        else g.def2(TInt(64), false, "mul.wrap {0}, {1}", i, int_const(64, u128(by)))
+
+        if t.by < 0
+            val back = g.def1(TInt(64), false, "neg.wrap {0}", far)
+
+            return g.def2(TPtr, false, "ptr.add {0}, {1}", t.base, back)
+
+        g.def2(TPtr, false, "ptr.add {0}, {1}", t.base, far)
+    end address
+
+    push(*self, a: Arg, mag: u32) = self.pool.push(Lane(a, mag))
+
+    load(*self, t: Track, p: Arg)
+        val g = self.g
+
+        // Bytes nobody wrote are read as some value; poison that was stored is poison, and frozen.
+        val indet = t.o.dirty || g.chance(15)
+        val x = g.def(t.t, false, s"load${if indet then ".indet" else ""} {T0}, {0}, align ${t.align}", one_ty(t.t), one(p))
+        val y = if t.o.stained then g.def1(t.t, false, "freeze {0}", x) else x
+
+        self.push(y, if is_float(t.t) then LOADED else int_bits(t.t) - 1)
+
+    store(*self, t: Track, p: Arg)
+        val g = self.g
+        val x = self.value(t.t)
+
+        // A NaN's bits are nobody's to say.
+        val y = if x.mag >= ANY_FLOAT && is_float(t.t) then g.canonical(x.a, t.t) else x.a
+
+        g.emit(op(buf(), s"store {0}, {1}, align ${t.align}", buf(), two(y, p)))
+
+    // A value of type `t`: one there is, one made from another type, or a constant.
+    value(*self, t: Ty) -> Lane
+        val g = self.g
+        var same: Buf[Lane] = buf()
+
+        for x in self.pool
+            if arg_ty(x.a) == t then same.push(x)
+
+        // The newest is what the body has been working toward.
+        if !same.is_empty() && g.chance(85) then return if g.chance(50) then same[same.len() - 1] else same[usize(g.below(u64(same.len())))]
+
+        if !self.pool.is_empty() && g.chance(80) then return self.turned(self.pool[usize(g.below(u64(self.pool.len())))], t)
+
+        if is_float(t) then return Lane(AConst(t, if t == TF64 then 0x3ff0000000000000 else 0x3f800000), 1)
+
+        val k = u128(g.below(100))
+
+        Lane(int_const(int_bits(t), k), if int_bits(t) > 8 then 7 else int_bits(t) - 1)
+    end value
+
+    // `x` as a value of type `t`.
+    private turned(*self, x: Lane, t: Ty) -> Lane
+        val g = self.g
+        val from = arg_ty(x.a)
+
+        if from == t then return x
+
+        val (n, m) = (int_bits(from), int_bits(t))
+
+        if n > 0 && m > 0
+            if n > m then return Lane(g.converted("trunc.wrap", t, x.a), min_u32(x.mag, m - 1))
+
+            return if g.chance(50) then Lane(g.converted("ext.s", t, x.a), x.mag) else Lane(g.converted("ext.u", t, x.a), n)
+
+        // As wide as the float or a little wider, a whole number rounds to one.
+        if n > 0 then return Lane(g.converted("itof.s", t, x.a), x.mag + 1)
+
+        if m > 0 then return Lane(g.converted(if g.chance(50) then "ftoi.s.sat" else "ftoi.u.sat", t, x.a), m - 1)
+
+        Lane(g.converted(if t == TF64 then "fext" else "ftrunc", t, x.a), if x.mag > 100 then ANY_FLOAT else x.mag)
+    end turned
+
+    // A new value of type `t` made of those there are.
+    make(*self, t: Ty)
+        val g = self.g
+        val x = self.value(t)
+        val y = self.value(t)
+
+        if is_float(t)
+            val (w, mag) = g.below(9) match
+                0 | 1 | 2 -> ("fadd {0}, {1}", max_u32(x.mag, y.mag) + 1)
+                3 -> ("fsub {0}, {1}", max_u32(x.mag, y.mag) + 1)
+                4 | 5 -> ("fmul {0}, {1}", x.mag + y.mag)
+                6 -> ("fmin {0}, {1}", max_u32(x.mag, y.mag))
+                7 -> ("fmax {0}, {1}", max_u32(x.mag, y.mag))
+                _ -> ("fdiv {0}, {1}", ANY_FLOAT)
+
+            if g.chance(15)
+                self.push(g.def1(t, false, if g.chance(50) then "fneg {0}" else "fabs {0}", x.a), if x.mag > 100 then ANY_FLOAT else x.mag)
+            else
+                // Past 2^100 a product may be an infinity, and the difference of two of those is a NaN.
+                self.push(g.def2(t, false, w, x.a, y.a), if mag > 100 then ANY_FLOAT else mag)
+
+            return
+
+        val n = int_bits(t)
+        val top = max_u32(x.mag, y.mag)
+        val safe = top + 1 <= n - 2
+        val mode = if safe && g.chance(70) then "poison.s" else "wrap"
+        val low = if mode == "wrap" then n - 1 else top + 1
+
+        g.below(14) match
+            0 | 1 | 2 -> self.push(g.def2(t, false, s"add.${mode} {0}, {1}", x.a, y.a), low)
+            3 | 4 -> self.push(g.def2(t, false, s"sub.${mode} {0}, {1}", x.a, y.a), low)
+            5 ->
+                val fits = x.mag + y.mag <= n - 2
+
+                self.push(g.def2(t, false, if fits then "mul.poison.s {0}, {1}" else "mul.wrap {0}, {1}", x.a, y.a), if fits then x.mag + y.mag else n - 1)
+            6 | 7 -> self.push(g.def2(t, false, ["and", "or", "xor"][usize(g.below(3))] + " {0}, {1}", x.a, y.a), min_u32(top + 1, n - 1))
+            8 -> self.push(g.def2(t, false, ["min.s", "max.s", "min.u", "max.u"][usize(g.below(4))] + " {0}, {1}", x.a, y.a), min_u32(top + 1, n - 1))
+            9 -> self.push(g.def2(t, false, "shl.mod {0}, {1}", x.a, int_const(n, u128(g.below(u64(n))))), n - 1)
+            10 -> self.push(g.def2(t, false, if g.chance(50) then "shr.s.mod {0}, {1}" else "shr.u.mod {0}, {1}", x.a, int_const(n, u128(g.below(u64(n))))), n - 1)
+            11 -> self.push(g.def1(t, false, ["neg.wrap {0}", "abs.wrap {0}", "not {0}"][usize(g.below(3))], x.a), n - 1)
+            _ ->
+                val c = g.def2(TInt(1), false, s"cmp.${CCS[usize(g.below(10))]} {0}, {1}", x.a, y.a)
+                val z = self.value(t)
+
+                self.push(g.def(t, false, "select {0}, {1}, {2}", buf(), three(c, x.a, z.a)), max_u32(x.mag, z.mag))
+    end make
+end Strip
+
+// A value folded over the trips: the operation, what it starts as, and its parameter.
+private struct Fold
+    t: Ty
+    // The operation and its mode, `pick.CC` for a minimum or a maximum written as a comparison and a `select`.
+    form: string
+    start: Arg
+    v: Val
+
+// What a fold may do of integers.
+private val FOLDS: [14]string = ["add.wrap", "add.wrap", "add.wrap", "add.poison.s", "add.poison.s", "sub.wrap", "xor", "and", "or", "min.s", "max.u", "pick.slt", "pick.ugt", "mul.wrap"]
+
+private choose_fold(g: *Gen, t: Ty) -> Fold
+    // A sum of floats that may be taken in any order is of small whole numbers, which every order makes the same.
+    if is_float(t)
+        val form = if g.chance(70) then "fadd.reassoc" else "fadd"
+
+        return Fold(t, form, AConst(t, if g.chance(50) then 0 else if t == TF64 then 0x4014000000000000 else 0x40a00000), g.fresh(t))
+
+    val n = int_bits(t)
+    val form = FOLDS[usize(g.below(14))]
+    val start = if form == "add.poison.s" then int_const(n, u128(g.below(16))) else g.pick_clean(t)
+
+    Fold(t, form, start, g.fresh(t))
+
+// One trip of `f`: what it holds joined to a value of the body.
+private fold_step(s: *Strip, f: Fold) -> Arg
+    val g = s.g
+    val n = int_bits(f.t)
+
+    if is_float(f.t)
+        val x = s.value(f.t)
+
+        if f.form == "fadd" then return g.def2(f.t, false, "fadd {0}, {1}", AVal(f.v), x.a)
+
+        // Of any order where the numbers are small, which are made so where they are not.
+        val small = if x.mag <= 15 then x.a else
+            val i = s.value(TInt(32))
+
+            g.converted("itof.s", f.t, g.masked(i.a, 32, 0x7fff))
+
+        return g.def2(f.t, false, "fadd.reassoc {0}, {1}", AVal(f.v), small)
+
+    val x = s.value(f.t)
+
+    if f.form.starts_with("pick.")
+        val c = g.def2(TInt(1), false, if f.form == "pick.slt" then "cmp.slt {0}, {1}" else "cmp.ugt {0}, {1}", AVal(f.v), x.a)
+
+        return g.def(f.t, false, "select {0}, {1}, {2}", buf(), three(c, AVal(f.v), x.a))
+
+    // A sum that may not overflow: 48 trips of what is under a sixty-fourth of the type.
+    if f.form == "add.poison.s" && x.mag + 8 > n - 2
+        val small = g.masked(x.a, n, low_mask(n) >> 9)
+
+        return if n <= 9 then g.def2(f.t, false, "add.wrap {0}, {1}", AVal(f.v), x.a) else g.def2(f.t, false, "add.poison.s {0}, {1}", AVal(f.v), small)
+
+    val once = g.def2(f.t, false, f.form + " {0}, {1}", AVal(f.v), x.a)
+
+    // Twice over, now and then.
+    if (f.form == "add.wrap" || f.form == "xor") && g.chance(20) then g.def2(f.t, false, f.form + " {0}, {1}", once, s.value(f.t).a) else once
+end fold_step
+
+// A loop over arrays; inside another where `outer` is that one's counter and how often it goes round.
+strip_stmt(g: *Gen, outer: Option[(Arg, u32)])
+    val (c, at) = choose_count(g)
+    var s = Strip(g, c, at, outer)
+    val objs = arrays_of(g.live_objs())
+
+    if objs.is_empty() then return
+
+    if g.chance(50) then s.home = Some(LANES[usize(g.below(8))])
+
+    val n = c.n
+
+    // With no counter: every address is a pointer of its own, and the first is tested against where it ends.
+    val by_pointer = g.chance(15)
+
+    for _ in 0..<(1 + g.below(4))
+        s.track(s.lane(), objs, by_pointer || g.chance(12)) match
+            Some(t) -> s.tracks.push(t)
+            None -> ()
+
+    if by_pointer && s.tracks.is_empty() then return
+
+    var folds: Buf[Fold] = buf()
+
+    for _ in 0..<(if s.tracks.is_empty() then 1 else g.below(3))
+        folds.push(choose_fold(g, s.lane()))
+
+    // The loop's parameters: the counter, the pointers and the folds, and what each starts as.
+    val ct = TInt(n)
+    val i = g.fresh(ct)
+    var params: Buf[Val] = buf()
+    var inits: Buf[Arg] = buf()
+
+    if !by_pointer
+        params.push(i)
+        inits.push(if g.chance(25) then unknown(g, int_const(n, c.start)) else int_const(n, c.start))
+
+    for t in s.tracks
+        t.moving match
+            Some(v) ->
+                params.push(v)
+                inits.push(t.base)
+            None -> ()
+
+    for f in folds
+        params.push(f.v)
+        inits.push(f.start)
+
+    val limit = if by_pointer
+        val t = s.tracks[0]
+        val p = g.def2(TPtr, false, "ptr.add {0}, {1}", t.base, int_const(64, u128.wrap(i128(t.by) * i128(at.len()))))
+
+        if g.chance(30) then unknown(g, p) else p
+    else if g.chance(50) then unknown(g, int_const(n, c.bound)) else int_const(n, c.bound)
+
+    // What the loop gives: its folds, and now and then its counter.
+    var ts: Buf[Ty] = buf()
+    var mp: Buf[bool] = buf()
+    val gives_i = !by_pointer && g.chance(30)
+
+    for f in folds
+        ts.push(f.t)
+        mp.push(false)
+
+    if gives_i
+        ts.push(ct)
+        mp.push(false)
+
+    val label = g.label("s")
+    val r = Region(params, buf())
+    val saved = g.enter(r)
+
+    if !by_pointer
+        g.scope.push(Avail(i, false))
+        s.counter = Some(AVal(i))
+
+    // Leaves the loop where `on` is where it ends, giving the folds as they are in `held`.
+    val leave_at = (on: Arg, held: Buf[Arg], count: Arg) ->
+        val cc = if by_pointer then "eq" else c.cc
+        val done = if g.chance(25) then g.def2(TInt(1), false, s"cmp.${turned_cc(cc)} {0}, {1}", limit, on) else g.def2(TInt(1), false, s"cmp.${cc} {0}, {1}", on, limit)
+        val arm = Region(buf(), buf())
+        val saved_arm = g.enter(arm)
+        val outs = held.copy()
+
+        if gives_i then outs.push(count)
+
+        g.emit(op(buf(), s"break '${label} {*}", buf(), outs))
+        g.leave(saved_arm)
+        g.emit(Inst(KIf, buf(), g.weights(2), buf(), one(done), buf(), one_region(arm), ""))
+
+    // A pointer that ends where it starts has no trips to make, and would never be there again after one.
+    val top = if by_pointer then at.is_empty() || c.top else c.top
+    var held: Buf[Arg] = buf()
+
+    for f in folds
+        held.push(AVal(f.v))
+
+    val seen = if by_pointer then AVal(s.tracks[0].moving.unwrap()) else AVal(i)
+
+    if top then leave_at(seen, held, AVal(i))
+
+    if !by_pointer && g.chance(40) then s.push(AVal(i), n - 1)
+
+    // Anything at all, one time in ten: a call, a branch, another loop.
+    if g.chance(10)
+        val before = g.held.len()
+
+        for t in s.tracks
+            g.held.push(t.o.slot)
+
+        g.exits.push(Exit(label, false, ts, mp, None, buf(), buf()))
+        g.some_over(u64(at.len()) + 1)
+        g.exits.pop()
+
+        while g.held.len() > before
+            g.held.pop()
+
+    for t in s.tracks
+        val p = s.address(t)
+        val kind = g.below(10)
+
+        if kind < 7 then s.load(t, p)
+
+        for _ in 0..<g.below(4)
+            s.make(s.lane())
+
+        if kind >= 5
+            if g.chance(60) then s.make(t.t)
+
+            s.store(t, p)
+
+    var next: Buf[Arg] = buf()
+    var steps: Buf[Arg] = buf()
+
+    for f in folds
+        next.push(fold_step(&s, f))
+
+    if !by_pointer then steps.push(g.def2(ct, false, s"${if c.sub then "sub" else "add"}.${c.mode} {0}, {1}", AVal(i), int_const(n, c.by)))
+
+    for t in s.tracks
+        t.moving match
+            Some(v) -> steps.push(g.def2(TPtr, false, "ptr.add {0}, {1}", AVal(v), int_const(64, u128.wrap(i128(t.by)))))
+            None -> ()
+
+    if !top
+        val on = if by_pointer || c.on_next then steps[0] else AVal(i)
+
+        // What the last trip made, or what it began with.
+        leave_at(on, if g.chance(85) then next else held, if c.on_next then steps[0] else AVal(i))
+
+    steps.extend(next.view())
+    g.emit(op(buf(), s"continue '${label} {*}", buf(), steps))
+    g.leave(saved)
+    g.finish_region(KLoop, ts, mp, inits, one_region(r), label)
+end strip_stmt
+
+// A loop of one to four trips around a loop over arrays, whose accesses may move by a row with it.
+nest_stmt(g: *Gen)
+    val w = TInt(64)
+    val rows = 1 + u32(g.below(4))
+    val j = g.fresh(w)
+    val acc = g.fresh(w)
+    val start = g.pick_clean(w)
+    val label = g.label("o")
+    val r = Region(two_vals(j, acc), buf())
+    val saved = g.enter(r)
+
+    g.scope.push(Avail(j, false))
+    g.scope.push(Avail(acc, false))
+
+    val before = g.times
+
+    g.times = before * u64(rows)
+    strip_stmt(g, Some((AVal(j), rows)))
+
+    if g.chance(40) then strip_stmt(g, Some((AVal(j), rows)))
+
+    if g.chance(20) then g.some()
+
+    g.times = before
+
+    val made = g.pick_clean(w)
+    val next = g.def2(w, false, "add.poison.s {0}, {1}", AVal(j), int_const(64, 1))
+    val done = g.def2(TInt(1), false, "cmp.sge {0}, {1}", next, int_const(64, u128(rows)))
+    val arm = Region(buf(), buf())
+    val saved_arm = g.enter(arm)
+
+    g.emit(op(buf(), s"break '${label} {*}", buf(), one(made)))
+    g.leave(saved_arm)
+    g.emit(Inst(KIf, buf(), g.weights(2), buf(), one(done), buf(), one_region(arm), ""))
+    g.emit(op(buf(), s"continue '${label} {*}", buf(), two(next, made)))
+    g.leave(saved)
+
+    var ts = one_ty(w)
+    var mp: Buf[bool] = buf()
+
+    mp.push(false)
+    g.finish_region(KLoop, ts, mp, two(int_const(64, 0), start), one_region(r), label)
+end nest_stmt
