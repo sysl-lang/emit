@@ -294,6 +294,7 @@ The selection rules cover, among others:
 | `load`/`store` with `ptr.add` of a scaled index | the register-offset form (`ldr w0, [x1, x2, lsl #2]`) |
 | `load`/`store` with `ptr.add` of an extended index scaled by another size than the access's | an extended `add`, and the access of its result (`add x3, x1, w2, sxtw #2`; `ldr q0, [x3]`) (D2707) |
 | two adjacent loads/stores | `ldp`/`stp` (§ Pairs) |
+| `store` of a constant whose bits are all 0, up to 64 of them | `str xzr`, `str wzr`, `strh wzr`, `strb wzr`: no register is taken (D2726) |
 | `load.atomic acquire` | `ldapr` (checked); `seq_cst`: `ldar` |
 | `store.atomic release`, `seq_cst` | `stlr` |
 | `rmw.add` etc. | LSE: `ldadd`, `ldclr` (and with the complement), `ldeor`, `ldset`, `ldsmax`…, `swp`, with `a`/`l`/`al` for the ordering (checked: `seq_cst` fetch-add is `ldaddal`) |
@@ -312,7 +313,7 @@ The selection rules cover, among others:
 ### Conditions
 
 A condition is made where it is read, in the flags. A `not` of one is the opposite condition and no
-instruction. Comparisons joined by `and` and `or`, or by the `select`s `&&` and `||` become, are a chain: a
+instruction, also where it is wanted as a value: `cset` under the opposite (D2735). Comparisons joined by `and` and `or`, or by the `select`s `&&` and `||` become, are a chain: a
 `cmp`, then for each further one a `ccmp`, which compares where the chain so far leaves the outcome open and
 elsewhere sets the flags to a value that decides it. A constant from −31 to 31 is in the instruction (`ccmn`
 for a negative one). At most 8 conditions join. **Decided (Claude, 2026-12-25, D2598, D2599).**
@@ -357,8 +358,9 @@ After selection, above `-O0`, two loads or two stores of neighbouring bytes, eac
 register class, from one base or in one frame object, are one `ldp` or `stp`. The second load moves up to the
 first, or the first store down to the second, over at most 12 instructions, and only over what cannot touch
 its bytes: an access is known apart where it has the same base and no byte in common, and a call, a fence or
-an operation of unknown effect stops the search. Volatile and atomic accesses never join. **Decided (Claude,
-2026-12-25, D2608, D2609).**
+an operation of unknown effect stops the search. Volatile and atomic accesses never join. A stored zero joins another
+or a general register, as `stp xzr, xzr` or `stp x1, xzr`; it does not join a floating-point register. **Decided (Claude,
+2026-12-25, D2608, D2609, D2726).**
 
 **Trap blocks**: every trapping check branches to a cold block at the end of the function holding
 `brk #k`, one per source location, so the debugger and the crash report point at the operation that
@@ -457,7 +459,8 @@ reads, which costs nothing and halves the number of forms.
 |---|---|
 | `add` `sub` `neg` `mul` (8–32 bits) | `add` `sub` `neg` `mul` |
 | `and` `or` `xor` `not` | `and` `orr` `eor` `mvn` |
-| `mul` of 32-bit lanes and `fmul`, by a splat of a lane read once, or of a float | `mul` `fmul` by element, `v.s[k]` or `v.d[k]` |
+| `mul` of 32-bit lanes and `fmul`, by a splat of a lane or of a float that only such products read | `mul` `fmul` by element, `v.s[k]` or `v.d[k]`, and the splat is not made (D2646, D2730) |
+| `add` of a product and a vector that dies there, `sub` of a product from one (8–32 bits) | `mla` `mls`, by element as `mul` is (D2733) |
 | `or` or `xor` of `m & a` and `~m & b` | as `select` by `m` |
 | shifts by one constant | `shl` `sshr` `ushr`; nothing where it is 0, or poison for being the lane's width or more |
 | shifts by a vector | `ushl`; right, `sshl` or `ushl` of the amounts negated |
@@ -467,11 +470,11 @@ reads, which costs nothing and halves the number of forms.
 | `cmp` and `fcmp` with zero, on either side | `cmeq` `cmgt` `cmge` `cmle` `cmlt` and their `f` forms with `#0`; `mvn` for `ne`; unsigned `ult`, `ugt` and `uge` hold the zero |
 | `select` by a mask | `bsl`, which writes over the mask; where the mask is read again, `bit` over the last arm or `bif` over the first, whichever nothing else reads |
 | `ext.s` of a mask, `bitcast` between registers | nothing: the same register |
-| `vec.splat` | `dup` |
+| `vec.splat` | `dup`, of a lane straight from its register (D2730); a float lane that is read as a scalar too is lane 0 of what the `dup` fills (D2732) |
 | `vec.extract` | `umov`, `smov` where its sign is wanted, `dup` for a float; nothing for a float's lane 0 |
 | `vec.insert` | `ins` |
 | `vec.shuffle` of two registers: low halves, high halves, every other lane | `zip1` `zip2` `uzp1`, which widen and halve lanes (D2566) |
-| a constant whose lanes are alike, a poison lane being like any | `movi` of a byte, of a byte shifted within a lane of 16 or 32 bits, or of bytes of ones and zeros; `mvni`; `fmov` of an 8-bit float; else `dup` of a general register |
+| a constant whose lanes are alike, a poison lane being like any | `movi` of a byte, of a byte shifted within a lane of 16 or 32 bits, of one shifted within 32 with ones below it (`msl`, D2734), or of bytes of ones and zeros; `mvni`; `fmov` of an 8-bit float; else `dup` of a general register, or of the scalar where the block has made the same float (D2731) |
 | any other constant | its two halves by `fmov` and `ins` |
 
 A mask is a register of all-ones and all-zeros lanes, which is what the comparisons give and `bsl` reads.

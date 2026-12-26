@@ -213,7 +213,8 @@ from the list above.
   these operand types (a shift by this constant amount) one the target does. A refused node costs
   more than any legal choice, and a node over it at least the cost cap. A width the target only moves keeps the one
   shape legalisation gave it: no constant of it, no forwarding of its store, no sharing of it between
-  readers, no rewrite of it at all.
+  readers, no rewrite of it at all. A truncation to such a width is written at the store that reads it and never
+  before a loop, where it would take a register of its own (D2729).
 - **A thread-local's address is a node** (Decided (Claude, 2026-12-22, D2285–D2290)). `@x` of a
   thread-local is a constant of the IR, but on Darwin computing it is a call. A target says how many
   forms it takes (`thread_local_cost`, 0 where it is a constant like any other global's), and for one
@@ -340,7 +341,7 @@ and unions valid only in a scope, which are not needed.)*
 - **Rules read facts in their side conditions, and only read them** (D693): a variable's bits known 0
   under a mask, two variables with no bit in common, a comparison the facts decide, a variable never
   poison. Both tiers that prove such rules take a fact as "poison, or so", so the rule is tried on a poison input too.
-  Fifty-two rules read facts (D699); with 127 others, the table has 179.
+  Sixty rules read facts (D699, D2727); with 139 others, the table has 199.
 - **A value its facts pin to one number is that number** (D695), and a comparison its operands'
   facts decide is its constant.
 - **Facts are proved, and used only where proved, as rules are** (D972, D1100–D1105). The transfer
@@ -909,7 +910,8 @@ address arithmetic recomputed each iteration, which is (b) and (c)'s.
 
 Everything in § The architecture, with the mid-end rule set: constant folding (by calling the
 interpreter's operation semantics, so there is one definition of what `div.s.poison` of constants
-is); identities, annihilators and inverses; re-association toward constants; comparison and
+is; an operation in a `poison` mode over constants that do not fit folds in the mode that gives a value,
+`wrap` or `mod`, D2725); identities, annihilators and inverses; re-association toward constants; comparison and
 `select` simplification; `ext`/`trunc` chains; known-bits and range rules; store-to-load
 forwarding. Extraction is to IR at this step, through the existing legaliser and selector, so the
 core is measured before selection changes. Global addresses and stride constants stop being

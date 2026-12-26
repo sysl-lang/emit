@@ -20332,3 +20332,152 @@ Where trips may not be done again, the narrower steps and the loop as it was sta
 **Choice:** `add x, p, w, sxtw #2` and the access of it, where the shift is one an `add` takes. Sums of several accesses share none of it, as before.
 **Alternatives:** *extend and shift once and share them* — four instructions for three accesses against six; the session shares them in the IR, and selection takes them apart since each is
 pure and small. That is a question for the selector's sharing, not for this form.
+
+## D2725. An operation over constants that does not fit folds to the value the wrapping mode gives
+*2026-12-25 · `opt/graph.sysl` (`fold_mode`), `opt/lanes.sysl` · `optimizer.md` § (b) · Decided (Claude, 2026-12-25, D2725)*
+
+**Question:** `mul.poison.s i32 65535, 65535` folded to `poison`, and poison is written as 0. A C program that
+overflows an `int` then printed 0 at `-O2` and the wrapped value at `-O0`. Which should folding give?
+**Choice:** the wrapped value, for `add`, `sub`, `mul`, `neg`, `abs` and `trunc` in a `poison` mode; the amount modulo
+the width for a shift. It is what the scalar instruction gives, and D2540 does the same for wide operations.
+**Why it is right:** the two modes give one value wherever the `poison` one is not poison, and any value refines poison. A
+fold is not recorded as a fact that nothing overflowed: a `trap` becomes `poison` only where the ranges prove it, before
+the fold is asked for. The interpreter, the rule checker and the sample validation keep the poison, so nothing proved
+of `poison` changes.
+**What it loses:** a branch on a test that overflowed was undefined, and is now settled one way. No program of
+`bench/programs` changes.
+**Neighbours left:** a division by 0 and `MIN / −1` stay poison: no mode of the IR gives them a value. A poison operand
+stays poison. A left shift by the width in a vector is a constant by the same rule, though the vector instruction would give 0.
+**Alternatives:** *keep the poison, as LLVM's flags do in theory* — nothing gained from it was found, and in practice LLVM
+folds to the wrapped value too.
+
+## D2726. A stored zero is the zero register
+*2026-12-25 · `a64/ops.sysl` (`MStrZ`, `MStPairZ`), `a64/rules.sysl`, `a64/pairs.sysl` · `aarch64.md` § Selection, § Pairs · Decided (Claude, 2026-12-25, D2726)*
+
+**Question:** storing 0 made the 0 in a register first, which a loop then kept or spilled. How is `str xzr` written, when
+no value of the MIR is a zero register?
+**Choice:** forms of their own that read no value: a store of zero, and a pair whose low half, high half or both are
+zero. A constant is stored so where all its bits are 0: an integer, `null`, +0.0, and poison, which is written as 0; and
+so is each piece of a `fill` with zeros written in line.
+**Neighbours left:** `-0.0` has a bit set. A 128-bit zero vector stays a `movi`, since no `str` of 16 bytes reads a
+general register. A relaxed atomic store and `stlr` keep their register. A zero does not pair with a floating-point
+half, as a pair is of one class: `movi`, `stp d, d` and `str d`, `str xzr` are the same count.
+**Alternatives:** *a value fixed in the zero register* — the allocator would meet a register that is never free and never taken.
+*Rewrite a store of a `movz #0` after allocation* — the register was already taken.
+
+## D2727. An order that tells 1 from 0 is an equality with 0, of a value known to be one of them
+*2026-12-25 · `opt/rules.sysl` (`fact_rules`) · `optimizer.md` § Facts · Decided (Claude, 2026-12-25, D2727)*
+
+**Question:** `(a < b) > 0u` and `t < 1u` of a condition `t` stayed two comparisons, since D2598's rules read only `eq` and `ne`.
+How are the orders covered?
+**Choice:** eight rules that rewrite an order as `ne x, 0` or `eq x, 0`: unsigned `> 0`, `>= 1`, `< 1`, `<= 0` where every bit of `x`
+but the lowest is known 0, and the signed four where `x` is known to lie from 0 to 1. D2598's rules then take the
+equality to the condition or its `not`. Each is proved by the rule checker at every width it is used at.
+**Why the signed four ask for the range:** the 1 of an `i1` is −1 when read signed, so a known-zero test alone is wrong
+there. The checker refused that first version.
+**Neighbours left:** an unsigned `> 0` of any other value is `ne` too, but the loop passes read a counter's order, and AArch64
+selects both alike. A constant on the left is turned to the right by the canonical order for equalities alone, so `0u < t`
+stays an order. A sign-extended condition is 0 or −1 and has no rule.
+**Alternatives:** *a rule for each order over `ext.u i1`* — as many rules, and none for a value whose facts say the same.
+
+## D2728. A constant leaving a loop is measured without the copies it replaces
+*2026-12-25 · `backend/hoist.sysl` (`Room`) · `mir.md` § Constants out of loops · Decided (Claude, 2026-12-25, D2728)*
+
+**Question:** equal constants of a loop already leave as one (D2544). But whether there was a register for it was asked of
+the loop with every copy still counted, so three copies live at once asked for a fourth register to free three.
+**Choice:** the loop is counted again without the copies, where the plain count refuses and as many registers fewer as
+there are copies would do. Copies replaced earlier are left out as well. A copy read outside its innermost loop stays
+counted, since a register holds it there whatever happens in the loop. At most 8 recounts a loop, each a walk over it.
+**What it changes:** more constants leave a full loop. None that left before stays.
+**Alternatives:** *count exactly after each constant* — a walk over the loop for each, in every loop. *Let the spiller make
+them again* — it makes one copy per read, which is what was there.
+
+## D2729. A truncation only a store reads stays by the store
+*2026-12-25 · `opt/graph.sysl` (`stays_by_store`) · `optimizer.md` § Two placements of one engine · Decided (Claude, 2026-12-25, D2729)*
+
+**Question:** a loop writing the byte 1 through four pointers held four registers with 1 in them. The constant of a byte is
+the truncation of a wider one on legal IR, one for each store (D1251), and the back session took each out of the loop.
+Where should it be?
+**Choice:** at the store, whatever loops that is in. `strb` and `strh` read the low bits of the register the wide value is in, so
+the truncation is no instruction there. What it reads leaves the loop as anything does, and equal constants then leave the
+selected loop as one (D2544). A zero is seen by the store, which writes `wzr` (D2726).
+**Neighbours left:** a truncation of vectors is an instruction, and leaves as before. A narrow load is a leaf that placement
+does not move by this rule. The mid session holds every width and is unchanged.
+**Alternatives:** *share the truncations* — a truncation read twice has a shape its readers may not take (D1251), and one
+register would still be taken beside the wide value's. *Merge equal registers after selection* — a pass to undo what need not be done.
+
+## D2730. A splat that only products by a lane read is not made, and a lane fills a register by itself
+*2026-12-25 · `a64/vector.sysl` (`share_lanes`, `v_splat`), `a64/ops.sysl` (`MVDupLane`) · `aarch64.md` § Vectors · Decided (Claude, 2026-12-25, D2730)*
+
+**Question:** `mul` and `fmul` read a lane where it is (D2646), but only for a splat read once; one read twice was made.
+A splat of a lane also went through a general register or a scalar: `umov` and `dup`.
+**Choice:** a splat of a lane waits for as many readers as it has when each is such a product, in whatever blocks they are, and one
+of a float is the float's own register, which they read lane 0 of. `dup v.4s, v.s[k]` and its three other widths are a form, and a splat of a lane is that one instruction, also
+where legalisation has written a narrow lane as a truncation of its extension: the bits kept are the lane's either way.
+**When it is right:** the lane's register is written once and stands before the splat, so before every reader. The
+product by an element is the product by the splat, lane for lane, with the same rounding and flags.
+**Neighbours left:** a splat with one other reader is made, since the register is then needed. So is one that is a factor of a
+product of two splats, where one factor is read whole. A constant stays a constant (D2644).
+**Alternatives:** *fold each reader and make the splat for the rest* — the `dup` stays, and the lane's register lives longer for nothing.
+
+## D2731. A float constant made both ways in a block is made once
+*2026-12-25 · `a64/select.sysl` (`float_const`), `a64/vector.sysl` (`every_lane_is`) · `aarch64.md` § Vectors · Decided (Claude, 2026-12-25, D2731)*
+
+**Question:** `0.1f` as a scalar and in every lane took `movz`, `movk` twice, with `fmov` for one and `dup` for the other.
+**Choice:** selection remembers, for the block it is in and up to its last call, the floats it made that no single instruction
+makes. The scalar is lane 0 of the vector, or the vector is `dup` of the scalar, whichever came first.
+**Neighbours left:** a constant of one instruction is made each time, since sharing saves nothing and holds a register. Constants
+of different blocks, which would need dominance; those of a loop leave it and are merged where equal (D2544). Integers,
+whose scalar is in the other register file.
+**Alternatives:** *a pass over the machine code that finds a register holding another's low lane* — for a case this rare.
+
+## D2732. A float lane read as a scalar and in every lane is lane 0 of the filled register
+*2026-12-25 · `a64/vector.sysl` (`share_lanes`, `v_extract`) · `aarch64.md` § Vectors · Decided (Claude, 2026-12-25, D2732)*
+
+**Question:** `k = v[1]` used as a scalar and as `{k, k, k, k}` was `dup.s` beside `dup.4s`. Clang makes the vector alone.
+**Choice:** the same. Where both are wanted in one block with no call between, the extract fills the register and the scalar is
+its lane 0, which is no instruction where the vector is dead by then. So a single scalar reader copies it out where it reads
+it, not where the lane is taken: the copy then stands after the vector's last read whenever the reader does. A
+float operation of two operands asks for such a lane last, as the other may still wait and read the vector. Several scalar
+readers share one copy made with the vector, as a copy each would gain nothing.
+**Neighbours left:** lane 0, which already costs nothing as a scalar. Past a call, where only the low 64 bits of a vector register
+are kept: the wide one would be spilled. Another block, which may not be reached.
+
+## D2733. A product is added to a vector in place where that vector dies, and nowhere else
+*2026-12-25 · `a64/vector.sysl` (`accumulated`), `a64/ops.sysl` (`MVMla`, `MVMlaLane`) · `aarch64.md` § Vectors · Decided (Claude, 2026-12-25, D2733)*
+
+**Question:** NEON's `mla` and `mls` write over what they add to. When is one cheaper than `mul` and `add`? Clang always uses it,
+and `a[i] * 3 + 1` then makes the 1 again for every vector: `movi`, `mla`.
+**Choice:** where nothing else reads the addend and the operation's own block makes it or is given it. One instruction then
+does the work of two. Elsewhere the addend has to be copied or made again first, which is two instructions as well, and
+`mul` and `add` with both constants kept in registers are two that wait for nothing. So `a[i] * 3 + 1` stays as it is: the
+same count as clang's, at the price of one register held for the loop.
+**What the costs say:** the target's description has no latencies, so the choice is by count, and there the two are equal.
+Nothing is claimed of Apple's cores beyond that.
+**When it is right:** lanes are added and multiplied modulo their width, so the sum is the same bits either way, whatever the
+modes were: each mode's answer is the wrapped one or poison.
+**Neighbours left:** `p - a`, a product less a vector, which no form computes. A constant addend outside any loop, where `movi` and
+`mla` would save one instruction of three. `mla` and `mul` of 16-bit lanes by an element: `m` is four bits, so the lane's register must be among `v0`–`v15`,
+and the register allocator has no way to be told so. Their lane fills a register by one `dup` (D2730).
+**Alternatives:** *always, as clang* — a copy or a `movi` for each `mla` whose addend lives. *A register class of the low
+sixteen* — worth having for this and other by-element forms, but a change to the allocator, not to selection.
+
+## D2734. A byte with ones below it is one instruction in every 32-bit lane
+*2026-12-25 · `a64/vector.sysl` (`splat_op`), `a64/ops.sysl` (`MVMovMsl`) · `aarch64.md` § Vectors · Decided (Claude, 2026-12-25, D2734)*
+
+**Question:** `0x7ff` and `0x7ffff` in every lane took `movz` (and `movk`) and `dup`. `movi` and `mvni` shift ones in with `msl`.
+**Choice:** a form of its own, chosen after the plain shifts: a byte shifted by 8 or 16 with ones below, or the complement of that.
+**Neighbours left:** lanes of 16 bits, for which the instruction set has no such form.
+**Alternatives:** *a kind of shift on the form there was* — its shift of 0 and 24 would each be a hole only one kind has.
+
+## D2735. The `not` of a comparison that is wanted as a value is the opposite `cset`
+*2026-12-26 · `a64/rules.sysl` (`s_not`) · `aarch64.md` § Conditions · Decided (Claude, 2026-12-26, D2735)*
+
+**Question:** `t < 1u` of a condition `t` folds to `not t` (D2727), which is no instruction to a branch or a `select` (D2598). As a
+value it was `cset` and `eor 1`.
+**Choice:** where the comparison waits for the `not` alone, `cset` under the opposite condition. Every condition of the flags has
+one, those of floats too: the opposite of `olt` holds where an operand is a NaN, as the `not` does.
+**Neighbours left:** a comparison something else reads as a value, which is in a register and is turned round there. A chain of
+comparisons under a `not`, which keeps its `eor`.
+**Alternatives:** *ten rules in the optimiser, `not (cmp.lt x, y)` as `cmp.ge x, y`* — floats would need the unordered predicates, and
+every pass that knows a loop's test by its shape would meet both.
