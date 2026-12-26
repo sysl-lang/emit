@@ -213,7 +213,8 @@ from the list above.
   these operand types (a shift by this constant amount) one the target does. A refused node costs
   more than any legal choice, and a node over it at least the cost cap. A width the target only moves keeps the one
   shape legalisation gave it: no constant of it, no forwarding of its store, no sharing of it between
-  readers, no rewrite of it at all.
+  readers, no rewrite of it at all. A truncation to such a width is written at the store that reads it and never
+  before a loop, where it would take a register of its own (D2729).
 - **A thread-local's address is a node** (Decided (Claude, 2026-12-22, D2285–D2290)). `@x` of a
   thread-local is a constant of the IR, but on Darwin computing it is a call. A target says how many
   forms it takes (`thread_local_cost`, 0 where it is a constant like any other global's), and for one

@@ -20127,3 +20127,43 @@ of `poison` changes.
 stays poison. A left shift by the width in a vector is a constant by the same rule, though the vector instruction would give 0.
 **Alternatives:** *keep the poison, as LLVM's flags do in theory* — nothing gained from it was found, and in practice LLVM
 folds to the wrapped value too.
+
+## D2726. A stored zero is the zero register
+*2026-12-25 · `a64/ops.sysl` (`MStrZ`, `MStPairZ`), `a64/rules.sysl`, `a64/pairs.sysl` · `aarch64.md` § Selection, § Pairs · Decided (Claude, 2026-12-25, D2726)*
+
+**Question:** storing 0 made the 0 in a register first, which a loop then kept or spilled. How is `str xzr` written, when
+no value of the MIR is a zero register?
+**Choice:** forms of their own that read no value: a store of zero, and a pair whose low half, high half or both are
+zero. A constant is stored so where all its bits are 0: an integer, `null`, +0.0, and poison, which is written as 0; and
+so is each piece of a `fill` with zeros written in line.
+**Neighbours left:** `-0.0` has a bit set. A 128-bit zero vector stays a `movi`, since no `str` of 16 bytes reads a
+general register. A relaxed atomic store and `stlr` keep their register. A zero does not pair with a floating-point
+half, as a pair is of one class: `movi`, `stp d, d` and `str d`, `str xzr` are the same count.
+**Alternatives:** *a value fixed in the zero register* — the allocator would meet a register that is never free and never taken.
+*Rewrite a store of a `movz #0` after allocation* — the register was already taken.
+
+## D2728. A constant leaving a loop is measured without the copies it replaces
+*2026-12-25 · `backend/hoist.sysl` (`Room`) · `mir.md` § Constants out of loops · Decided (Claude, 2026-12-25, D2728)*
+
+**Question:** equal constants of a loop already leave as one (D2544). But whether there was a register for it was asked of
+the loop with every copy still counted, so three copies live at once asked for a fourth register to free three.
+**Choice:** the loop is counted again without the copies, where the plain count refuses and as many registers fewer as
+there are copies would do. Copies replaced earlier are left out as well. A copy read outside its innermost loop stays
+counted, since a register holds it there whatever happens in the loop. At most 8 recounts a loop, each a walk over it.
+**What it changes:** more constants leave a full loop. None that left before stays.
+**Alternatives:** *count exactly after each constant* — a walk over the loop for each, in every loop. *Let the spiller make
+them again* — it makes one copy per read, which is what was there.
+
+## D2729. A truncation only a store reads stays by the store
+*2026-12-25 · `opt/graph.sysl` (`stays_by_store`) · `optimizer.md` § Two placements of one engine · Decided (Claude, 2026-12-25, D2729)*
+
+**Question:** a loop writing the byte 1 through four pointers held four registers with 1 in them. The constant of a byte is
+the truncation of a wider one on legal IR, one for each store (D1251), and the back session took each out of the loop.
+Where should it be?
+**Choice:** at the store, whatever loops that is in. `strb` and `strh` read the low bits of the register the wide value is in, so
+the truncation is no instruction there. What it reads leaves the loop as anything does, and equal constants then leave the
+selected loop as one (D2544). A zero is seen by the store, which writes `wzr` (D2726).
+**Neighbours left:** a truncation of vectors is an instruction, and leaves as before. A narrow load is a leaf that placement
+does not move by this rule. The mid session holds every width and is unchanged.
+**Alternatives:** *share the truncations* — a truncation read twice has a shape its readers may not take (D1251), and one
+register would still be taken beside the wide value's. *Merge equal registers after selection* — a pass to undo what need not be done.

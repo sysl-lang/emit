@@ -31,6 +31,9 @@ val HOIST_SPARE: u32 = 2
 // restores (D2544).
 val HOIST_ACROSS: u32 = 2
 
+// How often a loop's registers are counted again for what leaves it (D2728).
+val HOIST_TRIES: u32 = 8
+
 // One constant: the operation, and the constants it reads, by index.
 private struct Constant[L: Level]
     op: L::Op
@@ -142,13 +145,17 @@ constant_op[T: Stages](f: &Func[T::L], i: InstId) -> bool
 
     d.is_empty() || d[0] == NOREG
 
-// The most values of each part of the file block `b` holds at any point.
-peak_of[L: Level](f: &Func[L], live: Live, cls: Classes, b: usize) -> Buf[u32]
+// Whether value `v` takes no register: `gone` holds it, or it was made after `gone` was. An empty `gone` holds
+// nothing.
+private is_gone(gone: Buf[bool], v: usize) -> bool = !gone.is_empty() && (v >= gone.len() || gone[v])
+
+// The most values of each part of the file block `b` holds at any point, those `gone` holds apart.
+peak_of[L: Level](f: &Func[L], live: Live, cls: Classes, b: usize, gone: Buf[bool]) -> Buf[u32]
     var now: Buf[u32] = buf_filled(cls.parts.len(), 0)
     var inn = live.live_out[b].copy()
 
     for v in 0..<inn.len()
-        if inn[v] then now[cls.key(v)] += 1
+        if inn[v] && !is_gone(gone, v) then now[cls.key(v)] += 1
 
     var peak = now.copy()
     val is = f.block_at(BlockId(u32(b))).insts
@@ -163,7 +170,7 @@ peak_of[L: Level](f: &Func[L], live: Live, cls: Classes, b: usize) -> Buf[u32]
         for r in 0..<n.nresults
             val v = n.result(r).ix()
 
-            if !inn[v]
+            if !is_gone(gone, v) && !inn[v]
                 inn[v] = true
                 now[cls.key(v)] += 1
 
@@ -173,11 +180,13 @@ peak_of[L: Level](f: &Func[L], live: Live, cls: Classes, b: usize) -> Buf[u32]
         for r in 0..<n.nresults
             val v = n.result(r).ix()
 
+            if is_gone(gone, v) then continue
+
             inn[v] = false
             now[cls.key(v)] -= 1
 
         for v in usesOf(f, is[k])
-            if !inn[v]
+            if !is_gone(gone, v) && !inn[v]
                 inn[v] = true
                 now[cls.key(v)] += 1
 
@@ -186,6 +195,78 @@ peak_of[L: Level](f: &Func[L], live: Live, cls: Classes, b: usize) -> Buf[u32]
 
     peak
 end peak_of
+
+// The registers the loops of `f` leave free, as constants go.
+private struct Room[L: Level]
+    f: &Func[L]
+    live: Live
+    cls: Classes
+    // By block and part of the file, the most values it holds at any point, as last counted, and how many constants
+    // made before a loop live through it.
+    peaks: Buf[Buf[u32]]
+    held: Buf[Buf[u32]]
+    // By value, whether one made before a loop is read in its place, and how many are.
+    gone: Buf[bool]
+    went: u32
+
+    // The most registers of part `key` any block of `lives` takes.
+    peak(self, lives: Buf[bool], key: usize) -> u32
+        var most: u32 = 0
+
+        for b in 0..<lives.len()
+            if lives[b] then most = max(most, self.peaks[b][key])
+
+        most
+
+    // Counts the blocks of `lives` again, without the values that are gone.
+    recount(*self, lives: Buf[bool])
+        for b in 0..<lives.len()
+            if !lives[b] then continue
+
+            self.peaks[b] = peak_of(self.f, self.live, self.cls, b, self.gone)
+
+            for p in 0..<self.held[b].len()
+                self.peaks[b][p] += self.held[b][p]
+
+    // Whether one more register of part `key` is to spare through `lives` once `copies`, the values of one constant
+    // that would be read from it, are gone, as they then are (D2728). `peaks` counts each of them, and may count
+    // others that went before: the blocks are counted again only where that many registers fewer would do, and only
+    // while `tries` lasts, a count being a walk over the loop.
+    spare(*self, lives: Buf[bool], key: usize, copies: Buf[usize], tries: *u32) -> bool
+        val need = self.peak(lives, key) + 1 + HOIST_SPARE
+        val most = self.cls.cap(key)
+        val fits = need <= most
+
+        if !fits && (*tries == 0 || need - most > u32(copies.len()) + self.went) then return false
+
+        for v in copies
+            self.gone[v] = true
+
+        if !fits
+            val before = self.peaks.copy()
+
+            *tries -= 1
+            self.recount(lives)
+
+            if self.peak(lives, key) + 1 + HOIST_SPARE > most
+                self.peaks = before
+
+                for v in copies
+                    self.gone[v] = false
+
+                return false
+
+        self.went += u32(copies.len())
+        true
+    end spare
+
+    // Counts one more register of part `key` through `lives`.
+    hold(*self, lives: Buf[bool], key: usize)
+        for b in 0..<lives.len()
+            if lives[b]
+                self.peaks[b][key] += 1
+                self.held[b][key] += 1
+end Room
 
 private struct Hoister[T: Stages]
     f: &Func[T::L]
@@ -248,6 +329,32 @@ private struct Hoister[T: Stages]
         for k in 0..<args.len
             if i32(k) != tied && (k >= fixed.len() || fixed[k] == NOREG) then want[args[k].ix()] = true
 
+    // By value, whether it is a constant read outside the innermost loop that makes it.
+    read_outside(self, loops: Buf[LoopBody]) -> Buf[bool]
+        val none = u32(loops.len())
+        // By block, the innermost loop it is in: the last, as larger ones come first. By constant, the one it is made in.
+        var inner: Buf[u32] = buf_filled(self.cfg.depth.len(), none)
+        var home: Buf[u32] = buf_filled(self.of.len(), none)
+        var out: Buf[bool] = buf_filled(self.of.len(), false)
+
+        for k in 0..<loops.len()
+            for b in 0..<inner.len()
+                if loops[k].inside[b] then inner[b] = u32(k)
+
+        for b in self.cfg.rpo
+            for i in self.f.block_at(BlockId(u32(b))).insts
+                val n = self.f.inst_at(i)
+
+                if n.nresults == 1 && self.of[n.result(0).ix()] != NO_CONSTANT then home[n.result(0).ix()] = inner[b]
+
+        for b in self.cfg.rpo
+            for i in self.f.block_at(BlockId(u32(b))).insts
+                for v in usesOf(self.f, i)
+                    if home[v] != none && !loops[usize(home[v])].inside[b] then out[v] = true
+
+        out
+    end read_outside
+
     // Makes constant `c` at the end of the block being written; the value.
     write(*self, at: BlockId, c: u32) -> ValueId
         val x = self.all[usize(c)]
@@ -262,8 +369,9 @@ private struct Hoister[T: Stages]
         self.of.push(NO_CONSTANT)
         v
 
-    // Moves what loop `l` makes over and over before it, by what it saves, while `peaks` leaves room.
-    leave(*self, loops: Buf[LoopBody], l: LoopBody, want: Buf[bool], cls: Classes, peaks: Buf[Buf[u32]])
+    // Moves what loop `l` makes over and over before it, by what it saves, while there is room.
+    leave(*self, loops: Buf[LoopBody], l: LoopBody, want: Buf[bool], out: Buf[bool], room: *Room[T::L])
+        val cls = room.cls
         val home = home_of(self.cfg, loops, l)
 
         if home < 0 then return
@@ -271,6 +379,12 @@ private struct Hoister[T: Stages]
         // What each constant costs a trip, more the deeper it is made.
         var saves: Buf[u64] = buf_filled(self.all.len(), 0)
         var found: Buf[u32] = buf()
+        // The values of the loop each constant is, wanted or not: all are read from the one made before it. One read
+        // outside the loop still takes a register there, so it is not among them.
+        var copies: Buf[Buf[usize]] = buf()
+
+        for _ in 0..<self.all.len()
+            copies.push(buf())
 
         for b in self.cfg.rpo
             if !l.inside[b] then continue
@@ -282,9 +396,13 @@ private struct Hoister[T: Stages]
 
                 val v = n.result(0).ix()
 
-                if v >= want.len() || !want[v] || self.of[v] == NO_CONSTANT then continue
+                if v >= want.len() || self.of[v] == NO_CONSTANT then continue
 
                 val c = self.of[v]
+
+                if !out[v] then copies[usize(c)].push(v)
+
+                if !want[v] then continue
 
                 if saves[usize(c)] == 0 then found.push(c)
 
@@ -304,6 +422,7 @@ private struct Hoister[T: Stages]
 
         var made: Buf[ValueId] = buf_filled(self.all.len(), ValueId(NO_CONSTANT))
         var any = false
+        var tries = HOIST_TRIES
         val at = BlockId(u32(home))
         val old = takeBlock(self.f, at)
 
@@ -318,15 +437,10 @@ private struct Hoister[T: Stages]
             if calls && (cls.parts[bank + 1].is_empty() || !T.kept_whole(x.ty) || x.cost < HOIST_ACROSS) then continue
 
             val key = if calls then bank + 1 else bank
-            var peak: u32 = 0
 
-            for b in 0..<lives.len()
-                if lives[b] then peak = max(peak, peaks[b][key])
+            if !room.spare(lives, key, copies[usize(c)], &tries) then continue
 
-            if peak + 1 + HOIST_SPARE > cls.cap(key) then continue
-
-            for b in 0..<lives.len()
-                if lives[b] then peaks[b][key] += 1
+            room.hold(lives, key)
 
             made[usize(c)] = self.write(at, c)
             any = true
@@ -429,15 +543,17 @@ hoist[T: Stages](f: &Func[T::L]) -> u32
         Ok(c) -> c
         // The allocator says why.
         Err(_) -> return 0
-    var peaks: Buf[Buf[u32]] = buf()
+    var room = Room[T::L](f, live, cls, buf(), buf(), buf_filled(f.values.len(), false), 0)
 
     for b in 0..<f.blocks.len()
-        peaks.push(peak_of(f, live, cls, b))
+        room.peaks.push(peak_of(f, live, cls, b, buf()))
+        room.held.push(buf_filled(cls.parts.len(), 0))
 
     val was = h.of.copy()
+    val out = h.read_outside(loops)
 
     for l in loops
-        h.leave(loops, l, want, cls, peaks)
+        h.leave(loops, l, want, out, &room)
 
     if h.moved != 0 then h.settle(was)
 

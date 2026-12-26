@@ -293,6 +293,7 @@ The selection rules cover, among others:
 | `load`/`store` with `ptr.add` of a constant | the scaled 12-bit unsigned offset form, or the unscaled 9-bit `ldur`/`stur` |
 | `load`/`store` with `ptr.add` of a scaled index | the register-offset form (`ldr w0, [x1, x2, lsl #2]`) |
 | two adjacent loads/stores | `ldp`/`stp` (§ Pairs) |
+| `store` of a constant whose bits are all 0, up to 64 of them | `str xzr`, `str wzr`, `strh wzr`, `strb wzr`: no register is taken (D2726) |
 | `load.atomic acquire` | `ldapr` (checked); `seq_cst`: `ldar` |
 | `store.atomic release`, `seq_cst` | `stlr` |
 | `rmw.add` etc. | LSE: `ldadd`, `ldclr` (and with the complement), `ldeor`, `ldset`, `ldsmax`…, `swp`, with `a`/`l`/`al` for the ordering (checked: `seq_cst` fetch-add is `ldaddal`) |
@@ -356,8 +357,9 @@ After selection, above `-O0`, two loads or two stores of neighbouring bytes, eac
 register class, from one base or in one frame object, are one `ldp` or `stp`. The second load moves up to the
 first, or the first store down to the second, over at most 12 instructions, and only over what cannot touch
 its bytes: an access is known apart where it has the same base and no byte in common, and a call, a fence or
-an operation of unknown effect stops the search. Volatile and atomic accesses never join. **Decided (Claude,
-2026-12-25, D2608, D2609).**
+an operation of unknown effect stops the search. Volatile and atomic accesses never join. A stored zero joins another
+or a general register, as `stp xzr, xzr` or `stp x1, xzr`; it does not join a floating-point register. **Decided (Claude,
+2026-12-25, D2608, D2609, D2726).**
 
 **Trap blocks**: every trapping check branches to a cold block at the end of the function holding
 `brk #k`, one per source location, so the debugger and the crash report point at the operation that

@@ -548,6 +548,7 @@ stage it ends is the **hoisted MIR**, checked by the MIR verifier and by the sur
 - It moves only while every point it would then live through has a register to spare in its part of the file, two kept
   back. Across a call that is a register the function saves, which only a constant of two instructions or more is worth
   (`Stages.constant_cost`), and only one a call keeps whole: a 128-bit vector would wait in memory (D2506).
+- Equal constants of a loop leave as one, and the registers to spare are counted without the copies it replaces (D2728).
 - A file with registers made of others is left alone: nothing lives there in a register from block to block (D1571).
 
 ### Constants across calls
