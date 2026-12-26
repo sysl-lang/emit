@@ -20109,3 +20109,21 @@ A chain of thousands in one block (an unrolled hash, LLVM's `constpool.c`) overf
 a fold across that one link is lost.
 **Alternatives:** *a worklist in place of the recursion* — a rule asks for its operands in the middle of its own work, so
 every rule would be cut in two there. *A larger stack* — moves the length that fails. *No bound, smaller frames* — the same.
+
+## D2725. An operation over constants that does not fit folds to the value the wrapping mode gives
+*2026-12-25 · `opt/graph.sysl` (`fold_mode`), `opt/lanes.sysl` · `optimizer.md` § (b) · Decided (Claude, 2026-12-25, D2725)*
+
+**Question:** `mul.poison.s i32 65535, 65535` folded to `poison`, and poison is written as 0. A C program that
+overflows an `int` then printed 0 at `-O2` and the wrapped value at `-O0`. Which should folding give?
+**Choice:** the wrapped value, for `add`, `sub`, `mul`, `neg`, `abs` and `trunc` in a `poison` mode; the amount modulo
+the width for a shift. It is what the scalar instruction gives, and D2540 does the same for wide operations.
+**Why it is right:** the two modes give one value wherever the `poison` one is not poison, and any value refines poison. A
+fold is not recorded as a fact that nothing overflowed: a `trap` becomes `poison` only where the ranges prove it, before
+the fold is asked for. The interpreter, the rule checker and the sample validation keep the poison, so nothing proved
+of `poison` changes.
+**What it loses:** a branch on a test that overflowed was undefined, and is now settled one way. No program of
+`bench/programs` changes.
+**Neighbours left:** a division by 0 and `MIN / −1` stay poison: no mode of the IR gives them a value. A poison operand
+stays poison. A left shift by the width in a vector is a constant by the same rule, though the vector instruction would give 0.
+**Alternatives:** *keep the poison, as LLVM's flags do in theory* — nothing gained from it was found, and in practice LLVM
+folds to the wrapped value too.

@@ -909,7 +909,8 @@ address arithmetic recomputed each iteration, which is (b) and (c)'s.
 
 Everything in § The architecture, with the mid-end rule set: constant folding (by calling the
 interpreter's operation semantics, so there is one definition of what `div.s.poison` of constants
-is); identities, annihilators and inverses; re-association toward constants; comparison and
+is; an operation in a `poison` mode over constants that do not fit folds in the mode that gives a value,
+`wrap` or `mod`, D2725); identities, annihilators and inverses; re-association toward constants; comparison and
 `select` simplification; `ext`/`trunc` chains; known-bits and range rules; store-to-load
 forwarding. Extraction is to IR at this step, through the existing legaliser and selector, so the
 core is measured before selection changes. Global addresses and stride constants stop being
