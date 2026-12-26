@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/logo/emit-logo-dark.svg">
+  <img src="docs/logo/emit-logo.svg" alt="EMIT" height="96">
+</picture>
+
 # EMIT
 
 EMIT, the Executable Machine Instruction Toolkit, is a compiler back end written in
@@ -31,3 +36,6 @@ sysl test .
 ## License
 
 ISC — see [`LICENSE`](LICENSE).
+
+The bars of the logo's E are three A64 instructions, their fields drawn to scale: `mov x0, #40`, `add x0, x0, #2` and
+`ret`, a function that returns 42.
